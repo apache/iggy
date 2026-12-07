@@ -115,12 +115,27 @@ public class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
                 }));
     }
 
+    @Override
+    public CompletableFuture<Void> deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        return delete(streamId, topicId, partitionId, consumer, Optional.empty());
+    }
+
     CompletableFuture<Void> deleteConsumerOffset(
             StreamId streamId, TopicId topicId, Long partitionId, Consumer consumer, PartitionContext context) {
-        var payload = offsetTarget(consumer, streamId, topicId, Optional.of(partitionId));
+        return delete(streamId, topicId, Optional.of(partitionId), consumer, Optional.of(context));
+    }
+
+    private CompletableFuture<Void> delete(
+            StreamId streamId,
+            TopicId topicId,
+            Optional<Long> partitionId,
+            Consumer consumer,
+            Optional<PartitionContext> context) {
+        var payload = offsetTarget(consumer, streamId, topicId, partitionId);
         payload.writeByte(ACK_QUORUM);
         return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
-                write(CommandCode.ConsumerOffset.DELETE.getValue(), payload, Optional.of(context)), response -> {
+                write(CommandCode.ConsumerOffset.DELETE.getValue(), payload, context), response -> {
                     response.release();
                     return null;
                 }));

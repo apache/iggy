@@ -23,11 +23,14 @@ import org.apache.iggy.client.async.ConsumerGroupsClient;
 import org.apache.iggy.client.async.ConsumerOffsetsClient;
 import org.apache.iggy.client.async.MessagesClient;
 import org.apache.iggy.client.async.StreamsClient;
+import org.apache.iggy.client.async.SystemClient;
 import org.apache.iggy.client.async.TopicsClient;
 import org.apache.iggy.client.async.reader.GeoTopicFinder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
+import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyErrorCode;
@@ -78,8 +81,9 @@ import java.util.function.Function;
  *
  * <p>It keeps the rules of the server that decide whether a source runs at a parallelism above one. A group's polls
  * and the stores of its own offsets are accepted only on the partitions the server assigned to the member, which it
- * spreads over the members in the order they joined. The external offsets of a group need no membership, only the
- * group, and nothing polls with them. Reading either offset needs neither.
+ * spreads over the members in the order they joined, and the deletes of its own offsets only for those partitions.
+ * The external offsets of a group need no membership, only the group, and nothing polls with them. Reading either
+ * offset needs neither.
  */
 public final class FakeIggy {
 
@@ -92,12 +96,18 @@ public final class FakeIggy {
     private final Map<String, Long> groupOffsets = new ConcurrentHashMap<>();
     private final Map<String, Long> externalOffsets = new ConcurrentHashMap<>();
     private final Map<String, List<Integer>> members = new ConcurrentHashMap<>();
+    private final Map<String, Long> firstRetained = new ConcurrentHashMap<>();
     private final AtomicInteger nextClientId = new AtomicInteger();
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
     private final List<String> sends = new CopyOnWriteArrayList<>();
     private final Map<String, Set<Integer>> pollingClients = new ConcurrentHashMap<>();
     private final Set<Integer> sendingClients = ConcurrentHashMap.newKeySet();
+    private final List<String> storeRequests = new CopyOnWriteArrayList<>();
+    private final List<String> groupOffsetDeletes = new CopyOnWriteArrayList<>();
+    private final List<Runnable> heldStores = new CopyOnWriteArrayList<>();
+    private volatile boolean holdStores;
+    private volatile String clusterName = "dc-a";
     private volatile Function<String, RuntimeException> pollFailure = ignored -> null;
     private volatile RuntimeException listingFailure;
 
@@ -112,6 +122,43 @@ public final class FakeIggy {
         partitions
                 .computeIfAbsent(key(stream, topic, partition), ignored -> new CopyOnWriteArrayList<>())
                 .add(new FakeMessage(payload.getBytes(StandardCharsets.UTF_8), headers));
+    }
+
+    /** Removes the messages before {@code offset}, as retention does. */
+    void retainFrom(String stream, String topic, int partition, long offset) {
+        firstRetained.put(key(stream, topic, partition), offset);
+    }
+
+    void setClusterName(String name) {
+        clusterName = name;
+    }
+
+    /** Keeps each store of an external offset unanswered, and unapplied, until {@link #releaseStores()}. */
+    void holdStores() {
+        holdStores = true;
+    }
+
+    /** Applies and answers the held stores, in the order they arrived, and stops holding new ones. */
+    void releaseStores() {
+        holdStores = false;
+        List<Runnable> held = new ArrayList<>(heldStores);
+        heldStores.clear();
+        held.forEach(Runnable::run);
+    }
+
+    /** Each store of an external offset that reached the server, applied or held, as {@code stream/topic/partition=n}. */
+    List<String> storeRequests() {
+        return storeRequests;
+    }
+
+    /** Each delete of an offset that a group stored as itself, as {@code stream/topic/partition}. */
+    List<String> groupOffsetDeletes() {
+        return groupOffsetDeletes;
+    }
+
+    /** The members of {@code group} on {@code stream/topic}, by client. */
+    List<Integer> members(String stream, String topic, String group) {
+        return members.getOrDefault(stream + "/" + topic + ":" + group, List.of());
     }
 
     public void createTopic(String stream, String topic, int partitionsCount) {
@@ -305,14 +352,16 @@ public final class FakeIggy {
                 .computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet())
                 .add(clientId);
         List<FakeMessage> payloads = partitions.getOrDefault(key, List.of());
-        long start = switch (strategy.kind()) {
+        long requested = switch (strategy.kind()) {
             case Next ->
                 consumer.kind() == Consumer.Kind.ConsumerGroup && groupOffsets.containsKey(key)
                         ? groupOffsets.get(key) + 1
                         : 0;
             case Offset -> strategy.value().longValueExact();
+            case Last -> payloads.size() - count;
             default -> throw new AssertionError("Unexpected polling strategy: " + strategy.kind());
         };
+        long start = Math.max(requested, firstRetained.getOrDefault(key, 0L));
         List<Message> messages = new ArrayList<>();
         long end = Math.min(payloads.size(), start + count);
         for (long offset = start; offset < end; offset++) {
@@ -350,6 +399,42 @@ public final class FakeIggy {
         sends.add(streamName + "/" + topicName + " " + partitioning.kind() + "(" + partition + ") " + messages.size());
     }
 
+    private Optional<ConsumerGroupAssignment> sync(int clientId, String topicKey, ConsumerId group) {
+        List<Integer> joined = members.getOrDefault(topicKey + ":" + name(group), List.of());
+        int member = joined.indexOf(clientId);
+        if (member < 0) {
+            return Optional.empty();
+        }
+        FakeStream stream = streams.get(topicKey.substring(0, topicKey.indexOf('/')));
+        FakeTopic topic = stream.topics().get(topicKey.substring(topicKey.indexOf('/') + 1));
+        List<Long> owned = new ArrayList<>();
+        for (long partition = 0; partition < topic.partitionsCount(); partition++) {
+            if (partition % joined.size() == member) {
+                owned.add(partition);
+            }
+        }
+        return Optional.of(new ConsumerGroupAssignment(1L, owned));
+    }
+
+    private void leave(int clientId, String topicKey, ConsumerId group) {
+        List<Integer> joined = members.getOrDefault(topicKey + ":" + name(group), List.of());
+        if (!joined.remove(Integer.valueOf(clientId))) {
+            throw serverError(IggyErrorCode.CONSUMER_GROUP_MEMBER_NOT_FOUND);
+        }
+    }
+
+    private void deleteOffset(int clientId, String topicKey, long partition, Consumer consumer) {
+        if (consumer.kind() != Consumer.Kind.ConsumerGroup) {
+            throw new AssertionError("The source deletes only the offsets that a group stored as itself");
+        }
+        requireOwned(clientId, topicKey, consumer, partition);
+        String key = topicKey + "/" + partition;
+        if (groupOffsets.remove(key) == null) {
+            throw serverError(IggyErrorCode.RESOURCE_NOT_FOUND);
+        }
+        groupOffsetDeletes.add(key);
+    }
+
     private void join(int clientId, String topicKey, ConsumerId group) {
         String groupKey = topicKey + ":" + name(group);
         if (!groups.contains(groupKey)) {
@@ -369,6 +454,26 @@ public final class FakeIggy {
         if (member < 0 || partition % joined.size() != member) {
             throw serverError(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED);
         }
+    }
+
+    private Object requestStore(int clientId, String topicKey, long partition, Consumer consumer, long offset) {
+        if (consumer.kind() == Consumer.Kind.ExternalGroup) {
+            storeRequests.add(topicKey + "/" + partition + "=" + offset);
+        }
+        if (!holdStores) {
+            storeOffset(clientId, topicKey, partition, consumer, offset);
+            return null;
+        }
+        CompletableFuture<Void> answer = new CompletableFuture<>();
+        heldStores.add(() -> {
+            try {
+                storeOffset(clientId, topicKey, partition, consumer, offset);
+                answer.complete(null);
+            } catch (RuntimeException e) {
+                answer.completeExceptionally(e);
+            }
+        });
+        return answer;
     }
 
     private void storeOffset(int clientId, String topicKey, long partition, Consumer consumer, long offset) {
@@ -430,12 +535,13 @@ public final class FakeIggy {
         return stream + "/" + topic + "/" + partition;
     }
 
+    /** Streams and topics have names only, so a numeric ID names none of them, even one whose name is that number. */
     private static String name(StreamId stream) {
-        return stream.getName() != null ? stream.getName() : String.valueOf(stream.getId());
+        return stream.getName() != null ? stream.getName() : "#" + stream.getId();
     }
 
     private static String name(TopicId topic) {
-        return topic.getName() != null ? topic.getName() : String.valueOf(topic.getId());
+        return topic.getName() != null ? topic.getName() : "#" + topic.getId();
     }
 
     private static String name(ConsumerId consumer) {
@@ -451,7 +557,10 @@ public final class FakeIggy {
                 throw new AssertionError("Unexpected call: " + called);
             }
             try {
-                return CompletableFuture.completedFuture(handler.apply(arguments));
+                Object result = handler.apply(arguments);
+                return result instanceof CompletableFuture<?> pending
+                        ? pending
+                        : CompletableFuture.completedFuture(result);
             } catch (RuntimeException e) {
                 return CompletableFuture.failedFuture(e);
             }
@@ -512,6 +621,13 @@ public final class FakeIggy {
                                 join(clientId, topicKey(arguments), (ConsumerId) arguments[2]);
                                 return null;
                             },
+                            "syncConsumerGroup",
+                            arguments -> sync(clientId, topicKey(arguments), (ConsumerId) arguments[2]),
+                            "leaveConsumerGroup",
+                            arguments -> {
+                                leave(clientId, topicKey(arguments), (ConsumerId) arguments[2]);
+                                return null;
+                            },
                             "getConsumerGroup",
                             arguments -> {
                                 String group = name((ConsumerId) arguments[2]);
@@ -528,19 +644,32 @@ public final class FakeIggy {
                     ConsumerOffsetsClient.class,
                     Map.of(
                             "storeConsumerOffset",
+                            arguments -> requestStore(
+                                    clientId,
+                                    topicKey(arguments),
+                                    ((Optional<Long>) arguments[2]).orElseThrow(),
+                                    (Consumer) arguments[3],
+                                    ((BigInteger) arguments[4]).longValueExact()),
+                            "deleteConsumerOffset",
                             arguments -> {
-                                storeOffset(
+                                deleteOffset(
                                         clientId,
                                         topicKey(arguments),
                                         ((Optional<Long>) arguments[2]).orElseThrow(),
-                                        (Consumer) arguments[3],
-                                        ((BigInteger) arguments[4]).longValueExact());
+                                        (Consumer) arguments[3]);
                                 return null;
                             },
                             "getConsumerOffset",
                             arguments -> readOffset(
                                     topicKey(arguments), ((Optional<Long>) arguments[2]).orElseThrow(), (Consumer)
                                             arguments[3])));
+        }
+
+        @Override
+        public SystemClient system() {
+            return proxy(
+                    SystemClient.class,
+                    Map.of("getClusterMetadata", arguments -> new ClusterMetadata(clusterName, List.of())));
         }
 
         @Override

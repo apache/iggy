@@ -35,6 +35,18 @@ final class IggyIdentifiers {
         }
     }
 
+    /**
+     * The stream of {@code split}. A shadow stream is named by the server, so its name is never read as a number, nor
+     * is the name of its topic, which is the name of the topic it shadows.
+     */
+    static StreamId streamId(IggySourceSplit split) {
+        return split.getOrigin().isPresent() ? StreamId.of(split.getStreamId()) : streamId(split.getStreamId());
+    }
+
+    static TopicId topicId(IggySourceSplit split) {
+        return split.getOrigin().isPresent() ? TopicId.of(split.getTopicId()) : topicId(split.getTopicId());
+    }
+
     static TopicId topicId(String topic) {
         try {
             return TopicId.of(Long.parseLong(topic));

@@ -34,14 +34,15 @@ import java.util.List;
  * Serializer for {@link IggySourceEnumeratorState}.
  *
  * <p>Version 1 kept every discovered split as assigned, so its splits are read as assigned ones. Versions 1 and 2
- * retired no splits.
+ * retired no splits. Each version holds its splits in the version of the split serializer of the same number.
  */
 public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSerializer<IggySourceEnumeratorState> {
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
     private static final int VERSION_3 = 3;
-    private static final int VERSION = VERSION_3;
+    private static final int VERSION_4 = 4;
+    private static final int VERSION = VERSION_4;
 
     private final IggySourceSplitSerializer splitSerializer = new IggySourceSplitSerializer();
 
@@ -75,19 +76,22 @@ public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSeria
                     List<IggySourceSplit> assigned = readSplits(in, IggySourceSplitSerializer.VERSION_2);
                     yield new IggySourceEnumeratorState(pending, assigned);
                 }
-                case VERSION_3 -> {
-                    List<IggySourceSplit> pending = readSplits(in, IggySourceSplitSerializer.VERSION_3);
-                    List<IggySourceSplit> assigned = readSplits(in, IggySourceSplitSerializer.VERSION_3);
-                    int retiredCount = in.readInt();
-                    List<String> retired = new ArrayList<>(retiredCount);
-                    for (int i = 0; i < retiredCount; i++) {
-                        retired.add(in.readUTF());
-                    }
-                    yield new IggySourceEnumeratorState(pending, assigned, retired);
-                }
+                case VERSION_3 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_3);
+                case VERSION_4 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_4);
                 default -> throw new IOException("Unsupported version: " + version);
             };
         }
+    }
+
+    private IggySourceEnumeratorState readWithRetired(DataInputStream in, int splitVersion) throws IOException {
+        List<IggySourceSplit> pending = readSplits(in, splitVersion);
+        List<IggySourceSplit> assigned = readSplits(in, splitVersion);
+        int retiredCount = in.readInt();
+        List<String> retired = new ArrayList<>(retiredCount);
+        for (int i = 0; i < retiredCount; i++) {
+            retired.add(in.readUTF());
+        }
+        return new IggySourceEnumeratorState(pending, assigned, retired);
     }
 
     private IggySourceEnumeratorState readVersion1(DataInputStream in) throws IOException {

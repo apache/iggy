@@ -35,14 +35,16 @@ import java.util.OptionalLong;
  *
  * <p>Version 1 splits are read as splits that start at the consumer group's offset: their offset counted the messages
  * polled rather than those emitted, and the reader that wrote them committed every poll to the group. Version 2 splits
- * have no origin, because that version read no shadow topics.
+ * have no origin, because that version read no shadow topics. Version 3 splits name no cluster, so their offsets are
+ * taken as offsets of the log of the cluster that reads them.
  */
 public class IggySourceSplitSerializer implements SimpleVersionedSerializer<IggySourceSplit> {
 
     static final int VERSION_1 = 1;
     static final int VERSION_2 = 2;
     static final int VERSION_3 = 3;
-    private static final int VERSION = VERSION_3;
+    static final int VERSION_4 = 4;
+    private static final int VERSION = VERSION_4;
 
     @Override
     public int getVersion() {
@@ -64,6 +66,11 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
             if (origin.isPresent()) {
                 writeString(out, origin.get());
             }
+            Optional<String> cluster = split.getCluster();
+            out.writeBoolean(cluster.isPresent());
+            if (cluster.isPresent()) {
+                writeString(out, cluster.get());
+            }
             out.flush();
             return bytes.toByteArray();
         }
@@ -75,9 +82,10 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
             return switch (version) {
                 case VERSION_1 -> readVersion1(in);
                 case VERSION_2 -> readVersion2(in);
-                case VERSION_3 -> {
-                    IggySourceSplit split = readVersion2(in);
-                    yield in.readBoolean() ? split.withOrigin(readString(in)) : split;
+                case VERSION_3 -> readVersion3(in);
+                case VERSION_4 -> {
+                    IggySourceSplit split = readVersion3(in);
+                    yield in.readBoolean() ? split.withCluster(readString(in)) : split;
                 }
                 default -> throw new IOException("Unsupported version: " + version);
             };
@@ -102,6 +110,11 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
         return hasOffset
                 ? IggySourceSplit.atOffset(streamId, topicId, partitionId, nextOffset)
                 : IggySourceSplit.fromGroupOffset(streamId, topicId, partitionId);
+    }
+
+    private static IggySourceSplit readVersion3(DataInputStream in) throws IOException {
+        IggySourceSplit split = readVersion2(in);
+        return in.readBoolean() ? split.withOrigin(readString(in)) : split;
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

@@ -44,7 +44,9 @@ public class IggySourceBuilder<T> implements Serializable {
     private String topicId;
     private String consumerGroupName; // Store as String for serialization
     private DeserializationSchema<T> deserializer;
-    private OffsetConfig offsetConfig = OffsetConfig.builder().build();
+    private OffsetConfig offsetConfig = OffsetConfig.builder()
+            .resetStrategy(OffsetConfig.OffsetResetStrategy.EARLIEST)
+            .build();
     private long pollBatchSize = 100L;
     private boolean shadows;
     private boolean geoOptionsSet;
@@ -132,7 +134,11 @@ public class IggySourceBuilder<T> implements Serializable {
     }
 
     /**
-     * Sets the offset configuration.
+     * Sets the offset configuration. The source applies only its reset strategy: where a partition starts when the
+     * consumer group stored no offset for it, neither as an external offset nor as itself. {@code EARLIEST} starts at
+     * the first message that retention kept, {@code LATEST} after the last message when the partition is first read,
+     * and {@code NONE} fails the job. Without this call the source starts at the first message. The commit settings do
+     * not apply: the source stores offsets when a checkpoint completes.
      *
      * @param offsetConfig the offset configuration
      * @return this builder

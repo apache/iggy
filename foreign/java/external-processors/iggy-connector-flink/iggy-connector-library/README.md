@@ -114,16 +114,34 @@ position as the consumer group's external offset.
 - The consumer group's offset never runs ahead of a completed checkpoint. It
   lags the messages the job has read by up to one checkpoint interval. Without
   checkpointing enabled, the source stores no offsets.
+- Each partition has at most one store in flight. A checkpoint that completes
+  while it runs replaces the offset that waits behind it, and the partitions
+  store in parallel. A reader that closes waits up to 10 seconds for its
+  stores.
 - A job that starts without a checkpoint reads each partition after the
   consumer group's external offset. Without one it reads after the offset that
   the group stored as itself, which is where an older version of the connector
-  kept its positions, and without either from the start of the partition.
+  kept its positions. Without either, the reset strategy of `setOffsetConfig`
+  decides: `EARLIEST`, the default, reads from the first message that retention
+  kept, `LATEST` from the end of the partition when it is first read, and
+  `NONE` fails the job. Only the reset strategy of `OffsetConfig` applies, and
+  an `OffsetConfig` built without one has `LATEST`.
+- External offsets hold no messages back from retention. When retention removed
+  messages that a partition had not read yet, the source logs a warning with
+  the lost offsets and reads on from the first message that is left.
 - Checkpoints written by an older version of the connector are read, and each
   partition resumes from the checkpoint, or from the group's offsets as above.
 - A job of an older version upgrades in place: from its first completed
-  checkpoint the source stores external offsets, and leaves the offsets the
-  group stored as itself as they were. Stop the old job before the new one
-  starts, as for any upgrade from a savepoint.
+  checkpoint the source stores external offsets. The offsets that the group
+  stored as itself would hold retention back for good, so once the external
+  offset of a partition exists, the split enumerator joins the group, deletes
+  the group's own offset of that partition, and leaves the group when none is
+  left. Stop the old job before the new one starts, as for any upgrade from a
+  savepoint.
+- A restored reader hands the splits of its checkpoint back to the split
+  enumerator, which assigns each to the reader that owns it, unless the split
+  was retired or assigned again since. So after a rescale and a later failover,
+  no partition is read by two readers.
 
 ### Records, timestamps and watermarks
 
@@ -206,13 +224,20 @@ To move a job to another datacenter:
    checkpoint.
 2. Create the consumer groups in the other datacenter with the same names,
    on the geo topic and on each shadow topic.
-3. Start the job there without a checkpoint or savepoint of the old
-   datacenter. Its splits name streams and topics of the old datacenter:
-   `orders/payments` exists in both datacenters but holds a different log in
-   each, so the offsets of a checkpoint do not apply to the other one. Each
-   topic resumes from the external offset its group stored at the last
-   completed checkpoint, so the job reads again at most what it emitted after that
-   checkpoint.
+3. Start the job there, best without a checkpoint or savepoint of the old
+   datacenter. Each topic resumes from the external offset its group stored at
+   the last completed checkpoint, so the job reads again at most what it
+   emitted after that checkpoint.
+
+`orders/payments` exists in both datacenters but holds a different log in
+each, so the offsets of a checkpoint do not apply to the other one. Each split
+of a checkpoint names the cluster it was read from, by the name that the server
+reports in its cluster metadata, the `[cluster]` name of its configuration. A
+split restored in a cluster of another name starts from the group's external
+offset, as above. Give the cluster of each datacenter its own name: a server
+without clustering enabled reports `single-node`, so the source cannot tell two
+such datacenters apart, and a checkpoint of one restored in the other reads at
+offsets of the wrong log.
 
 ### Flink SQL and the Table API
 

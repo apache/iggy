@@ -25,6 +25,7 @@ import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.connector.source.SupportsSplitReassignmentOnRecovery;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.iggy.client.async.reader.GeoSources;
 import org.apache.iggy.client.async.reader.IggyGeoConsumerBuilder;
@@ -61,13 +62,17 @@ import java.util.Optional;
  *
  * <p>Flink assigns the partitions to the readers, so the source runs at any parallelism. The readers poll as plain
  * consumers and store their offsets as the external offsets of the consumer group, which must exist on the topic.
+ * A restored reader reports its splits to the enumerator, which assigns each to the reader that owns it.
  *
  * <p>With {@link IggySourceBuilder#withShadows()} the source reads a geo topic and its shadow topics, the topics in
  * this cluster that serve the messages written in the other datacenters.
  *
  * @param <T> the type of records produced by this source
  */
-public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnumeratorState>, Serializable {
+public class IggySource<T>
+        implements Source<T, IggySourceSplit, IggySourceEnumeratorState>,
+                SupportsSplitReassignmentOnRecovery,
+                Serializable {
 
     private static final long serialVersionUID = 1L;
 
@@ -176,7 +181,8 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
                 deserializer,
                 ConsumerId.of(consumerGroupName),
                 pollBatchSize,
-                discoveryInterval);
+                discoveryInterval,
+                offsetConfig.getResetStrategy());
     }
 
     @Override

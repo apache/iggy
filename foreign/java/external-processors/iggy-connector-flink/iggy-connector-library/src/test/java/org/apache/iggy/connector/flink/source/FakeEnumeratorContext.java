@@ -55,10 +55,15 @@ final class FakeEnumeratorContext implements SplitEnumeratorContext<IggySourceSp
     }
 
     void registerReader(int subtaskId) {
+        registerReader(subtaskId, List.of());
+    }
+
+    /** Registers a restored reader that reports the splits of its checkpoint, as a source with split reassignment. */
+    void registerReader(int subtaskId, List<IggySourceSplit> reported) {
         if (subtaskId >= parallelism) {
             throw new AssertionError("Reader " + subtaskId + " is not a subtask at parallelism " + parallelism);
         }
-        readers.put(subtaskId, new ReaderInfo(subtaskId, "localhost"));
+        readers.put(subtaskId, ReaderInfo.createReaderInfo(subtaskId, "localhost", reported));
     }
 
     void unregisterReader(int subtaskId) {

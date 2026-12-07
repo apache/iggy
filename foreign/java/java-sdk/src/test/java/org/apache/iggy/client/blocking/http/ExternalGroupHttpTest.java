@@ -48,7 +48,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The offset requests of an external group over HTTP, which name its kind, and the polls the client refuses. */
+/** The offset requests over HTTP, which name the kind of each consumer, and the polls of an external group. */
 class ExternalGroupHttpTest {
 
     private static final StreamId STREAM = StreamId.of("orders");
@@ -86,11 +86,29 @@ class ExternalGroupHttpTest {
     }
 
     @Test
-    void shouldNameNoKindWhenAPlainConsumerStoresAnOffset() {
+    void shouldNameTheConsumerKindWhenAPlainConsumerStoresAnOffset() {
         client.consumerOffsets().storeConsumerOffset(STREAM, TOPIC, Optional.of(2L), Consumer.of(7L), BigInteger.TEN);
 
-        assertThat(new ObjectMapper().readTree(bodies.get(0)).has("consumer_kind"))
-                .isFalse();
+        assertThat(new ObjectMapper()
+                        .readTree(bodies.get(0))
+                        .get("consumer_kind")
+                        .asString())
+                .isEqualTo("consumer");
+    }
+
+    @Test
+    void shouldNameTheGroupKindWhenReadingTheOffsetOfAGroup() {
+        client.consumerOffsets()
+                .getConsumerOffset(STREAM, TOPIC, Optional.of(2L), Consumer.group(ConsumerId.of("flink-job")));
+
+        assertThat(queries.get(0)).contains("consumer_kind=consumer_group").contains("consumer_id=flink-job");
+    }
+
+    @Test
+    void shouldNameTheConsumerKindWhenAPlainConsumerReadsAnOffset() {
+        client.consumerOffsets().getConsumerOffset(STREAM, TOPIC, Optional.of(2L), Consumer.of(7L));
+
+        assertThat(queries.get(0)).contains("consumer_kind=consumer").contains("consumer_id=7");
     }
 
     @Test
