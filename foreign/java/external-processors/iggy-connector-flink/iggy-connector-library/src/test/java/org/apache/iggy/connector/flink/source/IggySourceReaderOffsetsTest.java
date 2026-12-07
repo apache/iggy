@@ -226,6 +226,142 @@ class IggySourceReaderOffsetsTest {
         assertThat(iggy.externalOffset(SHADOW, "2024", 0)).contains(1L);
     }
 
+    @Test
+    void aSplitWhosePartitionWasRecreatedReadsTheNewPartitionFromItsStart() throws Exception {
+        IggySourceSplit checkpointed;
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            emit(reader, new RecordingOutput<>(), 4);
+            checkpointed = reader.snapshotState(1L).get(0);
+        }
+        assertThat(checkpointed.getNextOffset()).hasValue(4L);
+        assertThat(checkpointed.getContext()).isPresent();
+
+        iggy.recreatePartition(STREAM, TOPIC, 0, List.of("new-0", "new-1"));
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, checkpointed)) {
+            drain(reader, output);
+        }
+
+        assertThat(output.values()).containsExactly("new-0", "new-1");
+    }
+
+    @Test
+    void anOffsetOfARecreatedPartitionIsNotStoredInTheNewPartition() throws Exception {
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            emit(reader, new RecordingOutput<>(), 4);
+            reader.snapshotState(1L);
+            iggy.recreatePartition(STREAM, TOPIC, 0, List.of("new-0", "new-1"));
+
+            reader.notifyCheckpointComplete(1L);
+        }
+
+        assertThat(iggy.storeRequests()).containsExactly("orders/payments/0=3");
+        assertThat(iggy.storeFailures()).containsExactly("orders/payments/0=3: HISTORY_UNAVAILABLE");
+        assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).isEmpty();
+    }
+
+    @Test
+    void latestCheckpointedBeforeTheFirstPollKeepsTheTailItStartedAt() throws Exception {
+        IggySourceSplit checkpointed;
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.LATEST, split(0))) {
+            checkpointed = reader.snapshotState(1L).get(0);
+        }
+        assertThat(checkpointed.getNextOffset()).hasValue(10L);
+
+        iggy.append(STREAM, TOPIC, 0, List.of("record-10"));
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.LATEST, checkpointed)) {
+            drain(reader, output);
+        }
+
+        assertThat(output.values()).containsExactly("record-10");
+    }
+
+    @Test
+    void aCheckpointBeforeTheFirstPollStoresNoOffsetOfAnotherCluster() throws Exception {
+        IggySourceSplit fromDcB = IggySourceSplit.atOffset(STREAM, TOPIC, 0, 2L).withCluster("dc-b");
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, fromDcB)) {
+            IggySourceSplit checkpointed = reader.snapshotState(1L).get(0);
+            reader.notifyCheckpointComplete(1L);
+
+            assertThat(checkpointed.getCluster()).hasValue("dc-a");
+            assertThat(checkpointed.getNextOffset()).hasValue(0L);
+        }
+        assertThat(iggy.storeRequests()).isEmpty();
+    }
+
+    @Test
+    void anAbortedCheckpointDropsItsSnapshot() throws Exception {
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            emit(reader, new RecordingOutput<>(), 3);
+            reader.snapshotState(1L);
+            reader.snapshotState(2L);
+
+            reader.notifyCheckpointAborted(1L);
+            reader.notifyCheckpointAborted(2L);
+
+            assertThat(reader.checkpointsAwaitingCompletion()).isZero();
+        }
+    }
+
+    @Test
+    void anUncertainStoreIsAbandonedSoTheNextCheckpointStoresItsOffset() throws Exception {
+        iggy.failNextStoreUncertain(77L);
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            emit(reader, output, 3);
+            reader.snapshotState(1L);
+            reader.notifyCheckpointComplete(1L);
+            assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).isEmpty();
+
+            emit(reader, output, 2);
+            reader.snapshotState(2L);
+            reader.notifyCheckpointComplete(2L);
+        }
+
+        assertThat(iggy.abandoned()).containsExactly(77L);
+        assertThat(iggy.storeFailures()).containsExactly("orders/payments/0=2: OPERATION_UNCERTAIN");
+        assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).contains(4L);
+    }
+
+    @Test
+    void aPausedSplitIsNeitherPolledNorEmittedUntilItIsResumed() throws Exception {
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(
+                OffsetResetStrategy.EARLIEST,
+                IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0),
+                IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 1))) {
+            emit(reader, output, 1);
+            String paused = output.emitted().get(0).splitId();
+
+            reader.pauseOrResumeSplits(List.of(paused), List.of());
+            drain(reader, output);
+            assertThat(output.emitted())
+                    .filteredOn(emitted -> emitted.splitId().equals(paused))
+                    .hasSize(1);
+            assertThat(output.values()).hasSize(1 + INPUT.size());
+
+            reader.pauseOrResumeSplits(List.of(), List.of(paused));
+            drain(reader, output);
+        }
+        assertThat(output.values()).hasSize(2 * INPUT.size());
+    }
+
+    @Test
+    void pollReturnsTheDeserializedValuesAndMovesPastThem() {
+        IggyPartitionSplitReader<String> splitReader = new IggyPartitionSplitReader<>(
+                iggy.client(), split(0), new StringDeserializationSchema(), ConsumerId.of(GROUP), 3L);
+
+        List<String> first = splitReader.poll();
+        String value = first.get(0);
+        List<String> second = splitReader.poll();
+
+        assertThat(value).isEqualTo("record-0");
+        assertThat(first).containsExactly("record-0", "record-1", "record-2");
+        assertThat(second).containsExactly("record-3", "record-4", "record-5");
+        assertThat(splitReader.getNextOffset()).hasValue(6L);
+    }
+
     private IggySourceReader<String> reader(OffsetResetStrategy resetStrategy, IggySourceSplit... splits) {
         IggySourceReader<String> reader = new IggySourceReader<>(
                 null,

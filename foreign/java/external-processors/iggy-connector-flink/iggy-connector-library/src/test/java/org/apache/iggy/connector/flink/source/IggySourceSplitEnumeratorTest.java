@@ -216,6 +216,9 @@ class IggySourceSplitEnumeratorTest {
 
         enumerator.start();
         context.runCalls();
+        assertThat(context.assignedTo(0)).hasSize(2);
+        assertThat(iggy.groupOffsetDeletes()).isEmpty();
+        context.runCalls();
 
         assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0");
         assertThat(iggy.groupOffset("orders", "payments", 1)).contains(3L);
@@ -226,6 +229,45 @@ class IggySourceSplitEnumeratorTest {
 
         assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0", "orders/payments/1");
         assertThat(iggy.members("orders", "payments", GROUP)).isEmpty();
+    }
+
+    @Test
+    void aCleanupThatLostItsMembershipJoinsTheGroupAgain() {
+        iggy.storeGroupOffset("orders", "payments", 0, 4L);
+        iggy.storeGroupOffset("orders", "payments", 1, 3L);
+        iggy.storeExternalOffset("orders", "payments", 0, 6L);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator = enumerator(null);
+        enumerator.start();
+        context.runCalls();
+        context.runCalls();
+        assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0");
+
+        iggy.dropMembers("orders", "payments", GROUP);
+        iggy.storeExternalOffset("orders", "payments", 1, 5L);
+        context.runCalls();
+
+        assertThat(iggy.joins()).hasSize(2);
+        assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0", "orders/payments/1");
+    }
+
+    @Test
+    void legacyOffsetsOfManyPartitionsAreCheckedInBatches() {
+        int partitionsCount = LegacyGroupOffsets.CHECK_BATCH_SIZE * 2 + 1;
+        iggy.createTopic("orders", "many", partitionsCount);
+        iggy.createGroup("orders", "many", GROUP);
+        iggy.storeGroupOffset("orders", "many", partitionsCount - 1, 2L);
+        iggy.storeExternalOffset("orders", "many", partitionsCount - 1, 4L);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator =
+                new IggySourceSplitEnumerator(context, iggy.client(), "orders", "many", GROUP, null);
+
+        enumerator.start();
+        context.runCalls();
+        context.runCalls();
+
+        assertThat(context.assignedTo(0)).hasSize(partitionsCount);
+        assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/many/" + (partitionsCount - 1));
     }
 
     @Test

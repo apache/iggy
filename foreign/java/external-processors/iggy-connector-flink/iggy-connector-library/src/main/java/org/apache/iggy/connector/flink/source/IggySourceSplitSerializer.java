@@ -20,12 +20,14 @@
 package org.apache.iggy.connector.flink.source;
 
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.iggy.partition.PartitionContext;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -36,7 +38,8 @@ import java.util.OptionalLong;
  * <p>Version 1 splits are read as splits that start at the consumer group's offset: their offset counted the messages
  * polled rather than those emitted, and the reader that wrote them committed every poll to the group. Version 2 splits
  * have no origin, because that version read no shadow topics. Version 3 splits name no cluster, so their offsets are
- * taken as offsets of the log of the cluster that reads them.
+ * taken as offsets of the log of the cluster that reads them. Version 4 splits record no partition context, so a poll
+ * of their offset is not fenced against a partition that was recreated since.
  */
 public class IggySourceSplitSerializer implements SimpleVersionedSerializer<IggySourceSplit> {
 
@@ -44,7 +47,8 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
     static final int VERSION_2 = 2;
     static final int VERSION_3 = 3;
     static final int VERSION_4 = 4;
-    private static final int VERSION = VERSION_4;
+    static final int VERSION_5 = 5;
+    private static final int VERSION = VERSION_5;
 
     @Override
     public int getVersion() {
@@ -71,6 +75,13 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
             if (cluster.isPresent()) {
                 writeString(out, cluster.get());
             }
+            Optional<PartitionContext> context = split.getContext();
+            out.writeBoolean(context.isPresent());
+            if (context.isPresent()) {
+                out.writeLong(context.get().incarnation().longValue());
+                out.writeLong(context.get().ownerGeneration().longValue());
+                out.writeLong(context.get().metadataOp().longValue());
+            }
             out.flush();
             return bytes.toByteArray();
         }
@@ -83,9 +94,13 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
                 case VERSION_1 -> readVersion1(in);
                 case VERSION_2 -> readVersion2(in);
                 case VERSION_3 -> readVersion3(in);
-                case VERSION_4 -> {
-                    IggySourceSplit split = readVersion3(in);
-                    yield in.readBoolean() ? split.withCluster(readString(in)) : split;
+                case VERSION_4 -> readVersion4(in);
+                case VERSION_5 -> {
+                    IggySourceSplit split = readVersion4(in);
+                    yield in.readBoolean()
+                            ? split.withContext(new PartitionContext(
+                                    unsigned(in.readLong()), unsigned(in.readLong()), unsigned(in.readLong())))
+                            : split;
                 }
                 default -> throw new IOException("Unsupported version: " + version);
             };
@@ -115,6 +130,15 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
     private static IggySourceSplit readVersion3(DataInputStream in) throws IOException {
         IggySourceSplit split = readVersion2(in);
         return in.readBoolean() ? split.withOrigin(readString(in)) : split;
+    }
+
+    private static IggySourceSplit readVersion4(DataInputStream in) throws IOException {
+        IggySourceSplit split = readVersion3(in);
+        return in.readBoolean() ? split.withCluster(readString(in)) : split;
+    }
+
+    private static BigInteger unsigned(long value) {
+        return new BigInteger(Long.toUnsignedString(value));
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

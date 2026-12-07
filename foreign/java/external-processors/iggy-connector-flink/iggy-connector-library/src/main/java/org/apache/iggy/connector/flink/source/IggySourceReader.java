@@ -33,12 +33,14 @@ import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.identifier.ConsumerId;
+import org.apache.iggy.message.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -67,6 +69,10 @@ import java.util.function.Supplier;
  * timestamp, so a watermark strategy with idleness lets an idle split, such as a quiet shadow topic, stop holding
  * back event time. A split of a shadow topic whose stream or topic is missing waits and is polled again later, until
  * the enumerator retires it or it can be read.
+ *
+ * <p>A split resolves its start offset as it is added, so a checkpoint taken before its first poll holds that offset,
+ * and only an offset that the split checked against the log of this cluster is stored. A paused split is neither
+ * polled nor emitted until it is resumed, as watermark alignment needs.
  */
 public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
@@ -94,7 +100,10 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     private final Set<String> retiredSplitIds = new HashSet<>();
     // The splits of shadow topics that cannot be read, with when to poll them again.
     private final Map<String, Long> parkedUntilNanos = new HashMap<>();
-    private final Queue<PolledRecord<T>> polledRecords = new ArrayDeque<>();
+    // The records polled and not emitted yet, by split, and the splits whose records can be emitted, in turn.
+    private final Map<String, Queue<PolledRecord<T>>> bufferedRecords = new HashMap<>();
+    private final Queue<String> emittingSplitIds = new ArrayDeque<>();
+    private final Set<String> pausedSplitIds = new HashSet<>();
     private final TreeMap<Long, List<IggySourceSplit>> offsetsToCommit = new TreeMap<>();
     private final Map<String, SplitOffsetStore> offsetStores = new HashMap<>();
     private CompletableFuture<Void> availability = CompletableFuture.completedFuture(null);
@@ -197,11 +206,11 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             syncSplitOutputs(output);
             splitsChanged = false;
         }
-        if (polledRecords.isEmpty()) {
+        PolledRecord<T> polled = nextRecord();
+        if (polled == null) {
             pollSplits();
+            polled = nextRecord();
         }
-
-        PolledRecord<T> polled = polledRecords.poll();
         if (polled != null) {
             if (polled.value() != null) {
                 splitOutputs.get(polled.split().splitId()).collect(polled.value(), polled.timestampMillis());
@@ -220,12 +229,15 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     @Override
     public List<IggySourceSplit> snapshotState(long checkpointId) {
+        for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
+            splitReader.awaitStart();
+        }
         List<IggySourceSplit> splits = new ArrayList<>(splitReaders.size());
         List<IggySourceSplit> positioned = new ArrayList<>(splitReaders.size());
         for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
             IggySourceSplit split = splitReader.getSplit();
             splits.add(split);
-            if (split.getNextOffset().isPresent()) {
+            if (splitReader.hasValidatedPosition() && split.getNextOffset().isPresent()) {
                 positioned.add(split);
             }
         }
@@ -253,9 +265,34 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             if (nextOffset > 0) {
                 offsetStores
                         .computeIfAbsent(split.splitId(), ignored -> new SplitOffsetStore(split, externalGroup))
-                        .store(asyncClient.consumerOffsets(), nextOffset - 1);
+                        .store(asyncClient, nextOffset - 1, split.getContext());
             }
         }
+    }
+
+    @Override
+    public void notifyCheckpointAborted(long checkpointId) {
+        offsetsToCommit.remove(checkpointId);
+    }
+
+    /** The checkpoints whose offsets wait for the checkpoint to complete. */
+    int checkpointsAwaitingCompletion() {
+        return offsetsToCommit.size();
+    }
+
+    @Override
+    public void pauseOrResumeSplits(Collection<String> splitsToPause, Collection<String> splitsToResume) {
+        for (String splitId : splitsToPause) {
+            if (pausedSplitIds.add(splitId)) {
+                emittingSplitIds.remove(splitId);
+            }
+        }
+        for (String splitId : splitsToResume) {
+            if (pausedSplitIds.remove(splitId) && bufferedRecords.containsKey(splitId)) {
+                emittingSplitIds.add(splitId);
+            }
+        }
+        availability.complete(null);
     }
 
     /** Completed while a poll may find messages, and after a round of polls that found none, a moment later. */
@@ -268,16 +305,18 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     public void addSplits(List<IggySourceSplit> splits) {
         for (IggySourceSplit split : splits) {
             retiredSplitIds.remove(split.splitId());
-            splitReaders.computeIfAbsent(
-                    split.splitId(),
-                    ignored -> new IggyPartitionSplitReader<>(
-                            asyncClient,
-                            split,
-                            deserializer,
-                            consumerGroup,
-                            pollBatchSize,
-                            resetStrategy,
-                            clusterName));
+            splitReaders
+                    .computeIfAbsent(
+                            split.splitId(),
+                            ignored -> new IggyPartitionSplitReader<>(
+                                    asyncClient,
+                                    split,
+                                    deserializer,
+                                    consumerGroup,
+                                    pollBatchSize,
+                                    resetStrategy,
+                                    clusterName))
+                    .start();
         }
         splitsChanged = true;
         availability.complete(null);
@@ -299,7 +338,9 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             if (splitReaders.remove(splitId) == null) {
                 continue;
             }
-            polledRecords.removeIf(polled -> polled.split().splitId().equals(splitId));
+            bufferedRecords.remove(splitId);
+            emittingSplitIds.remove(splitId);
+            pausedSplitIds.remove(splitId);
             parkedUntilNanos.remove(splitId);
             offsetStores.remove(splitId);
             if (splitOutputs.remove(splitId) != null) {
@@ -317,7 +358,8 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     @Override
     public void close() throws Exception {
         splitReaders.clear();
-        polledRecords.clear();
+        bufferedRecords.clear();
+        emittingSplitIds.clear();
         awaitStores();
         if (asyncClient != null) {
             try {
@@ -358,30 +400,54 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         }
     }
 
-    /** Sends the polls of every split that is due, then waits for them, so a round costs one round trip. */
+    /** The next record of a split that is not paused, or null when no such split has one. */
+    private PolledRecord<T> nextRecord() {
+        String splitId = emittingSplitIds.peek();
+        if (splitId == null) {
+            return null;
+        }
+        Queue<PolledRecord<T>> records = bufferedRecords.get(splitId);
+        PolledRecord<T> polled = records.poll();
+        if (records.isEmpty()) {
+            bufferedRecords.remove(splitId);
+            emittingSplitIds.poll();
+        }
+        return polled;
+    }
+
+    /**
+     * Sends the polls of every split that is due, then waits for them, so a round costs one round trip. A paused split
+     * and one with records left are not due.
+     */
     private void pollSplits() {
         long now = System.nanoTime();
         List<IggyPartitionSplitReader<T>> polledSplits = new ArrayList<>(splitReaders.size());
-        List<CompletableFuture<List<PolledRecord<T>>>> polls = new ArrayList<>(splitReaders.size());
+        List<CompletableFuture<List<Message>>> polls = new ArrayList<>(splitReaders.size());
         for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
-            Long parkedUntil = parkedUntilNanos.get(splitReader.splitId());
-            if (parkedUntil != null && parkedUntil - now > 0) {
+            String splitId = splitReader.splitId();
+            Long parkedUntil = parkedUntilNanos.get(splitId);
+            if ((parkedUntil != null && parkedUntil - now > 0)
+                    || pausedSplitIds.contains(splitId)
+                    || bufferedRecords.containsKey(splitId)) {
                 continue;
             }
             polledSplits.add(splitReader);
-            polls.add(splitReader.pollAsync());
+            polls.add(splitReader.pollMessagesAsync());
         }
         for (int index = 0; index < polls.size(); index++) {
             collect(polledSplits.get(index), polls.get(index), now);
         }
     }
 
-    /** Queues the records of one poll, or parks a split of a shadow topic whose stream or topic is missing. */
-    private void collect(
-            IggyPartitionSplitReader<T> splitReader, CompletableFuture<List<PolledRecord<T>>> poll, long now) {
+    /**
+     * Deserializes and buffers the records of one poll on the task thread, or parks a split of a shadow topic whose
+     * stream or topic is missing.
+     */
+    private void collect(IggyPartitionSplitReader<T> splitReader, CompletableFuture<List<Message>> poll, long now) {
         String splitId = splitReader.splitId();
+        List<Message> messages;
         try {
-            polledRecords.addAll(poll.join());
+            messages = poll.join();
         } catch (CompletionException e) {
             ConnectorException failure = e.getCause() instanceof ConnectorException connector
                     ? connector
@@ -399,6 +465,13 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         }
         if (parkedUntilNanos.remove(splitId) != null) {
             log.info("Split {} of a shadow topic is read again", splitId);
+        }
+        if (messages.isEmpty()) {
+            return;
+        }
+        bufferedRecords.put(splitId, new ArrayDeque<>(splitReader.records(messages)));
+        if (!pausedSplitIds.contains(splitId)) {
+            emittingSplitIds.add(splitId);
         }
     }
 

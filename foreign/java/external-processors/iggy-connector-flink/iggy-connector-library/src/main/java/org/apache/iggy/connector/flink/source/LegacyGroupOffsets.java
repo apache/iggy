@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Deletes the offsets that a consumer group stored as itself, where a source of an earlier version kept its positions,
@@ -49,9 +50,13 @@ import java.util.Set;
  * as long as such offsets remain, and deletes those of the partitions assigned to it. The source readers never join,
  * so this client is usually the only member and gets every partition once the server assigned them.
  *
- * <p>Runs on the worker thread of the split enumerator, one call at a time.
+ * <p>Runs on the worker thread of the split enumerator. The discovery tracks the partitions and a call of its own
+ * cleans them, so the methods are synchronized.
  */
 final class LegacyGroupOffsets {
+
+    /** How many partitions are checked for offsets at once. */
+    static final int CHECK_BATCH_SIZE = 32;
 
     private static final Logger log = LoggerFactory.getLogger(LegacyGroupOffsets.class);
 
@@ -72,7 +77,7 @@ final class LegacyGroupOffsets {
     }
 
     /** Checks the partitions of a topic that the source reads, once each, for an offset the group stored as itself. */
-    void track(String stream, String topic, Collection<Integer> partitions) {
+    synchronized void track(String stream, String topic, Collection<Integer> partitions) {
         TopicKey key = new TopicKey(stream, topic);
         Set<Integer> known = seen.computeIfAbsent(key, ignored -> new HashSet<>());
         for (int partition : partitions) {
@@ -83,7 +88,7 @@ final class LegacyGroupOffsets {
     }
 
     /** Deletes what it can of the tracked offsets now, and keeps the rest for the next call. */
-    void clean() {
+    synchronized void clean() {
         for (TopicKey key : new ArrayList<>(pending.keySet())) {
             try {
                 clean(key);
@@ -106,28 +111,9 @@ final class LegacyGroupOffsets {
         StreamId streamId = IggyIdentifiers.streamId(key.stream());
         TopicId topicId = IggyIdentifiers.topicId(key.topic());
         Set<Integer> partitions = pending.get(key);
-        List<Integer> replaced = new ArrayList<>();
-        for (int partition : new ArrayList<>(partitions)) {
-            if (storedOffset(streamId, topicId, partition, groupConsumer).isEmpty()) {
-                partitions.remove(partition);
-            } else if (storedOffset(streamId, topicId, partition, externalGroup).isPresent()) {
-                replaced.add(partition);
-            }
-        }
+        List<Integer> replaced = replacedOffsets(streamId, topicId, partitions);
         if (!replaced.isEmpty()) {
-            if (!joined.contains(key)) {
-                asyncClient
-                        .consumerGroups()
-                        .joinConsumerGroup(streamId, topicId, group)
-                        .join();
-                joined.add(key);
-            }
-            List<Long> assigned = asyncClient
-                    .consumerGroups()
-                    .syncConsumerGroup(streamId, topicId, group)
-                    .join()
-                    .map(ConsumerGroupAssignment::partitions)
-                    .orElse(List.of());
+            List<Long> assigned = assignment(streamId, topicId, key);
             for (int partition : replaced) {
                 if (assigned.contains((long) partition)) {
                     asyncClient
@@ -156,12 +142,79 @@ final class LegacyGroupOffsets {
         }
     }
 
-    private Optional<ConsumerOffsetInfo> storedOffset(
+    /**
+     * Drops the partitions without an offset that the group stored as itself, and returns those whose offset the
+     * group's external offset replaced. Checks a batch of partitions at once, so a topic with many partitions costs a
+     * few round trips.
+     */
+    private List<Integer> replacedOffsets(StreamId streamId, TopicId topicId, Set<Integer> partitions) {
+        List<Integer> checked = new ArrayList<>(partitions);
+        List<Integer> replaced = new ArrayList<>();
+        for (int from = 0; from < checked.size(); from += CHECK_BATCH_SIZE) {
+            List<Integer> batch = checked.subList(from, Math.min(from + CHECK_BATCH_SIZE, checked.size()));
+            List<CompletableFuture<Optional<ConsumerOffsetInfo>>> legacy = batch.stream()
+                    .map(partition -> storedOffset(streamId, topicId, partition, groupConsumer))
+                    .toList();
+            List<Integer> withLegacy = new ArrayList<>(batch.size());
+            for (int index = 0; index < batch.size(); index++) {
+                if (legacy.get(index).join().isEmpty()) {
+                    partitions.remove(batch.get(index));
+                } else {
+                    withLegacy.add(batch.get(index));
+                }
+            }
+            List<CompletableFuture<Optional<ConsumerOffsetInfo>>> external = withLegacy.stream()
+                    .map(partition -> storedOffset(streamId, topicId, partition, externalGroup))
+                    .toList();
+            for (int index = 0; index < withLegacy.size(); index++) {
+                if (external.get(index).join().isPresent()) {
+                    replaced.add(withLegacy.get(index));
+                }
+            }
+        }
+        return replaced;
+    }
+
+    /**
+     * The partitions that the server assigned to this client. A client that joined before and has no assignment now
+     * lost its membership with its session, so it joins again.
+     */
+    private List<Long> assignment(StreamId streamId, TopicId topicId, TopicKey key) {
+        boolean wasMember = joined.contains(key);
+        if (!wasMember) {
+            join(streamId, topicId, key);
+        }
+        Optional<ConsumerGroupAssignment> synced = sync(streamId, topicId);
+        if (synced.isEmpty() && wasMember) {
+            log.info(
+                    "Consumer group {} on {}/{} no longer has this client as a member, joining it again",
+                    group,
+                    key.stream(),
+                    key.topic());
+            joined.remove(key);
+            join(streamId, topicId, key);
+            synced = sync(streamId, topicId);
+        }
+        return synced.map(ConsumerGroupAssignment::partitions).orElse(List.of());
+    }
+
+    private void join(StreamId streamId, TopicId topicId, TopicKey key) {
+        asyncClient.consumerGroups().joinConsumerGroup(streamId, topicId, group).join();
+        joined.add(key);
+    }
+
+    private Optional<ConsumerGroupAssignment> sync(StreamId streamId, TopicId topicId) {
+        return asyncClient
+                .consumerGroups()
+                .syncConsumerGroup(streamId, topicId, group)
+                .join();
+    }
+
+    private CompletableFuture<Optional<ConsumerOffsetInfo>> storedOffset(
             StreamId streamId, TopicId topicId, int partition, Consumer consumer) {
         return asyncClient
                 .consumerOffsets()
-                .getConsumerOffset(streamId, topicId, Optional.of((long) partition), consumer)
-                .join();
+                .getConsumerOffset(streamId, topicId, Optional.of((long) partition), consumer);
     }
 
     private record TopicKey(String stream, String topic) {}

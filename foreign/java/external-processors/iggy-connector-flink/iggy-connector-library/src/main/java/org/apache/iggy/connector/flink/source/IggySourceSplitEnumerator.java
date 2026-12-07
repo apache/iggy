@@ -99,7 +99,8 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
     private final Set<String> retiredSplitIds = new LinkedHashSet<>();
     // The streams whose problem has been logged, with that problem, so each is logged once.
     private final Map<String, String> reportedStreams = new HashMap<>();
-    // Used by the discovery only.
+    // Tracked by the discovery and cleaned by a call of its own, so the cleanup does not hold back the discovered
+    // splits.
     private final LegacyGroupOffsets legacyGroupOffsets;
     // Read by the discovery, which runs on another thread: the streams it need not check for the group.
     private volatile Set<String> readStreams = Set.of();
@@ -107,6 +108,7 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
     private volatile boolean topicListed;
     private boolean discovered;
     private boolean discoveryFailing;
+    private boolean cleaningLegacyOffsets;
 
     /**
      * Creates a split enumerator for the partitions of one topic.
@@ -270,12 +272,6 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
      * finds the partitions once, after the group exists, and finds nothing at each later call.
      */
     private Discovery discoverTopic() {
-        Discovery discovery = findTopic();
-        legacyGroupOffsets.clean();
-        return discovery;
-    }
-
-    private Discovery findTopic() {
         if (topicListed) {
             return new Discovery(List.of(), Set.of(), Map.of());
         }
@@ -327,21 +323,20 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
             problems.put(shadowStream, "its topic cannot be looked up: " + error.getMessage());
         });
         trackLegacyOffsets(splits);
-        legacyGroupOffsets.clean();
         return new Discovery(splits, waiting, problems);
     }
 
     /** An earlier version of the source read no shadow topics, so only the topic in this cluster can hold such offsets. */
     private void trackLegacyOffsets(List<IggySourceSplit> splits) {
-        Map<String, List<Integer>> partitionsByTopic = new LinkedHashMap<>();
+        List<Integer> localPartitions = new ArrayList<>(splits.size());
         for (IggySourceSplit split : splits) {
             if (split.getOrigin().isEmpty()) {
-                partitionsByTopic
-                        .computeIfAbsent(split.getTopicId(), ignored -> new ArrayList<>())
-                        .add(split.getPartitionId());
+                localPartitions.add(split.getPartitionId());
             }
         }
-        partitionsByTopic.forEach((topic, partitions) -> legacyGroupOffsets.track(streamId, topic, partitions));
+        if (!localPartitions.isEmpty()) {
+            legacyGroupOffsets.track(streamId, topicId, localPartitions);
+        }
     }
 
     private Optional<String> groupProblem(StreamId stream, TopicId topic, String topicName) {
@@ -387,6 +382,29 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         }
         readStreams = streamsOf(allSplits());
         assignSplits();
+        cleanLegacyOffsets();
+    }
+
+    /** Deletes the offsets that the group stored as itself after the discovered splits went out, one cleanup at a time. */
+    private void cleanLegacyOffsets() {
+        if (cleaningLegacyOffsets) {
+            return;
+        }
+        cleaningLegacyOffsets = true;
+        context.callAsync(
+                () -> {
+                    legacyGroupOffsets.clean();
+                    return null;
+                },
+                (ignored, error) -> {
+                    cleaningLegacyOffsets = false;
+                    if (error != null) {
+                        log.warn(
+                                "Failed to delete the offsets that consumer group {} stored as itself",
+                                consumerGroupName,
+                                error);
+                    }
+                });
     }
 
     private void handleDiscoveryFailure(Throwable error) {

@@ -33,6 +33,7 @@ import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
@@ -77,6 +78,9 @@ import java.util.function.Function;
  * spreads over the members in the order they joined, and the deletes of its own offsets only for those partitions.
  * The external offsets of a group need no membership, only the group, and nothing polls with them. Reading either
  * offset needs neither.
+ *
+ * <p>Each partition has an incarnation, which a recreation of the partition raises, and a poll or store under the
+ * context of another incarnation is refused with {@code HISTORY_UNAVAILABLE}, as the server does.
  */
 final class FakeIggy {
 
@@ -90,6 +94,11 @@ final class FakeIggy {
     private final Map<String, Long> externalOffsets = new ConcurrentHashMap<>();
     private final Map<String, List<Integer>> members = new ConcurrentHashMap<>();
     private final Map<String, Long> firstRetained = new ConcurrentHashMap<>();
+    private final Map<String, Long> incarnations = new ConcurrentHashMap<>();
+    private final List<Long> abandoned = new CopyOnWriteArrayList<>();
+    private final List<String> storeFailures = new CopyOnWriteArrayList<>();
+    private volatile long uncertainStore = -1L;
+    private volatile long blockingOperation = -1L;
     private final AtomicInteger nextClientId = new AtomicInteger();
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
@@ -110,6 +119,42 @@ final class FakeIggy {
     /** Removes the messages before {@code offset}, as retention does. */
     void retainFrom(String stream, String topic, int partition, long offset) {
         firstRetained.put(key(stream, topic, partition), offset);
+    }
+
+    /**
+     * Deletes the partition and creates it again with {@code payloads}: a new incarnation, without the offsets that
+     * the consumers stored in the old one.
+     */
+    void recreatePartition(String stream, String topic, int partition, List<String> payloads) {
+        String key = key(stream, topic, partition);
+        incarnations.put(key, incarnations.getOrDefault(key, 1L) + 1);
+        partitions.put(key, new CopyOnWriteArrayList<>(payloads));
+        firstRetained.remove(key);
+        groupOffsets.remove(key);
+        externalOffsets.remove(key);
+    }
+
+    /**
+     * Makes the next store of an external offset end without a known outcome, as operation {@code operationId}. The
+     * client then refuses every later store until the operation is abandoned, as the SDK does.
+     */
+    void failNextStoreUncertain(long operationId) {
+        uncertainStore = operationId;
+    }
+
+    /** The operations that the clients abandoned. */
+    List<Long> abandoned() {
+        return abandoned;
+    }
+
+    /** Each store of an external offset that failed, as {@code stream/topic/partition=offset: code}. */
+    List<String> storeFailures() {
+        return storeFailures;
+    }
+
+    /** Drops every member of {@code group} on {@code stream/topic}, as the server does when their sessions end. */
+    void dropMembers(String stream, String topic, String group) {
+        members.remove(stream + "/" + topic + ":" + group);
     }
 
     void setClusterName(String name) {
@@ -286,6 +331,7 @@ final class FakeIggy {
             throw failure;
         }
         String key = topicKey + "/" + partition.orElseThrow();
+        requireIncarnation(key, strategy.context());
         if (consumer.kind() == Consumer.Kind.ExternalGroup) {
             throw serverError(IggyErrorCode.FEATURE_UNAVAILABLE);
         }
@@ -313,7 +359,21 @@ final class FakeIggy {
                 BigInteger.valueOf(payloads.size() - 1L),
                 (long) messages.size(),
                 messages,
-                PartitionContext.EMPTY);
+                context(key));
+    }
+
+    private PartitionContext context(String key) {
+        return new PartitionContext(
+                BigInteger.valueOf(incarnations.getOrDefault(key, 1L)), BigInteger.ZERO, BigInteger.ZERO);
+    }
+
+    /** Refuses a context of another incarnation. One with incarnation 0 names none, and goes to the current one. */
+    private void requireIncarnation(String key, Optional<PartitionContext> context) {
+        if (context.isPresent()
+                && context.get().incarnation().signum() != 0
+                && context.get().incarnation().longValueExact() != incarnations.getOrDefault(key, 1L)) {
+            throw serverError(IggyErrorCode.HISTORY_UNAVAILABLE);
+        }
     }
 
     private Optional<ConsumerGroupAssignment> sync(int clientId, String topicKey, ConsumerId group) {
@@ -373,9 +433,23 @@ final class FakeIggy {
         }
     }
 
-    private Object requestStore(int clientId, String topicKey, long partition, Consumer consumer, long offset) {
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private Object requestStore(
+            int clientId,
+            String topicKey,
+            long partition,
+            Consumer consumer,
+            long offset,
+            Optional<PartitionContext> context) {
         if (consumer.kind() == Consumer.Kind.ExternalGroup) {
             storeRequests.add(topicKey + "/" + partition + "=" + offset);
+            try {
+                requireStoreAllowed(topicKey + "/" + partition, partition, context);
+            } catch (RuntimeException e) {
+                storeFailures.add(
+                        topicKey + "/" + partition + "=" + offset + ": " + ((IggyServerException) e).getErrorCode());
+                throw e;
+            }
         }
         if (!holdStores) {
             storeOffset(clientId, topicKey, partition, consumer, offset);
@@ -391,6 +465,19 @@ final class FakeIggy {
             }
         });
         return answer;
+    }
+
+    private void requireStoreAllowed(String key, long partition, Optional<PartitionContext> context) {
+        if (blockingOperation >= 0) {
+            throw new IggyOperationException(IggyErrorCode.PARTITION_LANE_BLOCKED, blockingOperation, partition);
+        }
+        long uncertain = uncertainStore;
+        if (uncertain >= 0) {
+            uncertainStore = -1L;
+            blockingOperation = uncertain;
+            throw new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, uncertain);
+        }
+        requireIncarnation(key, context);
     }
 
     private void storeOffset(int clientId, String topicKey, long partition, Consumer consumer, long offset) {
@@ -550,9 +637,14 @@ final class FakeIggy {
                             arguments -> requestStore(
                                     clientId,
                                     topicKey(arguments),
-                                    ((Optional<Long>) arguments[2]).orElseThrow(),
+                                    arguments[2] instanceof Optional<?> partition
+                                            ? (Long) partition.orElseThrow()
+                                            : (Long) arguments[2],
                                     (Consumer) arguments[3],
-                                    ((BigInteger) arguments[4]).longValueExact()),
+                                    ((BigInteger) arguments[4]).longValueExact(),
+                                    arguments.length > 5
+                                            ? Optional.of((PartitionContext) arguments[5])
+                                            : Optional.empty()),
                             "deleteConsumerOffset",
                             arguments -> {
                                 deleteOffset(
@@ -595,6 +687,17 @@ final class FakeIggy {
 
         private static String topicKey(Object[] arguments) {
             return name((StreamId) arguments[0]) + "/" + name((TopicId) arguments[1]);
+        }
+
+        @Override
+        public CompletableFuture<Void> abandonOperation(long operationId) {
+            abandoned.add(operationId);
+            if (blockingOperation != operationId) {
+                return CompletableFuture.failedFuture(
+                        new IggyOperationException(IggyErrorCode.OPERATION_NOT_RETAINED, operationId));
+            }
+            blockingOperation = -1L;
+            return CompletableFuture.completedFuture(null);
         }
 
         @Override

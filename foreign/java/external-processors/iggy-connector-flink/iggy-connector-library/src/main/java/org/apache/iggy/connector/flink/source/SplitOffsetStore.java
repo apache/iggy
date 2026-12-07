@@ -19,36 +19,47 @@
 
 package org.apache.iggy.connector.flink.source;
 
-import org.apache.iggy.client.async.ConsumerOffsetsClient;
+import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.partition.PartitionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
 import java.math.BigInteger;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * Stores the external offsets of one split, one store at a time. A store on a geo or shadow topic is answered only once
  * the server uploaded its position, so an offset that arrives while a store runs waits, and a newer one replaces it.
  * The stores of different splits run in parallel.
+ *
+ * <p>Each store carries the partition context that its offset was polled under, so the server refuses an offset of a
+ * partition that was recreated since. A store whose outcome the client cannot know blocks every later store of the
+ * partition on the client until it is abandoned, so this abandons it before the next store: that store overwrites
+ * whatever the uncertain one did.
  */
 final class SplitOffsetStore {
 
     private static final Logger log = LoggerFactory.getLogger(SplitOffsetStore.class);
-    private static final long NONE = -1L;
 
     private final String splitId;
     private final StreamId streamId;
     private final TopicId topicId;
-    private final Optional<Long> partitionId;
+    private final long partitionId;
     private final Consumer externalGroup;
 
     // Guarded by this: the stores complete on the event loop of the client.
-    private long stored = NONE;
-    private long queued = NONE;
+    @Nullable private Position stored;
+
+    @Nullable private Position queued;
+
     private boolean storing;
     private CompletableFuture<Void> idle = CompletableFuture.completedFuture(null);
 
@@ -56,27 +67,28 @@ final class SplitOffsetStore {
         this.splitId = split.splitId();
         this.streamId = IggyIdentifiers.streamId(split);
         this.topicId = IggyIdentifiers.topicId(split);
-        this.partitionId = Optional.of((long) split.getPartitionId());
+        this.partitionId = split.getPartitionId();
         this.externalGroup = externalGroup;
     }
 
     /**
-     * Stores {@code offset}, unless it is the offset stored last. While a store runs, it keeps only the newest offset
-     * and stores it once that store ends.
+     * Stores {@code offset}, polled under {@code context}, unless it is the position stored last. While a store runs,
+     * it keeps only the newest position and stores it once that store ends.
      */
-    void store(ConsumerOffsetsClient offsets, long offset) {
+    void store(AsyncIggyTcpClient client, long offset, Optional<PartitionContext> context) {
+        Position position = new Position(offset, context.orElse(PartitionContext.EMPTY));
         synchronized (this) {
             if (storing) {
-                queued = offset;
+                queued = position;
                 return;
             }
-            if (offset == stored) {
+            if (position.equals(stored)) {
                 return;
             }
             storing = true;
             idle = new CompletableFuture<>();
         }
-        send(offsets, offset);
+        send(client, position);
     }
 
     /** Completes once no store runs or waits. */
@@ -84,41 +96,88 @@ final class SplitOffsetStore {
         return idle;
     }
 
-    private void send(ConsumerOffsetsClient offsets, long offset) {
+    private void send(AsyncIggyTcpClient client, Position position) {
         CompletableFuture<Void> sent;
         try {
-            sent = offsets.storeConsumerOffset(
-                    streamId, topicId, partitionId, externalGroup, BigInteger.valueOf(offset));
+            sent = client.consumerOffsets()
+                    .storeConsumerOffset(
+                            streamId,
+                            topicId,
+                            partitionId,
+                            externalGroup,
+                            BigInteger.valueOf(position.offset()),
+                            position.context());
         } catch (RuntimeException e) {
             sent = CompletableFuture.failedFuture(e);
         }
         sent.whenComplete((ignored, error) -> {
-            if (error != null) {
-                log.warn(
-                        "Failed to store offset {} of split {} as an external offset of consumer group {}: {}",
-                        offset,
-                        splitId,
-                        externalGroup.id(),
-                        error.getMessage());
+            if (error == null) {
+                finish(client, position, true);
+                return;
             }
-            long next;
-            CompletableFuture<Void> drained = null;
-            synchronized (this) {
-                // A failed store is sent again with the next checkpoint.
-                stored = error == null ? offset : NONE;
-                next = queued;
-                queued = NONE;
-                if (next == NONE || next == stored) {
-                    storing = false;
-                    drained = idle;
-                    next = NONE;
-                }
+            log.warn(
+                    "Failed to store offset {} of split {} as an external offset of consumer group {}: {}",
+                    position.offset(),
+                    splitId,
+                    externalGroup.id(),
+                    error.getMessage());
+            Optional<Long> uncertain = uncertainOperation(error);
+            if (uncertain.isEmpty()) {
+                finish(client, position, false);
+                return;
             }
-            if (drained != null) {
-                drained.complete(null);
-            } else {
-                send(offsets, next);
-            }
+            abandon(client, uncertain.get()).whenComplete((released, abandonError) -> finish(client, position, false));
         });
     }
+
+    private void finish(AsyncIggyTcpClient client, Position position, boolean succeeded) {
+        Position next;
+        CompletableFuture<Void> drained = null;
+        synchronized (this) {
+            // A failed store is sent again with the next checkpoint.
+            stored = succeeded ? position : null;
+            next = queued;
+            queued = null;
+            if (next == null || next.equals(stored)) {
+                storing = false;
+                drained = idle;
+                next = null;
+            }
+        }
+        if (drained != null) {
+            drained.complete(null);
+        } else {
+            send(client, next);
+        }
+    }
+
+    private CompletableFuture<Void> abandon(AsyncIggyTcpClient client, long operationId) {
+        CompletableFuture<Void> abandoned;
+        try {
+            abandoned = client.abandonOperation(operationId);
+        } catch (RuntimeException e) {
+            abandoned = CompletableFuture.failedFuture(e);
+        }
+        return abandoned.exceptionally(error -> {
+            log.warn(
+                    "Failed to abandon the uncertain store {} of split {}: {}",
+                    Long.toUnsignedString(operationId),
+                    splitId,
+                    error.getMessage());
+            return null;
+        });
+    }
+
+    private static Optional<Long> uncertainOperation(Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause instanceof IggyOperationException operation
+                        && operation.getErrorCode() == IggyErrorCode.OPERATION_UNCERTAIN
+                ? Optional.of(operation.getOperationId())
+                : Optional.empty();
+    }
+
+    private record Position(long offset, PartitionContext context) {}
 }
