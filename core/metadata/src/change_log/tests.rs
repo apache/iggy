@@ -24,7 +24,7 @@ use crate::stm::consumer_group::{
     CompleteConsumerGroupRevocationRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
 };
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::shadow::{ShadowStream, ShadowTopicRequest};
+use crate::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
 use crate::stm::stream::Streams;
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -67,9 +67,9 @@ use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode, WireId
 use iggy_binary_protocol::{WireName, WireOptions};
 use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
-    HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey, OptionStorage,
-    OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext, StreamEncryptionKey,
-    StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
+    GeoMode, HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey,
+    OptionStorage, OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext,
+    StreamEncryptionKey, StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;

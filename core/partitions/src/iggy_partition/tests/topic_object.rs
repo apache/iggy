@@ -177,6 +177,29 @@ async fn given_a_read_that_did_not_find_a_live_topic_when_the_next_pass_runs_sho
 }
 
 #[compio::test]
+async fn given_an_object_that_does_not_count_the_partition_when_read_should_refuse_messages_until_one_does()
+ {
+    let mut partition = geo_partition();
+    let partition_id = u32::try_from(partition.namespace().partition_id()).unwrap();
+    let counting = |key: TopicKey, partition_count: u32| -> TopicObjectOutcome<TopicRead> {
+        Ok(Ok(TopicRead::Found(TopicObject {
+            partition_count,
+            ..object(key)
+        })))
+    };
+    let (id, key, _scope) = partition.begin_topic_object_check(at(START)).unwrap();
+
+    partition.finish_topic_object_check(id, &counting(key, partition_id), at(START));
+
+    assert!(!admits_a_message(&mut partition).await);
+    let (id, key, _scope) = partition
+        .begin_topic_object_check(at(START + retry()))
+        .unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), at(START + retry()));
+    assert!(admits_a_message(&mut partition).await);
+}
+
+#[compio::test]
 async fn given_a_cancelled_read_when_the_next_pass_runs_should_read_again_at_once() {
     let mut partition = geo_partition();
     let (id, _key, _scope) = partition.begin_topic_object_check(at(START)).unwrap();
