@@ -916,6 +916,40 @@ async fn create_topics_rejects_more_than_the_topic_cap() {
     );
 }
 
+/// A repeated name counts once toward the topic cap, as in the other admin APIs. With a cap of
+/// one, `orders, orders, payments` names two topics, so every entry gets `POLICY_VIOLATION` and
+/// nothing is created, `payments` included.
+#[tokio::test]
+#[serial]
+async fn create_topics_counts_a_repeated_name_once_toward_the_topic_cap() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(1);
+
+    let topics = [
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("payments", 1),
+    ];
+    let results = send_all(&state, &topics, false).await;
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_POLICY_VIOLATION),
+        "{results:?}"
+    );
+
+    let raw = raw_client(&server).await;
+    let streams = raw.get_streams().await.expect("get_streams call");
+    assert!(
+        streams.is_empty(),
+        "an over-cap request must create nothing"
+    );
+}
+
 /// A `CreatePartitions` reads a topic and then adds to it by name, so `CreateTopics` waits for its
 /// lock rather than create a topic under that name in between. Held past the request's 5 s
 /// deadline, the create answers retriable `REQUEST_TIMED_OUT` (7) and creates nothing.

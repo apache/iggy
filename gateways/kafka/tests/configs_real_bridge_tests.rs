@@ -43,7 +43,7 @@ use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig, KafkaTopicSetting
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
     ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    ERROR_POLICY_VIOLATION, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
 };
 use iggy_gateway_kafka::protocol::handlers::{
     alter_configs, describe_configs, incremental_alter_configs,
@@ -425,6 +425,88 @@ async fn alters_to_compact_keep_every_record_and_accept_keys_iggy_ignores() {
         stored(&state, "orders").await[0],
         ("60000".to_string(), SOURCE_TOPIC),
         "with delete, retention applies"
+    );
+}
+
+/// One response budget covers topic and broker results. A frame of half the full answer to 4
+/// topics and 4 broker resources, with documentation and synonyms, keeps the results that fit, in
+/// request order. The rest get `POLICY_VIOLATION` (44), and the response fits the frame.
+#[tokio::test]
+#[serial]
+async fn describe_configs_refuses_the_resources_past_the_frame_size() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let bridge = Arc::new(
+        IggyBridge::connect(server.test_config())
+            .await
+            .expect("bridge connects"),
+    );
+    let state_with_frame = |max_frame_size| {
+        GatewayState::new(
+            Some(Arc::clone(&bridge)),
+            max_frame_size,
+            0,
+            GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+        )
+    };
+    let topics = ["orders", "payments", "refunds", "invoices"];
+    for topic in topics {
+        bridge
+            .ensure_stream_and_topic(topic, 1)
+            .await
+            .expect("create topic");
+    }
+    let this_gateway = DescribeConfigsResource::default()
+        .with_resource_type(BROKER)
+        .with_resource_name(text("1"));
+    let resources: Vec<DescribeConfigsResource> = topics
+        .iter()
+        .flat_map(|topic| [describe_resource(topic, None), this_gateway.clone()])
+        .collect();
+    let request = DescribeConfigsRequest::default()
+        .with_resources(resources.clone())
+        .with_include_synonyms(true)
+        .with_include_documentation(true);
+    let answer = async |state: &GatewayState| {
+        describe_configs::handle(state, DESCRIBE_V4, encode(&request, DESCRIBE_V4))
+            .await
+            .expect_response("DescribeConfigs answers")
+    };
+    let codes = |body| -> Vec<i16> {
+        let described: DescribeConfigsResponse = decode(body, DESCRIBE_V4);
+        described
+            .results
+            .iter()
+            .map(|result| result.error_code)
+            .collect()
+    };
+
+    let full = answer(&state_with_frame(8 * 1024 * 1024)).await;
+    assert_eq!(codes(full.clone()), [ERROR_NONE; 8]);
+    let max_frame_size = full.len() / 2;
+    let body = answer(&state_with_frame(max_frame_size)).await;
+
+    // The response header of v4 takes 5 bytes of the frame.
+    assert!(body.len() + 5 <= max_frame_size, "{} bytes", body.len());
+    let described: DescribeConfigsResponse = decode(body.clone(), DESCRIBE_V4);
+    let names: Vec<&str> = described
+        .results
+        .iter()
+        .map(|result| result.resource_name.as_str())
+        .collect();
+    let asked: Vec<&str> = resources
+        .iter()
+        .map(|resource| resource.resource_name.as_str())
+        .collect();
+    assert_eq!(names, asked);
+    let codes = codes(body);
+    let answered = codes.iter().take_while(|code| **code == ERROR_NONE).count();
+    assert!(answered > 1 && answered < codes.len(), "{codes:?}");
+    assert!(
+        codes[answered..]
+            .iter()
+            .all(|code| *code == ERROR_POLICY_VIOLATION),
+        "{codes:?}"
     );
 }
 

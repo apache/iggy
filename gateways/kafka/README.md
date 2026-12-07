@@ -134,12 +134,12 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
-| `IGGY_KAFKA_MAX_GROUPS` | `1000` | Consumer groups this gateway holds at once. A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable). See [Limits](#limits-4530) |
-| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | `1000` | Members of one group, as Kafka's `group.max.size`. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
-| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | `10000` | Members of all groups together. A member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15) |
-| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | `65536` | Largest subscription (JoinGroup) or assignment (SyncGroup) of one member, in bytes. A larger one gets `INVALID_REQUEST` (42). A large Kafka Streams application can need more |
-| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | `4194304` | Largest member list that the leader of a group gets in its JoinGroup response, in bytes. The list holds the id, instance id and subscription of each member. A member that makes it larger gets `GROUP_MAX_SIZE_REACHED` (81) |
-| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | `100` | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A larger request gets `POLICY_VIOLATION` (44) for each topic and changes nothing |
+| `IGGY_KAFKA_MAX_GROUPS` | `1000` | Consumer groups this gateway holds at once. The cap applies to new groups, so a gateway that takes over groups can hold more. A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable). Give every gateway the same value. See [Limits](#limits-4530) |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | `1000` | Members of one group, as Kafka's `group.max.size`, at most 4096. A new member past the cap gets `GROUP_MAX_SIZE_REACHED` (81). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | `10000` | Members of all groups together. The cap applies to new members, so a gateway that takes over groups can hold more. A new member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | `65536` | Bytes of one member in a JoinGroup, and of each assignment in a SyncGroup. A JoinGroup counts the metadata of every protocol it lists, one for each assignor, with their names, the protocol type and the instance id. A larger one gets `INVALID_REQUEST` (42). A large Kafka Streams application can need more. Give every gateway the same value |
+| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | `4194304` | Largest member list that the leader of a group gets in its JoinGroup response, in bytes. The list holds the id, instance id and subscription of each member. A member that makes it larger gets `GROUP_MAX_SIZE_REACHED` (81). Give every gateway the same value |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | `100` | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A repeated name counts once, except in DeleteTopics. A larger request gets `POLICY_VIOLATION` (44) for each resource and changes nothing. One request also holds at most 4096 array elements, so a request with nested entries reaches fewer topics. See [Limits](#limits-4530). Give every gateway the same value |
 
 ## Metrics and health
 
@@ -1160,26 +1160,82 @@ Kafka accepts. When a limit refuses a request, the gateway log names the variabl
 | Limit | Gateway default | Variable | Kafka |
 | --- | --- | --- | --- |
 | Request frame | 8 MiB | `IGGY_KAFKA_MAX_FRAME_SIZE` | 100 MiB, `socket.request.max.bytes` |
+| Array elements of one request: topics, partitions, replica ids, configuration entries and keys together | 4096 | None | No cap |
 | Consumer groups | 1000 | `IGGY_KAFKA_MAX_GROUPS` | No cap |
-| Members of one group | 1000 | `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | No cap by default, `group.max.size` |
+| Members of one group | 1000 | `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP`, at most 4096 | No cap by default, `group.max.size` |
 | Members of all groups | 10,000 | `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | No cap |
-| Subscription or assignment of one member | 64 KiB | `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | No cap of its own. A classic group is one record of `__consumer_offsets`, so the whole group must fit `message.max.bytes`, about 1 MiB |
+| One member: its JoinGroup, or one assignment | 64 KiB | `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | No cap of its own. A classic group is one record of `__consumer_offsets`, so the whole group must fit `message.max.bytes`, about 1 MiB |
 | Member list that a group leader gets | 4 MiB | `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | The same record limit as above |
 | Topics in one admin request | 100 | `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`, at most 4096 | No cap |
 | Partitions of a new topic, or partitions that one CreatePartitions adds to a topic | 1000 | None. It is the Iggy cap, `TooManyPartitions` | No cap |
 | Group id | 246 bytes | None. The Iggy group `kafka.cg.<group>` holds the offsets, and an Iggy name holds at most 255 bytes | 32,767 bytes, the protocol string limit |
 | Messages of one partition in one Fetch | 1000 | None | Limited by bytes only, `max.partition.fetch.bytes` |
 
-The group caps bound the memory of the groups, because a member stays until its session expires.
-The worst case is members of all groups x 2 x the member cap, about 1.3 GiB at the defaults.
+### Group caps
+
+The group caps are admission limits. The gateway checks them as a group or a member joins, and
+as a group leader sends the assignments. A member stays until its session expires, so the caps
+bound the memory of the groups that the gateway admits.
+
+Each member keeps its subscription and its assignment, at most 2 x the member cap. With the
+coordinator log, the gateway also keeps a copy of each stored generation, so a member takes at
+most 4 x the member cap. At the defaults, 10,000 members take at most about 1.2 GiB without the
+log, and about 2.4 GiB with it.
+
+A gateway that takes over groups from another gateway restores them with all their members. It
+does not check its caps then, so its groups can go past the caps and past this bound. Size
+`IGGY_KAFKA_MAX_GROUPS` and `IGGY_KAFKA_MAX_TOTAL_MEMBERS` for all the groups that one gateway
+can take over. Past these caps, a new group or member gets `COORDINATOR_NOT_AVAILABLE` (15), and
+the client tries again until enough groups leave.
+
+Give every gateway the same caps, and raise a cap on every gateway before clients rely on it. A
+gateway with lower caps that takes over a group refuses its members at the next rebalance. A
+JoinGroup or an assignment over the member cap gets `INVALID_REQUEST` (42), and a member list
+over the roster cap gets `GROUP_MAX_SIZE_REACHED` (81). The Java client stops on both. If a
+restored group is over the caps, the gateway warns.
+
+The member cap counts the metadata of every protocol in one JoinGroup, with the protocol names,
+the protocol type and the instance id. A Java consumer sends its subscription once for each
+assignor in `partition.assignment.strategy`. With the two default assignors, a subscription can
+hold about half the cap. A Kafka Streams application sends one protocol.
 
 When you raise the member cap, also check these limits:
 
 - A request must fit `IGGY_KAFKA_MAX_FRAME_SIZE`. The SyncGroup request of a group leader holds
   the assignments of all members.
-- With the coordinator log, the state of a group is one Iggy message. It must fit
-  `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE`, 64 MiB by default.
+- A group has at most 4096 members. The SyncGroup request of the leader holds one assignment
+  for each member, and one request holds at most 4096 array elements.
+- With the coordinator log, the state of a group is one Iggy message. Its payload must fit
+  `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` less 4 KiB for the send frame and 64 bytes for the message
+  header. Iggy also limits a payload to 64,000,000 bytes. So at the default 64 MiB, a group
+  holds at most 64,000,000 bytes, about 61 MiB, and a larger message size does not raise it. A
+  larger generation gets `UNKNOWN_SERVER_ERROR` (-1), the group rebalances, and the gateway warns.
 - The member list must fit `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES`.
+
+### Admin requests
+
+`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` counts the topics of one request this way:
+
+| API | What the cap counts | Array elements of the request |
+| --- | --- | --- |
+| CreateTopics | Each topic name once. A repeated name gets `INVALID_REQUEST` (42) | Topics, manual assignments, replica ids and configuration entries |
+| CreatePartitions | Each topic name once. A repeated name gets `INVALID_REQUEST` (42) | Topics, manual assignments and broker ids |
+| DeleteTopics | Each name, repeats included | Names |
+| DescribeConfigs | Each topic name once, and each broker resource | Resources and configuration keys |
+| AlterConfigs and IncrementalAlterConfigs | Each topic name once | Resources and configuration entries |
+
+A request over the cap gets `POLICY_VIOLATION` (44) for each resource and changes nothing. A
+repeated name in CreatePartitions keeps its `INVALID_REQUEST` (42).
+
+One request holds at most 4096 array elements, and no variable raises this. The gateway counts
+them before it reads the request, so a request with nested entries reaches fewer topics than the
+cap. For example, an AlterConfigs request with one entry for each topic reaches 2048 topics. A
+request with more elements gets one `INVALID_REQUEST` (42), and the gateway warns.
+
+A DescribeConfigs response holds at most `IGGY_KAFKA_MAX_FRAME_SIZE` bytes. With documentation
+and synonyms, the answer for one topic takes about 6 KB. The gateway answers the resources in
+request order while the response fits. The other resources get `POLICY_VIOLATION`
+(44), and the gateway warns.
 
 Fetch costs more bandwidth and CPU than Kafka does, but it returns the same records. It sends
 one uncompressed batch per partition, where Kafka sends the batches as they are stored. It opens

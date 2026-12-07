@@ -51,7 +51,8 @@ use crate::protocol::handlers::topic_config::{
 };
 use crate::protocol::handlers::{
     another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, respond_or_close, unsupported_version_response,
+    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    unsupported_version_response,
 };
 
 pub const RANGE: ApiVersionRange = ApiVersionRange {
@@ -93,8 +94,7 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode CreateTopics request");
+            log_undecoded_admin_request("CreateTopics", &error);
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreateTopics",
@@ -111,15 +111,13 @@ pub async fn handle(
     let topic_names: Vec<&str> = req.topics.iter().map(|topic| topic.name.as_str()).collect();
     let duplicate_names = find_duplicate_names(topic_names.iter().copied());
 
-    let distinct_bridge_backed: HashSet<&str> = topic_names
-        .iter()
-        .copied()
-        .filter(|name| !duplicate_names.contains(name))
-        .collect();
+    // A repeated name counts once, as in the other admin APIs, so a request over the cap
+    // creates nothing even when the names it repeats are left out.
+    let distinct_topics: HashSet<&str> = topic_names.iter().copied().collect();
     let cap = state.max_topics_per_admin_request;
-    if distinct_bridge_backed.len() > cap {
+    if distinct_topics.len() > cap {
         tracing::warn!(
-            distinct_topics = distinct_bridge_backed.len(),
+            distinct_topics = distinct_topics.len(),
             max = cap,
             "CreateTopics request addresses too many distinct topics; rejecting. \
              IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"

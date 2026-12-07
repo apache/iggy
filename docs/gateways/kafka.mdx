@@ -88,41 +88,16 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `IGGY_KAFKA_BIND_ADDR` | `127.0.0.1:9093` | Single-listener bind address |
-| `IGGY_KAFKA_ADVERTISED_HOST` | Bind IP | Address clients can reach, required for a wildcard bind |
-| `IGGY_KAFKA_ADVERTISED_PORT` | Bind port | Client-facing port |
-| `IGGY_KAFKA_LISTENERS` | Unset | Comma-separated `PROTOCOL://ip:port` listeners |
-| `IGGY_KAFKA_ADVERTISED_LISTENERS` | Listener addresses | Client-facing endpoint for each protocol |
-| `IGGY_KAFKA_MAX_CONNECTIONS` | 1024 | Limit per listener |
-| `IGGY_KAFKA_MAX_FRAME_SIZE` | 8388608 | Request frame cap in bytes |
-| `IGGY_KAFKA_BRIDGE_ENABLED` | `false` | Enable Iggy storage |
-| `IGGY_KAFKA_IGGY_ADDR` | `127.0.0.1:8090` | Initial Iggy endpoint |
-| `IGGY_KAFKA_IGGY_USERNAME` | `iggy` | Bridge account |
-| `IGGY_KAFKA_IGGY_PASSWORD` | Required | Bridge password |
-| `IGGY_KAFKA_IGGY_STREAM` | `kafka` | Default stream |
-| `IGGY_KAFKA_FETCH_SLOTS` | 4 | Concurrent Iggy fetch clients |
-| `IGGY_KAFKA_PRODUCE_SESSIONS` | 256 | Dedicated producer clients. Zero shares one client |
-| `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `false` | Pass producer batch identity to Iggy |
-| `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve a read-only `__consumer_offsets` for Burrow and kminion. Needs a gateway release newer than 0.2.0 |
-
-Do not mix `LISTENERS` with the single-listener advertised host/port or SASL toggle. Use matching `ADVERTISED_LISTENERS`. TLS needs `IGGY_KAFKA_TLS_CERT_FILE` and `IGGY_KAFKA_TLS_KEY_FILE`. The bridge hop uses `IGGY_KAFKA_IGGY_TLS_ENABLED`, `IGGY_KAFKA_IGGY_TLS_DOMAIN` and `IGGY_KAFKA_IGGY_TLS_CA_FILE`.
-
-The [gateway configuration reference](https://github.com/apache/iggy/blob/server-0.10.0/gateways/kafka/README.md) also lists timeouts, TLS reload, client-certificate mapping, authentication capacity and producer session expiry.
-
-## Limits
-
-Some gateway limits are lower than the Kafka values, so the gateway refuses some requests that Kafka accepts. These variables raise them:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
 | `IGGY_KAFKA_MAX_GROUPS` | 1000 | Consumer groups of one gateway |
-| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Members of one group, as Kafka's `group.max.size` |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Members of one group, as Kafka's `group.max.size`, at most 4096 |
 | `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | 10000 | Members of all groups together |
-| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 65536 | Largest subscription or assignment of one member. A large Kafka Streams application can need more |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 65536 | Bytes of one member in a JoinGroup, and of each assignment in a SyncGroup. A JoinGroup counts the metadata of every protocol it lists, one for each assignor, with their names, the protocol type and the instance id. A large Kafka Streams application can need more |
 | `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | 4194304 | Largest member list that a group leader gets in its JoinGroup response |
-| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | 100 | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096 |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | 100 | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A repeated name counts once, except in DeleteTopics. One request also holds at most 4096 array elements, so a request with nested entries reaches fewer topics |
 
 When a limit refuses a request, the gateway log names the variable that raises it. These variables need a gateway release newer than 0.2.0. If one of them is set, gateway 0.2.0 does not start. The [limits reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#limits-4530) compares each limit with the Kafka value.
+
+The group caps apply as a group or a member joins. A gateway that takes over groups from another gateway keeps all their members, also past its caps. So give every gateway the same values, and raise a cap on every gateway before clients rely on it. Otherwise the next rebalance of a group that a gateway took over refuses its members.
 
 ## Run several gateways
 

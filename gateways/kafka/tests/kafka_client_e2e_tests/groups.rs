@@ -591,7 +591,9 @@ fn records_by_partition(output: &[String]) -> BTreeMap<i64, Vec<i64>> {
 
 /// #4530 acceptance: a member whose subscription and assignment carry more user data than the
 /// default member cap, as a large Kafka Streams assignment does, fails to join on the defaults.
-/// It joins and receives its assignment once `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` raises the cap.
+/// With a small subscription it joins, and the cap refuses its assignment in the `SyncGroup` of
+/// the leader. It joins and receives its assignment once `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` raises
+/// the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn given_member_user_data_over_the_default_cap_when_the_cap_is_raised_should_join() {
     let Some(server) = ready_server() else {
@@ -601,8 +603,8 @@ async fn given_member_user_data_over_the_default_cap_when_the_cap_is_raised_shou
         return;
     };
     let probe_dir = probe.path().to_str().expect("probe path is utf-8");
-    let user_data = LARGE_USER_DATA_BYTES.to_string();
-    let join = |gateway: SocketAddr, group: &str| {
+    let assignment = LARGE_USER_DATA_BYTES.to_string();
+    let join = |gateway: SocketAddr, group: &str, subscription_bytes: usize| {
         run_client(
             KAFKA_IMAGE,
             &[
@@ -613,8 +615,8 @@ async fn given_member_user_data_over_the_default_cap_when_the_cap_is_raised_shou
                 &gateway.to_string(),
                 LARGE_ASSIGNMENT_TOPIC,
                 group,
-                &user_data,
-                &user_data,
+                &subscription_bytes.to_string(),
+                &assignment,
             ],
             &[(probe_dir, "/probe")],
         )
@@ -622,17 +624,22 @@ async fn given_member_user_data_over_the_default_cap_when_the_cap_is_raised_shou
     };
 
     let defaults = start_bridged_gateway(&server, &[(LARGE_ASSIGNMENT_TOPIC, 1)]).await;
-    let refused = join(defaults.addr, "e2e-large-defaults");
+    let refused = join(defaults.addr, "e2e-large-defaults", LARGE_USER_DATA_BYTES);
     assert!(
         refused.contains("JOIN_FAILED") && refused.contains("join group"),
         "the default cap must refuse the subscription, got: {refused}"
+    );
+    let refused = join(defaults.addr, "e2e-large-assignment", 0);
+    assert!(
+        refused.contains("JOIN_FAILED") && refused.contains("Unexpected error from SyncGroup"),
+        "the default cap must refuse the assignment, got: {refused}"
     );
     defaults.stop().await;
 
     let mut config = GatewayConfig::default();
     config.group.max_member_blob_bytes = 2 * LARGE_USER_DATA_BYTES;
     let raised = start_bridged_gateway_with(&server, &[], config).await;
-    let joined = join(raised.addr, "e2e-large-raised");
+    let joined = join(raised.addr, "e2e-large-raised", LARGE_USER_DATA_BYTES);
     let expected = format!("JOINED partitions=1 assignment_user_data={LARGE_USER_DATA_BYTES}");
     assert!(
         joined.lines().any(|line| line.trim() == expected),

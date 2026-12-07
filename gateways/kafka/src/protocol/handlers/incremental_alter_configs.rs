@@ -51,8 +51,8 @@ use crate::protocol::handlers::topic_config::{
     name_reason, plan_incremental, topic_cap_and_duplicates, topic_cap_message, write_alter,
 };
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, is_supported_version, respond_or_close,
-    unsupported_version_response,
+    decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, unsupported_version_response,
 };
 
 pub const RANGE: ApiVersionRange = ApiVersionRange {
@@ -89,7 +89,7 @@ pub async fn handle(
     ) {
         Ok(req) => req,
         Err(error) => {
-            tracing::debug!(%error, "Failed to decode IncrementalAlterConfigs request");
+            log_undecoded_admin_request("IncrementalAlterConfigs", &error);
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 API_NAME,

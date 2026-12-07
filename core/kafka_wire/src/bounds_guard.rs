@@ -243,12 +243,13 @@ impl ShapeCursor {
     }
 
     fn charge_elements(&mut self, count: usize) -> Result<()> {
-        self.element_budget = self.element_budget.checked_sub(count).ok_or_else(|| {
-            KafkaWireError::Malformed(format!(
-                "request element budget exceeded: {count} more requested, {} remaining",
-                self.element_budget
-            ))
-        })?;
+        self.element_budget =
+            self.element_budget
+                .checked_sub(count)
+                .ok_or(KafkaWireError::TooManyElements {
+                    requested: count,
+                    remaining: self.element_budget,
+                })?;
         self.charge_response_bytes(count.saturating_mul(RESPONSE_BYTES_PER_ELEMENT))
     }
 
@@ -2754,6 +2755,10 @@ mod tests {
         assert!(validate_produce_shape(9, &within, TEST_MAX_FRAME_SIZE).is_ok());
         let over = produce_v9_with_partitions(cap);
         let error = validate_produce_shape(9, &over, TEST_MAX_FRAME_SIZE).unwrap_err();
+        assert!(
+            matches!(error, KafkaWireError::TooManyElements { .. }),
+            "{error}"
+        );
         assert!(error.to_string().contains("element budget"), "{error}");
     }
 }

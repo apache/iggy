@@ -58,7 +58,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::IggyError;
-use iggy_kafka_wire::codec;
+use iggy_kafka_wire::{KafkaWireError, codec};
 use kafka_protocol::messages::{MetadataRequest, TransactionalId};
 use kafka_protocol::protocol::{Decodable, Encodable};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -66,7 +66,7 @@ use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::BridgeError;
-use crate::error::Result;
+use crate::error::{KafkaProtocolError, Result};
 use crate::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
     API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_CLUSTER,
@@ -78,6 +78,7 @@ use crate::protocol::api::{
     ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome,
     is_supported_version, supported_max_version,
 };
+use crate::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 
 /// Record encodes and decodes of this many bytes or more run off the async worker.
 pub(crate) const CODEC_OFF_WORKER_BYTES: usize = 64 * 1024;
@@ -321,6 +322,28 @@ pub(crate) fn respond_or_close<E: Display>(
             tracing::warn!(%error, "failed to encode {api_name} response; closing connection");
             HandleOutcome::Close
         }
+    }
+}
+
+/// Logs why an admin request did not decode. A request with more array elements than the bounds
+/// guard admits is a warning: a raised `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` lets a real
+/// client send one, and no variable raises the budget of the guard. Anything else stays at debug,
+/// because the client controls it and the operator cannot act on it.
+pub(crate) fn log_undecoded_admin_request(api_name: &str, error: &KafkaProtocolError) {
+    if matches!(
+        error,
+        KafkaProtocolError::Wire(KafkaWireError::TooManyElements { .. })
+    ) {
+        tracing::warn!(
+            %error,
+            max_elements = MAX_REQUEST_ELEMENTS,
+            "{api_name} request holds more array elements than one request can carry, counting \
+             topics, partitions, replicas, configuration entries and keys together; refusing it \
+             with INVALID_REQUEST. No variable raises this limit, so the client must name fewer \
+             topics per request"
+        );
+    } else {
+        tracing::debug!(%error, "Failed to decode {api_name} request");
     }
 }
 

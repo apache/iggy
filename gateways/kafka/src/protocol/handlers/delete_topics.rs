@@ -49,7 +49,8 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_delete_topics_shape;
 use crate::protocol::handlers::{
     another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, respond_or_close, unsupported_version_response,
+    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    unsupported_version_response,
 };
 
 /// This bridge never advertises v6 (the `topics: Vec<DeleteTopicState>`, topic-id-based shape).
@@ -96,8 +97,7 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode DeleteTopics request");
+            log_undecoded_admin_request("DeleteTopics", &error);
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "DeleteTopics",

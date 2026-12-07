@@ -1386,6 +1386,47 @@ async fn given_an_oversized_subscription_when_joining_should_return_invalid_requ
     assert_eq!(response.error, ERROR_INVALID_REQUEST);
 }
 
+/// The member cap applies to each assignment of the leader's `SyncGroup` on its own, whatever the
+/// subscription was. An assignment one byte over the cap gets `INVALID_REQUEST` (42) and leaves
+/// the group waiting for the leader. An assignment at the cap is kept and handed back.
+#[tokio::test(start_paused = true)]
+async fn given_an_assignment_over_the_member_cap_when_syncing_should_return_invalid_request() {
+    const CAP: usize = 64;
+    let state = test_state(GroupCoordinatorConfig {
+        max_member_blob_bytes: CAP,
+        ..immediate_config()
+    });
+    let leader = claim_member_id(&state, b"sub").await;
+    let protocols: &[(&str, &[u8])] = &[("range", b"sub")];
+    let joined = join(&state, JOIN_VERSION, &join_params(&leader, protocols)).await;
+    assert_eq!(joined.error, ERROR_NONE);
+    let sync_with = |assignment: &'static [u8]| {
+        let state = Arc::clone(&state);
+        let leader = leader.clone();
+        async move {
+            sync(
+                &state,
+                SYNC_VERSION,
+                &SyncGroupParams {
+                    group_id: GROUP,
+                    generation_id: joined.generation_id,
+                    member_id: &leader,
+                    assignments: &[(leader.as_str(), assignment)],
+                    ..SyncGroupParams::default()
+                },
+            )
+            .await
+        }
+    };
+
+    let over = sync_with(&[0; CAP + 1]).await;
+    let at_the_cap = sync_with(&[1; CAP]).await;
+
+    assert_eq!(over.error, ERROR_INVALID_REQUEST);
+    assert_eq!(at_the_cap.error, ERROR_NONE);
+    assert_eq!(at_the_cap.assignment.as_ref(), [1; CAP]);
+}
+
 // ── FindCoordinator ─────────────────────────────────────────────────────────
 
 async fn find_coordinator(

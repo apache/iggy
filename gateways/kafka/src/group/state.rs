@@ -558,6 +558,35 @@ impl GroupState {
         overflows
     }
 
+    /// The variables of the caps that this group exceeds as it stands. The member count only
+    /// stops new members, and the member and roster caps stop the next join or sync of a member.
+    fn caps_exceeded(&self, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
+        let mut exceeded = Vec::new();
+        if self.members.len() > config.max_members_per_group {
+            exceeded.push("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP");
+        }
+        let over_member_cap = self.members.values().any(|member| {
+            let joined = join_bytes(
+                &self.protocol_type,
+                &member.protocols,
+                member.group_instance_id.as_ref(),
+            );
+            joined.max(member.assignment.len()) > config.max_member_blob_bytes
+        });
+        if over_member_cap {
+            exceeded.push("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES");
+        }
+        let roster_bytes: usize = self
+            .members
+            .iter()
+            .map(|(member_id, member)| member.roster_bytes(member_id))
+            .sum();
+        if roster_bytes > config.max_group_roster_bytes {
+            exceeded.push("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES");
+        }
+        exceeded
+    }
+
     fn max_rebalance_timeout(&self) -> Duration {
         self.members
             .values()
@@ -1147,6 +1176,10 @@ fn duration_millis(value: Duration) -> u32 {
 
 /// Restores the groups a coordinator log kept. A group already here keeps its own state: its
 /// members joined after the snapshot was stored.
+///
+/// The caps apply when a member joins, so a restored group keeps every member, past the caps
+/// here too. A gateway with lower caps than the one that stored the group warns, since the next
+/// rebalance of the group then refuses its members.
 pub fn restore_groups(
     groups: &mut Groups,
     config: &GroupCoordinatorConfig,
@@ -1159,9 +1192,52 @@ pub fn restore_groups(
             continue;
         }
         if let Some(group) = GroupState::restore(snapshot, now, config.max_rebalance_timeout) {
+            let exceeded = group.caps_exceeded(config);
+            if !exceeded.is_empty() {
+                tracing::warn!(
+                    group_id = group_id.as_str(),
+                    members = group.members.len(),
+                    caps = ?exceeded,
+                    "a group restored from the coordinator log is over the caps of this gateway, \
+                     so its next rebalance refuses its members. Give every gateway the same caps"
+                );
+            }
             groups.insert(group_id, group);
         }
     }
+    let exceeded = capacity_exceeded(groups, config);
+    if !exceeded.is_empty() {
+        tracing::warn!(
+            groups = groups.len(),
+            max_groups = config.max_groups,
+            members = total_members(groups),
+            max_total_members = config.max_total_members,
+            caps = ?exceeded,
+            "the groups restored from the coordinator log take this gateway over its group or \
+             member cap, so new groups and members get COORDINATOR_NOT_AVAILABLE until enough \
+             leave. Size these caps for every group this gateway can take over"
+        );
+    }
+}
+
+/// The variables of the caps that all groups together exceed.
+fn capacity_exceeded(groups: &Groups, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
+    let mut exceeded = Vec::new();
+    if groups.len() > config.max_groups {
+        exceeded.push("IGGY_KAFKA_MAX_GROUPS");
+    }
+    if total_members(groups) > config.max_total_members {
+        exceeded.push("IGGY_KAFKA_MAX_TOTAL_MEMBERS");
+    }
+    exceeded
+}
+
+/// The members of all groups, with the ids handed out and not yet joined.
+fn total_members(groups: &Groups) -> usize {
+    groups
+        .values()
+        .map(|group| group.members.len() + group.pending.len())
+        .sum()
 }
 
 /// Ticks every group and drops the ones that emptied.
@@ -1256,31 +1332,42 @@ fn join_request_error(config: &GroupCoordinatorConfig, request: &JoinRequest) ->
     if request.protocols.len() > MAX_PROTOCOLS_PER_MEMBER || legacy_strings_too_long(request) {
         return Some(ERROR_INVALID_REQUEST);
     }
-    // Names count too: they are retained alongside the metadata, and a request can carry many
-    // long ones while declaring almost no metadata at all. `protocol_type` is retained on the
-    // group itself and echoed for every listed group, so it counts the same way.
-    let retained_bytes: usize = request.protocol_type.len()
-        + request
-            .protocols
-            .iter()
-            .map(|(name, metadata)| name.len() + metadata.len())
-            .sum::<usize>()
-        + request
-            .group_instance_id
-            .as_ref()
-            .map_or(0, |id| id.as_str().len());
+    let retained_bytes = join_bytes(
+        &request.protocol_type,
+        &request.protocols,
+        request.group_instance_id.as_ref(),
+    );
     if retained_bytes > config.max_member_blob_bytes {
         // Java answers this code with "See the broker logs", so the log names the cap.
         tracing::warn!(
             group_id = request.group_id.as_str(),
             bytes = retained_bytes,
             max_member_blob_bytes = config.max_member_blob_bytes,
-            "a member's subscription is over the member cap; rejecting JoinGroup. \
-             IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
+            protocols = request.protocols.len(),
+            "a JoinGroup is over the member cap, which counts the metadata of every protocol it \
+             lists (one per assignor), their names, the protocol type and the instance id; \
+             rejecting it. IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
         );
         return Some(ERROR_INVALID_REQUEST);
     }
     None
+}
+
+/// What the member cap counts of one `JoinGroup`: the metadata of every protocol it lists, one per
+/// assignor of a Java consumer. Names count too: they are retained alongside the metadata, and a
+/// request can carry many long ones while declaring almost no metadata at all. `protocol_type`
+/// is retained on the group itself and echoed for every listed group, so it counts the same way.
+fn join_bytes(
+    protocol_type: &StrBytes,
+    protocols: &[(StrBytes, Bytes)],
+    group_instance_id: Option<&StrBytes>,
+) -> usize {
+    protocol_type.len()
+        + protocols
+            .iter()
+            .map(|(name, metadata)| name.len() + metadata.len())
+            .sum::<usize>()
+        + group_instance_id.map_or(0, |id| id.len())
 }
 
 /// A client-supplied `member_id`, `group_instance_id`, and each protocol `name` are echoed as
@@ -1477,12 +1564,6 @@ fn join_new_member(
             groups.remove(&request.group_id);
         }
         Step::Respond(JoinResult::error(error, request.member_id.clone()))
-    };
-    let total_members = |groups: &Groups| {
-        groups
-            .values()
-            .map(|group| group.members.len() + group.pending.len())
-            .sum::<usize>()
     };
     if total_members(groups) >= config.max_total_members {
         reclaim_expired(groups, now, &request.group_id);

@@ -39,9 +39,10 @@ use iggy_gateway_kafka::auth::AuthenticatedPrincipal;
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
-    ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION, ERROR_TOPIC_AUTHORIZATION_FAILED, GatewayState,
-    is_supported_version, supported_api_ranges,
+    ERROR_INVALID_REQUEST, ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, GatewayState, is_supported_version, supported_api_ranges,
 };
+use iggy_gateway_kafka::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 use iggy_gateway_kafka::protocol::handlers::{
     alter_configs, describe_configs, incremental_alter_configs,
 };
@@ -349,4 +350,56 @@ async fn alter_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
             .iter()
             .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
     );
+}
+
+/// One request holds at most `MAX_REQUEST_ELEMENTS` array elements, counted before any cap.
+/// `AlterConfigs` counts each resource and each of its configuration entries, so with one entry per
+/// topic it reaches 2048 topics under the largest topic cap. One more topic gets one
+/// `INVALID_REQUEST` (42) for the whole request.
+#[tokio::test]
+async fn alter_configs_with_one_entry_per_topic_reaches_half_the_element_budget() {
+    let request = |topics: usize| {
+        let resources = (0..topics)
+            .map(|i| {
+                AlterConfigsResource::default()
+                    .with_resource_type(2)
+                    .with_resource_name(StrBytes::from(format!("topic-{i}")))
+                    .with_configs(vec![
+                        AlterableConfig::default()
+                            .with_name(StrBytes::from_static_str("retention.ms"))
+                            .with_value(Some(StrBytes::from_static_str("1000"))),
+                    ])
+            })
+            .collect();
+        AlterConfigsRequest::default()
+            .with_resources(resources)
+            .with_validate_only(false)
+    };
+    let state = state_without_bridge().with_max_topics_per_admin_request(MAX_REQUEST_ELEMENTS);
+    let alter = async |topics: usize| -> AlterConfigsResponse {
+        let outcome = alter_configs::handle(
+            &state,
+            None,
+            ALTER_VERSION,
+            encode(&request(topics), ALTER_VERSION),
+        )
+        .await;
+        decode(
+            outcome.expect_response("AlterConfigs answers"),
+            ALTER_VERSION,
+        )
+    };
+
+    let reached = alter(MAX_REQUEST_ELEMENTS / 2).await;
+    assert_eq!(reached.responses.len(), MAX_REQUEST_ELEMENTS / 2);
+    assert!(
+        reached
+            .responses
+            .iter()
+            .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
+    );
+
+    let refused = alter(MAX_REQUEST_ELEMENTS / 2 + 1).await;
+    assert_eq!(refused.responses.len(), 1);
+    assert_eq!(refused.responses[0].error_code, ERROR_INVALID_REQUEST);
 }

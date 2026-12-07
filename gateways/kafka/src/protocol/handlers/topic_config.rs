@@ -247,26 +247,17 @@ pub fn find_duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Has
     duplicates
 }
 
-/// A resource `DescribeConfigs` or `AlterConfigs` can filter down to the ones naming a topic,
-/// and check for the cap and for a duplicate name. The two APIs' generated request resource
-/// types have no shared trait of their own, so this is the smallest common surface letting
-/// [`topic_cap_and_duplicates`] serve both without either handler re-walking its resource list.
+/// A resource `AlterConfigs` or `IncrementalAlterConfigs` can filter down to the ones naming a
+/// topic, and check for the cap and for a duplicate name. The two APIs' generated request
+/// resource types have no shared trait of their own, so this is the smallest common surface
+/// letting [`topic_cap_and_duplicates`] serve both without either handler re-walking its
+/// resource list.
 pub trait TopicResource {
     fn kafka_resource_type(&self) -> i8;
     fn kafka_resource_name(&self) -> &str;
 }
 
 impl TopicResource for AlterConfigsResource {
-    fn kafka_resource_type(&self) -> i8 {
-        self.resource_type
-    }
-
-    fn kafka_resource_name(&self) -> &str {
-        self.resource_name.as_str()
-    }
-}
-
-impl TopicResource for DescribeConfigsResource {
     fn kafka_resource_type(&self) -> i8 {
         self.resource_type
     }
@@ -286,7 +277,7 @@ impl TopicResource for IncrementalAlterConfigsResource {
     }
 }
 
-/// The cap/duplicate verdict shared by `DescribeConfigs` and `AlterConfigs`: both filter
+/// The cap/duplicate verdict shared by `AlterConfigs` and `IncrementalAlterConfigs`: both filter
 /// resources down to [`RESOURCE_TYPE_TOPIC`] before deciding whether the request names more than
 /// `cap` distinct topics or repeats a name, and the business decision is identical even though
 /// the two APIs render it into different response types.
@@ -306,25 +297,53 @@ pub fn topic_cap_and_duplicates<R: TopicResource>(
     )
 }
 
-/// Whether a `DescribeConfigs` request asks for more than `cap` answers: one for each distinct
-/// topic, and one for each BROKER resource. The gateway builds each broker answer itself, so a
-/// repeated BROKER resource counts each time, and a request of only BROKER resources cannot grow
-/// the response without bound.
-#[must_use]
-pub fn exceeds_describe_cap(resources: &[DescribeConfigsResource], cap: usize) -> bool {
-    let topics: HashSet<&str> = resources
-        .iter()
-        .filter(|resource| resource.resource_type == RESOURCE_TYPE_TOPIC)
-        .map(|resource| resource.resource_name.as_str())
-        .collect();
-    let brokers = resources
-        .iter()
-        .filter(|resource| resource.resource_type == RESOURCE_TYPE_BROKER)
-        .count();
-    topics.len().saturating_add(brokers) > cap
+/// The resources of one `DescribeConfigs` request, counted in one pass: its distinct topics, the
+/// topic names it repeats, and its BROKER resources.
+#[derive(Debug)]
+pub struct DescribedResources<'a> {
+    pub distinct_topics: usize,
+    pub duplicate_names: HashSet<&'a str>,
+    pub brokers: usize,
 }
 
-/// Client-facing text for a `DescribeConfigs` request over [`exceeds_describe_cap`].
+impl DescribedResources<'_> {
+    /// The answers that the topic cap counts: one for each distinct topic, and one for each
+    /// BROKER resource. The gateway builds each broker answer itself, so a repeated BROKER
+    /// resource counts each time, and a request of only BROKER resources cannot grow the response
+    /// without bound.
+    #[must_use]
+    pub const fn answers(&self) -> usize {
+        self.distinct_topics.saturating_add(self.brokers)
+    }
+}
+
+impl<'a> From<&'a [DescribeConfigsResource]> for DescribedResources<'a> {
+    fn from(resources: &'a [DescribeConfigsResource]) -> Self {
+        let mut topics = HashSet::new();
+        let mut duplicate_names = HashSet::new();
+        let mut brokers = 0_usize;
+        for resource in resources {
+            match resource.resource_type {
+                RESOURCE_TYPE_TOPIC => {
+                    let name = resource.resource_name.as_str();
+                    if !topics.insert(name) {
+                        duplicate_names.insert(name);
+                    }
+                }
+                RESOURCE_TYPE_BROKER => brokers += 1,
+                _ => {}
+            }
+        }
+        Self {
+            distinct_topics: topics.len(),
+            duplicate_names,
+            brokers,
+        }
+    }
+}
+
+/// Client-facing text for a `DescribeConfigs` request whose [`DescribedResources::answers`]
+/// exceed the cap.
 #[must_use]
 pub fn describe_cap_message(cap: usize) -> String {
     format!(
@@ -2098,26 +2117,32 @@ mod tests {
         let brokers: Vec<DescribeConfigsResource> = (0..=cap)
             .map(|_| resource(RESOURCE_TYPE_BROKER, "1".to_string()))
             .collect();
-        assert!(
-            exceeds_describe_cap(&brokers, cap),
+        assert_eq!(
+            DescribedResources::from(brokers.as_slice()).answers(),
+            cap + 1,
             "a repeated broker counts each time"
-        );
-        assert!(!exceeds_describe_cap(&brokers[1..], cap));
-        assert!(
-            !exceeds_describe_cap(&brokers, cap + 1),
-            "a raised cap admits one more"
         );
         let topics: Vec<DescribeConfigsResource> = (0..cap)
             .map(|topic| resource(RESOURCE_TYPE_TOPIC, format!("topic-{topic}")))
             .chain([resource(RESOURCE_TYPE_TOPIC, "topic-0".to_string())])
             .collect();
-        assert!(
-            !exceeds_describe_cap(&topics, cap),
-            "a repeated topic counts once"
-        );
+        let described = DescribedResources::from(topics.as_slice());
+        assert_eq!(described.answers(), cap, "a repeated topic counts once");
+        assert_eq!(described.duplicate_names, HashSet::from(["topic-0"]));
+
         let mut mixed = topics;
         mixed.push(resource(RESOURCE_TYPE_BROKER, "1".to_string()));
-        assert!(exceeds_describe_cap(&mixed, cap));
+        mixed.push(resource(7, "a-group".to_string()));
+        let described = DescribedResources::from(mixed.as_slice());
+        assert_eq!(
+            (
+                described.distinct_topics,
+                described.brokers,
+                described.answers()
+            ),
+            (cap, 1, cap + 1),
+            "another resource type counts toward nothing"
+        );
     }
 
     fn no_replan(_: &TopicConfigSnapshot) -> Result<TopicConfigUpdate, ConfigFault> {

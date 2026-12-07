@@ -472,15 +472,23 @@ variable after its name, and `initial_rebalance_delay` from
 | `min_session_timeout` / `max_session_timeout` | 6s / 30min | Kafka's `group.min/max.session.timeout.ms`; outside the range is `INVALID_SESSION_TIMEOUT` (26) |
 | `initial_rebalance_delay` | 3s | Kafka's `group.initial.rebalance.delay.ms`; a new group waits this out so consumers starting together land in one generation. `IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` sets it in milliseconds, `0` included |
 | `max_groups`, `IGGY_KAFKA_MAX_GROUPS` | 1000 | A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable) |
-| `max_members_per_group`, `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Kafka's `group.max.size`. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
+| `max_members_per_group`, `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Kafka's `group.max.size`, at most 4096, because the SyncGroup of the leader holds one assignment per member. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
 | `max_total_members`, `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | 10000 | Members of all groups, counted before a member id is minted. A member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15) |
-| `max_member_blob_bytes`, `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 64 KiB | The protocol metadata of one JoinGroup, and one SyncGroup assignment. A larger one gets `INVALID_REQUEST` (42) |
+| `max_member_blob_bytes`, `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 64 KiB | One JoinGroup: the metadata of every protocol it lists, the protocol names, the protocol type and the instance id. Also each assignment of a SyncGroup. A larger one gets `INVALID_REQUEST` (42) |
 | `max_group_roster_bytes`, `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | 4 MiB | The member ids, instance ids and largest protocol metadata of one group, which bound the JoinGroup response of the leader. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
 
 The frame-level bounds guard (`core/kafka_wire/src/bounds_guard.rs`) bounds one request. These bound what
 is *retained*: a member's subscription and assignment outlive the connection that sent them, up to
-`max_session_timeout`. Worst case at the defaults is roughly 1.3 GiB of opaque bytes. The worst
-case is `max_total_members` x 2 x `max_member_blob_bytes`, so a higher cap raises it.
+`max_session_timeout`. A member keeps at most 2 x `max_member_blob_bytes`, and with the
+coordinator log the stored generation adds a copy, so 4 x. At the defaults the worst case is
+about 1.2 GiB of opaque bytes without the log, and about 2.4 GiB with it.
+
+The caps are admission limits: the coordinator checks them as a group or a member joins and as
+the leader syncs. `restore_groups` restores the groups of a coordinator log with every member.
+So a gateway that takes over groups can go past its caps and past this bound. It warns for each
+restored group over a cap. If the groups take it past `max_groups` or `max_total_members`, it
+also warns. The next rebalance of a group over a cap refuses its members, so every
+gateway needs the same caps.
 
 A group id is capped at 246 bytes. Kafka checks only that a group id is not empty, so the
 protocol string limit of 32,767 bytes applies there. The Iggy offset key is `kafka.cg.<group>`,

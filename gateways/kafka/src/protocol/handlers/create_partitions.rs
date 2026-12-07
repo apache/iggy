@@ -114,7 +114,8 @@ use crate::protocol::handlers::topic_config::{
 };
 use crate::protocol::handlers::{
     MAX_REQUEST_TIMEOUT, another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, respond_or_close, unsupported_version_response,
+    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    unsupported_version_response,
 };
 
 /// Every version Kafka itself serves. v0 and v1 are the legacy wire shape, v2 and v3 flexible.
@@ -201,8 +202,7 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode CreatePartitions request");
+            log_undecoded_admin_request("CreatePartitions", &error);
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreatePartitions",

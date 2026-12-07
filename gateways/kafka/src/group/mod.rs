@@ -104,10 +104,15 @@ const DEFAULT_DELETION_HOLD: Duration = Duration::from_secs(25);
 /// guard bounds the total.
 ///
 /// Worst-case retained opaque bytes is `max_total_members * 2 * max_member_blob_bytes` (one
-/// subscription plus one assignment per member): ~1.3 GiB at the defaults below.
+/// subscription plus one assignment per member): about 1.2 GiB at the defaults below. The
+/// coordinator log keeps a second copy of each stored generation, so with it the worst case
+/// doubles. The caps apply as a member joins or syncs, so groups that a gateway restores from the
+/// log can exceed them.
 ///
 /// The gateway binary sets each cap from the variable of the same name: `IGGY_KAFKA_MAX_GROUPS`
-/// sets `max_groups`, and so on.
+/// sets `max_groups`, and so on. `GatewayConfig::check_limits` refuses a cap of 0, and a
+/// `max_members_per_group` above the most array elements one request carries, since the
+/// `SyncGroup` of a leader holds one assignment per member.
 #[derive(Debug, Clone)]
 pub struct GroupCoordinatorConfig {
     pub min_session_timeout: Duration,
@@ -125,8 +130,9 @@ pub struct GroupCoordinatorConfig {
     pub max_members_per_group: usize,
     /// Cap across every group, checked before a new member id is handed out.
     pub max_total_members: usize,
-    /// Cap on the opaque bytes retained per member: the sum of one `JoinGroup`'s
-    /// `protocols[].metadata`, and the size of one `SyncGroup` assignment blob.
+    /// Cap on the opaque bytes retained per member: one `JoinGroup`'s `protocols[].metadata` and
+    /// protocol names, its `protocol_type` and instance id, and the size of one `SyncGroup`
+    /// assignment blob.
     pub max_member_blob_bytes: usize,
     /// Cap on the roster one group's leader is sent in its `JoinGroup` response: every member's
     /// id, instance id and subscription metadata. `max_members_per_group * max_member_blob_bytes`

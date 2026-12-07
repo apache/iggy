@@ -60,7 +60,7 @@ use crate::protocol::api::{
     respond_describe_acls_error, sasl_authenticate_outcome, sasl_handshake_outcome,
 };
 use crate::protocol::auto_topic_creation::{self, AutoTopicCreationConfig};
-use crate::protocol::bounds_guard::MAX_SASL_AUTH_BYTES;
+use crate::protocol::bounds_guard::{MAX_REQUEST_ELEMENTS, MAX_SASL_AUTH_BYTES};
 use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::header::{request_header_version, response_header_version};
@@ -277,6 +277,65 @@ impl GatewayConfig {
                 .listeners
                 .iter()
                 .any(|listener| listener.protocol.authenticates_by_certificate())
+    }
+
+    /// Refuses a consumer group cap or an admin topic cap that serves no client. A cap of 0
+    /// refuses every group, member or admin request. The bounds guard refuses a request with more
+    /// than [`MAX_REQUEST_ELEMENTS`] array elements before any cap applies, so a member or topic
+    /// cap above that number promises groups and requests that the guard refuses. `main.rs` and
+    /// [`KafkaGateway::run`] both check the configuration here.
+    ///
+    /// # Errors
+    ///
+    /// [`KafkaProtocolError::InvalidConfig`] that names the variable of the first cap out of
+    /// range.
+    pub fn check_limits(&self) -> Result<()> {
+        let caps = [
+            ("IGGY_KAFKA_MAX_GROUPS", self.group.max_groups),
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+            ),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", self.group.max_total_members),
+            (
+                "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+                self.group.max_member_blob_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+                self.group.max_group_roster_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+            ),
+        ];
+        if let Some((variable, _)) = caps.iter().find(|(_, cap)| *cap == 0) {
+            return Err(KafkaProtocolError::InvalidConfig(format!(
+                "{variable} must be greater than 0"
+            )));
+        }
+        let element_bound = [
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+                "the SyncGroup request of a group leader holds one assignment per member",
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+                "an admin request holds at least one array element per topic",
+            ),
+        ];
+        for (variable, cap, why) in element_bound {
+            if cap > MAX_REQUEST_ELEMENTS {
+                return Err(KafkaProtocolError::InvalidConfig(format!(
+                    "{variable} {cap} exceeds {MAX_REQUEST_ELEMENTS}, the most array elements \
+                     that one request can carry, and {why}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -514,6 +573,7 @@ impl KafkaGateway {
         listeners: Vec<BoundListener>,
         mut shutdown: broadcast::Receiver<()>,
     ) -> Result<()> {
+        self.config.check_limits()?;
         self.check_sasl_wiring(&listeners)?;
         let tls = self.check_tls_wiring(&listeners)?;
         if listeners.is_empty() {
@@ -2395,9 +2455,13 @@ mod tests {
         );
     }
 
+    use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
+    use kafka_protocol::messages::{GroupId, SyncGroupRequest};
+    use kafka_protocol::protocol::{Encodable, StrBytes};
     use serial_test::serial;
 
     use super::*;
+    use crate::protocol::bounds_guard::validate_sync_group_shape;
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2815,5 +2879,111 @@ mod tests {
     fn init_tracing_is_idempotent() {
         let _first_guard = init_tracing();
         let _second_guard = init_tracing();
+    }
+
+    #[test]
+    fn given_a_cap_of_zero_should_refuse_the_config_and_name_the_variable() {
+        type ZeroCap = fn(&mut GatewayConfig);
+        let zeroed: [(&str, ZeroCap); 6] = [
+            ("IGGY_KAFKA_MAX_GROUPS", |config| {
+                config.group.max_groups = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", |config| {
+                config.group.max_members_per_group = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", |config| {
+                config.group.max_total_members = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", |config| {
+                config.group.max_member_blob_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", |config| {
+                config.group.max_group_roster_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", |config| {
+                config.max_topics_per_admin_request = 0;
+            }),
+        ];
+        GatewayConfig::default()
+            .check_limits()
+            .expect("the defaults are in range");
+        for (variable, zero) in zeroed {
+            let mut config = GatewayConfig::default();
+            zero(&mut config);
+            let error = config.check_limits().expect_err("0 is refused").to_string();
+            assert!(error.contains(variable), "{error}");
+        }
+    }
+
+    /// The largest member cap is the most assignments that the `SyncGroup` of a group leader
+    /// carries past the bounds guard, one for each member.
+    #[test]
+    fn given_the_largest_member_cap_should_pass_the_sync_group_of_a_full_group() {
+        let sync_group = |members: usize| {
+            let assignments = (0..members)
+                .map(|member| {
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(StrBytes::from(format!("member-{member}")))
+                        .with_assignment(Bytes::from_static(b"assignment"))
+                })
+                .collect();
+            let request = SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("group")))
+                .with_generation_id(1)
+                .with_member_id(StrBytes::from_static_str("member-0"))
+                .with_assignments(assignments);
+            let mut body = BytesMut::new();
+            request.encode(&mut body, 5).expect("the request encodes");
+            body.freeze()
+        };
+        let with_members = |max_members_per_group| GatewayConfig {
+            group: GroupCoordinatorConfig {
+                max_members_per_group,
+                ..GroupCoordinatorConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let largest = with_members(MAX_REQUEST_ELEMENTS);
+        largest.check_limits().expect("the largest cap is accepted");
+        validate_sync_group_shape(5, &sync_group(MAX_REQUEST_ELEMENTS), largest.max_frame_size)
+            .expect("the guard passes one assignment for each member of a full group");
+
+        let error = with_members(MAX_REQUEST_ELEMENTS + 1)
+            .check_limits()
+            .expect_err("one more member is refused")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP"),
+            "{error}"
+        );
+        assert!(
+            validate_sync_group_shape(
+                5,
+                &sync_group(MAX_REQUEST_ELEMENTS + 1),
+                largest.max_frame_size
+            )
+            .is_err(),
+            "the guard refuses one more assignment"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_topic_cap_of_zero_the_gateway_should_refuse_to_start() {
+        let config = GatewayConfig {
+            max_topics_per_admin_request: 0,
+            ..GatewayConfig::default()
+        };
+        let (listener, _) = ephemeral_plaintext().await;
+        let (_shutdown, receiver) = broadcast::channel(1);
+        let run = KafkaGateway::new(config).run(vec![listener], receiver);
+        let error = timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the gateway refuses at startup instead of serving")
+            .expect_err("the gateway refuses a cap that refuses every admin request")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST"),
+            "{error}"
+        );
     }
 }

@@ -476,12 +476,32 @@ impl PartitionLog {
             };
             let payload = match record.encode() {
                 Ok(payload) if payload.len() <= max_record => payload,
+                Ok(payload) if matches!(record.body, Body::Group { .. }) => {
+                    // The leader of the next generation sends assignments of the same size, so
+                    // the group rebalances until a variable changes.
+                    warn!(
+                        partition = self.partition,
+                        bytes = payload.len(),
+                        max_record_bytes = max_record,
+                        payload_limit = MAX_PAYLOAD_SIZE,
+                        group = record.body.group_id().unwrap_or_default(),
+                        "a consumer group does not fit one coordinator log record; refusing its \
+                         generation. The record holds the subscription and assignment of every \
+                         member: lower IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES or \
+                         IGGY_KAFKA_MAX_FRAME_SIZE, which bound them, or raise \
+                         IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE with Iggy's message size, up to Iggy's \
+                         payload limit"
+                    );
+                    return Err(ERROR_UNKNOWN_SERVER_ERROR);
+                }
                 Ok(payload) => {
                     warn!(
                         partition = self.partition,
                         bytes = payload.len(),
+                        max_record_bytes = max_record,
                         group = record.body.group_id().unwrap_or_default(),
-                        "a coordinator log record is over Iggy's message size; refusing it"
+                        "a coordinator log record is over Iggy's message size; refusing it. \
+                         IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE sets the message size"
                     );
                     return Err(ERROR_UNKNOWN_SERVER_ERROR);
                 }

@@ -308,8 +308,9 @@ pub struct GatewayState {
     pub bridge: Option<Arc<IggyBridge>>,
     pub max_frame_size: usize,
     /// Topics one `CreateTopics`, `CreatePartitions`, `DeleteTopics`, `DescribeConfigs`,
-    /// `AlterConfigs` or `IncrementalAlterConfigs` request can name. A larger request answers
-    /// `POLICY_VIOLATION` (44) for every topic and changes nothing.
+    /// `AlterConfigs` or `IncrementalAlterConfigs` request can name. A repeated name counts once,
+    /// except in `DeleteTopics`, and `DescribeConfigs` also counts each broker resource. A larger
+    /// request answers `POLICY_VIOLATION` (44) for every resource and changes nothing.
     pub max_topics_per_admin_request: usize,
     /// Shared across every connection this gateway serves: a producer id has to be unique for
     /// the process, not for the connection that asked for it.
@@ -514,6 +515,8 @@ impl GatewayState {
     }
 
     /// Lets one admin request name up to `max_topics` topics, in place of the default 100.
+    /// `GatewayConfig::check_limits` keeps the value of a gateway from 1 to
+    /// `MAX_REQUEST_ELEMENTS`.
     #[must_use]
     pub const fn with_max_topics_per_admin_request(mut self, max_topics: usize) -> Self {
         self.max_topics_per_admin_request = max_topics;

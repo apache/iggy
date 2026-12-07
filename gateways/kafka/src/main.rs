@@ -38,7 +38,6 @@ use iggy_gateway_kafka::listener::{
 };
 use iggy_gateway_kafka::observability::{HealthCheck, HttpEndpoint, Observability, check};
 use iggy_gateway_kafka::protocol::auto_topic_creation::AutoTopicCreationConfig;
-use iggy_gateway_kafka::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 use iggy_gateway_kafka::server::{bind_listeners, init_tracing};
 use iggy_gateway_kafka::tls::{ClientAuth, TlsConfig};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
@@ -526,7 +525,7 @@ fn load_offsets_retention(raw: &str, log: CoordinatorLog) -> Result<Duration, St
 }
 
 /// The consumer group caps and the topics one admin request can name, from the `IGGY_KAFKA_MAX_*`
-/// variables. A cap of 0 refuses every group or every admin request, so it is refused here.
+/// variables, in the range that [`GatewayConfig::check_limits`] accepts.
 fn load_limits(config: &mut GatewayConfig) -> Result<(), String> {
     for (key, cap) in [
         ("IGGY_KAFKA_MAX_GROUPS", &mut config.group.max_groups),
@@ -555,16 +554,7 @@ fn load_limits(config: &mut GatewayConfig) -> Result<(), String> {
             *cap = parse_positive(key, &raw)?;
         }
     }
-    // The bounds guard refuses a request with more array elements before it decodes it, so no
-    // request reaches a higher cap.
-    if config.max_topics_per_admin_request > MAX_REQUEST_ELEMENTS {
-        return Err(format!(
-            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST {} exceeds {MAX_REQUEST_ELEMENTS}, the most \
-             array elements that one request can carry",
-            config.max_topics_per_admin_request
-        ));
-    }
-    Ok(())
+    config.check_limits().map_err(|error| error.to_string())
 }
 
 /// This gateway's node id and the list of every gateway, from `IGGY_KAFKA_NODE_ID` and
@@ -1309,12 +1299,17 @@ mod tests {
             }
         }
 
-        let error = load_with(&[("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", "4097")])
-            .expect_err("the bounds guard refuses a request with more array elements");
-        assert!(
-            error.contains("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST") && error.contains("4096"),
-            "{error}"
-        );
+        // The bounds guard refuses a request with more than 4096 array elements, and the SyncGroup
+        // of a group leader holds one assignment per member.
+        for var in [
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+        ] {
+            let at_bound = load_with(&[(var, "4096")]).expect("the largest cap loads");
+            assert!(caps(&at_bound).contains(&4096), "{var}");
+            let error = load_with(&[(var, "4097")]).expect_err("one more is refused");
+            assert!(error.contains(var) && error.contains("4096"), "{error}");
+        }
     }
 
     /// `#[serial]` for the same reason as the test above: it mutates process-wide env state.

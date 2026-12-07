@@ -31,7 +31,7 @@ use kafka_protocol::messages::describe_configs_response::{
     DescribeConfigsResourceResult, DescribeConfigsResponse, DescribeConfigsResult,
     DescribeConfigsSynonym,
 };
-use kafka_protocol::protocol::StrBytes;
+use kafka_protocol::protocol::{Encodable, StrBytes};
 use tokio::time::Instant;
 
 use crate::bridge::topic_map::validate_kafka_topic_name;
@@ -47,12 +47,12 @@ use crate::protocol::handlers::topic_config::keys::{
     BrokerContext, ConfigContext, ConfigEntry, broker_entries, topic_entries,
 };
 use crate::protocol::handlers::topic_config::{
-    RESOURCE_TYPE_BROKER, RESOURCE_TYPE_TOPIC, bridge_failure, describe_cap_message,
-    exceeds_describe_cap, name_reason, topic_cap_and_duplicates,
+    DescribedResources, RESOURCE_TYPE_BROKER, RESOURCE_TYPE_TOPIC, bridge_failure,
+    describe_cap_message, name_reason,
 };
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, is_supported_version, respond_or_close,
-    unsupported_version_response,
+    decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, unsupported_version_response,
 };
 
 pub const RANGE: ApiVersionRange = ApiVersionRange {
@@ -75,7 +75,7 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     }) {
         Ok(req) => req,
         Err(error) => {
-            tracing::debug!(%error, "Failed to decode DescribeConfigs request");
+            log_undecoded_admin_request("DescribeConfigs", &error);
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "DescribeConfigs",
@@ -87,10 +87,11 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     // request-shape policy, not a controller-availability one, and a check that only runs once
     // the bridge is up is never exercised by a serverless/stub test.
     let cap = state.max_topics_per_admin_request;
-    let (_, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
-    if exceeds_describe_cap(&req.resources, cap) {
+    let described = DescribedResources::from(req.resources.as_slice());
+    if described.answers() > cap {
         let message = StrBytes::from(describe_cap_message(cap));
         tracing::warn!(
+            answers = described.answers(),
             max = cap,
             "DescribeConfigs request asks for too many resources; rejecting. \
              IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
@@ -131,7 +132,16 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
         config: ConfigContext::of(bridge, state.max_frame_size),
     };
     let deadline = Instant::now() + REQUEST_DEADLINE;
-    let results = describe_all(bridge, &broker, &req, &duplicate_names, deadline).await;
+    let budget = ResponseBudget::new(api_version, state.max_frame_size, &req.resources);
+    let results = describe_all(
+        bridge,
+        &broker,
+        &req,
+        &described.duplicate_names,
+        budget,
+        deadline,
+    )
+    .await;
     respond_or_close(
         encode_message(&response(results), api_version, 256),
         "DescribeConfigs",
@@ -164,6 +174,7 @@ async fn describe_all(
     broker: &BrokerContext<'_>,
     req: &DescribeConfigsRequest,
     duplicate_names: &HashSet<&str>,
+    mut budget: ResponseBudget,
     deadline: Instant,
 ) -> Vec<DescribeConfigsResult> {
     let mut cache = StreamTopicCache::default();
@@ -174,64 +185,150 @@ async fn describe_all(
         synonyms: req.include_synonyms,
     };
     for resource in &req.resources {
-        match resource.resource_type {
-            RESOURCE_TYPE_TOPIC => {}
-            // Answered from this gateway alone, so the deadline does not apply.
-            RESOURCE_TYPE_BROKER => {
-                results.push(describe_broker(broker, resource, shown));
-                continue;
-            }
-            _ => {
-                results.push(resource_error(
-                    resource,
-                    ERROR_INVALID_REQUEST,
-                    Some(StrBytes::from_static_str(ONLY_TOPIC_AND_BROKER_RESOURCES)),
-                    Vec::new(),
-                ));
-                continue;
-            }
+        // Built for nothing once a result did not fit: no broker answer and no Iggy call.
+        if budget.is_spent() {
+            results.push(budget.refuse(resource));
+            continue;
         }
-        if duplicate_names.contains(resource.resource_name.as_str()) {
-            results.push(resource_error(
+        let result = match resource.resource_type {
+            // Answered from this gateway alone, so the deadline does not apply.
+            RESOURCE_TYPE_BROKER => describe_broker(broker, resource, shown),
+            RESOURCE_TYPE_TOPIC if duplicate_names.contains(resource.resource_name.as_str()) => {
+                resource_error(resource, ERROR_INVALID_REQUEST, None, Vec::new())
+            }
+            RESOURCE_TYPE_TOPIC if deadline_exceeded || Instant::now() >= deadline => {
+                if !deadline_exceeded {
+                    deadline_exceeded = true;
+                    tracing::warn!(
+                        "DescribeConfigs deadline passed; answering remaining resources retriable \
+                         instead of starting new Iggy calls"
+                    );
+                }
+                resource_error(resource, ERROR_REQUEST_TIMED_OUT, None, Vec::new())
+            }
+            RESOURCE_TYPE_TOPIC => {
+                let result = describe_topic(
+                    bridge,
+                    &broker.config,
+                    &mut cache,
+                    resource,
+                    shown,
+                    deadline,
+                )
+                .await;
+                if Instant::now() >= deadline {
+                    deadline_exceeded = true;
+                }
+                result
+            }
+            _ => resource_error(
                 resource,
                 ERROR_INVALID_REQUEST,
-                None,
+                Some(StrBytes::from_static_str(ONLY_TOPIC_AND_BROKER_RESOURCES)),
                 Vec::new(),
-            ));
-            continue;
-        }
-        if deadline_exceeded || Instant::now() >= deadline {
-            if !deadline_exceeded {
-                deadline_exceeded = true;
-                tracing::warn!(
-                    "DescribeConfigs deadline passed; answering remaining resources retriable \
-                     instead of starting new Iggy calls"
-                );
-            }
-            results.push(resource_error(
-                resource,
-                ERROR_REQUEST_TIMED_OUT,
-                None,
-                Vec::new(),
-            ));
-            continue;
-        }
-
-        let result = describe_topic(
-            bridge,
-            &broker.config,
-            &mut cache,
-            resource,
-            shown,
-            deadline,
-        )
-        .await;
-        if Instant::now() >= deadline {
-            deadline_exceeded = true;
-        }
-        results.push(result);
+            ),
+        };
+        results.push(budget.fit(resource, result));
     }
+    budget.report();
     results
+}
+
+/// Keeps a `DescribeConfigs` response within `max_frame_size`, as the gateway keeps its other
+/// responses. The bounds guard prices a resource at 64 bytes, but the entries of one topic or
+/// broker take kilobytes with documentation and synonyms. Each resource holds back the size of
+/// its refusal, so the response still fits once the budget refuses the rest. Results are kept in
+/// request order while they fit. The first one that does not fit is refused, and every later one
+/// with it.
+struct ResponseBudget {
+    version: i16,
+    max_frame_size: usize,
+    /// What the results may still add beyond the refusals held back for them.
+    left: usize,
+    refused: usize,
+    message: StrBytes,
+}
+
+impl ResponseBudget {
+    /// The response header, and room for the results array prefix to grow from the empty one.
+    const FRAME_ROOM: usize = 5 + 4;
+
+    fn new(version: i16, max_frame_size: usize, resources: &[DescribeConfigsResource]) -> Self {
+        let message = StrBytes::from(format!(
+            "this gateway answers at most {max_frame_size} bytes per DescribeConfigs response; \
+             ask for fewer resources"
+        ));
+        let mut budget = Self {
+            version,
+            max_frame_size,
+            left: 0,
+            refused: 0,
+            message,
+        };
+        let fixed = encoded_size(&response(Vec::new()), version).saturating_add(Self::FRAME_ROOM);
+        let held_back = resources
+            .iter()
+            .map(|resource| budget.refusal_size(resource))
+            .fold(0_usize, usize::saturating_add);
+        budget.left = max_frame_size
+            .saturating_sub(fixed)
+            .saturating_sub(held_back);
+        budget
+    }
+
+    const fn is_spent(&self) -> bool {
+        self.refused > 0
+    }
+
+    /// `result` when what it adds beyond the refusal held back for `resource` still fits, else
+    /// the refusal, which spends the budget.
+    fn fit(
+        &mut self,
+        resource: &DescribeConfigsResource,
+        result: DescribeConfigsResult,
+    ) -> DescribeConfigsResult {
+        let added = encoded_size(&result, self.version).saturating_sub(self.refusal_size(resource));
+        if added <= self.left {
+            self.left -= added;
+            return result;
+        }
+        self.refuse(resource)
+    }
+
+    fn refuse(&mut self, resource: &DescribeConfigsResource) -> DescribeConfigsResult {
+        self.refused += 1;
+        self.refusal(resource)
+    }
+
+    fn refusal(&self, resource: &DescribeConfigsResource) -> DescribeConfigsResult {
+        resource_error(
+            resource,
+            ERROR_POLICY_VIOLATION,
+            Some(self.message.clone()),
+            Vec::new(),
+        )
+    }
+
+    fn refusal_size(&self, resource: &DescribeConfigsResource) -> usize {
+        encoded_size(&self.refusal(resource), self.version)
+    }
+
+    fn report(&self) {
+        if self.refused > 0 {
+            tracing::warn!(
+                refused_resources = self.refused,
+                max_frame_size = self.max_frame_size,
+                "DescribeConfigs response would exceed max_frame_size; refusing the remaining \
+                 resources. IGGY_KAFKA_MAX_FRAME_SIZE raises the limit"
+            );
+        }
+    }
+}
+
+/// The encoded size of `value` at `version`. `usize::MAX` when it does not encode, so it never
+/// fits a budget. Encoding the response fails the same way.
+fn encoded_size(value: &impl Encodable, version: i16) -> usize {
+    value.compute_size(version).unwrap_or(usize::MAX)
 }
 
 /// What each entry carries beside its value, as the request asks.
@@ -478,6 +575,60 @@ mod tests {
         let result = describe_broker(&context(&defaults), &broker_resource("", None), BARE);
         assert_eq!(result.error_code, ERROR_NONE);
         assert_eq!(result.configs, [] as [DescribeConfigsResourceResult; 0]);
+    }
+
+    /// What `describe_all` makes of broker resources under `budget`.
+    fn budgeted(
+        mut budget: ResponseBudget,
+        resources: &[DescribeConfigsResource],
+        broker: &BrokerContext<'_>,
+        shown: Shown,
+    ) -> Vec<DescribeConfigsResult> {
+        resources
+            .iter()
+            .map(|resource| {
+                if budget.is_spent() {
+                    return budget.refuse(resource);
+                }
+                budget.fit(resource, describe_broker(broker, resource, shown))
+            })
+            .collect()
+    }
+
+    /// The bounds guard prices a resource at 64 bytes, but a broker result with documentation and
+    /// synonyms takes kilobytes. The results that fit stay, in request order, the rest get
+    /// `POLICY_VIOLATION`, and the response fits the frame.
+    #[test]
+    fn given_results_past_the_frame_size_should_refuse_the_rest_and_fit_the_frame() {
+        let defaults = TopicDefaults::default();
+        let broker = context(&defaults);
+        let shown = Shown {
+            documentation: true,
+            synonyms: true,
+        };
+        let resources = vec![broker_resource("2", None); 64];
+        let max_frame_size = 16 * 1024;
+        for version in [1, 4] {
+            let budget = ResponseBudget::new(version, max_frame_size, &resources);
+            let results = budgeted(budget, &resources, &broker, shown);
+            let answered = results
+                .iter()
+                .take_while(|result| result.error_code == ERROR_NONE)
+                .count();
+            assert!(
+                answered > 0 && answered < resources.len(),
+                "v{version}: {answered} answered"
+            );
+            assert!(results[answered..].iter().all(|result| {
+                result.error_code == ERROR_POLICY_VIOLATION && result.configs.is_empty()
+            }));
+            let frame = encoded_size(&response(results), version) + 5;
+            assert!(frame <= max_frame_size, "v{version}: {frame} bytes");
+
+            let roomy = ResponseBudget::new(version, 8 * 1024 * 1024, &resources);
+            let results = budgeted(roomy, &resources, &broker, shown);
+            assert!(results.iter().all(|result| result.error_code == ERROR_NONE));
+        }
     }
 
     #[test]

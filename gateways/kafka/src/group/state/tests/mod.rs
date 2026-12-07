@@ -27,6 +27,7 @@ mod describe;
 mod join;
 mod leave;
 mod membership;
+mod restore;
 mod static_members;
 
 const GROUP: &str = "g";
