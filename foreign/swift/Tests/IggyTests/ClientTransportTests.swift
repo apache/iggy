@@ -577,6 +577,44 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
+    /// The identity read is a non-replicated read with an empty payload, and
+    /// a raw request of its code returns the body the typed call decodes. It
+    /// needs a signed-in session, and is refused before anything is sent
+    /// without one.
+    @Test func readingTheClusterIdentitySendsCode19AndDecodesTheReply() async throws {
+        let uid = ClusterUID(UInt128Value(0x0102))
+        let reply = FakeVSRServer.identityBody(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid)
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.code == CommandCode.getClusterIdentity.rawValue ? .ok(reply) : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, autoLogin: nil)
+        try await client.connect()
+        await expectCode(.unauthenticated) { _ = try await client.getClusterIdentity() }
+        #expect(await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }.isEmpty)
+
+        _ = try await client.login(username: "iggy", password: "iggy")
+        let identity = try await client.getClusterIdentity()
+        #expect(identity == ClusterIdentity(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid))
+        #expect(try await client.sendRawRequest(code: CommandCode.getClusterIdentity.rawValue, payload: []) == reply)
+        let sent = await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }
+        #expect(sent.map(\.operation) == [.nonReplicated, .nonReplicated])
+        #expect(sent.allSatisfy { $0.payload.isEmpty })
+        await client.shutdown()
+    }
+
+    /// The fake's own answer is the identity of a cluster that sets no
+    /// origin and has committed nothing yet.
+    @Test func anIdentityWithoutOriginOrUIDReadsAsNil() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        try await client.connect()
+        #expect(try await client.getClusterIdentity() == ClusterIdentity(name: "fake-cluster", geoOrigin: nil, clusterUID: nil))
+        await client.shutdown()
+    }
+
     /// The origin travels as a wire name under its replicated operation. An
     /// origin no wire name can carry is refused before anything is sent.
     @Test func retiringAGeoOriginSendsItsNameAsAMetadataWrite() async throws {
