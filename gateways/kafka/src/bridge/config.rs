@@ -17,6 +17,7 @@
 
 //! The configuration of the Iggy bridge, read from the `IGGY_KAFKA_*` environment.
 
+use std::env::VarError;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
@@ -428,7 +429,7 @@ fn record_waits_from_env() -> Result<usize, BridgeError> {
 /// the link nowhere else and warns for each client that asks for it. The link does not encrypt,
 /// so only the operator can move clients off TLS.
 fn ipc_enabled(tls: &IggyTls) -> Result<bool, BridgeError> {
-    std::env::var("IGGY_KAFKA_IGGY_IPC_ENABLED")
+    read_env_var("IGGY_KAFKA_IGGY_IPC_ENABLED")?
         .map_or(Ok(cfg!(target_os = "linux") && !tls.enabled), |raw| {
             parse_bool("IGGY_KAFKA_IGGY_IPC_ENABLED", &raw).map_err(BridgeError::InvalidConfig)
         })
@@ -437,7 +438,7 @@ fn ipc_enabled(tls: &IggyTls) -> Result<bool, BridgeError> {
 /// `IGGY_KAFKA_IGGY_IPC_NAME`, empty when unset. The SDK refuses a bad name only when the
 /// bridge connects, with an error that names no variable.
 fn ipc_name() -> Result<String, BridgeError> {
-    let name = std::env::var("IGGY_KAFKA_IGGY_IPC_NAME").unwrap_or_default();
+    let name = read_env_var("IGGY_KAFKA_IGGY_IPC_NAME")?.unwrap_or_default();
     if is_valid_ipc_name(&name) {
         return Ok(name);
     }
@@ -447,8 +448,26 @@ fn ipc_name() -> Result<String, BridgeError> {
     )))
 }
 
+/// The value of `name`, `None` when it is unset. A value that is not UTF-8 is an error, so that
+/// a garbled setting never falls back to the default.
+fn read_env_var(name: &str) -> Result<Option<String>, BridgeError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(value)) => Err(BridgeError::InvalidConfig(format!(
+            "{name} '{}' is not valid UTF-8",
+            value.to_string_lossy()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use serial_test::serial;
 
     use super::*;
@@ -852,6 +871,46 @@ mod tests {
             ),
             "{bad_name:?}"
         );
+    }
+
+    /// A garbled value must stop the bridge, never act as an unset variable whose default turns
+    /// the link on.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn from_env_refuses_shared_memory_link_settings_that_are_not_utf8() {
+        let not_utf8 = OsStr::from_bytes(b"replica\xff");
+        // Safety: process-wide, not per-variable - see the note on
+        // from_env_uses_documented_defaults_when_only_password_is_set above.
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_PASSWORD", "iggy");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_NAME");
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", not_utf8);
+        }
+        let enabled = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_ENABLED");
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_NAME", not_utf8);
+        }
+        let name = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_PASSWORD");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_NAME");
+        }
+
+        for (variable, result) in [
+            ("IGGY_KAFKA_IGGY_IPC_ENABLED", enabled),
+            ("IGGY_KAFKA_IGGY_IPC_NAME", name),
+        ] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(BridgeError::InvalidConfig(message))
+                        if message.contains(variable) && message.contains("not valid UTF-8")
+                ),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
