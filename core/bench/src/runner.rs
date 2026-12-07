@@ -57,7 +57,7 @@ impl BenchmarkRunner {
         info!("All actors joined!");
 
         let client_factory = benchmark.client_factory();
-        let admin_client = client_factory.create_admin_client().await?;
+        let admin_client = client_factory.create_authenticated_client().await?;
 
         let hardware =
             BenchmarkHardware::get_system_info_with_identifier(benchmark.args().identifier());

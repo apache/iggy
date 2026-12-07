@@ -55,12 +55,6 @@ pub trait ClientFactory: Sync + Send {
         Ok(client)
     }
 
-    /// The client that reads the server stats and logs after the run, while the run writes its
-    /// files.
-    async fn create_admin_client(&self) -> Result<IggyClient, IggyError> {
-        self.create_authenticated_client().await
-    }
-
     /// Returns once every connection of `client` uses the shared memory link, when the run
     /// asked for the link. Only TCP has it. `actor` and `actor_id` name the client in the log.
     async fn wait_until_uses_ipc(
