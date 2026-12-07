@@ -58,6 +58,18 @@ mod geo_link_positions;
 // Two clusters on fs: a geo_link topic of one becomes a linked shadow topic
 // in the other, with a log of its own that refuses client sends.
 mod geo_link_shadow_fs;
+// Two clusters on fs that pull each other's geo_link topics: every message
+// byte for byte at the origin's offsets, batches wider than one read, the
+// link's position on the origin, both directions and a grown topic.
+mod geo_link_flow_fs;
+// The pull of a geo_link topic through faults: a restart of the peer, a moved
+// shadow primary, an origin that stops and returns, a topic created again
+// and an origin that lost the tail that the shadow holds.
+mod geo_link_flow_faults_fs;
+// The pull and the origin's retention: the link's group holds what the peer
+// did not pull, and a peer that adopts a trimmed topic starts at its first
+// offset.
+mod geo_link_flow_retention_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
