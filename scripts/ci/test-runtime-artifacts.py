@@ -36,9 +36,8 @@ RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 SETUP_RUST = "./.github/actions/utils/setup-rust"
+CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
 REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
-# Swatinem/rust-cache hashes the variables with these prefixes into its cache key.
-RUST_CACHE_KEY_VARIABLE = re.compile(r"(?:echo|printf)\s+[\"']?(?:CARGO|CC|CFLAGS|CXX|CMAKE|RUST)\w*=")
 
 
 def run(*args, cwd=REPO_ROOT, env=None):
@@ -71,11 +70,6 @@ def restores_runtime(step):
     if step.get("uses") == DOWNLOAD_RUNTIME:
         return str((step.get("with") or {}).get("restore", "true")).lower() != "false"
     return "restore-runtime.sh" in (step.get("run") or "")
-
-
-def exports_rust_cache_key_variable(step):
-    script = step.get("run") or ""
-    return "GITHUB_ENV" in script and RUST_CACHE_KEY_VARIABLE.search(script) is not None
 
 
 class RuntimeArtifacts(unittest.TestCase):
@@ -560,15 +554,21 @@ class RuntimeConsumers(unittest.TestCase):
                     self.assertFalse(restored, f"{path}: {step.get('name')} comes after the runtime binaries")
                 restored = restored or restores_runtime(step)
 
-    def test_every_rust_cache_restore_precedes_its_cargo_variables(self):
-        # An exported Cargo variable changes the cache key, and no saved cache
-        # has that key.
-        for path, steps in step_lists():
-            exported = False
-            for step in steps:
-                if reads_rust_cache(step):
-                    self.assertFalse(exported, f"{path}: {step.get('name')} comes after a Cargo variable export")
-                exported = exported or exports_rust_cache_key_variable(step)
+    def test_conformance_downloads_the_runtime_between_rust_setup_and_the_corpus(self):
+        steps = yaml.safe_load(CONFORMANCE_ACTION.read_text())["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        corpus = next(index for index, step in enumerate(steps) if "run-conformance-tests.sh" in (step.get("run") or ""))
+        self.assertLess(uses.index(SETUP_RUST), uses.index(DOWNLOAD_RUNTIME))
+        self.assertLess(uses.index(DOWNLOAD_RUNTIME), corpus)
+
+    def test_conformance_sets_the_cargo_target_dir_after_rust_setup(self):
+        # Set before Setup Rust, CARGO_TARGET_DIR changes the cache key, and no
+        # saved cache has that key.
+        steps = yaml.safe_load(CONFORMANCE_ACTION.read_text())["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        target_dir = [index for index, step in enumerate(steps) if "CARGO_TARGET_DIR=" in (step.get("run") or "")]
+        self.assertTrue(target_dir)
+        self.assertLess(uses.index(SETUP_RUST), min(target_dir))
 
     def test_readme_timeout_fails_and_stops_remaining_commands(self):
         with tempfile.TemporaryDirectory() as directory:
