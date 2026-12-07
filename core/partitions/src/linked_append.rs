@@ -45,9 +45,10 @@ use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::{Command, Operation, ReplyHeader, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
+use server_common::iobuf::Owned;
 use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::IggyNamespace;
-use server_common::{Message, SegmentStorage};
+use server_common::{MESSAGE_ALIGN, Message, SegmentStorage};
 
 /// Why a batch read from another cluster cannot be handed to a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -139,36 +140,54 @@ pub fn linked_request(
     metadata_op: u64,
     batch: &[u8],
 ) -> Result<Message<RoutedRequestHeader>, LinkedBatchError> {
+    let mut buffer = Owned::<MESSAGE_ALIGN>::zeroed(size_of::<RoutedRequestHeader>());
+    buffer.extend_from_slice(batch);
+    linked_request_in(namespace, incarnation, metadata_op, buffer)
+}
+
+/// [`linked_request`] for a batch that `buffer` holds behind room for the
+/// request header: `size_of::<RoutedRequestHeader>()` bytes, then the batch.
+/// The request takes the buffer, so the messages are not copied.
+///
+/// # Errors
+/// As [`linked_request`].
+pub fn linked_request_in(
+    namespace: IggyNamespace,
+    incarnation: u64,
+    metadata_op: u64,
+    mut buffer: Owned<MESSAGE_ALIGN>,
+) -> Result<Message<RoutedRequestHeader>, LinkedBatchError> {
+    let header_size = size_of::<RoutedRequestHeader>();
+    let batch = buffer
+        .as_slice()
+        .get(header_size..)
+        .ok_or(LinkedBatchError::Malformed)?;
     let header = whole_batch(batch, namespace.partition_id() as u64)?;
     if batch.len() != header.total_size() {
         return Err(LinkedBatchError::Malformed);
     }
-    let header_size = size_of::<RoutedRequestHeader>();
-    let total = header_size + batch.len();
-    let size = u32::try_from(total).map_err(|_| LinkedBatchError::TooLarge)?;
-    let mut message = Message::<RoutedRequestHeader>::new(total);
-    let body = &mut message.as_mut_slice()[header_size..total];
-    body.copy_from_slice(batch);
+    let size = u32::try_from(buffer.as_slice().len()).map_err(|_| LinkedBatchError::TooLarge)?;
+    let (room, body) = buffer.as_mut_slice().split_at_mut(header_size);
     linked::mark_linked(body, LinkedStart::Next);
-    Ok(
-        message.transmute_header(|_, request: &mut RoutedRequestHeader| {
-            *request = RoutedRequestHeader {
-                command: Command::Request,
-                operation: Operation::SendMessages,
-                size,
-                client: AUTO_COMMIT_CLIENT_ID,
-                session: 1,
-                // A request number is above zero, and this one is the same
-                // for every hand-over of the batch.
-                request: header.base_offset.saturating_add(1),
-                group: namespace.inner(),
-                partition_incarnation: incarnation,
-                minimum_metadata_op: metadata_op,
-                metadata_watermark: metadata_op,
-                ..Default::default()
-            };
-        }),
-    )
+    room.fill(0);
+    let request = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(room)
+        .map_err(|_| LinkedBatchError::Malformed)?;
+    *request = RoutedRequestHeader {
+        command: Command::Request,
+        operation: Operation::SendMessages,
+        size,
+        client: AUTO_COMMIT_CLIENT_ID,
+        session: 1,
+        // A request number is above zero, and this one is the same for
+        // every hand-over of the batch.
+        request: header.base_offset.saturating_add(1),
+        group: namespace.inner(),
+        partition_incarnation: incarnation,
+        minimum_metadata_op: metadata_op,
+        metadata_watermark: metadata_op,
+        ..Default::default()
+    };
+    Message::try_from(buffer).map_err(|_| LinkedBatchError::Malformed)
 }
 
 /// The header of the whole batch at the start of `bytes`, checked in full.
@@ -228,6 +247,14 @@ where
     #[must_use]
     pub fn linked_next_offset(&self) -> u64 {
         self.mint_frontier()
+    }
+
+    /// Whether this replica is where the link appends: a link feeds the log
+    /// and the replica is the primary of its view. It may still answer a
+    /// batch as not accepted for a while, see [`Self::takes_linked_batches`].
+    #[must_use]
+    pub const fn leads_linked_log(&self) -> bool {
+        self.linked && self.consensus().is_primary() && self.fatal.is_none()
     }
 
     /// Whether [`Self::on_linked_request`] proposes a batch now: a link

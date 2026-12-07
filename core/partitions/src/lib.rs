@@ -38,6 +38,7 @@ mod journal;
 mod linked_append;
 pub use linked_append::{
     LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
+    linked_request_in,
 };
 mod log;
 mod messages_writer;

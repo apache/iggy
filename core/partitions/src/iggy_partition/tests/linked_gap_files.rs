@@ -30,7 +30,7 @@ const NAMESPACE: (usize, usize, usize) = (1, 1, 0);
 
 /// A primary without files that proposed each of `batches` as one op, and
 /// let each one continue the log above its next offset.
-async fn origin_of(batches: &[Vec<u8>]) -> IggyPartition<RecordingBus> {
+pub(super) async fn origin_of(batches: &[Vec<u8>]) -> IggyPartition<RecordingBus> {
     let (mut primary, _) = recording_partition_at(0, 3);
     primary.set_linked(true);
     for batch in batches {
@@ -122,6 +122,15 @@ pub(super) async fn commit_held_through(
 /// the segments the WAL vouches for, a first segment when there is none,
 /// then the replay of the WAL.
 pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<RecordingBus> {
+    Box::pin(reboot_with(config, |partition| partition.set_linked(true))).await
+}
+
+/// [`reboot`] with the link switched on by `switch`, which runs where a boot
+/// installs the topic's options: before the WAL opens.
+pub(super) async fn reboot_with(
+    config: &PartitionsConfig,
+    switch: impl FnOnce(&mut IggyPartition<RecordingBus>),
+) -> IggyPartition<RecordingBus> {
     let namespace = IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     let wal = PartitionPersistence::open(
@@ -133,7 +142,7 @@ pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<Recording
     .unwrap();
     let segment_checkpoint = wal.0.segment_checkpoint();
     let (mut partition, _) = recording_partition_at(1, 3);
-    partition.set_linked(true);
+    switch(&mut partition);
     partition.set_partition_dir(directory.clone());
     set_offset_dirs_under(&mut partition, Path::new(&directory));
     Box::pin(partition.restore_retry_checkpoint(wal.0.checkpoint_op()))

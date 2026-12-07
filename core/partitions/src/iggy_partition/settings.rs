@@ -218,8 +218,13 @@ where
 
     /// Install this topic's runtime knobs, as resolved at topic admission.
     /// Unset fields keep the shard-wide configured values.
+    ///
+    /// The partition of a linked shadow topic takes its log from the link,
+    /// see [`Self::set_linked`], so every build of it calls this before the
+    /// partition opens its WAL and restores its offsets.
     pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
         self.runtime_options = runtime_options;
+        self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
     }
 
