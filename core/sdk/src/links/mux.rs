@@ -161,6 +161,26 @@ struct PendingEntry<'a> {
     late: Option<LateReply>,
 }
 
+/// What a reader holds of a frame that spans messages.
+#[derive(Debug, Default)]
+struct Spanning {
+    /// The bytes so far of a frame that a request waits for.
+    buffer: BytesMut,
+    /// The bytes still to come of a frame that nothing waits for. The
+    /// reader drops them, as the TCP reader does.
+    skip: usize,
+}
+
+impl Spanning {
+    /// Counts off the part of `len` new bytes that `skip` covers, and
+    /// returns that part.
+    fn skip(&mut self, len: usize) -> usize {
+        let skipped = self.skip.min(len);
+        self.skip -= skipped;
+        skipped
+    }
+}
+
 impl MuxLink {
     pub(crate) fn no_session_eviction(&self) -> bool {
         self.shared.no_session_eviction.load(Ordering::Acquire)
@@ -465,32 +485,54 @@ impl MuxShared {
     }
 
     /// Dispatches each whole frame of `message` as a slice of it. Only a frame
-    /// that spans messages is copied, into `buffer`.
-    fn deliver_message(&self, buffer: &mut BytesMut, mut message: Bytes) -> Result<(), IggyError> {
-        if !buffer.is_empty() {
-            buffer.extend_from_slice(&message);
-            return self.deliver_buffered(buffer);
+    /// that spans messages and that a request waits for is copied, into the
+    /// buffer of `spanning`.
+    fn deliver_message(
+        &self,
+        spanning: &mut Spanning,
+        mut message: Bytes,
+    ) -> Result<(), IggyError> {
+        message.advance(spanning.skip(message.len()));
+        if !spanning.buffer.is_empty() {
+            spanning.buffer.extend_from_slice(&message);
+            return self.deliver_buffered(spanning);
         }
         while let Some(&header) = message.first_chunk::<HEADER_SIZE>() {
-            let (size, _) = self.frame_size(&header)?;
+            let (size, read) = self.frame_size(&header)?;
             if message.len() < size {
+                if !read {
+                    spanning.skip = size - message.len();
+                    return self.dispatch(Reply {
+                        header,
+                        body: Bytes::new(),
+                    });
+                }
                 break;
             }
             let body = message.split_to(size).slice(HEADER_SIZE..);
             self.dispatch(Reply { header, body })?;
         }
-        buffer.extend_from_slice(&message);
+        spanning.buffer.extend_from_slice(&message);
         Ok(())
     }
 
-    /// Cuts every whole frame off the front of `buffer` and dispatches it.
-    fn deliver_buffered(&self, buffer: &mut BytesMut) -> Result<(), IggyError> {
-        while let Some(&header) = buffer.first_chunk::<HEADER_SIZE>() {
-            let (size, _) = self.frame_size(&header)?;
-            if buffer.len() < size {
+    /// Cuts every whole frame off the front of the buffer of `spanning` and
+    /// dispatches it. A frame whose request left drops its buffered bytes.
+    fn deliver_buffered(&self, spanning: &mut Spanning) -> Result<(), IggyError> {
+        while let Some(&header) = spanning.buffer.first_chunk::<HEADER_SIZE>() {
+            let (size, read) = self.frame_size(&header)?;
+            if spanning.buffer.len() < size {
+                if !read {
+                    spanning.skip = size - spanning.buffer.len();
+                    spanning.buffer.clear();
+                    return self.dispatch(Reply {
+                        header,
+                        body: Bytes::new(),
+                    });
+                }
                 break;
             }
-            let body = buffer.split_to(size).freeze().slice(HEADER_SIZE..);
+            let body = spanning.buffer.split_to(size).freeze().slice(HEADER_SIZE..);
             self.dispatch(Reply { header, body })?;
         }
         Ok(())
@@ -773,11 +815,11 @@ async fn read_websocket<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: SplitStream<WebSocketStream<S>>,
     shared: Arc<MuxShared>,
 ) {
-    let mut buffer = BytesMut::new();
+    let mut spanning = Spanning::default();
     let reason = loop {
         match stream.next().await {
             Some(Ok(message @ (Message::Binary(_) | Message::Text(_)))) => {
-                if let Err(reason) = shared.deliver_message(&mut buffer, message.into_data()) {
+                if let Err(reason) = shared.deliver_message(&mut spanning, message.into_data()) {
                     break reason;
                 }
             }
@@ -1469,10 +1511,10 @@ mod tests {
         let (second_waiter, second) = oneshot::channel();
         let _first_entry = link.shared.wait_for(1, first_waiter, None).unwrap();
         let _second_entry = link.shared.wait_for(2, second_waiter, None).unwrap();
-        let mut buffer = BytesMut::new();
+        let mut spanning = Spanning::default();
 
         link.shared
-            .deliver_message(&mut buffer, message.clone())
+            .deliver_message(&mut spanning, message.clone())
             .unwrap();
 
         let first = first.await.unwrap().unwrap();
@@ -1483,7 +1525,81 @@ mod tests {
             second.body.as_ptr(),
             message[second_frame + HEADER_SIZE..].as_ptr()
         );
-        assert!(buffer.is_empty());
+        assert!(spanning.buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_a_reply_that_nothing_waits_for_across_messages_should_skip_it_and_deliver_the_next()
+     {
+        let (link, _peer) = tcp_link();
+        let unwanted = reply(1, &reply_body(1));
+        let (waiter, next) = oneshot::channel();
+        let _entry = link.shared.wait_for(2, waiter, None).unwrap();
+        let header_cut = HEADER_SIZE + 1;
+        let tail_cut = unwanted.len() - 1;
+        let mut spanning = Spanning::default();
+
+        link.shared
+            .deliver_message(
+                &mut spanning,
+                Bytes::copy_from_slice(&unwanted[..header_cut]),
+            )
+            .unwrap();
+        assert!(spanning.buffer.is_empty());
+        link.shared
+            .deliver_message(
+                &mut spanning,
+                Bytes::copy_from_slice(&unwanted[header_cut..tail_cut]),
+            )
+            .unwrap();
+        assert!(spanning.buffer.is_empty());
+        assert_eq!(spanning.skip, unwanted.len() - tail_cut);
+        let mut rest = unwanted[tail_cut..].to_vec();
+        rest.extend_from_slice(&reply(2, &2u64.to_le_bytes()));
+        link.shared
+            .deliver_message(&mut spanning, Bytes::from(rest))
+            .unwrap();
+
+        assert_eq!(next.await.unwrap().unwrap().body[..], 2u64.to_le_bytes());
+        assert!(spanning.buffer.is_empty());
+        assert_eq!(spanning.skip, 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_buffered_reply_when_its_caller_leaves_should_drop_its_bytes_and_deliver_the_next()
+     {
+        let (link, _peer) = tcp_link();
+        let late = reply(1, &reply_body(1));
+        let (late_waiter, _late) = oneshot::channel();
+        let (next_waiter, next) = oneshot::channel();
+        let late_entry = link.shared.wait_for(1, late_waiter, None).unwrap();
+        let _next_entry = link.shared.wait_for(2, next_waiter, None).unwrap();
+        let header_cut = HEADER_SIZE + 1;
+        let tail_cut = late.len() - 1;
+        let mut spanning = Spanning::default();
+
+        link.shared
+            .deliver_message(&mut spanning, Bytes::copy_from_slice(&late[..header_cut]))
+            .unwrap();
+        assert_eq!(spanning.buffer.len(), header_cut, "a request waits");
+        drop(late_entry);
+        link.shared
+            .deliver_message(
+                &mut spanning,
+                Bytes::copy_from_slice(&late[header_cut..tail_cut]),
+            )
+            .unwrap();
+        assert!(spanning.buffer.is_empty(), "nothing waits now");
+        assert_eq!(spanning.skip, late.len() - tail_cut);
+        let mut rest = late[tail_cut..].to_vec();
+        rest.extend_from_slice(&reply(2, &2u64.to_le_bytes()));
+        link.shared
+            .deliver_message(&mut spanning, Bytes::from(rest))
+            .unwrap();
+
+        assert_eq!(next.await.unwrap().unwrap().body[..], 2u64.to_le_bytes());
+        assert!(spanning.buffer.is_empty());
+        assert_eq!(spanning.skip, 0);
     }
 
     #[tokio::test]
