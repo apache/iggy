@@ -20,20 +20,29 @@
 package org.apache.iggy.connector.flink.table;
 
 import org.apache.flink.api.common.serialization.DeserializationSchema;
+import org.apache.flink.api.common.serialization.SerializerConfigImpl;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.MapData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.util.Collector;
 import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.RecordMetadata;
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderKind;
+import org.apache.iggy.message.HeaderValue;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -45,11 +54,14 @@ class RowDataDeserializationSchemaTest {
 
     private static final long APPEND_MICROS = 1_767_225_600_123_456L;
     private static final byte[] PAYLOAD = "payment-1".getBytes(StandardCharsets.UTF_8);
+    private static final TypeSerializer<RowData> TEXT_ROW = InternalTypeInfo.of(
+                    RowType.of(new VarCharType(VarCharType.MAX_LENGTH)))
+            .createSerializer(new SerializerConfigImpl());
 
     @Test
     void eachMetadataColumnReadsItsField() {
         RowDataDeserializationSchema schema =
-                new RowDataDeserializationSchema(new TextFormat(), List.of(ReadableMetadata.values()));
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.values()));
         RecordMetadata metadata = RecordMetadata.of(
                 "__shadow_dc-b_orders",
                 "payments",
@@ -57,7 +69,7 @@ class RowDataDeserializationSchemaTest {
                 41L,
                 Optional.of("dc-b"),
                 APPEND_MICROS,
-                Map.of("trace", "abc".getBytes(StandardCharsets.UTF_8)));
+                Map.of(HeaderKey.fromString("trace"), HeaderValue.fromString("abc")));
 
         RowData row = schema.deserialize(PAYLOAD, metadata);
 
@@ -79,7 +91,7 @@ class RowDataDeserializationSchemaTest {
     @Test
     void theOriginOfARecordOfTheLocalTopicIsNull() {
         RowDataDeserializationSchema schema =
-                new RowDataDeserializationSchema(new TextFormat(), List.of(ReadableMetadata.ORIGIN));
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.ORIGIN));
 
         RowData row = schema.deserialize(
                 PAYLOAD, RecordMetadata.of("orders", "payments", 0, 0L, Optional.empty(), APPEND_MICROS, Map.of()));
@@ -90,7 +102,7 @@ class RowDataDeserializationSchemaTest {
     @Test
     void theColumnsFollowTheOrderOfTheQuery() {
         RowDataDeserializationSchema schema = new RowDataDeserializationSchema(
-                new TextFormat(), List.of(ReadableMetadata.OFFSET, ReadableMetadata.PARTITION));
+                new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.OFFSET, ReadableMetadata.PARTITION));
 
         RowData row = schema.deserialize(
                 PAYLOAD, RecordMetadata.of("orders", "payments", 2, 9L, Optional.empty(), APPEND_MICROS, Map.of()));
@@ -101,7 +113,7 @@ class RowDataDeserializationSchemaTest {
 
     @Test
     void withoutMetadataColumnsTheRowIsTheFormatsRow() {
-        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), List.of());
+        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of());
 
         RowData row = schema.deserialize(PAYLOAD, RecordMetadata.of("orders", "payments", 0, 0L));
 
@@ -112,7 +124,7 @@ class RowDataDeserializationSchemaTest {
     @Test
     void aMessageThatTheFormatSkipsIsSkipped() {
         RowDataDeserializationSchema schema =
-                new RowDataDeserializationSchema(new TextFormat(), List.of(ReadableMetadata.OFFSET));
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.OFFSET));
 
         assertThat(schema.deserialize(new byte[0], RecordMetadata.of("orders", "payments", 0, 0L)))
                 .isNull();
@@ -120,7 +132,7 @@ class RowDataDeserializationSchemaTest {
 
     @Test
     void aMessageThatTheFormatCannotDecodeFailsTheSource() {
-        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), List.of());
+        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of());
         byte[] undecodable = {(byte) 0xff};
 
         assertThatThrownBy(() -> schema.deserialize(undecodable, RecordMetadata.of("orders", "payments", 1, 5L)))
@@ -131,7 +143,7 @@ class RowDataDeserializationSchemaTest {
     @Test
     void eachRowOfAMessageGetsTheMessagesMetadata() {
         RowDataDeserializationSchema schema =
-                new RowDataDeserializationSchema(new TextFormat(), List.of(ReadableMetadata.OFFSET));
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.OFFSET));
         List<RowData> rows = new ArrayList<>();
 
         schema.deserialize(
@@ -146,14 +158,112 @@ class RowDataDeserializationSchemaTest {
     }
 
     @Test
+    void theRowsOfAFormatThatReusesOneRowStayApart() {
+        RowDataDeserializationSchema schema =
+                new RowDataDeserializationSchema(new ReusingTextFormat(), TEXT_ROW, List.of(ReadableMetadata.OFFSET));
+        List<RowData> rows = new ArrayList<>();
+
+        schema.deserialize(
+                "card,cash".getBytes(StandardCharsets.UTF_8),
+                RecordMetadata.of("orders", "payments", 0, 12L),
+                rows::add);
+        RowData single = schema.deserialize(PAYLOAD, RecordMetadata.of("orders", "payments", 0, 13L));
+        schema.deserialize("cheque".getBytes(StandardCharsets.UTF_8), RecordMetadata.of("orders", "payments", 0, 14L));
+
+        assertThat(rows).extracting(row -> row.getString(0).toString()).containsExactly("card", "cash");
+        assertThat(single.getString(0).toString()).isEqualTo("payment-1");
+    }
+
+    @Test
+    void theRowsOfAMessageShareOneMetadataRow() {
+        RowDataDeserializationSchema schema =
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.HEADERS));
+        List<RowData> rows = new ArrayList<>();
+
+        schema.deserialize(
+                "card,cash".getBytes(StandardCharsets.UTF_8),
+                RecordMetadata.of(
+                        "orders",
+                        "payments",
+                        0,
+                        12L,
+                        Optional.empty(),
+                        APPEND_MICROS,
+                        Map.of(HeaderKey.fromString("trace"), HeaderValue.fromString("abc"))),
+                rows::add);
+
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(1).getMap(1)).isSameAs(rows.get(0).getMap(1));
+    }
+
+    @Test
+    void aStringHeaderKeyAndANumericOneAreTwoColumnKeys() {
+        RowDataDeserializationSchema schema =
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.HEADERS));
+
+        RowData row = schema.deserialize(
+                PAYLOAD,
+                RecordMetadata.of(
+                        "orders",
+                        "payments",
+                        0,
+                        12L,
+                        Optional.empty(),
+                        APPEND_MICROS,
+                        Map.of(
+                                HeaderKey.fromString("A"),
+                                HeaderValue.fromString("text"),
+                                new HeaderKey(HeaderKind.Uint8, new byte[] {65}),
+                                HeaderValue.fromUint8((short) 7))));
+
+        assertThat(headersByKey(row.getMap(1)))
+                .containsOnlyKeys("A", "uint8:41")
+                .hasEntrySatisfying("A", value -> assertThat(value).isEqualTo("text".getBytes(StandardCharsets.UTF_8)))
+                .hasEntrySatisfying("uint8:41", value -> assertThat(value).isEqualTo(new byte[] {7}));
+    }
+
+    @Test
+    void aStringHeaderKeyThatSpellsANumericKeyOfTheSameMessageFailsTheSource() {
+        RowDataDeserializationSchema schema =
+                new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of(ReadableMetadata.HEADERS));
+        RecordMetadata metadata = RecordMetadata.of(
+                "orders",
+                "payments",
+                1,
+                5L,
+                Optional.empty(),
+                APPEND_MICROS,
+                Map.of(
+                        HeaderKey.fromString("uint8:41"),
+                        HeaderValue.fromString("text"),
+                        new HeaderKey(HeaderKind.Uint8, new byte[] {65}),
+                        HeaderValue.fromUint8((short) 7)));
+
+        assertThatThrownBy(() -> schema.deserialize(PAYLOAD, metadata))
+                .isInstanceOf(ConnectorException.class)
+                .hasMessageContaining("offset 5 of partition 1 of orders/payments")
+                .hasMessageContaining("'uint8:41'");
+    }
+
+    @Test
     void aMessageWithSeveralRowsThatTheFormatCannotDecodeFailsTheSource() {
-        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), List.of());
+        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), TEXT_ROW, List.of());
         byte[] undecodable = {(byte) 0xff};
 
         assertThatThrownBy(() ->
                         schema.deserialize(undecodable, RecordMetadata.of("orders", "payments", 1, 5L), row -> {}))
                 .isInstanceOf(ConnectorException.class)
                 .hasMessageContaining("offset 5 of partition 1 of orders/payments");
+    }
+
+    private static Map<String, byte[]> headersByKey(MapData headers) {
+        Map<String, byte[]> byKey = new HashMap<>();
+        for (int position = 0; position < headers.size(); position++) {
+            byKey.put(
+                    headers.keyArray().getString(position).toString(),
+                    headers.valueArray().getBinary(position));
+        }
+        return byKey;
     }
 
     /**
@@ -182,6 +292,36 @@ class RowDataDeserializationSchemaTest {
                 if (!part.isEmpty()) {
                     out.collect(GenericRowData.of(StringData.fromString(part)));
                 }
+            }
+        }
+
+        @Override
+        public boolean isEndOfStream(RowData nextElement) {
+            return false;
+        }
+
+        @Override
+        public TypeInformation<RowData> getProducedType() {
+            return null;
+        }
+    }
+
+    /** Decodes as {@link TextFormat} does into a single row that it changes for each row it decodes. */
+    private static final class ReusingTextFormat implements DeserializationSchema<RowData> {
+
+        private final GenericRowData reused = new GenericRowData(1);
+
+        @Override
+        public RowData deserialize(byte[] message) {
+            reused.setField(0, StringData.fromBytes(message));
+            return reused;
+        }
+
+        @Override
+        public void deserialize(byte[] message, Collector<RowData> out) {
+            for (String part : new String(message, StandardCharsets.UTF_8).split(",")) {
+                reused.setField(0, StringData.fromString(part));
+                out.collect(reused);
             }
         }
 

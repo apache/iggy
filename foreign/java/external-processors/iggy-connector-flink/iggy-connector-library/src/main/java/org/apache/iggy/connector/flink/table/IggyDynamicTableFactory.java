@@ -76,6 +76,9 @@ public class IggyDynamicTableFactory implements DynamicTableSourceFactory, Dynam
     /** The value of the {@code 'connector'} option. */
     public static final String IDENTIFIER = "iggy";
 
+    // A poll carries its count as a u32, and the encoder keeps only the low 32 bits of a larger one.
+    private static final long MAX_POLL_BATCH_SIZE = 0xFFFF_FFFFL;
+
     @Nullable private final IggyClientFactory clientFactory;
 
     /** Creates the factory that Flink discovers. */
@@ -167,9 +170,9 @@ public class IggyDynamicTableFactory implements DynamicTableSourceFactory, Dynam
                 .orElseThrow(() -> new ValidationException(
                         "Option '" + CONSUMER_GROUP.key() + "' is required to read an Iggy table."));
         long pollBatchSize = options.get(SCAN_POLL_BATCH_SIZE);
-        if (pollBatchSize <= 0) {
-            throw new ValidationException(
-                    "Option '" + SCAN_POLL_BATCH_SIZE.key() + "' must be positive, got " + pollBatchSize + ".");
+        if (pollBatchSize <= 0 || pollBatchSize > MAX_POLL_BATCH_SIZE) {
+            throw new ValidationException("Option '" + SCAN_POLL_BATCH_SIZE.key() + "' must be between 1 and "
+                    + MAX_POLL_BATCH_SIZE + ", got " + pollBatchSize + ".");
         }
         Duration discoveryInterval = options.get(SHADOWS_DISCOVERY_INTERVAL);
         GeoSources geoSources = null;

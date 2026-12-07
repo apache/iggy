@@ -62,12 +62,13 @@ public final class IggyConnectorOptions {
     public static final ConfigOption<Integer> RETRIES = ConfigOptions.key("retries")
             .intType()
             .defaultValue(3)
-            .withDescription("How many times the client sends a failed request again.");
+            .withDescription(
+                    "How many times the client tries to reconnect after it loses the connection to the server.");
 
     public static final ConfigOption<Duration> RETRY_BACKOFF = ConfigOptions.key("retry.backoff")
             .durationType()
             .defaultValue(Duration.ofMillis(100))
-            .withDescription("How long the client waits before it sends a failed request again.");
+            .withDescription("How long the client waits between two attempts to reconnect.");
 
     public static final ConfigOption<String> STREAM = ConfigOptions.key("stream")
             .stringType()
@@ -88,7 +89,7 @@ public final class IggyConnectorOptions {
     public static final ConfigOption<Long> SCAN_POLL_BATCH_SIZE = ConfigOptions.key("scan.poll.batch-size")
             .longType()
             .defaultValue(100L)
-            .withDescription("How many messages the source polls from a partition at once.");
+            .withDescription("How many messages the source polls from a partition at once, at most 4294967295.");
 
     public static final ConfigOption<Boolean> SHADOWS = ConfigOptions.key("shadows")
             .booleanType()

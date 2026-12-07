@@ -20,6 +20,7 @@
 package org.apache.iggy.connector.flink.table;
 
 import org.apache.flink.api.common.serialization.DeserializationSchema.InitializationContext;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.utils.JoinedRowData;
@@ -29,6 +30,7 @@ import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.apache.iggy.connector.serialization.TypeDescriptor;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.List;
 import java.util.function.Consumer;
@@ -39,18 +41,24 @@ import java.util.function.Consumer;
  * <p>A message that the format cannot decode fails the source, as Flink's other SQL connectors do. A format option
  * such as {@code 'json.ignore-parse-errors'} makes the format skip it instead. A message may hold several rows, such
  * as a JSON array of objects, and each becomes a row of the table.
+ *
+ * <p>The source holds the rows of a polled batch before it emits them, while a format may hand out one mutable row
+ * for every row it decodes, so each row is copied.
  */
 final class RowDataDeserializationSchema implements DeserializationSchema<RowData> {
 
     private static final long serialVersionUID = 1L;
 
     private final org.apache.flink.api.common.serialization.DeserializationSchema<RowData> format;
+    private final TypeSerializer<RowData> physicalSerializer;
     private final List<ReadableMetadata> metadataColumns;
 
     RowDataDeserializationSchema(
             org.apache.flink.api.common.serialization.DeserializationSchema<RowData> format,
+            TypeSerializer<RowData> physicalSerializer,
             List<ReadableMetadata> metadataColumns) {
         this.format = format;
+        this.physicalSerializer = physicalSerializer;
         this.metadataColumns = List.copyOf(metadataColumns);
     }
 
@@ -67,16 +75,21 @@ final class RowDataDeserializationSchema implements DeserializationSchema<RowDat
         } catch (IOException e) {
             throw decodeFailure(metadata, e);
         }
-        return physical == null ? null : withMetadata(physical, metadata);
+        return physical == null ? null : withMetadata(physicalSerializer.copy(physical), metadataRow(metadata));
     }
 
     @Override
     public void deserialize(byte[] data, RecordMetadata metadata, Consumer<RowData> out) {
         try {
             format.deserialize(data, new Collector<>() {
+                @Nullable private GenericRowData metadataRow;
+
                 @Override
                 public void collect(RowData physical) {
-                    out.accept(withMetadata(physical, metadata));
+                    if (metadataRow == null) {
+                        metadataRow = metadataRow(metadata);
+                    }
+                    out.accept(withMetadata(physicalSerializer.copy(physical), metadataRow));
                 }
 
                 @Override
@@ -87,15 +100,19 @@ final class RowDataDeserializationSchema implements DeserializationSchema<RowDat
         }
     }
 
-    private RowData withMetadata(RowData physical, RecordMetadata metadata) {
+    @Nullable private GenericRowData metadataRow(RecordMetadata metadata) {
         if (metadataColumns.isEmpty()) {
-            return physical;
+            return null;
         }
         GenericRowData metadataRow = new GenericRowData(metadataColumns.size());
         for (int position = 0; position < metadataColumns.size(); position++) {
             metadataRow.setField(position, metadataColumns.get(position).read(metadata));
         }
-        return new JoinedRowData(physical.getRowKind(), physical, metadataRow);
+        return metadataRow;
+    }
+
+    private static RowData withMetadata(RowData physical, @Nullable GenericRowData metadataRow) {
+        return metadataRow == null ? physical : new JoinedRowData(physical.getRowKind(), physical, metadataRow);
     }
 
     private static ConnectorException decodeFailure(RecordMetadata metadata, IOException cause) {

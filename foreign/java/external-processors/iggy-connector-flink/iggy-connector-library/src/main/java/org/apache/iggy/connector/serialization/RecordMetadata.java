@@ -20,12 +20,10 @@
 package org.apache.iggy.connector.serialization;
 
 import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderKind;
 import org.apache.iggy.message.HeaderValue;
 
-import java.io.IOException;
-import java.io.ObjectOutputStream;
 import java.io.Serializable;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -46,7 +44,8 @@ import java.util.Optional;
 public final class RecordMetadata implements Serializable {
 
     private static final long serialVersionUID = 1L;
-    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null, null, null, Map.of());
+    private static final Header[] NO_HEADERS = new Header[0];
+    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null, null, null, NO_HEADERS);
 
     private final String streamId;
     private final String topicId;
@@ -54,11 +53,13 @@ public final class RecordMetadata implements Serializable {
     private final Long offset;
     private final String origin;
     private final Long timestampMicros;
-    private Map<String, byte[]> headers;
 
-    // Most deserializers read no header, so a polled message's headers are converted only when getHeaders() asks for
-    // them.
-    private transient Map<HeaderKey, HeaderValue> userHeaders;
+    // Kryo writes only the fields that are not transient and Java serialization reads null for a field that an older
+    // version of this class did not have, so the headers live in this array, which both write, and a null reads as
+    // no headers.
+    private final Header[] headers;
+
+    private transient Map<HeaderKey, HeaderValue> headerMap;
 
     private RecordMetadata(
             String streamId,
@@ -67,7 +68,7 @@ public final class RecordMetadata implements Serializable {
             Long offset,
             String origin,
             Long timestampMicros,
-            Map<String, byte[]> headers) {
+            Header[] headers) {
         this.streamId = streamId;
         this.topicId = topicId;
         this.partitionId = partitionId;
@@ -82,12 +83,12 @@ public final class RecordMetadata implements Serializable {
     }
 
     public static RecordMetadata of(String streamId, String topicId, Integer partitionId, Long offset) {
-        return new RecordMetadata(streamId, topicId, partitionId, offset, null, null, Map.of());
+        return new RecordMetadata(streamId, topicId, partitionId, offset, null, null, NO_HEADERS);
     }
 
     public static RecordMetadata of(
             String streamId, String topicId, Integer partitionId, Long offset, Optional<String> origin) {
-        return new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null), null, Map.of());
+        return new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null), null, NO_HEADERS);
     }
 
     /**
@@ -99,7 +100,7 @@ public final class RecordMetadata implements Serializable {
      * @param offset the offset of the message
      * @param origin the origin of a message of a shadow topic, empty for a topic of this cluster
      * @param timestampMicros the time the message was appended to the log, in microseconds since the epoch
-     * @param headers the user headers of the message, each value in the bytes that Iggy stores for it
+     * @param headers the user headers of the message
      * @return the metadata
      */
     public static RecordMetadata of(
@@ -109,15 +110,15 @@ public final class RecordMetadata implements Serializable {
             Long offset,
             Optional<String> origin,
             long timestampMicros,
-            Map<String, byte[]> headers) {
-        return new RecordMetadata(
+            Map<HeaderKey, HeaderValue> headers) {
+        return ofPolled(
                 streamId,
                 topicId,
                 partitionId,
                 offset,
-                origin.orElse(null),
+                origin,
                 timestampMicros,
-                Map.copyOf(Objects.requireNonNull(headers, "headers")));
+                Objects.requireNonNull(headers, "headers"));
     }
 
     /**
@@ -129,7 +130,7 @@ public final class RecordMetadata implements Serializable {
      * @param offset the offset of the message
      * @param origin the origin of a message of a shadow topic, empty for a topic of this cluster
      * @param timestampMicros the time the message was appended to the log, in microseconds since the epoch
-     * @param userHeaders the user headers of the message, which the metadata reads and does not change
+     * @param userHeaders the user headers of the message, null for none, which the metadata reads and does not change
      * @return the metadata
      */
     public static RecordMetadata ofPolled(
@@ -142,11 +143,16 @@ public final class RecordMetadata implements Serializable {
             Map<HeaderKey, HeaderValue> userHeaders) {
         if (userHeaders == null || userHeaders.isEmpty()) {
             return new RecordMetadata(
-                    streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, Map.of());
+                    streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, NO_HEADERS);
         }
-        RecordMetadata metadata =
-                new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, null);
-        metadata.userHeaders = userHeaders;
+        Header[] headers = new Header[userHeaders.size()];
+        int index = 0;
+        for (Map.Entry<HeaderKey, HeaderValue> header : userHeaders.entrySet()) {
+            headers[index++] = new Header(header.getKey(), header.getValue());
+        }
+        RecordMetadata metadata = new RecordMetadata(
+                streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, headers);
+        metadata.headerMap = Collections.unmodifiableMap(userHeaders);
         return metadata;
     }
 
@@ -186,19 +192,22 @@ public final class RecordMetadata implements Serializable {
     }
 
     /**
-     * The user headers of the message by key. A value holds the bytes that Iggy stores for it, whatever its kind: the
-     * UTF-8 bytes of a string, the little-endian bytes of a number.
+     * The user headers of the message, as Iggy stores them: a key and a value each keep their kind and their bytes, so
+     * a string key {@code "A"} and a uint8 key {@code 65} are two headers.
      *
      * @return the headers, empty when the message has none
      */
-    public Map<String, byte[]> getHeaders() {
-        if (headers == null) {
-            Map<String, byte[]> converted = new HashMap<>(userHeaders.size() * 2);
-            userHeaders.forEach((key, value) -> converted.put(key.toString(), value.value()));
-            headers = Collections.unmodifiableMap(converted);
-            userHeaders = null;
+    public Map<HeaderKey, HeaderValue> getHeaders() {
+        if (headerMap == null) {
+            Header[] stored = headers == null ? NO_HEADERS : headers;
+            Map<HeaderKey, HeaderValue> converted = new HashMap<>(stored.length * 2);
+            for (Header header : stored) {
+                converted.put(
+                        new HeaderKey(header.keyKind, header.key), new HeaderValue(header.valueKind, header.value));
+            }
+            headerMap = Collections.unmodifiableMap(converted);
         }
-        return headers;
+        return headerMap;
     }
 
     @Override
@@ -216,16 +225,12 @@ public final class RecordMetadata implements Serializable {
                 && Objects.equals(offset, that.offset)
                 && Objects.equals(origin, that.origin)
                 && Objects.equals(timestampMicros, that.timestampMicros)
-                && headersEqual(getHeaders(), that.getHeaders());
+                && getHeaders().equals(that.getHeaders());
     }
 
     @Override
     public int hashCode() {
-        int headersHash = 0;
-        for (Map.Entry<String, byte[]> header : getHeaders().entrySet()) {
-            headersHash += header.getKey().hashCode() ^ Arrays.hashCode(header.getValue());
-        }
-        return Objects.hash(streamId, topicId, partitionId, offset, origin, timestampMicros, headersHash);
+        return Objects.hash(streamId, topicId, partitionId, offset, origin, timestampMicros, getHeaders());
     }
 
     @Override
@@ -241,20 +246,24 @@ public final class RecordMetadata implements Serializable {
                 + '}';
     }
 
-    private void writeObject(ObjectOutputStream out) throws IOException {
-        getHeaders();
-        out.defaultWriteObject();
-    }
+    /**
+     * A user header in plain fields, which Java serialization and Kryo both write: the SDK's records are not
+     * Serializable.
+     */
+    private static final class Header implements Serializable {
 
-    private static boolean headersEqual(Map<String, byte[]> left, Map<String, byte[]> right) {
-        if (left.size() != right.size()) {
-            return false;
+        private static final long serialVersionUID = 1L;
+
+        private final HeaderKind keyKind;
+        private final byte[] key;
+        private final HeaderKind valueKind;
+        private final byte[] value;
+
+        private Header(HeaderKey key, HeaderValue value) {
+            this.keyKind = key.kind();
+            this.key = key.value();
+            this.valueKind = value.kind();
+            this.value = value.value();
         }
-        for (Map.Entry<String, byte[]> header : left.entrySet()) {
-            if (!Arrays.equals(header.getValue(), right.get(header.getKey()))) {
-                return false;
-            }
-        }
-        return true;
     }
 }

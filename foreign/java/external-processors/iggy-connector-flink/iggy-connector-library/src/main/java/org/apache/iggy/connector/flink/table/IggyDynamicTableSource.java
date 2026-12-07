@@ -21,7 +21,9 @@ package org.apache.iggy.connector.flink.table;
 
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.DeserializationSchema;
+import org.apache.flink.api.common.serialization.SerializerConfigImpl;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -87,8 +89,10 @@ final class IggyDynamicTableSource implements ScanTableSource, SupportsReadingMe
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext context) {
         DeserializationSchema<RowData> format = decodingFormat.createRuntimeDecoder(context, physicalDataType);
+        TypeSerializer<RowData> physicalSerializer =
+                context.<RowData>createTypeInformation(physicalDataType).createSerializer(new SerializerConfigImpl());
         RowDataIggySource source = new RowDataIggySource(
-                settings, new RowDataDeserializationSchema(format, metadataColumns), clientFactory);
+                settings, new RowDataDeserializationSchema(format, physicalSerializer, metadataColumns), clientFactory);
         TypeInformation<RowData> producedType = context.createTypeInformation(producedDataType);
         WatermarkStrategy<RowData> strategy =
                 watermarkStrategy == null ? WatermarkStrategy.noWatermarks() : watermarkStrategy;

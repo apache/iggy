@@ -82,7 +82,7 @@ class IggyDynamicTableSourceFactoryTest {
         assertThat(settings.topic()).isEqualTo("payments");
         assertThat(settings.consumerGroup()).isEqualTo("billing");
         assertThat(settings.pollBatchSize()).isEqualTo(42L);
-        assertThat(settings.shadows()).isEmpty();
+        assertThat(settings.geoSources()).isNull();
     }
 
     @Test
@@ -92,7 +92,7 @@ class IggyDynamicTableSourceFactoryTest {
 
         ScanSettings settings = createIggySource(options).settings();
 
-        assertThat(settings.shadows()).hasValue(GeoSources.BOTH);
+        assertThat(settings.geoSources()).isEqualTo(GeoSources.BOTH);
         assertThat(settings.discoveryInterval()).isEqualTo(Duration.ofSeconds(5));
     }
 
@@ -105,11 +105,11 @@ class IggyDynamicTableSourceFactoryTest {
 
         ScanSettings settings = createIggySource(options).settings();
 
-        assertThat(settings.shadows()).hasValue(GeoSources.SHADOWS_ONLY);
+        assertThat(settings.geoSources()).isEqualTo(GeoSources.SHADOWS_ONLY);
         assertThat(settings.discoveryInterval()).isEqualTo(Duration.ofSeconds(2));
 
         options.put("shadows.sources", "local-only");
-        assertThat(createIggySource(options).settings().shadows()).hasValue(GeoSources.LOCAL_ONLY);
+        assertThat(createIggySource(options).settings().geoSources()).isEqualTo(GeoSources.LOCAL_ONLY);
     }
 
     @Test
@@ -162,9 +162,18 @@ class IggyDynamicTableSourceFactoryTest {
     void badValuesAreRefused() {
         assertRefused("address", "http://localhost:3000", "is not a TCP address");
         assertRefused("stream", " ", "'stream' must not be blank");
-        assertRefused("scan.poll.batch-size", "0", "must be positive");
+        assertRefused("scan.poll.batch-size", "0", "must be between 1 and 4294967295, got 0");
+        assertRefused("scan.poll.batch-size", "4294967296", "must be between 1 and 4294967295, got 4294967296");
         assertRefused("retries", "-1", "must not be negative");
         assertRefused("tls", "maybe", "tls");
+    }
+
+    @Test
+    void aPollBatchSizeThatFitsInAU32IsAccepted() {
+        Map<String, String> options = options();
+        options.put("scan.poll.batch-size", "4294967295");
+
+        assertThat(createIggySource(options).settings().pollBatchSize()).isEqualTo(4_294_967_295L);
     }
 
     @Test

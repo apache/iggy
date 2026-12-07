@@ -130,7 +130,7 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     public void write(T element, Context context) throws IOException {
         log.debug("IggySinkWriter.write() called - element: {}, buffer size: {}", element, buffer.size());
         byte[] payload = serializer.serialize(element);
-        if (buffer.isEmpty()) {
+        if (buffer.isEmpty() && partitioningStrategy != PartitioningStrategy.BALANCED) {
             batchPartitionKey = serializer.extractPartitionKey(element);
         }
         buffer.add(createMessage(payload));

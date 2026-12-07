@@ -146,8 +146,9 @@ position as the consumer group's external offset.
 ### Records, timestamps and watermarks
 
 Each record's `RecordMetadata` holds its stream, topic, partition and offset,
-the time Iggy appended the message, in microseconds, and its user headers,
-and the source gives each record the time Iggy appended it, in milliseconds,
+the time Iggy appended the message, in microseconds, and its user headers as
+the SDK's `HeaderKey` and `HeaderValue`, which keep the kind of each key and
+value, and the source gives each record the time Iggy appended it, in milliseconds,
 as its Flink timestamp. Each partition emits through its own split output, so
 Flink keeps a watermark per partition and takes the lowest. A partition that
 receives no messages holds that watermark back unless the watermark strategy
@@ -310,10 +311,10 @@ INSERT INTO large_payments SELECT id, amount FROM payments WHERE amount > 1000;
 | `tls` | no | `false` | Connect with TLS. |
 | `connection.timeout` | no | `30 s` | How long to wait for the connection. |
 | `request.timeout` | no | `30 s` | How long to wait for the answer to a request. |
-| `retries` | no | `3` | How many times the client sends a failed request again. |
-| `retry.backoff` | no | `100 ms` | How long the client waits before it sends a failed request again. |
+| `retries` | no | `3` | How many times the client tries to reconnect after it loses the connection to the server. |
+| `retry.backoff` | no | `100 ms` | How long the client waits between two attempts to reconnect. |
 | `consumer-group` | to read | | The consumer group whose external offsets the source stores. It must exist on the topic. |
-| `scan.poll.batch-size` | no | `100` | How many messages the source polls from a partition at once. |
+| `scan.poll.batch-size` | no | `100` | How many messages the source polls from a partition at once, at most 4294967295. |
 | `shadows` | no | `false` | Read the geo topic with its shadow topics. |
 | `shadows.sources` | no | `both` | With `shadows`: `both`, `local-only` or `shadows-only`. |
 | `shadows.discovery-interval` | no | `5 s` | With `shadows`: how often the source looks for shadow topics that appeared or went away. |
@@ -346,10 +347,24 @@ external offsets before the job starts.
 | `partition` | `INT NOT NULL` | The partition of the message. |
 | `offset` | `BIGINT NOT NULL` | The offset of the message in its partition. |
 | `timestamp` | `TIMESTAMP_LTZ(3) NOT NULL` | The time the message was appended to the log. |
-| `headers` | `MAP<STRING, BYTES> NOT NULL` | The user headers. A value holds the bytes Iggy stores for it: the UTF-8 bytes of a string, the little-endian bytes of a number. |
+| `headers` | `MAP<STRING, BYTES> NOT NULL` | The user headers, by the key encoding below. A value holds the bytes Iggy stores for it: the UTF-8 bytes of a string, the little-endian bytes of a number. |
 
 The metadata columns are read only. Declare them `VIRTUAL` in a table that
 the job also writes to, and the sink ignores them.
+
+An Iggy header key has a kind, so a string key `A` and a uint8 key `65` are
+two headers. The `headers` column keeps them apart with the key's kind:
+
+- A string key is its text: `headers['trace-id']`.
+- A key of another kind is the lowercase kind, a colon and the key's bytes in
+  lowercase hex: the uint8 key `65` is `headers['uint8:41']`, the raw key
+  `0x0a0b` is `headers['raw:0a0b']`. The kinds are `raw`, `bool`, `int8`,
+  `int16`, `int32`, `int64`, `int128`, `uint8`, `uint16`, `uint32`, `uint64`,
+  `uint128`, `float32` and `float64`.
+
+A message whose string key spells another of its keys this way, such as a
+string key `uint8:41` next to the uint8 key `65`, fails the source when the
+query reads `headers`, rather than lose one of the two.
 
 #### Geo topics in SQL
 
@@ -450,9 +465,9 @@ The script:
    and from `archive.apache.org` when the mirror no longer has it. It checks
    the tarball against the SHA-512 that `archive.apache.org` publishes and
    extracts it there, unless `FLINK_HOME` names a distribution.
-3. Runs `./gradlew :iggy-connector-library:e2eTest`, which builds the connector
-   with its dependencies into one jar for the cluster's `lib/` and a jar with
-   the DataStream test job.
+3. Runs `./gradlew :iggy-connector-library:e2eTest`, which builds the SQL
+   bundle, the jar that `flink-sql-connector` publishes, for the cluster's
+   `lib/` and a jar with the DataStream test job.
 
 The tests start two single-node clusters, `dc-a` and `dc-b`, that read each
 other's geo topics through `fs` buckets, and a Flink cluster with one

@@ -24,9 +24,15 @@ import org.apache.flink.table.data.GenericMapData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.types.DataType;
+import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.RecordMetadata;
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderKind;
+import org.apache.iggy.message.HeaderValue;
 
 import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -82,9 +88,32 @@ enum ReadableMetadata {
         return converter.apply(metadata);
     }
 
+    /**
+     * The headers by column key: the text of a string key, and {@code <kind>:<hex bytes>} for a key of another kind,
+     * so that a uint8 key 65 is {@code uint8:41} and stays apart from a string key {@code A}.
+     */
     private static Object headers(RecordMetadata metadata) {
-        Map<StringData, byte[]> headers = new HashMap<>(metadata.getHeaders().size() * 2);
-        metadata.getHeaders().forEach((key, value) -> headers.put(StringData.fromString(key), value));
-        return new GenericMapData(headers);
+        Map<HeaderKey, HeaderValue> headers = metadata.getHeaders();
+        Map<StringData, byte[]> column = new HashMap<>(headers.size() * 2);
+        for (Map.Entry<HeaderKey, HeaderValue> header : headers.entrySet()) {
+            String columnKey = columnKey(header.getKey());
+            if (column.put(StringData.fromString(columnKey), header.getValue().value()) != null) {
+                throw new ConnectorException(
+                        "Two headers of the message at offset " + metadata.getOffset() + " of partition "
+                                + metadata.getPartitionId() + " of " + metadata.getStreamId() + "/"
+                                + metadata.getTopicId() + " have the key '" + columnKey
+                                + "' in the headers column: a string key spells the key of another kind",
+                        ConnectorException.ErrorCode.SERIALIZATION_ERROR,
+                        false);
+            }
+        }
+        return new GenericMapData(column);
+    }
+
+    private static String columnKey(HeaderKey key) {
+        if (key.kind() == HeaderKind.String) {
+            return key.toString();
+        }
+        return key.kind().name().toLowerCase(Locale.ROOT) + ":" + HexFormat.of().formatHex(key.value());
     }
 }

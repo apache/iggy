@@ -25,7 +25,6 @@ import org.apache.iggy.connector.config.IggyConnectionConfig;
 import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.time.Duration;
-import java.util.Optional;
 
 /**
  * The validated options of an Iggy table source, apart from its format.
@@ -46,9 +45,4 @@ record ScanSettings(
         long pollBatchSize,
         @Nullable GeoSources geoSources,
         Duration discoveryInterval)
-        implements Serializable {
-
-    Optional<GeoSources> shadows() {
-        return Optional.ofNullable(geoSources);
-    }
-}
+        implements Serializable {}
