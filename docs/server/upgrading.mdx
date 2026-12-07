@@ -54,7 +54,7 @@ Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6
 
 Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
 
-Revision 9 adds the `geo_link` mode of geo topics. To move from revision 8 to 9, stop every node, keep its existing data directory and restart the cluster on the new build. Revision 8 cannot restart from a directory whose metadata holds a `geo_link` topic or a shadow of one.
+Revision 9 lets a geo topic add partitions. Revision 10 adds the `geo_link` mode of geo topics. To move from revision 8 or 9 to 10, stop every node, keep its existing data directory and restart the cluster on the new build. Revisions 8 and 9 cannot restart from a directory whose metadata holds a `geo_link` topic or a shadow of one.
 
 External Rust implementations of `ClusterClient` must implement the four new membership methods and `get_cluster_identity` when upgrading.
 
