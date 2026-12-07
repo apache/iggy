@@ -133,6 +133,8 @@ These numbers are the chunk payload. iceoryx2 adds a header to each chunk and a 
 
 A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space is not there, the server refuses that connection and logs the warning `cannot create a shared memory connection`. The server and its other connections keep running.
 
+The check and the setup are two steps, and another process can use the free space between them. iceoryx2 writes the small objects of a connection, under 100 KiB, as it creates them, and it cannot reserve their memory first. If `/dev/shm` is full at such a write, the kernel stops the writing process, server or client, with `SIGBUS`. So keep spare room in `/dev/shm` above the sum of the pools, also for many clients that connect at the same time.
+
 Each shard serves at most 256 connections over the link at one time.
 
 ### Files
