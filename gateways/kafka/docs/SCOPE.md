@@ -308,9 +308,9 @@ below it are still open for the issues that build on top of it.
     second round trip to learn something the one call already told it.
   - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096,
     still a pre-decode ceiling, not a usability one): a duplicate name never reaches the bridge at
-    all (rejected up front, see above), a request naming more than 100 distinct non-duplicate
-    topics (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is rejected outright (`POLICY_VIOLATION`,
-    no bridge call for any of them), and the
+    all (rejected up front, see above), a request naming more than 100 distinct topics
+    (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`, a repeated name counting once) is rejected
+    outright (`POLICY_VIOLATION`, no bridge call for any of them), and the
     request's own wire `timeout_ms` (clamped to `[1s, 30s]`) now bounds the whole handler's
     aggregate bridge work, not just decoded and discarded - a deadline that fires answers every
     topic `REQUEST_TIMED_OUT` rather than continuing to hold the shared lockstep `IggyClient`.
