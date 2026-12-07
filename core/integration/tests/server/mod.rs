@@ -70,6 +70,9 @@ mod geo_link_flow_faults_fs;
 // did not pull, and a peer that adopts a trimmed topic starts at its first
 // offset.
 mod geo_link_flow_retention_fs;
+// Consumer positions of a geo_link topic whose messages the peer pulled: a
+// group or a plain consumer resumes in the peer after a failover.
+mod geo_link_flow_positions;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
