@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use crate::utils::ClientFactory;
+use crate::utils::ipc_link::IpcMonitor;
 use crate::{
     actors::{
         ApiLabel, BatchMetrics, BenchmarkInit,
@@ -36,6 +37,8 @@ pub struct LowLevelProducerClient {
     client_factory: Arc<dyn ClientFactory>,
     config: BenchmarkProducerConfig,
     client: Option<IggyClient>,
+    /// Set by the wait in a run with the shared memory link.
+    ipc: Option<IpcMonitor>,
     stream_id: Identifier,
     topic_id: Identifier,
     partitioning: Partitioning,
@@ -47,6 +50,7 @@ impl LowLevelProducerClient {
             client_factory,
             config,
             client: None,
+            ipc: None,
             stream_id: Identifier::default(),
             topic_id: Identifier::default(),
             partitioning: Partitioning::partition_id(0),
@@ -113,18 +117,24 @@ impl BenchmarkInit for LowLevelProducerClient {
         Ok(())
     }
 
-    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
         let client = self.client.as_ref().expect("client not initialized");
-        self.client_factory
+        self.ipc = self
+            .client_factory
             .wait_until_uses_ipc(client, actor, actor_id)
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        let client = self.client.as_ref().expect("client not initialized");
-        self.client_factory
-            .ensure_uses_ipc(client, actor, actor_id)
-            .await
+        match &self.ipc {
+            Some(ipc) => ipc.check(actor, actor_id).await,
+            None => Ok(()),
+        }
     }
 }
 impl ApiLabel for LowLevelProducerClient {

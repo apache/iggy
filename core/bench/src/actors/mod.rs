@@ -38,14 +38,18 @@ pub trait BenchmarkInit: Send + Sync {
     async fn setup(&mut self) -> Result<(), IggyError>;
 
     /// Returns once every connection of the client that `setup` signed in uses the shared
-    /// memory link, when the run asked for the link. `actor` and `actor_id` name the client in
-    /// the log.
-    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
+    /// memory link, when the run asked for the link, and keeps the monitor of the link for
+    /// [`Self::ensure_uses_ipc`]. `actor` and `actor_id` name the client in the log.
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError>;
 
-    /// Fails when a connection of the client left the shared memory link, when the run asked for
-    /// the link. An actor asks after each measured batch and out of its latency, so that a run
-    /// stops before it reports TCP as shared memory. `actor` and `actor_id` name the client in
-    /// the log.
+    /// Fails when a connection of the client used TCP after the wait, when the run asked for the
+    /// link. Without the link it returns at once. An actor asks after each measured batch and
+    /// out of its latency, so that a run stops before it reports TCP as shared memory. `actor`
+    /// and `actor_id` name the client in the log.
     async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
 }
 

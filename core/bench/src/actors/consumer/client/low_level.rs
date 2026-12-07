@@ -20,6 +20,7 @@ use crate::actors::consumer::client::interface::{BenchmarkConsumerConfig, Consum
 use crate::actors::{ApiLabel, BatchMetrics, BenchmarkInit};
 use crate::benchmarks::common::create_consumer;
 use crate::utils::ClientFactory;
+use crate::utils::ipc_link::IpcMonitor;
 use crate::utils::readiness::is_probe;
 use crate::utils::{batch_total_size_bytes, batch_user_size_bytes};
 use bench_report::actor_kind::ActorKind;
@@ -34,6 +35,8 @@ pub struct LowLevelConsumerClient {
     client_factory: Arc<dyn ClientFactory>,
     config: BenchmarkConsumerConfig,
     client: Option<IggyClient>,
+    /// Set by the wait in a run with the shared memory link.
+    ipc: Option<IpcMonitor>,
     consumer: Option<Consumer>,
     stream_id: Identifier,
     topic_id: Identifier,
@@ -50,6 +53,7 @@ impl LowLevelConsumerClient {
             client_factory,
             config,
             client: None,
+            ipc: None,
             consumer: None,
             stream_id: Identifier::default(),
             topic_id: Identifier::default(),
@@ -221,18 +225,24 @@ impl BenchmarkInit for LowLevelConsumerClient {
         Ok(())
     }
 
-    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
         let client = self.client.as_ref().expect("client not initialized");
-        self.client_factory
+        self.ipc = self
+            .client_factory
             .wait_until_uses_ipc(client, actor, actor_id)
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        let client = self.client.as_ref().expect("client not initialized");
-        self.client_factory
-            .ensure_uses_ipc(client, actor, actor_id)
-            .await
+        match &self.ipc {
+            Some(ipc) => ipc.check(actor, actor_id).await,
+            None => Ok(()),
+        }
     }
 }
 

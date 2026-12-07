@@ -17,9 +17,7 @@
 
 use crate::args::common::IggyBenchArgs;
 use crate::args::transport::{BenchmarkTransportCommand, TcpArgs};
-use crate::utils::ipc_link::{
-    IPC_MOVE_TIMEOUT, ensure_client_uses_link, wait_until_client_uses_link,
-};
+use crate::utils::ipc_link::{IPC_MOVE_TIMEOUT, IpcMonitor, wait_until_client_uses_link};
 use async_trait::async_trait;
 use bench_report::actor_kind::ActorKind;
 use iggy::http::http_client::HttpClient;
@@ -56,25 +54,15 @@ pub trait ClientFactory: Sync + Send {
     }
 
     /// Returns once every connection of `client` uses the shared memory link, when the run
-    /// asked for the link. Only TCP has it. `actor` and `actor_id` name the client in the log.
+    /// asked for the link, with the monitor of the link. Only TCP has it. `actor` and
+    /// `actor_id` name the client in the log.
     async fn wait_until_uses_ipc(
         &self,
         _client: &IggyClient,
         _actor: ActorKind,
         _actor_id: u32,
-    ) -> Result<(), IggyError> {
-        Ok(())
-    }
-
-    /// Fails when a connection of `client` left the shared memory link, when the run asked for
-    /// the link. Only TCP has it. `actor` and `actor_id` name the client in the log.
-    async fn ensure_uses_ipc(
-        &self,
-        _client: &IggyClient,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> Result<(), IggyError> {
-        Ok(())
+    ) -> Result<Option<IpcMonitor>, IggyError> {
+        Ok(None)
     }
 }
 
@@ -199,26 +187,16 @@ impl ClientFactory for TcpClientFactory {
         client: &IggyClient,
         actor: ActorKind,
         actor_id: u32,
-    ) -> Result<(), IggyError> {
+    ) -> Result<Option<IpcMonitor>, IggyError> {
         if !self.ipc {
-            return Ok(());
+            return Ok(None);
         }
         let deadline = *self
             .ipc_deadline
             .get_or_init(|| Instant::now() + IPC_MOVE_TIMEOUT);
-        wait_until_client_uses_link(client, deadline, actor, actor_id).await
-    }
-
-    async fn ensure_uses_ipc(
-        &self,
-        client: &IggyClient,
-        actor: ActorKind,
-        actor_id: u32,
-    ) -> Result<(), IggyError> {
-        if !self.ipc {
-            return Ok(());
-        }
-        ensure_client_uses_link(client, actor, actor_id).await
+        wait_until_client_uses_link(client, deadline, actor, actor_id)
+            .await
+            .map(Some)
     }
 
     fn transport(&self) -> TransportProtocol {
