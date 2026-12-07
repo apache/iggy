@@ -1,0 +1,976 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::connection::{Connection, Expect, FetchedSection, Reply};
+use crate::error::LinkError;
+use crate::fetch::{FetchRequest, FetchedPartition};
+use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
+use crate::session::Session;
+use crate::settings::PeerLinkSettings;
+use crate::transport::TlsContext;
+use crate::wire::request_frame;
+use futures::future::join_all;
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_ROUTE_CODE,
+};
+use iggy_binary_protocol::consensus::{Operation, operation_for_code};
+use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
+use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
+use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
+use iggy_binary_protocol::responses::messages::partition_route::PartitionRouteResponse;
+use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
+use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
+use iggy_common::{ClusterNodeRole, IggyError};
+use server_common::MESSAGE_ALIGN;
+use server_common::iobuf::Owned;
+use std::cell::{Cell, RefCell};
+use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
+
+const RETRY_PAUSE: Duration = Duration::from_millis(20);
+const RETRY_PAUSE_MAX: Duration = Duration::from_millis(500);
+/// The peer answers a fetch before the timeout of the request. A reply that
+/// is still missing this long after it is lost.
+const FETCH_REPLY_SLACK: Duration = Duration::from_secs(1);
+
+/// A client of one peer cluster, for one shard.
+///
+/// The link is not `Send`: the thread that creates it makes every call, and
+/// the calls run on the `compio` runtime of that thread. Clones share the
+/// session, the connections and the route cache, so a shard that reaches one
+/// peer cluster from several tasks clones one link. Any number of calls can
+/// run at once.
+///
+/// The link holds one session on the peer and at most one connection to each
+/// peer node. It opens a connection when a call first needs the node, and
+/// again, after a backoff, when a call needs a node whose connection ended.
+#[derive(Clone)]
+pub struct PeerLink {
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    settings: PeerLinkSettings,
+    tls: Option<TlsContext>,
+    session: Rc<RefCell<Session>>,
+    nodes: RefCell<Vec<Rc<Node>>>,
+    /// The node that takes the metadata writes.
+    leader: Cell<Option<SocketAddr>>,
+    nodes_known: Cell<bool>,
+    /// A cluster of one node serves every partition, whatever replica id a
+    /// route names.
+    single_node: Cell<bool>,
+    routes: RefCell<RouteCache>,
+}
+
+struct Node {
+    address: SocketAddr,
+    replica_id: Cell<Option<u8>>,
+    connection: RefCell<Option<Rc<Connection>>>,
+    /// One caller connects, the others wait for its connection.
+    connecting: futures::lock::Mutex<()>,
+    retry_at: Cell<Option<Instant>>,
+    backoff: Cell<Duration>,
+}
+
+/// One node of the peer cluster, as the link knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerNode {
+    pub address: SocketAddr,
+    /// `None` for a seed address that the peer cluster did not list.
+    pub replica_id: Option<u8>,
+    pub is_leader: bool,
+    pub is_connected: bool,
+}
+
+/// The partition a partition request goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionTarget {
+    pub key: PartitionKey,
+    /// The partition history the request is for. `None` takes the history
+    /// the partition has now.
+    pub incarnation: Option<u64>,
+    /// The consumer group owner generation, zero without a group.
+    pub owner_generation: u64,
+}
+
+impl PeerLink {
+    /// Builds a link. It connects on the first call.
+    ///
+    /// With TLS and a CA file this reads the file, so build the link before
+    /// the shard serves.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Settings`] for settings the link cannot use.
+    pub fn new(settings: PeerLinkSettings) -> Result<Self, LinkError> {
+        settings.validate()?;
+        let tls = settings.tls.as_ref().map(TlsContext::new).transpose()?;
+        let nodes = settings
+            .addresses
+            .iter()
+            .map(|address| Rc::new(Node::new(*address, settings.reconnect_backoff)))
+            .collect();
+        Ok(Self {
+            inner: Rc::new(Inner {
+                settings,
+                tls,
+                session: Rc::new(RefCell::new(Session::new()?)),
+                nodes: RefCell::new(nodes),
+                leader: Cell::new(None),
+                nodes_known: Cell::new(false),
+                single_node: Cell::new(false),
+                routes: RefCell::new(RouteCache::default()),
+            }),
+        })
+    }
+
+    /// Reaches the peer cluster, signs in and learns its nodes. Optional:
+    /// every call does the same when it has to.
+    ///
+    /// # Errors
+    /// Returns the error of the last node tried when none answered.
+    pub async fn connect(&self) -> Result<(), LinkError> {
+        self.refresh_nodes().await
+    }
+
+    /// The user the session signed in as, once a call reached the peer.
+    #[must_use]
+    pub fn user_id(&self) -> Option<u32> {
+        self.inner
+            .session
+            .borrow()
+            .bound()
+            .map(|bound| bound.user_id)
+    }
+
+    /// The nodes the link knows now.
+    #[must_use]
+    pub fn nodes(&self) -> Vec<PeerNode> {
+        let leader = self.inner.leader.get();
+        self.inner
+            .nodes
+            .borrow()
+            .iter()
+            .map(|node| PeerNode {
+                address: node.address,
+                replica_id: node.replica_id.get(),
+                is_leader: leader == Some(node.address),
+                is_connected: node
+                    .connection
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|connection| !connection.is_closed()),
+            })
+            .collect()
+    }
+
+    /// Asks the peer cluster for its nodes and their roles again.
+    ///
+    /// # Errors
+    /// Returns the error of the last node tried when none answered.
+    pub async fn refresh_nodes(&self) -> Result<(), LinkError> {
+        let deadline = self.deadline();
+        let mut last = LinkError::Unreachable;
+        for node in self.nodes_leader_first() {
+            let answer = self
+                .node_request(
+                    &node,
+                    GET_CLUSTER_METADATA_CODE,
+                    self.read_context(),
+                    &GetClusterMetadataRequest,
+                    deadline,
+                )
+                .await;
+            match answer {
+                Ok(payload) => {
+                    let roster = ClusterMetadataResponse::decode_from(payload.bytes())?;
+                    self.apply_roster(&roster, &node);
+                    return Ok(());
+                }
+                Err(error) if error.is_retryable() => last = error,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last)
+    }
+
+    /// Sends the request of command `code` to the peer cluster and decodes
+    /// the reply as `S`.
+    ///
+    /// For every command that names no partition in its header: the reads of
+    /// streams, topics, consumer groups and metadata changes, and the
+    /// metadata writes. The link retries a refusal that left the peer
+    /// unchanged until the request timeout, and follows the node that takes
+    /// the metadata writes. A write whose reply was lost comes back as
+    /// [`LinkError::ConnectionLost`] or [`LinkError::Timeout`] and is not
+    /// sent twice.
+    ///
+    /// # Errors
+    /// Returns the last [`LinkError`] when no attempt got its reply.
+    pub async fn call<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        request: &R,
+    ) -> Result<S, LinkError> {
+        let payload = self.cluster_exchange(code, request).await?;
+        Ok(S::decode_from(payload.bytes())?)
+    }
+
+    /// [`Self::call`] for a command whose reply has no payload.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn send<R: WireEncode>(&self, code: u32, request: &R) -> Result<(), LinkError> {
+        self.cluster_exchange(code, request).await.map(drop)
+    }
+
+    /// Sends the request of command `code` to the primary of a partition and
+    /// decodes the reply as `S`.
+    ///
+    /// For the commands the primary of a partition serves, such as the read
+    /// and the store of a consumer offset. Retries as [`Self::call`] does,
+    /// and asks for the route again when the primary moved.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Fenced`] when the partition has another history
+    /// than `target` names, else the last [`LinkError`].
+    pub async fn call_partition<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        target: &PartitionTarget,
+        request: &R,
+    ) -> Result<S, LinkError> {
+        let payload = self.partition_exchange(code, target, request).await?;
+        Ok(S::decode_from(payload.bytes())?)
+    }
+
+    /// [`Self::call_partition`] for a command whose reply has no payload.
+    ///
+    /// # Errors
+    /// As [`Self::call_partition`].
+    pub async fn send_partition<R: WireEncode>(
+        &self,
+        code: u32,
+        target: &PartitionTarget,
+        request: &R,
+    ) -> Result<(), LinkError> {
+        self.partition_exchange(code, target, request)
+            .await
+            .map(drop)
+    }
+
+    /// The primary and the history of a partition, from the cache or from
+    /// the peer.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Rejected`] when the peer has no such partition,
+    /// and a retryable error while no node names a primary.
+    pub async fn partition_route(&self, key: &PartitionKey) -> Result<PartitionRoute, LinkError> {
+        self.resolve_route(key, self.deadline()).await
+    }
+
+    /// Reads the targets of `request`, each from the primary of its
+    /// partition, and returns one entry per target in the order of the
+    /// targets.
+    ///
+    /// Targets of different nodes go out as one request per node, at once,
+    /// and each node applies `wait`, `min_count`, `count` and `max_bytes` to
+    /// its own targets. The call does not retry: a partition that was not
+    /// read carries its error, and the link has already dropped the route of
+    /// a primary that moved or did not answer, so the next fetch asks for it
+    /// again.
+    ///
+    /// # Errors
+    /// Returns an error when the request names no partition or no node of
+    /// the peer cluster is reachable. Every other failure is the status of a
+    /// partition, also [`LinkError::InvalidRequest`] for limits the peer
+    /// would refuse.
+    pub async fn fetch(&self, request: &FetchRequest) -> Result<Vec<FetchedPartition>, LinkError> {
+        if request.targets.is_empty() {
+            return Err(LinkError::InvalidRequest(WireError::Validation(
+                "fetch names no partition".into(),
+            )));
+        }
+        let deadline = self.deadline();
+        self.ensure_nodes().await?;
+        let mut partitions = Vec::with_capacity(request.targets.len());
+        let mut groups: Vec<FetchGroup> = Vec::new();
+        for (index, target) in request.targets.iter().enumerate() {
+            let key = PartitionKey {
+                stream_id: request.stream_id.clone(),
+                topic_id: request.topic_id.clone(),
+                partition_id: target.partition_id,
+            };
+            let routed = match self.resolve_route(&key, deadline).await {
+                Ok(route) => self
+                    .replica_node(route.primary_replica)
+                    .map(|node| (route, node))
+                    .ok_or(LinkError::NotPrimary),
+                Err(error) => Err(error),
+            };
+            let (route, node) = match routed {
+                Ok(routed) => routed,
+                Err(error) => {
+                    partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
+                    continue;
+                }
+            };
+            partitions.push(None);
+            let wire = target.to_wire(target.incarnation.unwrap_or(route.incarnation));
+            match groups
+                .iter_mut()
+                .find(|group| group.replica == route.primary_replica)
+            {
+                Some(group) => group.push(index, key, wire),
+                None => groups.push(FetchGroup::new(
+                    route.primary_replica,
+                    node,
+                    index,
+                    key,
+                    wire,
+                    request.targets.len(),
+                )),
+            }
+        }
+        let replies = join_all(groups.iter_mut().map(|group| {
+            let targets = std::mem::take(&mut group.targets);
+            self.fetch_from(request, &group.node, targets)
+        }))
+        .await;
+        for (group, reply) in groups.iter().zip(replies) {
+            self.place_sections(group, reply, &mut partitions);
+        }
+        Ok(partitions.into_iter().flatten().collect())
+    }
+}
+
+/// The targets of a fetch that one node serves.
+struct FetchGroup {
+    replica: u8,
+    node: Rc<Node>,
+    /// Where each target sits in the request, with the key of its route.
+    members: Vec<(usize, PartitionKey)>,
+    targets: Vec<FetchMessagesTarget>,
+}
+
+impl FetchGroup {
+    fn new(
+        replica: u8,
+        node: Rc<Node>,
+        index: usize,
+        key: PartitionKey,
+        target: FetchMessagesTarget,
+        capacity: usize,
+    ) -> Self {
+        let mut group = Self {
+            replica,
+            node,
+            members: Vec::with_capacity(capacity),
+            targets: Vec::with_capacity(capacity),
+        };
+        group.push(index, key, target);
+        group
+    }
+
+    fn push(&mut self, index: usize, key: PartitionKey, target: FetchMessagesTarget) {
+        self.members.push((index, key));
+        self.targets.push(target);
+    }
+}
+
+/// The reply frame of a call and where its payload sits.
+struct Payload {
+    frame: Owned<MESSAGE_ALIGN>,
+    range: Range<usize>,
+}
+
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        &self.frame.as_slice()[self.range.clone()]
+    }
+}
+
+impl PeerLink {
+    async fn cluster_exchange<R: WireEncode>(
+        &self,
+        code: u32,
+        request: &R,
+    ) -> Result<Payload, LinkError> {
+        let deadline = self.deadline();
+        let replicated = operation_for_code(code) != Operation::NonReplicated;
+        let mut retries = Retries::new(deadline);
+        let mut attempt = 0_usize;
+        let mut refused = None;
+        loop {
+            let node = self.cluster_node(attempt, refused)?;
+            let context = if replicated {
+                PartitionContext::default()
+            } else {
+                self.read_context()
+            };
+            let error = match self
+                .node_request(&node, code, context, request, deadline)
+                .await
+            {
+                Ok(payload) => {
+                    if replicated {
+                        self.inner.leader.set(Some(node.address));
+                    }
+                    return Ok(payload);
+                }
+                Err(error) => error,
+            };
+            let again = match &error {
+                LinkError::NotPrimary => {
+                    self.leader_moved(&node).await;
+                    refused = Some(node.address);
+                    attempt += 1;
+                    true
+                }
+                LinkError::Unreachable => {
+                    refused = Some(node.address);
+                    attempt += 1;
+                    true
+                }
+                LinkError::ConnectionLost => {
+                    refused = Some(node.address);
+                    attempt += 1;
+                    !replicated
+                }
+                error => retries.same_node(error),
+            };
+            if !again || !retries.pause().await {
+                return Err(error);
+            }
+        }
+    }
+
+    async fn partition_exchange<R: WireEncode>(
+        &self,
+        code: u32,
+        target: &PartitionTarget,
+        request: &R,
+    ) -> Result<Payload, LinkError> {
+        let deadline = self.deadline();
+        let replicated = operation_for_code(code) != Operation::NonReplicated;
+        let mut retries = Retries::new(deadline);
+        self.ensure_nodes().await?;
+        loop {
+            let error = match self
+                .partition_attempt(code, target, request, deadline)
+                .await
+            {
+                Ok(payload) => return Ok(payload),
+                Err(error) => error,
+            };
+            let again = match &error {
+                LinkError::NotPrimary | LinkError::Unreachable => true,
+                LinkError::ConnectionLost => !replicated,
+                error => retries.same_node(error),
+            };
+            if !again || !retries.pause().await {
+                return Err(error);
+            }
+        }
+    }
+
+    async fn partition_attempt<R: WireEncode>(
+        &self,
+        code: u32,
+        target: &PartitionTarget,
+        request: &R,
+        deadline: Instant,
+    ) -> Result<Payload, LinkError> {
+        let route = self.resolve_route(&target.key, deadline).await?;
+        let replica = route.primary_replica;
+        let Some(node) = self.replica_node(replica) else {
+            self.forget_node(&target.key, replica);
+            return Err(LinkError::NotPrimary);
+        };
+        let context = PartitionContext {
+            incarnation: target.incarnation.unwrap_or(route.incarnation),
+            owner_generation: target.owner_generation,
+            metadata_op: self.inner.session.borrow().metadata_watermark(),
+        };
+        let reply = self
+            .node_request(&node, code, context, request, deadline)
+            .await;
+        if let Err(error) = &reply {
+            self.note_partition_error(&target.key, replica, error);
+        }
+        reply
+    }
+
+    async fn resolve_route(
+        &self,
+        key: &PartitionKey,
+        deadline: Instant,
+    ) -> Result<PartitionRoute, LinkError> {
+        if let Some(route) = self.inner.routes.borrow().fresh(key) {
+            return Ok(route);
+        }
+        self.ensure_nodes().await?;
+        let hint = self.inner.routes.borrow().hint(key);
+        let request = GetPartitionRouteRequest {
+            stream_id: key.stream_id.clone(),
+            topic_id: key.topic_id.clone(),
+            partition_id: key.partition_id,
+        };
+        let leader = self.inner.leader.get();
+        let mut candidates = self.nodes_leader_first();
+        if !self.inner.single_node.get() {
+            candidates.retain(|node| node.replica_id.get().is_some());
+        }
+        // Stable, so the leader stays in front of the nodes without a hint.
+        candidates.sort_by_key(|node| {
+            let replica = node.replica_id.get();
+            if replica == hint.ask_first {
+                0
+            } else if replica == hint.ask_last {
+                2
+            } else {
+                1
+            }
+        });
+        // No node named a primary that the link can use: the route settles.
+        let mut last = LinkError::NotPrimary;
+        for node in candidates {
+            let answer = self
+                .node_request(
+                    &node,
+                    GET_PARTITION_ROUTE_CODE,
+                    self.read_context(),
+                    &request,
+                    deadline,
+                )
+                .await;
+            match answer {
+                Ok(payload) => {
+                    let answer = PartitionRouteResponse::decode_from(payload.bytes())?;
+                    // Zero is the answer of a node that does not serve the
+                    // partition yet.
+                    if answer.incarnation != 0
+                        && let Some(route) =
+                            self.inner.routes.borrow_mut().merge(key, answer.into())
+                    {
+                        return Ok(route);
+                    }
+                }
+                // A backup can miss a new topic, so only the node with the
+                // newest metadata says for good that there is none.
+                Err(LinkError::Rejected(error)) if leader == Some(node.address) => {
+                    return Err(LinkError::Rejected(error));
+                }
+                Err(error @ (LinkError::Permission(_) | LinkError::Protocol(_))) => {
+                    return Err(error);
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    async fn fetch_from(
+        &self,
+        request: &FetchRequest,
+        node: &Node,
+        targets: Vec<FetchMessagesTarget>,
+    ) -> Result<Vec<FetchedSection>, LinkError> {
+        let reply_margin = self.inner.settings.request_timeout;
+        let wire = request.to_wire(targets, reply_margin)?;
+        let context = PartitionContext {
+            metadata_op: request
+                .metadata_op
+                .max(self.inner.session.borrow().metadata_watermark()),
+            ..PartitionContext::default()
+        };
+        let expect = Expect::Fetch {
+            targets: wire.targets.len(),
+            limit: wire.reply_limit(),
+        };
+        let connection = self.connection(node).await?;
+        let reply = compio::time::timeout(
+            request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
+            connection.request(FETCH_MESSAGES_CODE, context, request_frame(&wire), expect),
+        )
+        .await
+        .unwrap_or(Err(LinkError::Timeout));
+        let reply = match reply {
+            Ok(Reply::Fetch(sections)) => Ok(sections),
+            // The peer refused the whole request in the status of the reply.
+            Ok(Reply::Frame { head, frame }) => Err(head
+                .payload(frame.as_slice())
+                .err()
+                .unwrap_or_else(|| LinkError::malformed("fetch reply has no sections"))),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &reply {
+            self.note_session_error(&connection, error);
+        }
+        reply
+    }
+
+    fn place_sections(
+        &self,
+        group: &FetchGroup,
+        reply: Result<Vec<FetchedSection>, LinkError>,
+        partitions: &mut [Option<FetchedPartition>],
+    ) {
+        let mut sections = match reply {
+            Ok(sections) => sections,
+            Err(error) => {
+                for (index, key) in &group.members {
+                    self.note_partition_error(key, group.replica, &error);
+                    partitions[*index] =
+                        Some(FetchedPartition::failed(key.partition_id, error.clone()));
+                }
+                return;
+            }
+        };
+        for (index, key) in &group.members {
+            let section = sections
+                .iter()
+                .position(|section| section.header.partition_id == key.partition_id)
+                .map(|position| sections.swap_remove(position));
+            let partition = match section {
+                Some(section) if section.header.status == STATUS_OK => FetchedPartition {
+                    partition_id: key.partition_id,
+                    status: Ok(()),
+                    current_offset: section.header.current_offset,
+                    next_offset: section.header.next_offset,
+                    messages_count: section.header.messages_count,
+                    context: section.header.context,
+                    batches: section.batches,
+                },
+                Some(section) => {
+                    let error = LinkError::from(IggyError::from_code(section.header.status));
+                    self.note_partition_error(key, group.replica, &error);
+                    FetchedPartition::failed(key.partition_id, error)
+                }
+                // The reply left before this partition could serve.
+                None => FetchedPartition::failed(
+                    key.partition_id,
+                    LinkError::Transient(IggyError::TransientNotAccepted),
+                ),
+            };
+            partitions[*index] = Some(partition);
+        }
+    }
+
+    /// One request to one node, without a retry.
+    async fn node_request<R: WireEncode>(
+        &self,
+        node: &Node,
+        code: u32,
+        context: PartitionContext,
+        request: &R,
+        deadline: Instant,
+    ) -> Result<Payload, LinkError> {
+        let connection = self.connection(node).await?;
+        let reply = compio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            connection.request(code, context, request_frame(request), Expect::Frame),
+        )
+        .await
+        .unwrap_or(Err(LinkError::Timeout));
+        let payload = match reply {
+            Ok(Reply::Frame { head, frame }) => head
+                .payload(frame.as_slice())
+                .map(|range| Payload { frame, range }),
+            Ok(Reply::Fetch(_)) => Err(LinkError::malformed("reply is not a frame")),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &payload {
+            self.note_session_error(&connection, error);
+        }
+        payload
+    }
+
+    /// The connection to `node`, opened when there is none. While the node
+    /// is in its backoff the call fails at once, so a peer that is down
+    /// costs its callers no wait.
+    async fn connection(&self, node: &Node) -> Result<Rc<Connection>, LinkError> {
+        if let Some(connection) = self.live_connection(node) {
+            return Ok(connection);
+        }
+        let _connecting = node.connecting.lock().await;
+        if let Some(connection) = self.live_connection(node) {
+            return Ok(connection);
+        }
+        if node
+            .retry_at
+            .get()
+            .is_some_and(|retry_at| Instant::now() < retry_at)
+        {
+            return Err(LinkError::Unreachable);
+        }
+        let settings = &self.inner.settings;
+        let opened = compio::time::timeout(
+            settings.connect_timeout,
+            Connection::open(
+                node.address,
+                self.inner.tls.as_ref(),
+                settings,
+                Rc::clone(&self.inner.session),
+            ),
+        )
+        .await
+        .unwrap_or(Err(LinkError::Unreachable));
+        match opened {
+            Ok(connection) => {
+                let connection = Rc::new(connection);
+                node.connection.replace(Some(Rc::clone(&connection)));
+                node.retry_at.set(None);
+                node.backoff.set(settings.reconnect_backoff);
+                Ok(connection)
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    LinkError::Unreachable | LinkError::ConnectionLost | LinkError::Timeout
+                ) {
+                    let backoff = node.backoff.get();
+                    node.retry_at.set(Some(Instant::now() + backoff));
+                    node.backoff
+                        .set((backoff * 2).min(settings.reconnect_backoff_max));
+                    debug!(address = %node.address, ?backoff, "peer node is unreachable");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The open connection of `node`, unless it ended or belongs to a
+    /// session the link no longer has.
+    fn live_connection(&self, node: &Node) -> Option<Rc<Connection>> {
+        let session = self.inner.session.borrow().bound();
+        let mut connection = node.connection.borrow_mut();
+        if connection
+            .as_ref()
+            .is_some_and(|open| open.is_closed() || Some(open.bound()) != session)
+        {
+            *connection = None;
+        }
+        connection.clone()
+    }
+
+    /// A refusal as unauthenticated on a bound connection means the peer
+    /// dropped the session, so the next call signs in again.
+    fn note_session_error(&self, connection: &Connection, error: &LinkError) {
+        if matches!(error, LinkError::Permission(IggyError::Unauthenticated))
+            && let Err(error) = self
+                .inner
+                .session
+                .borrow_mut()
+                .reset(connection.bound().session)
+        {
+            warn!(%error, "cannot start a new peer session");
+        }
+    }
+
+    fn note_partition_error(&self, key: &PartitionKey, replica: u8, error: &LinkError) {
+        let mut routes = self.inner.routes.borrow_mut();
+        match error {
+            LinkError::NotPrimary => routes.not_primary(key, replica),
+            LinkError::ConnectionLost | LinkError::Unreachable | LinkError::Timeout => {
+                routes.failed(key, replica);
+            }
+            LinkError::Fenced => routes.invalidate(key),
+            _ => {}
+        }
+    }
+
+    /// The route names a replica the link has no address for.
+    fn forget_node(&self, key: &PartitionKey, replica: u8) {
+        self.inner.routes.borrow_mut().failed(key, replica);
+        self.inner.nodes_known.set(false);
+    }
+
+    async fn ensure_nodes(&self) -> Result<(), LinkError> {
+        if self.inner.nodes_known.get() {
+            return Ok(());
+        }
+        self.refresh_nodes().await
+    }
+
+    async fn leader_moved(&self, refused: &Node) {
+        if self.inner.leader.get() == Some(refused.address) {
+            self.inner.leader.set(None);
+        }
+        if let Err(error) = self.refresh_nodes().await {
+            debug!(%error, "cannot ask the peer cluster for its leader");
+        }
+    }
+
+    fn apply_roster(&self, roster: &ClusterMetadataResponse, via: &Node) {
+        let inner = &self.inner;
+        // The one node of a cluster names the address it listens on, which
+        // need not be the one it is reached at.
+        if roster.nodes.len() <= 1 {
+            via.replica_id
+                .set(roster.nodes.first().map(|node| node.replica_id));
+            inner.leader.set(Some(via.address));
+            inner.single_node.set(true);
+            inner.nodes_known.set(true);
+            return;
+        }
+        inner.single_node.set(false);
+        let mut nodes = inner.nodes.borrow_mut();
+        for node in nodes.iter() {
+            node.replica_id.set(None);
+        }
+        let mut leader = None;
+        for listed in &roster.nodes {
+            let Ok(ip) = listed.ip.parse::<IpAddr>() else {
+                warn!(node = %listed.name, ip = %listed.ip, "peer node address is not an IP address");
+                continue;
+            };
+            if listed.tcp_port == 0 {
+                continue;
+            }
+            let address = SocketAddr::new(ip, listed.tcp_port);
+            let known = nodes.iter().position(|node| node.address == address);
+            let position = known.unwrap_or_else(|| {
+                nodes.push(Rc::new(Node::new(
+                    address,
+                    inner.settings.reconnect_backoff,
+                )));
+                nodes.len() - 1
+            });
+            nodes[position].replica_id.set(Some(listed.replica_id));
+            if listed.role == ClusterNodeRole::Leader as u8 {
+                leader = Some(address);
+            }
+        }
+        inner.leader.set(leader);
+        inner.nodes_known.set(true);
+    }
+
+    /// The node for a call to the cluster: the leader, unless it is the node
+    /// that just `refused`, and else each node in turn.
+    fn cluster_node(
+        &self,
+        attempt: usize,
+        refused: Option<SocketAddr>,
+    ) -> Result<Rc<Node>, LinkError> {
+        let nodes = self.inner.nodes.borrow();
+        let leader = self
+            .inner
+            .leader
+            .get()
+            .filter(|leader| Some(*leader) != refused);
+        nodes
+            .iter()
+            .find(|node| leader == Some(node.address))
+            .or_else(|| nodes.get(attempt % nodes.len().max(1)))
+            .cloned()
+            .ok_or(LinkError::Unreachable)
+    }
+
+    fn nodes_leader_first(&self) -> Vec<Rc<Node>> {
+        let leader = self.inner.leader.get();
+        let mut nodes = self.inner.nodes.borrow().clone();
+        nodes.sort_by_key(|node| leader != Some(node.address));
+        nodes
+    }
+
+    fn replica_node(&self, replica: u8) -> Option<Rc<Node>> {
+        let leader = self.inner.leader.get();
+        let single_node = self.inner.single_node.get();
+        self.inner
+            .nodes
+            .borrow()
+            .iter()
+            .find(|node| {
+                if single_node {
+                    leader == Some(node.address)
+                } else {
+                    node.replica_id.get() == Some(replica)
+                }
+            })
+            .cloned()
+    }
+
+    /// The context of a read: no node answers it from metadata older than
+    /// the newest metadata reply the link has seen.
+    fn read_context(&self) -> PartitionContext {
+        PartitionContext {
+            metadata_op: self.inner.session.borrow().metadata_watermark(),
+            ..PartitionContext::default()
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.inner.settings.request_timeout
+    }
+}
+
+impl Node {
+    const fn new(address: SocketAddr, backoff: Duration) -> Self {
+        Self {
+            address,
+            replica_id: Cell::new(None),
+            connection: RefCell::new(None),
+            connecting: futures::lock::Mutex::new(()),
+            retry_at: Cell::new(None),
+            backoff: Cell::new(backoff),
+        }
+    }
+}
+
+/// The retries of one call: a pause that doubles, until the deadline.
+struct Retries {
+    deadline: Instant,
+    pause: Duration,
+    signed_in_again: bool,
+}
+
+impl Retries {
+    const fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            pause: RETRY_PAUSE,
+            signed_in_again: false,
+        }
+    }
+
+    /// Whether the same request can go to the same node again.
+    const fn same_node(&mut self, error: &LinkError) -> bool {
+        match error {
+            LinkError::Transient(_) => true,
+            // The link forgot the session, so one more try signs in again.
+            LinkError::Permission(IggyError::Unauthenticated) if !self.signed_in_again => {
+                self.signed_in_again = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Waits before the next try. `false` when the deadline comes first.
+    async fn pause(&mut self) -> bool {
+        if Instant::now() + self.pause >= self.deadline {
+            return false;
+        }
+        compio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(RETRY_PAUSE_MAX);
+        true
+    }
+}

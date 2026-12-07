@@ -1,0 +1,713 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::testing::{Answer, FakePeer, Request, TEST_PARTITION, TEST_USER, batch_record, roster};
+use crate::{
+    BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedBatch, LinkError, PartitionKey,
+    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings,
+};
+use bytes::{BufMut, BytesMut};
+use iggy_binary_protocol::codes::{
+    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE, PING_CODE,
+};
+use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
+use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
+use iggy_binary_protocol::responses::messages::fetch_messages::{
+    FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
+};
+use iggy_binary_protocol::responses::messages::partition_route::PartitionRouteResponse;
+use iggy_binary_protocol::{
+    PartitionContext, WireConsumer, WireDecode, WireEncode, WireError, WireIdentifier,
+};
+use iggy_common::{Credentials, IggyError};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use secrecy::SecretString;
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const INCARNATION: u64 = 5;
+
+/// A payload the tests send and get back as it is.
+#[derive(Debug, PartialEq, Eq)]
+struct Text(Vec<u8>);
+
+impl WireEncode for Text {
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_slice(&self.0);
+    }
+
+    fn encoded_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl WireDecode for Text {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        Ok((Self(buf.to_vec()), buf.len()))
+    }
+}
+
+fn text(value: &str) -> Text {
+    Text(value.as_bytes().to_vec())
+}
+
+fn settings(addresses: Vec<SocketAddr>) -> PeerLinkSettings {
+    let credentials =
+        Credentials::UsernamePassword("iggy".to_string(), SecretString::from("secret"));
+    let mut settings = PeerLinkSettings::new(addresses, credentials);
+    settings.connect_timeout = Duration::from_secs(2);
+    settings.request_timeout = Duration::from_millis(600);
+    settings.keepalive_interval = Duration::from_millis(100);
+    settings.reconnect_backoff = Duration::from_millis(300);
+    settings.reconnect_backoff_max = Duration::from_millis(600);
+    settings
+}
+
+fn link_to(peer: &FakePeer) -> PeerLink {
+    PeerLink::new(settings(vec![peer.address])).unwrap()
+}
+
+fn echo_streams(request: &Request) -> Option<Answer> {
+    (request.code == GET_STREAMS_CODE).then(|| Answer::Payload(b"streams".to_vec()))
+}
+
+fn route(view: u32, primary_replica: u8) -> Answer {
+    Answer::Payload(
+        PartitionRouteResponse {
+            incarnation: INCARNATION,
+            metadata_op: 3,
+            view,
+            partitions_count: 2,
+            primary_replica,
+        }
+        .to_bytes()
+        .to_vec(),
+    )
+}
+
+fn partition(partition_id: u32) -> PartitionKey {
+    PartitionKey {
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(2),
+        partition_id,
+    }
+}
+
+fn fetch_of(targets: &[(u32, u64)]) -> FetchRequest {
+    FetchRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(9)),
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(2),
+        wait: Duration::from_millis(250),
+        min_count: 1,
+        count: 100,
+        max_bytes: 1 << 20,
+        auto_commit: false,
+        metadata_op: 4,
+        targets: targets
+            .iter()
+            .map(|(partition_id, offset)| FetchTarget {
+                partition_id: *partition_id,
+                start: FetchStart::Offset(*offset),
+                max_bytes: 1 << 20,
+                incarnation: None,
+                owner_generation: 0,
+            })
+            .collect(),
+    }
+}
+
+fn section(
+    partition_id: u32,
+    status: u32,
+    current_offset: u64,
+    next_offset: u64,
+    records: &[u8],
+) -> FetchMessagesSection<'_> {
+    FetchMessagesSection {
+        header: FetchMessagesSectionHeader {
+            partition_id,
+            status,
+            current_offset,
+            messages_count: 0,
+            context: PartitionContext {
+                incarnation: INCARNATION,
+                ..PartitionContext::default()
+            },
+            next_offset,
+            records_len: u32::try_from(records.len()).unwrap(),
+        },
+        records,
+    }
+}
+
+fn fetch_reply(sections: Vec<FetchMessagesSection<'_>>) -> Answer {
+    Answer::Raw(
+        FetchMessagesResponse { sections }
+            .to_bytes()
+            .unwrap()
+            .to_vec(),
+    )
+}
+
+/// Two fetches of partition 0, whose batch at offset 2 holds three messages:
+/// the first reply stops after one of them, the second brings the rest.
+fn cut_batch_peer(request: &Request) -> Option<Answer> {
+    match request.code {
+        GET_PARTITION_ROUTE_CODE => Some(route(1, 0)),
+        FETCH_MESSAGES_CODE => {
+            let fetch = FetchMessagesRequest::decode_from(&request.payload).unwrap();
+            if fetch.targets[0].strategy.value == 0 {
+                let mut records = batch_record(TEST_PARTITION, 0, 0, &["a", "b"]);
+                records.extend_from_slice(&batch_record(TEST_PARTITION, 2, 0, &["c"]));
+                Some(fetch_reply(vec![
+                    section(0, 0, 9, 3, &records),
+                    section(1, IggyError::NotPrimary.as_code(), 0, 0, &[]),
+                ]))
+            } else {
+                let records = batch_record(TEST_PARTITION, 2, 1, &["d", "e"]);
+                Some(fetch_reply(vec![section(0, 0, 4, 5, &records)]))
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn assert_cut_batch_is_joined(link: &PeerLink) {
+    let mut first = link.fetch(&fetch_of(&[(0, 0), (1, 0)])).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(matches!(first[1].status, Err(LinkError::NotPrimary)));
+    let read = first.swap_remove(0);
+    assert!(read.status.is_ok());
+    assert_eq!((read.current_offset, read.next_offset), (9, 3));
+    assert_eq!(read.context.incarnation, INCARNATION);
+    assert_eq!(read.batches.len(), 2);
+    assert!(read.tail_may_be_cut());
+    let whole_record = batch_record(TEST_PARTITION, 0, 0, &["a", "b"]);
+    assert_eq!(read.batches[0].bytes(), whole_record.as_slice());
+    read.batches[0].verify().unwrap();
+    assert_eq!(read.batches[1].first_offset(), 2);
+    assert!(!read.batches[1].is_head_cut());
+
+    let mut assembler = BatchAssembler::new();
+    let mut whole = Vec::new();
+    assembler.push(read, &mut whole).unwrap();
+    assert_eq!(whole.len(), 1);
+
+    let mut second = link.fetch(&fetch_of(&[(0, 3)])).await.unwrap();
+    let rest = second.swap_remove(0);
+    assert!(rest.batches[0].is_head_cut());
+    assert!(rest.reached_end());
+    assembler.push(rest, &mut whole).unwrap();
+    assert_eq!(whole.len(), 2);
+    let joined = whole.pop().unwrap();
+    joined.verify().unwrap();
+    let original = batch_record(TEST_PARTITION, 2, 0, &["c", "d", "e"]);
+    assert_eq!(joined.bytes(), original.as_slice());
+    let buffer = joined.into_buffer();
+    let (room, record) = buffer.as_slice().split_at(FetchedBatch::HEADER_ROOM);
+    assert!(room.iter().all(|byte| *byte == 0));
+    assert_eq!(record, original.as_slice());
+}
+
+#[compio::test]
+async fn given_a_peer_when_called_should_sign_in_once_and_frame_each_request() {
+    let peer = FakePeer::start(echo_streams).await;
+    let link = link_to(&peer);
+    assert_eq!(link.user_id(), None);
+
+    let first: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+    let second: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    assert_eq!(first, text("streams"));
+    assert_eq!(second, text("streams"));
+    assert_eq!(link.user_id(), Some(TEST_USER));
+    assert_eq!(peer.connections(), 1);
+    let registrations = peer.with_operation(Operation::Register);
+    assert_eq!(registrations.len(), 1);
+    let registration = registrations[0].header;
+    assert_eq!((registration.request, registration.session), (0, 0));
+    assert_ne!(registration.request_checksum, 0);
+    let calls = peer.with_code(GET_STREAMS_CODE);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].header.request >= 1);
+    assert!(calls[1].header.request > calls[0].header.request);
+    for call in &calls {
+        assert_eq!(call.header.client, registration.client);
+        assert_eq!(call.header.session, 100);
+        assert_eq!(call.header.size as usize, HEADER_SIZE + 3);
+        assert_eq!(call.payload, b"ask");
+    }
+}
+
+#[compio::test]
+async fn given_a_personal_access_token_when_connected_should_sign_in_with_it() {
+    let peer = FakePeer::start(|_| None).await;
+    let mut settings = settings(vec![peer.address]);
+    settings.credentials = Credentials::PersonalAccessToken(SecretString::from("the-token"));
+    let link = PeerLink::new(settings).unwrap();
+
+    link.connect().await.unwrap();
+
+    let registrations = peer.with_operation(Operation::Register);
+    assert_eq!(registrations.len(), 1);
+    assert!(
+        registrations[0]
+            .payload
+            .windows(9)
+            .any(|window| window == b"the-token")
+    );
+    let nodes = link.nodes();
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].is_leader && nodes[0].is_connected);
+    assert_eq!(nodes[0].replica_id, Some(0));
+}
+
+#[compio::test]
+async fn given_refusals_when_called_should_map_each_to_its_class() {
+    let peer = FakePeer::start(|request| match request.payload.as_slice() {
+        b"unauthorized" => Some(Answer::Status(IggyError::Unauthorized)),
+        b"fenced" => Some(Answer::Status(IggyError::HistoryUnavailable)),
+        b"rejected" => Some(Answer::Rejected(IggyError::InvalidCommand)),
+        b"garbage" => Some(Answer::Raw(vec![1])),
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let unauthorized = link.send(GET_STREAMS_CODE, &text("unauthorized")).await;
+    let fenced = link.send(GET_STREAMS_CODE, &text("fenced")).await;
+    let rejected = link.send(CREATE_STREAM_CODE, &text("rejected")).await;
+    let garbage = link.send(CREATE_STREAM_CODE, &text("garbage")).await;
+
+    assert!(matches!(
+        unauthorized,
+        Err(LinkError::Permission(IggyError::Unauthorized))
+    ));
+    assert!(matches!(fenced, Err(LinkError::Fenced)));
+    assert!(matches!(
+        rejected,
+        Err(LinkError::Rejected(IggyError::InvalidCommand))
+    ));
+    assert!(matches!(garbage, Err(LinkError::Protocol(_))));
+    assert!(!garbage.unwrap_err().is_retryable());
+}
+
+#[compio::test]
+async fn given_transient_refusals_when_called_should_retry_until_the_peer_takes_it() {
+    let refusals = Cell::new(2);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        if refusals.get() == 0 {
+            return Some(Answer::Committed(9, b"created".to_vec()));
+        }
+        refusals.set(refusals.get() - 1);
+        Some(Answer::Rejected(IggyError::TransientNotCommitted))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let created: Text = link.call(CREATE_STREAM_CODE, &text("s")).await.unwrap();
+    link.send(GET_STREAMS_CODE, &text("ask")).await.unwrap_err();
+
+    assert_eq!(created, text("created"));
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert_eq!(attempts.len(), 3);
+    assert!(attempts[2].header.request > attempts[0].header.request);
+    assert_eq!(attempts[0].header.minimum_metadata_op, 0);
+    // The read after the write names the commit the write returned.
+    let reads = peer.with_code(GET_STREAMS_CODE);
+    assert_eq!(reads[0].header.minimum_metadata_op, 9);
+}
+
+#[compio::test]
+async fn given_a_silent_peer_when_the_only_slot_is_taken_should_time_out_and_free_it() {
+    let peer = FakePeer::start(|request| match request.payload.as_slice() {
+        b"silent" => Some(Answer::Silent),
+        _ => echo_streams(request),
+    })
+    .await;
+    let mut settings = settings(vec![peer.address]);
+    settings.max_in_flight = 1;
+    let link = PeerLink::new(settings).unwrap();
+    link.connect().await.unwrap();
+    let started = Instant::now();
+
+    let (first, second) = (text("silent"), text("queued"));
+    let (silent, queued) = futures::join!(
+        link.send(GET_STREAMS_CODE, &first),
+        compio::time::timeout(
+            Duration::from_millis(200),
+            link.send(GET_STREAMS_CODE, &second)
+        ),
+    );
+
+    assert!(matches!(silent, Err(LinkError::Timeout)));
+    // It waited for the slot of the silent request and never went out.
+    assert!(queued.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    link.send(GET_STREAMS_CODE, &text("after")).await.unwrap();
+    let payloads: Vec<Vec<u8>> = peer
+        .with_code(GET_STREAMS_CODE)
+        .into_iter()
+        .map(|request| request.payload)
+        .collect();
+    assert_eq!(payloads, [b"silent".to_vec(), b"after".to_vec()]);
+}
+
+#[compio::test]
+async fn given_a_lost_connection_when_reading_should_reconnect_and_bind_the_same_session() {
+    let closed = Cell::new(false);
+    let peer = FakePeer::start(move |request| {
+        if request.code == GET_STREAMS_CODE && !closed.replace(true) {
+            return Some(Answer::Close);
+        }
+        echo_streams(request)
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let reply: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    assert_eq!(reply, text("streams"));
+    assert_eq!(peer.connections(), 2);
+    assert_eq!(peer.with_operation(Operation::Register).len(), 1);
+    let binds = peer.with_code(BIND_SESSION_CODE);
+    assert_eq!(binds.len(), 1);
+    assert_eq!((binds[0].header.session, binds[0].connection), (100, 1));
+    let calls = peer.with_code(GET_STREAMS_CODE);
+    assert_eq!(calls[1].header.session, 100);
+    assert!(calls[1].header.request > binds[0].header.request);
+}
+
+#[compio::test]
+async fn given_a_lost_connection_when_writing_should_report_it_and_not_send_twice() {
+    let peer = FakePeer::start(|request| {
+        (request.header.operation == Operation::CreateStream).then_some(Answer::Close)
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let created = link.send(CREATE_STREAM_CODE, &text("s")).await;
+
+    let error = created.unwrap_err();
+    assert!(matches!(error, LinkError::ConnectionLost));
+    assert!(error.outcome_unknown());
+    assert_eq!(peer.with_operation(Operation::CreateStream).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_forgotten_session_when_binding_should_sign_in_again() {
+    let closed = Cell::new(false);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_STREAMS_CODE if !closed.replace(true) => Some(Answer::Close),
+        BIND_SESSION_CODE => Some(Answer::Status(IggyError::Unauthenticated)),
+        _ => echo_streams(request),
+    })
+    .await;
+    let link = link_to(&peer);
+
+    link.send(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    let registrations = peer.with_operation(Operation::Register);
+    assert_eq!(registrations.len(), 2);
+    assert_ne!(
+        registrations[0].header.client,
+        registrations[1].header.client
+    );
+    let calls = peer.with_code(GET_STREAMS_CODE);
+    assert_eq!(calls[1].header.session, 101);
+    assert_eq!(calls[1].header.client, registrations[1].header.client);
+    assert!(calls[1].header.request > calls[0].header.request);
+}
+
+#[compio::test]
+async fn given_an_eviction_when_called_should_sign_in_again_and_retry() {
+    let evicted = Cell::new(false);
+    let peer = FakePeer::start(move |request| {
+        if request.code == GET_STREAMS_CODE && !evicted.replace(true) {
+            return Some(Answer::Evict(EvictionReason::NoSession));
+        }
+        echo_streams(request)
+    })
+    .await;
+    let link = link_to(&peer);
+
+    link.send(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    assert_eq!(peer.with_operation(Operation::Register).len(), 2);
+    assert_eq!(peer.with_code(GET_STREAMS_CODE)[1].header.session, 101);
+}
+
+#[compio::test]
+async fn given_a_peer_that_is_down_when_it_comes_back_should_connect_after_the_backoff() {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let link = PeerLink::new(settings(vec![address])).unwrap();
+
+    assert!(matches!(link.connect().await, Err(LinkError::Unreachable)));
+    let peer = FakePeer::start_at(address, None, |_| None).await;
+    let during_backoff = link.connect().await;
+    let dials_during_backoff = peer.connections();
+    compio::time::sleep(Duration::from_millis(350)).await;
+    let after_backoff = link.connect().await;
+
+    assert!(matches!(during_backoff, Err(LinkError::Unreachable)));
+    assert_eq!(dials_during_backoff, 0);
+    after_backoff.unwrap();
+    assert!(link.nodes()[0].is_connected);
+}
+
+#[compio::test]
+async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_it() {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let primary = Rc::new(Cell::new(0_u8));
+    let node = |replica: u8| {
+        let addresses = Rc::clone(&addresses);
+        let primary = Rc::clone(&primary);
+        move |request: &Request| match request.code {
+            iggy_binary_protocol::codes::GET_CLUSTER_METADATA_CODE => {
+                Some(Answer::Payload(roster(&addresses.borrow(), 0)))
+            }
+            GET_PARTITION_ROUTE_CODE => Some(route(u32::from(primary.get()) + 1, primary.get())),
+            GET_CONSUMER_OFFSET_CODE if primary.get() == replica => {
+                Some(Answer::Payload(vec![replica]))
+            }
+            GET_CONSUMER_OFFSET_CODE => Some(Answer::Status(IggyError::NotPrimary)),
+            _ => None,
+        }
+    };
+    let first = FakePeer::start(node(0)).await;
+    let second = FakePeer::start(node(1)).await;
+    addresses
+        .borrow_mut()
+        .extend([first.address, second.address]);
+    let link = link_to(&first);
+    let target = PartitionTarget {
+        key: partition(0),
+        incarnation: None,
+        owner_generation: 0,
+    };
+
+    let before: Text = link
+        .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
+        .await
+        .unwrap();
+    let cached: Text = link
+        .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
+        .await
+        .unwrap();
+    let lookups_before_move = first.with_code(GET_PARTITION_ROUTE_CODE).len();
+    primary.set(1);
+    let after: Text = link
+        .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (before, cached, after),
+        (Text(vec![0]), Text(vec![0]), Text(vec![1]))
+    );
+    assert_eq!(lookups_before_move, 1);
+    assert_eq!(first.with_code(GET_PARTITION_ROUTE_CODE).len(), 2);
+    assert_eq!(first.with_code(GET_CONSUMER_OFFSET_CODE).len(), 3);
+    let served = second.with_code(GET_CONSUMER_OFFSET_CODE);
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].header.partition_incarnation, INCARNATION);
+    assert_eq!(served[0].header.session, 100);
+    assert_eq!(second.with_code(BIND_SESSION_CODE).len(), 1);
+    assert_eq!(
+        link.partition_route(&partition(0))
+            .await
+            .unwrap()
+            .primary_replica,
+        1
+    );
+    assert_eq!(link.nodes().len(), 2);
+}
+
+#[compio::test]
+async fn given_a_cut_batch_when_fetched_should_decode_each_record_and_join_the_pieces() {
+    let peer = FakePeer::start(cut_batch_peer).await;
+    let link = link_to(&peer);
+
+    assert_cut_batch_is_joined(&link).await;
+
+    let fetches = peer.with_code(FETCH_MESSAGES_CODE);
+    assert_eq!(fetches.len(), 2);
+    assert_eq!(fetches[0].header.minimum_metadata_op, 4);
+    let sent = FetchMessagesRequest::decode_from(&fetches[0].payload).unwrap();
+    sent.validate().unwrap();
+    assert_eq!(sent.wait_us, 250_000);
+    assert_eq!(sent.request_timeout_us, 250_000 + 1_000_000);
+    assert_eq!(
+        (sent.min_count, sent.count, sent.max_bytes),
+        (1, 100, 1 << 20)
+    );
+    assert_eq!(sent.targets.len(), 2);
+    assert_eq!(sent.targets[0].incarnation, INCARNATION);
+    // The refused partition lost its route, the read one kept it.
+    assert_eq!(peer.with_code(GET_PARTITION_ROUTE_CODE).len(), 2);
+    link.partition_route(&partition(0)).await.unwrap();
+    // The peer still names the primary that refused, in the same view.
+    assert!(matches!(
+        link.partition_route(&partition(1)).await,
+        Err(LinkError::NotPrimary)
+    ));
+    assert_eq!(peer.with_code(GET_PARTITION_ROUTE_CODE).len(), 3);
+}
+
+#[compio::test]
+async fn given_a_refused_fetch_when_fetched_should_fail_every_partition_alike() {
+    let peer = FakePeer::start(|request| match request.code {
+        GET_PARTITION_ROUTE_CODE => Some(route(1, 0)),
+        FETCH_MESSAGES_CODE => Some(Answer::Status(IggyError::Unauthorized)),
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let partitions = link.fetch(&fetch_of(&[(0, 0), (1, 7)])).await.unwrap();
+
+    assert_eq!(partitions.len(), 2);
+    for (partition, partition_id) in partitions.iter().zip([0, 1]) {
+        assert_eq!(partition.partition_id, partition_id);
+        assert!(matches!(
+            partition.status,
+            Err(LinkError::Permission(IggyError::Unauthorized))
+        ));
+        assert!(partition.batches.is_empty());
+    }
+}
+
+#[compio::test]
+async fn given_a_fetch_the_caller_left_when_dropped_should_cancel_it_on_the_peer() {
+    let peer = FakePeer::start(|request| match request.code {
+        GET_PARTITION_ROUTE_CODE => Some(route(1, 0)),
+        FETCH_MESSAGES_CODE => Some(Answer::Silent),
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+    link.partition_route(&partition(0)).await.unwrap();
+
+    let left =
+        compio::time::timeout(Duration::from_millis(100), link.fetch(&fetch_of(&[(0, 0)]))).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(left.is_err());
+    let fetches = peer.with_code(FETCH_MESSAGES_CODE);
+    let cancellations = peer.with_code(CANCEL_DEFERRED_REQUEST_CODE);
+    assert_eq!((fetches.len(), cancellations.len()), (1, 1));
+    assert_eq!(cancellations[0].header.request, fetches[0].header.request);
+}
+
+#[compio::test]
+async fn given_an_idle_connection_when_time_passes_should_send_pings() {
+    let peer = FakePeer::start(|_| None).await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+
+    compio::time::sleep(Duration::from_millis(450)).await;
+
+    assert!(peer.with_code(PING_CODE).len() >= 2);
+    assert!(link.nodes()[0].is_connected);
+}
+
+#[compio::test]
+async fn given_a_peer_that_stops_answering_when_time_passes_should_drop_the_connection() {
+    let peer =
+        FakePeer::start(|request| (request.code == PING_CODE).then_some(Answer::Silent)).await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    assert!(link.nodes()[0].is_connected);
+
+    // Two keepalive intervals and the request timeout, with room.
+    compio::time::sleep(Duration::from_millis(1_200)).await;
+
+    assert!(!link.nodes()[0].is_connected);
+    link.connect().await.unwrap();
+    assert_eq!(peer.connections(), 2);
+}
+
+#[compio::test]
+async fn given_limits_the_peer_would_refuse_when_fetched_should_not_send_the_request() {
+    let peer =
+        FakePeer::start(|request| (request.code == GET_PARTITION_ROUTE_CODE).then(|| route(1, 0)))
+            .await;
+    let link = link_to(&peer);
+    let mut request = fetch_of(&[(0, 0)]);
+    request.min_count = 0;
+
+    let partitions = link.fetch(&request).await.unwrap();
+    request.targets.clear();
+    let no_targets = link.fetch(&request).await;
+
+    assert!(matches!(
+        partitions[0].status,
+        Err(LinkError::InvalidRequest(_))
+    ));
+    assert!(matches!(no_targets, Err(LinkError::InvalidRequest(_))));
+    assert!(peer.with_code(FETCH_MESSAGES_CODE).is_empty());
+}
+
+#[compio::test]
+async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records() {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+    ca_file
+        .write_all(certificate.cert.pem().as_bytes())
+        .unwrap();
+    message_bus::transports::tls::install_default_crypto_provider();
+    let server = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certificate.cert.der().to_vec())],
+            PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    let peer = FakePeer::start_at(
+        "127.0.0.1:0".parse().unwrap(),
+        Some(Arc::new(server)),
+        cut_batch_peer,
+    )
+    .await;
+    let mut trusted = settings(vec![peer.address]);
+    trusted.tls = Some(PeerTlsSettings {
+        ca_file: Some(ca_file.path().to_path_buf()),
+        domain: Some("localhost".to_string()),
+    });
+    let mut wrong_name = trusted.clone();
+    wrong_name.tls = Some(PeerTlsSettings {
+        ca_file: Some(ca_file.path().to_path_buf()),
+        domain: Some("another.example".to_string()),
+    });
+
+    assert_cut_batch_is_joined(&PeerLink::new(trusted).unwrap()).await;
+    let refused = PeerLink::new(wrong_name).unwrap().connect().await;
+
+    assert!(matches!(refused, Err(LinkError::Unreachable)));
+}
