@@ -46,7 +46,8 @@ use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, rust_sdk_version_info, sign_in_request,
+    binary_operation_deadline, decode_session_binding, rust_sdk_version_info, sign_in_request,
+    with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -275,7 +276,9 @@ impl ReplicaLinks {
 
     /// Sweeps the known endpoints until one of them signs in. Concurrent
     /// callers share one result. On a connected client, every slot without a
-    /// link restarts with its initial reconnect jitter.
+    /// link restarts with its initial reconnect jitter. Once an endpoint
+    /// accepts the connection, the sign-in has until the operation deadline,
+    /// and the sweep then fails with `TransientNotAccepted`.
     pub(crate) async fn connect(&self) -> Result<(), IggyError> {
         let shared = &self.shared;
         let disconnected = shared.table().state == ClientState::Disconnected;
@@ -619,11 +622,19 @@ impl LinksShared {
         stopped.iter().for_each(|link| link.close());
 
         let mut pass = 0;
+        // Dials that fail follow the reconnection policy, but the first
+        // endpoint that accepts the connection starts one sign-in deadline
+        // for the rest of the sweep. A server that accepts and never answers
+        // the sign-in then ends the sweep instead of holding it forever.
+        let mut sign_in_deadline = None;
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
             for endpoint in &candidates {
-                match self.try_endpoint(endpoint, automatic_sign_in).await {
+                match self
+                    .try_endpoint(endpoint, automatic_sign_in, &mut sign_in_deadline)
+                    .await
+                {
                     Ok(()) => return Ok(()),
                     Err(Attempt::EndpointFailed) => {}
                     Err(Attempt::ConfigFault(error)) => config_fault = Some(error),
@@ -634,6 +645,7 @@ impl LinksShared {
             pass += 1;
             let failure = match config_fault {
                 Some(error) => Some(error),
+                None if passed(sign_in_deadline) => Some(IggyError::TransientNotAccepted),
                 None if !self.policy.allows(pass) => {
                     Some(sign_in_failure.unwrap_or(IggyError::CannotEstablishConnection))
                 }
@@ -643,20 +655,29 @@ impl LinksShared {
                 self.fail_sweep();
                 return Err(error);
             }
-            self.pause_before_pass(pass).await?;
+            self.pause_before_pass(pass, sign_in_deadline).await?;
         }
     }
 
     /// Waits out the pause before the next pass, or less when a disconnect or
-    /// a shutdown stops the sweep. Returns `Err` at once when the sweep is
-    /// already stopped. A stop during the pause leaves the next check, at the
-    /// start of `try_endpoint`, to end the sweep.
-    async fn pause_before_pass(&self, pass: u32) -> Result<(), IggyError> {
+    /// a shutdown stops the sweep or the sign-in deadline comes first.
+    /// Returns `Err` at once when the sweep is already stopped. A stop during
+    /// the pause leaves the next check, at the start of `try_endpoint`, to
+    /// end the sweep.
+    async fn pause_before_pass(
+        &self,
+        pass: u32,
+        sign_in_deadline: Option<Instant>,
+    ) -> Result<(), IggyError> {
         // notify_waiters also reaches an unpolled future created here, which
         // closes the gap between the state read and the start of the wait.
         let stop = self.sweep_stop.notified();
         sweeping(self.table().state)?;
-        let pause = self.policy.pause(pass);
+        let pause = sign_in_deadline.map_or(self.policy.pause(pass), |deadline| {
+            self.policy
+                .pause(pass)
+                .min(deadline.saturating_duration_since(Instant::now()))
+        });
         info!("No endpoint signed in. Pass {pass} starts in {pause:?}.");
         tokio::select! {
             () = sleep(pause) => {}
@@ -684,8 +705,12 @@ impl LinksShared {
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
+        sign_in_deadline: &mut Option<Instant>,
     ) -> Result<(), Attempt> {
         sweeping(self.table().state).map_err(Attempt::Failed)?;
+        if passed(*sign_in_deadline) {
+            return Err(Attempt::SignInLost(IggyError::TransientNotAccepted));
+        }
         info!("Connecting to {endpoint}...");
         let dialed = match self.dial_permits.acquire().await {
             Ok(_permit) => self.dialer.dial(endpoint).await,
@@ -703,25 +728,43 @@ impl LinksShared {
         self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
-        if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
+        // An earlier deadline of the caller, such as the one of an explicit
+        // login, still applies.
+        let deadline = *sign_in_deadline.get_or_insert_with(binary_operation_deadline);
+        with_binary_deadline(
+            deadline,
+            self.settle_bootstrap(endpoint, &link, automatic_sign_in),
+        )
+        .await
+    }
+
+    /// Resumes or signs in on the bootstrap link that `endpoint` accepted,
+    /// then reads the roster through it.
+    async fn settle_bootstrap(
+        self: &Arc<Self>,
+        endpoint: &str,
+        link: &Arc<Link>,
+        automatic_sign_in: bool,
+    ) -> Result<(), Attempt> {
+        if let Err(failure) = self.resume_or_sign_in(link, automatic_sign_in).await {
             if failure.link_lost {
                 warn!(
                     "The sign-in on {endpoint} did not complete: {}",
                     failure.error
                 );
-                self.lose_bootstrap(&link);
+                self.lose_bootstrap(link);
                 return Err(Attempt::SignInLost(failure.error));
             }
             // The link stands, and only the session is missing. Every
             // endpoint gives the same answer to the same credentials.
-            self.watch_bootstrap(&link);
+            self.watch_bootstrap(link);
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = self.refresh_roster(&link).await
+            && let Err(error) = self.refresh_roster(link).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
-            self.lose_bootstrap(&link);
+            self.lose_bootstrap(link);
             if lost_link(&error)
                 || matches!(
                     error,
@@ -736,7 +779,7 @@ impl LinksShared {
             self.fail_sweep();
             return Err(Attempt::Failed(error));
         }
-        self.watch_bootstrap(&link);
+        self.watch_bootstrap(link);
         Ok(())
     }
 
@@ -935,7 +978,7 @@ impl LinksShared {
             rust_sdk_version_info(SDK_VERSION)?,
             self.session.bind_secret()?,
         )?;
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
             let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
@@ -972,7 +1015,7 @@ impl LinksShared {
             link,
             BIND_SESSION_CODE,
             request.to_bytes(),
-            Instant::now() + BIND_TIMEOUT,
+            (Instant::now() + BIND_TIMEOUT).min(binary_operation_deadline()),
         )
         .await?;
         decode_session_binding(&identity, &reply).map(drop)
@@ -984,7 +1027,7 @@ impl LinksShared {
             link,
             GET_CLUSTER_METADATA_CODE,
             GetClusterMetadataRequest.to_bytes(),
-            Instant::now() + OPERATION_TIMEOUT,
+            binary_operation_deadline(),
         )
         .await?;
         let roster =
@@ -1456,6 +1499,11 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
+/// Whether a sweep used up its sign-in deadline.
+fn passed(sign_in_deadline: Option<Instant>) -> bool {
+    sign_in_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
 fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
         ClientState::Connecting => Ok(()),
@@ -1745,6 +1793,96 @@ mod tests {
                 "replica {replica}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_register_without_a_reply_when_connecting_should_fail_at_the_operation_deadline()
+     {
+        let cluster = FakeCluster::new(1);
+        cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+        let links = links(&cluster, &endpoint(0), policy());
+        let started = Instant::now();
+
+        assert_eq!(links.connect().await, Err(IggyError::TransientNotAccepted));
+
+        assert_eq!(Instant::now(), started + OPERATION_TIMEOUT);
+        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert!(!links.session().epoch().bound);
+
+        links.connect().await.unwrap();
+        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_endpoint_that_hangs_up_on_each_register_when_connecting_should_fail_at_the_operation_deadline()
+     {
+        let cluster = FakeCluster::new(1);
+        cluster
+            .hang_up_on_register
+            .lock()
+            .unwrap()
+            .insert(endpoint(0));
+        let links = links(&cluster, &endpoint(0), policy());
+        let started = Instant::now();
+
+        assert_eq!(links.connect().await, Err(IggyError::TransientNotAccepted));
+
+        assert_eq!(Instant::now(), started + OPERATION_TIMEOUT);
+        assert!(cluster.count(LOGIN_REGISTER_CODE) > 1);
+        assert_eq!(links.state(), ClientState::Disconnected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_caller_deadline_when_a_register_gets_no_reply_should_end_the_connect_by_it() {
+        let cluster = FakeCluster::new(1);
+        cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+        let links = links(&cluster, &endpoint(0), policy());
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        let result = with_binary_deadline(deadline, links.connect()).await;
+
+        assert_eq!(result, Err(IggyError::TransientNotAccepted));
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_bound_session_when_its_bind_gets_no_reply_should_fail_at_the_operation_deadline_and_keep_it()
+     {
+        let cluster = FakeCluster::new(1);
+        let links = connected(&cluster, 1).await;
+        let fence = links.session().epoch().fence;
+        links.disconnect();
+        cluster.script(
+            &endpoint(0),
+            BIND_SESSION_CODE,
+            std::iter::repeat_with(|| Answer::Silence).take(8),
+        );
+        let started = Instant::now();
+
+        assert_eq!(links.connect().await, Err(IggyError::TransientNotAccepted));
+
+        assert_eq!(Instant::now(), started + OPERATION_TIMEOUT);
+        assert!(links.session().epoch().bound);
+        assert_eq!(links.session().epoch().fence, fence);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_down_endpoint_when_connecting_should_keep_dialing_past_the_operation_deadline()
+    {
+        let cluster = FakeCluster::new(1);
+        cluster.down.lock().unwrap().insert(endpoint(0));
+        let links = links(&cluster, &endpoint(0), policy());
+
+        let connecting = timeout_at(Instant::now() + OPERATION_TIMEOUT * 2, links.connect()).await;
+
+        assert!(connecting.is_err(), "the sweep still dials");
+        assert!(cluster.dials_to(&endpoint(0)).len() > 1);
+        cluster.down.lock().unwrap().clear();
+        links.connect().await.unwrap();
+        assert_eq!(links.state(), ClientState::Authenticated);
     }
 
     #[tokio::test(start_paused = true)]
