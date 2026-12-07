@@ -42,6 +42,17 @@
 //!   After a recovery of the peer's origin, it takes them from the objects
 //!   of the successor that the node reads the peer as.
 //!
+//! A peer with link settings lists its `geo_link` topics over the link as
+//! well, see [`crate::link_topics`]. The listing yields the objects that the
+//! peer's store would hold, so the same plan adopts them, and the shadow
+//! topics of the peer's `geo_link` topics follow the link alone: the store
+//! of such a peer plans every other topic. A `geo_link` topic that an
+//! identity-checked listing confirms gone, or listed in a newer incarnation,
+//! is detached when the pass first learns it, and removed once
+//! `[geo] tombstone_grace` passed since then. A failed listing changes
+//! nothing. A peer without link settings adopts its `geo_link` topics from
+//! its store and pulls nothing into them, which the pass reports.
+//!
 //! Only the caught-up metadata primary proposes, so every replica learns the
 //! shadow streams through consensus. A deposed primary that has not learned
 //! of the new view yet can still propose, and each operation checks that its
@@ -72,6 +83,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -93,14 +105,16 @@ use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::{
     RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys, ShadowRetention, ShadowStream,
-    ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
+    ShadowTopic, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
 };
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use partitions::{ExecutorTopicObjects, TopicObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::peer_links::PeerLinks;
 use tracing::{debug, info, warn};
 
+use crate::link_topics::{self, Incarnations, LinkListError, LinkListing};
 use crate::shell::{ShellBus, ShellShard};
 
 /// The shortest time between two passes, each of which lists the topic
@@ -130,6 +144,9 @@ pub struct PeerTopics {
     /// The jobs on the peer's topic objects. `None` while the node reads
     /// nothing from the peer.
     pub objects: Option<Rc<dyn TopicObjects>>,
+    /// The peer has link settings, so its `geo_link` topics follow the link
+    /// and not its store.
+    pub linked: bool,
 }
 
 /// The shadow streams that the metadata primary keeps in step with its geo
@@ -144,7 +161,7 @@ pub struct ShadowTopics {
 struct Settings {
     /// In microseconds.
     tombstone_grace: u64,
-    /// The node reads at least one peer.
+    /// The node reads the store of a peer or dials one.
     has_peers: bool,
 }
 
@@ -160,11 +177,34 @@ struct State {
     tasks: u64,
     /// When the next pass may start, in microseconds since the Unix epoch.
     next_pass_at: u64,
+    /// What the listings over the link of each peer found, by origin.
+    links: BTreeMap<String, PeerView>,
+    /// The listing over the link of each peer, by origin.
+    listings: BTreeMap<String, Listing>,
+    /// Counts the stops, so a listing that a stop outlived records nothing.
+    epoch: u64,
+    /// The shadow topics of each peer that wait for link settings, as the
+    /// gauge and the log show them.
+    unlinked: BTreeMap<String, usize>,
 }
 
-/// What the pass read of one peer's store.
+/// The listing over the link of one peer.
+#[derive(Default)]
+struct Listing {
+    running: bool,
+    /// When the next listing may start, in microseconds since the Unix
+    /// epoch.
+    next_at: u64,
+    /// What the listings read of the peer's incarnations. A running listing
+    /// holds it.
+    incarnations: Incarnations,
+}
+
+/// What the pass read of one peer's store, or listed over its link.
 #[derive(Default)]
 struct PeerView {
+    /// The shadow topics of the peer that this view plans.
+    share: Share,
     /// The cluster that owned the store when the pass read it.
     cluster_uid: Option<u128>,
     /// The last listing failed, or the node reads nothing from the peer.
@@ -174,8 +214,55 @@ struct PeerView {
     complete: bool,
     objects: BTreeMap<TopicKey, Seen>,
     /// The incarnations of shadow topics that complete listings lacked, with
-    /// when one first did, in microseconds since the Unix epoch.
+    /// when one first did, in microseconds since the Unix epoch. A view of
+    /// a link holds only those that a listing confirmed gone.
     missing_since: BTreeMap<TopicKey, u64>,
+}
+
+/// Which shadow topics of a peer one view plans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Share {
+    /// Every one: the store of a peer without link settings.
+    #[default]
+    All,
+    /// All but those of the peer's `geo_link` topics: the store of a peer
+    /// with link settings.
+    Unlinked,
+    /// Only those of the peer's `geo_link` topics: the link of a peer.
+    /// `with_store` when the node reads the peer's store too.
+    Linked { with_store: bool },
+}
+
+impl Share {
+    const fn of_store(linked: bool) -> Self {
+        if linked { Self::Unlinked } else { Self::All }
+    }
+
+    const fn owns_topic(self, shadow: &ShadowTopic) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unlinked => !shadow.is_linked(),
+            Self::Linked { .. } => shadow.is_linked(),
+        }
+    }
+
+    fn owns_object(self, object: &TopicObject) -> bool {
+        let linked = object.geo_mode == TopicGeoMode::GeoLink;
+        match self {
+            Self::All => true,
+            Self::Unlinked => !linked,
+            Self::Linked { .. } => linked,
+        }
+    }
+
+    const fn is_link(self) -> bool {
+        matches!(self, Self::Linked { .. })
+    }
+
+    /// Whether another view plans the other shadow topics of the peer.
+    const fn is_paired(self) -> bool {
+        matches!(self, Self::Unlinked | Self::Linked { with_store: true })
+    }
 }
 
 /// One topic object that the pass read.
@@ -205,6 +292,10 @@ enum Report {
     SuccessorStream { origin: String, stream_id: u64 },
     /// An operation committed as a no-op with this code.
     Refused { proposal: String, code: u32 },
+    /// A shadow topic of a `geo_link` topic that the link's listing does
+    /// not show, and that the peer still has or that the link's user may
+    /// not read.
+    Unlisted { origin: String, key: TopicKey },
 }
 
 impl ShadowTopics {
@@ -213,7 +304,7 @@ impl ShadowTopics {
         Self {
             settings: Settings {
                 tombstone_grace: micros(config.tombstone_grace.get_duration()),
-                has_peers: config.has_store_peers(),
+                has_peers: !config.peers.is_empty(),
             },
             state: Rc::default(),
         }
@@ -244,16 +335,19 @@ impl ShadowTopics {
             self.stop(shard);
             return;
         }
+        let retired = streams.retired_origins();
         let mut state = self.state.borrow_mut();
+        start_listings(shard, &self.state, &mut state, now, &retired);
         if state.running.is_some() || now.as_micros() < state.next_pass_at {
             return;
         }
         state.next_pass_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
-        let retired = streams.retired_origins();
         for origin in retired.keys() {
-            if state.peers.remove(origin).is_some() {
+            let read = state.peers.remove(origin).is_some();
+            if state.links.remove(origin).is_some() || read {
                 shard.metrics().set_geo_shadow_topics_stale(origin, 0);
             }
+            state.listings.remove(origin);
         }
         let peers: Vec<PeerTopics> = peer_topics(shard)
             .into_iter()
@@ -289,14 +383,23 @@ impl ShadowTopics {
         SB: SuperblockStore + 'static,
     {
         let mut state = self.state.borrow_mut();
-        if state.running.is_none() && state.peers.is_empty() {
+        if state.running.is_none()
+            && state.peers.is_empty()
+            && state.links.is_empty()
+            && state.listings.is_empty()
+            && state.unlinked.is_empty()
+        {
             return;
         }
-        for origin in state.peers.keys() {
+        for origin in state.peers.keys().chain(state.links.keys()) {
             shard.metrics().set_geo_shadow_topics_stale(origin, 0);
+        }
+        for origin in state.unlinked.keys() {
+            shard.metrics().set_geo_shadow_topics_unlinked(origin, 0);
         }
         *state = State {
             tasks: state.tasks,
+            epoch: state.epoch + 1,
             ..State::default()
         };
     }
@@ -348,8 +451,188 @@ where
                     peer.layout().clone(),
                 )) as Rc<dyn TopicObjects>
             }),
+            linked: shard.peer_links().is_configured(peer.origin()),
         })
         .collect()
+}
+
+/// Start a listing over the link of each peer with link settings whose
+/// listing is due, in a detached task each. A listing can wait on a peer
+/// that does not answer up to the link's request timeout, so it never runs
+/// in the task of the pass, which the stores' listings would wait behind.
+fn start_listings<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    task_state: &Rc<RefCell<State>>,
+    state: &mut State,
+    now: IggyTimestamp,
+    retired: &BTreeMap<String, RetiredOrigin>,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let links = shard.peer_links();
+    let stores = shard.peer_stores();
+    for origin in links.origins() {
+        if retired.contains_key(origin) {
+            continue;
+        }
+        let listing = state.listings.entry(origin.to_owned()).or_default();
+        if listing.running || now.as_micros() < listing.next_at {
+            continue;
+        }
+        listing.running = true;
+        listing.next_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
+        let incarnations = mem::take(&mut listing.incarnations);
+        let known = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| linked_shadow_keys(inner, origin));
+        let task = ListingTask {
+            state: Rc::clone(task_state),
+            links: Rc::clone(&links),
+            origin: origin.to_owned(),
+            with_store: stores.iter().any(|peer| peer.origin() == origin),
+            epoch: state.epoch,
+            now: now.as_micros(),
+        };
+        shard.bus.spawn(async move {
+            task.run(known, incarnations).await;
+        });
+    }
+}
+
+/// The incarnations of the shadow topics of the `geo_link` topics of
+/// `origin` that the peer still holds as far as committed metadata knows.
+fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> BTreeSet<TopicKey> {
+    shadow_streams_of(inner, origin)
+        .filter_map(|(_, stream)| Some((stream.shadow.as_ref()?.stream_id, stream)))
+        .flat_map(|(peer_stream_id, stream)| {
+            stream.topics.iter().filter_map(move |(topic_id, topic)| {
+                let shadow = topic
+                    .shadow
+                    .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())?;
+                Some(TopicKey {
+                    stream_id: peer_stream_id,
+                    topic_id: topic_id as u64,
+                    created_revision: shadow.created_revision,
+                })
+            })
+        })
+        .collect()
+}
+
+/// One listing over the link of a peer.
+struct ListingTask {
+    state: Rc<RefCell<State>>,
+    links: Rc<PeerLinks>,
+    origin: String,
+    with_store: bool,
+    /// The stops of the pass when the listing started.
+    epoch: u64,
+    /// In microseconds since the Unix epoch.
+    now: u64,
+}
+
+impl ListingTask {
+    async fn run(self, known: BTreeSet<TopicKey>, mut incarnations: Incarnations) {
+        let listed = link_topics::list_peer(
+            &self.links,
+            &self.origin,
+            &known,
+            &mut incarnations,
+            self.now,
+        )
+        .await;
+        let mut state = self.state.borrow_mut();
+        if state.epoch != self.epoch {
+            return;
+        }
+        if let Some(listing) = state.listings.get_mut(&self.origin) {
+            listing.running = false;
+            listing.incarnations = incarnations;
+        }
+        record_listing(&mut state, &self.origin, self.with_store, listed, self.now);
+    }
+}
+
+/// Record what one listing over the link of the peer `origin` found at
+/// `now`. A failed listing keeps what the view held, and no longer says
+/// what the peer lacks.
+fn record_listing(
+    state: &mut State,
+    origin: &str,
+    with_store: bool,
+    listed: Result<LinkListing, LinkListError>,
+    now: u64,
+) {
+    let State {
+        links, reported, ..
+    } = state;
+    let view = links.entry(origin.to_owned()).or_default();
+    view.share = Share::Linked { with_store };
+    let listing = match listed {
+        Ok(listing) => listing,
+        Err(error) => {
+            if !view.stale {
+                warn!(
+                    origin,
+                    %error,
+                    "listing the geo_link topics of a peer over its link failed; their shadow topics keep what they hold"
+                );
+            }
+            view.stale = true;
+            view.complete = false;
+            return;
+        }
+    };
+    if view.stale {
+        info!(
+            origin,
+            "the link to a geo peer lists its geo_link topics again; their shadow topics follow it"
+        );
+    }
+    if view.cluster_uid != Some(listing.cluster_uid) {
+        view.missing_since.clear();
+    }
+    view.objects = listing
+        .topics
+        .into_iter()
+        .map(|object| {
+            (
+                object.key,
+                Seen {
+                    object: Some(object),
+                    read_at: now,
+                },
+            )
+        })
+        .collect();
+    let gone: BTreeSet<TopicKey> = listing.gone.into_iter().collect();
+    view.missing_since.retain(|key, _| gone.contains(key));
+    for key in gone {
+        view.missing_since.entry(key).or_insert(now);
+    }
+    for key in listing.unlisted {
+        if reported.insert(Report::Unlisted {
+            origin: origin.to_owned(),
+            key,
+        }) {
+            warn!(
+                origin,
+                ?key,
+                "the link to a geo peer does not list a geo_link topic that the peer still holds; \
+                 its shadow topic stays as it is until the link's user may read it again"
+            );
+        }
+    }
+    view.cluster_uid = Some(listing.cluster_uid);
+    view.stale = false;
+    view.complete = true;
 }
 
 /// One task of a pass: it reads every peer, then proposes one operation at a
@@ -400,6 +683,14 @@ where
     /// List the topic objects of `peer` and read the new and the due ones.
     /// `Err` when the task's scope ended.
     async fn refresh(&self, peer: &PeerTopics) -> Result<(), TierJobCancelled> {
+        if self.current() {
+            self.state
+                .borrow_mut()
+                .peers
+                .entry(peer.origin.clone())
+                .or_default()
+                .share = Share::of_store(peer.linked);
+        }
         let (Some(objects), Some(cluster_uid)) = (&peer.objects, peer.cluster_uid) else {
             self.mark_stale(&peer.origin, peer.cluster_uid);
             return Ok(());
@@ -569,7 +860,10 @@ where
                 metadata.mux_stm.streams().read(|inner| {
                     plan(
                         inner,
-                        &state.peers,
+                        Views {
+                            stores: &state.peers,
+                            links: &state.links,
+                        },
                         self.now.as_micros(),
                         self.settings.tombstone_grace,
                         adoptions,
@@ -635,7 +929,7 @@ where
                     ?key,
                     "a geo topic object in a peer's store names another origin or cluster; it is not adopted"
                 ),
-                Report::Invalid { .. } => {}
+                Report::Invalid { .. } | Report::Unlisted { .. } => {}
                 Report::OtherCluster {
                     origin,
                     cluster_uid,
@@ -658,30 +952,142 @@ where
         }
     }
 
-    /// Set the stale gauge of every peer the pass read.
+    /// Set the stale gauge of every peer the pass read, and the gauge of
+    /// the shadow topics that wait for link settings of every peer.
     fn set_gauges(&self) {
-        let state = self.state.borrow();
-        let counts = self.shard.plane.metadata().mux_stm.streams().read(|inner| {
-            state
-                .peers
-                .iter()
-                .map(|(origin, view)| {
-                    let topics = if view.stale {
-                        shadow_streams_of(inner, origin)
-                            .map(|(_, stream)| stream.topics.len())
-                            .sum()
-                    } else {
-                        0
-                    };
-                    (origin.clone(), topics)
-                })
-                .collect::<Vec<_>>()
-        });
-        for (origin, stale) in counts {
-            self.shard
-                .metrics()
-                .set_geo_shadow_topics_stale(&origin, stale);
+        let peer_links = self.shard.peer_links();
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let (stale_counts, unlinked) =
+            self.shard.plane.metadata().mux_stm.streams().read(|inner| {
+                let views = Views {
+                    stores: &state.peers,
+                    links: &state.links,
+                };
+                let counts: Vec<(String, usize)> = views
+                    .origins()
+                    .into_iter()
+                    .map(|origin| (origin.to_owned(), views.stale_topics(inner, origin)))
+                    .collect();
+                (counts, unlinked_topics(inner, &peer_links))
+            });
+        let metrics = self.shard.metrics();
+        for (origin, count) in stale_counts {
+            metrics.set_geo_shadow_topics_stale(&origin, count);
         }
+        let origins: BTreeSet<String> = state
+            .unlinked
+            .keys()
+            .chain(unlinked.keys())
+            .cloned()
+            .collect();
+        for origin in origins {
+            let before = state.unlinked.get(&origin).copied().unwrap_or(0);
+            let count = unlinked.get(&origin).copied().unwrap_or(0);
+            metrics.set_geo_shadow_topics_unlinked(&origin, count);
+            match (before, count) {
+                (0, 0) => {}
+                (0, topics) => warn!(
+                    origin,
+                    topics,
+                    "this cluster adopted geo_link topics of a geo peer that has no link settings; \
+                     nothing is pulled into them until the peer gets a link"
+                ),
+                (_, 0) => info!(
+                    origin,
+                    "no shadow topic of a geo peer waits for link settings any more"
+                ),
+                _ => {}
+            }
+        }
+        state.unlinked = unlinked;
+    }
+}
+
+/// The shadow topics of `geo_link` topics, by origin, of each peer that is
+/// not retired and has no link settings.
+fn unlinked_topics(inner: &StreamsInner, links: &PeerLinks) -> BTreeMap<String, usize> {
+    let mut unlinked = BTreeMap::new();
+    for (_, stream) in &inner.items {
+        let Some(source) = stream.shadow.as_ref() else {
+            continue;
+        };
+        if links.is_configured(&source.origin) || inner.retired_origins.contains_key(&source.origin)
+        {
+            continue;
+        }
+        let count = stream
+            .topics
+            .iter()
+            .filter(|(_, topic)| {
+                topic
+                    .shadow
+                    .is_some_and(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())
+            })
+            .count();
+        if count > 0 {
+            *unlinked.entry(source.origin.clone()).or_default() += count;
+        }
+    }
+    unlinked
+}
+
+/// The views of every peer that one plan reads.
+#[derive(Clone, Copy)]
+struct Views<'a> {
+    stores: &'a BTreeMap<String, PeerView>,
+    links: &'a BTreeMap<String, PeerView>,
+}
+
+static NO_VIEWS: BTreeMap<String, PeerView> = BTreeMap::new();
+
+/// The views of the peers' stores, of a node that dials no peer.
+impl<'a> From<&'a BTreeMap<String, PeerView>> for Views<'a> {
+    fn from(stores: &'a BTreeMap<String, PeerView>) -> Self {
+        Self {
+            stores,
+            links: &NO_VIEWS,
+        }
+    }
+}
+
+impl<'a> Views<'a> {
+    /// Every view with the other view of the same peer, the stores first.
+    fn each(self) -> impl Iterator<Item = (&'a str, &'a PeerView, Option<&'a PeerView>)> + Clone {
+        let stores = self
+            .stores
+            .iter()
+            .map(move |(origin, view)| (origin.as_str(), view, self.links.get(origin)));
+        let links = self
+            .links
+            .iter()
+            .map(move |(origin, view)| (origin.as_str(), view, self.stores.get(origin)));
+        stores.chain(links)
+    }
+
+    fn origins(self) -> BTreeSet<&'a str> {
+        self.stores
+            .keys()
+            .chain(self.links.keys())
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The topics of the shadow streams of `origin` whose view is stale.
+    fn stale_topics(self, inner: &StreamsInner, origin: &str) -> usize {
+        let views = [self.stores.get(origin), self.links.get(origin)];
+        shadow_streams_of(inner, origin)
+            .flat_map(|(_, stream)| stream.topics.iter())
+            .filter(|(_, topic)| {
+                topic.shadow.is_some_and(|shadow| {
+                    views
+                        .iter()
+                        .flatten()
+                        .find(|view| view.share.owns_topic(&shadow))
+                        .is_some_and(|view| view.stale)
+                })
+            })
+            .count()
     }
 }
 
@@ -708,13 +1114,14 @@ enum Adoptions {
 /// incarnation holds frees up before an adoption needs it. The read cache
 /// settings of adopted topics come last. `adoptions` says whether it
 /// proposes adoptions.
-fn plan(
+fn plan<'a>(
     inner: &StreamsInner,
-    peers: &BTreeMap<String, PeerView>,
+    views: impl Into<Views<'a>>,
     now: u64,
     tombstone_grace: u64,
     adoptions: Adoptions,
 ) -> Plan {
+    let views = views.into();
     let mut plan = Plan::default();
     for (origin, retired) in &inner.retired_origins {
         if let Some(proposal) = expire_retired(inner, origin, retired, now, tombstone_grace) {
@@ -722,19 +1129,26 @@ fn plan(
             return plan;
         }
     }
-    let followed = peers
-        .iter()
-        .filter(|(origin, _)| !inner.retired_origins.contains_key(*origin));
+    let followed = views
+        .each()
+        .filter(|(origin, ..)| !inner.retired_origins.contains_key(*origin));
     let mut read_cache = ReadCacheChange::default();
-    for (origin, view) in followed.clone() {
-        if let Some(proposal) = retire(inner, origin, view, now, tombstone_grace, &mut read_cache) {
+    for (origin, view, sibling) in followed.clone() {
+        if let Some(proposal) = retire(
+            inner,
+            origin,
+            (view, sibling),
+            now,
+            tombstone_grace,
+            &mut read_cache,
+        ) {
             plan.proposal = Some(proposal);
             return plan;
         }
     }
     if adoptions == Adoptions::Propose {
-        for (origin, view) in followed {
-            if let Some(proposal) = adopt(inner, origin, view, &mut plan.reports) {
+        for (origin, view, sibling) in followed {
+            if let Some(proposal) = adopt(inner, origin, (view, sibling), &mut plan.reports) {
                 plan.proposal = Some(proposal);
                 return plan;
             }
@@ -847,7 +1261,7 @@ fn expire_retired(
 /// topic, and forget the ones that came back.
 fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, now: u64) {
     for (origin, view) in peers.iter_mut() {
-        if !view.complete {
+        if !view.complete || view.share.is_link() {
             continue;
         }
         let mut shadowed = BTreeSet::new();
@@ -856,7 +1270,7 @@ fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, n
                 continue;
             };
             for (topic_id, topic) in &stream.topics {
-                if let Some(shadow) = topic.shadow {
+                if let Some(shadow) = topic.shadow.filter(|shadow| view.share.owns_topic(shadow)) {
                     shadowed.insert(TopicKey {
                         stream_id: source.stream_id,
                         topic_id: topic_id as u64,
@@ -873,6 +1287,16 @@ fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, n
             }
         }
     }
+}
+
+/// Whether `view` holds a live object of the peer stream `stream_id` among
+/// the topics it plans.
+fn holds_live_stream(view: &PeerView, stream_id: u64) -> bool {
+    view.objects.values().any(|seen| {
+        seen.object.as_ref().is_some_and(|object| {
+            object.is_live() && object.key.stream_id == stream_id && view.share.owns_object(object)
+        })
+    })
 }
 
 /// The shadow streams of `origin`, by their id in this cluster.
@@ -906,10 +1330,31 @@ struct Lineage {
 }
 
 impl Lineage {
-    /// The lineage of the peer `origin` as the pass read it, `None` while
-    /// the pass cannot read the peer.
-    fn of(inner: &StreamsInner, origin: &str, view: &PeerView) -> Option<Self> {
+    /// The lineage of the peer `origin` as the pass read it in `view`,
+    /// `None` while the pass cannot read the peer there. `sibling` is the
+    /// other view of the peer.
+    ///
+    /// A link proves no succession: its view follows the clusters that the
+    /// store's view follows when both read the peer as the same cluster,
+    /// and else only the one it reads.
+    fn of(
+        inner: &StreamsInner,
+        origin: &str,
+        view: &PeerView,
+        sibling: Option<&PeerView>,
+    ) -> Option<Self> {
         let read_as = view.cluster_uid.filter(|_| !view.stale)?;
+        if view.share.is_link() {
+            return Some(
+                sibling
+                    .and_then(|store| Self::of(inner, origin, store, None))
+                    .filter(|store| store.read_as == read_as)
+                    .unwrap_or(Self {
+                        read_as,
+                        predecessor: None,
+                    }),
+            );
+        }
         let mut recorded = inner.recorded_cluster_uids(origin).into_iter();
         let predecessor = recorded
             .next()
@@ -936,18 +1381,18 @@ impl Lineage {
 fn retire(
     inner: &StreamsInner,
     origin: &str,
-    view: &PeerView,
+    (view, sibling): (&PeerView, Option<&PeerView>),
     now: u64,
     tombstone_grace: u64,
     read_cache: &mut ReadCacheChange,
 ) -> Option<ShadowTopicRequest> {
-    let lineage = Lineage::of(inner, origin, view);
+    let lineage = Lineage::of(inner, origin, view, sibling);
     for (stream_id, stream) in shadow_streams_of(inner, origin) {
         let source = stream.shadow.as_ref()?;
         let followed = lineage.filter(|lineage| lineage.follows(source.cluster_uid));
         let follows = followed.is_some();
         for (topic_id, topic) in &stream.topics {
-            let Some(shadow) = topic.shadow else {
+            let Some(shadow) = topic.shadow.filter(|shadow| view.share.owns_topic(shadow)) else {
                 continue;
             };
             let target = || ShadowTopicTarget {
@@ -970,6 +1415,18 @@ fn retire(
                 topic_id: topic_id as u64,
                 created_revision: shadow.created_revision,
             };
+            if view.share.is_link() {
+                if let Some(deleted_at) = view.missing_since.get(&key) {
+                    return Some(ShadowTopicRequest::DetachTopic {
+                        target: target(),
+                        deleted_at: *deleted_at,
+                    });
+                }
+                if let Some(object) = view.objects.get(&key).and_then(|seen| seen.object.as_ref()) {
+                    read_cache.note(origin, lineage.read_as, topic, object, target);
+                }
+                continue;
+            }
             match view.objects.get(&key).and_then(|seen| seen.object.as_ref()) {
                 Some(TopicObject {
                     state: TopicState::Tombstone { deleted_at },
@@ -994,12 +1451,18 @@ fn retire(
                 None => {}
             }
         }
-        let live_stream = view.objects.values().any(|seen| {
-            seen.object
-                .as_ref()
-                .is_some_and(|object| object.is_live() && object.key.stream_id == source.stream_id)
-        });
-        if follows && view.complete && stream.topics.is_empty() && !live_stream {
+        // The other view of the peer may hold a live object of the stream
+        // that it has not adopted yet.
+        let sibling_clear = !view.share.is_paired()
+            || sibling.is_some_and(|sibling| {
+                sibling.complete && !holds_live_stream(sibling, source.stream_id)
+            });
+        if follows
+            && view.complete
+            && stream.topics.is_empty()
+            && !holds_live_stream(view, source.stream_id)
+            && sibling_clear
+        {
             return Some(ShadowTopicRequest::RemoveStream {
                 stream_id: u32::try_from(stream_id).unwrap_or(u32::MAX),
                 source: source.clone(),
@@ -1015,10 +1478,10 @@ fn retire(
 fn adopt(
     inner: &StreamsInner,
     origin: &str,
-    view: &PeerView,
+    (view, sibling): (&PeerView, Option<&PeerView>),
     reports: &mut Vec<Report>,
 ) -> Option<ShadowTopicRequest> {
-    let lineage = Lineage::of(inner, origin, view)?;
+    let lineage = Lineage::of(inner, origin, view, sibling)?;
     let cluster_uid = lineage.read_as;
     if let Some(shadow) = shadow_streams_of(inner, origin)
         .filter_map(|(_, stream)| stream.shadow.as_ref())
@@ -1033,7 +1496,11 @@ fn adopt(
     // The live objects of each peer stream, newest stream name last.
     let mut streams: BTreeMap<u64, Vec<&TopicObject>> = BTreeMap::new();
     for (key, seen) in &view.objects {
-        let Some(object) = seen.object.as_ref().filter(|object| object.is_live()) else {
+        let Some(object) = seen
+            .object
+            .as_ref()
+            .filter(|object| object.is_live() && view.share.owns_object(object))
+        else {
             continue;
         };
         if object.origin != origin || object.cluster_uid != cluster_uid {
@@ -1089,7 +1556,11 @@ fn adopt(
             });
         };
         let source = stream.shadow.clone()?;
-        if *stream.name != *name {
+        // A link names the streams of the topics it lists: the store's
+        // objects of a renamed stream are older.
+        let link_names_it = view.share == Share::Unlinked
+            && sibling.is_some_and(|link| link.complete && holds_live_stream(link, peer_stream_id));
+        if *stream.name != *name && !link_names_it {
             if name_holder.is_none() {
                 return Some(ShadowTopicRequest::RenameStream {
                     stream_id: u32::try_from(stream_id).ok()?,
@@ -1232,6 +1703,8 @@ fn micros(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod link;
+
     use super::*;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
@@ -1280,6 +1753,7 @@ mod tests {
 
     fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
         let view = PeerView {
+            share: Share::All,
             cluster_uid: Some(PEER_CLUSTER),
             stale: false,
             complete: true,
@@ -1315,7 +1789,7 @@ mod tests {
 
     /// Apply what `plan` proposes, giving an adoption the assignments that
     /// the metadata primary would.
-    fn apply_plan(inner: &mut StreamsInner, peers: &BTreeMap<String, PeerView>) {
+    fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         let mut proposal = plan(inner, peers, NOW, GRACE, Adoptions::Propose)
             .proposal
             .expect("a proposal");
