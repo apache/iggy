@@ -40,7 +40,13 @@ jobs:
       fail-fast: false
       matrix:
         partition: ${{ fromJSON(inputs.partitions) }}
-    runs-on: ubuntu-26.04
+    # Jobs on the shared GitHub-hosted pool of the ASF often wait half an
+    # hour for a runner (INFRA-28560). The shards run on the self-hosted
+    # runner that ASF Infra manages instead. A pull request from a fork
+    # keeps the hosted runner, so code from outside the repository never
+    # runs on the Infra machine. _build_ci_artifacts.yml picks the runner
+    # the same way, so the shards run binaries built on the same image.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-26.04' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v7.0.1
