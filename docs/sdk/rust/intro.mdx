@@ -214,6 +214,8 @@ if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
 }
 ```
 
+`uses_ipc()` gives the state at the time of the call. If a link closes between two calls and its connection moves to a new link before the second call, both calls return `true`. To see such a close, call `ipc_link_closes()` on the TCP client. It returns the number of shared memory links that closed while they served the client, since the client was created. If the number grows between two calls, a connection left the link in between. A `disconnect()` closes the links without a count.
+
 ### Link name
 
 The client builds the [name of the link](/docs/server/networking#link-name) from the cluster name and the replica id that the server reports, and from the TCP port that it dialed. The key `ipc_name`, or `with_ipc_name` on the builder, replaces the port. Set it in these two cases:

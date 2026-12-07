@@ -205,6 +205,8 @@ struct Table {
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
     retired: Vec<Weak<Link>>,
+    /// The shared memory links that closed while they served a slot.
+    ipc_link_closes: u64,
 }
 
 #[derive(Debug)]
@@ -289,6 +291,7 @@ impl ReplicaLinks {
             roster: Vec::new(),
             cluster_name: String::new(),
             retired: Vec::new(),
+            ipc_link_closes: 0,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -513,6 +516,13 @@ impl ReplicaLinks {
                         && matches!(ready.link.transport(), Transport::SharedMemory)
                 })
             })
+    }
+
+    /// The shared memory links that closed while they served a slot, since
+    /// the links were created. A disconnect closes links without a count.
+    #[cfg(any(test, feature = "ipc"))]
+    pub(crate) fn ipc_link_closes(&self) -> u64 {
+        self.shared.table().ipc_link_closes
     }
 
     pub(crate) fn metadata_primary(&self) -> Option<u8> {
@@ -1494,6 +1504,9 @@ impl LinksShared {
             return true;
         }
         slot.link = None;
+        if matches!(link.transport(), Transport::SharedMemory) {
+            table.ipc_link_closes = table.ipc_link_closes.saturating_add(1);
+        }
         if table.ready_count() == 0 {
             self.publish(DiagnosticEvent::Disconnected);
         }

@@ -153,6 +153,19 @@ impl TcpClient {
         self.driver.links().uses_ipc()
     }
 
+    /// The number of shared memory links of this client that closed while
+    /// they served a connection, since the client was created. After each
+    /// such close, the connection uses TCP, or is down, until it moves to a
+    /// new link. So a count that grows between two calls shows a connection
+    /// that left the link in between, also when [`Self::uses_ipc`] returns
+    /// true at both calls. A `disconnect()` closes the links without a count.
+    /// Always 0 on a system that is not Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn ipc_link_closes(&self) -> u64 {
+        self.driver.links().ipc_link_closes()
+    }
+
     #[cfg(test)]
     pub(crate) fn from_links(links: ReplicaLinks) -> Self {
         Self {
