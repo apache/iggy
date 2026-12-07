@@ -3882,7 +3882,8 @@ class TopicCreateOptions final {
      * @note A geo topic needs an object store on every node of the cluster:
      *       while one is not ready, the server refuses TopicType::Geo with
      *       FeatureUnavailable. A geo topic refuses tiered storage and an
-     *       encrypted stream, and keeps its name, options and partition count.
+     *       encrypted stream, keeps its name and options, and can add
+     *       partitions but never delete one.
      */
     TopicCreateOptions &SetTopicType(::iggy::TopicType topic_type) noexcept {
         topic_type_ = topic_type;
