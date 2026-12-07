@@ -165,6 +165,9 @@ pub trait DurableFile {
     /// the page cache.
     fn drop_cached(&self, _range: Range<u64>) {}
 
+    /// Hint that `range` is read soon, so its pages can be read ahead.
+    fn read_ahead(&self, _range: Range<u64>) {}
+
     /// # Errors
     /// Returns an error if the complete range cannot be read.
     fn read(&self, offset: u64, length: usize) -> impl Future<Output = io::Result<Vec<u8>>>;
@@ -434,6 +437,10 @@ impl DurableFile for File {
 
     fn drop_cached(&self, range: Range<u64>) {
         server_common::drop_cached(self, range);
+    }
+
+    fn read_ahead(&self, range: Range<u64>) {
+        server_common::read_ahead(self, range);
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {

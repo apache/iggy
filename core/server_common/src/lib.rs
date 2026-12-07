@@ -50,4 +50,4 @@ pub use memory_pool::{MEMORY_POOL, MemoryPool, MemoryPoolSettings, memory_pool};
 pub use reactor_yield::yield_to_reactor;
 pub use segment_storage::{IndexReader, MessagesReader, SegmentStorage};
 pub use storage::Storage;
-pub use write_back::{WRITE_BACK_BYTES_MAX, drop_cached, start_write_back};
+pub use write_back::{WRITE_BACK_BYTES_MAX, drop_cached, read_ahead, start_write_back};

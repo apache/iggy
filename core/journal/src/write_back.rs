@@ -20,8 +20,10 @@ use server_common::WRITE_BACK_BYTES_MAX;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-/// Bytes of a WAL kept cached behind its started write-back. Only a checkpoint
-/// reads the file again, and only its newest records.
+/// Bytes of a WAL kept cached behind its started write-back. A checkpoint
+/// copies only the records past the commit, which a pipeline of 32 prepares
+/// keeps far below this. A view change copies all records from the checkpoint,
+/// so it reads them ahead first, and an open reads the whole file in order.
 const CACHED_WAL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Growth of a file that starts its next write-back. Small enough to hold a
@@ -67,6 +69,12 @@ impl WriteBackCursor {
 /// [`WriteBackCursor`] of a WAL, whose pages also leave the page cache once
 /// written back. Removing the file after a checkpoint then has few pages left
 /// to free.
+///
+/// A failed write-back leaves its pages clean, and once dropped they read as
+/// what the device holds. The next sync of the file fails, and a publication
+/// follows only a sync that succeeded, so such a record is never published. An
+/// open reads it as damage past the frontier and drops it and what follows,
+/// like a write a crash cut short.
 #[derive(Default)]
 pub struct WalWriteBack {
     cursor: WriteBackCursor,

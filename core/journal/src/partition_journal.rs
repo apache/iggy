@@ -706,6 +706,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     }
 
     async fn drop_tail(&mut self, from_op: u64) -> io::Result<()> {
+        // The rewrite reads every record it keeps, and only the newest stayed
+        // cached after their write-back.
+        let kept = self
+            .entries
+            .range(from_op..)
+            .next()
+            .map_or(self.state.length, |(_, entry)| entry.position);
+        self.file.read_ahead(0..kept);
         let dropped_segments = self
             .written_segment_references(from_op)
             .map(|(_, reference)| reference.start_offset)
@@ -1698,6 +1706,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // A failed publication can leave a newer frontier visible on disk.
         // Poison until reopen instead of overwriting that possibly durable state.
         self.poisoned = true;
+        // The outgoing generation, through the handle that wrote it. A torn
+        // publication leaves the older slot naming this generation, and recovery
+        // then walks its tail. An unsynced record there is indistinguishable
+        // from damage, which would refuse an otherwise sound history. Before the
+        // reads below, so a failed write-back whose pages left the cache fails
+        // with its own error, not as a record that does not verify.
+        self.file.sync().await?;
         let generation = self
             .state
             .generation
@@ -1873,11 +1888,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.sync_segment_files().await?;
         file.sync().await?;
         self.storage.sync_directory(&self.directory).await?;
-        // The outgoing generation too, through the handle that wrote it. A torn
-        // publication leaves the older slot naming this generation, and recovery
-        // then walks its tail. An unsynced record there is indistinguishable
-        // from damage, which would refuse an otherwise sound history.
-        self.file.sync().await?;
         self.publish(state).await?;
         let obsolete = data_path(&self.directory, self.state.generation);
         let retained = self.retained_segment_paths(&entries, state.segment_storage);
