@@ -16,15 +16,16 @@
 // under the License.
 
 //! The wait, after a bench client signs in, until it uses the shared memory
-//! link, and the check after each measured batch that it still does. The
-//! client signs in over TCP and moves in the background, so without the wait
-//! a run with `--ipc` measures TCP until the move, or for the whole run when a
-//! connection cannot move. A connection whose link closes goes back to TCP.
+//! link, and the check after each measured batch that it used only the link
+//! since the wait. The client signs in over TCP and moves in the background,
+//! so without the wait a run with `--ipc` measures TCP until the move, or for
+//! the whole run when a connection cannot move. A connection whose link
+//! closes uses TCP until it moves again.
 
 use std::time::Duration;
 
 use bench_report::actor_kind::ActorKind;
-use iggy::prelude::locking::IggyRwLockFn;
+use iggy::prelude::locking::{IggyRwLock, IggyRwLockFn};
 use iggy::prelude::{ClientWrapper, IggyClient, IggyError};
 use tokio::time::{Instant, sleep};
 use tracing::error;
@@ -39,6 +40,14 @@ pub const IPC_MOVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The pause between two looks at a client.
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// The shared memory link of one bench client, from the end of its wait on.
+pub struct IpcMonitor {
+    client: IggyRwLock<ClientWrapper>,
+    /// The shared memory links of the client that closed before the wait
+    /// ended.
+    closes: u64,
+}
+
 /// Returns once every connection of `client` uses the shared memory link.
 /// `actor` and `actor_id` name the client in the log.
 ///
@@ -50,49 +59,60 @@ pub async fn wait_until_client_uses_link(
     deadline: Instant,
     actor: ActorKind,
     actor_id: u32,
-) -> Result<(), IggyError> {
-    wait_until(deadline, actor, actor_id, || client_uses_link(client)).await
+) -> Result<IpcMonitor, IggyError> {
+    let client = client.client();
+    let closes = wait_until(deadline, actor, actor_id, || link_closes(&client)).await?;
+    Ok(IpcMonitor { client, closes })
 }
 
-/// Fails when a connection of `client` left the shared memory link. A link
-/// that closes and opens again between two checks stays unseen. `actor` and
-/// `actor_id` name the client in the log.
-///
-/// # Errors
-/// [`IggyError::CannotEstablishConnection`] when a connection uses TCP.
-pub async fn ensure_client_uses_link(
-    client: &IggyClient,
-    actor: ActorKind,
-    actor_id: u32,
-) -> Result<(), IggyError> {
-    if client_uses_link(client).await {
-        return Ok(());
+impl IpcMonitor {
+    /// Fails when a connection of the client used TCP after the wait: it uses
+    /// TCP now, or one of its shared memory links closed, also when the
+    /// connection moved to a new link since. `actor` and `actor_id` name the
+    /// client in the log.
+    ///
+    /// # Errors
+    /// [`IggyError::CannotEstablishConnection`] when a connection used TCP.
+    pub async fn check(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        if link_closes(&self.client).await == Some(self.closes) {
+            return Ok(());
+        }
+        error!(
+            "{actor} #{actor_id} stops the run: a connection of its client left the shared memory link, so its last batch can have used TCP."
+        );
+        Err(IggyError::CannotEstablishConnection)
     }
-    error!(
-        "{actor} #{actor_id} stops the run: a connection of its client left the shared memory link, so its last batch can have used TCP."
-    );
-    Err(IggyError::CannotEstablishConnection)
 }
 
-async fn client_uses_link(client: &IggyClient) -> bool {
-    matches!(&*client.client().read().await, ClientWrapper::Tcp(tcp) if tcp.uses_ipc())
+/// The shared memory links of `client` that closed so far, if every
+/// connection of `client` uses the link now. The count comes before the look
+/// at the connections, so every close after a wait that ends here shows in a
+/// later count.
+async fn link_closes(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
+    match &*client.read().await {
+        ClientWrapper::Tcp(tcp) => {
+            let closes = tcp.ipc_link_closes();
+            tcp.uses_ipc().then_some(closes)
+        }
+        _ => None,
+    }
 }
 
-/// Asks `uses_link` every [`IPC_POLL_INTERVAL`] until it answers true or
-/// `deadline` passes.
+/// Asks `link_closes` every [`IPC_POLL_INTERVAL`] until it answers or
+/// `deadline` passes, and returns the answer.
 async fn wait_until<F, Fut>(
     deadline: Instant,
     actor: ActorKind,
     actor_id: u32,
-    mut uses_link: F,
-) -> Result<(), IggyError>
+    mut link_closes: F,
+) -> Result<u64, IggyError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
+    Fut: Future<Output = Option<u64>>,
 {
     loop {
-        if uses_link().await {
-            return Ok(());
+        if let Some(closes) = link_closes().await {
+            return Ok(closes);
         }
         if Instant::now() >= deadline {
             error!(
@@ -113,9 +133,11 @@ mod tests {
 
     const ACTOR_ID: u32 = 1;
     const LOOKS_UNTIL_MOVED: u32 = 3;
+    const CLOSES_BEFORE_THE_MOVE: u64 = 2;
 
     #[tokio::test(start_paused = true)]
-    async fn given_a_client_that_moves_after_some_looks_when_waiting_should_pass_at_that_look() {
+    async fn given_a_client_that_moves_after_some_looks_when_waiting_should_pass_at_that_look_with_its_count()
+     {
         let looks = Cell::new(0);
         let started = Instant::now();
 
@@ -125,12 +147,15 @@ mod tests {
             ACTOR_ID,
             || {
                 looks.set(looks.get() + 1);
-                ready(looks.get() == LOOKS_UNTIL_MOVED)
+                ready((looks.get() == LOOKS_UNTIL_MOVED).then_some(CLOSES_BEFORE_THE_MOVE))
             },
         )
         .await;
 
-        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            matches!(outcome, Ok(closes) if closes == CLOSES_BEFORE_THE_MOVE),
+            "{outcome:?}"
+        );
         assert_eq!(looks.get(), LOOKS_UNTIL_MOVED);
         assert_eq!(
             started.elapsed(),
@@ -146,7 +171,7 @@ mod tests {
             started + IPC_MOVE_TIMEOUT,
             ActorKind::Consumer,
             ACTOR_ID,
-            || ready(false),
+            || ready(None),
         )
         .await;
 

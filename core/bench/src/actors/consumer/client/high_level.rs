@@ -24,6 +24,7 @@ use crate::actors::{
 };
 
 use crate::utils::ClientFactory;
+use crate::utils::ipc_link::IpcMonitor;
 use crate::utils::readiness::is_probe;
 use bench_report::actor_kind::ActorKind;
 use futures_util::StreamExt;
@@ -47,6 +48,8 @@ pub struct HighLevelConsumerClient {
     /// variants, and inlining the client here spreads them past what
     /// `clippy::large_enum_variant` allows.
     client: Option<Box<IggyClient>>,
+    /// Set by the wait in a run with the shared memory link.
+    ipc: Option<IpcMonitor>,
     consumer: Option<IggyConsumer>,
 }
 
@@ -56,6 +59,7 @@ impl HighLevelConsumerClient {
             client_factory,
             config,
             client: None,
+            ipc: None,
             consumer: None,
         }
     }
@@ -208,18 +212,24 @@ impl BenchmarkInit for HighLevelConsumerClient {
         Ok(())
     }
 
-    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
         let client = self.client.as_deref().expect("Client not initialized");
-        self.client_factory
+        self.ipc = self
+            .client_factory
             .wait_until_uses_ipc(client, actor, actor_id)
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        let client = self.client.as_deref().expect("Client not initialized");
-        self.client_factory
-            .ensure_uses_ipc(client, actor, actor_id)
-            .await
+        match &self.ipc {
+            Some(ipc) => ipc.check(actor, actor_id).await,
+            None => Ok(()),
+        }
     }
 }
 

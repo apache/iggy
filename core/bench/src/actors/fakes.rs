@@ -98,7 +98,7 @@ impl BenchmarkInit for FakeConsumer {
     }
 
     fn wait_until_uses_ipc(
-        &self,
+        &mut self,
         _actor: ActorKind,
         _actor_id: u32,
     ) -> impl Future<Output = Result<(), IggyError>> {
@@ -141,7 +141,7 @@ impl BenchmarkInit for FakeLateConsumer {
     }
 
     fn wait_until_uses_ipc(
-        &self,
+        &mut self,
         _actor: ActorKind,
         _actor_id: u32,
     ) -> impl Future<Output = Result<(), IggyError>> {
@@ -178,7 +178,7 @@ impl BenchmarkInit for FakeProducer {
     }
 
     fn wait_until_uses_ipc(
-        &self,
+        &mut self,
         _actor: ActorKind,
         _actor_id: u32,
     ) -> impl Future<Output = Result<(), IggyError>> {
@@ -225,7 +225,7 @@ impl BenchmarkInit for FakeTcpClient {
     }
 
     fn wait_until_uses_ipc(
-        &self,
+        &mut self,
         _actor: ActorKind,
         _actor_id: u32,
     ) -> impl Future<Output = Result<(), IggyError>> {
@@ -276,7 +276,7 @@ impl BenchmarkInit for FakeFallbackClient {
     }
 
     fn wait_until_uses_ipc(
-        &self,
+        &mut self,
         _actor: ActorKind,
         _actor_id: u32,
     ) -> impl Future<Output = Result<(), IggyError>> {
