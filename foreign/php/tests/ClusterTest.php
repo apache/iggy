@@ -62,6 +62,20 @@ final class ClusterTest extends TestCase
         self::assertNotContains('', [$cluster->name, $node->name, $node->ip]);
     }
 
+    #[DataProvider('transports')]
+    #[TestDox('The cluster identity names the cluster and its uid on $transport')]
+    public function testGivenSingleNodeWhenReadingClusterIdentityShouldNameTheClusterAndItsUid(string $transport): void
+    {
+        $client = new_transport_client($transport);
+
+        $identity = $client->getClusterIdentity();
+
+        assert_same($client->getClusterMetadata()->name, $identity->name);
+        // The test server sets no `[geo] origin`.
+        assert_null($identity->geo_origin);
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', (string) $identity->cluster_uid);
+    }
+
     #[TestDox('The replica id of a node names it in sendBinaryRequestToReplica()')]
     public function testGivenNodeOfTheClusterWhenSendingToItsReplicaIdShouldReachIt(): void
     {
