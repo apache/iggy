@@ -26,6 +26,7 @@ use server_common::fs_utils::{run_blocking, truncate_file};
 use server_common::iobuf::{Frozen, Owned};
 use std::ffi::OsString;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
@@ -153,6 +154,19 @@ pub trait DurableFile {
     fn preallocate(&self, _path: &Path, _length: u64) -> impl Future<Output = u64> {
         async { 0 }
     }
+
+    /// Hint to start writing `range` to the device without waiting for it. It
+    /// makes nothing durable. Returns whether the write-back was started.
+    fn start_write_back(&self, _range: Range<u64>) -> bool {
+        false
+    }
+
+    /// Hint that no one reads `range` again soon, so its clean pages can leave
+    /// the page cache.
+    fn drop_cached(&self, _range: Range<u64>) {}
+
+    /// Hint that `range` is read soon, so its pages can be read ahead.
+    fn read_ahead(&self, _range: Range<u64>) {}
 
     /// # Errors
     /// Returns an error if the complete range cannot be read.
@@ -415,6 +429,18 @@ impl DurableStorage for DiskStorage {
 impl DurableFile for File {
     async fn preallocate(&self, path: &Path, length: u64) -> u64 {
         server_common::fs_utils::preallocate_file(self, path, length).await
+    }
+
+    fn start_write_back(&self, range: Range<u64>) -> bool {
+        server_common::start_write_back(self, range)
+    }
+
+    fn drop_cached(&self, range: Range<u64>) {
+        server_common::drop_cached(self, range);
+    }
+
+    fn read_ahead(&self, range: Range<u64>) {
+        server_common::read_ahead(self, range);
     }
 
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {

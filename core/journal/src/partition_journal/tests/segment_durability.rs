@@ -76,6 +76,146 @@ async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_
     }
 }
 
+/// Each batch fills a step of records. The shard runs one write-back at a time,
+/// so the bodies start theirs only when the two files take turns.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_batches_that_fill_a_step_of_records_when_starting_write_back_should_cover_the_bodies_too()
+ {
+    let partition = tempdir().unwrap();
+    let mut journal = write_back_journal(partition.path()).await;
+    let mut parent = 0;
+    for first_op in [1, WRITE_BACK_BATCH + 1] {
+        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
+    }
+
+    assert!(journal.write_back.started_through() > 0);
+    assert!(journal.segment_write_back() > 0);
+    assert!(journal.write_back.started_through() <= journal.state.length);
+    assert!(journal.segment_write_back() <= 2 * WRITE_BACK_BATCH * WRITE_BACK_BODY_BYTES as u64);
+}
+
+/// The next batch can grow the files past the old cursors before the
+/// write-back starts again.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_started_write_backs_when_a_view_change_drops_the_tail_should_move_both_cursors_back()
+{
+    let partition = tempdir().unwrap();
+    let mut journal = write_back_journal(partition.path()).await;
+    let mut parent = 0;
+    for first_op in [1, WRITE_BACK_BATCH + 1] {
+        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
+    }
+    let started = journal.segment_write_back();
+    assert!(journal.write_back.started_through() > 0);
+
+    journal.truncate_from(WRITE_BACK_BATCH + 1).await.unwrap();
+    assert_eq!(journal.write_back.started_through(), 0);
+    let length = journal.state.segment_storage.unwrap().tail.position.length;
+    assert!(length < started);
+    assert!(journal.segment_write_back() <= length);
+}
+
+/// A checkpoint replaces the WAL with a file that holds only the newest
+/// records.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_a_started_wal_write_back_when_a_checkpoint_replaces_the_wal_should_start_the_new_file_from_its_first_byte()
+ {
+    let partition = tempdir().unwrap();
+    let mut journal = write_back_journal(partition.path()).await;
+    let mut parent = 0;
+    for first_op in [1, WRITE_BACK_BATCH + 1] {
+        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
+    }
+    assert!(journal.write_back.started_through() > 0);
+
+    journal.checkpoint(2 * WRITE_BACK_BATCH).await.unwrap();
+    assert_eq!(journal.write_back.started_through(), 0);
+    append_batch(&mut journal, 2 * WRITE_BACK_BATCH + 1, parent).await;
+    start_write_back_until(&mut journal, |journal| {
+        journal.write_back.started_through() > 0
+    })
+    .await;
+    assert!(journal.write_back.started_through() <= journal.state.length);
+}
+
+/// Prepares of one batch, whose records fill a step.
+#[cfg(target_os = "linux")]
+const WRITE_BACK_BATCH: u64 = 64;
+#[cfg(target_os = "linux")]
+const WRITE_BACK_BODY_BYTES: usize = 8192;
+
+#[cfg(target_os = "linux")]
+async fn write_back_journal(partition: &Path) -> PartitionPrepareJournal {
+    let mut journal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), 64 * 1024 * 1024, None)
+        .await
+        .unwrap();
+    journal
+}
+
+/// Appends a batch from `first_op` and waits until either file starts a
+/// write-back. Returns the checksum of the last prepare.
+#[cfg(target_os = "linux")]
+async fn append_batch_until_written_back(
+    journal: &mut PartitionPrepareJournal,
+    first_op: u64,
+    parent: u128,
+) -> u128 {
+    let parent = append_batch(journal, first_op, parent).await;
+    let before = (
+        journal.write_back.started_through(),
+        journal.segment_write_back(),
+    );
+    start_write_back_until(journal, |journal| {
+        (
+            journal.write_back.started_through(),
+            journal.segment_write_back(),
+        ) != before
+    })
+    .await;
+    parent
+}
+
+/// Appends a batch from `first_op`. Returns the checksum of the last prepare.
+#[cfg(target_os = "linux")]
+async fn append_batch(
+    journal: &mut PartitionPrepareJournal,
+    first_op: u64,
+    mut parent: u128,
+) -> u128 {
+    let batch: Vec<_> = (first_op..first_op + WRITE_BACK_BATCH)
+        .map(|op| {
+            let prepare = segment_prepare(op, parent, op - 1, WRITE_BACK_BODY_BYTES);
+            parent = prepare.header().checksum;
+            prepare.into_frozen()
+        })
+        .collect();
+    journal.append_batch_buffered(&batch).await.unwrap();
+    parent
+}
+
+/// Starts write-backs until `started` holds. Another test can hold the one
+/// write-back of the process, so this retries.
+#[cfg(target_os = "linux")]
+async fn start_write_back_until(
+    journal: &mut PartitionPrepareJournal,
+    started: impl Fn(&PartitionPrepareJournal) -> bool,
+) {
+    let waiting = std::time::Instant::now();
+    journal.start_write_back();
+    while !started(journal) {
+        assert!(waiting.elapsed() < std::time::Duration::from_secs(30));
+        compio::runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+        journal.start_write_back();
+    }
+}
+
 #[compio::test]
 async fn given_the_first_segment_append_is_buffered_when_reopened_should_keep_it() {
     const BODY_BYTES: usize = 8192;
