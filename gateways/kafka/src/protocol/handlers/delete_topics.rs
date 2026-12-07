@@ -62,14 +62,6 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
     max_version: 5,
 };
 
-/// Cap on topic names one `DeleteTopics` request may address through the bridge.
-///
-/// Same rationale as `create_topics`'s own `MAX_CONFIG_TOPICS`-based cap, but counted differently: every
-/// name here costs its own bridge round trip against the single lockstep `IggyClient` every
-/// Kafka connection on this gateway shares, duplicates included, so this charges the raw count
-/// rather than the distinct one `CreateTopics` charges.
-const MAX_BRIDGE_BACKED_TOPICS: usize = 100;
-
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -126,14 +118,20 @@ pub async fn handle(
 
     // RANGE caps at v5, so req.topics (the v6 topic-id shape) is always empty - topic_names is
     // the only populated field at any version this bridge advertises.
-    if req.topic_names.len() > MAX_BRIDGE_BACKED_TOPICS {
+    //
+    // The cap is the one `CreateTopics` has, counted differently: every name here costs its own
+    // bridge round trip on the single lockstep `IggyClient` every Kafka connection shares,
+    // duplicates included, so this charges the raw count rather than the distinct one.
+    let cap = state.max_topics_per_admin_request;
+    if req.topic_names.len() > cap {
         tracing::warn!(
             requested_topics = req.topic_names.len(),
-            max = MAX_BRIDGE_BACKED_TOPICS,
-            "DeleteTopics request addresses too many topics; rejecting"
+            max = cap,
+            "DeleteTopics request addresses too many topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         let message = StrBytes::from(format!(
-            "this gateway addresses at most {MAX_BRIDGE_BACKED_TOPICS} topic names per DeleteTopics request"
+            "this gateway addresses at most {cap} topic names per DeleteTopics request"
         ));
         let results = req
             .topic_names

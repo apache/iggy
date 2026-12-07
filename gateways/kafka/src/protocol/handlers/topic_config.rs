@@ -69,14 +69,16 @@ pub const CONFIG_SOURCE_DEFAULT: i8 = 5;
 pub const ONLY_TOPIC_RESOURCES: &str = "only topic resources are supported";
 
 /// Distinct topic names one `CreateTopics`, `CreatePartitions`, `DescribeConfigs`, `AlterConfigs`
-/// or `IncrementalAlterConfigs` request may address through the bridge.
+/// or `IncrementalAlterConfigs` request can address through the bridge, and names one
+/// `DeleteTopics` request can list, unless `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets
+/// `GatewayState::max_topics_per_admin_request` to another number.
 ///
 /// `bounds_guard`'s element ceiling is a pre-decode limit. `CreateTopics` can spend several
 /// lockstep Iggy calls per name on the shared client (`ensure_stream`, `create_topic`, and a
 /// possible race-retry read). 100 keeps that worst case small and is shared with the config
 /// APIs. Duplicate names count once toward the cap and are rejected on their own. A larger
 /// batch is `POLICY_VIOLATION` on every resource.
-pub const MAX_CONFIG_TOPICS: usize = 100;
+pub const DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST: usize = 100;
 
 const NOT_AUTHORIZED_TO_ALTER: &str =
     "the authenticated principal is not authorized to alter topic configuration";
@@ -215,18 +217,16 @@ impl RequestFault {
     }
 }
 
-/// Whether `names` contains more than [`MAX_CONFIG_TOPICS`] distinct strings.
+/// Whether `names` contains more than `cap` distinct strings.
 #[must_use]
-pub fn exceeds_topic_cap<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
-    names.into_iter().collect::<HashSet<_>>().len() > MAX_CONFIG_TOPICS
+pub fn exceeds_topic_cap<'a>(names: impl IntoIterator<Item = &'a str>, cap: usize) -> bool {
+    names.into_iter().collect::<HashSet<_>>().len() > cap
 }
 
-/// Client-facing text for a request over [`MAX_CONFIG_TOPICS`].
+/// Client-facing text for a request over `cap` distinct topics.
 #[must_use]
-pub fn topic_cap_message(api_name: &str) -> String {
-    format!(
-        "this gateway addresses at most {MAX_CONFIG_TOPICS} distinct topics per {api_name} request"
-    )
+pub fn topic_cap_message(api_name: &str, cap: usize) -> String {
+    format!("this gateway addresses at most {cap} distinct topics per {api_name} request")
 }
 
 /// Names in `names` that occur more than once.
@@ -287,28 +287,31 @@ impl TopicResource for IncrementalAlterConfigsResource {
 }
 
 /// The cap/duplicate verdict shared by `DescribeConfigs` and `AlterConfigs`: both filter
-/// resources down to [`RESOURCE_TYPE_TOPIC`] before deciding whether the request exceeds
-/// [`MAX_CONFIG_TOPICS`] or repeats a name, and the business decision is identical even
-/// though the two APIs render it into different response types.
+/// resources down to [`RESOURCE_TYPE_TOPIC`] before deciding whether the request names more than
+/// `cap` distinct topics or repeats a name, and the business decision is identical even though
+/// the two APIs render it into different response types.
 #[must_use]
-pub fn topic_cap_and_duplicates<R: TopicResource>(resources: &[R]) -> (bool, HashSet<&str>) {
+pub fn topic_cap_and_duplicates<R: TopicResource>(
+    resources: &[R],
+    cap: usize,
+) -> (bool, HashSet<&str>) {
     let names: Vec<&str> = resources
         .iter()
         .filter(|resource| resource.kafka_resource_type() == RESOURCE_TYPE_TOPIC)
         .map(TopicResource::kafka_resource_name)
         .collect();
     (
-        exceeds_topic_cap(names.iter().copied()),
+        exceeds_topic_cap(names.iter().copied(), cap),
         find_duplicate_names(names.iter().copied()),
     )
 }
 
-/// Whether a `DescribeConfigs` request asks for more than [`MAX_CONFIG_TOPICS`] answers: one for
-/// each distinct topic, and one for each BROKER resource. The gateway builds each broker answer
-/// itself, so a repeated BROKER resource counts each time, and a request of only BROKER resources
-/// cannot grow the response without bound.
+/// Whether a `DescribeConfigs` request asks for more than `cap` answers: one for each distinct
+/// topic, and one for each BROKER resource. The gateway builds each broker answer itself, so a
+/// repeated BROKER resource counts each time, and a request of only BROKER resources cannot grow
+/// the response without bound.
 #[must_use]
-pub fn exceeds_describe_cap(resources: &[DescribeConfigsResource]) -> bool {
+pub fn exceeds_describe_cap(resources: &[DescribeConfigsResource], cap: usize) -> bool {
     let topics: HashSet<&str> = resources
         .iter()
         .filter(|resource| resource.resource_type == RESOURCE_TYPE_TOPIC)
@@ -318,15 +321,14 @@ pub fn exceeds_describe_cap(resources: &[DescribeConfigsResource]) -> bool {
         .iter()
         .filter(|resource| resource.resource_type == RESOURCE_TYPE_BROKER)
         .count();
-    topics.len().saturating_add(brokers) > MAX_CONFIG_TOPICS
+    topics.len().saturating_add(brokers) > cap
 }
 
 /// Client-facing text for a `DescribeConfigs` request over [`exceeds_describe_cap`].
 #[must_use]
-pub fn describe_cap_message() -> String {
+pub fn describe_cap_message(cap: usize) -> String {
     format!(
-        "this gateway answers at most {MAX_CONFIG_TOPICS} topic and broker resources per \
-         DescribeConfigs request"
+        "this gateway answers at most {cap} topic and broker resources per DescribeConfigs request"
     )
 }
 
@@ -2092,25 +2094,30 @@ mod tests {
                 .with_resource_type(resource_type)
                 .with_resource_name(StrBytes::from(name))
         };
-        let brokers: Vec<DescribeConfigsResource> = (0..=MAX_CONFIG_TOPICS)
+        let cap = DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
+        let brokers: Vec<DescribeConfigsResource> = (0..=cap)
             .map(|_| resource(RESOURCE_TYPE_BROKER, "1".to_string()))
             .collect();
         assert!(
-            exceeds_describe_cap(&brokers),
+            exceeds_describe_cap(&brokers, cap),
             "a repeated broker counts each time"
         );
-        assert!(!exceeds_describe_cap(&brokers[1..]));
-        let topics: Vec<DescribeConfigsResource> = (0..MAX_CONFIG_TOPICS)
+        assert!(!exceeds_describe_cap(&brokers[1..], cap));
+        assert!(
+            !exceeds_describe_cap(&brokers, cap + 1),
+            "a raised cap admits one more"
+        );
+        let topics: Vec<DescribeConfigsResource> = (0..cap)
             .map(|topic| resource(RESOURCE_TYPE_TOPIC, format!("topic-{topic}")))
             .chain([resource(RESOURCE_TYPE_TOPIC, "topic-0".to_string())])
             .collect();
         assert!(
-            !exceeds_describe_cap(&topics),
+            !exceeds_describe_cap(&topics, cap),
             "a repeated topic counts once"
         );
         let mut mixed = topics;
         mixed.push(resource(RESOURCE_TYPE_BROKER, "1".to_string()));
-        assert!(exceeds_describe_cap(&mixed));
+        assert!(exceeds_describe_cap(&mixed, cap));
     }
 
     fn no_replan(_: &TopicConfigSnapshot) -> Result<TopicConfigUpdate, ConfigFault> {

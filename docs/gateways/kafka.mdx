@@ -109,6 +109,21 @@ Do not mix `LISTENERS` with the single-listener advertised host/port or SASL tog
 
 The [gateway configuration reference](https://github.com/apache/iggy/blob/server-0.10.0/gateways/kafka/README.md) also lists timeouts, TLS reload, client-certificate mapping, authentication capacity and producer session expiry.
 
+## Limits
+
+Some gateway limits are lower than the Kafka values, so the gateway refuses some requests that Kafka accepts. These variables raise them:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `IGGY_KAFKA_MAX_GROUPS` | 1000 | Consumer groups of one gateway |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Members of one group, as Kafka's `group.max.size` |
+| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | 10000 | Members of all groups together |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 65536 | Largest subscription or assignment of one member. A large Kafka Streams application can need more |
+| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | 4194304 | Largest member list that a group leader gets in its JoinGroup response |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | 100 | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096 |
+
+When a limit refuses a request, the gateway log names the variable that raises it. These variables need a gateway release newer than 0.2.0. If one of them is set, gateway 0.2.0 does not start. The [limits reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#limits-4530) compares each limit with the Kafka value.
+
 ## Run several gateways
 
 Give every gateway the same `IGGY_KAFKA_BROKERS` list and a unique `IGGY_KAFKA_NODE_ID`. Put each gateway beside an Iggy node and point its bridge at that node. Clients list multiple gateways in `bootstrap.servers`. Each gateway can route requests to any Iggy partition primary.

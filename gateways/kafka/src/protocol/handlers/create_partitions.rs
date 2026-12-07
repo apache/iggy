@@ -232,14 +232,17 @@ pub async fn handle(
         return respond(api_version, results);
     }
 
-    if exceeds_topic_cap(topic_names) {
+    let cap = state.max_topics_per_admin_request;
+    if exceeds_topic_cap(topic_names, cap) {
         tracing::warn!(
             requested_topics = req.topics.len(),
-            "CreatePartitions request addresses too many distinct topics; rejecting"
+            max = cap,
+            "CreatePartitions request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         // A server-imposed limit, not a malformed request. INVALID_REQUEST would blame the
         // client for a request Kafka itself would accept.
-        let message = StrBytes::from(topic_cap_message("CreatePartitions"));
+        let message = StrBytes::from(topic_cap_message("CreatePartitions", cap));
         results.extend(
             topics
                 .iter()

@@ -105,6 +105,9 @@ const DEFAULT_DELETION_HOLD: Duration = Duration::from_secs(25);
 ///
 /// Worst-case retained opaque bytes is `max_total_members * 2 * max_member_blob_bytes` (one
 /// subscription plus one assignment per member): ~1.3 GiB at the defaults below.
+///
+/// The gateway binary sets each cap from the variable of the same name: `IGGY_KAFKA_MAX_GROUPS`
+/// sets `max_groups`, and so on.
 #[derive(Debug, Clone)]
 pub struct GroupCoordinatorConfig {
     pub min_session_timeout: Duration,

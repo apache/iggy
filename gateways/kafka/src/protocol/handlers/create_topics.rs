@@ -48,8 +48,8 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_topics_shape;
 use crate::protocol::handlers::topic_config::keys::{ConfigContext, topic_entries};
 use crate::protocol::handlers::topic_config::{
-    MAX_CONFIG_TOPICS, find_duplicate_names, log_compaction, log_retention_below_segment,
-    plan_create, topic_cap_message,
+    find_duplicate_names, log_compaction, log_retention_below_segment, plan_create,
+    topic_cap_message,
 };
 use crate::protocol::handlers::{
     another_controller, clamp_request_timeout, decode_guarded, encode_message,
@@ -125,15 +125,17 @@ pub async fn handle(
         .copied()
         .filter(|name| !duplicate_names.contains(name))
         .collect();
-    if distinct_bridge_backed.len() > MAX_CONFIG_TOPICS {
+    let cap = state.max_topics_per_admin_request;
+    if distinct_bridge_backed.len() > cap {
         tracing::warn!(
             distinct_topics = distinct_bridge_backed.len(),
-            max = MAX_CONFIG_TOPICS,
-            "CreateTopics request addresses too many distinct topics; rejecting"
+            max = cap,
+            "CreateTopics request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         // A server-imposed limit, not a malformed request. INVALID_REQUEST would blame the
         // client for a request Kafka itself would accept.
-        let message = StrBytes::from(topic_cap_message("CreateTopics"));
+        let message = StrBytes::from(topic_cap_message("CreateTopics", cap));
         let results = req
             .topics
             .iter()

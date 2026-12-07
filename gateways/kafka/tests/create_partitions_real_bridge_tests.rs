@@ -495,6 +495,21 @@ async fn create_partitions_rejects_more_than_the_topic_cap() {
         );
     }
     assert_eq!(iggy_partition_ids(&server, "topic-0").await, vec![0]);
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through:
+    // topic-0 grows, and no other topic it names exists.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send(&raised, None, &topics, false).await;
+    assert_eq!(results[0].1, ERROR_NONE, "{:?}", results[0]);
+    assert!(
+        results[1..]
+            .iter()
+            .all(|(_, error_code, _)| *error_code == ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+        "{results:?}"
+    );
+    assert_eq!(iggy_partition_ids(&server, "topic-0").await, vec![0, 1]);
 }
 
 /// With SASL on, a principal without `manage_topics` is refused every topic with

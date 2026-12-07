@@ -943,7 +943,8 @@ async fn create_topics_still_creates_unrelated_topics_alongside_a_duplicate() {
 }
 
 /// Regression test: a request naming more than the bridge-backed topic cap must be rejected
-/// wholesale (every entry, `INVALID_REQUEST`, nothing created) rather than partially served.
+/// wholesale (every entry, `POLICY_VIOLATION`, nothing created) rather than partially served.
+/// Raised to the size of the request, the cap lets it through.
 #[tokio::test]
 #[serial]
 async fn create_topics_rejects_more_than_the_topic_cap() {
@@ -966,6 +967,18 @@ async fn create_topics_rejects_more_than_the_topic_cap() {
     assert!(
         streams.is_empty(),
         "an over-cap request must create nothing"
+    );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send_all(&raised, &topics, true).await;
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_NONE),
+        "{results:?}"
     );
 }
 
