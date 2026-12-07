@@ -57,7 +57,10 @@ env:
 jobs:
   build:
     name: build
-    runs-on: ubuntu-26.04
+    # The same runner choice as the shards in _rust_tests.yml, see there.
+    # Both producers, runtime and test-build, move with the shards, which
+    # run the runtime binaries next to the test binaries.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-26.04' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v7.0.1
