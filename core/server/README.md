@@ -404,8 +404,10 @@ revoked during that return hop, the response is denied and the batch can be lost
 Topics have an immutable `partition_resize_policy` creation option. The default,
 `mutable`, permits partition addition and deletion without a bounded cutover or
 per-key ordering across partition layouts. `fixed` rejects both operations with
-`PartitionResizeDisabled` (2023). Existing messages stay in their original
-partitions. Neither policy prevents retention or deletion of the topic.
+`PartitionResizeDisabled` (2023). `grow_only` permits addition and rejects
+deletion with `PartitionResizeDisabled`. Every geo topic has `grow_only`, and
+only a geo topic can have it. Existing messages stay in their original
+partitions. No policy prevents retention or deletion of the topic.
 Set the option through `TopicCreateOptions::partition_resize_policy`, HTTP's
 `options` map, or the CLI's `--set partition_resize_policy=fixed`.
 
@@ -1460,12 +1462,12 @@ A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `no
 
 Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
 
-A geo topic keeps its name, its partition count and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `fixed` on it, so adding or deleting its partitions returns `PartitionResizeDisabled` (2023). An update of its name or of any other option returns `OptionNotUpdatable` (4103).
+A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023). A new partition takes sends once the topic's object in the store counts it, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
 Unset, each node applies its own setting. An update can change them, and a reset of one returns `OptionNotResettable` (4104). A normal topic that sets one returns `InvalidOptionValue` (4042). See [durations of a geo topic](docs/GEO_TOPICS.md#durations-of-a-geo-topic).
 
-A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `fixed`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
+A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `grow_only`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
 
 Both keys are critical. A node on a build without them refuses a topic that sets them, and does not serve it as a normal topic.
 

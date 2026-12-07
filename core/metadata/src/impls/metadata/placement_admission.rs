@@ -27,6 +27,7 @@ use consensus::{
     Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
     verify_prepare_integrity,
 };
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
 use iggy_binary_protocol::{
@@ -333,6 +334,36 @@ where
             placement.add_reservation(&header, &mut counts)?;
         }
         Ok(counts)
+    }
+
+    /// The assignments of `partitions_count` new partitions: a consensus
+    /// group of its own for each, and members for `replication_factor`, or
+    /// every node without one. Partition ids count from 0, and apply places
+    /// them after the partitions the topic holds.
+    pub(super) fn assign_partitions(
+        &self,
+        view: u32,
+        partitions_count: u32,
+        replication_factor: Option<u8>,
+    ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
+        let mut counts = self.placement_counts()?;
+        self.allocator
+            .allocate_many(partitions_count as usize)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, consensus_group_id)| {
+                let (members, initial_view) =
+                    self.placement
+                        .borrow()
+                        .select(&mut counts, view, replication_factor)?;
+                Ok(CreatedPartitionAssignment {
+                    partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
+                    consensus_group_id,
+                    initial_view,
+                    members,
+                })
+            })
+            .collect()
     }
 
     /// The committed topic's replication factor. `None` for a topic created
