@@ -139,6 +139,8 @@ mod general;
 // Boot gives every shard its share of the node repair ring budget, and the
 // shard tick reports it.
 mod partitions_limit_vsr;
+// The link of a cluster to a peer cluster reads what a client of the peer polls.
+mod peer_link;
 mod repair_ring_budget;
 // The expired-token cleaner deletes under the reserved client id, and later
 // writes must still commit behind that delete.
