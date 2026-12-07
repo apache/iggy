@@ -1,0 +1,77 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# TEMPORARY, remove before merge: prints what the ASF Infra self-hosted
+# runner offers, for the move of the Rust test chain onto it.
+name: ASF runner probe
+on:
+  pull_request:
+    branches: [master]
+    paths: [.github/workflows/asf-runner-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe
+    runs-on: ["self-hosted", "asf-infra-public-runner"]
+    timeout-minutes: 15
+    steps:
+      - name: Runner facts
+        run: |
+          echo "runner: $RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH environment=$RUNNER_ENVIRONMENT"
+          uname -a
+          cat /etc/os-release
+          ldd --version | head -1
+          echo "nproc: $(nproc)"
+          grep -m1 'model name' /proc/cpuinfo || true
+          free -h
+          df -h / "$RUNNER_TEMP" "$GITHUB_WORKSPACE" || true
+          id
+          if sudo -n true 2>/dev/null; then echo "sudo: yes"; else echo "sudo: no"; fi
+          echo "ulimit -n: $(ulimit -n), ulimit -l: $(ulimit -l)"
+          if [ -f /.dockerenv ]; then echo "in a container: yes"; else echo "in a container: no"; fi
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max 2>/dev/null || true
+          echo "io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo n/a)"
+          for tool in docker git curl wget jq yq zstd xz tar zip unzip gpg gcc g++ cc clang clang-format-18 cmake make pkg-config rustup cargo python3 pip3 node npm java go dotnet gh nc shellcheck apt-get; do
+            printf '%-12s %s\n' "$tool" "$(command -v "$tool" || echo missing)"
+          done
+
+      - name: Packages
+        run: |
+          for package in libhwloc-dev libudev-dev pkg-config musl-tools gnome-keyring keyutils dbus-x11 libsecret-tools netcat-openbsd; do
+            printf '%-16s %s\n' "$package" "$(dpkg-query -W -f='${Status} ${Version}' "$package" 2>/dev/null || echo 'not installed')"
+          done
+
+      - name: io_uring
+        run: |
+          python3 - <<'PY'
+          import ctypes, os
+          libc = ctypes.CDLL(None, use_errno=True)
+          params = ctypes.create_string_buffer(120)
+          fd = libc.syscall(425, 4, params)
+          print("io_uring_setup:", "ok" if fd >= 0 else os.strerror(ctypes.get_errno()))
+          PY
+
+      - name: Docker
+        run: |
+          docker version || true
+          docker info --format '{{.ServerVersion}} {{.OperatingSystem}} cpus={{.NCPU}} mem={{.MemTotal}} rootless={{json .SecurityOptions}}' || true
+          timeout 120 docker run --rm hello-world || echo "docker run failed"
+          docker compose version || echo "docker compose missing"
+          docker buildx version || echo "docker buildx missing"
