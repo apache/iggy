@@ -203,7 +203,8 @@ impl Objects {
     ///
     /// # Errors
     /// [`ObjectStoreError::PreconditionFailed`] for a [`PutMode::IfAbsent`]
-    /// put over an object.
+    /// put over an object, and for a [`PutMode::IfMatch`] put that finds no
+    /// object of its etag.
     pub fn insert(
         &mut self,
         key: &str,
@@ -214,13 +215,23 @@ impl Objects {
     ) -> Result<(), ObjectStoreError> {
         // No wildcard: a new mode must decide here, and never falls back to
         // an overwrite.
-        match options.mode {
+        match &options.mode {
             PutMode::IfAbsent if self.objects.contains_key(key) => {
                 return Err(ObjectStoreError::PreconditionFailed {
                     key: key.to_owned(),
                 });
             }
-            PutMode::Overwrite | PutMode::IfAbsent => {}
+            PutMode::IfMatch(etag)
+                if self
+                    .objects
+                    .get(key)
+                    .is_none_or(|object| object.etag != *etag) =>
+            {
+                return Err(ObjectStoreError::PreconditionFailed {
+                    key: key.to_owned(),
+                });
+            }
+            PutMode::Overwrite | PutMode::IfAbsent | PutMode::IfMatch(_) => {}
         }
         self.puts += 1;
         self.objects.insert(
@@ -362,6 +373,33 @@ mod tests {
         assert_eq!(second.crc32c, Some(crc32c::crc32c(b"second")));
         assert_eq!(store.len(), 1);
         assert!(!store.is_empty());
+    }
+
+    #[test]
+    fn given_an_etag_when_putting_if_it_matches_should_replace_only_the_object_of_that_etag() {
+        let store = MemoryStore::new();
+        let put = |bytes: &'static [u8], mode: PutMode| {
+            block_on(store.put(
+                "a/b",
+                PutBody::from_bytes(Bytes::from_static(bytes)),
+                &PutOptions {
+                    mode,
+                    ..PutOptions::default()
+                },
+            ))
+        };
+        let refused = |result: Result<(), ObjectStoreError>| {
+            matches!(result, Err(ObjectStoreError::PreconditionFailed { .. }))
+        };
+
+        assert!(refused(put(b"none", PutMode::IfMatch("0".to_owned()))));
+        put(b"first", PutMode::Overwrite).unwrap();
+        let first = block_on(store.head("a/b")).unwrap().etag;
+        put(b"second", PutMode::IfMatch(first.clone())).unwrap();
+
+        assert!(refused(put(b"stale", PutMode::IfMatch(first))));
+        let stored = block_on(store.get_range("a/b", 0..u64::MAX)).unwrap();
+        assert_eq!(stored.bytes, Bytes::from_static(b"second"));
     }
 
     #[test]

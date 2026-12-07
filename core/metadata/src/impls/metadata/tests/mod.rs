@@ -23,6 +23,7 @@ use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
 };
+use crate::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
 use crate::stm::stream::{Streams, StreamsInner};
 use crate::stm::user::{DeletePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES, Users, UsersInner};
 use consensus::{

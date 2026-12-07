@@ -55,6 +55,9 @@
 //! - A write of the cap starts only when a whole bridge write fits before `SETTLE_LIMIT`, and is
 //!   never cut short, so the lock is not released while it can still land.
 //!
+//! A geo topic keeps the `max_topic_size` it was created with, and Iggy refuses to change it, so
+//! a grow of a geo topic leaves its cap as it is, and each partition keeps a smaller share.
+//!
 //! An alter that writes a size cap takes the same lock, so on one gateway it never runs between
 //! the raise and the read that follows the add. Another gateway, or an Iggy client, that changes
 //! the cap or the count at the same time can still leave a partition with a smaller share.
@@ -84,7 +87,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::{
-    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicCreateOptions, TopicDetails,
+    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicDetails, TopicType,
 };
 use kafka_protocol::messages::create_partitions_request::{
     CreatePartitionsAssignment, CreatePartitionsTopic,
@@ -830,20 +833,22 @@ pub(crate) struct TopicState {
     fixed_partition_count: bool,
     /// The topic's `max_topic_size`, in its `u64` form.
     max_topic_size: u64,
+    /// Whether Iggy refuses a change of `max_topic_size`, as it does on a geo topic.
+    fixed_size_cap: bool,
     /// A read-only copy of another datacenter's geo topic.
     shadow: bool,
 }
 
 impl From<&TopicDetails> for TopicState {
     fn from(details: &TopicDetails) -> Self {
+        let resolved = details.resolved_options();
         Self {
             id: details.id,
             created_at: details.created_at,
             partitions_count: details.partitions_count,
-            fixed_partition_count: TopicCreateOptions::from_resource_options(&details.options)
-                .partition_resize_policy
-                == Some(PartitionResizePolicy::Fixed),
-            max_topic_size: u64::from(details.resolved_options().max_topic_size),
+            fixed_partition_count: resolved.partition_resize_policy == PartitionResizePolicy::Fixed,
+            max_topic_size: u64::from(resolved.max_topic_size),
+            fixed_size_cap: resolved.topic_type == TopicType::Geo,
             shadow: false,
         }
     }
@@ -873,8 +878,11 @@ impl Plan {
     }
 
     /// The size cap that gives each partition of the grown topic the share each one has now, or
-    /// `None` when the topic has no cap.
+    /// `None` when the topic has no cap or keeps the one it has.
     fn raised_size_cap(&self) -> Option<MaxTopicSize> {
+        if self.before.fixed_size_cap {
+            return None;
+        }
         scaled_size_cap(
             self.before.max_topic_size,
             self.before.partitions_count,
@@ -885,6 +893,9 @@ impl Plan {
     /// The size cap that gives each of `count` partitions the share that `max_topic_size`, raised
     /// for the requested count, gives each of those, or `None` when that is no raise.
     fn raised_for(&self, count: u32, max_topic_size: u64) -> Option<MaxTopicSize> {
+        if self.before.fixed_size_cap {
+            return None;
+        }
         scaled_size_cap(max_topic_size, self.target(), count)
     }
 
@@ -1314,6 +1325,7 @@ mod tests {
             partitions_count,
             fixed_partition_count: false,
             max_topic_size: u64::from(MaxTopicSize::Unlimited),
+            fixed_size_cap: false,
             shadow: false,
         }
     }
@@ -2063,6 +2075,30 @@ mod tests {
             bridge.calls(),
             [Call::Read, Call::Resize(gib(5)), Call::Add, Call::Read],
             "the old partitions keep their share while the new ones appear"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_geo_topic_with_a_size_cap_when_it_grows_should_add_without_resizing_it() {
+        let geo = |count: u32| {
+            Reply::Now(Ok(Some(TopicState {
+                max_topic_size: 3 * GIB,
+                fixed_size_cap: true,
+                ..topic_state(7, 1_000, count)
+            })))
+        };
+        let bridge = ScriptedIggy::new(
+            move |call| if call == 0 { geo(3) } else { geo(5) },
+            |_| Reply::Now(Ok(())),
+        );
+        assert_eq!(
+            grow_orders(&bridge, far_deadline()).await,
+            (ERROR_NONE, None)
+        );
+        assert_eq!(
+            bridge.calls(),
+            [Call::Read, Call::Add, Call::Read],
+            "Iggy refuses a change of the cap of a geo topic"
         );
     }
 

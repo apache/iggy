@@ -470,6 +470,7 @@ below it are still open for the issues that build on top of it.
       partition 0 is the controller, and each group has one coordinator that another gateway
       takes over when it stops (#4515, `docs/CONSUMER_GROUPS.md`). Without it, each gateway
       leads every partition it reports.
+- [x] Broker endpoints by client network (`IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`). Metadata, DescribeCluster and FindCoordinator return endpoints for the longest matching prefix on the listener, or its default endpoints if no prefix matches.
 - [x] librdkafka / `kcat` trailing bytes on all-topics Metadata requests (#4828, #4299):
       librdkafka 2.x's `rd_kafka_MetadataRequest0` in `src/rdkafka_request.c` reserves a 4-byte
       `i32` array count placeholder (`rd_kafka_buf_write_arraycnt_pos`) for `TopicArrayCnt`.

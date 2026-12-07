@@ -37,7 +37,7 @@
 //! Whether a peer's store answers is the primary's own view, which it does
 //! not replicate. A following topic takes the `read_cache_size` and
 //! `read_ahead` that the peer's topic sets, at its adoption and after each
-//! change in the peer.
+//! change in the peer, and the partitions that the peer adds to its topic.
 //!
 //! The same operation takes back the geo topics of a cluster that lost every
 //! disk, from its store, into the cluster rebuilt in its place: a restored
@@ -54,14 +54,19 @@ use bytes::{BufMut, Bytes, BytesMut};
 use iggy_binary_protocol::codec::{
     WireDecode, WireEncode, read_bytes, read_u8, read_u32_le, read_u64_le, read_u128_le,
 };
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
 };
-use iggy_binary_protocol::{WireError, WireIdentifier, WireName};
+use iggy_binary_protocol::{
+    MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
+};
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
+    ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,7 +75,9 @@ use std::sync::Arc;
 use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
 use crate::stm::StateHandler;
 use crate::stm::result::{ApplyReply, ShadowTopicResult};
-use crate::stm::stream::{FixedTopic, Stream, StreamsInner, admits_slab_key, create_topic};
+use crate::stm::stream::{
+    FixedTopic, Stream, StreamsInner, Topic, add_partitions, admits_slab_key, create_topic,
+};
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChange;
 use server_common::sharding::MAX_STREAMS;
 
@@ -313,6 +320,23 @@ pub enum ShadowTopicRequest {
         target: ShadowTopicTarget,
         read_cache: ShadowReadCache,
     },
+    /// Add the partitions of `create` to the shadow topic, after its last
+    /// one, when that brings it to the peer's `partition_count`. `create`
+    /// carries the partitions as a create of partitions does.
+    AddPartitions {
+        target: ShadowTopicTarget,
+        partition_count: u32,
+        create: Box<CreatePartitionsWithAssignmentsRequest>,
+    },
+    /// Add the partitions of `create` to a topic that a `RestoreTopic`
+    /// restored, after its last one, when that brings it to
+    /// `partition_count`. A restore of more partitions than one create takes
+    /// adds the rest with these.
+    RestorePartitions {
+        target: ShadowTopicTarget,
+        partition_count: u32,
+        create: Box<CreatePartitionsWithAssignmentsRequest>,
+    },
 }
 
 const CREATE_STREAM: u8 = 1;
@@ -324,12 +348,68 @@ const REMOVE_TOPIC: u8 = 6;
 const RESTORE_STREAM: u8 = 7;
 const RESTORE_TOPIC: u8 = 8;
 const SET_READ_CACHE: u8 = 9;
+const ADD_PARTITIONS: u8 = 10;
+const RESTORE_PARTITIONS: u8 = 11;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
 const READ_AHEAD_KEY: u8 = 2;
 
 impl ShadowTopicRequest {
+    /// Lower the count of partitions that this operation creates to the
+    /// most whose assignments, of `members` node ids each, fit one prepare
+    /// of `frame_limit` bytes with the rest of the operation, and to at most
+    /// [`MAX_PARTITIONS_PER_REQUEST`]. A growth then stops short of its
+    /// count, and the next one adds the rest. Returns the count it creates,
+    /// `None` for an operation that creates no partitions. Its assignments
+    /// are empty until the metadata primary fills them in.
+    #[must_use]
+    pub fn fit_partitions_to_frame(&mut self, members: usize, frame_limit: usize) -> Option<u32> {
+        let unassigned = size_of::<PrepareHeader>() + self.encoded_size();
+        let member_size = usize::from(members > 0);
+        let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
+        let fitting = frame_limit.saturating_sub(unassigned + member_size) / per_partition;
+        let fitting = u32::try_from(fitting)
+            .unwrap_or(u32::MAX)
+            .min(MAX_PARTITIONS_PER_REQUEST);
+        match self {
+            Self::AdoptTopic { create, .. } | Self::RestoreTopic { create, .. } => {
+                create.request.partitions_count = create.request.partitions_count.min(fitting);
+                Some(create.request.partitions_count)
+            }
+            Self::AddPartitions {
+                create,
+                partition_count,
+                ..
+            }
+            | Self::RestorePartitions {
+                create,
+                partition_count,
+                ..
+            } => {
+                let dropped = create.request.partitions_count.saturating_sub(fitting);
+                create.request.partitions_count -= dropped;
+                *partition_count = partition_count.saturating_sub(dropped);
+                Some(create.request.partitions_count)
+            }
+            _ => None,
+        }
+    }
+
+    /// Set the assignments of the partitions that this operation creates.
+    /// An operation that creates none ignores them.
+    pub fn set_assignments(&mut self, partitions: Vec<CreatedPartitionAssignment>) {
+        match self {
+            Self::AdoptTopic { create, .. } | Self::RestoreTopic { create, .. } => {
+                create.partitions = partitions;
+            }
+            Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
+                create.partitions = partitions;
+            }
+            _ => {}
+        }
+    }
+
     const fn kind(&self) -> u8 {
         match self {
             Self::CreateStream { .. } => CREATE_STREAM,
@@ -341,6 +421,8 @@ impl ShadowTopicRequest {
             Self::RestoreStream { .. } => RESTORE_STREAM,
             Self::RestoreTopic { .. } => RESTORE_TOPIC,
             Self::SetReadCache { .. } => SET_READ_CACHE,
+            Self::AddPartitions { .. } => ADD_PARTITIONS,
+            Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
         }
     }
 
@@ -354,7 +436,9 @@ impl ShadowTopicRequest {
             | Self::DetachTopic { target, .. }
             | Self::RemoveTopic { target }
             | Self::RestoreTopic { target, .. }
-            | Self::SetReadCache { target, .. } => &target.source,
+            | Self::SetReadCache { target, .. }
+            | Self::AddPartitions { target, .. }
+            | Self::RestorePartitions { target, .. } => &target.source,
         }
     }
 }
@@ -376,6 +460,9 @@ impl ShadowTopicRequest {
 //                  | create length u32 | create
 //   set read cache: stream_id u32 | topic_id u32 | created_revision u64
 //                  | read cache
+//   add partitions: stream_id u32 | topic_id u32 | created_revision u64
+//                  | partition_count u32 | create length u32 | create
+//   restore partitions: as add partitions
 //
 // A retention is message_expiry u64 | max_topic_size u64.
 //
@@ -407,6 +494,9 @@ impl WireEncode for ShadowTopicRequest {
             Self::DetachTopic { .. } => TARGET_LEN + 8,
             Self::RemoveTopic { .. } => TARGET_LEN,
             Self::SetReadCache { .. } => TARGET_LEN + READ_CACHE_LEN,
+            Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
+                TARGET_LEN + 4 + 4 + create.encoded_size()
+            }
         }
     }
 
@@ -446,6 +536,22 @@ impl WireEncode for ShadowTopicRequest {
             Self::SetReadCache { target, read_cache } => {
                 encode_target(target, buf);
                 encode_read_cache(*read_cache, buf);
+            }
+            Self::AddPartitions {
+                target,
+                partition_count,
+                create,
+            }
+            | Self::RestorePartitions {
+                target,
+                partition_count,
+                create,
+            } => {
+                encode_target(target, buf);
+                buf.put_u32_le(*partition_count);
+                let length = u32::try_from(create.encoded_size()).expect("a create fits u32");
+                buf.put_u32_le(length);
+                create.encode(buf);
             }
         }
     }
@@ -571,7 +677,8 @@ impl WireDecode for ShadowTopicRequest {
                 position += 4;
                 Self::RemoveStream { stream_id, source }
             }
-            ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE => {
+            ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE
+            | ADD_PARTITIONS | RESTORE_PARTITIONS => {
                 let target = ShadowTopicTarget {
                     stream_id: read_u32_le(buf, position)?,
                     source,
@@ -579,39 +686,9 @@ impl WireDecode for ShadowTopicRequest {
                     created_revision: read_u64_le(buf, position + 8)?,
                 };
                 position += TARGET_LEN;
-                match kind {
-                    ADOPT_TOPIC | RESTORE_TOPIC => {
-                        let length = read_u32_le(buf, position)? as usize;
-                        let bytes = read_bytes(buf, position + 4, length)?;
-                        let create =
-                            Box::new(CreateTopicWithAssignmentsRequest::decode_from(bytes)?);
-                        position += 4 + length;
-                        if kind == ADOPT_TOPIC {
-                            let retention = decode_retention(buf, position)?;
-                            let geo_mode = decode_geo_mode(buf, position + RETENTION_LEN)?;
-                            position += RETENTION_LEN + 1;
-                            Self::AdoptTopic {
-                                target,
-                                create,
-                                retention,
-                                geo_mode,
-                            }
-                        } else {
-                            Self::RestoreTopic { target, create }
-                        }
-                    }
-                    DETACH_TOPIC => {
-                        let deleted_at = read_u64_le(buf, position)?;
-                        position += 8;
-                        Self::DetachTopic { target, deleted_at }
-                    }
-                    SET_READ_CACHE => {
-                        let read_cache = decode_read_cache(buf, position)?;
-                        position += READ_CACHE_LEN;
-                        Self::SetReadCache { target, read_cache }
-                    }
-                    _ => Self::RemoveTopic { target },
-                }
+                let (request, consumed) = decode_topic_request(kind, target, buf, position)?;
+                position += consumed;
+                request
             }
             _ => {
                 return Err(WireError::Validation(
@@ -621,6 +698,77 @@ impl WireDecode for ShadowTopicRequest {
         };
         Ok((request, position))
     }
+}
+
+/// The request of `kind` on the shadow topic `target`, from its fields at
+/// `position`, and how many bytes they take.
+fn decode_topic_request(
+    kind: u8,
+    target: ShadowTopicTarget,
+    buf: &[u8],
+    position: usize,
+) -> Result<(ShadowTopicRequest, usize), WireError> {
+    let request = match kind {
+        ADOPT_TOPIC | RESTORE_TOPIC => {
+            let length = read_u32_le(buf, position)? as usize;
+            let bytes = read_bytes(buf, position + 4, length)?;
+            let create = Box::new(CreateTopicWithAssignmentsRequest::decode_from(bytes)?);
+            if kind == RESTORE_TOPIC {
+                return Ok((
+                    ShadowTopicRequest::RestoreTopic { target, create },
+                    4 + length,
+                ));
+            }
+            let at = position + 4 + length;
+            let retention = decode_retention(buf, at)?;
+            let geo_mode = decode_geo_mode(buf, at + RETENTION_LEN)?;
+            return Ok((
+                ShadowTopicRequest::AdoptTopic {
+                    target,
+                    create,
+                    retention,
+                    geo_mode,
+                },
+                4 + length + RETENTION_LEN + 1,
+            ));
+        }
+        DETACH_TOPIC => (
+            ShadowTopicRequest::DetachTopic {
+                target,
+                deleted_at: read_u64_le(buf, position)?,
+            },
+            8,
+        ),
+        SET_READ_CACHE => (
+            ShadowTopicRequest::SetReadCache {
+                target,
+                read_cache: decode_read_cache(buf, position)?,
+            },
+            READ_CACHE_LEN,
+        ),
+        ADD_PARTITIONS | RESTORE_PARTITIONS => {
+            let partition_count = read_u32_le(buf, position)?;
+            let length = read_u32_le(buf, position + 4)? as usize;
+            let bytes = read_bytes(buf, position + 8, length)?;
+            let create = Box::new(CreatePartitionsWithAssignmentsRequest::decode_from(bytes)?);
+            let request = if kind == ADD_PARTITIONS {
+                ShadowTopicRequest::AddPartitions {
+                    target,
+                    partition_count,
+                    create,
+                }
+            } else {
+                ShadowTopicRequest::RestorePartitions {
+                    target,
+                    partition_count,
+                    create,
+                }
+            };
+            (request, 8 + length)
+        }
+        _ => (ShadowTopicRequest::RemoveTopic { target }, 0),
+    };
+    Ok(request)
 }
 
 fn slice_from(buf: &[u8], offset: usize) -> Result<&[u8], WireError> {
@@ -742,6 +890,16 @@ impl StateHandler for ShadowTopicRequest {
                 restore_topic(state, target, create, timestamp)
             }
             Self::SetReadCache { target, read_cache } => set_read_cache(state, target, *read_cache),
+            Self::AddPartitions {
+                target,
+                partition_count,
+                create,
+            } => add_shadow_partitions(state, target, *partition_count, create, timestamp),
+            Self::RestorePartitions {
+                target,
+                partition_count,
+                create,
+            } => restore_partitions(state, target, *partition_count, create, timestamp),
         };
         state.shadow_write = false;
         reply
@@ -1014,6 +1172,104 @@ fn set_read_cache(
     }
 }
 
+/// Add the partitions of `create` to the shadow topic `target` names. A
+/// topic that holds `partition_count` partitions or more already changes
+/// nothing, so a retried or stale growth never removes or duplicates one.
+fn add_shadow_partitions(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    partition_count: u32,
+    create: &CreatePartitionsWithAssignmentsRequest,
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    if state.retired_origins.contains_key(&target.source.origin) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(topic) = state.items[stream_id].topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    if topic.shadow.is_some_and(|shadow| shadow.is_detached()) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    grow_to(
+        state,
+        (stream_id, topic_id),
+        partition_count,
+        create,
+        timestamp,
+    )
+}
+
+/// Add the partitions of `create` to the restored topic `target` names, as
+/// [`add_shadow_partitions`] does to a shadow topic.
+fn restore_partitions(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    partition_count: u32,
+    create: &CreatePartitionsWithAssignmentsRequest,
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    if restored_partitions(state, target).is_none() {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let ids = (target.stream_id as usize, target.topic_id as usize);
+    grow_to(state, ids, partition_count, create, timestamp)
+}
+
+/// How many partitions the topic that a restore of `target` created holds,
+/// `None` while no topic of this cluster is that one.
+#[must_use]
+pub fn restored_partitions(state: &StreamsInner, target: &ShadowTopicTarget) -> Option<usize> {
+    state
+        .items
+        .get(target.stream_id as usize)
+        .filter(|stream| stream.shadow.is_none() && stream.id as u64 == target.source.stream_id)
+        .and_then(|stream| stream.topics.get(target.topic_id as usize))
+        .filter(|topic| is_restored(topic, target))
+        .map(|topic| topic.partitions.len())
+}
+
+/// Whether `topic` is the one a restore of `target` created.
+fn is_restored(topic: &Topic, target: &ShadowTopicTarget) -> bool {
+    topic.recovered_from == Some(target.source.cluster_uid)
+        && topic
+            .partitions
+            .first()
+            .is_some_and(|partition| partition.created_revision == target.created_revision)
+}
+
+/// Bring the topic `(stream_id, topic_id)` to `partition_count` partitions
+/// with those of `create`. A topic that holds `partition_count` or more
+/// already changes nothing.
+fn grow_to(
+    state: &mut StreamsInner,
+    (stream_id, topic_id): (usize, usize),
+    partition_count: u32,
+    create: &CreatePartitionsWithAssignmentsRequest,
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    let Some(topic) = state.items[stream_id].topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let held = topic.partitions.len();
+    let wanted = partition_count as usize;
+    if held >= wanted {
+        return ApplyReply::ok(Bytes::new());
+    }
+    // A pending group deletion recorded the partitions it fences, and a
+    // snapshot that holds more of them than that does not validate.
+    if state.lifecycle_blocks(stream_id, Some(topic_id)) {
+        return ApplyReply::err(IggyError::LifecycleBusy.as_code());
+    }
+    if held + create.partitions.len() != wanted {
+        return ApplyReply::err(ShadowTopicResult::InvalidPartitionsCount);
+    }
+    add_partitions(state, stream_id, topic_id, &create.partitions, timestamp)
+}
+
 /// Create the stream `name` of this cluster at the id the retired cluster
 /// gave it. A stream that holds the id already with that name and no peer
 /// is the one an earlier attempt restored.
@@ -1088,12 +1344,7 @@ fn restore_topic(
         return ApplyReply::err(ShadowTopicResult::StreamNotFound);
     };
     if let Some(topic) = stream.topics.get(topic_id) {
-        let restored = topic.recovered_from == Some(target.source.cluster_uid)
-            && topic
-                .partitions
-                .first()
-                .is_some_and(|partition| partition.created_revision == target.created_revision);
-        return if restored {
+        return if is_restored(topic, target) {
             ApplyReply::ok(Bytes::new())
         } else {
             ApplyReply::err(ShadowTopicResult::InvalidTopicId)
@@ -1115,6 +1366,7 @@ fn restore_topic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stm::consumer_group::JoinConsumerGroupRequest;
     use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
     use crate::stm::result::{
         CreatePartitionsResult, CreateStreamResult, CreateTopicResult, DeletePartitionsResult,
@@ -1126,7 +1378,9 @@ mod tests {
     use crate::stm::stream::{Streams, TruncatePartitionRequest};
     use iggy_binary_protocol::WireOptions;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+    use iggy_binary_protocol::requests::consumer_groups::{
+        CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
+    };
     use iggy_binary_protocol::requests::partitions::{
         CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
     };
@@ -1134,7 +1388,7 @@ mod tests {
         CreateStreamRequest, UpdateStreamResolvedRequest,
     };
     use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
-    use iggy_common::{Durability, IggyByteSize, IggyError, TopicCreateOptions, TopicReadCache};
+    use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache, TopicType};
 
     const PEER: &str = "dc-b";
     const PEER_CLUSTER: u128 = 0x0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b;
@@ -1228,6 +1482,39 @@ mod tests {
             target: target(stream_id),
             read_cache: ShadowReadCache { size, read_ahead },
         }
+    }
+
+    /// The operation that grows the shadow topic `PEER_TOPIC` in the stream
+    /// `stream_id` from `held` partitions to the peer's `partition_count`.
+    fn growth(stream_id: u32, partition_count: u32, held: u32) -> ShadowTopicRequest {
+        let added = partition_count - held;
+        ShadowTopicRequest::AddPartitions {
+            target: target(stream_id),
+            partition_count,
+            create: Box::new(CreatePartitionsWithAssignmentsRequest {
+                request: CreatePartitionsRequest {
+                    stream_id: WireIdentifier::numeric(stream_id),
+                    topic_id: WireIdentifier::numeric(PEER_TOPIC),
+                    partitions_count: added,
+                },
+                partitions: (0..added)
+                    .map(|partition_id| CreatedPartitionAssignment {
+                        partition_id,
+                        consensus_group_id: 200 + u64::from(held + partition_id),
+                        initial_view: 0,
+                        members: Vec::new(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    fn partition_ids(inner: &StreamsInner, stream_id: u32) -> Vec<usize> {
+        inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+            .partitions
+            .iter()
+            .map(|partition| partition.id)
+            .collect()
     }
 
     /// The retention of the peer's topic: a day, and a gigabyte.
@@ -1370,6 +1657,158 @@ mod tests {
         assert_eq!(inner.items[RETIRED_STREAM as usize].topics.len(), 1);
     }
 
+    /// The batch that brings the restored topic from `held` partitions to
+    /// `partition_count`, at the incarnation `created_revision`.
+    fn restore_batch(created_revision: u64, partition_count: u32, held: u32) -> ShadowTopicRequest {
+        let ShadowTopicRequest::AddPartitions { mut create, .. } =
+            growth(RETIRED_STREAM, partition_count, held)
+        else {
+            unreachable!()
+        };
+        create.request.topic_id = WireIdentifier::numeric(RETIRED_TOPIC);
+        ShadowTopicRequest::RestorePartitions {
+            target: ShadowTopicTarget {
+                stream_id: RETIRED_STREAM,
+                source: retired_source(),
+                topic_id: RETIRED_TOPIC,
+                created_revision,
+            },
+            partition_count,
+            create,
+        }
+    }
+
+    fn restored_ids(inner: &StreamsInner) -> Vec<(usize, u64)> {
+        inner.items[RETIRED_STREAM as usize]
+            .topics
+            .get(RETIRED_TOPIC as usize)
+            .unwrap()
+            .partitions
+            .iter()
+            .map(|partition| (partition.id, partition.created_revision))
+            .collect()
+    }
+
+    #[test]
+    fn given_a_frame_limit_when_fitting_the_partitions_of_an_operation_should_encode_a_maximal_batch_within_it()
+     {
+        let max = MAX_PARTITIONS_PER_REQUEST;
+        let encoded_with = |request: &ShadowTopicRequest, count: u32, members: usize| {
+            let mut assigned = request.clone();
+            assigned.set_assignments(
+                (0..count)
+                    .map(|partition_id| CreatedPartitionAssignment {
+                        partition_id,
+                        consensus_group_id: u64::from(partition_id),
+                        initial_view: 0,
+                        members: vec![0; members],
+                    })
+                    .collect(),
+            );
+            size_of::<PrepareHeader>() + assigned.to_bytes().len()
+        };
+        let unassigned = |mut request: ShadowTopicRequest| {
+            request.set_assignments(Vec::new());
+            request
+        };
+        for (operation, request) in [
+            ("adoption", unassigned(adoption(1, max))),
+            ("restore", unassigned(restoration(RETIRED_REVISION, max))),
+            ("growth", unassigned(growth(1, 3 + max, 3))),
+            (
+                "restore batch",
+                unassigned(restore_batch(RETIRED_REVISION, 3 + max, 3)),
+            ),
+        ] {
+            for members in [0, 3, usize::from(u8::MAX)] {
+                for frame_limit in [4 * 1024, 64 * 1024, 64 * 1024 * 1024] {
+                    let mut fitted = request.clone();
+                    let count = fitted
+                        .fit_partitions_to_frame(members, frame_limit)
+                        .unwrap();
+                    let case = format!("{operation}, {members} members, {frame_limit} bytes");
+                    assert!(count > 0, "{case}");
+                    assert!(
+                        encoded_with(&fitted, count, members) <= frame_limit,
+                        "{case}: {count} partitions"
+                    );
+                    if count < max {
+                        assert!(
+                            encoded_with(&fitted, count + 1, members) > frame_limit,
+                            "{case}: one more would fit"
+                        );
+                    }
+                    if let ShadowTopicRequest::AddPartitions {
+                        partition_count, ..
+                    }
+                    | ShadowTopicRequest::RestorePartitions {
+                        partition_count, ..
+                    } = &fitted
+                    {
+                        assert_eq!(*partition_count, 3 + count, "{case}");
+                    }
+                }
+            }
+        }
+        let mut whole = unassigned(adoption(1, max));
+        assert_eq!(
+            whole.fit_partitions_to_frame(3, 64 * 1024 * 1024),
+            Some(max),
+            "a large frame keeps the cap"
+        );
+    }
+
+    #[test]
+    fn given_a_partly_restored_topic_when_its_batches_commit_or_repeat_should_reach_its_count_once()
+    {
+        let mut inner = restored_stream();
+        // A recovery restores geo topics only.
+        let ShadowTopicRequest::RestoreTopic { target, mut create } =
+            restoration(RETIRED_REVISION, 2)
+        else {
+            unreachable!()
+        };
+        create.request.options = TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            ..TopicCreateOptions::default()
+        }
+        .to_wire()
+        .unwrap();
+        let restoration = ShadowTopicRequest::RestoreTopic { target, create };
+        assert_eq!(apply(&mut inner, 3, &restoration).code, 0);
+
+        assert_eq!(
+            apply(&mut inner, 4, &restore_batch(RETIRED_REVISION, 4, 2)).code,
+            0
+        );
+        // An attempt after a restart restores the topic and repeats the
+        // batch, and both change nothing.
+        assert_eq!(apply(&mut inner, 5, &restoration).code, 0);
+        let repeated = apply(&mut inner, 6, &restore_batch(RETIRED_REVISION, 4, 2));
+        assert_eq!(repeated.code, 0);
+        assert_eq!(repeated.changes, Vec::new());
+        assert_eq!(
+            apply(&mut inner, 7, &restore_batch(RETIRED_REVISION, 5, 4)).code,
+            0
+        );
+
+        assert_eq!(
+            restored_ids(&inner),
+            (0..5).map(|id| (id, RETIRED_REVISION)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            apply(&mut inner, 8, &restore_batch(RETIRED_REVISION, 7, 6)).code,
+            u32::from(ShadowTopicResult::InvalidPartitionsCount),
+            "a batch must start at the count the topic holds"
+        );
+        assert_eq!(
+            apply(&mut inner, 9, &restore_batch(RETIRED_REVISION + 1, 6, 5)).code,
+            u32::from(ShadowTopicResult::TopicNotFound),
+            "another incarnation"
+        );
+        assert_eq!(restored_ids(&inner).len(), 5);
+    }
+
     #[test]
     fn given_ids_or_a_revision_this_cluster_holds_when_restoring_should_refuse() {
         let mut inner = restored_stream();
@@ -1476,6 +1915,8 @@ mod tests {
             read_cache_of(4, Some(0), None),
             read_cache_of(4, None, Some(MIB)),
             read_cache_of(4, Some(64 * MIB), Some(0)),
+            growth(4, 5, 2),
+            restore_batch(RETIRED_REVISION, 5, 2),
         ];
         for request in requests {
             let bytes = request.to_bytes();
@@ -2276,6 +2717,148 @@ mod tests {
                 size: Some(16 * MIB),
                 read_ahead: Some(MIB),
             }
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_topic_when_its_peer_grows_should_add_the_next_partitions_under_its_revision()
+    {
+        let (mut inner, stream_id) = shadowed();
+        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
+        let incarnation = topic.partitions[0].created_revision;
+
+        let grown = apply(&mut inner, 4, &growth(stream_id, 4, 2));
+
+        assert_eq!(grown.code, 0);
+        assert_eq!(grown.changes.len(), 1, "the partitions changed");
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
+        assert!(
+            topic
+                .partitions
+                .iter()
+                .all(|partition| partition.created_revision == incarnation)
+        );
+        assert_eq!(topic.partitions[3].consensus_group_id, 203);
+    }
+
+    #[test]
+    fn given_a_shadow_topic_at_or_past_the_count_when_growing_should_change_nothing() {
+        let (mut inner, stream_id) = shadowed();
+        assert_eq!(apply(&mut inner, 4, &growth(stream_id, 3, 2)).code, 0);
+        let revision = inner.revision;
+
+        for (op, request) in [(5, growth(stream_id, 3, 2)), (6, growth(stream_id, 2, 1))] {
+            let reply = apply(&mut inner, op, &request);
+            assert_eq!(reply.code, 0, "{request:?}");
+            assert_eq!(reply.changes, Vec::new());
+        }
+
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2]);
+        assert_eq!(inner.revision, revision);
+    }
+
+    #[test]
+    fn given_a_growth_from_another_count_when_applied_should_refuse_it() {
+        let (mut inner, stream_id) = shadowed();
+
+        let stale = apply(&mut inner, 4, &growth(stream_id, 4, 1));
+
+        assert_eq!(
+            stale.code,
+            u32::from(ShadowTopicResult::InvalidPartitionsCount)
+        );
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+    }
+
+    #[test]
+    fn given_a_retired_detached_or_stale_target_when_growing_should_change_nothing() {
+        let (mut retired, stream_id) = shadowed();
+        assert_eq!(apply(&mut retired, 4, &retirement(PEER)).code, 0);
+        let (mut detached, _) = shadowed();
+        let detach = ShadowTopicRequest::DetachTopic {
+            target: target(stream_id),
+            deleted_at: 500,
+        };
+        assert_eq!(apply(&mut detached, 4, &detach).code, 0);
+        let (mut stale, _) = shadowed();
+        let mut other = growth(stream_id, 4, 2);
+        if let ShadowTopicRequest::AddPartitions { target, .. } = &mut other {
+            target.created_revision += 1;
+        }
+
+        for (inner, request) in [
+            (&mut retired, growth(stream_id, 4, 2)),
+            (&mut detached, growth(stream_id, 4, 2)),
+            (&mut stale, other),
+        ] {
+            let reply = apply(inner, 5, &request);
+            assert_eq!(reply.code, u32::from(ShadowTopicResult::TopicNotFound));
+            assert_eq!(partition_ids(inner, stream_id), vec![0, 1]);
+        }
+    }
+
+    #[test]
+    fn given_a_pending_group_deletion_when_the_peer_grows_should_defer_the_growth() {
+        let (mut inner, stream_id) = shadowed();
+        let create = CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        };
+        assert_eq!(apply(&mut inner, 4, &create).code, 0);
+        let delete = DeleteConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            group_id: WireIdentifier::named("readers").unwrap(),
+        };
+        assert_eq!(apply(&mut inner, 5, &delete).code, 0);
+        assert!(inner.lifecycle_blocks(stream_id as usize, Some(PEER_TOPIC as usize)));
+
+        let deferred = apply(&mut inner, 6, &growth(stream_id, 4, 2));
+
+        assert_eq!(deferred.code, IggyError::LifecycleBusy.as_code());
+        assert_eq!(deferred.changes, Vec::new());
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+    }
+
+    #[test]
+    fn given_a_group_on_a_shadow_topic_when_its_peer_grows_should_assign_the_new_partitions() {
+        let (mut inner, stream_id) = shadowed();
+        let create = CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        };
+        assert_eq!(apply(&mut inner, 4, &create).code, 0);
+        let join = JoinConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            group_id: WireIdentifier::named("readers").unwrap(),
+            client_id: 7,
+            session: 1,
+        };
+        assert_eq!(apply(&mut inner, 5, &join).code, 0);
+
+        assert_eq!(apply(&mut inner, 6, &growth(stream_id, 4, 2)).code, 0);
+
+        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
+        let (_, group) = topic.consumer_groups.iter().next().unwrap();
+        let assigned: Vec<usize> = group
+            .assignments
+            .iter()
+            .filter(|(_, assignment)| {
+                assignment
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.owner.client_id == 7)
+            })
+            .map(|(partition_id, _)| *partition_id)
+            .collect();
+        assert_eq!(
+            assigned,
+            vec![0, 1, 2, 3],
+            "the member takes every partition"
         );
     }
 

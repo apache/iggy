@@ -31,6 +31,61 @@ fn assigned_views(prepare: &Message<PrepareHeader>) -> Vec<u32> {
 }
 
 #[test]
+fn given_a_backup_that_appended_a_shadow_growth_when_it_admits_a_create_should_not_reuse_its_group_ids()
+ {
+    let backup = placement_metadata();
+    let consensus = backup.consensus.as_ref().unwrap();
+    let growth = ShadowTopicRequest::AddPartitions {
+        target: ShadowTopicTarget {
+            stream_id: 1,
+            source: ShadowStream {
+                origin: "dc-b".to_owned(),
+                cluster_uid: 0x0b,
+                stream_id: 7,
+            },
+            topic_id: 3,
+            created_revision: 41,
+        },
+        partition_count: 3,
+        create: Box::new(PersistedCreatePartitionsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(3),
+                partitions_count: 1,
+            },
+            partitions: vec![CreatedPartitionAssignment {
+                partition_id: 0,
+                consensus_group_id: 7,
+                initial_view: 0,
+                members: Vec::new(),
+            }],
+        }),
+    };
+    let header = RoutedRequestHeader {
+        client: message_bus::server_internal_client_id(server_common::sharding::METADATA_GROUP),
+        group: server_common::sharding::METADATA_GROUP,
+        ..RoutedRequestHeader::default()
+    };
+    let prepare = build_prepare_message(
+        consensus,
+        &header,
+        Operation::ShadowTopic,
+        &growth.to_bytes(),
+    );
+
+    backup.observe_prepare_runtime_state(&prepare);
+
+    assert_eq!(backup.allocator.highest(), 7);
+    let next = backup
+        .prepare_request(placement_request(1, "next", 1))
+        .unwrap();
+    let assignments = PersistedCreateTopicRequest::decode_from(next.body())
+        .unwrap()
+        .partitions;
+    assert_eq!(assignments[0].consensus_group_id, 8);
+}
+
+#[test]
 fn given_a_configured_default_factor_when_admitting_a_create_without_one_should_place_that_many_members()
  {
     for (configured, expected) in [(None, 3), (Some(2), 2), (Some(5), 3)] {
@@ -198,6 +253,32 @@ fn given_committed_create_when_admitting_another_should_count_it_once() {
     assert_eq!(assigned_views(&second), [0]);
 }
 
+/// `create` as the metadata primary fills it in for a restore of a
+/// topic, under the default frame limit.
+fn assigned(
+    metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
+    create: PersistedCreateTopicRequest,
+) -> Result<PersistedCreateTopicRequest, IggyError> {
+    let mut request = ShadowTopicRequest::RestoreTopic {
+        target: ShadowTopicTarget {
+            stream_id: 0,
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: 1,
+                stream_id: 0,
+            },
+            topic_id: 0,
+            created_revision: 1,
+        },
+        create: Box::new(create),
+    };
+    metadata.assign_shadow_partitions(&mut request, 64 * 1024 * 1024)?;
+    let ShadowTopicRequest::RestoreTopic { create, .. } = request else {
+        unreachable!()
+    };
+    Ok(*create)
+}
+
 #[test]
 fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within_the_cap() {
     let mut metadata = placement_metadata();
@@ -216,8 +297,7 @@ fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within
         partitions: Vec::new(),
     };
 
-    let mut create = adoption(2);
-    metadata.assign_shadow_partitions(&mut create).unwrap();
+    let create = assigned(&metadata, adoption(2)).unwrap();
     let ids: Vec<u32> = create
         .partitions
         .iter()
@@ -235,7 +315,7 @@ fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within
 
     metadata.set_partitions_max(2);
     assert!(matches!(
-        metadata.assign_shadow_partitions(&mut adoption(2)),
+        assigned(&metadata, adoption(2)),
         Err(IggyError::PartitionsLimitReached)
     ));
 }
@@ -260,12 +340,15 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
     let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
     let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
 
-    let mut restored = create(&TopicCreateOptions {
-        topic_type: Some(TopicType::Geo),
-        geo_mode: Some(GeoMode::Geo),
-        ..TopicCreateOptions::default()
-    });
-    metadata.assign_shadow_partitions(&mut restored).unwrap();
+    let restored = assigned(
+        &metadata,
+        create(&TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::Geo),
+            ..TopicCreateOptions::default()
+        }),
+    )
+    .unwrap();
     let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
     let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
     for key in Durability::KEYS {
@@ -275,8 +358,7 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
     }
 
     // A shadow adoption is stored as a normal topic and keeps its block.
-    let mut adopted = create(&TopicCreateOptions::default());
-    metadata.assign_shadow_partitions(&mut adopted).unwrap();
+    let adopted = assigned(&metadata, create(&TopicCreateOptions::default())).unwrap();
     let explicit = resource_options_from_wire(&adopted.request.options, true).unwrap();
     for key in Durability::KEYS {
         let key = HeaderKey::from(key);
