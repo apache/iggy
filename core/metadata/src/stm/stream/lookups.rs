@@ -17,15 +17,33 @@
 
 use super::{PollMetadata, PollTarget, find_partition};
 use crate::stm::cluster::{AdmissionRecord, ClusterState};
-use crate::stm::shadow::RetiredOrigin;
+use crate::stm::shadow::{RetiredOrigin, ShadowTopic};
 use crate::stm::stream::{Streams, StreamsInner};
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
 };
-use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize};
+use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_geo_link_group_name};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
+
+/// The peer's partition that a linked shadow partition copies, see
+/// [`Streams::linked_shadow_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedShadowSource {
+    /// The peer's `geo.origin`.
+    pub origin: String,
+    /// The peer's cluster that this cluster adopted the stream from. A link
+    /// that reaches another cluster under the same origin pulls nothing.
+    pub cluster_uid: u128,
+    /// The stream's id in the peer.
+    pub stream_id: u64,
+    /// The topic's id, the same in the peer and here.
+    pub topic_id: u32,
+    /// The revision the peer created the topic's partitions at, which a
+    /// fetch pins so that a topic the peer created again answers as fenced.
+    pub incarnation: u64,
+}
 
 impl Streams {
     #[must_use]
@@ -300,12 +318,75 @@ impl Streams {
     ) -> Option<(IggyExpiry, MaxTopicSize, usize, Option<IggyByteSize>)> {
         self.inner.read(|inner| {
             let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+            // A linked shadow holds a copy of the peer's log, which keeps
+            // what the peer's topic keeps, not what the stored options of
+            // the shadow say.
+            let (message_expiry, max_topic_size) =
+                topic.shadow.filter(ShadowTopic::is_linked).map_or(
+                    (topic.resolved.message_expiry, topic.resolved.max_topic_size),
+                    |shadow| {
+                        (
+                            shadow.retention.message_expiry(),
+                            shadow.retention.topic_size(),
+                        )
+                    },
+                );
             Some((
-                topic.resolved.message_expiry,
-                topic.resolved.max_topic_size,
+                message_expiry,
+                max_topic_size,
                 topic.partitions.len(),
                 topic.resolved.runtime.segment_size,
             ))
+        })
+    }
+
+    /// Where the link pulls the partition of `namespace` from, when it is a
+    /// partition of a linked shadow topic that the link still feeds: the
+    /// peer holds the topic, and its origin did not retire.
+    #[must_use]
+    pub fn linked_shadow_source(&self, namespace: IggyNamespace) -> Option<LinkedShadowSource> {
+        self.inner.read(|inner| {
+            let stream = inner.items.get(namespace.stream_id())?;
+            let source = stream
+                .shadow
+                .as_ref()
+                .filter(|source| !inner.retired_origins.contains_key(&source.origin))?;
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let shadow = topic
+                .shadow
+                .filter(|shadow| shadow.is_linked() && !shadow.is_detached())?;
+            find_partition(&topic.partitions, namespace.partition_id())?;
+            Some(LinkedShadowSource {
+                origin: source.origin.clone(),
+                cluster_uid: source.cluster_uid,
+                stream_id: source.stream_id,
+                topic_id: u32::try_from(namespace.topic_id()).ok()?,
+                incarnation: shadow.created_revision,
+            })
+        })
+    }
+
+    /// The consumer groups of the `geo_link` topic of `namespace` whose
+    /// stored offsets hold its retention: the groups under which the peers
+    /// that pull the topic keep their positions, see
+    /// [`iggy_common::geo_link_group_name`]. Empty for any other topic.
+    #[must_use]
+    pub fn geo_link_holders(&self, namespace: IggyNamespace) -> Vec<u32> {
+        self.inner.read(|inner| {
+            let Some(topic) = inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .filter(|topic| topic.resolved.runtime.geo_link_origin)
+            else {
+                return Vec::new();
+            };
+            topic
+                .consumer_groups
+                .values()
+                .filter(|group| is_geo_link_group_name(&group.name))
+                .filter_map(|group| u32::try_from(group.id).ok())
+                .collect()
         })
     }
 

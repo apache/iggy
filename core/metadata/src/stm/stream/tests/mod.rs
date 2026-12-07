@@ -56,6 +56,7 @@ mod captures;
 mod changes;
 mod counts;
 mod durability;
+mod geo_link;
 mod replication;
 mod resolution;
 mod snapshots;

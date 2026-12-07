@@ -20,6 +20,30 @@ use strum::{AsRefStr, Display, EnumString};
 
 use super::Durability;
 
+/// The prefix of the consumer groups that hold the positions of the peers
+/// that pull a `geo_link` topic, see [`geo_link_group_name`].
+pub const GEO_LINK_GROUP_PREFIX: &str = "__link_";
+
+/// The consumer group of a `geo_link` topic under which the peer `origin`
+/// keeps the position of what it pulled, as an external group offset of each
+/// partition. The topic keeps every message above the lowest such position.
+/// Deleting the group releases what it holds.
+///
+/// A client that joins the group, or polls and commits through it, stores
+/// consumer group offsets, which are kept apart from the external group
+/// offsets and hold nothing.
+#[must_use]
+pub fn geo_link_group_name(origin: &str) -> String {
+    format!("{GEO_LINK_GROUP_PREFIX}{origin}")
+}
+
+/// Whether `name` names the group of a peer that pulls a `geo_link` topic.
+#[must_use]
+pub fn is_geo_link_group_name(name: &str) -> bool {
+    name.strip_prefix(GEO_LINK_GROUP_PREFIX)
+        .is_some_and(|origin| !origin.is_empty())
+}
+
 /// How a geo topic writes its messages and how they reach the other
 /// datacenters. Only a geo topic has a mode, and it keeps the mode it was
 /// created with.
@@ -151,6 +175,16 @@ mod tests {
     fn given_a_normal_topic_mode_when_parsed_should_fail() {
         for text in ["local", "tiered", "normal", ""] {
             assert!(text.parse::<GeoMode>().is_err(), "{text} must not parse");
+        }
+    }
+
+    #[test]
+    fn given_an_origin_when_naming_its_link_group_should_be_recognised_as_one() {
+        let name = geo_link_group_name("eu-west");
+        assert_eq!(name, "__link_eu-west");
+        assert!(is_geo_link_group_name(&name));
+        for other in ["__link_", "link_eu-west", "orders", "__shadow_eu-west"] {
+            assert!(!is_geo_link_group_name(other), "{other}");
         }
     }
 }

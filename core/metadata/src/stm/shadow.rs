@@ -61,7 +61,8 @@ use iggy_binary_protocol::requests::topics::{
 };
 use iggy_binary_protocol::{WireError, WireIdentifier, WireName};
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp,
+    MaxTopicSize, OptionKey, OptionValue, ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,6 +185,23 @@ impl ShadowRetention {
             0 | u64::MAX => None,
             bytes => Some(bytes),
         }
+    }
+
+    /// [`Self::expiry_micros`] as a topic's `message_expiry`.
+    #[must_use]
+    pub fn message_expiry(&self) -> IggyExpiry {
+        self.expiry_micros()
+            .map_or(IggyExpiry::NeverExpire, |micros| {
+                IggyExpiry::ExpireDuration(IggyDuration::from(micros))
+            })
+    }
+
+    /// [`Self::max_bytes`] as a topic's `max_topic_size`.
+    #[must_use]
+    pub fn topic_size(&self) -> MaxTopicSize {
+        self.max_bytes().map_or(MaxTopicSize::Unlimited, |bytes| {
+            MaxTopicSize::Custom(IggyByteSize::from(bytes))
+        })
     }
 }
 

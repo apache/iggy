@@ -1,0 +1,304 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The retention of the topics a link connects: the shadow keeps what the
+//! peer's topic keeps, and the peers' positions hold the origin's topic.
+
+use super::*;
+use crate::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name};
+use crate::stm::stream::LinkedShadowSource;
+use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
+use iggy_common::{TopicCreateOptions, TopicType, geo_link_group_name};
+
+const PEER: &str = "dc-b";
+const PEER_TOPIC: u32 = 3;
+
+/// A day and a gigabyte.
+const PEER_RETENTION: ShadowRetention = ShadowRetention {
+    message_expiry: 86_400_000_000,
+    max_topic_size: 1 << 30,
+};
+
+fn assignments(count: u32) -> Vec<CreatedPartitionAssignment> {
+    (0..count)
+        .map(|partition_id| CreatedPartitionAssignment {
+            partition_id,
+            consensus_group_id: 100 + u64::from(partition_id),
+            initial_view: 0,
+            members: Vec::new(),
+        })
+        .collect()
+}
+
+fn apply_at<R: StateHandler<State = StreamsInner>>(
+    inner: &mut StreamsInner,
+    op: u64,
+    request: &R,
+) -> u32 {
+    inner.apply_context.metadata_op = op;
+    request.apply(inner, IggyTimestamp::now()).code
+}
+
+/// A shadow stream of `PEER` that holds its topic `PEER_TOPIC` in `mode`,
+/// with two partitions. Returns the shadow stream's id.
+fn adopted(inner: &mut StreamsInner, mode: GeoMode) -> u32 {
+    let source = ShadowStream {
+        origin: PEER.to_owned(),
+        cluster_uid: 0x0b0b,
+        stream_id: 7,
+    };
+    let name = shadow_stream_name(PEER, "orders").unwrap();
+    let create = ShadowTopicRequest::CreateStream {
+        source: source.clone(),
+        name: WireName::new(&name).unwrap(),
+    };
+    assert_eq!(apply_at(inner, 1, &create), 0);
+    let stream_id = u32::try_from(inner.index[name.as_str()]).unwrap();
+    let adopt = ShadowTopicRequest::AdoptTopic {
+        target: ShadowTopicTarget {
+            stream_id,
+            source,
+            topic_id: PEER_TOPIC,
+            created_revision: 41,
+        },
+        create: Box::new(CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                partitions_count: 2,
+                name: WireName::new("payments").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: assignments(2),
+        }),
+        retention: PEER_RETENTION,
+        geo_mode: mode,
+    };
+    assert_eq!(apply_at(inner, 2, &adopt), 0);
+    stream_id
+}
+
+fn retire_peer(inner: &mut StreamsInner) {
+    let retire = RetireGeoOriginRequest {
+        origin: WireName::new(PEER).unwrap(),
+    };
+    assert_eq!(apply_at(inner, 3, &retire), 0);
+}
+
+#[test]
+fn given_a_linked_shadow_when_asking_for_its_retention_should_give_the_peers_limits() {
+    let mut inner = StreamsInner::new();
+    let stream_id = adopted(&mut inner, GeoMode::GeoLink) as usize;
+    let streams = Streams::from(inner);
+
+    let (message_expiry, max_topic_size, partitions, _) = streams
+        .topic_retention_config(stream_id, PEER_TOPIC as usize)
+        .unwrap();
+
+    assert_eq!(
+        message_expiry,
+        IggyExpiry::ExpireDuration(Duration::from_hours(24).into())
+    );
+    assert_eq!(
+        max_topic_size,
+        MaxTopicSize::Custom(IggyByteSize::from(1_u64 << 30))
+    );
+    assert_eq!(partitions, 2);
+    assert!(
+        streams
+            .topic_local_retention(stream_id, PEER_TOPIC as usize)
+            .is_some(),
+        "a linked shadow tiers its log"
+    );
+}
+
+#[test]
+fn given_a_shadow_that_reads_the_peers_store_when_asking_for_its_retention_should_give_its_own() {
+    let mut inner = StreamsInner::new();
+    let stream_id = adopted(&mut inner, GeoMode::Geo) as usize;
+    let streams = Streams::from(inner);
+
+    let (message_expiry, max_topic_size, _, _) = streams
+        .topic_retention_config(stream_id, PEER_TOPIC as usize)
+        .unwrap();
+
+    assert_ne!(
+        message_expiry,
+        IggyExpiry::ExpireDuration(Duration::from_hours(24).into())
+    );
+    assert_ne!(
+        max_topic_size,
+        MaxTopicSize::Custom(IggyByteSize::from(1_u64 << 30))
+    );
+}
+
+#[test]
+fn given_a_retired_origin_when_asking_for_the_retention_of_its_shadows_should_leave_out_the_linked_one()
+ {
+    for (mode, retired) in [(GeoMode::Geo, true), (GeoMode::GeoLink, false)] {
+        let mut inner = StreamsInner::new();
+        let stream_id = adopted(&mut inner, mode) as usize;
+        retire_peer(&mut inner);
+        let streams = Streams::from(inner);
+        let namespace = IggyNamespace::new(stream_id, PEER_TOPIC as usize, 0);
+
+        assert_eq!(
+            streams.retired_shadow_retention(namespace).is_some(),
+            retired,
+            "{mode}"
+        );
+    }
+}
+
+/// A stream with a `geo_link` topic of this cluster and one normal topic,
+/// each with the consumer groups `groups`.
+fn link_origin_topics(groups: &[&str]) -> StreamsInner {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "orders");
+    let geo_link = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..TopicCreateOptions::default()
+    };
+    for (name, options) in [
+        ("linked", geo_link.to_wire().unwrap()),
+        ("plain", WireOptions::empty()),
+    ] {
+        let create = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+                name: WireName::new(name).unwrap(),
+                options,
+            },
+            derived_options: WireOptions::empty(),
+            partitions: assignments(1),
+        };
+        assert_eq!(apply_at(&mut inner, 2, &create), 0);
+    }
+    for topic in ["linked", "plain"] {
+        for group in groups {
+            let create = CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::named(topic).unwrap(),
+                name: WireName::new(*group).unwrap(),
+            };
+            assert_eq!(apply_at(&mut inner, 3, &create), 0);
+        }
+    }
+    inner
+}
+
+#[test]
+fn given_the_groups_of_a_geo_link_topic_when_asking_what_holds_it_should_name_only_the_link_groups()
+{
+    let link_group = geo_link_group_name(PEER);
+    let inner = link_origin_topics(&["readers", &link_group, "__link_"]);
+    let linked = inner.items[0]
+        .topics
+        .iter()
+        .find(|(_, topic)| &*topic.name == "linked");
+    let (linked_id, linked) = linked.unwrap();
+    assert!(linked.resolved.runtime.geo_link_origin);
+    let expected = linked
+        .consumer_groups
+        .values()
+        .find(|group| *group.name == *link_group)
+        .map(|group| u32::try_from(group.id).unwrap())
+        .unwrap();
+    let plain_id = inner.items[0]
+        .topics
+        .iter()
+        .find(|(_, topic)| &*topic.name == "plain")
+        .unwrap()
+        .0;
+    let streams = Streams::from(inner);
+
+    assert_eq!(
+        streams.geo_link_holders(IggyNamespace::new(0, linked_id, 0)),
+        [expected]
+    );
+    assert_eq!(
+        streams.geo_link_holders(IggyNamespace::new(0, plain_id, 0)),
+        Vec::<u32>::new(),
+        "a link group holds only a geo_link topic"
+    );
+    assert_eq!(
+        streams.geo_link_holders(IggyNamespace::new(0, 99, 0)),
+        Vec::<u32>::new()
+    );
+}
+
+#[test]
+fn given_shadow_partitions_when_asking_where_the_link_pulls_them_from_should_name_only_a_followed_linked_one()
+ {
+    let mut inner = StreamsInner::new();
+    let stream_id = adopted(&mut inner, GeoMode::GeoLink) as usize;
+    let namespace = IggyNamespace::new(stream_id, PEER_TOPIC as usize, 1);
+    let streams = Streams::from(inner.clone());
+    assert_eq!(
+        streams.linked_shadow_source(namespace),
+        Some(LinkedShadowSource {
+            origin: PEER.to_owned(),
+            cluster_uid: 0x0b0b,
+            stream_id: 7,
+            topic_id: PEER_TOPIC,
+            incarnation: 41,
+        })
+    );
+    assert_eq!(
+        streams.linked_shadow_source(IggyNamespace::new(stream_id, PEER_TOPIC as usize, 2)),
+        None,
+        "no such partition"
+    );
+
+    let mut detached = inner.clone();
+    let source = ShadowStream {
+        origin: PEER.to_owned(),
+        cluster_uid: 0x0b0b,
+        stream_id: 7,
+    };
+    let detach = ShadowTopicRequest::DetachTopic {
+        target: ShadowTopicTarget {
+            stream_id: u32::try_from(stream_id).unwrap(),
+            source,
+            topic_id: PEER_TOPIC,
+            created_revision: 41,
+        },
+        deleted_at: 1_000,
+    };
+    assert_eq!(apply_at(&mut detached, 3, &detach), 0);
+    assert_eq!(
+        Streams::from(detached).linked_shadow_source(namespace),
+        None
+    );
+
+    retire_peer(&mut inner);
+    assert_eq!(Streams::from(inner).linked_shadow_source(namespace), None);
+
+    let mut followed = StreamsInner::new();
+    let stream_id = adopted(&mut followed, GeoMode::Geo) as usize;
+    assert_eq!(
+        Streams::from(followed).linked_shadow_source(IggyNamespace::new(
+            stream_id,
+            PEER_TOPIC as usize,
+            0
+        )),
+        None
+    );
+}
