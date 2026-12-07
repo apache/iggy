@@ -39,6 +39,7 @@ use message_bus::{ConnectionCap, IggyMessageBus};
 use server_common::fs_utils::run_blocking;
 use shard::coordinator::ShardZeroCoordinator;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::future;
 use std::io;
 use std::net::SocketAddr;
@@ -362,20 +363,23 @@ struct DeadNodes(Vec<(UniqueNodeId, Vec<u16>)>);
 
 impl DeadNodes {
     /// Moves every node of `snapshot` that is not in `live` from `watched`
-    /// to this list. `snapshot` holds the nodes that were watched before
-    /// the listing of `live` started, so a node that appeared during the
-    /// listing is not judged by it.
+    /// to this list, in one pass over `watched`. `snapshot` holds the nodes
+    /// that were watched before the listing of `live` started, so a node
+    /// that appeared during the listing is not judged by it.
     fn collect(
         &mut self,
         watched: &RefCell<Vec<UniqueNodeId>>,
-        snapshot: &[UniqueNodeId],
-        live: &[UniqueNodeId],
+        snapshot: &HashSet<UniqueNodeId>,
+        live: &HashSet<UniqueNodeId>,
         total_shards: u16,
     ) {
-        for node in snapshot.iter().filter(|node| !live.contains(node)) {
-            watched.borrow_mut().retain(|watched| watched != node);
-            self.0.push((*node, (0..total_shards).collect()));
-        }
+        watched.borrow_mut().retain(|node| {
+            let dead = snapshot.contains(node) && !live.contains(node);
+            if dead {
+                self.0.push((*node, (0..total_shards).collect()));
+            }
+            !dead
+        });
     }
 
     /// Sends each node to the shards that still need it. `send` returns
@@ -405,21 +409,18 @@ async fn sweep(
             () = token.wait().fuse() => return,
             () = compio::time::sleep(IPC_DEAD_CLIENT_SWEEP_INTERVAL).fuse() => {}
         }
-        let snapshot = watched.borrow().clone();
+        let snapshot: HashSet<UniqueNodeId> = watched.borrow().iter().copied().collect();
         // The listing reads and removes files, so it runs off the shard. It
         // also runs with no node watched: a client that died before its
         // admission, and a removal that failed, leave files too.
-        let listed = run_blocking(SWEEP_THREAD_NAME, || {
-            sweep_dead_nodes::<ServerService>(&server_config()).map_err(io::Error::other)
+        let live = run_blocking(SWEEP_THREAD_NAME, || {
+            sweep_dead_nodes::<ServerService>(&server_config())
+                .map(|sweep| sweep.live.into_iter().collect::<HashSet<_>>())
+                .map_err(io::Error::other)
         })
         .await;
-        match listed {
-            Ok(listed) => dead.collect(
-                &watched,
-                &snapshot,
-                &listed.live,
-                coordinator.total_shards(),
-            ),
+        match live {
+            Ok(live) => dead.collect(&watched, &snapshot, &live, coordinator.total_shards()),
             Err(error) => warn!(%error, "cannot list the nodes of shared memory clients"),
         }
         dead.notify(|shard, node| {
@@ -474,7 +475,12 @@ mod tests {
         let mut dead = DeadNodes::default();
 
         // `late` became watched after the listing started.
-        dead.collect(&watched, &[gone, live], &[live], SHARDS);
+        dead.collect(
+            &watched,
+            &HashSet::from([gone, live]),
+            &HashSet::from([live]),
+            SHARDS,
+        );
 
         assert_eq!(*watched.borrow(), [live, late]);
         let mut sent = Vec::new();
@@ -491,7 +497,7 @@ mod tests {
         let [gone, _, _] = node_ids();
         let watched = RefCell::new(vec![gone]);
         let mut dead = DeadNodes::default();
-        dead.collect(&watched, &[gone], &[], SHARDS);
+        dead.collect(&watched, &HashSet::from([gone]), &HashSet::new(), SHARDS);
 
         dead.notify(|shard, _| shard != 1);
 
