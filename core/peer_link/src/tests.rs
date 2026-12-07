@@ -422,6 +422,35 @@ async fn given_a_lost_connection_when_writing_should_report_it_and_not_send_twic
 }
 
 #[compio::test]
+async fn given_two_writes_when_called_at_once_should_send_the_second_after_the_first() {
+    let peer = FakePeer::start(|request| match request.payload.as_slice() {
+        b"first" => Some(Answer::Silent),
+        b"second" => Some(Answer::Committed(1, Vec::new())),
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let (first, second) = (text("first"), text("second"));
+
+    let (first, second, sent_meanwhile) = futures::join!(
+        link.send(CREATE_STREAM_CODE, &first),
+        link.send(CREATE_STREAM_CODE, &second),
+        async {
+            compio::time::sleep(Duration::from_millis(300)).await;
+            peer.with_operation(Operation::CreateStream).len()
+        },
+    );
+
+    assert!(matches!(first, Err(LinkError::Timeout)));
+    second.unwrap();
+    assert_eq!(sent_meanwhile, 1);
+    let writes = peer.with_operation(Operation::CreateStream);
+    assert_eq!(writes.len(), 2);
+    assert!(writes[1].header.request > writes[0].header.request);
+}
+
+#[compio::test]
 async fn given_a_forgotten_session_when_binding_should_sign_in_again() {
     let closed = Cell::new(false);
     let peer = FakePeer::start(move |request| match request.code {

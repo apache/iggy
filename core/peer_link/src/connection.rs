@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::error::LinkError;
+use crate::error::{LinkError, SettingsError};
 use crate::fetch::FetchedBatch;
 use crate::session::{Bound, Session};
 use crate::settings::PeerLinkSettings;
@@ -490,7 +490,7 @@ async fn register(
         )
     };
     let (code, payload) = sign_in_request(&settings.credentials, version_info()?, bind_secret)
-        .map_err(crate::error::SettingsError::Credentials)?;
+        .map_err(SettingsError::Credentials)?;
     let mut frame = payload_frame(&payload);
     let mut header = RequestHeader::for_request(code, client_id, REGISTER_REQUEST_ID, 0, &payload)
         .map_err(LinkError::InvalidRequest)?;

@@ -38,6 +38,7 @@ use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
@@ -78,7 +79,18 @@ struct Inner {
     /// route names.
     single_node: Cell<bool>,
     routes: RefCell<RouteCache>,
+    metadata_lane: Lane,
+    partition_lanes: RefCell<HashMap<PartitionKey, Lane>>,
 }
+
+/// The writes of one lane go out one at a time. The peer drops a write whose
+/// request id is below the newest one it has taken from this client in the
+/// same lane: the metadata, or the history of one partition. Two writes in
+/// flight could arrive out of order after a retry or a move of the primary.
+type Lane = Rc<futures::lock::Mutex<()>>;
+
+/// Lanes the link keeps for partitions that have no write in flight.
+const MAX_IDLE_PARTITION_LANES: usize = 4096;
 
 struct Node {
     address: SocketAddr,
@@ -137,6 +149,8 @@ impl PeerLink {
                 nodes_known: Cell::new(false),
                 single_node: Cell::new(false),
                 routes: RefCell::new(RouteCache::default()),
+                metadata_lane: Lane::default(),
+                partition_lanes: RefCell::new(HashMap::new()),
             }),
         })
     }
@@ -220,7 +234,7 @@ impl PeerLink {
     /// unchanged until the request timeout, and follows the node that takes
     /// the metadata writes. A write whose reply was lost comes back as
     /// [`LinkError::ConnectionLost`] or [`LinkError::Timeout`] and is not
-    /// sent twice.
+    /// sent twice. Writes go out one at a time, reads all at once.
     ///
     /// # Errors
     /// Returns the last [`LinkError`] when no attempt got its reply.
@@ -246,7 +260,8 @@ impl PeerLink {
     ///
     /// For the commands the primary of a partition serves, such as the read
     /// and the store of a consumer offset. Retries as [`Self::call`] does,
-    /// and asks for the route again when the primary moved.
+    /// and asks for the route again when the primary moved. The writes of
+    /// one partition go out one at a time.
     ///
     /// # Errors
     /// Returns [`LinkError::Fenced`] when the partition has another history
@@ -413,8 +428,13 @@ impl PeerLink {
         code: u32,
         request: &R,
     ) -> Result<Payload, LinkError> {
-        let deadline = self.deadline();
         let replicated = operation_for_code(code) != Operation::NonReplicated;
+        let _lane = if replicated {
+            Some(self.inner.metadata_lane.lock().await)
+        } else {
+            None
+        };
+        let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
         let mut attempt = 0_usize;
         let mut refused = None;
@@ -468,8 +488,13 @@ impl PeerLink {
         target: &PartitionTarget,
         request: &R,
     ) -> Result<Payload, LinkError> {
-        let deadline = self.deadline();
         let replicated = operation_for_code(code) != Operation::NonReplicated;
+        let lane = replicated.then(|| self.partition_lane(&target.key));
+        let _lane = match &lane {
+            Some(lane) => Some(lane.lock().await),
+            None => None,
+        };
+        let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
         self.ensure_nodes().await?;
         loop {
@@ -800,6 +825,19 @@ impl PeerLink {
             LinkError::Fenced => routes.invalidate(key),
             _ => {}
         }
+    }
+
+    fn partition_lane(&self, key: &PartitionKey) -> Lane {
+        let mut lanes = self.inner.partition_lanes.borrow_mut();
+        if let Some(lane) = lanes.get(key) {
+            return Rc::clone(lane);
+        }
+        if lanes.len() >= MAX_IDLE_PARTITION_LANES {
+            lanes.retain(|_, lane| Rc::strong_count(lane) > 1);
+        }
+        let lane = Lane::default();
+        lanes.insert(key.clone(), Rc::clone(&lane));
+        lane
     }
 
     /// The route names a replica the link has no address for.
