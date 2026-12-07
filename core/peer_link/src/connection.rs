@@ -89,7 +89,7 @@ pub struct Connection {
     shared: Rc<Shared>,
     outbound: async_channel::Sender<Vec<u8>>,
     free_slots: async_channel::Receiver<()>,
-    used_slots: async_channel::Sender<()>,
+    returned_slots: async_channel::Sender<()>,
     _reader: JoinHandle<()>,
     _writer: JoinHandle<()>,
 }
@@ -149,10 +149,10 @@ impl Connection {
             silence_limit: settings.keepalive_interval * 2 + settings.request_timeout,
         });
         let (outbound, queued) = async_channel::bounded(settings.max_in_flight + CONTROL_FRAMES);
-        let (used_slots, free_slots) = async_channel::bounded(settings.max_in_flight);
+        let (returned_slots, free_slots) = async_channel::bounded(settings.max_in_flight);
         for _ in 0..settings.max_in_flight {
             // The channel holds exactly this many slots.
-            let _ = used_slots.try_send(());
+            let _ = returned_slots.try_send(());
         }
         let reader = compio::runtime::spawn(read_replies(read, Rc::clone(&shared)));
         let writer = compio::runtime::spawn(write_frames(
@@ -165,7 +165,7 @@ impl Connection {
             shared,
             outbound,
             free_slots,
-            used_slots,
+            returned_slots,
             _reader: reader,
             _writer: writer,
         })
@@ -195,7 +195,7 @@ impl Connection {
             .recv()
             .await
             .map_err(|_| LinkError::ConnectionLost)?;
-        let _slot = Slot(&self.used_slots);
+        let _slot = Slot(&self.returned_slots);
         if self.is_closed() {
             return Err(LinkError::ConnectionLost);
         }

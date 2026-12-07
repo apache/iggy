@@ -23,7 +23,8 @@ use crate::{
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE, PING_CODE,
+    GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_STREAMS_CODE, PING_CODE,
 };
 use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
@@ -31,6 +32,9 @@ use iggy_binary_protocol::responses::messages::fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
 };
 use iggy_binary_protocol::responses::messages::partition_route::PartitionRouteResponse;
+use iggy_binary_protocol::responses::system::get_cluster_metadata::{
+    ClusterMetadataResponse, ClusterNodeResponse,
+};
 use iggy_binary_protocol::{
     PartitionContext, WireConsumer, WireDecode, WireEncode, WireError, WireIdentifier,
 };
@@ -489,9 +493,7 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
         let addresses = Rc::clone(&addresses);
         let primary = Rc::clone(&primary);
         move |request: &Request| match request.code {
-            iggy_binary_protocol::codes::GET_CLUSTER_METADATA_CODE => {
-                Some(Answer::Payload(roster(&addresses.borrow(), 0)))
-            }
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 0))),
             GET_PARTITION_ROUTE_CODE => Some(route(u32::from(primary.get()) + 1, primary.get())),
             GET_CONSUMER_OFFSET_CODE if primary.get() == replica => {
                 Some(Answer::Payload(vec![replica]))
@@ -547,6 +549,58 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
         1
     );
     assert_eq!(link.nodes().len(), 2);
+}
+
+#[compio::test]
+async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_with_an_address() {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster_of.borrow().clone()))
+    })
+    .await;
+    let port = peer.address.port();
+    let nodes = ["localhost", "node-b.peer", "node-c.peer"]
+        .iter()
+        .zip(0_u8..)
+        .map(|(host, replica_id)| ClusterNodeResponse {
+            replica_id,
+            name: (*host).to_string(),
+            ip: (*host).to_string(),
+            tcp_port: port + u16::from(replica_id),
+            quic_port: 0,
+            http_port: 0,
+            websocket_port: 0,
+            role: u8::from(replica_id != 0),
+            status: 0,
+        })
+        .collect();
+    *listed.borrow_mut() = ClusterMetadataResponse {
+        name: "peer".to_string(),
+        nodes,
+    }
+    .to_bytes()
+    .to_vec();
+    let mut settings = settings(vec![peer.address]);
+    settings.host_addresses = vec![("node-b.peer".to_string(), "127.0.0.9".parse().unwrap())];
+    let link = PeerLink::new(settings).unwrap();
+
+    link.connect().await.unwrap();
+
+    let known: Vec<(String, Option<u8>)> = link
+        .nodes()
+        .iter()
+        .map(|node| (node.address.to_string(), node.replica_id))
+        .collect();
+    assert_eq!(
+        known,
+        [
+            (format!("127.0.0.1:{port}"), Some(0)),
+            (format!("127.0.0.9:{}", port + 1), Some(1)),
+        ]
+    );
+    assert!(link.nodes()[0].is_leader);
 }
 
 #[compio::test]

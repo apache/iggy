@@ -17,7 +17,7 @@
 
 use crate::error::SettingsError;
 use iggy_common::Credentials;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -39,6 +39,11 @@ pub struct PeerLinkSettings {
     /// Socket addresses and not host names: the runtime resolves a name on a
     /// blocking pool, which a shard does not have.
     pub addresses: Vec<SocketAddr>,
+    /// The addresses of the host names the peer cluster lists its nodes
+    /// under, for a peer that advertises names and not IP addresses. The
+    /// link cannot resolve a name itself, for the reason above, and skips a
+    /// node whose name is not here. `localhost` needs no entry.
+    pub host_addresses: Vec<(String, IpAddr)>,
     /// `None` connects in plain TCP.
     pub tls: Option<PeerTlsSettings>,
     pub credentials: Credentials,
@@ -75,6 +80,7 @@ impl PeerLinkSettings {
     pub const fn new(addresses: Vec<SocketAddr>, credentials: Credentials) -> Self {
         Self {
             addresses,
+            host_addresses: Vec::new(),
             tls: None,
             credentials,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -84,6 +90,21 @@ impl PeerLinkSettings {
             reconnect_backoff_max: DEFAULT_RECONNECT_BACKOFF_MAX,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
         }
+    }
+
+    /// The address of a node as the peer cluster lists it.
+    pub(crate) fn host_address(&self, host: &str) -> Option<IpAddr> {
+        if let Ok(address) = host.parse() {
+            return Some(address);
+        }
+        self.host_addresses
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(host))
+            .map(|(_, address)| *address)
+            .or_else(|| {
+                host.eq_ignore_ascii_case("localhost")
+                    .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            })
     }
 
     pub(crate) fn validate(&self) -> Result<(), SettingsError> {

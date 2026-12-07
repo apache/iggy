@@ -38,7 +38,7 @@ use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use std::cell::{Cell, RefCell};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -549,6 +549,11 @@ impl PeerLink {
                 1
             }
         });
+        if candidates.is_empty() {
+            // The peer listed no node the link can reach, so it asks again.
+            self.inner.nodes_known.set(false);
+            return Err(LinkError::Unreachable);
+        }
         // No node named a primary that the link can use: the route settles.
         let mut last = LinkError::NotPrimary;
         for node in candidates {
@@ -838,8 +843,8 @@ impl PeerLink {
         }
         let mut leader = None;
         for listed in &roster.nodes {
-            let Ok(ip) = listed.ip.parse::<IpAddr>() else {
-                warn!(node = %listed.name, ip = %listed.ip, "peer node address is not an IP address");
+            let Some(ip) = inner.settings.host_address(&listed.ip) else {
+                warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
                 continue;
             };
             if listed.tcp_port == 0 {
