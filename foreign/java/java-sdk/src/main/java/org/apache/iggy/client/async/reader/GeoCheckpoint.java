@@ -28,13 +28,15 @@ import org.apache.iggy.message.Checkpoint;
 public final class GeoCheckpoint {
     private final GeoOrigin origin;
     private final Checkpoint checkpoint;
-    // Names the log of the consumer that yielded it, so a checkpoint of a shadow topic that was dropped and joined
-    // again does not reach the new reader.
+    // The consumer and its log that yielded it, so a checkpoint reaches neither the log of another consumer nor the
+    // new reader of a shadow topic that was dropped and joined again.
+    private final IggyGeoConsumer owner;
     private final long log;
 
-    GeoCheckpoint(GeoOrigin origin, Checkpoint checkpoint, long log) {
+    GeoCheckpoint(GeoOrigin origin, Checkpoint checkpoint, IggyGeoConsumer owner, long log) {
         this.origin = origin;
         this.checkpoint = checkpoint;
+        this.owner = owner;
         this.log = log;
     }
 
@@ -46,6 +48,10 @@ public final class GeoCheckpoint {
     /** The position in the topic of {@link #origin()}. */
     public Checkpoint checkpoint() {
         return checkpoint;
+    }
+
+    IggyGeoConsumer owner() {
+        return owner;
     }
 
     long log() {

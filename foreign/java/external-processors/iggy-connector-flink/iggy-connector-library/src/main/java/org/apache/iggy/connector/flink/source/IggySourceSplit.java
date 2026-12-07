@@ -20,9 +20,11 @@
 package org.apache.iggy.connector.flink.source;
 
 import org.apache.flink.api.connector.source.SourceSplit;
+import org.apache.iggy.partition.PartitionContext;
 
 import javax.annotation.Nullable;
 import java.io.Serializable;
+import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -36,11 +38,13 @@ import java.util.OptionalLong;
  * <p>A split without an offset starts where the consumer group stored its offset for the partition. A split read from
  * a checkpoint starts at the offset that the checkpoint holds, so the messages polled after that checkpoint are read
  * again. Its offset is one of the log of the cluster that the split names: a stream and topic of the same names in
- * another cluster hold another log, so there the split starts where the consumer group stored its offset.
+ * another cluster hold another log, so there the split starts where the consumer group stored its offset. A partition
+ * that was deleted and recreated holds another log too, so a split also records the partition context that its offset
+ * was polled under, and a poll or store under that context fails once the partition was recreated.
  */
 public final class IggySourceSplit implements SourceSplit, Serializable {
 
-    private static final long serialVersionUID = 4L;
+    private static final long serialVersionUID = 5L;
     private static final long GROUP_OFFSET = -1L;
 
     private final String streamId;
@@ -53,13 +57,17 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
 
     @Nullable private final String cluster;
 
+    @Nullable private final StoredContext context;
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
     private IggySourceSplit(
             String streamId,
             String topicId,
             int partitionId,
             long nextOffset,
             @Nullable String origin,
-            @Nullable String cluster) {
+            @Nullable String cluster,
+            @Nullable PartitionContext context) {
         if (streamId == null || streamId.isEmpty()) {
             throw new IllegalArgumentException("streamId cannot be null or empty");
         }
@@ -78,6 +86,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         this.nextOffset = nextOffset;
         this.origin = origin;
         this.cluster = cluster;
+        this.context = context == null ? null : StoredContext.of(context);
         this.splitId = streamId + "-" + topicId + "-" + partitionId;
     }
 
@@ -91,7 +100,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      * @return a new source split
      */
     public static IggySourceSplit fromGroupOffset(String streamId, String topicId, int partitionId) {
-        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, null, null);
+        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, null, null, null);
     }
 
     /**
@@ -107,7 +116,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         if (nextOffset < 0) {
             throw new IllegalArgumentException("nextOffset must be >= 0");
         }
-        return new IggySourceSplit(streamId, topicId, partitionId, nextOffset, null, null);
+        return new IggySourceSplit(streamId, topicId, partitionId, nextOffset, null, null, null);
     }
 
     @Override
@@ -125,7 +134,14 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         if (offset < 0) {
             throw new IllegalArgumentException("nextOffset must be >= 0");
         }
-        return new IggySourceSplit(streamId, topicId, partitionId, offset, origin, cluster);
+        return new IggySourceSplit(
+                streamId,
+                topicId,
+                partitionId,
+                offset,
+                origin,
+                cluster,
+                getContext().orElse(null));
     }
 
     /**
@@ -134,7 +150,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      * @return a new split
      */
     public IggySourceSplit withGroupOffset() {
-        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, origin, null);
+        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, origin, null, null);
     }
 
     /**
@@ -145,7 +161,13 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      */
     public IggySourceSplit withOrigin(String origin) {
         return new IggySourceSplit(
-                streamId, topicId, partitionId, nextOffset, Objects.requireNonNull(origin, "origin"), cluster);
+                streamId,
+                topicId,
+                partitionId,
+                nextOffset,
+                Objects.requireNonNull(origin, "origin"),
+                cluster,
+                getContext().orElse(null));
     }
 
     /**
@@ -156,7 +178,30 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      */
     public IggySourceSplit withCluster(String cluster) {
         return new IggySourceSplit(
-                streamId, topicId, partitionId, nextOffset, origin, Objects.requireNonNull(cluster, "cluster"));
+                streamId,
+                topicId,
+                partitionId,
+                nextOffset,
+                origin,
+                Objects.requireNonNull(cluster, "cluster"),
+                getContext().orElse(null));
+    }
+
+    /**
+     * Creates a copy of this split whose offset was polled under {@code context}.
+     *
+     * @param context the partition context of the poll that the offset came from
+     * @return a new split
+     */
+    public IggySourceSplit withContext(PartitionContext context) {
+        return new IggySourceSplit(
+                streamId,
+                topicId,
+                partitionId,
+                nextOffset,
+                origin,
+                cluster,
+                Objects.requireNonNull(context, "context"));
     }
 
     public String getStreamId() {
@@ -201,6 +246,16 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         return Optional.ofNullable(cluster);
     }
 
+    /**
+     * The partition context that the offset of the split was polled under. Empty for a split without an offset, and
+     * for one that a version of the connector that recorded no context checkpointed.
+     *
+     * @return the partition context
+     */
+    public Optional<PartitionContext> getContext() {
+        return Optional.ofNullable(context).map(StoredContext::toPartitionContext);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -215,12 +270,13 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
                 && Objects.equals(streamId, that.streamId)
                 && Objects.equals(topicId, that.topicId)
                 && Objects.equals(origin, that.origin)
-                && Objects.equals(cluster, that.cluster);
+                && Objects.equals(cluster, that.cluster)
+                && Objects.equals(context, that.context);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(streamId, topicId, partitionId, nextOffset, origin, cluster);
+        return Objects.hash(streamId, topicId, partitionId, nextOffset, origin, cluster, context);
     }
 
     @Override
@@ -232,6 +288,26 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
                 + ", nextOffset=" + (nextOffset == GROUP_OFFSET ? "group" : nextOffset)
                 + (origin == null ? "" : ", origin='" + origin + '\'')
                 + (cluster == null ? "" : ", cluster='" + cluster + '\'')
+                + (context == null ? "" : ", context=" + context.toPartitionContext())
                 + '}';
+    }
+
+    /** A partition context as unsigned 64-bit values, since {@link PartitionContext} is not serializable. */
+    private record StoredContext(long incarnation, long ownerGeneration, long metadataOp) implements Serializable {
+
+        static StoredContext of(PartitionContext context) {
+            return new StoredContext(
+                    context.incarnation().longValue(),
+                    context.ownerGeneration().longValue(),
+                    context.metadataOp().longValue());
+        }
+
+        PartitionContext toPartitionContext() {
+            return new PartitionContext(unsigned(incarnation), unsigned(ownerGeneration), unsigned(metadataOp));
+        }
+
+        private static BigInteger unsigned(long value) {
+            return new BigInteger(Long.toUnsignedString(value));
+        }
     }
 }

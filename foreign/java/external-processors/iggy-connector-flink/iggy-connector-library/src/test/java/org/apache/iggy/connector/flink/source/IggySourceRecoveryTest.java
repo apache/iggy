@@ -174,7 +174,7 @@ class IggySourceRecoveryTest {
     }
 
     @Test
-    void checkpointKeepsTheGroupOffsetUntilTheFirstEmit() throws Exception {
+    void checkpointBeforeTheFirstPollHoldsTheOffsetTheSplitStartsAt() throws Exception {
         iggy.storeExternalOffset(STREAM, TOPIC, 0, 4L);
         IggySourceSplit checkpointed;
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
@@ -186,7 +186,7 @@ class IggySourceRecoveryTest {
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
             checkpointed = throughCheckpoint(reader.snapshotState(1L));
         }
-        assertThat(checkpointed.getNextOffset()).isEmpty();
+        assertThat(checkpointed.getNextOffset()).hasValue(5L);
     }
 
     @Test

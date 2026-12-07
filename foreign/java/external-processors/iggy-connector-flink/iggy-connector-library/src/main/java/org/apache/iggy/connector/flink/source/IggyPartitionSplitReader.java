@@ -27,12 +27,15 @@ import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
+import org.apache.iggy.partition.PartitionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -44,6 +47,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
@@ -59,7 +63,9 @@ import java.util.function.Supplier;
  *
  * <p>A split without an offset starts after the group's external offset. Without one it starts after the offset that
  * the group stored as itself, which a source of an earlier version stored, and without either where the reset
- * strategy says. A split whose offset belongs to the log of another cluster starts as one without an offset.
+ * strategy says. A split whose offset belongs to the log of another cluster starts as one without an offset, and so
+ * does one whose partition was deleted and recreated since it read its offset: each poll carries the partition context
+ * that the offset was read under, which the server refuses for a recreated partition.
  */
 public class IggyPartitionSplitReader<T> {
     private static final Logger log = LoggerFactory.getLogger(IggyPartitionSplitReader.class);
@@ -79,11 +85,15 @@ public class IggyPartitionSplitReader<T> {
     private final TopicId topicId;
     private final Optional<Long> partitionId;
 
-    // Read and written by one poll at a time: the caller waits for each poll before it sends the next one.
-    private boolean started;
+    // Read and written by one poll or start at a time: the caller waits for each before it reads the position or
+    // sends the next poll.
     private boolean skipExpected;
 
+    @Nullable private CompletableFuture<Void> starting;
+
     @Nullable private String cluster;
+
+    @Nullable private PartitionContext context;
 
     private long fetchOffset;
     private long nextOffset;
@@ -164,44 +174,51 @@ public class IggyPartitionSplitReader<T> {
         this.partitionId = Optional.of((long) split.getPartitionId());
         this.nextOffset = split.getNextOffset().orElse(GROUP_OFFSET);
         this.fetchOffset = nextOffset;
+        this.context = split.getContext().orElse(null);
     }
 
     /**
-     * Polls the messages after the last polled one, and blocks until they arrive. The caller emits them in order and
-     * reports each with {@link #markEmitted(long)}.
+     * Polls the messages after the last polled one, blocks until they arrive, and counts them as emitted. A message
+     * that cannot be deserialized is skipped.
      *
-     * @return the polled messages, empty if no messages are available
+     * @return the deserialized messages, empty if no messages are available
      * @throws ConnectorException if polling fails
      */
-    public List<PolledRecord<T>> poll() {
+    public List<T> poll() {
+        List<Message> messages;
         try {
-            return pollAsync().join();
+            messages = pollMessagesAsync().join();
         } catch (CompletionException e) {
             throw e.getCause() instanceof ConnectorException failure ? failure : e;
         }
+        List<T> values = new ArrayList<>(messages.size());
+        for (PolledRecord<T> polled : records(messages)) {
+            values.addAll(polled.values());
+            markEmitted(polled.offset());
+        }
+        return values;
     }
 
     /**
-     * Sends the poll of the messages after the last polled one. The caller waits for it before the next poll, emits
-     * the messages in order and reports each with {@link #markEmitted(long)}.
+     * Sends the poll of the messages after the last polled one. The caller waits for it before the next poll, turns
+     * the messages into records with {@link #records(List)} on its own thread, emits them in order and reports each
+     * with {@link #markEmitted(long)}.
      *
      * @return the polled messages, empty if no messages are available, or a future that fails with a
-     *         {@link ConnectorException} if polling fails
+     *         {@link ConnectorException} if polling fails. It completes on the event loop of the client.
      */
-    public CompletableFuture<List<PolledRecord<T>>> pollAsync() {
-        CompletableFuture<List<PolledRecord<T>>> polled;
+    CompletableFuture<List<Message>> pollMessagesAsync() {
+        CompletableFuture<List<Message>> polled;
         try {
-            polled =
-                    (started ? CompletableFuture.<Void>completedFuture(null) : start()).thenCompose(ignored -> fetch());
+            polled = start().thenCompose(ignored -> fetch());
         } catch (RuntimeException e) {
             polled = CompletableFuture.failedFuture(e);
         }
-        return polled.handle((records, error) -> {
+        return polled.handle((messages, error) -> {
             if (error == null) {
-                return records;
+                return messages;
             }
-            Throwable cause =
-                    error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+            Throwable cause = unwrap(error);
             if (cause instanceof ConnectorException failure) {
                 throw failure;
             }
@@ -211,6 +228,65 @@ public class IggyPartitionSplitReader<T> {
                     ConnectorException.ErrorCode.RESOURCE_EXHAUSTED,
                     true);
         });
+    }
+
+    /**
+     * Deserializes the messages of a poll, on the calling thread, so a slow decoder does not hold up the event loop
+     * that the readers of every split share.
+     *
+     * @param messages the messages that {@link #pollMessagesAsync()} returned
+     * @return the records, in the order of the messages
+     */
+    List<PolledRecord<T>> records(List<Message> messages) {
+        List<PolledRecord<T>> records = new ArrayList<>(messages.size());
+        for (Message message : messages) {
+            long offset = message.header().offset().longValueExact();
+            long timestampMicros = message.header().timestamp().longValue();
+            records.add(new PolledRecord<>(
+                    this, offset, timestampMicros / MICROS_PER_MILLI, deserialize(message, offset, timestampMicros)));
+        }
+        return records;
+    }
+
+    /**
+     * Resolves where the split starts, once: checks that its offset belongs to the log of this cluster, and finds the
+     * offset of a split without one. A start that failed runs again at the next call.
+     *
+     * @return a future that completes once the split has a position
+     */
+    CompletableFuture<Void> start() {
+        if (starting == null || starting.isCompletedExceptionally()) {
+            try {
+                starting = resolveStart();
+            } catch (RuntimeException e) {
+                starting = CompletableFuture.failedFuture(e);
+            }
+        }
+        return starting;
+    }
+
+    /**
+     * Waits for {@link #start()}. A start that fails leaves the split as it was assigned, and the next poll reports the
+     * failure.
+     */
+    void awaitStart() {
+        try {
+            start().join();
+        } catch (CompletionException | CancellationException e) {
+            log.debug(
+                    "Split {} has no position yet: {}",
+                    split.splitId(),
+                    unwrap(e).getMessage());
+        }
+    }
+
+    /**
+     * Whether the split started, so its position is one of the log of this cluster and may be stored.
+     *
+     * @return true once the split has a position
+     */
+    boolean hasValidatedPosition() {
+        return starting != null && starting.isDone() && !starting.isCompletedExceptionally();
     }
 
     /**
@@ -251,8 +327,8 @@ public class IggyPartitionSplitReader<T> {
     }
 
     /**
-     * The split as a checkpoint holds it: starting after the last emitted message, in the log of the cluster it was
-     * read from, or where the group's offset put it.
+     * The split as a checkpoint holds it: starting after the last emitted message, in the log of the cluster and under
+     * the partition context it was read from, or where the group's offset put it.
      *
      * @return the source split
      */
@@ -260,11 +336,14 @@ public class IggyPartitionSplitReader<T> {
         if (nextOffset == GROUP_OFFSET) {
             return split.getNextOffset().isPresent() ? split.withGroupOffset() : split;
         }
-        IggySourceSplit positioned = split.withNextOffset(nextOffset);
-        return cluster == null ? positioned : positioned.withCluster(cluster);
+        IggySourceSplit positioned = split.withGroupOffset().withNextOffset(nextOffset);
+        if (cluster != null) {
+            positioned = positioned.withCluster(cluster);
+        }
+        return context == null ? positioned : positioned.withContext(context);
     }
 
-    private CompletableFuture<Void> start() {
+    private CompletableFuture<Void> resolveStart() {
         return clusterName.get().thenCompose(name -> {
             cluster = name;
             Optional<String> checkpointed = split.getCluster();
@@ -281,21 +360,22 @@ public class IggyPartitionSplitReader<T> {
                         groupConsumer.id());
                 fetchOffset = GROUP_OFFSET;
                 nextOffset = GROUP_OFFSET;
+                context = null;
             }
             if (fetchOffset != GROUP_OFFSET) {
-                started = true;
                 return CompletableFuture.completedFuture(null);
             }
             return startOffset().thenAccept(offset -> {
                 fetchOffset = offset;
                 nextOffset = offset;
-                started = true;
             });
         });
     }
 
-    private CompletableFuture<List<PolledRecord<T>>> fetch() {
+    private CompletableFuture<List<Message>> fetch() {
         long requested = fetchOffset;
+        PartitionContext fence = context;
+        PollingStrategy strategy = PollingStrategy.offset(BigInteger.valueOf(requested));
         return asyncClient
                 .messages()
                 .pollMessages(
@@ -303,43 +383,76 @@ public class IggyPartitionSplitReader<T> {
                         topicId,
                         partitionId,
                         pollingConsumer,
-                        PollingStrategy.offset(BigInteger.valueOf(requested)),
+                        fence == null ? strategy : strategy.withContext(fence),
                         pollBatchSize,
                         false)
-                .thenApply(polled -> records(polled, requested));
+                .handle((polled, error) -> {
+                    if (error == null) {
+                        return accept(polled, requested);
+                    }
+                    if (fence != null && historyChanged(error)) {
+                        restartInNewHistory(requested);
+                        return List.of();
+                    }
+                    throw error instanceof CompletionException completion ? completion : new CompletionException(error);
+                });
     }
 
-    private List<PolledRecord<T>> records(PolledMessages polledMessages, long requested) {
-        List<PolledRecord<T>> records =
-                new ArrayList<>(polledMessages.messages().size());
+    /** Takes the messages from {@code requested} on, without deserializing them, and moves the fetch offset past them. */
+    private List<Message> accept(PolledMessages polledMessages, long requested) {
+        adoptContext(polledMessages.context());
+        List<Message> messages = new ArrayList<>(polledMessages.messages().size());
         for (Message message : polledMessages.messages()) {
             long offset = message.header().offset().longValueExact();
             if (offset < fetchOffset) {
                 continue;
             }
-            if (records.isEmpty() && offset > requested && !skipExpected) {
+            if (messages.isEmpty() && offset > requested && !skipExpected) {
                 log.warn(
                         "Split {} lost offsets {} to {}: retention removed them before the source read them",
                         split.splitId(),
                         requested,
                         offset - 1);
             }
-            long timestampMicros = message.header().timestamp().longValue();
-            records.add(new PolledRecord<>(
-                    this, offset, timestampMicros / MICROS_PER_MILLI, deserialize(message, offset, timestampMicros)));
+            messages.add(message);
             fetchOffset = offset + 1;
         }
-        if (!records.isEmpty()) {
+        if (!messages.isEmpty()) {
             skipExpected = false;
         }
         log.debug(
                 "Polled {} messages of partition {} of {}/{}, next fetch offset {}",
-                records.size(),
+                messages.size(),
                 split.getPartitionId(),
                 split.getStreamId(),
                 split.getTopicId(),
                 fetchOffset);
-        return records;
+        return messages;
+    }
+
+    /**
+     * The partition was deleted and recreated since the split read its offset, so that offset names a message of a log
+     * that is gone. The split starts again where the consumer group's offsets of the new partition put it.
+     */
+    private void restartInNewHistory(long requested) {
+        log.warn(
+                "Partition {} of split {} was recreated since offset {} was read, so the split starts from the offsets"
+                        + " of consumer group {} in the new partition",
+                split.getPartitionId(),
+                split.splitId(),
+                requested,
+                groupConsumer.id());
+        context = null;
+        fetchOffset = GROUP_OFFSET;
+        nextOffset = GROUP_OFFSET;
+        skipExpected = false;
+        starting = null;
+    }
+
+    private void adoptContext(@Nullable PartitionContext polled) {
+        if (polled != null && !PartitionContext.EMPTY.equals(polled)) {
+            context = polled;
+        }
     }
 
     private CompletableFuture<Long> startOffset() {
@@ -374,14 +487,17 @@ public class IggyPartitionSplitReader<T> {
                         .messages()
                         .pollMessages(
                                 streamId, topicId, partitionId, pollingConsumer, PollingStrategy.last(), 1L, false)
-                        .thenApply(polled -> polled.messages().isEmpty()
-                                ? 0L
-                                : polled.messages()
-                                                .get(polled.messages().size() - 1)
-                                                .header()
-                                                .offset()
-                                                .longValueExact()
-                                        + 1);
+                        .thenApply(polled -> {
+                            adoptContext(polled.context());
+                            return polled.messages().isEmpty()
+                                    ? 0L
+                                    : polled.messages()
+                                                    .get(polled.messages().size() - 1)
+                                                    .header()
+                                                    .offset()
+                                                    .longValueExact()
+                                            + 1;
+                        });
             case NONE ->
                 CompletableFuture.failedFuture(new ConnectorException(
                         "Split " + split.splitId() + " has no offset of consumer group " + groupConsumer.id()
@@ -417,6 +533,19 @@ public class IggyPartitionSplitReader<T> {
             log.warn("Failed to deserialize message at offset {}: {}", offset, e.getMessage(), e);
             return List.of();
         }
+    }
+
+    private static boolean historyChanged(Throwable error) {
+        return unwrap(error) instanceof IggyServerException server
+                && server.getRawErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE.getCode();
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     /** Looks up the name of the cluster once, at the first split that needs it. */

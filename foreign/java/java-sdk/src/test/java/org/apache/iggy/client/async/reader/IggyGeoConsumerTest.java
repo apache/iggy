@@ -506,6 +506,109 @@ class IggyGeoConsumerTest {
     }
 
     @Test
+    void givenAJoinInFlightWhenASearchFindsTheStreamRenamedShouldCloseItsReaderBeforeItYields() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        String oldShadow = GeoTopicFinder.shadowStreamName("dc-b", STREAM);
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        catalog.openGates.put(oldShadow, gate);
+        catalog.addShadow("dc-b");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+        await(() -> catalog.shadow("dc-b") != null);
+        Log stale = catalog.shadow("dc-b");
+        stale.offer(10);
+
+        catalog.names = new LogCatalog.TopicNames("sales", TOPIC);
+        int listings = catalog.listings.get();
+        await(() -> catalog.listings.get() >= listings + 3);
+        gate.complete(null);
+
+        await(() -> stale.shutdowns.get() == 1);
+        catalog.local.offer(0);
+        assertThat(next(consumer).origin()).isEqualTo(GeoOrigin.local());
+        assertThat(stale.handedOver).isEmpty();
+        assertThat(consumer.origins()).containsExactly(GeoOrigin.local());
+        shutdown(consumer);
+    }
+
+    @Test
+    void givenACheckpointOfAnotherGeoConsumerWhenCommittingOrMarkingShouldRefuseIt() throws Exception {
+        FakeGeoCatalog yieldingCatalog = new FakeGeoCatalog();
+        FakeGeoCatalog otherCatalog = new FakeGeoCatalog();
+        IggyGeoConsumer yielding = started(yieldingCatalog, GeoSources.LOCAL_ONLY);
+        IggyGeoConsumer other = started(otherCatalog, GeoSources.LOCAL_ONLY);
+        yieldingCatalog.local.offer(0);
+        GeoCheckpoint checkpoint = next(yielding).checkpoint();
+
+        assertInvalidCommand(other.commit(checkpoint));
+        assertInvalidCommand(other.mark(checkpoint));
+
+        assertThat(otherCatalog.local.commits).isEmpty();
+        assertThat(otherCatalog.local.marks).isEmpty();
+        shutdown(yielding);
+        shutdown(other);
+    }
+
+    @Test
+    void givenThreeLogsWithMessagesWhenConsumingShouldTakeTurnsInOrder() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        catalog.addShadow("dc-b");
+        catalog.addShadow("dc-c");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+        await(() -> consumer.origins().size() == 3);
+        catalog.local.offer(0, 1);
+        catalog.shadow("dc-b").offer(10, 11);
+        catalog.shadow("dc-c").offer(20, 21);
+
+        List<Long> offsets = new ArrayList<>();
+        for (int message = 0; message < 6; message++) {
+            offsets.add(offset(next(consumer)));
+        }
+
+        assertThat(offsets.subList(0, 3)).containsExactlyInAnyOrder(0L, 10L, 20L);
+        assertThat(offsets.subList(3, 6)).containsExactlyInAnyOrder(1L, 11L, 21L);
+        shutdown(consumer);
+    }
+
+    @Test
+    void givenAShadowReaderThatNeverReadsWhenItsTopicIsDeletedShouldStopReadingIt() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        catalog.addShadow("dc-b");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+        await(() -> consumer.origins().size() == 2);
+        Log idle = catalog.shadow("dc-b");
+
+        // Another topic keeps the shadow stream in the listing.
+        catalog.holding.remove(GeoTopicFinder.shadowStreamName("dc-b", STREAM));
+
+        await(() -> idle.shutdowns.get() == 1);
+        assertThat(consumer.origins()).containsExactly(GeoOrigin.local());
+        shutdown(consumer);
+    }
+
+    @Test
+    void givenShadowsOnlyWhenTheLocalTopicIsRenamedShouldReopenTheShadowReaderOnTheNewName() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        catalog.localGeo = false;
+        catalog.addShadow("dc-b");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.SHADOWS_ONLY);
+        await(() -> consumer.origins().size() == 1);
+        Log oldTopic = catalog.shadow("dc-b");
+        // The shadow stream holds both names.
+        catalog.otherTopics.add(TOPIC);
+
+        catalog.names = new LogCatalog.TopicNames(STREAM, "refunds");
+
+        await(() -> oldTopic.shutdowns.get() == 1);
+        await(() -> catalog.shadow("dc-b") != oldTopic && consumer.origins().contains(DC_B));
+        Log newTopic = catalog.shadow("dc-b");
+        assertThat(oldTopic.topic).isEqualTo(TOPIC);
+        assertThat(newTopic.topic).isEqualTo("refunds");
+        newTopic.offer(30);
+        assertThat(offset(next(consumer))).isEqualTo(30);
+        shutdown(consumer);
+    }
+
+    @Test
     void givenANormalLocalTopicWhenBuildingShouldRefuseItBeforeJoiningItsGroup() {
         FakeGeoCatalog catalog = new FakeGeoCatalog();
         catalog.localGeo = false;
@@ -531,6 +634,14 @@ class IggyGeoConsumerTest {
         assertThat(DC_B.isShadow()).isTrue();
         assertThat(DC_B.name()).contains("dc-b");
         assertThat(DC_B).isEqualTo(GeoOrigin.shadow("dc-b")).isNotEqualTo(DC_C);
+    }
+
+    private static void assertInvalidCommand(CompletableFuture<Void> refused) {
+        assertThatThrownBy(() -> refused.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .cause()
+                .isInstanceOfSatisfying(
+                        IggyValidationException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.INVALID_COMMAND));
     }
 
     private static void assertRefusedConfiguration(CompletableFuture<IggyGeoConsumer> started) {

@@ -19,11 +19,13 @@
 
 package org.apache.iggy.connector.flink.source;
 
+import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -99,6 +101,50 @@ class IggySourceSerializersTest {
 
         assertThat(read).isEqualTo(split);
         assertThat(read.getCluster()).hasValue("dc-a");
+    }
+
+    @Test
+    void splitKeepsItsPartitionContextThroughARoundTrip() throws IOException {
+        PartitionContext context =
+                new PartitionContext(new BigInteger("18446744073709551615"), BigInteger.TWO, BigInteger.valueOf(41L));
+        IggySourceSplit split = IggySourceSplit.atOffset("orders", "payments", 0, 9L)
+                .withCluster("dc-a")
+                .withContext(context);
+
+        IggySourceSplit read = splitRoundTrip(split);
+
+        assertThat(read).isEqualTo(split);
+        assertThat(read.getContext()).contains(context);
+    }
+
+    @Test
+    void version4SplitKeepsItsClusterAndHasNoPartitionContext() throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        writeString(out, "orders");
+        writeString(out, "payments");
+        out.writeInt(1);
+        out.writeBoolean(true);
+        out.writeLong(17L);
+        out.writeBoolean(false);
+        out.writeBoolean(true);
+        writeString(out, "dc-a");
+        out.flush();
+
+        IggySourceSplit read = splitSerializer.deserialize(4, bytes.toByteArray());
+
+        assertThat(read)
+                .isEqualTo(
+                        IggySourceSplit.atOffset("orders", "payments", 1, 17L).withCluster("dc-a"));
+        assertThat(read.getContext()).isEmpty();
+    }
+
+    @Test
+    void aSplitBackAtTheGroupOffsetDropsItsPartitionContext() {
+        IggySourceSplit split = IggySourceSplit.atOffset("orders", "payments", 0, 9L)
+                .withContext(new PartitionContext(BigInteger.ONE, BigInteger.ZERO, BigInteger.ZERO));
+
+        assertThat(split.withGroupOffset().getContext()).isEmpty();
     }
 
     @Test

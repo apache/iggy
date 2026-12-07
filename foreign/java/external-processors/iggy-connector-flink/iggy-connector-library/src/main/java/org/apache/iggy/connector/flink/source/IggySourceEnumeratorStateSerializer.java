@@ -42,7 +42,8 @@ public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSeria
     private static final int VERSION_2 = 2;
     private static final int VERSION_3 = 3;
     private static final int VERSION_4 = 4;
-    private static final int VERSION = VERSION_4;
+    private static final int VERSION_5 = 5;
+    private static final int VERSION = VERSION_5;
 
     private final IggySourceSplitSerializer splitSerializer = new IggySourceSplitSerializer();
 
@@ -78,6 +79,7 @@ public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSeria
                 }
                 case VERSION_3 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_3);
                 case VERSION_4 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_4);
+                case VERSION_5 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_5);
                 default -> throw new IOException("Unsupported version: " + version);
             };
         }
