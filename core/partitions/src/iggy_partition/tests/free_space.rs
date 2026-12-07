@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::{DiskSample, FreeSpaceReserve};
+use futures::FutureExt;
 use iggy_binary_protocol::{
     PrepareHeader, RoutedRequestHeader, requests::partitions::TransitionPartitionHistoryRequest,
 };
@@ -113,8 +114,14 @@ async fn given_a_short_data_disk_when_it_loses_its_size_should_accept_messages()
     partition
         .on_request(send_request(&partition), Some(sender))
         .await;
+    // Not awaited: a wrongly admitted send waits for acks this fixture never
+    // sends, and the test would hang instead of failing.
+    let refusal = refusal
+        .now_or_never()
+        .expect("a refusal answers at once")
+        .unwrap();
     assert_eq!(
-        refusal.await.unwrap().header().status,
+        refusal.header().status,
         IggyError::TransientNotAccepted.as_code()
     );
 
