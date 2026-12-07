@@ -617,6 +617,7 @@ impl TierHandlers {
         shard.set_topic_objects(verified.then(|| Rc::clone(&self.topic_objects)));
         shard.set_store_view_reader(verified.then(|| Rc::clone(&self.store_view_reader)));
         shard.set_segment_verifier(verified.then(|| Rc::clone(&self.segment_verifier)));
+        shard.set_peer_copy_writes(verified);
         self.held = verified;
     }
 }

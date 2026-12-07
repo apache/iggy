@@ -26,10 +26,10 @@ const (
 	//
 	// This constant defines the upper limit for the size of an IggyMessage payload. Attempting to create a message
 	// with a payload larger than this value will result
-	// in an ierror.TooBigUserMessagePayload error.
+	// in an ierror.ErrTooBigMessagePayload error.
 	//
 	//  Constraints
-	//  - Minimum payload size: 1 byte (empty payloads are not allowed)
+	//  - Minimum payload size: 0 bytes (an empty payload is valid)
 	//  - Maximum payload size: 64 MB
 	MaxPayloadSize = 64 * 1000 * 1000
 
@@ -90,10 +90,6 @@ type IggyMessageOpt func(message *IggyMessage)
 // It returns ierror.ErrInvalidHeaderKey or ierror.ErrInvalidHeaderValue for a user header that readers would refuse
 // to decode, since readers drop or fail on every header of a message that carries one.
 func NewIggyMessage(payload []byte, opts ...IggyMessageOpt) (IggyMessage, error) {
-	if len(payload) == 0 {
-		return IggyMessage{}, ierror.ErrInvalidMessagePayloadLength
-	}
-
 	if len(payload) > MaxPayloadSize {
 		return IggyMessage{}, ierror.ErrTooBigMessagePayload
 	}

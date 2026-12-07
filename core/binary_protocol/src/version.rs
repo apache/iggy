@@ -141,8 +141,26 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// every segment of the stored front as its chain record alone, even while
 /// its `.log` is still on the sender's disk. An earlier build cannot decode
 /// the new kind, and it reaches other verdicts and stores other options for
-/// the same metadata operations.
-pub const REPLICA_WIRE_REVISION: u32 = 6;
+/// the same metadata operations. Revision 7 adds the replicated
+/// `RollSegment` operation, which an earlier build cannot decode or dispatch.
+/// Revision 8 adds the metadata operations
+/// `ManageClusterResolved` (77) and `BindClusterNode` (78) and writes the
+/// cluster admission records into the metadata snapshot, format 22. Join links use preamble
+/// version 2. Admitted nodes use `DirectoryBinding` and handshake status 10 (`JoinRequiresAuth`). It adds
+/// the storage recovery probe and reply, `PrepareProgress` kinds 2 and 3, and
+/// sets bit 1 of the `DoViewChange` flags, `FLAG_LOG_SCANNED`, on every vote
+/// built from a journal. Every `DoViewChange` and recovery frame carries its
+/// sender's per-boot incarnation at bytes 160 and 192, and a recovery reply
+/// flags a copy this disk never built, a copy possibly lost on an earlier disk,
+/// and a sender that cannot serve its history yet. A receiver counts a
+/// `DoViewChange` only from the incarnation it registered for the sender.
+/// Its bits 2 and 3 distinguish the two kinds of missing copies. A
+/// `CommitReply` entry flags at byte 29 a sender in storage recovery and one
+/// that voted in a higher view and so acknowledges nothing in its own. Bit 2 marks a
+/// departing voter that still answers heartbeats but cannot accept handoff. An
+/// earlier build cannot decode these operations, read the snapshot or accept
+/// the recovery kinds, and it rejects such a vote.
+pub const REPLICA_WIRE_REVISION: u32 = 8;
 
 /// Oldest protocol version this build accepts at login.
 ///

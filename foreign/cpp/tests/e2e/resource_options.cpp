@@ -322,7 +322,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenStreamKeyWhenCreatingShouldReadMatchin
     TrackStream(name);
     ExpectProjection(created, iggy::StreamEncryptionSource::Stream, fingerprint);
 
-    const auto fetched = client.GetStream(iggy::Identifier::Numeric(created.Id()));
+    const auto fetched = client.GetStream(iggy::Identifier::Numeric(created.Id())).value();
     ExpectProjection(fetched, iggy::StreamEncryptionSource::Stream, fingerprint);
     ExpectSameProjection(created, fetched);
 
@@ -345,7 +345,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenKeylessStreamWhenReadingShouldReportSe
     TrackStream(name);
     ExpectProjection(created, iggy::StreamEncryptionSource::Server, std::nullopt);
 
-    const auto fetched = client.GetStream(iggy::Identifier::String(name));
+    const auto fetched = client.GetStream(iggy::Identifier::String(name)).value();
     ExpectProjection(fetched, iggy::StreamEncryptionSource::Server, std::nullopt);
     ExpectSameProjection(created, fetched);
 
@@ -373,7 +373,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenStreamRenameWhenUpdatingShouldPreserve
     ASSERT_NO_THROW(
         client.UpdateStream(iggy::Identifier::Numeric(created.Id()), iggy::StreamUpdateOptions().SetName(renamed)));
 
-    const auto fetched = client.GetStream(iggy::Identifier::Numeric(created.Id()));
+    const auto fetched = client.GetStream(iggy::Identifier::Numeric(created.Id())).value();
     EXPECT_EQ(fetched.Id(), created.Id());
     EXPECT_EQ(fetched.Name(), renamed);
     ExpectProjection(fetched, iggy::StreamEncryptionSource::Stream, stream_key.at("fingerprint").get<std::string>());
@@ -423,7 +423,8 @@ TEST_P(E2E_ResourceOptionsTransport, GivenTopicResetWhenUpdatingShouldPreserveUn
                                            .SetMessageExpiry(iggy::Expiry::Duration(updated_expiry))
                                            .Reset(iggy::TopicOptionKey::MaxTopicSize)));
 
-    const auto topic = client.GetTopic(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(created.Id()));
+    const auto topic =
+        client.GetTopic(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(created.Id())).value();
     const auto &options = topic.Options();
     EXPECT_EQ(topic.Name(), "patched");
     EXPECT_EQ(topic.MessageExpiry(), updated_expiry);
@@ -480,7 +481,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenPatchAdmissionRefusesWhenUpdatingTopic
     EXPECT_TRUE(ThrowsIggyError([&] { client.UpdateTopic(stream_id, topic_id, too_many_resets); },
                                 nlohmann::json{{"name", "unsupported_option_key"}, {"code", 4041}}));
 
-    const auto topic = client.GetTopic(stream_id, topic_id);
+    const auto topic = client.GetTopic(stream_id, topic_id).value();
     EXPECT_EQ(topic.Name(), "bounded");
     EXPECT_EQ(topic.MessageExpiry(), created.MessageExpiry());
     EXPECT_EQ(topic.MaxTopicSize(), created.MaxTopicSize());
@@ -521,7 +522,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenGeoDurationOnNormalTopicWhenCreatingOr
         },
         option_not_resettable));
 
-    const auto topic = client.GetTopic(stream_id, topic_id);
+    const auto topic = client.GetTopic(stream_id, topic_id).value();
     EXPECT_FALSE(topic.TombstoneGrace().has_value());
     EXPECT_EQ(topic.Options().Explicit().count("tombstone_grace"), 0u);
     EXPECT_EQ(client.GetTopics(stream_id).size(), 1u);
@@ -544,7 +545,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenReadCacheOnNormalTopicWhenCreatingAndU
     const auto created =
         client.CreateTopic(stream_id, "cached", iggy::TopicCreateOptions().SetReadCacheSize(16 * kMib).SetReadAhead(0));
     const auto topic_id = iggy::Identifier::Numeric(created.Id());
-    const auto topic    = client.GetTopic(stream_id, topic_id);
+    const auto topic    = client.GetTopic(stream_id, topic_id).value();
     EXPECT_EQ(topic.ReadCacheSize(), std::optional<std::uint64_t>(16 * kMib));
     EXPECT_EQ(topic.ReadAhead(), std::optional<std::uint64_t>(0));
 
@@ -560,7 +561,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenReadCacheOnNormalTopicWhenCreatingAndU
         },
         option_not_resettable));
 
-    const auto updated = client.GetTopic(stream_id, topic_id);
+    const auto updated = client.GetTopic(stream_id, topic_id).value();
     EXPECT_EQ(updated.ReadCacheSize(), std::optional<std::uint64_t>(0));
     EXPECT_EQ(updated.ReadAhead(), std::optional<std::uint64_t>(kMib));
     EXPECT_EQ(updated.Options().Explicit().count("read_cache_size"), 1u);
@@ -729,7 +730,7 @@ TEST_P(E2E_ResourceOptionsTransport, GivenSharedVectorsWhenEncodingShouldMatchSe
                     : std::nullopt);
         } else {
             EXPECT_TRUE(ThrowsIggyError([&] { client.CreateStream(name, options); }, vector.at("admission_error")));
-            EXPECT_THROW(client.GetStream(iggy::Identifier::String(name)), iggy::IggyException);
+            EXPECT_FALSE(client.GetStream(iggy::Identifier::String(name)).has_value());
         }
     }
 }

@@ -59,8 +59,10 @@ under the License.
           onclick={() => {
             $invalidateIntervalDuration = intervalValue;
           }}
-          variant="contained">Save</Button
+          variant="contained"
         >
+          Save
+        </Button>
       </footer>
     </section>
   </div>

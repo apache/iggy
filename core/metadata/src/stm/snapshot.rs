@@ -29,8 +29,8 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// fields change, including nested fields: `MessagePack` encodes structs
 /// positionally, so a layout change can reinterpret bytes without an error.
 ///
-/// [`MetadataSnapshot::decode`] accepts only version 21. It checks the version
-/// before deserializing the payload.
+/// [`MetadataSnapshot::decode`] accepts versions 21 and 22. It checks the
+/// version before deserializing the payload.
 ///
 /// Version 2: `status` sits at reply-header offset 216 (version 1 carried a
 /// `namespace` word before it), which the client table's cached replies embed as raw
@@ -92,7 +92,11 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// `PersonalAccessTokenSnapshot` the `id` of the op that created it, and each
 /// `ClientEntrySnapshot` the `token_id` of the token it was opened with. None
 /// has a default that could stand in for the real value.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 21;
+///
+/// Version 22: `StreamsSnapshot` gained `cluster`, the membership revision,
+/// the admission operations and their request identities, as a trailing,
+/// defaulted field, so version 21 stays readable.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 22;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -302,8 +306,8 @@ impl From<std::io::Error> for SnapshotError {
 /// (`impls::metadata::checkpoint_checksum`), so it no longer depends on this, but
 /// cross-replica state comparison and any future content-addressed transfer do: two
 /// replicas with identical state must serialize identically. Regression guards:
-/// `stream::tests::populated_streams_snapshot_reencode_is_byte_stable` and
-/// `impls::metadata::tests::populated_snapshot_reencode_and_checksum_are_stable`.
+/// `stream::tests::snapshots::populated_streams_snapshot_reencode_is_byte_stable` and
+/// `impls::metadata::tests::snapshots::populated_snapshot_reencode_and_checksum_are_stable`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSnapshot {
     /// The version of the snapshot format in use, reserved for breaking changes.
@@ -418,6 +422,7 @@ impl MetadataSnapshot {
             streams.validate_ownership_history(self.sequence_number)?;
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;
+            streams.cluster.validate()?;
         }
         self.change_log.validate(self.sequence_number)
     }
@@ -965,11 +970,15 @@ macro_rules! impl_fill_restore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stm::ApplyContext;
+    use crate::stm::cluster::ClusterState;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request, cancel, endpoint};
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
     use crate::stm::stream::{
         PartitionSnapshot, StatsSnapshot, StreamSnapshot, StreamsSnapshot, TopicSnapshot,
     };
     use crate::stm::user::{PersonalAccessTokenSnapshot, UserSnapshot, Users};
+    use iggy_binary_protocol::requests::cluster::{BindClusterNodeRequest, WireClusterAction};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
     };
@@ -1132,7 +1141,7 @@ mod tests {
         // operator's boot reading one field's bytes as another's. Changing either
         // number is the reminder to change the other.
         const FIELD_COUNT: u32 = 8;
-        const PINNED_VERSION: u32 = 21;
+        const PINNED_VERSION: u32 = 22;
 
         let encoded = MetadataSnapshot::new(0).encode().unwrap();
         let mut cursor = encoded.as_slice();
@@ -1157,7 +1166,10 @@ mod tests {
         // actually grows need their own pins.
         const TOPIC_FIELD_COUNT: u32 = 12;
         const STREAM_FIELD_COUNT: u32 = 8;
-        const STREAMS_FIELD_COUNT: u32 = 5;
+        const STREAMS_FIELD_COUNT: u32 = 6;
+        const CLUSTER_FIELD_COUNT: u32 = 3;
+        const ADMISSION_FIELD_COUNT: u32 = 11;
+        const REQUEST_FIELD_COUNT: u32 = 2;
         const USER_FIELD_COUNT: u32 = 8;
         const PERSONAL_ACCESS_TOKEN_FIELD_COUNT: u32 = 5;
         const CLIENT_ENTRY_FIELD_COUNT: u32 = 8;
@@ -1270,12 +1282,56 @@ mod tests {
             namespace_revision: 1,
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
+            cluster: ClusterState::default(),
         };
         let encoded = rmp_serde::to_vec(&streams).unwrap();
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
             STREAMS_FIELD_COUNT,
             "StreamsSnapshot's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+
+        let cluster = admitted_cluster();
+        let encoded = rmp_serde::to_vec(&cluster).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            CLUSTER_FIELD_COUNT,
+            "ClusterState's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let mut admission = cluster.admissions[&40].clone();
+        admission.endpoint.tcp = 1;
+        admission.endpoint.quic = 2;
+        admission.endpoint.http = 3;
+        admission.endpoint.websocket = 4;
+        admission.endpoint.replica = 5;
+        let encoded = rmp_serde::to_vec(&admission).unwrap();
+        assert_eq!(encoded, [
+            b"\x9b(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
+            b".0.0.9\x01\x02\x03\x04\x05\xc0\xd9@6b6b6b6b6b6b6b6b6b" as &[u8],
+            b"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b" as &[u8],
+            b"6b6b6b6b6b6b6b\xd9 ffffffffffffffff" as &[u8],
+            b"fffffffffffffffd\xcd\x03\xe8\xce\x00\x1e\x84\x80)\xa5Bound" as &[u8],
+        ].concat());
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            ADMISSION_FIELD_COUNT,
+            "AdmissionRecord's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let encoded = rmp_serde::to_vec(&cluster.requests[&7]).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            REQUEST_FIELD_COUNT,
+            "RequestRecord's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let states: Vec<Vec<u8>> = cluster
+            .admissions
+            .values()
+            .map(|admission| rmp_serde::to_vec(&admission.state).unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            [&b"\xa9Cancelled"[..], b"\xa5Bound", b"\xa7Pending"],
+            "AdmissionState writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
 
         let user = crate::stm::user::UserSnapshot {
@@ -1613,6 +1669,7 @@ mod tests {
         snapshot.streams = Some(StreamsSnapshot {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
+            cluster: ClusterState::default(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(3, stream)],
@@ -1631,10 +1688,75 @@ mod tests {
     }
 
     #[test]
+    fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
+        let cluster = admitted_cluster();
+        let mut snapshot = MetadataSnapshot::new(50);
+        snapshot.streams = Some(StreamsSnapshot {
+            cluster: cluster.clone(),
+            ..StreamsSnapshot::default()
+        });
+
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        assert_eq!(decoded.version, SNAPSHOT_FORMAT_VERSION);
+        assert_eq!(decoded.streams.unwrap().cluster, cluster);
+    }
+
+    #[test]
+    fn given_a_version_21_snapshot_when_decoding_should_read_an_empty_cluster_section() {
+        // The version 21 shape: `StreamsSnapshot` without its trailing cluster field.
+        #[derive(serde::Serialize)]
+        struct StreamsVersion21 {
+            items: Vec<(usize, StreamSnapshot)>,
+            revision: u64,
+            namespace_revision: u64,
+            lifecycle_intents:
+                std::collections::BTreeMap<u64, crate::stm::lifecycle::LifecycleIntent>,
+            retired_origins: std::collections::BTreeMap<String, crate::stm::shadow::RetiredOrigin>,
+        }
+        #[derive(serde::Serialize)]
+        struct SnapshotVersion21 {
+            version: u32,
+            created_at: u64,
+            sequence_number: u64,
+            users: Option<UsersSnapshot>,
+            streams: Option<StreamsVersion21>,
+            client_table: Option<consensus::ClientTableSnapshot>,
+            change_log: ChangeLogSnapshot,
+            writer_release: u32,
+        }
+        let written = SnapshotVersion21 {
+            version: 21,
+            created_at: 0,
+            sequence_number: 3,
+            users: None,
+            streams: Some(StreamsVersion21 {
+                items: Vec::new(),
+                revision: 4,
+                namespace_revision: 4,
+                lifecycle_intents: std::collections::BTreeMap::new(),
+                retired_origins: std::collections::BTreeMap::new(),
+            }),
+            client_table: None,
+            change_log: MetadataSnapshot::new(3).change_log,
+            writer_release: SNAPSHOT_WRITER_RELEASE,
+        };
+
+        let decoded = MetadataSnapshot::decode(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        let streams = decoded.streams.unwrap();
+        assert_eq!(decoded.version, 21);
+        assert_eq!(streams.revision, 4);
+        assert_eq!(streams.cluster, ClusterState::default());
+    }
+
+    #[test]
     fn decode_refuses_any_other_format_version() {
-        // Newer and older alike: there is no accepted window, so both directions are
-        // the same refusal. Version 0 is what a zeroed or absent stamp reads as.
-        for forged in [SNAPSHOT_FORMAT_VERSION + 1, 0] {
+        // Newer and older than the readable window alike, both directions are the
+        // same refusal. Version 0 is what a zeroed or absent stamp reads as.
+        for forged in [
+            SNAPSHOT_FORMAT_VERSION + 1,
+            MIN_READABLE_SNAPSHOT_FORMAT_VERSION - 1,
+            0,
+        ] {
             let mut snapshot = MetadataSnapshot::new(9);
             snapshot.version = forged;
             let encoded = snapshot.encode().unwrap();
@@ -1690,6 +1812,7 @@ mod tests {
         snapshot.streams = Some(StreamsSnapshot {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
+            cluster: ClusterState::default(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(
@@ -1832,6 +1955,7 @@ mod tests {
         let streams_snap = StreamsSnapshot {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
+            cluster: ClusterState::default(),
             revision: 0,
             namespace_revision: 0,
             items: vec![
@@ -1894,5 +2018,40 @@ mod tests {
         assert_eq!(streams_snap.items[0].1.name, "stream-0");
         assert_eq!(streams_snap.items[1].0, 3);
         assert_eq!(streams_snap.items[1].1.name, "stream-3");
+    }
+
+    /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
+    /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
+    /// at op 42 and still pending.
+    fn admitted_cluster() -> ClusterState {
+        let mut cluster = ClusterState::default();
+        let at = IggyTimestamp::from(1_000);
+        let context = |metadata_op| ApplyContext {
+            metadata_op,
+            ..ApplyContext::default()
+        };
+        let mut pending = admission_request(8, 41, None, EXPIRES_US);
+        if let WireClusterAction::AdmitNode(admission) = &mut pending.request.action {
+            admission.endpoint = endpoint("10.0.0.10");
+        }
+        let bind = BindClusterNodeRequest {
+            operation_id: 40,
+            storage_incarnation: u128::MAX - 2,
+        };
+        let applied = [
+            cluster.manage(&admission_request(5, 0, None, EXPIRES_US), &context(38), at),
+            cluster.manage(&cancel(6, 38, 38), &context(39), at),
+            cluster.manage(
+                &admission_request(7, 39, None, EXPIRES_US),
+                &context(40),
+                at,
+            ),
+            cluster.bind(&bind, &context(41), at),
+            cluster.manage(&pending, &context(42), at),
+        ];
+        for reply in applied {
+            assert_eq!(reply.code, 0);
+        }
+        cluster
     }
 }

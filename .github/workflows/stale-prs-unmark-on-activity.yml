@@ -34,8 +34,10 @@
 # and disables for ASF repositories from November 2026
 # (https://infra.apache.org/github-actions-policy.html). It now arrives here
 # as a pull_request event through the same collector. pull_request workflows
-# do not run while a PR has a merge conflict, so pr-triage-reconcile.yml
-# clears S-stale on a schedule for pushes the collector never saw.
+# do not run while a PR has a merge conflict, and wait for approval on a
+# held fork PR, so pr-triage-reconcile.yml clears S-stale on a schedule for
+# pushes the collector has not seen. A review on a held PR clears it only
+# once a maintainer approves its collect run.
 #
 # SECURITY: no actions/checkout, no exec of PR contents. The artifact is
 # not trusted for identity: on the pull_request_review and pull_request
@@ -94,7 +96,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
           # collect runs the PR head's own copy on the pull_request_review and
           # pull_request paths, so a fork can upload any payload. Take only a
           # numeric id from the artifact and resolve the PR number from the
@@ -116,19 +117,21 @@ jobs:
           # PR and as new as the run, and HEAD_SHA to be the reviewed commit
           # or the PR's current head. A fork's own copy of collect only runs
           # on a commit of the fork's PR, so it cannot name another PR.
-          payload=( payload/*.json payload/event.json )
-          f=""
-          for candidate in "${payload[@]}"; do
-            [[ -f "$candidate" ]] && f="$candidate" && break
-          done
-          if [[ -z "$f" ]]; then
-            echo "triage payload not found under payload/" >&2
-            ls -la payload/ >&2 || true
+          # A fixed path, not a glob: the fork chooses its artifact's file
+          # names, and jq prints the file name in an error, where it can run
+          # as a workflow command.
+          f=payload/event.json
+          if [[ ! -f "$f" ]]; then
+            echo "triage payload ${f} not found" >&2
             exit 1
           fi
+          # A forged newline in an artifact id must never reach a step output.
+          # The id is not printed either: the runner runs workflow commands
+          # from stderr as well as stdout, and a legacy ##[command] runs from
+          # anywhere in a line.
           require_num() {
             case "$1" in
-              ''|*[!0-9]*) echo "non-numeric ${2}: '${1}'" >&2; exit 1 ;;
+              ''|*[!0-9]*) echo "non-numeric ${2}" >&2; exit 1 ;;
             esac
           }
           # Retry 5xx, 429 and network failures, as withRetry does for the
@@ -216,7 +219,9 @@ jobs:
               case "$action" in
                 synchronize|reopened|ready_for_review) ;;
                 *)
-                  echo "pull_request action '${action}' does not unmark, skipping"
+                  # Never print the action: it is fork-controlled, and the runner
+                  # runs workflow commands from any line a step prints.
+                  echo "pull_request action does not unmark, skipping"
                   echo "skip=true" >> "$GITHUB_OUTPUT"
                   exit 0
                   ;;

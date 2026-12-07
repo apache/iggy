@@ -19,6 +19,7 @@ test_logs/
 /**/obj
 /**/bin
 !/foreign/python/src/bin
+!/core/simulator/src/bin
 *.iml
 foreign/cpp/build
 /foreign/csharp/TestResults/

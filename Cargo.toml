@@ -174,11 +174,11 @@ humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
 hyper = "1.12.0"
 hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iggy = { path = "core/sdk", version = "0.12.1-edge.2" }
-iggy-cli = { path = "core/cli", version = "0.15.1-edge.2" }
+iggy = { path = "core/sdk", version = "0.12.1-edge.3" }
+iggy-cli = { path = "core/cli", version = "0.15.1-edge.3" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
-iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.2" }
-iggy_common = { path = "core/common", version = "0.12.1-edge.2" }
+iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.3" }
+iggy_common = { path = "core/common", version = "0.12.1-edge.3" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
 indexmap = "2.14.2"
@@ -204,7 +204,7 @@ mime_guess = "2.0"
 mockall = "0.15.0"
 nix = { version = "0.32.0", features = ["feature", "fs", "resource", "sched"] }
 nonzero_lit = "0.1.2"
-notify = "8.2.1"
+notify = "9.0.0"
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", features = ["log"] }
 opentelemetry-otlp = { version = "0.33.1", features = [
@@ -245,7 +245,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 reqwest-middleware = { version = "0.5.2", features = ["json", "query"] }
 reqwest-retry = "0.9.1"
 reqwest-tracing = "0.7.1"
-resvg = "0.45.1"
+resvg = "0.50.0"
 ring = "0.17.14"
 rmcp = "3.10.0"
 rmp = "0.8.15"
@@ -318,7 +318,7 @@ web-sys = { version = "0.3", features = [
     "DomRect",
 ] }
 webpki-roots = "1.0.11"
-whichever = { version = "0.8.0", default-features = false }
+whichever = { version = "0.9.1", default-features = false }
 windows-native-keyring-store = "1.1.0"
 wiremock = "0.6"
 x509-parser = "0.18.1"

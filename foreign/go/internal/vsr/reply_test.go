@@ -168,7 +168,7 @@ func TestDecodeReplyFor_RejectsAFrameAboveTheTransportLimit(t *testing.T) {
 }
 
 func TestDecodeReplyFor_RejectsAnUndeclaredReplyOperation(t *testing.T) {
-	for _, operation := range []Operation{4, 63, 129, 133, 142, 152, 163, 255} {
+	for _, operation := range []Operation{4, 63, 129, 133, 142, 153, 163, 255} {
 		request, reply := exchange(OperationNonReplicated, 0, 0)
 		reply[replyOffsetOperation] = byte(operation)
 
@@ -417,9 +417,10 @@ func TestDecodeReplyFor_ResolvedUpdate(t *testing.T) {
 }
 
 func TestReplyOperationMatchesOnlyCanonicalDirectedRewrites(t *testing.T) {
-	for _, pair := range [][2]Operation{{OperationCreateTopic, OperationCreateTopicWithAssignments}, {OperationCreatePartitions, OperationCreatePartitionsWithAssignments}, {OperationDeleteSegments, OperationTruncatePartition}} {
+	for _, pair := range [][2]Operation{{OperationCreateTopic, OperationCreateTopicWithAssignments}, {OperationCreatePartitions, OperationCreatePartitionsWithAssignments}, {OperationDeleteSegments, OperationTruncatePartition}, {OperationManageCluster, OperationManageClusterResolved}} {
 		require.True(t, ReplyOperationMatches(pair[0], pair[1]))
 		require.False(t, ReplyOperationMatches(pair[1], pair[0]))
 	}
 	require.False(t, ReplyOperationMatches(OperationCreateTopic, OperationCreatePartitionsWithAssignments))
+	require.False(t, ReplyOperationMatches(OperationManageCluster, OperationBindClusterNode))
 }

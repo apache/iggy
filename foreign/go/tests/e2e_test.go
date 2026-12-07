@@ -434,6 +434,12 @@ func TestE2E_LogoutEndsTheSession(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestE2E_CloseOfASignedInClientReturnsNoError(t *testing.T) {
+	connected := connect(t)
+
+	require.NoError(t, connected.Close())
+}
+
 func TestE2E_TLSRoundTrip(t *testing.T) {
 	if !tlsEnabled() {
 		t.Skip("set IGGY_TCP_TLS_ENABLED=true to run the TLS cases")

@@ -112,24 +112,15 @@ TCP, QUIC, and WebSocket support `ResolveOperation` and `AbandonOperation`.
 HTTP reports `feature_unavailable` for `ResolveOperation`, and its
 `AbandonOperation` releases only the poll operations of `fetch_progress_uncertain`.
 
-The blocking wrapper populates `IggyException::Code()` and `Kind()` for Rust SDK
-errors from these methods:
+The blocking wrapper populates `IggyException::Code()` and `Kind()` for a Rust SDK
+error from every method that sends a request, from `PendingPoll::Wait`, and from
+the calls of `PartitionReader` and `IggyConsumer`.
 
-- `Login`, `Logout`, `ResolveOperation`, and `AbandonOperation`.
-- `CreateUser`, `UpdateUser`, and `DeleteUser`.
-- `DeletePersonalAccessToken`.
-- `CreateStream`, `UpdateStream`, and `DeleteStream`.
-- `CreateTopic`, `UpdateTopic`, and `DeleteTopic`.
-- `CreatePartitions`, `DeletePartitions`, and `DeleteSegments`.
-- `CreateConsumerGroup`, `DeleteConsumerGroup`, `JoinConsumerGroup`, and `LeaveConsumerGroup`.
-- `StoreConsumerOffset`, `StoreConsumerPosition`, `DeleteConsumerOffset`, and `DeleteConsumerPosition`.
-- `PollMessages`, `PendingPoll::Wait`, `Reader`, and the calls of `PartitionReader`.
-- `GetMetadataChanges`.
-- `GetStreamsPage`, `GetTopicsPage`, `GetPartitionsPage`, `GetConsumerGroupsPage`, and `GetUsersPage`.
+An empty payload is valid. A poll reply that does not decode reports code 4021 (`cannot_read_message_payload`) instead of 4025, and no call reports 4024 or 4025.
 
-Other methods, including `Connect`, `Disconnect`, and `Shutdown`, report errors through the exception message only. C++ and bridge-local argument errors also leave `Code()` and `OperationId()` empty and `Kind()` empty, including for the methods listed above. `GetMetadataChanges` and the page methods are the exception: they report every invalid query as `invalid_command`, including one the bridge refuses.
+C++ and bridge-local argument errors leave `Code()` and `OperationId()` empty and `Kind()` empty. `GetMetadataChanges` and the page methods are the exception: they report every invalid query as `invalid_command`, including one the bridge refuses.
 
-Direct generated-bridge callers pass a local `iggy::ffi::ErrorInfo` as the last argument to login/logout, mutations, polls, raw commands, recovery calls, and the metadata change functions. The page functions take it as the last argument too.
+Direct generated-bridge callers pass a local `iggy::ffi::ErrorInfo` as the last argument to each call of `Client` that sends a request, and to the metadata change functions. `start_poll_messages` takes none, because its poll reports its error through `PendingPoll::wait`.
 It is reset at entry and populated only when the Rust SDK returns an `IggyError`. Bridge-local argument errors leave it empty, except in the metadata change functions, which record invalid input as `invalid_command`. The page functions record an invalid query as `invalid_command` too.
 
 `send_binary_request_to_replica(code, payload, replica_id, error_info)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns.
@@ -142,6 +133,12 @@ The `IggyException(const std::string &, const ffi::ErrorInfo &)` constructor is 
 
 Concurrent calls on one client are safe. Moving, assigning, or destroying the
 client while any call is in progress is undefined behavior.
+
+`IggyBlockingClient::GetConnectionInfo` returns the transport of the client and the address of the metadata primary that it knows, without a request.
+Over TCP, QUIC and WebSocket the address is the endpoint of the metadata primary as soon as a cluster roster names it, also before the client has an open link to that node.
+So a client of a follower reports the primary once it read the roster, whether or not it reaches the primary.
+Before the client knows the primary, the address is the endpoint of the first link that answered `Connect`, and without one the configured address.
+Over HTTP it is the URL of the API.
 
 `IggyBlockingClient::PollMessages` reads one batch of one partition for a `PollingStrategy` and `PollOptions`, and its overload that takes a `Continuation` reads on after a batch. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
 
@@ -178,6 +175,7 @@ reader.Close();
 A consumer group reader joins its group in `Reader` and leaves it in `Close`. A group create or join with an unknown outcome throws its error, and the next `Reader` or `GroupConsumer` joins again. A join that landed keeps its member in the group until the session ends.
 
 `IggyBlockingClient::StandaloneConsumer` and `GroupConsumer` build an `IggyConsumer`, which hands over one `ReceivedMessage` at a time through a reader, with the commit policy of the `PollOptions` of its `ConsumerOptions`. A standalone consumer reads the partitions of its options. A group consumer creates its group when it is missing, joins it, and leaves it in `Close`.
+With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists, and nothing is created. A group that the lookup before the join does not find fails with `consumer_group_name_not_found` (5003). A group that is deleted between that lookup and the join fails with `consumer_group_id_not_found` (5000). Over HTTP, which cannot join a group, a group consumer fails with `feature_unavailable` (5) whatever the option says.
 
 `IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
 
@@ -230,7 +228,11 @@ Each transport reads pages through the Rust SDK, and the Rust integration tests 
 
 `GetStreams()`, `GetTopics()`, `GetConsumerGroups()` and `GetUsers()` return the whole list. Over TCP, QUIC and WebSocket, they read pages of 1000 in id order, so the result is not one consistent read. If the server answers a page with the cursor it was sent, they throw, because such a walk never ends. Over HTTP, the server builds the list from its pages and sends one reply.
 
-Over TCP, QUIC and WebSocket, the `GetTopic()` reply of a topic with very many partitions can be too large. The server then sends the error `reply_too_large` (97) in place of the reply. `GetTopic()` reports it through the exception message only. `GetPartitionsPage()` reads those partitions in smaller replies.
+`GetStream()`, `GetTopic()` and `GetConsumerGroup()` return `std::nullopt` for a resource that does not exist, as the Rust SDK returns `None`. `GetTopic()` also returns `std::nullopt` when the stream does not exist, but `GetConsumerGroup()` throws when the stream or the topic does not exist. Over HTTP, it returns `std::nullopt` in these cases too, because the server answers a missing stream, topic or group with the same status, 404.
+
+The generated bridge returns an empty vector in place of `std::nullopt`, because cxx has no `Option`.
+
+Over TCP, QUIC and WebSocket, the `GetTopic()` reply of a topic with very many partitions can be too large. The server then sends the error `reply_too_large` (97) in place of the reply. `GetTopic()` throws it with that code. `GetPartitionsPage()` reads those partitions in smaller replies.
 
 ## Metadata changes
 

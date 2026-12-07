@@ -19,6 +19,7 @@
 
 pub mod applied_frontier;
 pub mod change_log;
+pub mod cluster_evidence;
 pub mod impls;
 pub mod permissioner;
 pub mod stm;
