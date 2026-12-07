@@ -87,7 +87,7 @@ mod replication;
 mod seeding;
 
 pub(crate) use handlers::{
-    FixedTopic, PatchError, create_topic, patched_options, public_reply_options,
+    FixedTopic, PatchError, add_partitions, create_topic, patched_options, public_reply_options,
 };
 
 /// Partition changes the feed in `StreamsInner` keeps. A reader that falls

@@ -160,15 +160,20 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// departing voter that still answers heartbeats but cannot accept handoff. An
 /// earlier build cannot decode these operations, read the snapshot or accept
 /// the recovery kinds, and it rejects such a vote. Revision 9 adds the
-/// `geo_link` mode of a geo topic: the adoption of a shadow topic carries mode
-/// code 2, the metadata snapshot and the options of a topic name `geo_link`,
-/// and a `geo_link` topic and its shadow store `tiered_storage` and persisted
-/// durability as derived options. A `SendMessages` prepare of a linked shadow
-/// partition carries a node-internal batch flag: its batch keeps the offsets
-/// and timestamps of the cluster it was pulled from. An earlier build cannot
-/// decode the mode, refuses the flag, and stamps such a batch with offsets of
-/// its own.
-pub const REPLICA_WIRE_REVISION: u32 = 9;
+/// `ShadowTopic` kind that adds partitions to a shadow topic, lets a geo
+/// topic take new partitions under its policy `grow_only`, and gives the
+/// partitions added to a geo or shadow topic the topic's created revision.
+/// An earlier build cannot decode the new kind, refuses the growth of a geo
+/// topic and stamps those partitions with another revision. Revision 10 adds
+/// the `geo_link` mode of a geo topic: the adoption of a shadow topic carries
+/// mode code 2, the metadata snapshot and the options of a topic name
+/// `geo_link`, and a `geo_link` topic and its shadow store `tiered_storage`
+/// and persisted durability as derived options. A `SendMessages` prepare of a
+/// linked shadow partition carries a node-internal batch flag: its batch keeps
+/// the offsets and timestamps of the cluster it was pulled from. An earlier
+/// build cannot decode the mode, refuses the flag, and stamps such a batch
+/// with offsets of its own.
+pub const REPLICA_WIRE_REVISION: u32 = 10;
 
 /// Oldest protocol version this build accepts at login.
 ///

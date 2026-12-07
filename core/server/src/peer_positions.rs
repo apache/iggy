@@ -472,6 +472,33 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    for (owner, partitions) in by_shard(objects, logs, partition_shards)
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(owner) = u16::try_from(owner) else {
+            continue;
+        };
+        shard.send_peer_positions(
+            owner,
+            PeerPositions {
+                origin: origin.to_owned(),
+                partitions,
+                linked: false,
+            },
+        );
+    }
+}
+
+/// The positions in `objects` of each partition of `logs`, by the shard that
+/// owns the partition. A position of a partition that `logs` lacks is left
+/// out: the pass keeps every object it read and hands it out again on each
+/// pass, so the position reaches the partition once it exists here.
+fn by_shard(
+    objects: &Objects,
+    logs: &[LocalLog],
+    partition_shards: PartitionShards,
+) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
     let merged = merged(objects);
     let mut by_shard: Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> =
         vec![Vec::new(); usize::from(partition_shards.shard_count())];
@@ -489,19 +516,7 @@ fn hand_out<B, MJ, S, SB>(
             }
         }
     }
-    for (owner, partitions) in by_shard.into_iter().enumerate() {
-        let Ok(owner) = u16::try_from(owner) else {
-            continue;
-        };
-        shard.send_peer_positions(
-            owner,
-            PeerPositions {
-                origin: origin.to_owned(),
-                partitions,
-                linked: false,
-            },
-        );
-    }
+    by_shard
 }
 
 /// Whether this node leads a partition of a geo or shadow topic, as the
@@ -761,6 +776,56 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The local log of the topic of [`led_object`] with the partitions
+    /// `0..count`.
+    fn local_log(count: u32) -> shard::geo_positions::LocalLog {
+        shard::geo_positions::LocalLog {
+            log: led_object(0, &[]).key.log,
+            stream_id: 4,
+            topic_id: 5,
+            partitions: (0..count)
+                .map(|partition_id| {
+                    (
+                        partition_id,
+                        IggyNamespace::new(4, 5, partition_id as usize),
+                        9,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn handed_partitions(objects: &Objects, count: u32) -> Vec<u32> {
+        let mut handed: Vec<u32> =
+            by_shard(objects, &[local_log(count)], PartitionShards::new(1, false))
+                .into_iter()
+                .flatten()
+                .map(|(namespace, _, _)| u32::try_from(namespace.partition_id()).unwrap())
+                .collect();
+        handed.sort_unstable();
+        handed
+    }
+
+    #[test]
+    fn given_positions_of_partitions_this_cluster_lacks_when_handing_out_should_hand_them_once_the_partitions_exist()
+     {
+        let objects = Objects::from([(
+            "a".to_owned(),
+            (
+                "1".to_owned(),
+                led_object(0, &[(0, 10, 0), (1, 20, 0), (2, 30, 0), (3, 40, 0)]),
+            ),
+        )]);
+
+        assert_eq!(handed_partitions(&objects, 2), vec![0, 1]);
+        assert_eq!(
+            objects["a"].1.partitions.len(),
+            4,
+            "the object keeps the positions of the partitions not handed out"
+        );
+        assert_eq!(handed_partitions(&objects, 4), vec![0, 1, 2, 3]);
     }
 
     #[test]

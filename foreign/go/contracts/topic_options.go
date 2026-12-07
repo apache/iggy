@@ -301,8 +301,8 @@ const (
 // TopicTypeOption fixes the type at create. A geo topic needs an object store
 // on every node of the cluster: while one is not ready, the server refuses
 // TopicTypeGeo with FeatureUnavailable. A geo topic refuses an encrypted
-// stream, and keeps its name, options and partition count. Its mode fixes
-// tiered storage, see GeoModeOption.
+// stream, keeps its name and options, and can add partitions but never delete
+// one. Its mode fixes tiered storage, see GeoModeOption.
 func TopicTypeOption(value TopicType) HeaderEntry {
 	return stringOption(TopicOptionTopicType, string(value))
 }

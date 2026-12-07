@@ -268,9 +268,14 @@ impl GcsStore {
             self.bucket_segment,
             encode(key)
         );
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => url.push_str("&ifGenerationMatch=0"),
+            // The etag of an object of this provider is its generation.
+            PutMode::IfMatch(etag) => {
+                url.push_str("&ifGenerationMatch=");
+                url.push_str(&encode(etag));
+            }
         }
         let metadata = UploadMetadata {
             name: key,
@@ -539,6 +544,10 @@ impl GcsStore {
         match mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => url.push_str("?ifGenerationMatch=0"),
+            PutMode::IfMatch(etag) => {
+                url.push_str("?ifGenerationMatch=");
+                url.push_str(&encode(etag));
+            }
         }
         let body = compose_request(sources, metadata, crc32c);
         let headers = [("content-type", "application/json".to_owned())];
@@ -1521,6 +1530,23 @@ mod tests {
         assert_eq!(
             store.list_url("", None, 1000, None),
             "https://storage.googleapis.com/storage/v1/b/segments/o?maxResults=1000"
+        );
+    }
+
+    #[test]
+    fn given_an_etag_when_building_the_upload_should_ask_for_that_generation() {
+        let store = GcsStore::new(config(DEFAULT_ENDPOINT)).unwrap();
+        let options = PutOptions {
+            mode: PutMode::IfMatch("1700000000000042".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let replace = store.upload("iggy/a", &options);
+
+        assert_eq!(
+            replace.url,
+            "https://storage.googleapis.com/upload/storage/v1/b/segments/o\
+             ?uploadType=multipart&name=iggy%2Fa&ifGenerationMatch=1700000000000042"
         );
     }
 

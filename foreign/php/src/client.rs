@@ -412,12 +412,12 @@ impl IggyClient {
     /// also become readable in the other datacenters through the object store. A geo topic needs
     /// an object store on every node of the cluster: while one is not ready, the server refuses
     /// `geo` with `Feature is unavailable`. A geo topic refuses an encrypted stream, and tiered
-    /// storage outside the `geo_link` mode, and keeps its name, its partition count and every
-    /// option but the durations and the read cache settings below. `geo_mode` says how a geo
-    /// topic writes its messages, `geo`, `geo_tiered` or `geo_link`, and null resolves to `geo`
-    /// there. `geo_link` needs a `[geo] origin` on the cluster, and fixes `tiered_storage` to
-    /// true and both durabilities to `persisted`. The server refuses `geo_tiered` with
-    /// `Feature is unavailable` for now, and any mode on a normal topic.
+    /// storage outside the `geo_link` mode, keeps its name and every option but the durations
+    /// and the read cache settings below, and can add partitions but never delete one.
+    /// `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
+    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
+    /// fixes `tiered_storage` to true and both durabilities to `persisted`. The server refuses
+    /// `geo_tiered` with `Feature is unavailable` for now, and any mode on a normal topic.
     ///
     /// The six durations after `geo_mode` override, for a geo topic, the server settings of the
     /// same name on each node: `[tiered_storage] fresh_upload_interval` (at most 10 s) and the
@@ -1553,7 +1553,12 @@ fn topic_create_options(
         .as_deref()
         .map(PartitionResizePolicy::from_str)
         .transpose()
-        .map_err(|_| to_php_exception("'partition_resize_policy' must be 'mutable' or 'fixed'"))?;
+        .map_err(|_| {
+            to_php_exception(
+                "'partition_resize_policy' must be 'mutable', 'fixed' or 'grow_only', the policy \
+                 of every geo topic",
+            )
+        })?;
     let topic_type = topic_type
         .as_deref()
         .map(TopicType::from_str)

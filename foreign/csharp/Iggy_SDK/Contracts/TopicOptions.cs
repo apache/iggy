@@ -148,8 +148,8 @@ public sealed class TopicOptions
     ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. The <see cref="GeoMode" />
     ///     of a geo topic fixes its tiered storage: on with <see cref="Enums.GeoMode.GeoLink" />, off with the
     ///     other modes. The server refuses a <see cref="TieredStorage" /> that says otherwise with error code
-    ///     4042, <c>invalid_option_value</c>. A geo topic also refuses an encrypted stream, and keeps its name,
-    ///     options and partition count.
+    ///     4042, <c>invalid_option_value</c>. A geo topic also refuses an encrypted stream, keeps its name and
+    ///     options, and can add partitions but never delete one.
     /// </remarks>
     public TopicType? TopicType { get; init; }
 

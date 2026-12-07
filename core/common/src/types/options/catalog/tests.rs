@@ -324,18 +324,18 @@ fn derived_entry(value: &str) -> Option<OptionValue> {
 }
 
 #[test]
-fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_fixed_partitions() {
+fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_only_partitions() {
     let mode = HeaderKey::from(OptionKey::GeoMode);
     let policy = HeaderKey::from(OptionKey::PartitionResizePolicy);
 
     let geo = derived_for(&[(OptionKey::TopicType, "geo")]);
     assert_eq!(geo.get(&mode).cloned(), derived_entry("geo"));
-    assert_eq!(geo.get(&policy).cloned(), derived_entry("fixed"));
+    assert_eq!(geo.get(&policy).cloned(), derived_entry("grow_only"));
     assert!(!geo.contains_key(&HeaderKey::from(OptionKey::TopicType)));
     let named = derived_for(&[
         (OptionKey::TopicType, "geo"),
         (OptionKey::GeoMode, "geo_tiered"),
-        (OptionKey::PartitionResizePolicy, "fixed"),
+        (OptionKey::PartitionResizePolicy, "grow_only"),
     ]);
     assert!(!named.contains_key(&mode));
     assert!(!named.contains_key(&policy));
@@ -532,6 +532,13 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
         if let Some(geo_mode) = shadow {
             // A read of a shadow topic reports what is stored.
             project_shadow_topic(&mut options, geo_mode).unwrap();
+            assert_eq!(
+                options
+                    .get(&HeaderKey::from(OptionKey::PartitionResizePolicy))
+                    .cloned(),
+                derived_entry("grow_only"),
+                "{case} reports the policy of a geo topic"
+            );
         }
         for key in Durability::KEYS {
             let key = HeaderKey::from(key);

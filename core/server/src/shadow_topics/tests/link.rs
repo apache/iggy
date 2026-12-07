@@ -92,6 +92,7 @@ fn proposal(
         now,
         GRACE,
         Adoptions::Propose,
+        &Growths::default(),
     )
     .proposal
 }
@@ -307,6 +308,7 @@ fn given_a_link_that_reaches_another_cluster_than_metadata_records_should_change
         NOW + 10 * GRACE,
         GRACE,
         Adoptions::Propose,
+        &Growths::default(),
     );
 
     assert_eq!(plan.proposal, None);

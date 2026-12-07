@@ -296,7 +296,7 @@ fn given_a_topic_type_when_preparing_create_topic_should_admit_geo_only_in_a_rea
 }
 
 #[test]
-fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_fixed_partitions_and_both_critical_keys()
+fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_grow_only_partitions_and_both_critical_keys()
  {
     let plane = metadata_plane();
     plane.observe_tiered_storage_readiness(true);
@@ -329,7 +329,7 @@ fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_fixed_
         derived[&HeaderKey::from(OptionKey::PartitionResizePolicy)]
             .value
             .as_bytes(),
-        b"fixed"
+        b"grow_only"
     );
     let mut stored = derived;
     stored.extend(explicit);
@@ -338,7 +338,7 @@ fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_fixed_
     assert_eq!(resolved.geo_mode, Some(GeoMode::Geo));
     assert_eq!(
         resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     assert!(resolved.runtime.places_batches);
 }
@@ -441,7 +441,7 @@ fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_s
     assert!(resolved.tiered_storage);
     assert_eq!(
         resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     let runtime = resolved.runtime;
     assert!(runtime.tiered_storage && runtime.geo_topic && runtime.geo_link_origin);

@@ -557,8 +557,13 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
         explicit_options(&[
             (OptionKey::TopicType, "geo"),
             (OptionKey::TieredStorage, "false"),
+            (OptionKey::PartitionResizePolicy, "grow_only"),
+        ]),
+        explicit_options(&[
+            (OptionKey::TopicType, "normal"),
             (OptionKey::PartitionResizePolicy, "fixed"),
         ]),
+        explicit_options(&[(OptionKey::PartitionResizePolicy, "mutable")]),
         explicit_options(&[
             (OptionKey::TopicType, "geo"),
             (OptionKey::GeoMode, "geo_link"),
@@ -567,7 +572,7 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
             (OptionKey::TopicType, "geo"),
             (OptionKey::GeoMode, "geo_link"),
             (OptionKey::TieredStorage, "true"),
-            (OptionKey::PartitionResizePolicy, "fixed"),
+            (OptionKey::PartitionResizePolicy, "grow_only"),
         ]),
     ] {
         assert_eq!(validate_geo_topic(&admitted), Ok(()));
@@ -583,6 +588,17 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
                 (OptionKey::GeoMode, "geo_tiered"),
             ]),
             topic_option_keys::GEO_MODE,
+        ),
+        (
+            explicit_options(&[(OptionKey::PartitionResizePolicy, "grow_only")]),
+            topic_option_keys::PARTITION_RESIZE_POLICY,
+        ),
+        (
+            explicit_options(&[
+                (OptionKey::TopicType, "normal"),
+                (OptionKey::PartitionResizePolicy, "grow_only"),
+            ]),
+            topic_option_keys::PARTITION_RESIZE_POLICY,
         ),
         (
             explicit_options(&[
@@ -621,8 +637,23 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
         (
             explicit_options(&[
                 (OptionKey::TopicType, "geo"),
+                (OptionKey::PartitionResizePolicy, "fixed"),
+            ]),
+            topic_option_keys::PARTITION_RESIZE_POLICY,
+        ),
+        (
+            explicit_options(&[
+                (OptionKey::TopicType, "geo"),
                 (OptionKey::GeoMode, "geo_link"),
                 (OptionKey::PartitionResizePolicy, "mutable"),
+            ]),
+            topic_option_keys::PARTITION_RESIZE_POLICY,
+        ),
+        (
+            explicit_options(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_link"),
+                (OptionKey::PartitionResizePolicy, "fixed"),
             ]),
             topic_option_keys::PARTITION_RESIZE_POLICY,
         ),
@@ -754,7 +785,7 @@ fn given_stored_type_and_mode_when_resolving_should_give_a_mode_only_to_a_geo_to
 }
 
 #[test]
-fn given_stored_type_and_mode_when_resolving_should_fix_partitions_and_place_batches_of_a_geo_topic()
+fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_place_batches_of_a_geo_topic()
  {
     let stored = |entries: &[(OptionKey, &str)]| -> TopicResolvedOptions {
         TopicResolvedOptions::from(&explicit_options(entries))
@@ -770,7 +801,7 @@ fn given_stored_type_and_mode_when_resolving_should_fix_partitions_and_place_bat
         (OptionKey::TopicType, "geo"),
         (OptionKey::PartitionResizePolicy, "mutable"),
     ]);
-    assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::Fixed);
+    assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::GrowOnly);
     assert!(geo.runtime.places_batches);
     assert!(!geo.runtime.tiered_storage);
     let geo_tiered = stored(&[
@@ -779,7 +810,7 @@ fn given_stored_type_and_mode_when_resolving_should_fix_partitions_and_place_bat
     ]);
     assert_eq!(
         geo_tiered.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     assert!(!geo_tiered.runtime.places_batches);
 }
@@ -805,7 +836,7 @@ fn given_a_stored_geo_link_topic_when_resolving_should_keep_a_tiered_local_log()
         assert_eq!(geo_link.geo_mode, Some(GeoMode::GeoLink));
         assert_eq!(
             geo_link.partition_resize_policy,
-            PartitionResizePolicy::Fixed
+            PartitionResizePolicy::GrowOnly
         );
         assert!(geo_link.tiered_storage);
         let runtime = geo_link.runtime;
@@ -856,7 +887,7 @@ fn given_a_geo_link_create_when_deriving_defaults_should_store_what_the_mode_fix
     );
     assert_eq!(
         resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     assert_eq!(
         TopicCreateOptions::from_resource_options(&stored).tiered_storage,

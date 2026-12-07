@@ -410,23 +410,24 @@ pub fn admit_tiered_storage(
 
 /// Refuse a create that gives a topic a setting its type cannot have.
 ///
-/// Only a geo topic has a mode and the durations of [`GeoTopicDurations`]. A
-/// geo topic in the `geo` or `geo_tiered` mode moves its messages to the
-/// object store on its own write path, so it cannot also tier its local
-/// segments. One in the `geo_link` mode is a local log that always tiers, so
-/// it cannot turn `tiered_storage` off. A geo topic keeps the partition count
-/// it was created with.
+/// Only a geo topic has a mode, the durations of [`GeoTopicDurations`] and the
+/// `grow_only` resize policy. A geo topic in the `geo` or `geo_tiered` mode
+/// moves its messages to the object store on its own write path, so it cannot
+/// also tier its local segments. One in the `geo_link` mode is a local log
+/// that always tiers, so it cannot turn `tiered_storage` off. The partitions
+/// of a geo topic in any mode can be added and never deleted.
 ///
 /// `explicit` holds the keys the request sets. The rules read the request
 /// alone, so the edge and the metadata primary give the same verdict.
 ///
 /// # Errors
 ///
-/// `InvalidOptionValue` naming `geo_mode`, or the first duration it sets,
-/// when `explicit` sets one and does not make the topic geo. For a geo topic,
-/// `InvalidOptionValue` naming `tiered_storage` when `explicit` sets it
-/// against what the mode fixes, and naming `partition_resize_policy` when
-/// `explicit` sets a policy other than `fixed`.
+/// `InvalidOptionValue` naming `geo_mode`, the first duration it sets, or
+/// `partition_resize_policy` when it asks for `grow_only`, when `explicit`
+/// does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
+/// `tiered_storage` when `explicit` sets it against what the mode fixes, and
+/// naming `partition_resize_policy` when `explicit` sets a policy other than
+/// `grow_only`.
 pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
     let parsed = TopicCreateOptions::from_resource_options(explicit);
     let refused = if !parsed.is_geo() {
@@ -434,6 +435,10 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
             .geo_mode
             .map(|_| topic_option_keys::GEO_MODE)
             .or_else(|| parsed.geo_durations.keys().next().map(<&str>::from))
+            .or_else(|| {
+                (parsed.partition_resize_policy == Some(PartitionResizePolicy::GrowOnly))
+                    .then_some(topic_option_keys::PARTITION_RESIZE_POLICY)
+            })
     } else if parsed
         .tiered_storage
         .is_some_and(|tiered| tiered != parsed.fixes_tiered_storage())
@@ -441,7 +446,7 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
         Some(topic_option_keys::TIERED_STORAGE)
     } else if parsed
         .partition_resize_policy
-        .is_some_and(|policy| policy != PartitionResizePolicy::Fixed)
+        .is_some_and(|policy| policy != PartitionResizePolicy::GrowOnly)
     {
         Some(topic_option_keys::PARTITION_RESIZE_POLICY)
     } else {
@@ -1382,11 +1387,11 @@ impl From<&ResourceOptions> for TopicResolvedOptions {
             compression_algorithm: parsed.compression_algorithm.unwrap_or_default(),
             message_expiry,
             max_topic_size,
-            // Admission stores `fixed` on every geo topic. Any other stored
+            // Admission stores `grow_only` on every geo topic. Any other stored
             // policy is ignored rather than trusted, as a stored mode is on a
             // normal topic.
             partition_resize_policy: match topic_type {
-                TopicType::Geo => PartitionResizePolicy::Fixed,
+                TopicType::Geo => PartitionResizePolicy::GrowOnly,
                 TopicType::Normal => parsed.partition_resize_policy.unwrap_or_default(),
             },
             // Admission stores `true` on every `geo_link` topic. Any other
@@ -1672,7 +1677,7 @@ pub struct TopicCreateOptions {
     /// geo topic in the `geo` mode has no choice here either.
     pub consumer_offset_durability: Durability,
     /// Immutable after creation. `None` resolves to
-    /// [`PartitionResizePolicy::Mutable`], or to `Fixed` on a geo topic.
+    /// [`PartitionResizePolicy::Mutable`], or to `GrowOnly` on a geo topic.
     pub partition_resize_policy: Option<PartitionResizePolicy>,
     /// Per-topic message-count flush threshold. `None` resolves to 1024.
     /// `0` is rejected.

@@ -103,7 +103,7 @@ async fn given_a_geo_link_topic_when_created_should_report_a_tiered_persisted_to
         assert!(!resolved.runtime.places_batches, "{transport}");
         assert_eq!(
             resolved.partition_resize_policy,
-            PartitionResizePolicy::Fixed,
+            PartitionResizePolicy::GrowOnly,
             "{transport}"
         );
         assert_eq!(

@@ -230,8 +230,8 @@ public final class TopicOptions {
          *
          * <p>A geo topic needs an object store on every node of the cluster: while one is not ready, the
          * server refuses {@link TopicType#GEO} with {@code FEATURE_UNAVAILABLE}. A geo topic refuses an
-         * encrypted stream and a {@code tiered_storage} other than what its mode fixes, and keeps its name,
-         * options and partition count.
+         * encrypted stream and a {@code tiered_storage} other than what its mode fixes, keeps its name and
+         * options, and can add partitions but never delete one.
          */
         public Builder topicType(TopicType type) {
             return set(TopicOptionKey.TOPIC_TYPE, HeaderValue.fromString(type.value()));

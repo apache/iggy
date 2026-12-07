@@ -111,10 +111,10 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
    * Whether the topic is normal or geo. The server default is normal. A geo
    * topic needs an object store on every node of the cluster: while one is
    * not ready, the server refuses `geo` with error 5, feature unavailable. A
-   * geo topic refuses an encrypted stream, and keeps its name, options and
-   * partition count. Its mode fixes `tieredStorage`: `true` in the `geo_link`
-   * mode and `false` in the others. The server refuses any other value with
-   * error 4042, invalid option value.
+   * geo topic refuses an encrypted stream, keeps its name and options, and can
+   * add partitions but never delete one. Its mode fixes `tieredStorage`:
+   * `true` in the `geo_link` mode and `false` in the others. The server
+   * refuses any other value with error 4042, invalid option value.
    */
   topicType?: TopicType,
   /**
