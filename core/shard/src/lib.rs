@@ -32,6 +32,7 @@ pub use fresh_writes::{
 };
 mod fresh_sweeps;
 pub mod geo_commits;
+pub mod geo_link_positions;
 pub mod geo_positions;
 pub use fresh_sweeps::{
     FRESH_SWEEP_INTERVAL, FinishedFreshDelete, FinishedFreshListing, FreshObjectsReport,

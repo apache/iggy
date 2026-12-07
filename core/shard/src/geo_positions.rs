@@ -46,6 +46,11 @@
 //!   position a peer published before it was bound here waits until the
 //!   position is bound to it.
 //!
+//! The logs of `geo_link` topics go through the same rounds, adoptions and
+//! wait, with the link as the carrier instead of the stores, see
+//! [`crate::geo_link_positions`]. Their partitions wait for the peers this
+//! node dials, the others for the peers whose store it reads.
+//!
 //! [`IggyPartition::geo_notes`]: partitions::IggyPartition::geo_notes
 //! [`IggyPartition::geo_adoptions`]: partitions::IggyPartition::geo_adoptions
 
@@ -57,13 +62,14 @@ use std::time::Duration;
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::future::join_all;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::{ConsumerKind, IggyError, IggyTimestamp};
+use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, is_link_group_name};
 use iggy_object_store::{
     GeoLog, GeoPosition, PositionHolder, PositionsKey, PositionsObject, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::change_log::ChangeLog;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use partitions::geo_positions::{
@@ -74,6 +80,9 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use crate::geo_commits::{RoundPacing, RoundStart, TopicPace};
+use crate::geo_link_positions::{
+    LinkLog, LinkPositions, holds_link_log, is_link_namespace, link_logs, without_link_holders,
+};
 use crate::peers::PeerStore;
 use crate::shards_table::ShardsTable;
 use crate::{
@@ -103,6 +112,12 @@ pub struct GeoPositionSettings {
     pub offset_upload_interval: Option<Duration>,
     /// How long group polls wait for the peers' positions after a start.
     pub resume_timeout: Duration,
+    /// The origins of the peers this node dials, whose positions of the
+    /// logs of `geo_link` topics it reads over the link.
+    pub link_peers: Vec<String>,
+    /// What the node serves of the positions of the logs of `geo_link`
+    /// topics, one for every shard of the node.
+    pub link_positions: LinkPositions,
 }
 
 /// A log that a topic of this cluster holds: one of its own geo topics, or a
@@ -135,6 +150,9 @@ pub struct GeoPositionsReport {
     /// Whether the positions carry commits whose replies the shard holds
     /// until the store takes them.
     pub carries_held_commits: bool,
+    /// The partitions of the logs of `geo_link` topics that the shard
+    /// leads, whose positions go to [`LinkPositions`] instead of the store.
+    pub linked: Vec<PartitionPositions>,
 }
 
 /// What the store took of a round.
@@ -164,6 +182,15 @@ struct RoundSummary {
     logs: BTreeMap<GeoLog, LogRound>,
 }
 
+/// The positions of the partitions that a shard leads.
+#[derive(Debug, Default)]
+struct LedPositions {
+    /// Of the logs of `geo` topics, which the node's store takes.
+    stored: Vec<PartitionPositions>,
+    /// Of the logs of `geo_link` topics, which [`LinkPositions`] takes.
+    linked: Vec<PartitionPositions>,
+}
+
 /// The positions that a geo peer publishes, for the partitions of one shard.
 #[derive(Debug, Clone, Default)]
 pub struct PeerPositions {
@@ -171,6 +198,11 @@ pub struct PeerPositions {
     /// `(namespace, created revision, positions)` of each partition, the
     /// highest of the peer's nodes for each holder.
     pub partitions: Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>,
+    /// The positions came over the link, for the logs of `geo_link` topics.
+    /// They cover the partitions they list, with no positions for one the
+    /// peer holds none of. Otherwise they came from the peer's store, for
+    /// the logs of `geo` topics, and cover every partition of those.
+    pub linked: bool,
 }
 
 /// What a shard does with the positions of its partitions.
@@ -377,13 +409,14 @@ where
                 .resume_by
                 .set(now.saturating_add(micros(settings.resume_timeout)));
             let mut gate = state.gate.borrow_mut();
-            gate.over = settings.peers.is_empty();
+            gate.over = settings.peers.is_empty() && settings.link_peers.is_empty();
             self.metrics.set_positions_resume_waiting(!gate.over);
         }
         *state.settings.borrow_mut() = settings.map(Rc::new);
     }
 
-    pub(crate) fn geo_settings(&self) -> Option<Rc<GeoPositionSettings>> {
+    #[must_use]
+    pub fn geo_settings(&self) -> Option<Rc<GeoPositionSettings>> {
         self.geo_positions.settings.borrow().clone()
     }
 
@@ -471,12 +504,20 @@ where
             return false;
         }
         // No position of a retired peer comes again, so none is waited for.
-        let peer_stores = self.peer_stores();
         let weighed = gate.weighed.get(&namespace);
-        let weighed_all = settings.peers.iter().all(|peer| {
-            weighed.is_some_and(|weighed| weighed.contains(peer))
-                || peer_stores.get(peer).is_some_and(PeerStore::retired)
-        });
+        let weighed_by = |peer: &String| weighed.is_some_and(|weighed| weighed.contains(peer));
+        let weighed_all = if self.is_link_namespace(namespace) {
+            let retired = self.retired_origins();
+            settings
+                .link_peers
+                .iter()
+                .all(|peer| weighed_by(peer) || retired.contains(peer))
+        } else {
+            let peer_stores = self.peer_stores();
+            settings.peers.iter().all(|peer| {
+                weighed_by(peer) || peer_stores.get(peer).is_some_and(PeerStore::retired)
+            })
+        };
         if weighed_all && !self.geo_positions.in_flight.borrow().contains(&namespace) {
             gate.weighed.remove(&namespace);
             gate.resumed.insert(namespace);
@@ -532,7 +573,7 @@ where
                     .is_some();
                 (geo, unbound)
             })?;
-        if !geo {
+        if !geo && !self.is_link_namespace(namespace) {
             return None;
         }
         if self.geo_positions_resume_waiting(namespace) {
@@ -590,8 +631,43 @@ where
             .with_partition(&namespace, |partition| {
                 partition.places_batches() || partition.peer_log().is_some()
             })?;
-        (geo && self.geo_positions_resume_waiting(namespace))
+        ((geo || self.is_link_namespace(namespace)) && self.geo_positions_resume_waiting(namespace))
             .then_some(IggyError::TransientNotAccepted)
+    }
+
+    /// Whether the partition of `namespace` carries its positions over the
+    /// link, see [`holds_link_log`].
+    fn is_link_namespace(&self, namespace: IggyNamespace) -> bool
+    where
+        M: StreamsFrontend,
+    {
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| is_link_namespace(inner, namespace))
+    }
+
+    /// The origins this cluster retired.
+    fn retired_origins(&self) -> BTreeSet<String>
+    where
+        M: StreamsFrontend,
+    {
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| inner.retired_origins.keys().cloned().collect())
+    }
+
+    /// This cluster's `cluster_uid`: the id of its metadata change log,
+    /// `None` before the first metadata operation committed.
+    pub(crate) fn own_cluster_uid(&self) -> Option<u128> {
+        self.plane
+            .metadata()
+            .change_log()
+            .read(ChangeLog::log_id)
+            .flatten()
     }
 
     /// The holder of the local reader `id` of `kind` on the partition of
@@ -810,16 +886,17 @@ where
         &self,
         round: u64,
         scope: Option<&[(usize, usize)]>,
-        partitions: Vec<PartitionPositions>,
+        led: LedPositions,
     ) {
-        let carries_held_commits = self.cover_geo_commits(round, scope, &partitions);
+        let carries_held_commits = self.cover_geo_commits(round, scope, &led.stored);
         if let Some(sender) = self.senders.first() {
             let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsReported(
                 Box::new(GeoPositionsReport {
                     round,
                     shard: self.id,
-                    partitions,
+                    partitions: led.stored,
                     carries_held_commits,
+                    linked: led.linked,
                 }),
             )));
         }
@@ -832,30 +909,43 @@ where
         &self,
         settings: &GeoPositionSettings,
         scope: Option<&[(usize, usize)]>,
-    ) -> (Vec<PartitionPositions>, Vec<GeoProposal>)
+    ) -> (LedPositions, Vec<GeoProposal>)
     where
         M: RestorableMetadataStm,
     {
+        let own_cluster_uid = self.own_cluster_uid();
         let (logs, groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            let logs = local_logs(inner, &settings.origin);
+            let logs: Vec<(LocalLog, bool)> = local_logs(inner, &settings.origin)
+                .into_iter()
+                .map(|local| (local, false))
+                .chain(
+                    link_logs(inner, &settings.origin, own_cluster_uid)
+                        .into_iter()
+                        .map(|linked| (linked.local, true)),
+                )
+                .collect();
             let groups: BTreeMap<(usize, usize), Vec<LocalGroup>> = logs
                 .iter()
-                .filter_map(|local| {
+                .filter_map(|(local, linked)| {
                     let topic = inner
                         .items
                         .get(local.stream_id)?
                         .topics
                         .get(local.topic_id)?;
-                    Some(((local.stream_id, local.topic_id), topic_groups(topic)))
+                    let mut groups = topic_groups(topic);
+                    if *linked {
+                        groups.retain(|group| !is_link_group_name(&group.name));
+                    }
+                    Some(((local.stream_id, local.topic_id), groups))
                 })
                 .collect();
             (logs, groups)
         });
-        let mut led = Vec::new();
+        let mut led = LedPositions::default();
         let mut proposals = Vec::new();
         let partitions = self.plane.partitions();
         let in_flight = self.geo_positions.in_flight.borrow();
-        for local in &logs {
+        for (local, linked) in &logs {
             if scope.is_some_and(|topics| !topics.contains(&(local.stream_id, local.topic_id))) {
                 continue;
             }
@@ -881,7 +971,12 @@ where
                         proposals.push((*namespace, NOTE_GEO_POSITIONS, encode_notes(&notes)));
                     }
                 }
-                led.push(PartitionPositions {
+                let found = if *linked {
+                    &mut led.linked
+                } else {
+                    &mut led.stored
+                };
+                found.push(PartitionPositions {
                     log: local.log.clone(),
                     partition_id: *partition_id,
                     namespace: *namespace,
@@ -913,12 +1008,13 @@ where
             return;
         }
         let Some(groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            inner
-                .items
-                .get(namespace.stream_id())?
-                .topics
-                .get(namespace.topic_id())
-                .map(topic_groups)
+            let stream = inner.items.get(namespace.stream_id())?;
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let mut groups = topic_groups(topic);
+            if holds_link_log(stream, topic) {
+                groups.retain(|group| !is_link_group_name(&group.name));
+            }
+            Some(groups)
         }) else {
             return;
         };
@@ -944,7 +1040,9 @@ where
     /// Commit the positions of a geo peer that win over the partitions'
     /// own, on the partitions whose primary is here. Each of those weighed
     /// the peer's positions for the resume wait, including one the peer
-    /// published nothing for.
+    /// published nothing for. Positions that came over the link reach only
+    /// the partitions of the logs of `geo_link` topics that they cover, and
+    /// those from a store only the partitions of the logs of `geo` topics.
     #[allow(clippy::future_not_send)]
     pub(crate) async fn on_peer_positions_listed(&self, found: PeerPositions)
     where
@@ -957,28 +1055,20 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
+        let linked = found.linked;
         let handed: BTreeMap<IggyNamespace, (u64, BTreeMap<PositionHolder, GeoPosition>)> = found
             .partitions
             .into_iter()
             .map(|(namespace, created_revision, positions)| {
+                let positions = if linked {
+                    without_link_holders(positions)
+                } else {
+                    positions
+                };
                 (namespace, (created_revision, positions))
             })
             .collect();
-        let (logs, groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            let logs = local_logs(inner, &settings.origin);
-            let groups: BTreeMap<(usize, usize), Vec<LocalGroup>> = logs
-                .iter()
-                .filter_map(|local| {
-                    let topic = inner
-                        .items
-                        .get(local.stream_id)?
-                        .topics
-                        .get(local.topic_id)?;
-                    Some(((local.stream_id, local.topic_id), topic_groups(topic)))
-                })
-                .collect();
-            (logs, groups)
-        });
+        let (logs, groups) = self.adopting_logs(&settings, linked);
         let none = BTreeMap::new();
         let mut proposals = Vec::new();
         let mut weighed = Vec::new();
@@ -991,6 +1081,9 @@ where
                     .get(&(local.stream_id, local.topic_id))
                     .map_or(&[][..], Vec::as_slice);
                 for (_, namespace, created_revision) in &local.partitions {
+                    if linked && !handed.contains_key(namespace) {
+                        continue;
+                    }
                     let Some(partition) = partitions
                         .get_by_ns(namespace)
                         .filter(|partition| partition.created_revision() == *created_revision)
@@ -1040,6 +1133,47 @@ where
             .into_iter()
             .any(|namespace| self.geo_positions_resume_waiting(namespace));
         self.metrics.set_positions_resume_waiting(waiting);
+    }
+
+    /// The logs whose partitions take a peer's positions, the logs of
+    /// `geo_link` topics when they came over the link and the others when
+    /// they came from a store, with the local groups of each topic. The
+    /// groups of the link itself take none.
+    fn adopting_logs(
+        &self,
+        settings: &GeoPositionSettings,
+        linked: bool,
+    ) -> (Vec<LocalLog>, TopicGroups)
+    where
+        M: RestorableMetadataStm,
+    {
+        let own_cluster_uid = linked.then(|| self.own_cluster_uid()).flatten();
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            let logs: Vec<LocalLog> = if linked {
+                link_logs(inner, &settings.origin, own_cluster_uid)
+                    .into_iter()
+                    .map(|linked| linked.local)
+                    .collect()
+            } else {
+                local_logs(inner, &settings.origin)
+            };
+            let groups = logs
+                .iter()
+                .filter_map(|local| {
+                    let topic = inner
+                        .items
+                        .get(local.stream_id)?
+                        .topics
+                        .get(local.topic_id)?;
+                    let mut groups = topic_groups(topic);
+                    if linked {
+                        groups.retain(|group| !is_link_group_name(&group.name));
+                    }
+                    Some(((local.stream_id, local.topic_id), groups))
+                })
+                .collect();
+            (logs, groups)
+        })
     }
 
     /// Propose the commands of each partition, one partition at a time, and
@@ -1139,7 +1273,9 @@ where
             return;
         }
         let mut summary = RoundSummary::default();
+        let mut linked = Vec::new();
         for report in round.reports.iter_mut().filter_map(Option::take) {
+            linked.extend(report.linked);
             for partition in report.partitions {
                 summary
                     .logs
@@ -1154,9 +1290,10 @@ where
         let every_log = round.scope.is_none();
         let skipped = std::mem::take(&mut round.skipped);
         let replica = self.partition_consensus.self_replica_id;
-        let (held, skipped_logs) = self
-            .geo_settings()
-            .map_or_else(Default::default, |settings| {
+        let settings = self.geo_settings();
+        let own_cluster_uid = self.own_cluster_uid();
+        let (held, skipped_logs, held_links) =
+            settings.as_ref().map_or_else(Default::default, |settings| {
                 self.plane.metadata().mux_stm.streams().read(|inner| {
                     let mut held = BTreeSet::new();
                     let mut skipped_logs = BTreeSet::new();
@@ -1166,9 +1303,21 @@ where
                         }
                         held.insert(local.log);
                     }
-                    (held, skipped_logs)
+                    let held_links: BTreeSet<LinkLog> =
+                        link_logs(inner, &settings.origin, own_cluster_uid)
+                            .into_iter()
+                            .map(|linked| linked.link)
+                            .collect();
+                    (held, skipped_logs, held_links)
                 })
             });
+        // A round of every log reads every partition the node leads, so only
+        // its positions replace what a peer reads of this node.
+        if every_log && let Some(settings) = &settings {
+            settings
+                .link_positions
+                .record(link_round(linked, &held_links), &held_links);
+        }
         publisher.seen.extend(held.iter().cloned());
         let (mut puts, mut deletes) =
             store_plan(&publisher.stored, &publisher.seen, &summary, replica, &held);
@@ -1283,6 +1432,9 @@ where
     }
 }
 
+/// The local groups of each topic, by stream and topic id.
+type TopicGroups = BTreeMap<(usize, usize), Vec<LocalGroup>>;
+
 /// The commands of one partition: its namespace, their kind and payloads.
 type GeoProposal = (
     IggyNamespace,
@@ -1347,6 +1499,28 @@ fn store_plan(
         })
         .collect();
     (puts, deletes)
+}
+
+/// What a round found of the logs of `geo_link` topics, by log: `held`
+/// names the `cluster_uid` that writes each.
+fn link_round(
+    found: Vec<PartitionPositions>,
+    held: &BTreeSet<LinkLog>,
+) -> BTreeMap<LinkLog, LogPositions> {
+    let uids: BTreeMap<&GeoLog, &LinkLog> = held.iter().map(|link| (&link.log, link)).collect();
+    let mut round: BTreeMap<LinkLog, LogPositions> = held
+        .iter()
+        .map(|link| (link.clone(), LogPositions::new()))
+        .collect();
+    for partition in found {
+        let Some(link) = uids.get(&partition.log) else {
+            continue;
+        };
+        if let Some(positions) = round.get_mut(*link) {
+            positions.insert(partition.partition_id, partition.positions);
+        }
+    }
+    round
 }
 
 /// Whether `stored`, what the node's object of a log holds, holds what

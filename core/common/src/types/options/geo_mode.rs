@@ -106,6 +106,19 @@ impl GeoMode {
     }
 }
 
+/// The prefix of the names of the consumer groups that a link between two
+/// clusters keeps on the `geo_link` topics of the cluster it pulls from. Such
+/// a group holds that cluster's retention for the link, and is no consumer's
+/// position, so it never travels to another datacenter.
+pub const LINK_GROUP_PREFIX: &str = "__link_";
+
+/// Whether `name` is the name of a group that a link keeps, see
+/// [`LINK_GROUP_PREFIX`].
+#[must_use]
+pub fn is_link_group_name(name: &str) -> bool {
+    name.starts_with(LINK_GROUP_PREFIX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +157,15 @@ mod tests {
             assert_eq!(mode.places_batches(), places_batches, "{mode}");
             assert_eq!(mode.fixes_tiered_storage(), fixes_tiered_storage, "{mode}");
             assert_eq!(mode.is_link(), is_link, "{mode}");
+        }
+    }
+
+    #[test]
+    fn given_group_names_when_asked_whether_a_link_keeps_them_should_match_only_the_prefix() {
+        assert!(is_link_group_name("__link_dc-b"));
+        assert!(is_link_group_name(LINK_GROUP_PREFIX));
+        for name in ["billing", "_link_dc-b", "__linkdc-b", "x__link_dc-b", ""] {
+            assert!(!is_link_group_name(name), "{name}");
         }
     }
 

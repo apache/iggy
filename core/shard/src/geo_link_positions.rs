@@ -1,0 +1,579 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The consumer positions of `geo_link` topics, which travel over the link
+//! between the clusters instead of through the buckets.
+//!
+//! The partitions keep them in the same state machine as the positions of
+//! `geo` topics, and the rounds of [`crate::geo_positions`] fold them the same
+//! way. What a round found of the logs of `geo_link` topics goes to the
+//! node's [`LinkPositions`] instead of the node's store: the positions of the
+//! partitions the node leads, and the last ones it held of those it led
+//! before, as the node's object of a log in a bucket holds them. A peer reads
+//! them with `GetGeoPositions` from every node of this cluster and keeps the
+//! highest of each holder, then the primaries there adopt the ones that win,
+//! as they adopt what they read from a bucket.
+//!
+//! The consumer groups whose names start with
+//! [`LINK_GROUP_PREFIX`](iggy_common::LINK_GROUP_PREFIX) belong to
+//! the link itself, such as the group that holds the retention of a topic for
+//! a peer that pulls it. They are not consumer positions: they are neither
+//! folded, served nor adopted.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use iggy_binary_protocol::responses::consumer_offsets::geo_positions::positions_marker;
+use iggy_binary_protocol::responses::consumer_offsets::{
+    GeoHolder, GeoPartitionPositions, GeoPositionEntry, GeoPositionValue, GeoPositionsResponse,
+};
+use iggy_common::is_link_group_name;
+use iggy_object_store::{GeoLog, GeoPosition, PositionHolder, PositionValue};
+use metadata::stm::stream::{Stream, StreamsInner, Topic};
+use server_common::sharding::IggyNamespace;
+
+use crate::geo_positions::{LocalLog, LogPositions};
+
+/// The log of a `geo_link` topic, with the `cluster_uid` of the cluster that
+/// writes it. A cluster built again under the same origin writes another log,
+/// so a node answers for a log only when both match.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LinkLog {
+    pub log: GeoLog,
+    pub origin_cluster_uid: u128,
+}
+
+/// A log of a `geo_link` topic that a topic of this cluster holds: one of
+/// its own `geo_link` topics, or a linked shadow topic of a peer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkLocalLog {
+    pub link: LinkLog,
+    pub local: LocalLog,
+}
+
+/// The node did not finish its first round of positions since it started,
+/// so what it would answer may miss positions that its partitions hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the node did not read the positions of its partitions yet")]
+pub struct LinkPositionsNotReady;
+
+/// What the node holds of the positions of the logs of `geo_link` topics,
+/// for every shard: shard 0 writes it after each round, and the shard that
+/// takes a `GetGeoPositions` request reads it.
+#[derive(Debug, Clone, Default)]
+pub struct LinkPositions {
+    board: Arc<Mutex<Board>>,
+}
+
+#[derive(Debug, Default)]
+struct Board {
+    /// A round of every log ended since the node started.
+    ready: bool,
+    logs: BTreeMap<LinkLog, HeldLog>,
+}
+
+#[derive(Debug)]
+struct HeldLog {
+    positions: LogPositions,
+    partitions: Vec<GeoPartitionPositions>,
+    marker: u64,
+}
+
+/// Every log of a `geo_link` topic that a topic of this cluster holds, see
+/// [`topic_link_log`], with its partitions.
+#[must_use]
+pub fn link_logs(
+    inner: &StreamsInner,
+    origin: &str,
+    own_cluster_uid: Option<u128>,
+) -> Vec<LinkLocalLog> {
+    let mut logs = Vec::new();
+    for (stream_id, stream) in &inner.items {
+        for (topic_id, topic) in &stream.topics {
+            let Some(link) =
+                topic_link_log(stream_id, stream, topic_id, topic, origin, own_cluster_uid)
+            else {
+                continue;
+            };
+            let partitions = topic
+                .partitions
+                .iter()
+                .filter_map(|partition| {
+                    Some((
+                        u32::try_from(partition.id).ok()?,
+                        IggyNamespace::try_new(stream_id, topic_id, partition.id)?,
+                        partition.created_revision,
+                    ))
+                })
+                .collect();
+            logs.push(LinkLocalLog {
+                local: LocalLog {
+                    log: link.log.clone(),
+                    stream_id,
+                    topic_id,
+                    partitions,
+                },
+                link,
+            });
+        }
+    }
+    logs
+}
+
+/// The log of a `geo_link` topic that the topic `topic_id` of the stream
+/// `stream_id` holds, `None` for a topic that holds none.
+///
+/// A `geo_link` topic of this cluster holds one once the cluster has a
+/// `cluster_uid`, `own_cluster_uid`. A linked shadow topic holds the log of
+/// the topic it shadows, written by the cluster that its stream names, until
+/// it is detached: its origin deleted the topic, so no group of another
+/// cluster resumes from its positions.
+#[must_use]
+pub fn topic_link_log(
+    stream_id: usize,
+    stream: &Stream,
+    topic_id: usize,
+    topic: &Topic,
+    origin: &str,
+    own_cluster_uid: Option<u128>,
+) -> Option<LinkLog> {
+    if !holds_link_log(stream, topic) {
+        return None;
+    }
+    match (&stream.shadow, &topic.shadow) {
+        (Some(source), Some(shadow)) => Some(LinkLog {
+            log: GeoLog {
+                origin: source.origin.clone(),
+                stream_id: source.stream_id,
+                topic_id: topic_id as u64,
+                created_revision: shadow.created_revision,
+            },
+            origin_cluster_uid: source.cluster_uid,
+        }),
+        _ if origin.is_empty() => None,
+        _ => {
+            let first = topic.partitions.first()?;
+            if topic
+                .partitions
+                .iter()
+                .any(|partition| partition.created_revision != first.created_revision)
+            {
+                return None;
+            }
+            Some(LinkLog {
+                log: GeoLog {
+                    origin: origin.to_owned(),
+                    stream_id: stream_id as u64,
+                    topic_id: topic_id as u64,
+                    created_revision: first.created_revision,
+                },
+                origin_cluster_uid: own_cluster_uid?,
+            })
+        }
+    }
+}
+
+/// Whether `topic` of `stream` carries its positions over the link: a
+/// `geo_link` topic of this cluster, or a linked shadow topic that is not
+/// detached.
+#[must_use]
+pub const fn holds_link_log(stream: &Stream, topic: &Topic) -> bool {
+    match (&stream.shadow, &topic.shadow) {
+        (Some(_), Some(shadow)) => shadow.is_linked() && !shadow.is_detached(),
+        (None, None) => topic.resolved.runtime.geo_link_origin,
+        _ => false,
+    }
+}
+
+/// Whether the partition of `namespace` belongs to a topic that carries its
+/// positions over the link, see [`holds_link_log`].
+#[must_use]
+pub fn is_link_namespace(inner: &StreamsInner, namespace: IggyNamespace) -> bool {
+    inner
+        .items
+        .get(namespace.stream_id())
+        .and_then(|stream| {
+            let topic = stream.topics.get(namespace.topic_id())?;
+            Some(holds_link_log(stream, topic))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `holder` is a group of the link itself, see
+/// [`LINK_GROUP_PREFIX`](iggy_common::LINK_GROUP_PREFIX).
+#[must_use]
+pub fn is_link_holder(holder: &PositionHolder) -> bool {
+    holder.group_name().is_some_and(is_link_group_name)
+}
+
+impl LinkPositions {
+    /// Take what a round of every log found: `found`, the positions of the
+    /// partitions the node leads, by log. `held` names every log that a
+    /// topic of this cluster holds now. A log that is no longer held is
+    /// forgotten. A log keeps the partitions the node stopped leading as it
+    /// last held them: positions only rise, so a peer that reads every node
+    /// keeps the new primary's.
+    pub fn record(&self, found: BTreeMap<LinkLog, LogPositions>, held: &BTreeSet<LinkLog>) {
+        let mut board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
+        board.logs.retain(|link, _| held.contains(link));
+        for (link, partitions) in found {
+            if !held.contains(&link) {
+                continue;
+            }
+            let mut positions = board
+                .logs
+                .get(&link)
+                .map_or_else(LogPositions::new, |held| held.positions.clone());
+            for (partition_id, holders) in partitions {
+                positions.insert(partition_id, without_link_holders(holders));
+            }
+            if board
+                .logs
+                .get(&link)
+                .is_some_and(|held| held.positions == positions)
+            {
+                continue;
+            }
+            let partitions = to_wire(&positions);
+            let marker = positions_marker(&partitions);
+            board.logs.insert(
+                link,
+                HeldLog {
+                    positions,
+                    partitions,
+                    marker,
+                },
+            );
+        }
+        board.ready = true;
+    }
+
+    /// The answer to a `GetGeoPositions` request for `link` from a caller
+    /// that holds the answer of `known_marker`.
+    ///
+    /// # Errors
+    /// [`LinkPositionsNotReady`] until the first round of every log ended.
+    pub fn answer(
+        &self,
+        link: &LinkLog,
+        known_marker: u64,
+    ) -> Result<GeoPositionsResponse, LinkPositionsNotReady> {
+        let board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
+        if !board.ready {
+            return Err(LinkPositionsNotReady);
+        }
+        let marker = board
+            .logs
+            .get(link)
+            .map_or_else(|| positions_marker(&[]), |held| held.marker);
+        if marker == known_marker {
+            return Ok(GeoPositionsResponse::Unchanged { marker });
+        }
+        let partitions = board
+            .logs
+            .get(link)
+            .map_or_else(Vec::new, |held| held.partitions.clone());
+        drop(board);
+        Ok(GeoPositionsResponse::Positions { marker, partitions })
+    }
+}
+
+/// The positions of a log as `GetGeoPositions` carries them, without the
+/// groups of the link itself.
+#[must_use]
+pub fn to_wire(positions: &LogPositions) -> Vec<GeoPartitionPositions> {
+    positions
+        .iter()
+        .map(|(partition_id, holders)| GeoPartitionPositions {
+            partition_id: *partition_id,
+            entries: holders
+                .iter()
+                .filter(|(holder, _)| !is_link_holder(holder))
+                .map(|(holder, position)| GeoPositionEntry {
+                    holder: match holder {
+                        PositionHolder::Group(name) => GeoHolder::Group(name.clone()),
+                        PositionHolder::ExternalGroup(name) => {
+                            GeoHolder::ExternalGroup(name.clone())
+                        }
+                        PositionHolder::Consumer(id) => GeoHolder::Consumer(*id),
+                    },
+                    reset: position.reset,
+                    value: match position.value {
+                        PositionValue::Deleted => GeoPositionValue::Deleted,
+                        PositionValue::Unset => GeoPositionValue::Unset,
+                        PositionValue::Offset(offset) => GeoPositionValue::Offset(offset),
+                    },
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The positions of a log that a peer's node answered, without the groups
+/// of the link itself.
+#[must_use]
+pub fn from_wire(partitions: Vec<GeoPartitionPositions>) -> LogPositions {
+    partitions
+        .into_iter()
+        .map(|partition| {
+            let holders = partition
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let holder = match entry.holder {
+                        GeoHolder::Group(name) => PositionHolder::Group(name),
+                        GeoHolder::ExternalGroup(name) => PositionHolder::ExternalGroup(name),
+                        GeoHolder::Consumer(id) => PositionHolder::Consumer(id),
+                    };
+                    let value = match entry.value {
+                        GeoPositionValue::Deleted => PositionValue::Deleted,
+                        GeoPositionValue::Unset => PositionValue::Unset,
+                        GeoPositionValue::Offset(offset) => PositionValue::Offset(offset),
+                    };
+                    (
+                        holder,
+                        GeoPosition {
+                            reset: entry.reset,
+                            value,
+                        },
+                    )
+                })
+                .collect();
+            (partition.partition_id, without_link_holders(holders))
+        })
+        .collect()
+}
+
+/// `holders` without the groups of the link itself.
+#[must_use]
+pub fn without_link_holders(
+    mut holders: BTreeMap<PositionHolder, GeoPosition>,
+) -> BTreeMap<PositionHolder, GeoPosition> {
+    holders.retain(|holder, _| !is_link_holder(holder));
+    holders
+}
+
+#[cfg(test)]
+mod tests {
+    use iggy_common::LINK_GROUP_PREFIX;
+
+    use super::*;
+
+    fn link(topic_id: u64) -> LinkLog {
+        LinkLog {
+            log: GeoLog {
+                origin: "dc-a".to_owned(),
+                stream_id: 1,
+                topic_id,
+                created_revision: 9,
+            },
+            origin_cluster_uid: 0xA,
+        }
+    }
+
+    fn at(offset: u64) -> GeoPosition {
+        GeoPosition {
+            reset: 0,
+            value: PositionValue::Offset(offset),
+        }
+    }
+
+    fn partition(entries: &[(PositionHolder, GeoPosition)]) -> LogPositions {
+        BTreeMap::from([(0, entries.iter().cloned().collect())])
+    }
+
+    fn billing() -> PositionHolder {
+        PositionHolder::Group("billing".to_owned())
+    }
+
+    fn reserved() -> PositionHolder {
+        PositionHolder::Group(format!("{LINK_GROUP_PREFIX}dc-b"))
+    }
+
+    fn positions_of(response: GeoPositionsResponse) -> (u64, LogPositions) {
+        match response {
+            GeoPositionsResponse::Positions { marker, partitions } => {
+                (marker, from_wire(partitions))
+            }
+            other => panic!("expected positions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_no_round_yet_when_answering_should_refuse() {
+        let board = LinkPositions::default();
+        assert_eq!(board.answer(&link(1), 0), Err(LinkPositionsNotReady));
+    }
+
+    #[test]
+    fn given_a_round_when_answering_should_hand_out_the_positions_then_only_the_marker() {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1)]);
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(7))]))]),
+            &held,
+        );
+        let (marker, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(7))]));
+        assert_eq!(
+            board.answer(&link(1), marker).unwrap(),
+            GeoPositionsResponse::Unchanged { marker }
+        );
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(8))]))]),
+            &held,
+        );
+        let (changed, positions) = positions_of(board.answer(&link(1), marker).unwrap());
+        assert_ne!(changed, marker);
+        assert_eq!(positions, partition(&[(billing(), at(8))]));
+    }
+
+    #[test]
+    fn given_a_log_the_node_leads_nothing_of_when_answering_should_hand_out_no_positions() {
+        let board = LinkPositions::default();
+        board.record(BTreeMap::new(), &BTreeSet::from([link(1)]));
+        let (marker, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        assert!(positions.is_empty());
+        assert_ne!(marker, 0);
+    }
+
+    #[test]
+    fn given_a_partition_the_node_stopped_leading_when_recording_should_keep_its_last_positions() {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1)]);
+        let mut first = partition(&[(billing(), at(3))]);
+        first.insert(1, BTreeMap::from([(billing(), at(4))]));
+        board.record(BTreeMap::from([(link(1), first)]), &held);
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(5))]))]),
+            &held,
+        );
+        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        assert_eq!(positions[&0][&billing()], at(5));
+        assert_eq!(positions[&1][&billing()], at(4));
+    }
+
+    #[test]
+    fn given_a_log_the_cluster_no_longer_holds_when_recording_should_forget_it() {
+        let board = LinkPositions::default();
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
+            &BTreeSet::from([link(1)]),
+        );
+        board.record(BTreeMap::new(), &BTreeSet::new());
+        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn given_another_cluster_of_the_same_origin_when_answering_should_hand_out_nothing() {
+        let board = LinkPositions::default();
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
+            &BTreeSet::from([link(1)]),
+        );
+        let rebuilt = LinkLog {
+            origin_cluster_uid: 0xB,
+            ..link(1)
+        };
+        let (_, positions) = positions_of(board.answer(&rebuilt, 0).unwrap());
+        assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn given_a_group_of_the_link_when_recording_should_leave_it_out() {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1)]);
+        board.record(
+            BTreeMap::from([(
+                link(1),
+                partition(&[(billing(), at(3)), (reserved(), at(9))]),
+            )]),
+            &held,
+        );
+        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(3))]));
+    }
+
+    #[test]
+    fn given_a_group_of_the_link_in_an_answer_when_reading_it_should_leave_it_out() {
+        let external = PositionHolder::ExternalGroup(format!("{LINK_GROUP_PREFIX}x"));
+        let wire = vec![GeoPartitionPositions {
+            partition_id: 2,
+            entries: vec![
+                GeoPositionEntry {
+                    holder: GeoHolder::Group("billing".to_owned()),
+                    reset: 1,
+                    value: GeoPositionValue::Deleted,
+                },
+                GeoPositionEntry {
+                    holder: GeoHolder::ExternalGroup(format!("{LINK_GROUP_PREFIX}x")),
+                    reset: 0,
+                    value: GeoPositionValue::Offset(4),
+                },
+                GeoPositionEntry {
+                    holder: GeoHolder::Consumer(5),
+                    reset: 2,
+                    value: GeoPositionValue::Unset,
+                },
+            ],
+        }];
+        let positions = from_wire(wire);
+        let holders = &positions[&2];
+        assert!(!holders.contains_key(&external));
+        assert_eq!(
+            holders[&billing()],
+            GeoPosition {
+                reset: 1,
+                value: PositionValue::Deleted
+            }
+        );
+        assert_eq!(
+            holders[&PositionHolder::Consumer(5)],
+            GeoPosition {
+                reset: 2,
+                value: PositionValue::Unset
+            }
+        );
+    }
+
+    #[test]
+    fn given_positions_when_converting_to_the_wire_and_back_should_keep_them() {
+        let mut positions = partition(&[
+            (billing(), at(3)),
+            (PositionHolder::ExternalGroup("billing".to_owned()), at(2)),
+            (
+                PositionHolder::Consumer(7),
+                GeoPosition {
+                    reset: 4,
+                    value: PositionValue::Unset,
+                },
+            ),
+        ]);
+        positions.insert(
+            3,
+            BTreeMap::from([(
+                billing(),
+                GeoPosition {
+                    reset: 2,
+                    value: PositionValue::Deleted,
+                },
+            )]),
+        );
+        assert_eq!(from_wire(to_wire(&positions)), positions);
+    }
+}
