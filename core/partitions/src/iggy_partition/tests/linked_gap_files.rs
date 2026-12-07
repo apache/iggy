@@ -47,7 +47,7 @@ async fn origin_of(batches: &[Vec<u8>]) -> IggyPartition<RecordingBus> {
 }
 
 /// A linked backup of three whose WAL owns its segment files under `root`.
-async fn linked_backup(root: &Path) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+pub(super) async fn linked_backup(root: &Path) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
     let (config, mut backup) = Box::pin(replica_with_prepare_history(root, 1)).await;
     backup.set_linked(true);
     (config, backup)
@@ -68,7 +68,7 @@ fn named_offsets(config: &PartitionsConfig, extension: &str) -> Vec<u64> {
 }
 
 /// The last offset and the message count of a poll for up to 100 messages.
-async fn poll_from<B: MessageBus>(
+pub(super) async fn poll_from<B: MessageBus>(
     partition: &mut IggyPartition<B>,
     strategy: PollingStrategy,
 ) -> (Option<u64>, u32) {
@@ -76,11 +76,14 @@ async fn poll_from<B: MessageBus>(
     (last, count)
 }
 
-fn at_timestamp(timestamp: u64) -> PollingStrategy {
+pub(super) fn at_timestamp(timestamp: u64) -> PollingStrategy {
     PollingStrategy::timestamp(IggyTimestamp::from(timestamp))
 }
 
-async fn checkpoint(partition: &mut IggyPartition<RecordingBus>, config: &PartitionsConfig) {
+pub(super) async fn checkpoint(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     persistence.request_checkpoint();
     partition.checkpoint_persistence(config).await;
@@ -92,7 +95,7 @@ async fn checkpoint(partition: &mut IggyPartition<RecordingBus>, config: &Partit
 }
 
 /// Commit the ops the journal of `partition` holds through `commit_op`.
-async fn commit_held_through(
+pub(super) async fn commit_held_through(
     partition: &mut IggyPartition<RecordingBus>,
     config: &PartitionsConfig,
     commit_op: u64,
@@ -118,7 +121,7 @@ async fn commit_held_through(
 /// The linked backup under `config` as the server boots it again: the WAL,
 /// the segments the WAL vouches for, a first segment when there is none,
 /// then the replay of the WAL.
-async fn reboot(config: &PartitionsConfig) -> IggyPartition<RecordingBus> {
+pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<RecordingBus> {
     let namespace = IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
     let wal = PartitionPersistence::open(
@@ -412,7 +415,9 @@ async fn given_a_segment_below_a_gap_when_retention_removes_it_should_keep_the_l
 }
 
 /// A linked primary of three with segment files and its own writers.
-async fn linked_primary_on_disk(root: &Path) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+pub(super) async fn linked_primary_on_disk(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
@@ -432,7 +437,7 @@ async fn linked_primary_on_disk(root: &Path) -> (PartitionsConfig, IggyPartition
 
 /// Hand each of `batches` to the primary, commit it and write it to the
 /// segments before the next.
-async fn commit_linked(
+pub(super) async fn commit_linked(
     partition: &mut IggyPartition<IggyMessageBus>,
     config: &PartitionsConfig,
     batches: &[Vec<u8>],

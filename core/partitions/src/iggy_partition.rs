@@ -1053,7 +1053,12 @@ impl SuperblockIntent {
 enum MaterializationPhase {
     Inspect,
     Save(MaterializationChunk),
-    Rotate(u64),
+    /// Plant a segment at `start_offset`, and say whether its first batch
+    /// continues the log above a gap.
+    Rotate {
+        start_offset: u64,
+        after_gap: bool,
+    },
     Saving(MaterializationChunk),
     Rotating,
 }

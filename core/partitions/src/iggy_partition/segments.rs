@@ -293,15 +293,18 @@ where
                 "a plant at {start_offset} leaves a gap past {sealed_end} with no anchor"
             );
         }
-        let (target, job) = self.prepare_rotation(config, start_offset);
+        let (target, job) = self.prepare_rotation(config, start_offset, false);
         let installed = job.execute().await?;
         self.accept_rotation(&target, installed)
     }
 
+    /// `after_gap` says that the batch the planted segment opens with is
+    /// marked to continue the log above a gap.
     pub(super) fn prepare_rotation(
         &self,
         config: &PartitionsConfig,
         start_offset: u64,
+        after_gap: bool,
     ) -> (crate::io::RotationTarget, crate::io::SegmentIoJob) {
         let segment = self.log.active_segment();
         let messages_writer = self
@@ -320,11 +323,19 @@ where
         // continues the log above a gap. It holds nothing to seal, and its
         // name claims offsets of the gap, so it leaves the log instead.
         let retires_empty = segment.size.as_bytes_u64() == 0;
-        let chain_append = self
-            .segment_chain
-            .as_ref()
-            .filter(|_| !retires_empty)
-            .and_then(|chain| chain.seal(segment, self.created_revision()));
+        let chain_append = self.segment_chain.as_ref().and_then(|chain| {
+            if !retires_empty {
+                return chain.seal(segment, self.created_revision());
+            }
+            // Boot refuses a front above the offset after the trim point. The
+            // empty segment retention left as the front goes, so the trim
+            // point moves to the gap's last offset first, as retention moves
+            // it before a segment goes.
+            let retires_front = self.log.segments().len() == 1;
+            self.chain_trim_point()
+                .filter(|_| retires_front)
+                .and_then(|_| chain.trim(start_offset.checked_sub(1)?))
+        });
         let target = crate::io::RotationTarget {
             chain_record: chain_append.as_ref().map(|append| append.record),
             incarnation: self.incarnation,
@@ -333,6 +344,7 @@ where
             segment_size: segment.size.as_bytes_u64(),
             segment_end: segment.end_offset,
             planted_start: start_offset,
+            planted_after_gap: after_gap,
             retires_empty,
             messages_position: messages_writer.as_ref().map(|writer| writer.position()),
             index_position: index_writer.as_ref().map(|writer| writer.position()),
@@ -370,8 +382,9 @@ where
     pub(super) fn accept_rotation(
         &mut self,
         target: &crate::io::RotationTarget,
-        installed: crate::io::InstalledSegment,
+        mut installed: crate::io::InstalledSegment,
     ) -> Result<(), IggyError> {
+        installed.segment.starts_after_gap = target.planted_after_gap;
         let segment = self.log.active_segment();
         let messages_writer = self.log.messages_writers().last().and_then(Option::as_ref);
         let index_writer = self.log.index_writers().last().and_then(Option::as_ref);
@@ -401,7 +414,7 @@ where
                 .borrow_mut()
                 .remove(&target.segment_start);
             if let Some(chain) = self.segment_chain.as_mut() {
-                chain.sealed(None, start_offset);
+                chain.sealed(target.chain_record.as_ref(), start_offset);
             }
             debug!(
                 target: "partitions::iggy_partition",

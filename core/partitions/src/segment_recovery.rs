@@ -1077,6 +1077,21 @@ async fn load_segments(
         segment.end_offset = bounds.end_offset;
         segment.size = IggyByteSize::from(bounds.messages_size);
         segment.current_position = bounds.messages_size;
+        // Only a segment that does not follow the one before it can start
+        // after a gap, so a contiguous chain reads no batch here.
+        let follows_previous = planned.last().is_some_and(|previous| {
+            previous.segment.end_offset.checked_add(1) == Some(start_offset)
+        });
+        segment.starts_after_gap = !placed
+            && !follows_previous
+            && first_batch_starts_after_gap(
+                identity,
+                &messages_path,
+                start_offset,
+                bounds.messages_size,
+                &mut scratch,
+            )
+            .await?;
 
         planned.push(PlannedSegment {
             segment,
@@ -1108,7 +1123,7 @@ async fn load_segments(
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
     // anchor beside it, so it can refuse BEFORE anything is truncated.
-    ensure_contiguous_chain(identity, &planned, &mut scratch).await?;
+    ensure_contiguous_chain(identity, &planned).await?;
 
     // Pass C: the chain is accepted; make disk match the bounds and open
     // storage over them.
@@ -1544,7 +1559,8 @@ struct ScanScratch {
 ///
 /// The mark is in the batch the other cluster's offsets came with, so it is
 /// there on every replica and after a state transfer, which carries no anchor.
-/// A segment whose `.log` left the disk cannot show it.
+/// The chain record of a segment repeats it, for a segment whose `.log` left
+/// the disk.
 ///
 /// The anchors are what a monotone offset ceiling could not be. A ceiling says
 /// only "some boot claimed up to N", and every plant base sits below the current
@@ -1572,7 +1588,6 @@ struct ScanScratch {
 async fn ensure_contiguous_chain(
     identity: PartitionIdentity<'_>,
     planned: &[PlannedSegment],
-    scratch: &mut ScanScratch,
 ) -> Result<(), PartitionRecoveryError> {
     // Walked, decodable bytes across the whole chain: the refusals carry it
     // so the single-replica boot arm can tell a shape with nothing servable
@@ -1635,9 +1650,7 @@ async fn ensure_contiguous_chain(
                     previous.end_offset,
                 )
             });
-        let marked = !anchored
-            && previous.end_offset < next.start_offset
-            && starts_after_gap(identity, &pair[1], scratch).await?;
+        let marked = previous.end_offset < next.start_offset && next.starts_after_gap;
         if !anchored && !marked {
             return Err(identity.refusal(PartitionRecoveryRefusal::Hole {
                 previous_start: previous.start_offset,
@@ -1660,26 +1673,28 @@ async fn ensure_contiguous_chain(
     Ok(())
 }
 
-/// Whether the first batch of the planned segment is a linked batch marked to
-/// continue the log above a gap, at the offset the segment is named for.
-async fn starts_after_gap(
+/// Whether the first batch of the segment file named for `start_offset` is a
+/// linked batch marked to continue the log above a gap, at that offset.
+/// `size` is the length of the file that recovery keeps.
+async fn first_batch_starts_after_gap(
     identity: PartitionIdentity<'_>,
-    plan: &PlannedSegment,
+    messages_path: &str,
+    start_offset: u64,
+    size: u64,
     scratch: &mut ScanScratch,
 ) -> Result<bool, PartitionRecoveryError> {
-    if plan.segment.location == SegmentLocation::Remote {
+    if size < COMMAND_HEADER_SIZE as u64 {
         return Ok(false);
     }
-    let messages = open_messages_file(identity, &plan.messages_path).await?;
-    let mut scanner = FileScanner::new(&messages, plan.segment.size.as_bytes_u64(), scratch);
+    let messages = open_messages_file(identity, messages_path).await?;
+    let mut scanner = FileScanner::new(&messages, size, scratch);
     let header = scanner
         .slice_at(0, COMMAND_HEADER_SIZE)
         .await
-        .map_err(|source| scan_read_failure(identity, &plan.messages_path, &source))?;
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?;
     Ok(header.is_some_and(|bytes| {
         linked::linked_start(bytes) == Some(LinkedStart::AfterGap)
-            && BatchHeader::decode(bytes)
-                .is_ok_and(|header| header.base_offset == plan.segment.start_offset)
+            && BatchHeader::decode(bytes).is_ok_and(|header| header.base_offset == start_offset)
     }))
 }
 

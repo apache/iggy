@@ -412,6 +412,10 @@ pub struct RotationTarget {
     /// Where the segment the rotation plants starts. Above `segment_end + 1`
     /// when the batch that opens it continues the log above a gap.
     pub(crate) planted_start: u64,
+    /// The planted segment opens with a batch marked to continue the log
+    /// above a gap. A boot re-anchor also plants above `segment_end + 1`, but
+    /// its gap is proven by an anchor and its first batch carries no mark.
+    pub(crate) planted_after_gap: bool,
     /// The active segment holds no message, so the rotation takes it out of
     /// the log and seals nothing.
     pub(crate) retires_empty: bool,
@@ -419,7 +423,8 @@ pub struct RotationTarget {
     pub(crate) messages_position: Option<u64>,
     pub(crate) index_writer: Option<Rc<IggyIndexWriter>>,
     pub(crate) index_position: Option<u64>,
-    /// The sealed segment's chain record that the rotation job appends.
+    /// The chain record that the rotation job appends: the sealed segment's,
+    /// or, when the empty front leaves, the trim point moved up to the gap.
     pub(crate) chain_record: Option<crate::segment_chain::ChainRecord>,
 }
 
@@ -1214,6 +1219,7 @@ impl TransferFileJob {
                     segment.end_offset = meta.end_offset;
                     segment.size = IggyByteSize::from(meta.size);
                     segment.current_position = meta.size;
+                    segment.starts_after_gap = meta.starts_after_gap;
                     Ok(InstalledSegment {
                         segment,
                         storage,

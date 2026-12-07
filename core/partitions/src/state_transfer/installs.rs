@@ -1363,8 +1363,9 @@ where
             .next_offset
             .max(installed_end.map_or(0, |end| end + 1));
         let first_local = staged.first().map_or(next_offset, |meta| meta.start_offset);
+        let first_local_after_gap = staged.first().is_some_and(|meta| meta.starts_after_gap);
         let chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, first_local))
+            .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_after_gap))
             .transpose()?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
@@ -1406,11 +1407,15 @@ where
 
     /// Decode the chain an offer carries and check that it describes this
     /// partition, with its remote segments running up to `first_local`, the
-    /// first offset the install holds locally.
+    /// first offset the install holds locally. A segment follows the one
+    /// before it at once, or above a gap when it says that it starts after
+    /// one: a remote segment in its record, the first local one in
+    /// `first_local_after_gap`.
     fn check_transferred_chain(
         &self,
         bytes: &[u8],
         first_local: u64,
+        first_local_after_gap: bool,
     ) -> Result<TransferredChain, PartitionInstallError> {
         let chain = decode_chain(bytes)
             .ok()
@@ -1442,7 +1447,8 @@ where
             });
         }
         for segment in &remote {
-            if segment.start_offset != next_start {
+            let after_gap = segment.starts_after_gap && segment.start_offset > next_start;
+            if segment.start_offset != next_start && !after_gap {
                 return Err(PartitionInstallError::SegmentSetHole {
                     previous_end: next_start.saturating_sub(1),
                     next_start: segment.start_offset,
@@ -1450,7 +1456,8 @@ where
             }
             next_start = segment.end_offset.saturating_add(1);
         }
-        if remote.last().is_some() && next_start != first_local {
+        let local_after_gap = first_local_after_gap && first_local > next_start;
+        if remote.last().is_some() && next_start != first_local && !local_after_gap {
             return Err(PartitionInstallError::SegmentSetHole {
                 previous_end: next_start.saturating_sub(1),
                 next_start: first_local,

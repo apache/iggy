@@ -242,7 +242,7 @@ where
             return Err(IggyError::CannotWriteToFile);
         }
         match pending.phase {
-            MaterializationPhase::Save(_) | MaterializationPhase::Rotate(_) => {
+            MaterializationPhase::Save(_) | MaterializationPhase::Rotate { .. } => {
                 return Ok(MaterializationStep::Ready);
             }
             MaterializationPhase::Saving(_) | MaterializationPhase::Rotating => {
@@ -277,7 +277,10 @@ where
                 // empty segment, so materialization keeps the same layout.
                 return Ok(MaterializationStep::Progress);
             }
-            pending.phase = MaterializationPhase::Rotate(next_offset);
+            pending.phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if let Some(start_offset) =
@@ -290,7 +293,10 @@ where
             self.materialization
                 .as_mut()
                 .expect("materialization exists")
-                .phase = MaterializationPhase::Rotate(start_offset);
+                .phase = MaterializationPhase::Rotate {
+                start_offset,
+                after_gap: true,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
@@ -303,7 +309,10 @@ where
             self.materialization
                 .as_mut()
                 .expect("materialization exists")
-                .phase = MaterializationPhase::Rotate(next_offset);
+                .phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if pending.next_entry == pending.prefix_len {
@@ -661,8 +670,11 @@ where
                     Ok(None)
                 }
             }
-            MaterializationPhase::Rotate(start_offset) => {
-                let (target, job) = self.prepare_rotation(config, start_offset);
+            MaterializationPhase::Rotate {
+                start_offset,
+                after_gap,
+            } => {
+                let (target, job) = self.prepare_rotation(config, start_offset, after_gap);
                 self.materialization
                     .as_mut()
                     .expect("materialization exists")
@@ -731,14 +743,17 @@ where
                 MaterializationPhase::Rotating,
                 crate::io::PartitionIoResult::Rotate { target, outcome },
             ) => {
-                let start_offset = target.planted_start;
+                let (start_offset, after_gap) = (target.planted_start, target.planted_after_gap);
                 match outcome {
                     Ok(installed) => self.accept_rotation(&target, installed)?,
                     Err(error) => {
                         self.materialization
                             .as_mut()
                             .expect("materialization exists")
-                            .phase = MaterializationPhase::Rotate(start_offset);
+                            .phase = MaterializationPhase::Rotate {
+                            start_offset,
+                            after_gap,
+                        };
                         return Err(error);
                     }
                 }

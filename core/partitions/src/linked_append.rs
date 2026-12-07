@@ -366,16 +366,14 @@ where
         if active.size.as_bytes_u64() == 0 {
             active.start_offset = start_offset;
             active.end_offset = start_offset;
+            active.starts_after_gap = true;
             return;
         }
         active.sealed = true;
-        let max_size = active.max_size;
-        self.log.add_persisted_segment(
-            Segment::new(start_offset, max_size),
-            SegmentStorage::default(),
-            None,
-            None,
-        );
+        let mut planted = Segment::new(start_offset, active.max_size);
+        planted.starts_after_gap = true;
+        self.log
+            .add_persisted_segment(planted, SegmentStorage::default(), None, None);
         self.stats.increment_segments_count(1);
     }
 
