@@ -26,10 +26,10 @@ next to `Consumer` and `ConsumerGroup`.
 It stored offsets as `ConsumerGroup` offsets. Two server rules block that:
 
 - Only a member that owns the partition can store or delete a group offset (`fence_group_offset`,
-  `core/server/src/namespace.rs:239`). The fence stays. It holds for an empty group too
-  (`partition_primary_routing.rs:888`).
+  `core/server/src/namespace.rs:369`). The fence stays. It holds for an empty group too
+  (`partition_primary_routing/group_routing.rs:910`).
 - A stored offset must be at most the last message, and an empty partition takes none
-  (`store_offset_range_error`, `core/partitions/src/iggy_partition.rs:3625`). A caught-up Kafka
+  (`store_offset_range_error`, `core/partitions/src/iggy_partition/offset_commits.rs:659`). A caught-up Kafka
   consumer commits last + 1. A Java consumer on defaults commits 0 on an empty partition.
 
 A plain `Consumer` key passes both checks, but its name is hashed to 32 bits and deleting a group
@@ -279,7 +279,7 @@ gateway.
 - SDK: `ConsumerKind::ExternalGroup`. The enum is not `#[non_exhaustive]`, so this breaks the API.
 - `core/partitions`: a third offset table, with recovery, state transfer and its own key count.
 - Server: no fence and no range check for the kind, refuse polls, leave it out of
-  `min_committed_offset`, delete its keys with the group (`partition_reconciler.rs`).
+  `min_committed_offset`, delete its keys with the group (`partition_reconciler/consumer_groups.rs`).
 
 ## Upgrade
 

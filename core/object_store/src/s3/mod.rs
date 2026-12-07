@@ -20,6 +20,7 @@
 
 mod copy;
 pub mod credentials;
+mod partition;
 mod sigv4;
 mod xml;
 
@@ -38,6 +39,7 @@ use url::Url;
 
 pub use copy::MAX_COPY_LEN;
 pub use credentials::SharedCredentials;
+pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
 use crate::copy::{CopiedObject, CopySource};
@@ -122,7 +124,7 @@ pub struct S3Store {
     endpoint: String,
     /// The AWS partition of the endpoint when it is the S3 service of AWS,
     /// which copies between the regions of one partition.
-    aws: Option<copy::AwsPartition>,
+    aws: Option<AwsPartition>,
     /// The `host` header, which the signature covers.
     host: String,
     /// The encoded path of the bucket, empty when the host names the bucket.
@@ -189,7 +191,7 @@ impl S3Store {
         let authority = endpoint
             .port()
             .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-        let aws = copy::AwsPartition::of_endpoint(&endpoint);
+        let aws = AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
             UrlStyle::Path => (
@@ -314,6 +316,7 @@ impl S3Store {
                 payload_sha256: request.payload_sha256,
             },
             credentials,
+            sigv4::S3_SERVICE,
             &self.region,
             now,
         );

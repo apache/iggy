@@ -759,7 +759,9 @@ impl Runner {
 
     /// Matches the frames of the listeners of `expectation`, merged in the
     /// order in which the proxy read them. A mismatch answers with the first
-    /// frame that does not match, or null when the frames end too early.
+    /// frame that does not match. A frame count that differs comes first.
+    /// Then the answer is the first extra frame. If the frames end too early,
+    /// it is null.
     fn expect_frames(
         &self,
         expectation: &FrameExpectation,

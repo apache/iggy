@@ -1,0 +1,463 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+#[compio::test]
+async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not_grant() {
+    for changed in [
+        "cluster",
+        "nonce",
+        "metadata view",
+        "namespace",
+        "incarnation",
+        "partition view",
+        "commit",
+        "target",
+        "expired",
+    ] {
+        let (shard, inbox) = owner();
+        let mut reply = arm(&shard, MovePhase::Probe);
+        match changed {
+            "cluster" => reply.cluster += 1,
+            "nonce" => reply.nonce += 1,
+            "metadata view" => reply.view += 1,
+            "namespace" => reply.namespace += 1,
+            "incarnation" => reply.created_revision += 1,
+            "partition view" => reply.partition_view += 1,
+            "commit" => reply.commit += 1,
+            "target" => reply.replica = 0,
+            "expired" => {
+                shard
+                    .primary_rebalance
+                    .borrow_mut()
+                    .pending
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .since = Instant::now()
+                    .checked_sub(PROBE_TIMEOUT + PROBE_INTERVAL)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        shard.on_primary_rebalance(reply, Vec::new()).await;
+        assert!(
+            inbox.try_recv().is_err(),
+            "{changed} reply granted a transfer"
+        );
+        assert!(shard.bus.sent.borrow().is_empty());
+        assert!(
+            shard
+                .primary_rebalance
+                .borrow()
+                .pending
+                .values()
+                .next()
+                .is_some_and(|pending| pending.phase == MovePhase::Probe)
+        );
+    }
+}
+
+#[compio::test]
+async fn given_primary_frontier_when_target_confirms_it_should_grant_the_source_primary_once() {
+    let (shard, inbox) = owner();
+    let mut source = arm(&shard, MovePhase::Capture);
+    source.commit = COMMITTED + 1;
+    let mut wrong_source = source;
+    wrong_source.replica = TARGET;
+    shard.on_primary_rebalance(wrong_source, Vec::new()).await;
+    assert!(shard.bus.sent.borrow().is_empty());
+    assert!(inbox.try_recv().is_err());
+
+    shard.on_primary_rebalance(source, Vec::new()).await;
+    let (target, probe) = shard.bus.sent.borrow()[0];
+    assert_eq!(target, TARGET);
+    assert_eq!(probe.kind, PrimaryRebalanceKind::PartitionProbe);
+    assert_eq!(probe.commit, source.commit);
+    assert_eq!(probe.nonce, source.nonce);
+    assert_eq!(probe.replica, 0);
+    assert!(inbox.try_recv().is_err());
+    shard.on_primary_rebalance(source, Vec::new()).await;
+    assert_eq!(shard.bus.sent.borrow().len(), 1);
+
+    let mut reply = probe;
+    reply.kind = PrimaryRebalanceKind::PartitionReply;
+    reply.replica = TARGET;
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        inbox.try_recv().is_err(),
+        "the coordinator must not grant its own replica of the partition"
+    );
+    let (source_replica, grant) = shard.bus.sent.borrow()[1];
+    assert_eq!(source_replica, source.replica);
+    assert_eq!(grant.kind, PrimaryRebalanceKind::PrimaryTransfer);
+    assert_eq!(grant.replica, 0);
+    assert_eq!(grant.view, METADATA_VIEW);
+    assert_eq!(grant.nonce, NONCE);
+    assert_eq!(grant.namespace, probe.namespace);
+    assert_eq!(grant.created_revision, CREATED_REVISION);
+    assert_eq!(grant.partition_view, PARTITION_VIEW);
+    assert_eq!(grant.target, TARGET);
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert_eq!(
+        shard.bus.sent.borrow().len(),
+        2,
+        "a replay must not issue a second grant"
+    );
+
+    let (source_node, source_inbox) =
+        owner_at::<PingPongSuperblock>(None, source_replica, REPLICAS, METADATA_VIEW);
+    let received_at = source_node.bus.monotonic_now();
+    source_node.on_primary_rebalance(grant, Vec::new()).await;
+    let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(frame)) =
+        source_inbox.try_recv().unwrap()
+    else {
+        panic!("the source must route the grant to the partition's shard");
+    };
+    let LocalRebalance::Transfer { namespace, request } = *frame else {
+        panic!("a grant must yield a transfer");
+    };
+    assert_eq!(namespace.inner(), probe.namespace);
+    assert_eq!(request.created_revision, CREATED_REVISION);
+    assert_eq!(request.expected_view, PARTITION_VIEW);
+    assert_eq!(request.target, TARGET);
+    assert_eq!(
+        request.expires_at,
+        received_at + GRANT_TIMEOUT,
+        "the source must time the grant on its own clock"
+    );
+}
+
+#[compio::test]
+async fn given_a_grant_frame_when_its_sender_is_not_the_ready_metadata_primary_should_drop_it() {
+    for changed in ["none", "cluster", "metadata view", "sender", "not ready"] {
+        let (source_node, inbox) =
+            owner_at::<PingPongSuperblock>(None, SOURCE, REPLICAS, METADATA_VIEW);
+        let consensus = source_node.plane.metadata().consensus.as_ref().unwrap();
+        let mut grant = probe_header(consensus, NONCE);
+        grant.replica = consensus.primary_index(METADATA_VIEW);
+        grant.kind = PrimaryRebalanceKind::PrimaryTransfer;
+        grant.namespace = IggyNamespace::new(1, 1, 0).inner();
+        grant.created_revision = CREATED_REVISION;
+        grant.partition_view = PARTITION_VIEW;
+        grant.target = TARGET;
+        match changed {
+            "none" => {}
+            "cluster" => grant.cluster += 1,
+            "metadata view" => grant.view += 1,
+            "sender" => grant.replica = TARGET,
+            "not ready" => consensus.begin_view_probe(),
+            _ => unreachable!(),
+        }
+        source_node.on_primary_rebalance(grant, Vec::new()).await;
+        assert_eq!(inbox.try_recv().is_ok(), changed == "none", "{changed}");
+    }
+}
+
+#[compio::test]
+async fn given_the_coordinator_leads_the_partition_when_target_confirms_it_should_grant_through_its_own_ingress()
+ {
+    let (shard, inbox) = owner();
+    let mut reply = arm(&shard, MovePhase::Probe);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    // The coordinator leads the metadata view, so it leads this partition view too.
+    let led_view = METADATA_VIEW;
+    assert_eq!(consensus.primary_index(led_view), consensus.replica());
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let pending = state.pending.values_mut().next().unwrap();
+        pending.plan.view = led_view;
+        pending.probe.partition_view = led_view;
+    }
+    reply.partition_view = led_view;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        shard.bus.sent.borrow().is_empty(),
+        "a local grant must not leave the node"
+    );
+    let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(frame)) = inbox.try_recv().unwrap()
+    else {
+        panic!("the grant must enter the metadata owner's inbox");
+    };
+    let frame = *frame;
+    let LocalRebalance::Wire(grant) = &frame else {
+        panic!("a local grant must take the wire path");
+    };
+    assert_eq!(grant.kind, PrimaryRebalanceKind::PrimaryTransfer);
+    shard.on_local_rebalance(frame).await;
+    let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(frame)) = inbox.try_recv().unwrap()
+    else {
+        panic!("the checked grant must reach the partition's shard");
+    };
+    let LocalRebalance::Transfer { request, .. } = *frame else {
+        panic!("a grant must yield a transfer");
+    };
+    assert_eq!(request.expected_view, led_view);
+    assert_eq!(request.target, TARGET);
+}
+
+#[compio::test]
+async fn given_target_rejection_when_reply_is_correlated_should_drop_the_move_and_ignore_late_success()
+ {
+    let (shard, inbox) = owner();
+    let mut reply = arm(&shard, MovePhase::Probe);
+    reply.ready = 0;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(shard.primary_rebalance.borrow().pending.is_empty());
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(inbox.try_recv().is_err());
+    assert!(shard.bus.sent.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_sent_grant_when_the_new_view_is_unseen_should_hold_the_move_until_it_shows_or_times_out()
+ {
+    for shows in [true, false] {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        let metadata = shard.plane.metadata();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = metadata.mux_stm.streams();
+        streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+        let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+        let observe = |view| {
+            metadata.observe_partition_views(&[PartitionPlacementView {
+                namespace,
+                created_revision,
+                view,
+            }]);
+        };
+        observe(PARTITION_VIEW);
+        let sent_at = shard.bus.monotonic_now();
+        {
+            let mut state = shard.primary_rebalance.borrow_mut();
+            let pending = state.pending.values_mut().next().unwrap();
+            pending.plan.created_revision = created_revision;
+            pending.since = sent_at;
+        }
+        let pending = || !shard.primary_rebalance.borrow().pending.is_empty();
+
+        tick_with_ready_peers(&shard, sent_at + GRANT_TIMEOUT * 2).await;
+        assert!(
+            pending(),
+            "an expired grant may have started a view change that is not visible yet"
+        );
+        if shows {
+            observe(PARTITION_VIEW + 1);
+            tick_with_ready_peers(&shard, sent_at + GRANT_TIMEOUT * 2).await;
+        } else {
+            tick_with_ready_peers(&shard, sent_at + TRANSFER_TIMEOUT).await;
+            assert!(pending(), "the move lasts the whole transfer timeout");
+            tick_with_ready_peers(&shard, sent_at + TRANSFER_TIMEOUT + Duration::from_nanos(1))
+                .await;
+        }
+        assert!(!pending(), "shows={shows}");
+    }
+}
+
+#[test]
+fn given_failed_moves_to_a_target_when_backing_off_should_double_each_wait_once_up_to_the_cap() {
+    let mut now = Instant::now();
+    let mut backoff = TargetBackoff::default();
+    for wait in [
+        MOVE_HOLD_INTERVAL,
+        MOVE_HOLD_INTERVAL * 2,
+        MOVE_HOLD_INTERVAL * 4,
+        TARGET_BACKOFF_MAX,
+        TARGET_BACKOFF_MAX,
+    ] {
+        backoff.record_failure(now);
+        // Another watched move fails inside the same wait.
+        backoff.record_failure(now + wait / 2);
+        assert_eq!(backoff.wait, wait);
+        assert!(backoff.blocks(now + wait / 2));
+        now += wait;
+        assert!(!backoff.blocks(now));
+    }
+}
+
+/// The partition's own members decide who leads a view, not the metadata
+/// group's: members [0, 2] of three nodes lead view 7 on node 2, while view 7
+/// modulo three names node 1. A move that held must still reset the target.
+#[compio::test]
+async fn given_a_move_inside_a_subset_group_when_the_target_holds_should_reset_its_backoff() {
+    const TARGET_VIEW: u32 = 7;
+    let (shard, _inbox) = owner();
+    let metadata = shard.plane.metadata();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let streams = metadata.mux_stm.streams();
+    streams.seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        PARTITION_VIEW,
+        iggy_common::Durability::Persisted,
+        &[0, TARGET],
+    );
+    assert_ne!(
+        metadata
+            .consensus
+            .as_ref()
+            .unwrap()
+            .primary_index(TARGET_VIEW),
+        TARGET
+    );
+    arm(&shard, MovePhase::Transfer);
+    let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+    let observe = |view| {
+        metadata.observe_partition_views(&[PartitionPlacementView {
+            namespace,
+            created_revision,
+            view,
+        }]);
+    };
+    observe(PARTITION_VIEW);
+    let moved_at = shard.bus.monotonic_now();
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let pending = state.pending.values_mut().next().unwrap();
+        pending.plan.created_revision = created_revision;
+        pending.since = moved_at;
+        state.backoffs[usize::from(TARGET)] = TargetBackoff {
+            until: Some(moved_at),
+            wait: MOVE_HOLD_INTERVAL,
+        };
+    }
+
+    observe(TARGET_VIEW);
+    tick_with_ready_peers(&shard, moved_at).await;
+    tick_with_ready_peers(&shard, moved_at + MOVE_HOLD_INTERVAL).await;
+
+    assert_eq!(
+        shard.primary_rebalance.borrow().backoffs[usize::from(TARGET)].wait,
+        Duration::ZERO
+    );
+}
+
+#[compio::test]
+async fn given_a_backed_off_target_when_its_probe_move_is_lost_or_held_should_double_or_reset_the_wait()
+ {
+    let target_view = PARTITION_VIEW + 1;
+    for held in [false, true] {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        let metadata = shard.plane.metadata();
+        assert_eq!(
+            metadata
+                .consensus
+                .as_ref()
+                .unwrap()
+                .primary_index(target_view),
+            TARGET
+        );
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = metadata.mux_stm.streams();
+        streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+        let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+        let observe = |view| {
+            metadata.observe_partition_views(&[PartitionPlacementView {
+                namespace,
+                created_revision,
+                view,
+            }]);
+        };
+        observe(PARTITION_VIEW);
+        let moved_at = shard.bus.monotonic_now();
+        {
+            let mut state = shard.primary_rebalance.borrow_mut();
+            let pending = state.pending.values_mut().next().unwrap();
+            pending.plan.created_revision = created_revision;
+            pending.since = moved_at;
+            // The wait after one failed move ran out, so this move probes the target.
+            state.backoffs[usize::from(TARGET)] = TargetBackoff {
+                until: Some(moved_at),
+                wait: MOVE_HOLD_INTERVAL,
+            };
+        }
+
+        observe(target_view);
+        tick_with_ready_peers(&shard, moved_at).await;
+        if held {
+            tick_with_ready_peers(&shard, moved_at + MOVE_HOLD_INTERVAL).await;
+        } else {
+            observe(target_view + 1);
+            tick_with_ready_peers(&shard, moved_at + PROBE_INTERVAL).await;
+        }
+
+        let wait = shard.primary_rebalance.borrow().backoffs[usize::from(TARGET)].wait;
+        let expected = if held {
+            Duration::ZERO
+        } else {
+            MOVE_HOLD_INTERVAL * 2
+        };
+        assert_eq!(wait, expected, "held={held}");
+    }
+}
+
+#[compio::test]
+async fn given_an_unsent_grant_when_the_coordinator_ticks_should_plan_again_before_the_transfer_timeout()
+ {
+    let (shard, _inbox) = owner();
+    let reply = arm(&shard, MovePhase::Probe);
+    let metadata = shard.plane.metadata();
+    let streams = metadata.mux_stm.streams();
+    // Both partitions of the seeded topic start on the source, so a move
+    // stays planned after the refused one.
+    let last = IggyNamespace::new(1, 1, 1);
+    streams.seed_namespace(last, last.inner(), PARTITION_VIEW);
+    let views: Vec<_> = (0..=last.partition_id())
+        .map(|partition| {
+            let namespace = IggyNamespace::new(1, 1, partition);
+            PartitionPlacementView {
+                namespace,
+                created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                view: PARTITION_VIEW,
+            }
+        })
+        .collect();
+    metadata.observe_partition_views(&views);
+    shard
+        .primary_rebalance
+        .borrow_mut()
+        .pending
+        .values_mut()
+        .next()
+        .unwrap()
+        .plan
+        .created_revision = views[0].created_revision;
+
+    shard.bus.disconnected.set(true);
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    shard.bus.disconnected.set(false);
+    assert!(shard.bus.sent.borrow().is_empty());
+
+    let replan_after = STABLE_INTERVAL * 2;
+    assert!(replan_after < TRANSFER_TIMEOUT);
+    tick_with_ready_peers(&shard, shard.bus.monotonic_now() + replan_after).await;
+    assert!(
+        shard
+            .bus
+            .sent
+            .borrow()
+            .iter()
+            .any(|(replica, probe)| *replica == SOURCE
+                && probe.kind == PrimaryRebalanceKind::SourceProbe),
+        "the coordinator must plan again before the transfer timeout"
+    );
+}
