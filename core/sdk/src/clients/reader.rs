@@ -45,6 +45,8 @@ use worker::{lasting_refusal, permanent_refusal, probe_options};
 
 #[cfg(test)]
 mod cluster_tests;
+#[cfg(feature = "reader-diagnostics")]
+mod diagnostics;
 #[cfg(test)]
 pub(crate) mod fixtures;
 pub(crate) mod membership;
@@ -109,6 +111,8 @@ pub struct PartitionReader {
     receiver: mpsc::UnboundedReceiver<Reply>,
     /// The batches of the received replies, one partition each, in arrival order.
     queue: VecDeque<Entry>,
+    #[cfg(feature = "reader-diagnostics")]
+    split_size: diagnostics::BatchSize,
     task: Option<JoinHandle<()>>,
     /// With `CommitAfter::Processing`: the last batch that `next()` returned, which counts once
     /// the application asks for the next one or closes the reader.
@@ -157,6 +161,8 @@ pub struct ReadError {
 
 /// The fixed configuration of a reader.
 pub(crate) struct Config {
+    #[cfg(feature = "reader-diagnostics")]
+    pub(super) queue_probe: Arc<diagnostics::QueueProbe>,
     pub(super) client: IggyRwLock<ClientWrapper>,
     pub(super) stream: Arc<Identifier>,
     pub(super) topic: Arc<Identifier>,
@@ -201,6 +207,8 @@ struct FetchCapacity {
 /// One item of the channel from the fetch loop: the batches of one reply, each of one
 /// partition, in reply order, or an error.
 struct Reply {
+    #[cfg(feature = "reader-diagnostics")]
+    ticket: Option<diagnostics::Ticket>,
     epoch: u64,
     assignment: Option<AssignmentVersion>,
     result: Result<Vec<PolledMessages>, Refusal>,
@@ -216,6 +224,8 @@ struct Refusal {
 }
 
 struct Entry {
+    #[cfg(feature = "reader-diagnostics")]
+    queued_at: Option<Instant>,
     epoch: u64,
     assignment: Option<AssignmentVersion>,
     result: Result<PolledMessages, Refusal>,
@@ -253,6 +263,8 @@ impl PartitionReader {
             shared,
             receiver,
             queue: VecDeque::new(),
+            #[cfg(feature = "reader-diagnostics")]
+            split_size: diagnostics::BatchSize::default(),
             task: Some(task),
             uncounted: None,
             committer,
@@ -289,6 +301,8 @@ impl PartitionReader {
     ) -> Poll<Result<(PolledMessages, Hold), ReadError>> {
         loop {
             if let Some(entry) = self.queue.pop_front() {
+                #[cfg(feature = "reader-diagnostics")]
+                self.split_size.remove_entry(&entry);
                 if let Some(ready) = self.hand_over(entry) {
                     return Poll::Ready(ready);
                 }
@@ -488,9 +502,14 @@ impl PartitionReader {
         let progress = &self.shared.progress;
         let on_read = self.config.on_read();
         self.queue.retain(|entry| {
-            entry
+            let keep = entry
                 .generation()
-                .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read))
+                .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read));
+            #[cfg(feature = "reader-diagnostics")]
+            if !keep {
+                self.split_size.remove_entry(entry);
+            }
+            keep
         });
     }
 
@@ -678,28 +697,43 @@ impl PartitionReader {
         {
             self.shared.progress.record_commit(checkpoint);
         }
+        #[cfg(feature = "reader-diagnostics")]
+        if let Some(queued_at) = entry.queued_at {
+            self.trace_handoff(&batch, queued_at);
+        }
         Some(Ok((batch, hold)))
     }
 
     fn split(&mut self, reply: Reply) {
+        #[cfg(feature = "reader-diagnostics")]
+        let queued_at = reply.ticket.as_ref().map(|ticket| ticket.queued_at);
         let Reply {
             epoch,
             assignment,
             result,
             capacity,
+            ..
         } = reply;
         match result {
             Err(error) => self.queue.push_back(Entry {
+                #[cfg(feature = "reader-diagnostics")]
+                queued_at,
                 epoch,
                 assignment,
                 result: Err(error),
                 capacity,
             }),
-            Ok(batches) => self.queue.extend(batches.into_iter().map(|batch| Entry {
-                epoch,
-                assignment,
-                result: Ok(batch),
-                capacity: Arc::clone(&capacity),
+            Ok(batches) => self.queue.extend(batches.into_iter().map(|batch| {
+                #[cfg(feature = "reader-diagnostics")]
+                self.split_size.add_batch(&batch);
+                Entry {
+                    #[cfg(feature = "reader-diagnostics")]
+                    queued_at,
+                    epoch,
+                    assignment,
+                    result: Ok(batch),
+                    capacity: Arc::clone(&capacity),
+                }
             })),
         }
     }
