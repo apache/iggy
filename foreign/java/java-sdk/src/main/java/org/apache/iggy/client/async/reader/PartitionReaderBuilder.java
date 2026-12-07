@@ -131,6 +131,46 @@ public final class PartitionReaderBuilder {
      *                                      partition id outside 0 to 4294967295
      */
     public CompletableFuture<PartitionReader> build() {
+        validate();
+        long messages = prefetchMessages > 0 ? prefetchMessages : DEFAULT_PREFETCH_MESSAGES;
+        int slots = (int) Math.min(
+                Integer.MAX_VALUE,
+                Math.max(MIN_PREFETCH_SLOTS, Math.min(messages / options.count(), prefetchBytes / options.maxBytes())));
+        var reader = new PartitionReader(
+                transport, partitions == null ? List.of() : partitions, startPosition(), options, slots, retryInterval);
+        return reader.start();
+    }
+
+    /**
+     * Reads a geo topic together with its shadow topics, the topics in this cluster that serve the logs of the other
+     * datacenters, as one consumer. See {@link IggyGeoConsumer}.
+     *
+     * <p>Only a consumer group with a name reads them: the build of the geo consumer refuses a standalone consumer and
+     * a group named by its id. The options of this builder apply to the group's reader of each topic. Set them before
+     * this call.
+     */
+    public IggyGeoConsumerBuilder withShadows() {
+        return new IggyGeoConsumerBuilder(this);
+    }
+
+    ReaderTransport transport() {
+        return transport;
+    }
+
+    /** A builder with the options of this one, for the reader of another topic. */
+    PartitionReaderBuilder copyFor(ReaderTransport other) {
+        PartitionReaderBuilder copy = new PartitionReaderBuilder(other);
+        copy.partitions = partitions;
+        copy.start = start;
+        copy.options = options;
+        copy.prefetchMessages = prefetchMessages;
+        copy.prefetchBytes = prefetchBytes;
+        copy.retryInterval = retryInterval;
+        return copy;
+    }
+
+    /** The checks of {@link #build()} that need no request. */
+    void validate() {
         options.validate();
         if (start.partitionId().isPresent()) {
             throw invalid("A reader starts every partition, so its start cannot be the continuation of one");
@@ -146,13 +186,6 @@ public final class PartitionReaderBuilder {
                     "A reader needs nonnegative prefetch budgets and a positive retry interval");
         }
         requireWirePartitionIds();
-        long messages = prefetchMessages > 0 ? prefetchMessages : DEFAULT_PREFETCH_MESSAGES;
-        int slots = (int) Math.min(
-                Integer.MAX_VALUE,
-                Math.max(MIN_PREFETCH_SLOTS, Math.min(messages / options.count(), prefetchBytes / options.maxBytes())));
-        var reader = new PartitionReader(
-                transport, partitions == null ? List.of() : partitions, startPosition(), options, slots, retryInterval);
-        return reader.start();
     }
 
     private void requireWirePartitionIds() {

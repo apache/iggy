@@ -223,6 +223,44 @@ The TCP builders accept `fromConnectionString`. Only `iggy://` and `iggy+tcp://`
 
 `getMetadataChanges` follows metadata history, and raw requests can target a named replica. See [Metadata changes](/docs/sdk/metadata-changes) and [Client failover](/docs/clustering/client-failover).
 
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `withShadows()` on the reader builder of a consumer group turns it into one `IggyGeoConsumer` over the topic in this cluster and each of its shadow topics:
+
+```java
+IggyGeoConsumer consumer = asyncClient.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.manual()))
+        .withShadows()
+        .sources(GeoSources.BOTH)
+        .build()
+        .get();
+while (running) {
+    GeoReceivedMessage received;
+    try {
+        received = consumer.next().get();
+    } catch (ExecutionException error) {
+        // A GeoReadException of one topic: the consumer reads on.
+        continue;
+    }
+    // origin() is GeoOrigin.local() for the topic in this cluster.
+    process(received.origin(), received.message());
+    consumer.commit(received.checkpoint()).get();
+}
+consumer.shutdown().get();
+```
+
+| Method | Default | Behavior |
+| --- | --- | --- |
+| `sources(...)` | `GeoSources.BOTH` | Read the topic in this cluster, its shadow topics, or both |
+| `discoveryInterval(...)` | Five seconds | How often the consumer lists the streams for shadow topics that appeared or went away |
+
+The options set on the reader builder before `withShadows()` apply to the consumer of each topic, and a change after `build()` reaches none. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. A message counts in its topic only once `next()` yields it, so `shutdown()` stores nothing past the messages it read and did not yield. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. A topic without messages does not hold back the others. `build()` waits for no shadow topic to join its group.
+
+A read error is a `GeoReadException` that names the origin and the stream of the topic. Pass its origin to `seek(origin, partition, start)` to move a stopped partition. The consumer finds only the shadow streams the user may read, and reports a shadow topic it cannot open once. Only a consumer group named by its name on the TCP client can read shadow topics this way, and `build()` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream of the consumer.
+
+The futures of `next()` and `build()` complete on the thread of the consumer, which serves every topic, or on the thread that calls `next()`. A callback must not block: run blocking work with an async variant such as `thenApplyAsync` on an executor of the application. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ## Examples
 
 Runnable examples covering the async client, message headers and envelopes, multi-tenant setups, and TLS live in [examples/java](https://github.com/apache/iggy/tree/server-0.10.0/examples/java). See the [examples page](/docs/sdk/java/examples) for how to run them.
