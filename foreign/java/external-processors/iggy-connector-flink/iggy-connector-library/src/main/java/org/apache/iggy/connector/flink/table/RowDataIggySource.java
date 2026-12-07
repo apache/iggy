@@ -51,7 +51,9 @@ final class RowDataIggySource extends IggySource<RowData> {
                 settings.topic(),
                 settings.consumerGroup(),
                 rowDeserializer,
-                OffsetConfig.builder().build(),
+                OffsetConfig.builder()
+                        .resetStrategy(OffsetConfig.OffsetResetStrategy.EARLIEST)
+                        .build(),
                 settings.pollBatchSize(),
                 settings.geoSources(),
                 settings.discoveryInterval());

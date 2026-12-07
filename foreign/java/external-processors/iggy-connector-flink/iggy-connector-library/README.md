@@ -330,9 +330,10 @@ as `debezium-json`, is refused.
 
 The source has no startup mode option. A job that starts without a checkpoint
 reads each partition after the consumer group's external offset, or after the
-offset the group stored as itself when it has none, or from the start of the
-partition when it has neither, as the DataStream source does. To start
-elsewhere, store the group's external offsets before the job starts.
+offset the group stored as itself when it has none, or from the first message
+that retention kept when it has neither, as the DataStream source does with its
+default `EARLIEST` reset strategy. To start elsewhere, store the group's
+external offsets before the job starts.
 
 #### Metadata columns
 
