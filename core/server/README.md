@@ -404,8 +404,10 @@ revoked during that return hop, the response is denied and the batch can be lost
 Topics have an immutable `partition_resize_policy` creation option. The default,
 `mutable`, permits partition addition and deletion without a bounded cutover or
 per-key ordering across partition layouts. `fixed` rejects both operations with
-`PartitionResizeDisabled` (2023). Existing messages stay in their original
-partitions. Neither policy prevents retention or deletion of the topic.
+`PartitionResizeDisabled` (2023). `grow_only` permits addition and rejects
+deletion with `PartitionResizeDisabled`. Every geo topic has `grow_only`, and
+only a geo topic can have it. Existing messages stay in their original
+partitions. No policy prevents retention or deletion of the topic.
 Set the option through `TopicCreateOptions::partition_resize_policy`, HTTP's
 `options` map, or the CLI's `--set partition_resize_policy=fixed`.
 
@@ -1059,6 +1061,24 @@ Each `[[geo.peers]]` table gives the peer's `origin` and the keys of the peer's
 for `gcs`, with the keys of `[tiered_storage.gcs]`. A cluster reads at most 16
 peers.
 
+`keep_copy = true` in a peer's table makes this cluster copy each long-term
+segment that the peer publishes into its own store, under
+`<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
+it, and serve the peer's shadow topics from that copy alone: a shadow serves a
+segment once it is copied, and keeps serving the copy while the peer's region
+is down. It is off by default. `keep_copy_topics` limits the copy to some of
+the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
+peer gives them. Empty, the default, copies every topic. The [geo topics
+guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
+it costs and what it does not cover. Each shard exports, per peer, the
+segments and bytes its copies stored (`geo_peer_copied_segments_total`,
+`geo_peer_copied_bytes_total`), the passes that stopped early
+(`geo_peer_copy_failures_total`), the segments served from the peer because
+their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+objects it deleted
+(`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
+(`geo_peer_copy_behind_segments`).
+
 An `s3` peer signs with its static keys `access_key_id` and
 `secret_access_key` when both are set. The printed configuration never shows
 them. Without them, it takes the node's credentials in the order of the `s3`
@@ -1066,6 +1086,15 @@ backend: web identity, then the role of the EC2 instance. That role needs
 `s3:GetObject` and `s3:ListBucket` on the peer's bucket. Web identity calls STS
 in the region of `[tiered_storage]`, or in the peer's region when that is
 empty, unless `AWS_ENDPOINT_URL_STS` is set.
+
+With `role_arn`, an `s3` peer signs with the credentials of that IAM role,
+usually one of the peer's AWS account. The node fetches them from STS with
+`AssumeRole`, signed with the credentials above, in the peer's region unless
+`AWS_ENDPOINT_URL_STS` is set, and refreshes them before they expire.
+`external_id` is the `ExternalId` that the role's trust policy asks for. The
+printed configuration never shows it. Both keys are refused on `fs` and `gcs`
+peers. With `keep_copy`, the node reads such a peer's segments with the role and
+writes them to its own store, never copying them inside the store.
 
 A node on which neither source can be chosen does not start: it has no web
 identity variables and `AWS_EC2_METADATA_DISABLED` is `true`. A node that
@@ -1433,12 +1462,12 @@ A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `no
 
 Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
 
-A geo topic keeps its name, its partition count and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `fixed` on it, so adding or deleting its partitions returns `PartitionResizeDisabled` (2023). An update of its name or of any other option returns `OptionNotUpdatable` (4103).
+A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023). A new partition takes sends once the topic's object in the store counts it, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
 Unset, each node applies its own setting. An update can change them, and a reset of one returns `OptionNotResettable` (4104). A normal topic that sets one returns `InvalidOptionValue` (4042). See [durations of a geo topic](docs/GEO_TOPICS.md#durations-of-a-geo-topic).
 
-A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `fixed`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
+A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `grow_only`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
 
 Both keys are critical. A node on a build without them refuses a topic that sets them, and does not serve it as a normal topic.
 

@@ -58,15 +58,15 @@ use iggy::prelude::{
     MetadataTopicChange as RustMetadataTopicChange,
     MetadataTopicDeleted as RustMetadataTopicDeleted, MetadataTopicItem as RustMetadataTopicItem,
     MetadataUserChange as RustMetadataUserChange, MetadataUserIdentity as RustMetadataUserIdentity,
-    MetadataUserPermissionsUpdated as RustMetadataUserPermissionsUpdated, Permissions,
-    StreamPermissions,
+    MetadataUserPermissionsUpdated as RustMetadataUserPermissionsUpdated,
 };
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 
 use crate::client::unsigned_argument;
 use crate::error::to_php_exception;
-use crate::options::options_array;
+use crate::options::{option_kinds, options_array};
+use crate::permissions::permissions_array;
 
 /// One page of the metadata change log, or of the current state, as
 /// `Client::getMetadataChanges()` returns it.
@@ -786,6 +786,13 @@ impl MetadataStreamChange {
         options_view(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
+    }
+
     /// The server could not read the stream's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
     pub fn options_unreadable(&self) -> bool {
@@ -873,6 +880,13 @@ impl MetadataTopicChange {
         options_view(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
+    }
+
     /// The server could not read the topic's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
     pub fn options_unreadable(&self) -> bool {
@@ -922,6 +936,13 @@ impl MetadataTopicItem {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
         options_view(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
     }
 
     /// The server could not read the topic's stored options.
@@ -1386,6 +1407,13 @@ impl MetadataUserChange {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
         options_view(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
     }
 
     /// The server could not read the user's stored options.
@@ -1892,88 +1920,11 @@ fn options_view(
     }
 }
 
-/// Public permissions as nested arrays keyed like the `GET /users/{id}` JSON, with stream
-/// and topic ids as int keys.
-fn permissions_array(permissions: &Permissions) -> PhpResult<ZBox<ZendHashTable>> {
-    let global = &permissions.global;
-    let mut global_array = ZendHashTable::new();
-    for (name, allowed) in [
-        ("manage_servers", global.manage_servers),
-        ("read_servers", global.read_servers),
-        ("manage_users", global.manage_users),
-        ("read_users", global.read_users),
-        ("manage_streams", global.manage_streams),
-        ("read_streams", global.read_streams),
-        ("manage_topics", global.manage_topics),
-        ("read_topics", global.read_topics),
-        ("poll_messages", global.poll_messages),
-        ("send_messages", global.send_messages),
-    ] {
-        global_array
-            .insert(name, allowed)
-            .map_err(to_php_exception)?;
+fn option_kinds_view(options: &MetadataOptions) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+    match options {
+        MetadataOptions::Readable(options) => option_kinds(options).map(Some),
+        MetadataOptions::Unreadable => Ok(None),
     }
-    let mut array = ZendHashTable::new();
-    array
-        .insert("global", global_array)
-        .map_err(to_php_exception)?;
-    let streams = match &permissions.streams {
-        Some(streams) => {
-            let mut streams_array = ZendHashTable::new();
-            for (stream_id, stream) in streams {
-                streams_array
-                    .insert_at_index(id_key(*stream_id)?, stream_permissions_array(stream)?)
-                    .map_err(to_php_exception)?;
-            }
-            Some(streams_array)
-        }
-        None => None,
-    };
-    array.insert("streams", streams).map_err(to_php_exception)?;
-    Ok(array)
-}
-
-fn stream_permissions_array(stream: &StreamPermissions) -> PhpResult<ZBox<ZendHashTable>> {
-    let mut array = ZendHashTable::new();
-    for (name, allowed) in [
-        ("manage_stream", stream.manage_stream),
-        ("read_stream", stream.read_stream),
-        ("manage_topics", stream.manage_topics),
-        ("read_topics", stream.read_topics),
-        ("poll_messages", stream.poll_messages),
-        ("send_messages", stream.send_messages),
-    ] {
-        array.insert(name, allowed).map_err(to_php_exception)?;
-    }
-    let topics = match &stream.topics {
-        Some(topics) => {
-            let mut topics_array = ZendHashTable::new();
-            for (topic_id, topic) in topics {
-                let mut topic_array = ZendHashTable::new();
-                for (name, allowed) in [
-                    ("manage_topic", topic.manage_topic),
-                    ("read_topic", topic.read_topic),
-                    ("poll_messages", topic.poll_messages),
-                    ("send_messages", topic.send_messages),
-                ] {
-                    topic_array
-                        .insert(name, allowed)
-                        .map_err(to_php_exception)?;
-                }
-                topics_array
-                    .insert_at_index(id_key(*topic_id)?, topic_array)
-                    .map_err(to_php_exception)?;
-            }
-            Some(topics_array)
-        }
-        None => None,
-    };
-    array.insert("topics", topics).map_err(to_php_exception)?;
-    Ok(array)
-}
-
-fn id_key(id: usize) -> PhpResult<i64> {
-    i64::try_from(id).map_err(|_| to_php_exception(IggyError::InvalidFormat))
 }
 
 /// An unsigned 64-bit value as an int, or as a decimal string above `PHP_INT_MAX`.

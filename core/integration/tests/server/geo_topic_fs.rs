@@ -125,7 +125,7 @@ async fn given_a_geo_topic_when_producing_should_store_the_sends_and_read_them_b
     assert_eq!(resolved.geo_mode, Some(GeoMode::Geo));
     assert_eq!(
         resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     let mode = details
         .options
@@ -348,7 +348,7 @@ async fn given_a_geo_topic_when_the_server_restarts_should_read_the_sends_and_ta
 }
 
 #[tokio::test]
-async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_options() {
+async fn given_a_geo_topic_when_changing_it_should_take_new_partitions_and_keep_the_rest() {
     let store = tempfile::tempdir().expect("a directory for the object store");
     let mut harness = server_with_fs_store(store.path());
     harness.start().await.expect("the server boots");
@@ -363,14 +363,10 @@ async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_optio
         .await
         .expect("create the geo topic");
 
-    let resize = client
+    client
         .create_partitions(&stream, &topic, 1)
         .await
-        .expect_err("a geo topic refuses new partitions");
-    assert_eq!(
-        resize.as_code(),
-        IggyError::PartitionResizeDisabled.as_code()
-    );
+        .expect("a geo topic takes new partitions");
     let shrink = client
         .delete_partitions(&stream, &topic, 1)
         .await
@@ -406,7 +402,7 @@ async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_optio
         .await
         .expect("get topic")
         .expect("the topic keeps its name");
-    assert_eq!(details.partitions_count, 1);
+    assert_eq!(details.partitions_count, 2);
 
     // The cluster can hold geo topics now, and still refuses the mode
     // clients cannot pick yet.

@@ -156,8 +156,10 @@ iggy message send -p 1 dev events ""
 ### message poll
 
 ```text
-iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> <PARTITION_ID>
+iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 ```
+
+Pass a partition ID unless you use `--consumer-group`. In a consumer group, the server assigns partitions to each member.
 
 **Exactly one** polling strategy is required:
 
@@ -167,12 +169,19 @@ iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID
 | `-f, --first` | Start from the first message in the partition |
 | `-l, --last` | Start from the last message |
 | `-n, --next` | Continue after the stored consumer offset |
+| `--timestamp <TIME>` | Start at the first batch with a broker timestamp at or after `TIME` |
+| `--since <DURATION>` | Look back by a positive duration with a unit, such as `1h` |
+
+`TIME` accepts an RFC 3339 timestamp, microseconds since the Unix epoch, or a positive duration such as `15min`.
+Relative durations use the CLI host's clock.
 
 | Flag | Description |
 | ------ | ------------- |
 | `-m, --message-count <N>` | Number of messages to poll (default: 1) |
 | `-a, --auto-commit` | Submit the current batch's last offset asynchronously before delivering the poll reply. Not an acknowledged offset store |
 | `-c, --consumer <ID>` | Consumer name or ID to poll as (default: `0`) |
+| `-g, --consumer-group <NAME>` | Join an existing group by name and poll the partitions assigned to this member |
+| `--follow` | Keep polling with `--consumer-group` until Ctrl-C. Conflicts with `--message-count` |
 | `-s, --show-headers` | Include message headers in the output |
 | `--output-file <FILE>` | Append polled messages to a binary file instead of printing |
 
@@ -182,6 +191,9 @@ iggy message poll --offset 0 --message-count 10 dev events 1
 
 # Consume incrementally as consumer "reporting"
 iggy message poll --next --auto-commit --consumer reporting dev events 1
+
+# Read up to 10 messages from the past hour
+iggy message poll --since 1h --message-count 10 dev events 1
 ```
 
 Polled messages can be replayed later, for example into another topic:

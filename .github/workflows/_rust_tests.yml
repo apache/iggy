@@ -22,6 +22,10 @@ on:
       timeout-minutes:
         type: number
         default: 60
+      partitions:
+        description: JSON array of the one-based nextest partitions to run
+        type: string
+        default: "[1, 2, 3, 4]"
     secrets:
       CODECOV_TOKEN:
         required: false
@@ -35,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: ${{ fromJSON(inputs.partitions) }}
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
@@ -48,6 +52,7 @@ jobs:
           path: ${{ runner.temp }}/rust-test-build
 
       - name: Run test shard
+        id: shard
         uses: ./.github/actions/rust/pre-merge
         with:
           task: test
@@ -55,6 +60,7 @@ jobs:
           partitions: ${{ strategy.job-total }}
 
       - name: Generate coverage report
+        id: report
         if: always() && !cancelled()
         # Coverage must not block the PR: llvm-profdata rejects the whole
         # merge when a single .profraw file is truncated.
@@ -70,6 +76,7 @@ jobs:
             find target/debug/build -mindepth 3 -maxdepth 3 -type d -name out \
               -execdir mkdir -p fingerprint \;
             cargo llvm-cov report --codecov --output-path codecov.json
+            echo "scope=$(cat "$RUNNER_TEMP/rust-test-build/scope")" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No coverage profiles found; skipping report"
           fi
@@ -77,15 +84,15 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: always() && !cancelled() && hashFiles('codecov.json') != ''
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          name: rust-${{ matrix.partition }}
+          flag: rust
           files: codecov.json
-          disable_search: true
-          flags: rust
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          parts: ${{ strategy.job-total }}
+          # Master replays only a run of every workspace test.
+          complete: ${{ steps.shard.outcome == 'success' && steps.report.outputs.scope == 'workspace' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload reports
         if: always()

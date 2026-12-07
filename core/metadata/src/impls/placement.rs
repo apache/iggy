@@ -390,15 +390,17 @@ impl PlacementState {
                     .map_err(|_| IggyError::InvalidCommand)?
                     .partitions
             }
-            // Only an adoption or a restore adds partitions. Every other
-            // shadow op takes an empty reservation, since the pipeline lists
-            // each of them.
+            // Only an adoption, a restore or a growth adds partitions. Every
+            // other shadow op takes an empty reservation, since the pipeline
+            // lists each of them.
             Operation::ShadowTopic => {
                 match ShadowTopicRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => create.partitions,
                     _ => Vec::new(),
                 }
             }

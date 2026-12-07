@@ -59,6 +59,8 @@ mod durability;
 mod geo_mode;
 mod key;
 mod partition_resize_policy;
+pub mod resource_options_json;
+pub mod topic_option_keys;
 mod topic_type;
 
 pub use catalog::{
@@ -158,248 +160,6 @@ impl OptionValue {
 
 /// Options attached to a stream, topic, or user, keyed by option name.
 pub type ResourceOptions = BTreeMap<HeaderKey, OptionValue>;
-
-/// JSON form for [`ResourceOptions`].
-///
-/// [`HeaderKey`] serializes as a struct (`kind` + base64 `value`), and JSON
-/// object keys must be strings, so the derived impl fails outright with
-/// "key must be a string" the moment a map is non-empty. Every HTTP response
-/// carrying options goes through here instead, rendering the key as its plain
-/// text. Binary transports are unaffected: they never touch serde.
-pub mod resource_options_json {
-    use super::{HeaderKey, HeaderKind, HeaderValue, OptionValue, ResourceOptions};
-    use crate::IggyError;
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
-    use serde::de::Error as _;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::BTreeMap;
-    use std::str::FromStr;
-
-    /// One entry's JSON form: the value as text, its kind, and its provenance.
-    ///
-    /// The text is reversible for every kind, so an HTTP reader rebuilds the
-    /// exact value a binary reader gets: UTF-8 for strings, `true`/`false`,
-    /// base-10 integers, standard padded base64 for raw bytes, and `0x`
-    /// followed by the IEEE-754 bits in fixed-width lowercase hex for floats.
-    #[derive(Serialize, Deserialize)]
-    struct OptionValueJson {
-        value: String,
-        kind: HeaderKind,
-        explicit: bool,
-    }
-
-    /// # Errors
-    ///
-    /// Propagates the serializer's own errors, and a stored value whose bytes
-    /// do not match its kind.
-    pub fn serialize<S: Serializer>(
-        options: &ResourceOptions,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let readable = options
-            .iter()
-            .map(|(key, option)| {
-                Ok((
-                    String::from_utf8_lossy(key.as_bytes()).into_owned(),
-                    OptionValueJson {
-                        value: encode_value(&option.value).map_err(serde::ser::Error::custom)?,
-                        kind: option.value.kind(),
-                        explicit: option.explicit,
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<String, OptionValueJson>, S::Error>>()?;
-        readable.serialize(serializer)
-    }
-
-    /// # Errors
-    ///
-    /// Returns a deserializer error when a key is not a valid option name or a
-    /// value's text does not decode as its kind.
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ResourceOptions, D::Error> {
-        let readable = BTreeMap::<String, OptionValueJson>::deserialize(deserializer)?;
-        readable
-            .into_iter()
-            .map(|(key, option)| {
-                let key = HeaderKey::from_str(&key).map_err(D::Error::custom)?;
-                let value = decode_value(option.kind, &option.value).map_err(D::Error::custom)?;
-                Ok((
-                    key,
-                    OptionValue {
-                        value,
-                        explicit: option.explicit,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// The reversible text of `value` for its kind.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidHeaderValue` when the bytes do not match the kind's size or
-    /// encoding.
-    pub fn encode_value(value: &HeaderValue) -> Result<String, IggyError> {
-        let bytes = value.as_bytes();
-        Ok(match value.kind() {
-            HeaderKind::Raw => STANDARD.encode(bytes),
-            HeaderKind::String => value.as_str()?.to_owned(),
-            HeaderKind::Bool => value.as_bool()?.to_string(),
-            HeaderKind::Int8 => value.as_int8()?.to_string(),
-            HeaderKind::Int16 => value.as_int16()?.to_string(),
-            HeaderKind::Int32 => value.as_int32()?.to_string(),
-            HeaderKind::Int64 => value.as_int64()?.to_string(),
-            HeaderKind::Int128 => value.as_int128()?.to_string(),
-            HeaderKind::Uint8 => value.as_uint8()?.to_string(),
-            HeaderKind::Uint16 => value.as_uint16()?.to_string(),
-            HeaderKind::Uint32 => value.as_uint32()?.to_string(),
-            HeaderKind::Uint64 => value.as_uint64()?.to_string(),
-            HeaderKind::Uint128 => value.as_uint128()?.to_string(),
-            HeaderKind::Float32 => format!("0x{:08x}", value.as_float32()?.to_bits()),
-            HeaderKind::Float64 => format!("0x{:016x}", value.as_float64()?.to_bits()),
-        })
-    }
-
-    /// The value `text` encodes for `kind`, the inverse of [`encode_value`].
-    ///
-    /// # Errors
-    ///
-    /// `InvalidHeaderValue` when the text is not the canonical form of a value
-    /// of that kind.
-    pub fn decode_value(kind: HeaderKind, text: &str) -> Result<HeaderValue, IggyError> {
-        let value = match kind {
-            HeaderKind::Raw => {
-                HeaderValue::from_raw(kind, &STANDARD.decode(text).map_err(invalid)?)?
-            }
-            HeaderKind::String => HeaderValue::try_from(text)?,
-            HeaderKind::Bool => match text {
-                "true" => HeaderValue::from(true),
-                "false" => HeaderValue::from(false),
-                _ => return Err(IggyError::InvalidHeaderValue),
-            },
-            HeaderKind::Int8 => HeaderValue::from(text.parse::<i8>().map_err(invalid)?),
-            HeaderKind::Int16 => HeaderValue::from(text.parse::<i16>().map_err(invalid)?),
-            HeaderKind::Int32 => HeaderValue::from(text.parse::<i32>().map_err(invalid)?),
-            HeaderKind::Int64 => HeaderValue::from(text.parse::<i64>().map_err(invalid)?),
-            HeaderKind::Int128 => HeaderValue::from(text.parse::<i128>().map_err(invalid)?),
-            HeaderKind::Uint8 => HeaderValue::from(text.parse::<u8>().map_err(invalid)?),
-            HeaderKind::Uint16 => HeaderValue::from(text.parse::<u16>().map_err(invalid)?),
-            HeaderKind::Uint32 => HeaderValue::from(text.parse::<u32>().map_err(invalid)?),
-            HeaderKind::Uint64 => HeaderValue::from(text.parse::<u64>().map_err(invalid)?),
-            HeaderKind::Uint128 => HeaderValue::from(text.parse::<u128>().map_err(invalid)?),
-            HeaderKind::Float32 => HeaderValue::from(f32::from_bits(
-                u32::try_from(float_bits(text, 8)?).map_err(invalid)?,
-            )),
-            HeaderKind::Float64 => HeaderValue::from(f64::from_bits(float_bits(text, 16)?)),
-        };
-        // Reject non-canonical text (a leading `+`, padding variants, leading
-        // zeros) so one value has one JSON form.
-        if encode_value(&value)? != text {
-            return Err(IggyError::InvalidHeaderValue);
-        }
-        Ok(value)
-    }
-
-    fn invalid<E>(_: E) -> IggyError {
-        IggyError::InvalidHeaderValue
-    }
-
-    fn float_bits(text: &str, digits: usize) -> Result<u64, IggyError> {
-        let hex = text
-            .strip_prefix("0x")
-            .filter(|hex| hex.len() == digits)
-            .ok_or(IggyError::InvalidHeaderValue)?;
-        u64::from_str_radix(hex, 16).map_err(|_| IggyError::InvalidHeaderValue)
-    }
-}
-
-/// Topic option catalog: the keys `CreateTopic` accepts.
-pub mod topic_option_keys {
-    /// Compression algorithm name (`none`, `gzip`).
-    pub const COMPRESSION_ALGORITHM: &str = "compression_algorithm";
-    /// Message expiry: `Uint64` micros or a humantime string (`7 days`).
-    pub const MESSAGE_EXPIRY: &str = "message_expiry";
-    /// Topic size cap: `Uint64` bytes or a byte-size string (`1 GiB`).
-    pub const MAX_TOPIC_SIZE: &str = "max_topic_size";
-    /// Segment size: `Uint64` bytes or a byte-size string (`128 MiB`).
-    /// Bounded: a 512-byte multiple within
-    /// [`super::MIN_TOPIC_SEGMENT_SIZE`]..=the server's segment ceiling.
-    pub const SEGMENT_SIZE: &str = "segment_size";
-    /// Message completion policy: `String`, either `replicated` or `persisted`.
-    pub const DURABILITY: &str = "durability";
-    pub const CONSUMER_OFFSET_DURABILITY: &str = "consumer_offset_durability";
-    /// Immutable partition-set policy: `String`, either `mutable` or `fixed`.
-    pub const PARTITION_RESIZE_POLICY: &str = "partition_resize_policy";
-    /// Flush the journal once it holds this many messages: `Uint32`.
-    /// Must be non-zero.
-    pub const MESSAGES_REQUIRED_TO_SAVE: &str = "messages_required_to_save";
-    /// Flush the journal once it holds this many bytes: `Uint64` or a
-    /// byte-size string. Paired with [`MESSAGES_REQUIRED_TO_SAVE`];
-    /// whichever threshold trips first flushes.
-    pub const SIZE_OF_MESSAGES_REQUIRED_TO_SAVE: &str = "size_of_messages_required_to_save";
-    /// Reserve the segment's bytes up front on a filesystem that supports it:
-    /// `Bool`, or the strings `true` / `false`. Pairs with
-    /// [`SEGMENT_SIZE`] -- preallocation reserves exactly that much, so
-    /// the two only make sense decided together.
-    pub const PREALLOCATE_SEGMENTS: &str = "preallocate_segments";
-    /// Nodes that store each partition: `Uint32`, create-only. Bounded by
-    /// [`super::MAX_REPLICATION_FACTOR`] and the cluster's node count.
-    pub const REPLICATION_FACTOR: &str = "replication_factor";
-    /// Age roll: `Uint64` micros or a humantime string (`1h`), create-only.
-    /// At least [`super::MIN_SEGMENT_MAX_AGE`], or `never`; refused together
-    /// with [`PREALLOCATE_SEGMENTS`].
-    pub const SEGMENT_MAX_AGE: &str = "segment_max_age";
-    /// Move sealed segments to the object store. An update only turns it on.
-    pub const TIERED_STORAGE: &str = "tiered_storage";
-    /// How long a tiered topic keeps an uploaded segment on local disk. At
-    /// most a finite `message_expiry`.
-    pub const LOCAL_RETENTION_AGE: &str = "local_retention_age";
-    /// Topic-wide cap on the uploaded segments a tiered topic keeps on local
-    /// disk. At most a finite `max_topic_size`.
-    pub const LOCAL_RETENTION_SIZE: &str = "local_retention_size";
-    /// `normal` or `geo`, as a `String`, create-only. See
-    /// [`super::TopicType`].
-    pub const TOPIC_TYPE: &str = "topic_type";
-    /// `geo` or `geo_tiered`, as a `String`, create-only and only on a geo
-    /// topic. See [`super::GeoMode`].
-    pub const GEO_MODE: &str = "geo_mode";
-    /// The longest time a send to a geo topic waits for its upload to start:
-    /// `Uint64` micros or a humantime string, at most
-    /// [`super::FRESH_UPLOAD_INTERVAL_MAX`]. Overrides `[tiered_storage]
-    /// fresh_upload_interval`. This and the five durations below are only
-    /// on a geo topic, where an update can change them but not reset them.
-    pub const FRESH_UPLOAD_INTERVAL: &str = "fresh_upload_interval";
-    /// The shortest time between two uploads of the positions that a geo
-    /// topic's own offset stores wait for, at most
-    /// [`super::CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX`], zero for none.
-    pub const CONSUMER_OFFSET_UPLOAD_INTERVAL: &str = "consumer_offset_upload_interval";
-    /// How often a node uploads a geo topic's changed positions. Not zero.
-    pub const POSITIONS_PUBLISH_INTERVAL: &str = "positions_publish_interval";
-    /// How long a deleted geo topic's tombstone and objects stay. Not zero.
-    pub const TOMBSTONE_GRACE: &str = "tombstone_grace";
-    /// How long a geo topic's group polls wait for the peers' positions after
-    /// a node starts.
-    pub const POSITIONS_RESUME_TIMEOUT: &str = "positions_resume_timeout";
-    /// The longest wait between two long-term rewrites of a geo topic's
-    /// partition, at least [`super::LONG_TERM_REWRITE_MAX_INTERVAL_MIN`].
-    pub const LONG_TERM_REWRITE_MAX_INTERVAL: &str = "long_term_rewrite_max_interval";
-    /// The bytes of what the topic's reads fetch from the object store that
-    /// the nodes keep in memory, divided between its partitions: `Uint64` or
-    /// a byte-size string, zero for none, otherwise at least
-    /// [`super::TOPIC_READ_CACHE_SIZE_MIN`]. Overrides `[tiered_storage]
-    /// read_cache_size`. On every topic type, where an update can change it
-    /// but not reset it.
-    pub const READ_CACHE_SIZE: &str = "read_cache_size";
-    /// The most bytes that readahead fetches in front of a sequential reader
-    /// of the topic, zero for none, otherwise at least
-    /// [`super::TOPIC_READ_AHEAD_MIN`]. Overrides `[tiered_storage]
-    /// read_ahead`, and changes as [`READ_CACHE_SIZE`] does.
-    pub const READ_AHEAD: &str = "read_ahead";
-}
 
 /// Values an absent topic option resolves to at admission.
 ///
@@ -650,21 +410,22 @@ pub fn admit_tiered_storage(
 
 /// Refuse a create that gives a topic a setting its type cannot have.
 ///
-/// Only a geo topic has a mode and the durations of [`GeoTopicDurations`]. A
-/// geo topic moves its messages to the object store on its own write path, so
-/// it cannot also tier its local segments, and it keeps the partition count it
-/// was created with.
+/// Only a geo topic has a mode, the durations of [`GeoTopicDurations`] and the
+/// `grow_only` resize policy. A geo topic moves its messages to the object
+/// store on its own write path, so it cannot also tier its local segments,
+/// and its partitions can be added and never deleted.
 ///
 /// `explicit` holds the keys the request sets. The rules read the request
 /// alone, so the edge and the metadata primary give the same verdict.
 ///
 /// # Errors
 ///
-/// `InvalidOptionValue` naming `geo_mode`, or the first duration it sets,
-/// when `explicit` sets one and does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
+/// `InvalidOptionValue` naming `geo_mode`, the first duration it sets, or
+/// `partition_resize_policy` when it asks for `grow_only`, when `explicit`
+/// does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
 /// `tiered_storage` when `explicit` turns it on, and naming
 /// `partition_resize_policy` when `explicit` sets a policy other than
-/// `fixed`.
+/// `grow_only`.
 pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
     let parsed = TopicCreateOptions::from_resource_options(explicit);
     let refused = if !parsed.is_geo() {
@@ -672,11 +433,15 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
             .geo_mode
             .map(|_| topic_option_keys::GEO_MODE)
             .or_else(|| parsed.geo_durations.keys().next().map(<&str>::from))
+            .or_else(|| {
+                (parsed.partition_resize_policy == Some(PartitionResizePolicy::GrowOnly))
+                    .then_some(topic_option_keys::PARTITION_RESIZE_POLICY)
+            })
     } else if parsed.tiered_storage == Some(true) {
         Some(topic_option_keys::TIERED_STORAGE)
     } else if parsed
         .partition_resize_policy
-        .is_some_and(|policy| policy != PartitionResizePolicy::Fixed)
+        .is_some_and(|policy| policy != PartitionResizePolicy::GrowOnly)
     {
         Some(topic_option_keys::PARTITION_RESIZE_POLICY)
     } else {
@@ -1560,11 +1325,11 @@ impl From<&ResourceOptions> for TopicResolvedOptions {
             compression_algorithm: parsed.compression_algorithm.unwrap_or_default(),
             message_expiry,
             max_topic_size,
-            // Admission stores `fixed` on every geo topic. Any other stored
+            // Admission stores `grow_only` on every geo topic. Any other stored
             // policy is ignored rather than trusted, as a stored mode is on a
             // normal topic.
             partition_resize_policy: match topic_type {
-                TopicType::Geo => PartitionResizePolicy::Fixed,
+                TopicType::Geo => PartitionResizePolicy::GrowOnly,
                 TopicType::Normal => parsed.partition_resize_policy.unwrap_or_default(),
             },
             tiered_storage: parsed.tiered_storage.unwrap_or(DEFAULT_TIERED_STORAGE),
@@ -1814,7 +1579,7 @@ pub struct TopicCreateOptions {
     /// geo topic in the `geo` mode has no choice here either.
     pub consumer_offset_durability: Durability,
     /// Immutable after creation. `None` resolves to
-    /// [`PartitionResizePolicy::Mutable`], or to `Fixed` on a geo topic.
+    /// [`PartitionResizePolicy::Mutable`], or to `GrowOnly` on a geo topic.
     pub partition_resize_policy: Option<PartitionResizePolicy>,
     /// Per-topic message-count flush threshold. `None` resolves to 1024.
     /// `0` is rejected.
@@ -2816,8 +2581,13 @@ mod tests {
             explicit_options(&[
                 (OptionKey::TopicType, "geo"),
                 (OptionKey::TieredStorage, "false"),
+                (OptionKey::PartitionResizePolicy, "grow_only"),
+            ]),
+            explicit_options(&[
+                (OptionKey::TopicType, "normal"),
                 (OptionKey::PartitionResizePolicy, "fixed"),
             ]),
+            explicit_options(&[(OptionKey::PartitionResizePolicy, "mutable")]),
         ] {
             assert_eq!(validate_geo_topic(&admitted), Ok(()));
         }
@@ -2834,6 +2604,17 @@ mod tests {
                 topic_option_keys::GEO_MODE,
             ),
             (
+                explicit_options(&[(OptionKey::PartitionResizePolicy, "grow_only")]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
+            ),
+            (
+                explicit_options(&[
+                    (OptionKey::TopicType, "normal"),
+                    (OptionKey::PartitionResizePolicy, "grow_only"),
+                ]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
+            ),
+            (
                 explicit_options(&[
                     (OptionKey::TopicType, "geo"),
                     (OptionKey::TieredStorage, "true"),
@@ -2844,6 +2625,13 @@ mod tests {
                 explicit_options(&[
                     (OptionKey::TopicType, "geo"),
                     (OptionKey::PartitionResizePolicy, "mutable"),
+                ]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
+            ),
+            (
+                explicit_options(&[
+                    (OptionKey::TopicType, "geo"),
+                    (OptionKey::PartitionResizePolicy, "fixed"),
                 ]),
                 topic_option_keys::PARTITION_RESIZE_POLICY,
             ),
@@ -2923,7 +2711,7 @@ mod tests {
     }
 
     #[test]
-    fn given_stored_type_and_mode_when_resolving_should_fix_partitions_and_place_batches_of_a_geo_topic()
+    fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_place_batches_of_a_geo_topic()
      {
         let stored = |entries: &[(OptionKey, &str)]| -> TopicResolvedOptions {
             TopicResolvedOptions::from(&explicit_options(entries))
@@ -2939,7 +2727,7 @@ mod tests {
             (OptionKey::TopicType, "geo"),
             (OptionKey::PartitionResizePolicy, "mutable"),
         ]);
-        assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::Fixed);
+        assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::GrowOnly);
         assert!(geo.runtime.places_batches);
         assert!(!geo.runtime.tiered_storage);
         let geo_tiered = stored(&[
@@ -2948,7 +2736,7 @@ mod tests {
         ]);
         assert_eq!(
             geo_tiered.partition_resize_policy,
-            PartitionResizePolicy::Fixed
+            PartitionResizePolicy::GrowOnly
         );
         assert!(!geo_tiered.runtime.places_batches);
     }

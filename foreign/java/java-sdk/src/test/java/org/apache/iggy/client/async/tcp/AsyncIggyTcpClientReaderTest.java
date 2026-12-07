@@ -29,7 +29,9 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
+import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.CommitPolicy;
@@ -40,6 +42,8 @@ import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
@@ -378,6 +382,54 @@ class AsyncIggyTcpClientReaderTest {
                 transport.read(targets, 1, false, options).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
                 assertThat(fetchOps).containsExactly(syncedAfterTheJoinAt);
+            } finally {
+                client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            served.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    static List<Arguments> refusedJoins() {
+        IggyErrorCode missingId = IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND;
+        IggyErrorCode missingName = IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND;
+        return List.of(
+                Arguments.of(Consumer.group(ConsumerId.of("readers")), missingId, missingName),
+                Arguments.of(Consumer.group(7L), missingId, missingName),
+                Arguments.of(
+                        Consumer.group(ConsumerId.of("readers")),
+                        IggyErrorCode.TOPIC_ID_NOT_FOUND,
+                        IggyErrorCode.TOPIC_ID_NOT_FOUND));
+    }
+
+    /**
+     * The server answers the join of a missing group with the code of a missing id, also for a named group. The join
+     * reports the code of a missing name, as the other SDKs do, and its raw code stays the code of the server. It asks
+     * the server once, so no group can go away between a look-up and the join. Any other refusal stays as it is.
+     */
+    @ParameterizedTest(name = "{0} refused with {1}")
+    @MethodSource("refusedJoins")
+    void shouldReportTheJoinOfAMissingGroupAsANameNotFound(
+            Consumer group, IggyErrorCode refusal, IggyErrorCode reported) throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            CompletableFuture<Void> served = singleNode(socket, request -> {
+                if (request.operation() == VsrOperation.JOIN_CONSUMER_GROUP) {
+                    return Response.committed(
+                            request.operation(),
+                            ASSIGNED_AT,
+                            Unpooled.buffer().writeIntLE(1).writeIntLE(0).writeIntLE(refusal.getCode()));
+                }
+                return unexpected(request);
+            });
+            AsyncIggyTcpClient client = signedIn(socket);
+            try {
+                var transport = new TcpReaderTransport(client, StreamId.of(1L), TopicId.of(1L), group);
+
+                assertThatThrownBy(() -> transport.join().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(IggyResourceNotFoundException.class, error -> {
+                            assertThat(error.getErrorCode()).isEqualTo(reported);
+                            assertThat(error.getRawErrorCode()).isEqualTo(refusal.getCode());
+                        });
             } finally {
                 client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             }

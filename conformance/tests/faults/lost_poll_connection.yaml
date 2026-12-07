@@ -16,7 +16,7 @@
 # under the License.
 
 # Ported from given_uncertain_poll_progress_when_a_reply_is_lost_should_end_without_replay in
-# core/sdk/src/driver.rs, with the lost link of its HangUp answer. The first test matches the
+# core/sdk/src/driver/tests/lanes.rs, with the lost link of its HangUp answer. The first test matches the
 # operation id of 14010 against the frames, which needs an SDK that names an operation by its
 # request number. The second test runs the same operations and checks frames that name no
 # operation id, so an SDK with a local recovery handle shows that the blocked poll and the

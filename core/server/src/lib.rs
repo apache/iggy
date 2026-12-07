@@ -82,6 +82,7 @@ pub(crate) mod incarnation_deletes;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;
+pub(crate) mod peer_copy_sweep;
 pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
