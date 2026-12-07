@@ -120,6 +120,8 @@ final class FakeTransport implements ReaderTransport {
     final List<String> events = new CopyOnWriteArrayList<>();
     // The context of every store and delete in order.
     final List<PartitionContext> written = new CopyOnWriteArrayList<>();
+    // The directory of a geo consumer over this transport, or null for none.
+    volatile TopicDirectory directory;
     private final boolean group;
     private volatile Function<List<Long>, List<List<Long>>> grouper = partitions -> List.of(partitions);
     // A group write with an unknown outcome blocks the later ones until its abandon, as the metadata lane does.
@@ -333,6 +335,11 @@ final class FakeTransport implements ReaderTransport {
         return lookupReply.thenApply(ignored -> Optional.ofNullable(offsets.get(partition))
                 .map(BigInteger::valueOf)
                 .map(offset -> new ConsumerOffsetInfo(partition, offset, offset)));
+    }
+
+    @Override
+    public Optional<TopicDirectory> directory() {
+        return Optional.ofNullable(directory);
     }
 
     @Override

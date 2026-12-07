@@ -22,6 +22,7 @@ use journal::durable_storage::{
 };
 use server_common::iobuf::{Frozen, Owned};
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -202,6 +203,19 @@ impl DurableFile for WalFile {
         match self {
             Self::Disk(file) => DurableFile::preallocate(file, path, length).await,
             Self::Injected(file) => file.preallocate(path, length).await,
+        }
+    }
+
+    fn start_write_back(&self, range: Range<u64>) -> bool {
+        match self {
+            Self::Disk(file) => DurableFile::start_write_back(file, range),
+            Self::Injected(_) => false,
+        }
+    }
+
+    fn drop_cached(&self, range: Range<u64>) {
+        if let Self::Disk(file) = self {
+            DurableFile::drop_cached(file, range);
         }
     }
 
