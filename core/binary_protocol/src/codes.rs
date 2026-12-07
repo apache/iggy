@@ -80,6 +80,9 @@ pub const STORE_CONSUMER_OFFSET_CODE: u32 = 121;
 pub const DELETE_CONSUMER_OFFSET_CODE: u32 = 122;
 // 123 was GET_CONSUMER_OFFSET_ROUTING. Never reuse it: released clients still send it.
 // 124 was DELETE_CONSUMER_OFFSET_2. Never reuse it.
+/// The consumer positions that a node holds of one log of a `geo_link`
+/// topic, which a peer cluster reads over its link.
+pub const GET_GEO_POSITIONS_CODE: u32 = 125;
 
 // -- Streams --
 pub const GET_STREAM_CODE: u32 = 200;
@@ -171,6 +174,7 @@ mod tests {
         GET_CONSUMER_OFFSET_CODE,
         STORE_CONSUMER_OFFSET_CODE,
         DELETE_CONSUMER_OFFSET_CODE,
+        GET_GEO_POSITIONS_CODE,
         GET_STREAM_CODE,
         GET_STREAMS_CODE,
         CREATE_STREAM_CODE,

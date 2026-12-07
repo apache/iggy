@@ -17,10 +17,12 @@
 
 pub mod delete_consumer_offset;
 pub mod get_consumer_offset;
+pub mod get_geo_positions;
 pub mod store_consumer_offset;
 
 pub use delete_consumer_offset::DeleteConsumerOffsetRequest;
 pub use get_consumer_offset::GetConsumerOffsetRequest;
+pub use get_geo_positions::GetGeoPositionsRequest;
 pub use store_consumer_offset::StoreConsumerOffsetRequest;
 
 /// Server projection appends this immutable owner token to replicated offset bodies.

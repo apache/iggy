@@ -16,10 +16,14 @@
 // under the License.
 
 mod delete_consumer_offset;
+pub mod geo_positions;
 pub mod get_consumer_offset;
 mod store_consumer_offset;
 
 pub use super::EmptyResponse;
 pub use delete_consumer_offset::DeleteConsumerOffsetResponse;
+pub use geo_positions::{
+    GeoHolder, GeoPartitionPositions, GeoPositionEntry, GeoPositionValue, GeoPositionsResponse,
+};
 pub use get_consumer_offset::ConsumerOffsetResponse;
 pub use store_consumer_offset::StoreConsumerOffsetResponse;
