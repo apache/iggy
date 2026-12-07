@@ -48,6 +48,9 @@ mod geo_topic_fs;
 // A geo topic in the `geo_link` mode on the `fs` object store, in the cluster
 // that writes it: a replicated topic that tiers into the cluster's own bucket.
 mod geo_link_fs;
+// Two clusters on fs: a geo_link topic of one becomes a linked shadow topic
+// in the other, with a log of its own that refuses client sends.
+mod geo_link_shadow_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
