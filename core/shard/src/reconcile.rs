@@ -24,7 +24,7 @@ use super::validate_sender_ordering;
 #[cfg(any(test, feature = "simulator"))]
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
-use consensus::PartitionsHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -235,7 +235,17 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
         committed_up_to: u64,
-    ) {
+    ) where
+        M: StreamsFrontend,
+    {
+        // The peers that pull a `geo_link` topic hold what they did not pull
+        // yet, through the positions they keep here.
+        let holders = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .geo_link_holders(namespace);
         // The policy and the watermark belong to `created_revision`. Judged
         // against any other incarnation they would truncate a topic that
         // never had this policy.
@@ -244,7 +254,9 @@ where
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| partition.created_revision() == created_revision)
-            .and_then(|partition| partition.total_retention_end(now, message_expiry, max_bytes));
+            .and_then(|partition| {
+                partition.total_retention_end_held(now, message_expiry, max_bytes, &holders)
+            });
         // The same decision comes back on every tick until the replicas
         // enforce it, and committing it again would only wake every
         // reconciler.

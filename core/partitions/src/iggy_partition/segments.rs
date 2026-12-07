@@ -537,6 +537,22 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
     ) -> Option<u64> {
+        self.total_retention_end_held(now, message_expiry, max_bytes, &[])
+    }
+
+    /// [`Self::total_retention_end`], held also at the offset that each of
+    /// the external groups `holders` stored here. An external group holds no
+    /// retention otherwise. The peers that pull a `geo_link` topic keep their
+    /// positions as such groups, so a peer that lags holds the messages it
+    /// did not pull yet. A holder without a stored offset holds nothing.
+    #[must_use]
+    pub fn total_retention_end_held(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        holders: &[u32],
+    ) -> Option<u64> {
         let consensus = &self.consensus;
         if !self.is_tiered()
             || !consensus.is_primary()
@@ -546,13 +562,13 @@ where
         {
             return None;
         }
-        retention_end(
-            self.log.segments(),
-            now,
-            message_expiry,
-            max_bytes,
-            self.min_committed_offset().map(|(barrier, _, _)| barrier),
-        )
+        let consumers = self.min_committed_offset().map(|(barrier, _, _)| barrier);
+        let held = holders
+            .iter()
+            .filter_map(|&group_id| self.external_group_offset(group_id))
+            .min();
+        let barrier = consumers.into_iter().chain(held).min();
+        retention_end(self.log.segments(), now, message_expiry, max_bytes, barrier)
     }
 
     /// What the retention policy of a topic that places its batches removes

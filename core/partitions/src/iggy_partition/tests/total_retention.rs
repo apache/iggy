@@ -353,3 +353,40 @@ async fn given_expired_remote_segments_when_no_truncation_is_committed_should_ke
     }
     assert_eq!(partition.chain_trim_point(), None);
 }
+
+#[compio::test]
+async fn given_a_link_position_when_the_primary_decides_should_hold_retention_until_it_moves_or_goes()
+ {
+    const LINK_GROUP: u32 = 5;
+    let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
+    let decide = |holders: &[u32]| {
+        partition.total_retention_end_held(an_hour_from_now(), one_second(), Some(0), holders)
+    };
+    // A holder that stored nothing yet holds nothing.
+    assert_eq!(decide(&[LINK_GROUP]), Some(SEALED[1].1));
+
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 2, 2);
+    assert_eq!(decide(&[LINK_GROUP]), Some(SEALED[0].1));
+    // An external group that is not a holder never holds retention.
+    assert_eq!(decide(&[]), Some(SEALED[1].1));
+    assert_eq!(
+        partition.total_retention_end(an_hour_from_now(), one_second(), Some(0)),
+        Some(SEALED[1].1)
+    );
+
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 0, 0);
+    assert_eq!(decide(&[LINK_GROUP]), None);
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 3, 3);
+    assert_eq!(decide(&[LINK_GROUP]), Some(SEALED[1].1));
+
+    // The lowest of two holders holds, and a consumer below both holds more.
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1, 1, 1);
+    assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[0].1));
+    commit_consumer_offset(&partition, 0);
+    assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), None);
+    partition.consumer_offsets.borrow_mut().clear();
+
+    // Deleting the group of a holder deletes its offset, which releases it.
+    partition.forget_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1);
+    assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[1].1));
+}
