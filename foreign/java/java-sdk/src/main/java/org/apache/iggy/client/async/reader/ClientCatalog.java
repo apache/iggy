@@ -19,6 +19,9 @@
 
 package org.apache.iggy.client.async.reader;
 
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.stream.StreamDetails;
@@ -31,7 +34,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Finds and opens the topics of a geo consumer through the client of its reader, with the options of the reader
- * builder for each topic.
+ * builder for each topic. It takes a copy of the builder, so a change of the builder after the build reaches no topic.
  */
 final class ClientCatalog implements LogCatalog {
     private final PartitionReaderBuilder reader;
@@ -94,7 +97,36 @@ final class ClientCatalog implements LogCatalog {
 
     @Override
     public CompletableFuture<LogConsumer> openShadow(String stream, String topic) {
-        ReaderTransport transport = directory.transport(StreamId.of(stream), TopicId.of(topic));
-        return IggyConsumer.build(reader.copyFor(transport)).thenApply(LogConsumer::of);
+        StreamId streamId = StreamId.of(stream);
+        TopicId topicId = TopicId.of(topic);
+        ReaderTransport transport = directory.transport(streamId, topicId);
+        return createGroup(transport, streamId, topicId)
+                .thenCompose(ignored -> IggyConsumer.build(reader.copyFor(transport)))
+                .thenApply(LogConsumer::of);
+    }
+
+    /**
+     * Creates the group on a shadow topic that has none, as the Rust geo consumer does, since an application cannot
+     * create it before the shadow appears. A create that another member won counts as done. A create with an unknown
+     * outcome is abandoned, so the later metadata writes of the client go on, and the next try of the shadow looks the
+     * group up again.
+     */
+    private CompletableFuture<Void> createGroup(ReaderTransport transport, StreamId streamId, TopicId topicId) {
+        ConsumerId group = directory.consumer().id();
+        return directory
+                .getConsumerGroup(streamId, topicId, group)
+                .thenCompose(found -> found.isPresent()
+                        ? CompletableFuture.completedFuture(null)
+                        : directory
+                                .createConsumerGroup(streamId, topicId, group.getName())
+                                .<Void>thenApply(created -> null)
+                                .exceptionallyCompose(error -> groupExists(error)
+                                        ? CompletableFuture.completedFuture(null)
+                                        : ReaderSupport.releaseUnknown(transport, error)));
+    }
+
+    private static boolean groupExists(Throwable error) {
+        return ReaderSupport.unwrap(error) instanceof IggyServerException server
+                && server.getErrorCode() == IggyErrorCode.CONSUMER_GROUP_NAME_ALREADY_EXISTS;
     }
 }

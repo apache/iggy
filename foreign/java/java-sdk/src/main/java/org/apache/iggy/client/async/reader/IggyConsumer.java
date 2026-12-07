@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
@@ -63,6 +64,8 @@ public final class IggyConsumer {
     private long seeks;
     private ReceivedMessage uncounted;
     private CompletableFuture<ReceivedMessage> waiting;
+    // The wait of an IggyGeoConsumer for a held message, which hands nothing over.
+    private CompletableFuture<Void> arrival;
     private CompletableFuture<PolledMessages> reading;
     private boolean waitingProcesses;
     private volatile boolean stopping;
@@ -98,6 +101,46 @@ public final class IggyConsumer {
         loop = done;
         step(handler, done);
         return done;
+    }
+
+    /**
+     * Hands the next held message over at once, as {@link #next()} does, or returns empty when the consumer holds none.
+     * An {@link IggyGeoConsumer} takes a message only when it yields it, so the messages that it does not yield stay
+     * uncounted.
+     */
+    synchronized Optional<ReceivedMessage> poll() {
+        countUncounted();
+        dropSpent();
+        if (stopping || held.isEmpty()) {
+            return Optional.empty();
+        }
+        ReceivedMessage message = handOver(held.peekFirst());
+        if (after == CommitAfter.PROCESSING) {
+            uncounted = message;
+        }
+        return Optional.of(message);
+    }
+
+    /**
+     * Completes once the consumer holds a message for {@link #poll()}, and fails with the error of a read. It hands
+     * nothing over, and a cancel leaves the batch of its read in the reader.
+     */
+    synchronized CompletableFuture<Void> awaitHeld() {
+        CompletableFuture<Void> result = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                synchronized (IggyConsumer.this) {
+                    boolean cancelled = super.cancel(mayInterruptIfRunning);
+                    if (cancelled && arrival == this && reading != null && (waiting == null || waiting.isDone())) {
+                        reading.cancel(false);
+                    }
+                    return cancelled;
+                }
+            }
+        };
+        arrival = result;
+        resumeArrival();
+        return result;
     }
 
     /** See {@link PartitionReader#commit}. */
@@ -151,6 +194,9 @@ public final class IggyConsumer {
         synchronized (this) {
             if (waiting != null && !waiting.isDone()) {
                 waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            }
+            if (arrival != null && !arrival.isDone()) {
+                arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
             }
             running = loop;
         }
@@ -246,10 +292,7 @@ public final class IggyConsumer {
             waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        while (!held.isEmpty()
-                && held.peekFirst().index == held.peekFirst().batch.messages().size()) {
-            held.pollFirst();
-        }
+        dropSpent();
         if (!held.isEmpty()) {
             CompletableFuture<ReceivedMessage> result = waiting;
             waiting = null;
@@ -260,11 +303,40 @@ public final class IggyConsumer {
             result.complete(message);
             return;
         }
+        read();
+    }
+
+    private void resumeArrival() {
+        if (arrival == null || arrival.isDone()) {
+            return;
+        }
+        if (stopping) {
+            arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            return;
+        }
+        dropSpent();
+        if (!held.isEmpty()) {
+            CompletableFuture<Void> ready = arrival;
+            arrival = null;
+            ready.complete(null);
+            return;
+        }
+        read();
+    }
+
+    private void read() {
         if (reading != null) {
             return;
         }
         reading = reader.nextBatch();
         reading.whenComplete(this::receiveBatch);
+    }
+
+    private void dropSpent() {
+        while (!held.isEmpty()
+                && held.peekFirst().index == held.peekFirst().batch.messages().size()) {
+            held.pollFirst();
+        }
     }
 
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
@@ -273,6 +345,9 @@ public final class IggyConsumer {
         if (error != null) {
             if (waiting != null) {
                 waiting.completeExceptionally(unwrap(error));
+            }
+            if (arrival != null) {
+                arrival.completeExceptionally(unwrap(error));
             }
             return;
         }
@@ -283,6 +358,7 @@ public final class IggyConsumer {
             held.addLast(new Held(next));
         }
         resumeTake();
+        resumeArrival();
     }
 
     private synchronized void applied(long partitionId, long seek, boolean moved) {
@@ -298,6 +374,7 @@ public final class IggyConsumer {
             parked.remove(partitionId);
             held.addAll(kept.batches());
             resumeTake();
+            resumeArrival();
         }
     }
 

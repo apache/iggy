@@ -133,62 +133,78 @@ final class FakeGeoCatalog implements LogCatalog {
         return new ReadException(OptionalLong.empty(), serverError(code), Optional.empty());
     }
 
-    /** One consumer of a topic, which hands over the messages that a test offers. */
+    /**
+     * One consumer of a topic, which hands over the messages that a test offers. A message counts as handed over once
+     * {@link #poll()} takes it, and an error comes from {@link #awaitHeld()}.
+     */
     static final class Log implements LogConsumer {
         final List<Checkpoint> commits = new CopyOnWriteArrayList<>();
         final List<Checkpoint> marks = new CopyOnWriteArrayList<>();
         final List<Long> seeks = new CopyOnWriteArrayList<>();
+        // The offsets that poll() handed over, in order.
+        final List<Long> handedOver = new CopyOnWriteArrayList<>();
         final AtomicInteger counted = new AtomicInteger();
-        final AtomicInteger nexts = new AtomicInteger();
+        final AtomicInteger awaits = new AtomicInteger();
         final AtomicInteger shutdowns = new AtomicInteger();
+        volatile CompletableFuture<Void> seekReply = CompletableFuture.completedFuture(null);
         volatile CompletableFuture<Void> shutdownReply = CompletableFuture.completedFuture(null);
         private final Deque<Object> held = new ArrayDeque<>();
-        private CompletableFuture<ReceivedMessage> waiting;
+        private CompletableFuture<Void> arrival;
 
         /** Offers a message at each of {@code offsets} of partition 1. */
         synchronized void offer(long... offsets) {
             for (long offset : offsets) {
-                hand(message(1, offset));
+                held.addLast(message(1, offset));
             }
+            wake();
         }
 
-        /** The messages and errors that no read took yet. */
+        /** The messages and errors that the consumer did not take yet. */
         synchronized int held() {
             return held.size();
         }
 
         synchronized void fail(RuntimeException error) {
-            hand(error);
+            held.addLast(error);
+            wake();
         }
 
-        private void hand(Object result) {
-            if (waiting != null && !waiting.isDone()) {
-                CompletableFuture<ReceivedMessage> next = waiting;
-                waiting = null;
-                complete(next, result);
-                return;
+        private void wake() {
+            if (arrival != null && !arrival.isDone()) {
+                CompletableFuture<Void> waiting = arrival;
+                arrival = null;
+                complete(waiting);
             }
-            held.addLast(result);
         }
 
         @Override
-        public synchronized CompletableFuture<ReceivedMessage> next() {
-            nexts.incrementAndGet();
-            CompletableFuture<ReceivedMessage> next = new CompletableFuture<>();
-            Object result = held.pollFirst();
-            if (result != null) {
-                complete(next, result);
-            } else {
-                waiting = next;
+        public synchronized Optional<ReceivedMessage> poll() {
+            if (!(held.peekFirst() instanceof ReceivedMessage message)) {
+                return Optional.empty();
             }
-            return next;
+            held.pollFirst();
+            handedOver.add(message.checkpoint().offset().longValue());
+            return Optional.of(message);
         }
 
-        private static void complete(CompletableFuture<ReceivedMessage> next, Object result) {
-            if (result instanceof RuntimeException error) {
-                next.completeExceptionally(error);
+        @Override
+        public synchronized CompletableFuture<Void> awaitHeld() {
+            awaits.incrementAndGet();
+            CompletableFuture<Void> waiting = new CompletableFuture<>();
+            if (held.isEmpty()) {
+                arrival = waiting;
             } else {
-                next.complete((ReceivedMessage) result);
+                complete(waiting);
+            }
+            return waiting;
+        }
+
+        private void complete(CompletableFuture<Void> waiting) {
+            if (held.peekFirst() instanceof RuntimeException error) {
+                held.pollFirst();
+                waiting.completeExceptionally(error);
+            } else {
+                waiting.complete(null);
             }
         }
 
@@ -212,7 +228,7 @@ final class FakeGeoCatalog implements LogCatalog {
         @Override
         public CompletableFuture<Void> seek(long partitionId, PollingStrategy start) {
             seeks.add(partitionId);
-            return CompletableFuture.completedFuture(null);
+            return seekReply;
         }
 
         @Override
