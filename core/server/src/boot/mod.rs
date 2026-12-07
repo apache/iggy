@@ -66,6 +66,7 @@ use crate::boot::topology::{
 };
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
+use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
 use crate::join::{JoinRecord, ServerJoinAuthority};
 use crate::partition_helpers::{
@@ -348,9 +349,11 @@ pub fn bootstrap(
     let object_store_answered =
         crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
     crate::geo_peers::preflight(&config.geo)?;
+    crate::geo_links::preflight(&config.geo)?;
     crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
     let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
     let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
+    let geo_links = crate::geo_links::node_links(&config.geo)?;
     // The sync GetStats read path has no access to server config, so capture
     // the data directory here for its disk-usage reporting.
     crate::sysinfo_probe::init_stats_data_path(config.get_system_path().into());
@@ -527,6 +530,7 @@ pub fn bootstrap(
         let tiered_store_for_shard = tiered_store.clone();
         let geo_peer_statuses_for_shard = geo_peer_statuses.clone();
         let geo_peer_auth_for_shard = geo_peer_auth.clone();
+        let geo_links_for_shard = geo_links.clone();
         let primary_handoff_for_shard = Arc::clone(&primary_handoff);
         let admission_for_shard = admission.cloned();
         let handle = match thread::Builder::new()
@@ -555,6 +559,7 @@ pub fn bootstrap(
                     tiered_store_for_shard,
                     geo_peer_statuses_for_shard,
                     geo_peer_auth_for_shard,
+                    geo_links_for_shard,
                     primary_handoff_for_shard,
                 )
             }) {
@@ -636,6 +641,7 @@ async fn shard_main(
     tiered_store: SharedStore,
     geo_peer_statuses: Vec<SharedPeerStatus>,
     geo_peer_auth: PeerAuth,
+    geo_links: NodeLinks,
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id, admission)?;
@@ -1194,6 +1200,7 @@ async fn shard_main(
         &geo_peer_statuses,
         &geo_peer_auth,
     );
+    crate::geo_links::start(&shard, &geo_links);
     shard.set_geo_positions(crate::peer_positions::settings(&config.geo));
 
     // Segment cleaner: runs on every shard (each replica trims its own log,

@@ -593,8 +593,19 @@ impl PeerLinks {
     ) -> Result<VerifiedLink, LinkUnusable> {
         let expected = peer.status.get().cluster_uid;
         match IdentityVerdict::of(&peer.origin, expected, identity) {
-            IdentityVerdict::Verified { cluster_uid } => {
-                let cluster_uid = peer.status.expect_cluster(cluster_uid);
+            IdentityVerdict::Verified { cluster_uid: found } => {
+                // Another shard can record its first cluster between the
+                // read of `expected` and this one.
+                let cluster_uid = peer.status.expect_cluster(found);
+                if cluster_uid != found {
+                    peer.checked.set(None);
+                    let unusable = LinkUnusable::WrongCluster {
+                        expected: cluster_uid,
+                        found,
+                    };
+                    self.mismatched(peer, &unusable);
+                    return Err(unusable);
+                }
                 peer.checked.set(Some((session, cluster_uid)));
                 self.transition(peer, LinkState::Connected, &identity.name);
                 Ok(VerifiedLink {

@@ -73,6 +73,7 @@ pub(crate) mod wire;
 pub(crate) mod http;
 
 // background: per-shard maintenance loops.
+pub(crate) mod geo_links;
 pub(crate) mod geo_passes;
 pub use geo_passes::GeoPasses;
 pub(crate) mod geo_peers;

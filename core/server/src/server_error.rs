@@ -565,6 +565,11 @@ pub enum ServerError {
     GeoPeer { origin: String, reason: String },
     #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
     GeoPeerCopy { origin: String, reason: String },
+    #[error("the resolver of the geo peers' links cannot start")]
+    GeoLinkResolver {
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]

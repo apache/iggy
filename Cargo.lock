@@ -10140,6 +10140,7 @@ dependencies = [
  "mime_guess",
  "nix",
  "partitions",
+ "peer_link",
  "proc-macro2",
  "prometheus-client",
  "quote",
