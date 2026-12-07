@@ -302,3 +302,113 @@ fn given_shadow_partitions_when_asking_where_the_link_pulls_them_from_should_nam
         None
     );
 }
+
+fn created_revisions(inner: &StreamsInner, stream_id: usize, topic_id: usize) -> Vec<u64> {
+    inner.items[stream_id].topics[topic_id]
+        .partitions
+        .iter()
+        .map(|partition| partition.created_revision)
+        .collect()
+}
+
+#[test]
+fn given_a_geo_link_topic_when_adding_partitions_should_keep_one_incarnation_and_its_link_holders()
+{
+    let link_group = link_group_name(PEER);
+    let mut inner = link_origin_topics(&[&link_group]);
+    let (topic_id, topic) = inner.items[0]
+        .topics
+        .iter()
+        .find(|(_, topic)| &*topic.name == "linked")
+        .unwrap();
+    let incarnation = topic.partitions[0].created_revision;
+    let grow = CreatePartitionsWithAssignmentsRequest {
+        request: CreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(u32::try_from(topic_id).unwrap()),
+            partitions_count: 2,
+        },
+        partitions: assignments(2)
+            .into_iter()
+            .map(|assignment| CreatedPartitionAssignment {
+                consensus_group_id: assignment.consensus_group_id + 10,
+                ..assignment
+            })
+            .collect(),
+    };
+    let revision = inner.revision;
+
+    assert_eq!(apply_at(&mut inner, 4, &grow), 0);
+
+    assert!(inner.revision > revision);
+    assert_eq!(
+        created_revisions(&inner, 0, topic_id),
+        vec![incarnation; 3],
+        "a peer fetches and positions every partition under one incarnation"
+    );
+    let holders = Streams::from(inner);
+    assert_eq!(
+        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 2)),
+        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 0)),
+    );
+    assert_eq!(
+        holders
+            .geo_link_holders(IggyNamespace::new(0, topic_id, 2))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn given_a_linked_shadow_when_its_peer_grows_should_pull_the_added_partitions_under_its_incarnation()
+ {
+    let mut inner = StreamsInner::new();
+    let stream_id = adopted(&mut inner, GeoMode::GeoLink);
+    let shadow_partition =
+        inner.items[stream_id as usize].topics[PEER_TOPIC as usize].partitions[0].created_revision;
+    let grow = ShadowTopicRequest::AddPartitions {
+        target: ShadowTopicTarget {
+            stream_id,
+            source: ShadowStream {
+                origin: PEER.to_owned(),
+                cluster_uid: 0x0b0b,
+                stream_id: 7,
+            },
+            topic_id: PEER_TOPIC,
+            created_revision: 41,
+        },
+        partition_count: 4,
+        create: Box::new(CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                topic_id: WireIdentifier::numeric(PEER_TOPIC),
+                partitions_count: 2,
+            },
+            partitions: assignments(2)
+                .into_iter()
+                .map(|assignment| CreatedPartitionAssignment {
+                    consensus_group_id: assignment.consensus_group_id + 10,
+                    ..assignment
+                })
+                .collect(),
+        }),
+    };
+
+    assert_eq!(apply_at(&mut inner, 3, &grow), 0);
+
+    assert_eq!(
+        created_revisions(&inner, stream_id as usize, PEER_TOPIC as usize),
+        vec![shadow_partition; 4]
+    );
+    let streams = Streams::from(inner);
+    for partition_id in 0..4 {
+        let source = streams
+            .linked_shadow_source(IggyNamespace::new(
+                stream_id as usize,
+                PEER_TOPIC as usize,
+                partition_id,
+            ))
+            .expect("the link pulls every partition");
+        assert_eq!(source.incarnation, 41, "partition {partition_id}");
+    }
+}

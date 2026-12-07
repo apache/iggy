@@ -1098,11 +1098,8 @@ pub fn add_partitions(
             }
             resolved.push(resolved_id_usize);
         }
-        // The object store and the peers address every partition of a geo
-        // or shadow topic under the topic's one incarnation, and such a
-        // topic never deletes a partition, so no id comes back at it.
         let incarnation = topic
-            .skips_object_deletes()
+            .shares_one_incarnation()
             .then(|| topic.partitions.first().map(|first| first.created_revision))
             .flatten();
         (resolved, members, incarnation)

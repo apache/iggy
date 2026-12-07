@@ -170,9 +170,11 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// `geo_link`, and a `geo_link` topic and its shadow store `tiered_storage`
 /// and persisted durability as derived options. A `SendMessages` prepare of a
 /// linked shadow partition carries a node-internal batch flag: its batch keeps
-/// the offsets and timestamps of the cluster it was pulled from. An earlier
-/// build cannot decode the mode, refuses the flag, and stamps such a batch
-/// with offsets of its own.
+/// the offsets and timestamps of the cluster it was pulled from. The
+/// partitions added to a `geo_link` topic or its shadow take the topic's
+/// created revision. An earlier build cannot decode the mode, refuses the
+/// flag, stamps such a batch with offsets of its own, and gives those
+/// partitions another revision.
 pub const REPLICA_WIRE_REVISION: u32 = 10;
 
 /// Oldest protocol version this build accepts at login.

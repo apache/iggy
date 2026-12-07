@@ -40,8 +40,9 @@ pub struct LinkedShadowSource {
     pub stream_id: u64,
     /// The topic's id, the same in the peer and here.
     pub topic_id: u32,
-    /// The revision the peer created the topic's partitions at, which a
-    /// fetch pins so that a topic the peer created again answers as fenced.
+    /// The revision the peer created the topic at, which every partition of
+    /// the topic carries, the ones the peer added later included. A fetch
+    /// pins it so that a topic the peer created again answers as fenced.
     pub incarnation: u64,
 }
 

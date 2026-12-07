@@ -578,6 +578,17 @@ impl Topic {
             || self.shadow.is_some_and(|shadow| !shadow.is_linked())
     }
 
+    /// Whether every partition of the topic carries one incarnation, the
+    /// revision of its first partition. The peers address the partitions of
+    /// a geo topic in any mode under one incarnation: in its store, in its
+    /// positions, and in the fence of the reads of a link. A shadow topic
+    /// keeps the same shape. Neither deletes a partition, so no partition id
+    /// comes back under it.
+    #[must_use]
+    pub fn shares_one_incarnation(&self) -> bool {
+        self.is_geo() || self.shadow.is_some()
+    }
+
     pub fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {
         for group in self.consumer_groups.values_mut() {
             group.rebalance_members(&self.partitions, metadata_op, timestamp.as_micros());
