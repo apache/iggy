@@ -87,6 +87,65 @@ class IggyGeoConsumerTest {
             assertThat(received.origin()).isEqualTo(DC_B);
             assertThat(received.checkpoint().checkpoint().offset()).hasToString(Long.toString(offset));
         }
+        assertThat(catalog.local.awaits.get()).as("no wait on the idle log").isZero();
+        shutdown(consumer);
+    }
+
+    @Test
+    void givenMessagesThatNoNextYieldedWhenShuttingDownShouldLeaveThemUntakenInTheirLogs() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        catalog.addShadow("dc-b");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+        await(() -> consumer.origins().size() == 2);
+        Log shadow = catalog.shadow("dc-b");
+        catalog.local.offer(0, 1, 2);
+        shadow.offer(10, 11);
+
+        assertThat(offset(next(consumer))).isZero();
+        shutdown(consumer);
+
+        assertThat(catalog.local.handedOver).containsExactly(0L);
+        assertThat(shadow.handedOver).isEmpty();
+    }
+
+    /** A cancel that loses the race with a handover returns false, and the future completes with the message. */
+    @Test
+    void givenCancelsThatRaceHandoversWhenConsumingShouldYieldEveryMessageOnce() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+
+        for (long offset = 0; offset < 200; offset++) {
+            CompletableFuture<GeoReceivedMessage> next = consumer.next();
+            long offered = offset;
+            CompletableFuture<Void> offering = CompletableFuture.runAsync(() -> catalog.local.offer(offered));
+            boolean cancelled = next.cancel(false);
+            offering.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            GeoReceivedMessage received =
+                    cancelled ? next(consumer) : next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(offset(received)).isEqualTo(offset);
+        }
+        assertThat(catalog.local.held()).isZero();
+        shutdown(consumer);
+    }
+
+    @Test
+    void givenAFailedSeekOfALogWhenAskedAgainShouldYieldTheMessagesThatTheLogHolds() throws Exception {
+        FakeGeoCatalog catalog = new FakeGeoCatalog();
+        catalog.addShadow("dc-b");
+        IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
+        await(() -> consumer.origins().size() == 2);
+        Log shadow = catalog.shadow("dc-b");
+        shadow.offer(10, 11);
+        assertThat(offset(next(consumer))).isEqualTo(10);
+        IggyServerException refused = serverError(IggyErrorCode.ERROR);
+        shadow.seekReply = CompletableFuture.failedFuture(refused);
+
+        assertThatThrownBy(() ->
+                        consumer.seek(DC_B, 1, PollingStrategy.first()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCause(refused);
+
+        assertThat(offset(next(consumer))).isEqualTo(11);
         shutdown(consumer);
     }
 
@@ -494,6 +553,10 @@ class IggyGeoConsumerTest {
 
     private static GeoReceivedMessage next(IggyGeoConsumer consumer) throws Exception {
         return consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static long offset(GeoReceivedMessage received) {
+        return received.checkpoint().checkpoint().offset().longValue();
     }
 
     private static GeoReadException nextError(IggyGeoConsumer consumer) {
