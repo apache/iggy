@@ -48,6 +48,7 @@ const replicated = new Map<number, number>([
   [COMMAND_CODE.LeaveGroup, Operation.LeaveConsumerGroup],
   [COMMAND_CODE.UpdateResource, Operation.UpdateResource],
   [COMMAND_CODE.RetireGeoOrigin, Operation.RetireGeoOrigin],
+  [COMMAND_CODE.ManageCluster, Operation.ManageCluster],
   [COMMAND_CODE.SendMessages, Operation.SendMessages],
   [COMMAND_CODE.StoreOffset, Operation.StoreConsumerOffset],
   [COMMAND_CODE.DeleteConsumerOffset, Operation.DeleteConsumerOffset]
@@ -90,13 +91,16 @@ describe('VSR operation classification', () => {
     assert.equal(isResultFramed(Operation.UpdateResource), true);
     assert.equal(isMetadata(Operation.RetireGeoOrigin), true);
     assert.equal(isResultFramed(Operation.RetireGeoOrigin), true);
+    assert.equal(isMetadata(Operation.ManageCluster), true);
+    assert.equal(isResultFramed(Operation.ManageCluster), true);
     for (const resolved of [Operation.UpdateStreamResolved, Operation.UpdateTopicResolved,
-      Operation.UpdateUserResolved, Operation.RewrapStreamKeys, Operation.ShadowTopic]) {
+      Operation.UpdateUserResolved, Operation.RewrapStreamKeys, Operation.ShadowTopic,
+      Operation.ManageClusterResolved, Operation.BindClusterNode]) {
       assert.equal(isInternal(resolved), true);
       assert.equal(isMetadata(resolved), true);
       assert.equal(isResultFramed(resolved), true);
     }
-    assert.equal(isMetadata(152), false);
+    assert.equal(isMetadata(153), false);
     assert.equal(isResultFramed(Operation.StoreConsumerOffset), true);
     assert.equal(isResultFramed(Operation.DeleteConsumerOffset), true);
     assert.equal(isResultFramed(Operation.SendMessages), false);
@@ -112,6 +116,8 @@ describe('VSR operation classification', () => {
       [Operation.UpdateUserResolved, Operation.UpdateResource],
       [Operation.RewrapStreamKeys, Operation.RewrapStreamKeys],
       [Operation.ShadowTopic, Operation.ShadowTopic],
+      [Operation.ManageClusterResolved, Operation.ManageCluster],
+      [Operation.BindClusterNode, Operation.BindClusterNode],
       [Operation.CreateStream, Operation.CreateStream]
     ])
       assert.equal(requestOperation(committed), request);
@@ -128,7 +134,7 @@ describe('VSR operation classification', () => {
     assert.equal(isInternal(Operation.StateMachineCommand), true);
     assert.equal(isKnownOperation(Operation.RollSegment), true);
     assert.equal(isInternal(Operation.RollSegment), true);
-    for (const undeclared of [69, 77, 127, 129, 131, 133, 135, 142, 152, 159, 163, 164, 165, 255])
+    for (const undeclared of [69, 79, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 255])
       assert.equal(isKnownOperation(undeclared), false);
   });
 });

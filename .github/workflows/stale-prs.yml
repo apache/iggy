@@ -19,8 +19,8 @@ name: Stale PRs
 
 # After labelling, the stale comment gets a hidden marker with the PR's head
 # commit. pr-triage-reconcile.yml compares it with the live head to find a
-# push that pr-triage-collect.yml never saw, because the PR had a merge
-# conflict.
+# push that pr-triage-collect.yml has not seen, because the PR had a merge
+# conflict or its run is held for approval.
 
 on:
   schedule:

@@ -28,8 +28,11 @@ extension IggyClient {
     /// `messagesKey` partitioning are resolved on the client: balanced
     /// round-robins over the topic's partitions, a key is hashed with XXH32.
     /// A zero message id is replaced with a random one and written back into
-    /// `messages`, as the Rust client does, so a send retried after
-    /// ``IggyErrorCode/transientNotCommitted`` carries the same ids.
+    /// `messages`, as the Rust client does, so a send retried after an
+    /// unknown outcome carries the same ids. A send whose outcome is unknown
+    /// fails with ``IggyErrorCode/operationUncertain``, and the partition
+    /// takes no other send until ``resolveOperation(_:timeout:)`` or
+    /// ``abandonOperation(_:)``.
     ///
     /// The returned confirmations may be empty: the server can commit a batch
     /// it has no offsets to describe.
@@ -62,8 +65,12 @@ extension IggyClient {
             Batch.OutgoingMessage(
                 id: message.id, originTimestamp: message.originTimestamp.microseconds, payload: message.payload, userHeaders: message.rawUserHeaders)
         }
-        let payload = try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: .partition(partitionID), messages: outgoing)
-        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, payload: payload, lineage: lineage)
+        let partition = Partitioning.partition(partitionID)
+        let size = try Batch.sendSize(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+        let batch = WriteBody.encodedOnce(size: size) {
+            try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+        }
+        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage)
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -75,6 +82,8 @@ extension IggyClient {
     /// and then returns what there is, possibly nothing. A first message
     /// larger than `maxBytes` comes alone in its own reply. The call takes
     /// at most the request timeout of `options`, `maxWait` plus ten seconds.
+    /// After a lost connection the poll goes again with the rest of its wait,
+    /// unless it commits on read or reads from `next`.
     ///
     /// With ``CommitPolicy/onRead`` the server stores the offset of the last
     /// message it returns, as part of the read. A cancelled caller of such a
@@ -264,6 +273,7 @@ extension IggyClient {
                     try Requests.fetchMessages(
                         consumer: consumer, streamID: streamID, topicID: topicID, targets: targets, count: count, autoCommit: autoCommit, options: remaining)
                 }
+                deferred.changesProgress = !progressKeys.isEmpty
                 deferred.fetchAttempt = attempt
                 do {
                     let body = try await router.send(
@@ -281,10 +291,10 @@ extension IggyClient {
                                 section.error.flatMap { CommitErrorScope.section.provesNothingStored($0.code) ? nil : section.partitionID }
                             })
                         if !uncertain.isEmpty {
-                            _ = router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) })
+                            let retained = router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) })
                             for index in sections.indices where uncertain.contains(sections[index].partitionID) {
                                 sections[index].uncertainty = IggyError(
-                                    .fetchProgressUncertain, context: sections[index].error?.description, operationID: attempt.id,
+                                    .fetchProgressUncertain, context: sections[index].error?.description, operationID: retained.operationID,
                                     partitionID: sections[index].partitionID)
                             }
                         }
@@ -379,9 +389,10 @@ extension IggyClient {
     /// route. A history refusal means the context is stale: the topic's
     /// contexts are dropped and one fresh route is tried. A refusal, such as
     /// a namespace miss the metadata primary did not confirm, sends again on
-    /// a fresh route until `requestTimeout` from the call passes.
+    /// a fresh route until `requestTimeout` from the call passes. The batch
+    /// is encoded once the lane of the partition admits the send.
     private func sendWithPartitionContext(
-        streamID: Identifier, topicID: Identifier, partitionID: UInt32, payload: [UInt8], lineage: UInt64
+        streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64
     ) async throws -> [UInt8] {
         let deadline = ContinuousClock.now + core.configuration.requestTimeout
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
@@ -399,7 +410,8 @@ extension IggyClient {
                     captured = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
                     state.setPartitionContext(key, partitionID: partitionID, captured)
                 }
-                return try await core.pollRouter.sendMessages(payload, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
+                return try await core.pollRouter.sendMessages(
+                    batch, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
             } catch let error as IggyError where error.code == .historyUnavailable {
                 state.invalidateTopic(key)
                 guard refreshAvailable else {
@@ -422,6 +434,12 @@ extension IggyClient {
     /// request timeout is its deadline. Every attempt names the context that
     /// ``PollRouter/historyContext(_:context:lineage:coordinator:deadline:)``
     /// gives for `context`.
+    ///
+    /// A store or a delete takes the progress of its partition, then the
+    /// lane of its sends, as in the Rust SDK. The server keeps one reply per
+    /// session and partition, so it must not replace the reply that the
+    /// resolution of a send with an unknown outcome reads: while a send of
+    /// the partition is kept, it fails with ``IggyErrorCode/laneBlocked``.
     func routedPartitionRequest(
         _ code: CommandCode, payload: [UInt8], deferred: PollRouter.Deferred? = nil, context: PartitionContext?, lineage: UInt64
     ) async throws -> [UInt8] {
@@ -438,15 +456,24 @@ extension IggyClient {
         let key = PollRouter.RouteKey(stream: target.stream, topic: target.topic, partitionID: partitionID)
         let deadline = deferred?.deadline ?? ContinuousClock.now + PollRouter.pollTimeout
         let router = core.pollRouter
-        let progress = try code == .storeConsumerOffset || code == .deleteConsumerOffset || (poll && RawRequest.pollChangesProgress(payload))
+        let writesOffset = code == .storeConsumerOffset || code == .deleteConsumerOffset
+        let progress = try writesOffset || (poll && RawRequest.pollChangesProgress(payload))
         let captured = try await router.historyContext(key, context: context, lineage: lineage, coordinator: core, deadline: deadline)
         let keys = progress ? [PollRouter.ProgressKey(partitionID: partitionID, incarnation: captured.incarnation)] : []
         return try await router.withProgress(keys, deadline: deadline) {
+            let lane = writesOffset ? RetainedWrites.Lane.partition(incarnation: captured.incarnation, partitionID: partitionID) : nil
+            if let lane {
+                try await core.retainedWrites.enter(lane, deadline: deadline)
+            }
+            defer {
+                if let lane { core.retainedWrites.leave(lane) }
+            }
             let attempt = deferred?.commits == true ? try router.reserveFetch(keys) : nil
             defer {
                 if let attempt { router.releaseFetch(attempt) }
             }
             var deferred = deferred
+            deferred?.changesProgress = progress
             deferred?.fetchAttempt = attempt
             do {
                 let body = try await router.send(
@@ -457,7 +484,7 @@ extension IggyClient {
                     throw router.retainFetch(attempt, keys: keys, cause: "\(ended)")
                 }
                 return body
-            } catch let uncertain as IggyError where uncertain.code == .fetchProgressUncertain && uncertain.operationID == attempt?.id {
+            } catch let uncertain as IggyError where uncertain.code == .fetchProgressUncertain && uncertain.operationID == attempt?.operationID {
                 throw uncertain
             } catch {
                 if let attempt, attempt.mayHaveCommitted, !Self.provesNothingStored(error) {
@@ -505,11 +532,7 @@ extension IggyClient {
         let state = core.groupState
         let scope = state.sessionScope
         let payload = try Requests.consumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
-        // A cancelled exchange takes the coordinator connection with it, so a
-        // caller cancelled meanwhile lets the sync finish.
-        let (body, commit) = try await Task {
-            try await self.core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
-        }.value
+        let (body, commit) = try await core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
         let key = ConsumerGroupState.GroupKey(stream: streamID, topic: topicID, group: groupID)
         if body.isEmpty {
             // The coordinator answers any member, even one holding no
@@ -695,7 +718,7 @@ extension IggyClient {
         case .sendMessages:
             let target = try RawRequest.sendTarget(payload)
             return try await sendWithPartitionContext(
-                streamID: target.stream, topicID: target.topic, partitionID: target.partitionID, payload: payload, lineage: lineage)
+                streamID: target.stream, topicID: target.topic, partitionID: target.partitionID, batch: .encoded(payload), lineage: lineage)
         case .pollMessages:
             try RawRequest.validatePoll(payload)
             return try await routedPartitionRequest(.pollMessages, payload: payload, context: nil, lineage: lineage)

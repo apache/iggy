@@ -226,7 +226,9 @@ impl CardRenderer {
             escape(text)
         );
         Tree::from_str(&svg, &self.options)
-            .map(|tree| tree.root().abs_bounding_box().width())
+            .ok()
+            .and_then(|tree| tree.root().abs_bounding_box())
+            .map(|bbox| bbox.width())
             .unwrap_or_default()
     }
 }

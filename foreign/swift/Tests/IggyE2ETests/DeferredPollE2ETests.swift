@@ -25,6 +25,9 @@ struct DeferredPollE2ETests {
     /// Far below ``parking``, so only a read that the message woke returns
     /// in time.
     private static let prompt: Duration = .seconds(2)
+    /// The longest wait the server grants by default. What ends within half of
+    /// it did not wait for the end of such a poll, also on a loaded machine.
+    private static let longParking: Duration = .seconds(30)
 
     /// One member owns all three partitions and its reader waits on all of
     /// them, one read per primary. Before each read another partition gets
@@ -71,8 +74,8 @@ struct DeferredPollE2ETests {
                 streamID: scratch.stream, topicID: scratch.topic, consumer: .consumer(try Identifier(named: E2EEnvironment.uniqueName("swift-e2e-backlog"))),
                 configuration: ReaderConfiguration(partitions: [0, 1], start: .first, options: PollOptions(count: 1, maxWait: .seconds(1))))
             var payloads: [String] = []
-            // Each fetch in flight takes a data connection of its own, so the
-            // backlog can answer a few times while the other fetch opens one.
+            // Reads of both partitions are in flight at once, so the backlog
+            // can answer a few times before the other partition does.
             while !payloads.contains("late"), payloads.count < backlog.count / 2 {
                 payloads += try #require(try await reader.next()).messages.map(\.payloadString)
             }
@@ -100,6 +103,82 @@ struct DeferredPollE2ETests {
             #expect(elapsed < Self.prompt, "took \(elapsed)")
             #expect(received?.message.payloadString == "after idle")
             await consumer.shutdown()
+        }
+    }
+
+    /// The server holds a poll of each partition, and the client goes on
+    /// sending over the same connection. A user of its own tells the
+    /// connections of this client from those of the other tests. In a cluster
+    /// the node can hold one more, for the partitions that it leads.
+    @Test func pollsThatWaitShareTheConnectionOfTheClient() async throws {
+        try await E2EEnvironment.withSession { session in
+            let admin = session.client
+            let partitions: UInt32 = 20
+            let scratch = try await session.scratchTopic(partitions: partitions)
+            let user = try await admin.createUser(
+                username: "mux-\(UInt32.random(in: 0..<UInt32.max))", password: "secret-1", status: .active,
+                permissions: Permissions(global: GlobalPermissions(readStreams: true, readTopics: true, pollMessages: true, sendMessages: true)))
+            let client = try await session.secondaryClient()
+            _ = try await client.login(username: user.username, password: "secret-1")
+            let waiting = (0..<partitions).map { partition in
+                Task {
+                    try await client.pollMessages(
+                        streamID: scratch.stream, topicID: scratch.topic, partitionID: partition, strategy: .next,
+                        options: PollOptions(count: 1, maxWait: Self.longParking, commit: .onRead))
+                }
+            }
+            try await Task.sleep(for: .seconds(1))
+
+            let nodes = try await admin.getClusterMetadata().nodes.count
+            let connections = try await admin.getClients().filter { $0.userID == user.id }.count
+            #expect((1...min(nodes, 2)).contains(connections), "\(connections) connections on one of \(nodes) nodes")
+            let started = ContinuousClock.now
+            for partition in (0..<partitions).reversed() {
+                try await client.sendBatch(
+                    streamID: scratch.stream, topicID: scratch.topic, partitioning: .partition(partition), messages: [try IggyMessage("to \(partition)")])
+            }
+            for (partition, poll) in waiting.enumerated() {
+                let polled = try await poll.value
+                #expect(polled.partitionID == UInt32(partition))
+                #expect(polled.messages.map(\.payloadString) == ["to \(partition)"])
+            }
+            let elapsed = ContinuousClock.now - started
+            #expect(elapsed < Self.longParking / 2, "took \(elapsed)")
+            await client.shutdown()
+            try await admin.deleteUser(Identifier(numeric: user.id))
+        }
+    }
+
+    /// A logout makes the server drop the reads that it holds on the
+    /// connection without a reply to those that commit nothing, so the client
+    /// ends them.
+    @Test func aLogoutEndsAPollThatWaits() async throws {
+        try await E2EEnvironment.withSession { session in
+            let scratch = try await session.scratchTopic(partitions: 1)
+            let client = try await session.secondaryClient()
+            _ = try await client.login(username: E2EEnvironment.rootUsername, password: E2EEnvironment.rootPassword)
+            let poll = { @Sendable (maxWait: Duration, commit: CommitPolicy) in
+                try await client.pollMessages(
+                    streamID: scratch.stream, topicID: scratch.topic, partitionID: 0, strategy: .offset(0),
+                    options: PollOptions(count: 1, maxWait: maxWait, commit: commit))
+            }
+            let reading = Task { try await poll(Self.longParking, .manual) }
+            let committing = Task { try await poll(Self.parking, .onRead) }
+            try await Task.sleep(for: .milliseconds(500))
+            let started = ContinuousClock.now
+
+            try await client.logout()
+
+            await expectIggyError(.unauthenticated) { _ = try await reading.value }
+            let elapsed = ContinuousClock.now - started
+            #expect(elapsed < Self.longParking / 2, "took \(elapsed)")
+            let answered = await #expect(throws: IggyError.self) { _ = try await committing.value }
+            _ = try await client.login(username: E2EEnvironment.rootUsername, password: E2EEnvironment.rootPassword)
+            if let operation = answered?.operationID {
+                try client.abandonOperation(operation)
+            }
+            try await client.sendBatch(streamID: scratch.stream, topicID: scratch.topic, partitioning: .partition(0), messages: ["after"])
+            #expect(try await poll(Self.parking, .onRead).messages.map(\.payloadString) == ["after"])
         }
     }
 

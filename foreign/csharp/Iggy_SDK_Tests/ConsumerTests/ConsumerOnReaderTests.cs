@@ -736,6 +736,29 @@ public sealed class ConsumerOnReaderTests
     }
 
     /// <summary>
+    ///     A missing group that the consumer must not create fails the init with the Iggy code of a missing group, the
+    ///     code that the consumers of the other SDKs report.
+    /// </summary>
+    [Fact]
+    public async Task given_a_missing_group_when_auto_create_is_off_should_fail_with_its_iggy_code()
+    {
+        var client = new Mock<IIggyClient>();
+        await using var consumer = new IggyConsumer(client.Object, new IggyConsumerConfig
+        {
+            StreamId = Stream,
+            TopicId = Topic,
+            Consumer = Consumer.Group("readers"),
+            CreateConsumerGroupIfNotExists = false
+        }, NullLoggerFactory.Instance);
+
+        var error = await Assert.ThrowsAsync<ConsumerGroupNotFoundException>(() => consumer.InitAsync(Token));
+
+        Assert.Equal(5003, error.StatusCode);
+        client.Verify(mock => mock.CreateConsumerGroupAsync(It.IsAny<Identifier>(), It.IsAny<Identifier>(),
+            It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    /// <summary>
     ///     The first message of a last start is above the byte limit of a read, so the reader stops the partition
     ///     until a seek that only the application can choose. The stream ends with the error, as it does for a message
     ///     that does not decode, instead of waiting on a partition that never reads again.

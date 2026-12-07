@@ -79,9 +79,9 @@ under the License.
       {/if}
     </div>
     <div class="mt-5 w-full px-5 mb-5 gap-4 flex flex-col text-color">
-      <span class="block text-sm"
-        >To confirm type "<span class="italic">{retypeText}</span>" in the box below</span
-      >
+      <span class="block text-sm">
+        To confirm type "<span class="italic">{retypeText}</span>" in the box below
+      </span>
       <Input name="retypeText" bind:value={retypedText} />
 
       <div class="w-full">
@@ -89,8 +89,10 @@ under the License.
           variant="containedRed"
           onclick={() => dispatch('result', true)}
           disabled={retypedText !== retypeText}
-          class="w-full">{deleteButtonTitle}</Button
+          class="w-full"
         >
+          {deleteButtonTitle}
+        </Button>
       </div>
     </div>
   </div>

@@ -33,6 +33,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-REVISION-CHECKSUMS-1\n";
 
 // Visibility rule: `pub` = named external consumer. main.rs consumes
 // `VERSION`, `boot` (including `boot::systemd`) and `server_error`; the
@@ -47,6 +48,7 @@ pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSI
 pub mod boot;
 pub(crate) mod config_writer;
 pub(crate) mod release_compatibility;
+pub(crate) mod replica_credentials;
 pub(crate) mod shard_allocator;
 
 // spine: the request path - shell vocabulary, dispatch funnel, per-domain ops.
@@ -80,6 +82,7 @@ pub(crate) mod incarnation_deletes;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;
+pub(crate) mod peer_copy_sweep;
 pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
@@ -94,7 +97,9 @@ pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
 pub use shadow_topics::peer_log_of;
+pub mod retired_nodes;
 pub(crate) mod snapshot;
+pub mod storage_identity;
 pub(crate) mod store_identity;
 pub use store_identity::{TierHandlers, own_cluster_uid};
 pub(crate) mod sysinfo_printer;
@@ -105,6 +110,7 @@ pub(crate) mod upload_sweep;
 // support: shared plumbing.
 pub(crate) mod cluster_meta;
 pub(crate) mod external_auth;
+pub mod join;
 pub(crate) mod partition_helpers;
 pub mod server_error;
 pub(crate) mod sysinfo_probe;

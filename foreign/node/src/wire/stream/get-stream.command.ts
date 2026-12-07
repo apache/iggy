@@ -19,7 +19,7 @@ import type { CommandResponse } from '../../client/client.type.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
-import { deserializeToStream, type Stream } from './stream.utils.js';
+import { deserializeToStreamDetails, type StreamDetails } from './stream.utils.js';
 
 /**
  * Parameters for the get stream command.
@@ -31,7 +31,7 @@ export type GetStream = {
 
 /**
  * Get stream command definition.
- * Retrieves a single stream by ID or name.
+ * Retrieves a single stream by ID or name, with its topics.
  */
 export const GET_STREAM = {
   code: COMMAND_CODE.GetStream,
@@ -43,7 +43,7 @@ export const GET_STREAM = {
   deserialize: (r: CommandResponse) => {
     if(r.status === 0 && r.length === 0)
       return null;
-    return deserializeToStream(r.data, 0).data
+    return deserializeToStreamDetails(r.data, 0).data
   }
 }
 
@@ -51,4 +51,4 @@ export const GET_STREAM = {
 /**
  * Executable get stream command function.
  */
-export const getStream = wrapCommand<GetStream, Stream | null>(GET_STREAM);
+export const getStream = wrapCommand<GetStream, StreamDetails | null>(GET_STREAM);

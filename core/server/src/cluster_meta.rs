@@ -32,7 +32,8 @@
 use configs::ConfigurationError;
 use configs::cluster::{AdvertisedAddress, ClusterConfig, ResolvedClusterNode, TransportPorts};
 use iggy_common::{
-    ClusterMetadata, ClusterNode, ClusterNodeRole, ClusterNodeStatus, TransportEndpoints,
+    ClusterMetadata, ClusterNode, ClusterNodeEndpoint, ClusterNodeRole, ClusterNodeStatus,
+    TransportEndpoints,
 };
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,6 +123,15 @@ pub struct ClusterRoster {
     /// consensus instance) so every shard's cluster-metadata read marks the
     /// current leader. `u64::MAX` until shard 0 first publishes.
     pub metadata_view: Arc<AtomicU64>,
+}
+
+/// A node of the static roster as the membership reads list it: its replica
+/// address, not the client-facing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterMember {
+    pub node_id: u8,
+    pub endpoint: ClusterNodeEndpoint,
+    pub rack: Option<String>,
 }
 
 /// Sentinel for "shard 0 has not published a view yet".
@@ -217,6 +227,30 @@ impl ClusterRoster {
         }
     }
 
+    /// The static roster's nodes, or the single self node of a disabled
+    /// cluster. Learners never come from here.
+    pub fn roster_members(&self) -> Vec<RosterMember> {
+        if self.enabled && !self.nodes.is_empty() {
+            return self
+                .nodes
+                .iter()
+                .map(|node| {
+                    let config = node.config();
+                    RosterMember {
+                        node_id: config.replica_id,
+                        endpoint: endpoint(&config.name, &config.ip, &config.ports),
+                        rack: config.rack.clone(),
+                    }
+                })
+                .collect();
+        }
+        vec![RosterMember {
+            node_id: SINGLE_NODE_REPLICA_ID,
+            endpoint: endpoint(SELF_NODE_NAME, &self.self_advertised, self.self_ports()),
+            rack: None,
+        }]
+    }
+
     /// The cluster-disabled single node, carrying the address
     /// [`self_advertised_address`] resolved.
     fn self_metadata(&self) -> ClusterMetadata {
@@ -252,6 +286,18 @@ const fn role_for(primary_index: Option<u8>, replica_id: u8) -> ClusterNodeRole 
     }
 }
 
+fn endpoint(name: &str, ip: &str, ports: &TransportPorts) -> ClusterNodeEndpoint {
+    ClusterNodeEndpoint {
+        name: name.to_owned(),
+        ip: ip.to_owned(),
+        tcp: ports.tcp.unwrap_or(0),
+        quic: ports.quic.unwrap_or(0),
+        http: ports.http.unwrap_or(0),
+        websocket: ports.websocket.unwrap_or(0),
+        replica: ports.tcp_replica.unwrap_or(0),
+    }
+}
+
 fn ports_to_endpoints(ports: &TransportPorts) -> TransportEndpoints {
     TransportEndpoints::new(
         ports.tcp.unwrap_or(0),
@@ -266,6 +312,10 @@ mod tests {
     use super::*;
 
     use configs::cluster::{AdvertisedAddressSelector, ClusterNodeConfig};
+    use iggy_binary_protocol::WireEncode;
+    use iggy_binary_protocol::responses::system::get_cluster_metadata::{
+        ClusterMetadataResponse, ClusterNodeResponse,
+    };
 
     fn node_config(advertised_address: Option<String>) -> ClusterNodeConfig {
         ClusterNodeConfig {
@@ -525,5 +575,35 @@ mod tests {
             .clone();
         assert_eq!(endpoints.tcp, 45001);
         assert_eq!(endpoints.http, 45002);
+    }
+
+    /// The legacy read keeps its bytes and JSON for released clients.
+    #[test]
+    fn given_a_roster_when_building_the_legacy_metadata_should_keep_its_bytes_and_json() {
+        let mut node = node_config(None);
+        node.ports = TransportPorts {
+            tcp: Some(8090),
+            http: Some(3000),
+            tcp_replica: Some(8091),
+            ..TransportPorts::default()
+        };
+        let metadata = roster_of(node).cluster_metadata(Some(0), None);
+        let nodes = metadata.nodes.iter().cloned();
+        let response = ClusterMetadataResponse {
+            name: metadata.name.clone(),
+            nodes: nodes.map(ClusterNodeResponse::from).collect(),
+        };
+        let mut expected = vec![12, 0, 0, 0];
+        expected.extend_from_slice(b"test-cluster");
+        expected.extend_from_slice(&[1, 0, 0, 0, 0, 6, 0, 0, 0]);
+        expected.extend_from_slice(b"node-0");
+        expected.extend_from_slice(&[8, 0, 0, 0]);
+        expected.extend_from_slice(b"10.0.0.1");
+        expected.extend_from_slice(&[0x9a, 0x1f, 0, 0, 0xb8, 0x0b, 0, 0, 0, 0]);
+        assert_eq!(&response.to_bytes()[..], &expected[..]);
+        assert_eq!(
+            serde_json::to_string(&metadata).unwrap(),
+            r#"{"name":"test-cluster","nodes":[{"replica_id":0,"name":"node-0","ip":"10.0.0.1","endpoints":{"tcp":8090,"quic":0,"http":3000,"websocket":0},"role":"leader","status":"healthy"}]}"#
+        );
     }
 }
