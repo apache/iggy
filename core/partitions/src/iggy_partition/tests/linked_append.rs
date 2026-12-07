@@ -28,7 +28,7 @@ use iggy_common::PollingStrategy;
 /// The other cluster stamped its batches long before this one proposes them.
 const ORIGIN_TIMESTAMP: u64 = 1_700_000_000_000_000;
 
-fn origin_timestamp(base_offset: u64) -> u64 {
+pub(super) fn origin_timestamp(base_offset: u64) -> u64 {
     ORIGIN_TIMESTAMP + base_offset * 1_000
 }
 
@@ -59,7 +59,7 @@ fn origin_batch_of(base_offset: u64, count: u32, producer: Option<BatchProducer>
     batch
 }
 
-fn origin_batch(base_offset: u64, count: u32) -> Vec<u8> {
+pub(super) fn origin_batch(base_offset: u64, count: u32) -> Vec<u8> {
     origin_batch_of(base_offset, count, None)
 }
 
@@ -70,7 +70,7 @@ fn linked_partition() -> IggyPartition<IggyMessageBus> {
 }
 
 /// Hand `batch` to `partition` and return what the entry answers at once.
-async fn hand_over<B: MessageBus>(
+pub(super) async fn hand_over<B: MessageBus>(
     partition: &mut IggyPartition<B>,
     batch: &[u8],
     gap: LinkedGap,
@@ -116,7 +116,7 @@ async fn flush(partition: &mut IggyPartition<IggyMessageBus>) {
     );
 }
 
-fn segment_bounds<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<(u64, u64, bool)> {
+pub(super) fn segment_bounds<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<(u64, u64, bool)> {
     partition
         .log
         .segments()
@@ -440,23 +440,6 @@ async fn given_a_linked_prepare_that_does_not_continue_the_log_when_a_backup_get
 
     assert_eq!(backup.consensus.sequencer().current_sequence(), 0);
     assert_eq!(backup.linked_next_offset(), 0);
-}
-
-#[compio::test]
-async fn given_a_partition_with_segment_files_when_a_batch_continues_after_a_gap_should_refuse_it()
-{
-    let directory = tempfile::tempdir().unwrap();
-    let mut partition = linked_partition();
-    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
-
-    assert_eq!(
-        hand_over(&mut partition, &origin_batch(100, 1), LinkedGap::Continue).await,
-        Err(LinkedAppendError::GapUnsupported {
-            base_offset: 100,
-            next_offset: 0
-        })
-    );
-    assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
 }
 
 /// What a restart does with the linked prepares its WAL holds: it journals

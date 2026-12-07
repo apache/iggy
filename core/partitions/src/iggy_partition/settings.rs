@@ -20,7 +20,6 @@ use crate::PartitionsConfig;
 use crate::state_transfer::PartitionTransferSession;
 use crate::types::RepairSession;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -252,7 +251,6 @@ where
         if batch.placement.is_some() != self.places_batches()
             || self.peer_log.is_some()
             || batch.linked.is_some() != self.linked
-            || (batch.linked == Some(LinkedStart::AfterGap) && !self.continues_log_after_gap())
         {
             return Err(IggyError::CannotAppendMessage);
         }

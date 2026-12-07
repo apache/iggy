@@ -1344,7 +1344,13 @@ where
                     start_offset: pair[1].start_offset,
                 });
             }
-            if pair[1].start_offset != pair[0].end_offset + 1 {
+            // A segment whose first batch is marked to continue the log above
+            // a gap starts above the end of the one before it. The mark is in
+            // the bytes the walk verified, so the donor cannot lose a segment
+            // between two others and still pass.
+            let after_gap =
+                pair[1].starts_after_gap && pair[1].start_offset > pair[0].end_offset + 1;
+            if pair[1].start_offset != pair[0].end_offset + 1 && !after_gap {
                 return Err(PartitionInstallError::SegmentSetHole {
                     previous_end: pair[0].end_offset,
                     next_start: pair[1].start_offset,

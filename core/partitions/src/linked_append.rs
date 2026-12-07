@@ -33,9 +33,10 @@
 //! caller lets continue the log above its next offset
 //! ([`LinkedGap::Continue`]): the other cluster deleted the offsets between.
 //! The primary marks that batch, and every replica then starts a new segment
-//! at its base offset. Only a log held in memory does that so far. A
-//! partition with segment files refuses such a batch, so its log starts at
-//! offset zero and has no gap.
+//! at its base offset, so no segment names an offset the log does not hold.
+//! The mark stays on the stored batch: it is what lets the WAL, a restart
+//! and a state transfer take a segment that starts above the end of the one
+//! before it.
 
 use crate::{IggyPartition, Segment};
 use iggy_binary_protocol::batch::BatchHeader;
@@ -80,13 +81,6 @@ pub enum LinkedAppendError {
     /// did not let the log continue above them.
     #[error("the batch starts at offset {base_offset}, above the log's next offset {next_offset}")]
     SkipsOffsets { base_offset: u64, next_offset: u64 },
-    /// The caller let the log continue above its next offset, which a
-    /// partition that keeps its segments in files does not do yet.
-    #[error(
-        "the log cannot continue at offset {base_offset} above its next offset {next_offset}: \
-         its segments are files"
-    )]
-    GapUnsupported { base_offset: u64, next_offset: u64 },
 }
 
 /// What a partition does with a linked batch that starts above the log's
@@ -319,7 +313,7 @@ where
             .get(size_of::<RoutedRequestHeader>()..message.header().size as usize)
             .and_then(|body| Some((linked::linked_start(body)?, stored_header(body).ok()?)))
             .is_some_and(|(start, batch)| {
-                self.linked_batch_continues_log(start, batch.base_offset, self.mint_frontier())
+                Self::linked_batch_continues_log(start, batch.base_offset, self.mint_frontier())
             })
     }
 
@@ -344,12 +338,6 @@ where
                     next_offset,
                 })
             }
-            std::cmp::Ordering::Greater if !self.continues_log_after_gap() => {
-                Err(LinkedAppendError::GapUnsupported {
-                    base_offset,
-                    next_offset,
-                })
-            }
             std::cmp::Ordering::Greater => Ok(LinkedStart::AfterGap),
         }
     }
@@ -357,22 +345,22 @@ where
     /// Whether `start` and `base_offset` of a linked batch continue this
     /// replica's log, whose next offset is `next_offset`. Every replica
     /// applies this to a linked prepare before it journals it.
-    pub(crate) fn linked_batch_continues_log(
-        &self,
+    pub(crate) const fn linked_batch_continues_log(
         start: LinkedStart,
         base_offset: u64,
         next_offset: u64,
     ) -> bool {
         match start {
             LinkedStart::Next => base_offset == next_offset,
-            LinkedStart::AfterGap => base_offset > next_offset && self.continues_log_after_gap(),
+            LinkedStart::AfterGap => base_offset > next_offset,
         }
     }
 
     /// Make the active segment one that starts at `start_offset`, above the
     /// last offset the log holds, for a log held in memory. A segment with
     /// messages is sealed first. An empty one holds no offset, so it moves
-    /// there, and no segment is left that names an offset of the gap.
+    /// there, and no segment is left that names an offset of the gap. A log
+    /// with segment files does the same through a rotation.
     pub(crate) fn start_segment_after_gap(&mut self, start_offset: u64) {
         let active = self.log.active_segment_mut();
         if active.size.as_bytes_u64() == 0 {
@@ -391,10 +379,9 @@ where
         self.stats.increment_segments_count(1);
     }
 
-    /// Whether this replica can start a segment above the end of the one
-    /// before it. Segment files and the WAL that owns them take only batches
-    /// that continue their tail, so only a log held in memory can.
-    pub(crate) fn continues_log_after_gap(&self) -> bool {
+    /// Whether no file backs this replica's segments, so a segment starts
+    /// above a gap without a rotation job.
+    pub(crate) fn holds_log_in_memory(&self) -> bool {
         self.partition_dir.is_none()
             && self.log.index_writers().last().is_none_or(Option::is_none)
             && self

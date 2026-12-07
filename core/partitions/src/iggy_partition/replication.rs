@@ -1017,7 +1017,7 @@ where
         // its timestamp is not the prepare's, and the primary may have let
         // it continue the log above the next offset.
         let continues_log = if let Some(start) = received.linked {
-            self.linked_batch_continues_log(start, validated.base_offset, expected_offset)
+            Self::linked_batch_continues_log(start, validated.base_offset, expected_offset)
         } else {
             if validated.base_timestamp != header.timestamp {
                 return Err(IggyError::CannotAppendMessage);

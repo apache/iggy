@@ -283,11 +283,15 @@ where
         if let Some(start_offset) =
             self.next_batch_starts_after_gap(pending.next_entry, pending.prefix_len)?
         {
-            if !self.continues_log_after_gap() {
-                return Err(IggyError::CannotWriteToFile);
+            if self.holds_log_in_memory() {
+                self.start_segment_after_gap(start_offset);
+                return Ok(MaterializationStep::Progress);
             }
-            self.start_segment_after_gap(start_offset);
-            return Ok(MaterializationStep::Progress);
+            self.materialization
+                .as_mut()
+                .expect("materialization exists")
+                .phase = MaterializationPhase::Rotate(start_offset);
+            return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
             || self.next_batch_rolls_by_age(pending.next_entry, pending.prefix_len)?
@@ -727,10 +731,7 @@ where
                 MaterializationPhase::Rotating,
                 crate::io::PartitionIoResult::Rotate { target, outcome },
             ) => {
-                let start_offset = target
-                    .segment_end
-                    .checked_add(1)
-                    .ok_or(IggyError::CannotWriteToFile)?;
+                let start_offset = target.planted_start;
                 match outcome {
                     Ok(installed) => self.accept_rotation(&target, installed)?,
                     Err(error) => {

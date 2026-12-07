@@ -99,7 +99,7 @@ where
             return Err(IggyError::CannotAppendMessage);
         };
         if batch.placement.is_some()
-            || !self.linked_batch_continues_log(
+            || !Self::linked_batch_continues_log(
                 start,
                 batch.header.base_offset,
                 self.mint_frontier(),

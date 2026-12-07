@@ -26,6 +26,7 @@ use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::SegmentStorage;
 use server_common::iobuf::Frozen;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -315,9 +316,14 @@ where
             .last()
             .and_then(Option::as_ref)
             .cloned();
+        // An empty active segment is rotated only when the next batch
+        // continues the log above a gap. It holds nothing to seal, and its
+        // name claims offsets of the gap, so it leaves the log instead.
+        let retires_empty = segment.size.as_bytes_u64() == 0;
         let chain_append = self
             .segment_chain
             .as_ref()
+            .filter(|_| !retires_empty)
             .and_then(|chain| chain.seal(segment, self.created_revision()));
         let target = crate::io::RotationTarget {
             chain_record: chain_append.as_ref().map(|append| append.record),
@@ -326,17 +332,39 @@ where
             segment_start: segment.start_offset,
             segment_size: segment.size.as_bytes_u64(),
             segment_end: segment.end_offset,
+            planted_start: start_offset,
+            retires_empty,
             messages_position: messages_writer.as_ref().map(|writer| writer.position()),
             index_position: index_writer.as_ref().map(|writer| writer.position()),
             messages_writer,
             index_writer,
         };
         let mut job = self.prepare_empty_segment(config, start_offset);
-        if self.persistence.is_some() {
+        if retires_empty {
+            job.retired = Some(Box::new(self.retired_segment_files(segment.start_offset)));
+        } else if self.persistence.is_some() {
             job.old_index.clone_from(&target.index_writer);
         }
         job.chain_append = chain_append;
         (target, job)
+    }
+
+    /// The files of the active segment that starts at `start_offset`, for a
+    /// rotation that takes the segment out of the log.
+    fn retired_segment_files(&self, start_offset: u64) -> crate::io::RetiredSegmentFiles {
+        let (messages_path, index_path) = self
+            .log
+            .storages()
+            .last()
+            .map_or((None, None), SegmentStorage::segment_and_index_paths);
+        crate::io::RetiredSegmentFiles {
+            paths: [
+                messages_path,
+                index_path,
+                self.anchor_cleanup_path(start_offset),
+            ],
+            directory: self.partition_dir(),
+        }
     }
 
     pub(super) fn accept_rotation(
@@ -363,6 +391,27 @@ where
         }
         let sealed_index = self.log.segments().len() - 1;
         let start_offset = installed.segment.start_offset;
+        if target.retires_empty {
+            if segment.size.as_bytes_u64() != 0 {
+                return Err(IggyError::CannotWriteToFile);
+            }
+            self.log.retire_back();
+            self.accept_empty_segment(installed);
+            self.segment_checksum_cache
+                .borrow_mut()
+                .remove(&target.segment_start);
+            if let Some(chain) = self.segment_chain.as_mut() {
+                chain.sealed(None, start_offset);
+            }
+            debug!(
+                target: "partitions::iggy_partition",
+                namespace_raw = self.namespace().inner(),
+                retired_start = target.segment_start,
+                start_offset,
+                "replaced the empty active segment with one above a gap"
+            );
+            return Ok(());
+        }
         self.log.active_segment_mut().sealed = true;
         self.accept_empty_segment(installed);
         self.stats.increment_segments_count(1);

@@ -1053,6 +1053,7 @@ where
             segment_bodies: self.persistence.is_some(),
             old_index: None,
             chain_append: None,
+            retired: None,
         }
     }
 
