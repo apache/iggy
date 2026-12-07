@@ -47,8 +47,8 @@ use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
-    QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, sign_in_request,
+    MAX_DEFERRED_POLL_TIMEOUT_US, QuicClientReconnectionConfig, TcpClientReconnectionConfig,
+    WebSocketClientReconnectionConfig, decode_session_binding, sign_in_request,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -83,6 +83,14 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+/// A retired link closes this long after it left the table, if something
+/// still holds it. Every request that it carried is past its deadline by
+/// then, and the reply to a cancel had [`OPERATION_TIMEOUT`] to come. A
+/// settle callback that still waits gets the close as an error, so its
+/// outcome stays uncertain.
+const RETIRED_LINK_LIFETIME: Duration =
+    Duration::from_micros(MAX_DEFERRED_POLL_TIMEOUT_US).saturating_add(OPERATION_TIMEOUT);
 
 #[cfg(test)]
 const TEST_JITTER_DRAW: f64 = 0.5;
@@ -1715,11 +1723,15 @@ impl Table {
     }
 
     /// Keeps a weak reference to each of `links`, which left the table, and
-    /// forgets the retired links that nothing holds now.
+    /// forgets the retired links that nothing holds now. Each of `links`
+    /// closes after [`RETIRED_LINK_LIFETIME`].
     fn remember_retired<'a>(&mut self, links: impl IntoIterator<Item = &'a ReadyLink>) {
         self.retired.retain(|weak| weak.strong_count() > 0);
-        self.retired
-            .extend(links.into_iter().map(|ready| Arc::downgrade(&ready.link)));
+        for ready in links {
+            let retired = Arc::downgrade(&ready.link);
+            tokio::spawn(close_when_expired(Weak::clone(&retired)));
+            self.retired.push(retired);
+        }
     }
 
     /// Aborts every task and empties the table, but keeps the state and the
@@ -1765,6 +1777,15 @@ impl Table {
             self.state = ClientState::Disconnected;
         }
         stopped
+    }
+}
+
+/// Closes the retired `link` after [`RETIRED_LINK_LIFETIME`], if something
+/// still holds it.
+async fn close_when_expired(link: Weak<Link>) {
+    sleep(RETIRED_LINK_LIFETIME).await;
+    if let Some(link) = link.upgrade() {
+        link.close();
     }
 }
 

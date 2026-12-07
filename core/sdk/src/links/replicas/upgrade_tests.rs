@@ -46,6 +46,9 @@ const QUIET: Duration = IPC_RETRY_INTERVAL.saturating_mul(10);
 const AT_ONCE: Duration = Duration::ZERO;
 /// [`IPC_MAX_LINK_FAILURES`] as a count of attempts.
 const MAX_FAILURES: usize = IPC_MAX_LINK_FAILURES as usize;
+/// Longer than the time from the move to the return of
+/// [`poll_left_after_the_move`].
+const BEFORE_EXPIRY: Duration = Duration::from_secs(1);
 const STREAM_ID: u32 = 1;
 const TOPIC_ID: u32 = 2;
 const PARTITION_ID: u32 = 1;
@@ -359,6 +362,35 @@ async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_disconn
     assert!(
         driver.session().retains_operation(op),
         "a closed link proves no outcome"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_no_reply_comes_should_close_the_link_at_the_end_of_its_lifetime_and_keep_its_partition_blocked()
+ {
+    let cluster = FakeCluster::new(2);
+    cluster.script(&endpoint(1), POLL_MESSAGES_DEFERRED_CODE, [Answer::Silence]);
+    let (driver, op) = poll_left_after_the_move(&cluster).await;
+
+    sleep(RETIRED_LINK_LIFETIME - BEFORE_EXPIRY).await;
+    assert_eq!(
+        cluster.open_connections(&endpoint(1)),
+        1,
+        "the TCP link to replica 1 stays open until the end of its lifetime"
+    );
+    sleep(BEFORE_EXPIRY).await;
+
+    eventually("the TCP link to replica 1 closes", || {
+        cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+    assert!(
+        driver.session().retains_operation(op),
+        "a closed link proves no outcome"
+    );
+    assert!(
+        is_shared_memory(driver.links(), 1),
+        "the slot keeps its shared memory link"
     );
 }
 
