@@ -27,6 +27,9 @@
 //! `.config/nextest.toml` gives it every thread. Under `cargo test` its
 //! `#[serial]` keeps out only the tests marked `#[serial]` or `#[parallel]`,
 //! so unmarked tests elsewhere in the binary may still run beside it.
+//! Processes outside the test run can still move the volume. When one moved it
+//! during a write and delete cycle of the foreign file, the test runs the
+//! cycle again, up to [`FOREIGN_FILE_CYCLES`] times.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -82,6 +85,8 @@ const TOLERANCE: u64 = MIB;
     reason = "`MIB` is 2^20, which fits a 32-bit `usize`"
 )]
 const FOREIGN_FILE_BYTES: usize = 16 * MIB as usize;
+/// Write and delete cycles that the foreign file test runs at most.
+const FOREIGN_FILE_CYCLES: usize = 3;
 /// Comfortably more than one sampling interval (1 s).
 const SAMPLE_DEADLINE: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -106,39 +111,48 @@ async fn given_a_file_written_outside_iggy_when_the_next_sample_runs_should_coun
     let harness = start_server().await;
     let http = HttpClient::login_root(&harness).await;
     let data_path = harness.server().data_path();
-    // Beside the data directory, so on the same volume but never charged.
+    for cycle in 1..=FOREIGN_FILE_CYCLES {
+        let Err(reading) = foreign_file_cycle(&http, &data_path).await else {
+            return;
+        };
+        assert!(reading.moved_by_others(), "{reading}");
+        assert!(
+            cycle < FOREIGN_FILE_CYCLES,
+            "other processes moved the volume in all {FOREIGN_FILE_CYCLES} cycles; the last: \
+             {reading}"
+        );
+    }
+}
+
+/// Writes a file beside the data directory, so on the same volume but never
+/// charged, then deletes it. A sample must bring each change into the
+/// estimate.
+async fn foreign_file_cycle(http: &HttpClient, data_path: &Path) -> Result<(), UsageReading> {
     let foreign_path = data_path.with_extension("foreign");
     let foreign_bytes = i128::from(FOREIGN_FILE_BYTES as u64);
     // Commits what the server wrote so far, so the sync after the foreign file
     // commits only that file on btrfs and OpenZFS.
-    sync_volume(&data_path);
-    let idle = UsageSnapshot::take(&http, &data_path).await;
+    sync_volume(data_path);
+    // After a cycle that failed before a sample saw its delete, the estimate
+    // still counts that file, and the write below would match it without a
+    // sample. So the cycle starts once the estimate matches the volume.
+    let idle = UsageSnapshot::take(http, data_path)
+        .await
+        .wait_for_sample(http, data_path, 0)
+        .await?;
 
     std::fs::write(&foreign_path, vec![0u8; FOREIGN_FILE_BYTES]).expect("write foreign file");
     // btrfs and OpenZFS show the write in `statvfs` only after a commit.
-    sync_volume(&data_path);
-    let with_file = idle.wait_for_sample(&http, &data_path, foreign_bytes).await;
-    // Removed before asserting, so a failure leaves no 16 MiB file behind.
+    sync_volume(data_path);
+    let with_file = idle.wait_for_sample(http, data_path, foreign_bytes).await;
+    // Removed before the outcome counts, so a failure leaves no 16 MiB file
+    // behind.
     std::fs::remove_file(&foreign_path).expect("remove foreign file");
-    sync_volume(&data_path);
-    let with_file = with_file.unwrap_or_else(|last| {
-        panic!(
-            "within {SAMPLE_DEADLINE:?} a sample must move the estimate by what the volume \
-             moved when another process wrote {foreign_bytes} bytes, within {TOLERANCE} \
-             bytes; last change: {last}"
-        )
-    });
-    let without_file = with_file
-        .wait_for_sample(&http, &data_path, -foreign_bytes)
-        .await;
-
-    if let Err(last) = without_file {
-        panic!(
-            "within {SAMPLE_DEADLINE:?} a sample must move the estimate by what the volume \
-             moved when the {foreign_bytes} bytes were deleted, within {TOLERANCE} bytes; \
-             last change: {last}"
-        );
-    }
+    sync_volume(data_path);
+    with_file?
+        .wait_for_sample(http, data_path, -foreign_bytes)
+        .await?;
+    Ok(())
 }
 
 /// Sends a burst into a topic of its own and checks that the bytes charged
@@ -283,55 +297,59 @@ impl UsageSnapshot {
     }
 
     /// The first snapshot whose volume moved by `expected` bytes from `self`
-    /// and whose estimate moved by the same amount, both within
-    /// [`TOLERANCE`]. That takes a sample, since nothing charges the change.
-    /// On timeout, the last change seen.
+    /// and whose estimate matches its own volume, both within [`TOLERANCE`].
+    /// Only the volume of `self` counts, so `self` needs no sample of its own.
+    /// On timeout, the last reading.
     async fn wait_for_sample(
         self,
         http: &HttpClient,
         data_path: &Path,
         expected: i128,
-    ) -> Result<Self, UsageChange> {
+    ) -> Result<Self, UsageReading> {
         let deadline = Instant::now() + SAMPLE_DEADLINE;
-        let tolerance = i128::from(TOLERANCE);
         loop {
             let snapshot = Self::take(http, data_path).await;
-            let change = UsageChange::between(self, snapshot);
-            if (change.volume - expected).abs() <= tolerance
-                && (change.estimate - change.volume).abs() <= tolerance
-            {
+            let reading = UsageReading {
+                expected,
+                moved: i128::from(snapshot.volume) - i128::from(self.volume),
+                gap: i128::from(snapshot.estimate) - i128::from(snapshot.volume),
+            };
+            if !reading.moved_by_others() && reading.gap.abs() <= i128::from(TOLERANCE) {
                 return Ok(snapshot);
             }
             if Instant::now() >= deadline {
-                return Err(change);
+                return Err(reading);
             }
             sleep(POLL_INTERVAL).await;
         }
     }
 }
 
-/// How far the estimate and the volume moved between two snapshots.
-#[derive(Debug)]
-struct UsageChange {
-    estimate: i128,
-    volume: i128,
+/// What a snapshot shows against the change of the volume that a wait expects.
+struct UsageReading {
+    expected: i128,
+    /// How far the volume moved from the snapshot that the wait started at.
+    moved: i128,
+    /// How far the estimate reads from the volume.
+    gap: i128,
 }
 
-impl UsageChange {
-    fn between(from: UsageSnapshot, to: UsageSnapshot) -> Self {
-        Self {
-            estimate: i128::from(to.estimate) - i128::from(from.estimate),
-            volume: i128::from(to.volume) - i128::from(from.volume),
-        }
+impl UsageReading {
+    /// Whether the volume did not move by the expected change, within
+    /// [`TOLERANCE`], so another process wrote or deleted on it meanwhile.
+    fn moved_by_others(&self) -> bool {
+        (self.moved - self.expected).abs() > i128::from(TOLERANCE)
     }
 }
 
-impl std::fmt::Display for UsageChange {
+impl std::fmt::Display for UsageReading {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "estimate {:+}, volume {:+} bytes",
-            self.estimate, self.volume
+            "within {SAMPLE_DEADLINE:?} after the volume moved {:+} bytes, a sample must bring \
+             the estimate to the volume, within {TOLERANCE} bytes; last: the volume moved {:+} \
+             bytes, and the estimate read {:+} bytes from it",
+            self.expected, self.moved, self.gap
         )
     }
 }
