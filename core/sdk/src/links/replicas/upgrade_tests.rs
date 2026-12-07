@@ -1049,3 +1049,42 @@ async fn given_a_slot_on_shared_memory_when_the_application_disconnects_should_n
     assert_eq!(cluster.open_connections(&shm(1)), 0);
     assert_eq!(links.state(), ClientState::Disconnected);
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_slot_on_shared_memory_and_one_on_tcp_when_their_links_close_should_count_only_the_shared_memory_close()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
+    links.connect().await.unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+    assert_eq!(links.ipc_link_closes(), 0);
+
+    let dials = cluster.dials_to(&endpoint(0)).len();
+    cluster.drop_connections(&endpoint(0));
+    eventually("slot 0 dials TCP again", || {
+        cluster.dials_to(&endpoint(0)).len() > dials && links.ready_replicas() == [0, 1]
+    })
+    .await;
+    assert_eq!(
+        links.ipc_link_closes(),
+        0,
+        "a closed TCP link does not count"
+    );
+
+    cluster.drop_connections(&shm(1));
+    eventually("slot 1 moves to shared memory again", || {
+        attempts(&links, 1).len() == 2 && is_shared_memory(&links, 1)
+    })
+    .await;
+    assert_eq!(links.ipc_link_closes(), 1);
+
+    links.disconnect();
+    assert_eq!(
+        links.ipc_link_closes(),
+        1,
+        "a disconnect closes the links without a count"
+    );
+}
