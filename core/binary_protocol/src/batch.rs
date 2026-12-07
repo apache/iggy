@@ -30,6 +30,7 @@
 //! encoding.
 
 use crate::WireError;
+use crate::linked::{BATCH_LINKED_AFTER_GAP, LINKED_FLAGS};
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
@@ -50,7 +51,8 @@ pub const BATCH_MESSAGE_COUNT_OFFSET: usize = 48;
 /// then the [`BatchProducer`] fields.
 ///
 /// ```text
-/// [52] flags: bit 0 = producer present  [53..56] zero
+/// [52] flags: bit 0 = producer present, bit 1 = placed, bits 2 and 3 = linked
+/// [53..56] zero
 /// [56..64] producer_id  [64..66] epoch  [66..68] zero  [68..72] base_sequence
 /// ```
 pub const BATCH_PRODUCER_OFFSET: usize = 52;
@@ -608,8 +610,14 @@ fn decode_producer(bytes: &[u8]) -> Result<Option<BatchProducer>, WireError> {
             "batch header producer section is malformed",
         ))
     };
-    let section = &bytes[BATCH_PRODUCER_OFFSET..BATCH_RESERVED_OFFSET];
-    match bytes[BATCH_PRODUCER_OFFSET] {
+    let flags = bytes[BATCH_PRODUCER_OFFSET];
+    if flags & LINKED_FLAGS == BATCH_LINKED_AFTER_GAP {
+        return Err(invalid());
+    }
+    let section = &bytes[BATCH_PRODUCER_OFFSET + 1..BATCH_RESERVED_OFFSET];
+    // The linked bits say where the batch came from and change nothing of
+    // its layout, so a stored linked batch reads as the batch it copies.
+    match flags & !LINKED_FLAGS {
         0 if section.iter().all(|&byte| byte == 0) => Ok(None),
         PRODUCER_PRESENT
             if bytes[BATCH_PRODUCER_OFFSET + 1..PRODUCER_ID_OFFSET]

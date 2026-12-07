@@ -28,6 +28,7 @@ use crate::iobuf::Owned;
 use crate::sharding::IggyNamespace;
 use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::batch;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch, Placement};
 use iggy_binary_protocol::requests::messages::SendMessagesHeader as SendMessagesMetadata;
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireDecode, WireError};
@@ -453,10 +454,13 @@ pub enum ChecksumMode {
 /// is covered by no checksum, still rides the buffer to disk, and desyncs the
 /// segment walk that advances by `batch_length`.
 ///
+/// Neither shape may carry the linked bits of [`linked`]: only the server sets
+/// them, and the header decode accepts them because stored batches carry them.
+///
 /// # Errors
-/// [`IggyError::InvalidCommand`] on a malformed body, an empty batch, or a
-/// metadata/batch count mismatch; typed checksum errors from the validating
-/// decode.
+/// [`IggyError::InvalidCommand`] on a malformed body, an empty batch, a
+/// metadata/batch count mismatch, or a batch marked as linked; typed checksum
+/// errors from the validating decode.
 pub fn convert_request_message(
     namespace: IggyNamespace,
     message: Message<RoutedRequestHeader>,
@@ -470,6 +474,7 @@ pub fn convert_request_message(
         if batch.message_count() == 0
             || body.len() != batch.header.total_size()
             || batch.header.partition_id != namespace.partition_id() as u64
+            || linked::carries_linked_flags(body)
         {
             return Err(IggyError::InvalidCommand);
         }
@@ -515,6 +520,7 @@ fn admit_wire_request(body: &[u8]) -> Result<AdmittedBatch, IggyError> {
     if batch.message_count() == 0
         || batch.message_count() != metadata.messages_count
         || batch_bytes.len() != batch.header.total_size()
+        || linked::carries_linked_flags(batch_bytes)
     {
         return Err(IggyError::InvalidCommand);
     }
@@ -625,6 +631,9 @@ pub struct PrepareBatch {
     /// Bytes of the prepare that its segment holds: the whole batch, or the
     /// placed one. Less than the batch's own length for a placed batch.
     pub body_length: u64,
+    /// Where the batch starts in the log, for a batch another cluster wrote.
+    /// Such a batch keeps the offsets and the timestamps of that cluster.
+    pub linked: Option<LinkedStart>,
 }
 
 /// The batch of a message prepare, checked in full: the batch and message
@@ -665,6 +674,7 @@ fn decode_prepare_batch_inner(
             placement: None,
             body_checksum: batch.header.batch_checksum,
             body_length: batch.header.batch_length,
+            linked: linked::linked_start(body),
         });
     }
     let prepare = bytemuck::checked::try_from_bytes::<PrepareHeader>(&bytes[..header_size])
@@ -679,6 +689,7 @@ fn decode_prepare_batch_inner(
         placement: Some(placed.placement),
         body_checksum: placement::checksum_of(body),
         body_length: PLACED_BATCH_SIZE as u64,
+        linked: None,
     })
 }
 
@@ -819,8 +830,9 @@ pub fn place_request(
 ///
 /// # Errors
 /// [`IggyError::InvalidCommand`] for a prepare too short for a batch header,
-/// or for a placed batch of another size than a placed batch has. Whatever
-/// the batch header's decoding refuses.
+/// for a placed batch of another size than a placed batch has, or for a
+/// linked batch, which is never stamped. Whatever the batch header's decoding
+/// refuses.
 pub fn stamp_prepare_for_persistence(
     mut message: Message<PrepareHeader>,
     base_offset: u64,
@@ -846,6 +858,10 @@ pub fn stamp_prepare_for_persistence(
         placed[batch::BATCH_PRODUCER_OFFSET] |= placement::BATCH_PLACED;
         placement::seal(placed);
         return Ok((message, command, command.message_count));
+    }
+    // A linked batch keeps the stamps of the cluster that wrote it.
+    if linked::carries_linked_flags(&bytes[header_offset..]) {
+        return Err(IggyError::InvalidCommand);
     }
     let mut command =
         BatchHeader::decode(&bytes[header_offset..header_offset + COMMAND_HEADER_SIZE])
@@ -1600,6 +1616,71 @@ mod tests {
             decode_prepare_batch_trusted(stamped.as_slice()),
             Ok(decoded)
         );
+    }
+
+    #[test]
+    fn given_a_batch_marked_linked_when_a_producer_sends_it_should_be_refused() {
+        let namespace = IggyNamespace::new(1, 1, 3);
+        let header_size = std::mem::size_of::<RoutedRequestHeader>();
+        for start in [LinkedStart::Next, LinkedStart::AfterGap] {
+            let canonical = canonical_request_with_trailing_bytes(&[]);
+            let mut canonical_body =
+                canonical.as_slice()[header_size..canonical.header().size as usize].to_vec();
+            linked::mark_linked(&mut canonical_body, start);
+            let mut wire_body = wire_send_messages_body(&sample_messages());
+            let batch_start = wire_body.len() - (canonical_body.len());
+            linked::mark_linked(&mut wire_body[batch_start..], start);
+
+            for mode in [ChecksumMode::Compute, ChecksumMode::Skip] {
+                for body in [&canonical_body, &wire_body] {
+                    let result =
+                        convert_request_message(namespace, wire_request_message(body), mode);
+                    assert!(
+                        matches!(result, Err(IggyError::InvalidCommand)),
+                        "a producer's batch marked {start:?} ({mode:?}) must be refused, got {result:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_linked_batch_when_decoding_the_prepare_batch_should_name_its_start_and_keep_its_stamps()
+     {
+        let whole = prepare_with_messages(&sample_messages());
+        let header_size = std::mem::size_of::<PrepareHeader>();
+        let (stamped, ..) = stamp_prepare_for_persistence(
+            Message::try_from(whole).expect("prepare"),
+            40,
+            1_700_000_000_000_000,
+        )
+        .expect("stamp");
+        let stored = decode_prepare_batch(stamped.as_slice()).expect("the stored batch decodes");
+        assert_eq!(stored.linked, None);
+
+        for start in [LinkedStart::Next, LinkedStart::AfterGap] {
+            let mut linked_prepare = Owned::<MESSAGE_ALIGN>::copy_from_slice(stamped.as_slice());
+            linked::mark_linked(&mut linked_prepare.as_mut_slice()[header_size..], start);
+            let linked_prepare =
+                Message::<PrepareHeader>::try_from(linked_prepare).expect("linked prepare");
+
+            let decoded =
+                decode_prepare_batch(linked_prepare.as_slice()).expect("the linked batch decodes");
+            assert_eq!(decoded.linked, Some(start));
+            assert_eq!(decoded.header, stored.header);
+            assert_eq!(decoded.body_checksum, stored.body_checksum);
+            assert_eq!(
+                decode_prepare_batch_trusted(linked_prepare.as_slice()),
+                Ok(decoded)
+            );
+            assert!(
+                matches!(
+                    stamp_prepare_for_persistence(linked_prepare, 99, 7),
+                    Err(IggyError::InvalidCommand)
+                ),
+                "a linked batch must never be stamped again"
+            );
+        }
     }
 
     #[test]
