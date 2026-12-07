@@ -41,7 +41,10 @@ use peer_link::{
 use secrecy::SecretString;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
@@ -51,7 +54,12 @@ const PARTITION_ID: u32 = 0;
 const BATCH_SIZES: [usize; 3] = [5, 4, 1];
 const FETCH_WAIT: Duration = Duration::from_secs(20);
 const MAX_BYTES: u32 = 1 << 20;
+/// Room for the batch header and two of the messages of this test, so a
+/// reply cannot hold a batch of five.
+const CUTTING_MAX_BYTES: u32 = 400;
 const QUIET_BEFORE_SEND: Duration = Duration::from_secs(4);
+/// Far above the election of a new primary by the two nodes that stay.
+const FAILOVER_BUDGET: Duration = Duration::from_secs(60);
 
 /// What a consumer sees of one message, from the SDK and from the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,14 +86,16 @@ async fn given_sent_batches_when_fetched_through_the_link_should_match_what_the_
     assert_eq!(polled.len(), sent);
     let address = harness.server().tcp_addr().expect("tcp address");
 
-    let (whole, pieces, joined, mid_batch, stream_name, stored) = on_link(
-        address,
+    let (whole, by_count, by_bytes, mid_batch, stream_name, stored) = on_link(
+        vec![address],
         |_| {},
         |link| async move {
-            let (_, whole) = fetch_until_end(&link, 0, 100, None).await;
+            let (_, whole) = fetch_until_end(&link, 0, (100, MAX_BYTES), None).await;
             // Two messages a reply cuts every batch of more than two.
             let mut assembler = BatchAssembler::new();
-            let (pieces, joined) = fetch_until_end(&link, 0, 2, Some(&mut assembler)).await;
+            let by_count = fetch_until_end(&link, 0, (2, MAX_BYTES), Some(&mut assembler)).await;
+            let by_bytes =
+                fetch_until_end(&link, 0, (100, CUTTING_MAX_BYTES), Some(&mut assembler)).await;
             let mid_batch = fetch_once(&link, 2, 100, Duration::ZERO).await;
             let stream: GetStreamResponse = link
                 .call(
@@ -99,8 +109,8 @@ async fn given_sent_batches_when_fetched_through_the_link_should_match_what_the_
             let stored = store_and_read_offset(&link, 6).await;
             (
                 whole,
-                pieces,
-                joined,
+                by_count,
+                by_bytes,
                 mid_batch,
                 stream.stream.name.as_str().to_string(),
                 stored,
@@ -119,14 +129,16 @@ async fn given_sent_batches_when_fetched_through_the_link_should_match_what_the_
     );
     assert!(whole.iter().all(|record| !record.head_cut));
     assert_eq!(seen_of(&whole), polled);
-    assert!(
-        pieces > BATCH_SIZES.len(),
-        "a limit of two messages must cut the batches, got {pieces} records"
-    );
-    assert_eq!(
-        joined, whole,
-        "the pieces of a cut batch join into the batch as it was sent"
-    );
+    for (limit, (pieces, joined)) in [("two messages", by_count), ("few bytes", by_bytes)] {
+        assert!(
+            pieces > BATCH_SIZES.len(),
+            "a limit of {limit} must cut the batches, got {pieces} records"
+        );
+        assert_eq!(
+            joined, whole,
+            "the pieces a limit of {limit} cut join into the batches as they were sent"
+        );
+    }
     let mid_batch = mid_batch.expect("fetch from the middle of a batch");
     assert!(mid_batch[0].head_cut);
     assert_eq!(seen_of(&mid_batch), polled[2..]);
@@ -148,7 +160,7 @@ async fn given_a_waiting_fetch_when_a_message_arrives_should_return_it_promptly(
         settings.keepalive_interval = Duration::from_millis(250);
         settings.request_timeout = Duration::from_secs(2);
     };
-    let waiting = on_link(address, short_timers, |link| async move {
+    let waiting = on_link(vec![address], short_timers, |link| async move {
         link.connect().await.expect("connect the link");
         let started = Instant::now();
         let fetched = fetch_once(&link, 3, 100, FETCH_WAIT).await;
@@ -169,6 +181,88 @@ async fn given_a_waiting_fetch_when_a_message_arrives_should_return_it_promptly(
         elapsed < FETCH_WAIT / 2,
         "the fetch returned after {elapsed:?}, which is its wait and not the message"
     );
+}
+
+/// The link keeps its session and its routes across the loss of a node: the
+/// same link reads the partition from the old primary, then from the new one.
+#[iggy_harness(cluster_nodes = 3)]
+async fn given_a_killed_partition_primary_when_fetched_through_the_link_should_follow_the_new_one(
+    harness: &mut TestHarness,
+) {
+    let client = harness.tcp_root_client().await.expect("root client");
+    let (stream, topic) = create_topic(&client).await;
+    send_batch(&client, &stream, &topic, 0, 3).await;
+    let addresses: Vec<SocketAddr> = (0..harness.cluster_size())
+        .map(|node| harness.node(node).tcp_addr().expect("tcp address"))
+        .collect();
+    let (primary_found, primary) = oneshot::channel();
+    let killed = Arc::new(AtomicBool::new(false));
+    let primary_killed = Arc::clone(&killed);
+
+    let reading = on_link(
+        addresses.clone(),
+        |_| {},
+        |link| async move {
+            let before = fetch_with_retries(&link).await;
+            let old_primary = primary_address(&link).await;
+            primary_found.send(old_primary).expect("report the primary");
+            while !primary_killed.load(Ordering::Acquire) {
+                compio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let after = fetch_with_retries(&link).await;
+            (before, after, old_primary, primary_address(&link).await)
+        },
+    );
+    let old_primary = primary.await.expect("the link found the primary");
+    let node = addresses
+        .iter()
+        .position(|address| *address == old_primary)
+        .expect("the primary is a node of the cluster");
+    harness.kill_node(node).expect("kill the partition primary");
+    killed.store(true, Ordering::Release);
+    let (before, after, reported_old, new_primary) = reading.await.expect("link thread");
+
+    assert_eq!(reported_old, old_primary);
+    assert_ne!(new_primary, old_primary);
+    assert_eq!(seen_of(&before).len(), 3);
+    assert_eq!(
+        after, before,
+        "the new primary serves the batches the old one served"
+    );
+}
+
+/// Fetches the partition from offset 0 until the peer serves it. A cluster
+/// that elects a primary refuses meanwhile in ways the link calls retryable.
+async fn fetch_with_retries(link: &PeerLink) -> Vec<Record> {
+    let deadline = Instant::now() + FAILOVER_BUDGET;
+    loop {
+        match fetch_once(link, 0, 100, Duration::ZERO).await {
+            Ok(records) if !records.is_empty() => return records,
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.is_retryable(), "fetch failed for good: {error}");
+                assert!(
+                    Instant::now() < deadline,
+                    "no primary served the partition in time, last error: {error}"
+                );
+            }
+        }
+        compio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn primary_address(link: &PeerLink) -> SocketAddr {
+    let key = PartitionKey {
+        stream_id: WireIdentifier::named(STREAM).expect("stream name"),
+        topic_id: WireIdentifier::named(TOPIC).expect("topic name"),
+        partition_id: PARTITION_ID,
+    };
+    let route = link.partition_route(&key).await.expect("partition route");
+    link.nodes()
+        .into_iter()
+        .find(|node| node.replica_id == Some(route.primary_replica))
+        .expect("the link knows the node of the primary")
+        .address
 }
 
 /// One batch record of a fetch, in plain data that can leave the link thread.
@@ -215,10 +309,10 @@ fn seen_of(records: &[Record]) -> Vec<Seen> {
         .collect()
 }
 
-/// Runs `work` with a link to `address` on a thread with a compio runtime.
+/// Runs `work` with a link to `addresses` on a thread with a compio runtime.
 /// `tune` changes the settings of the link first.
 fn on_link<T, F, Fut>(
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     tune: fn(&mut PeerLinkSettings),
     work: F,
 ) -> JoinHandle<T>
@@ -235,7 +329,7 @@ where
                     DEFAULT_ROOT_USERNAME.to_string(),
                     SecretString::from(DEFAULT_ROOT_PASSWORD),
                 );
-                let mut settings = PeerLinkSettings::new(vec![address], credentials);
+                let mut settings = PeerLinkSettings::new(addresses, credentials);
                 tune(&mut settings);
                 let link = PeerLink::new(settings).expect("link settings");
                 work(link).await
@@ -243,7 +337,7 @@ where
     })
 }
 
-fn fetch_request(offset: u64, count: u32, wait: Duration) -> FetchRequest {
+fn fetch_request(offset: u64, count: u32, max_bytes: u32, wait: Duration) -> FetchRequest {
     FetchRequest {
         consumer: WireConsumer::consumer(WireIdentifier::numeric(77)),
         stream_id: WireIdentifier::named(STREAM).expect("stream name"),
@@ -251,13 +345,13 @@ fn fetch_request(offset: u64, count: u32, wait: Duration) -> FetchRequest {
         wait,
         min_count: 1,
         count,
-        max_bytes: MAX_BYTES,
+        max_bytes,
         auto_commit: false,
         metadata_op: 0,
         targets: vec![FetchTarget {
             partition_id: PARTITION_ID,
             start: FetchStart::Offset(offset),
-            max_bytes: MAX_BYTES,
+            max_bytes,
             incarnation: None,
             owner_generation: 0,
         }],
@@ -270,7 +364,9 @@ async fn fetch_once(
     count: u32,
     wait: Duration,
 ) -> Result<Vec<Record>, LinkError> {
-    let mut partitions = link.fetch(&fetch_request(offset, count, wait)).await?;
+    let mut partitions = link
+        .fetch(&fetch_request(offset, count, MAX_BYTES, wait))
+        .await?;
     let partition = partitions.swap_remove(0);
     partition.status?;
     Ok(partition.batches.iter().map(Record::from).collect())
@@ -282,14 +378,14 @@ async fn fetch_once(
 async fn fetch_until_end(
     link: &PeerLink,
     mut offset: u64,
-    count: u32,
+    (count, max_bytes): (u32, u32),
     mut assembler: Option<&mut BatchAssembler>,
 ) -> (usize, Vec<Record>) {
     let mut records = 0;
     let mut batches = Vec::new();
     loop {
         let mut partitions = link
-            .fetch(&fetch_request(offset, count, Duration::ZERO))
+            .fetch(&fetch_request(offset, count, max_bytes, Duration::ZERO))
             .await
             .expect("fetch through the link");
         let partition = partitions.swap_remove(0);
