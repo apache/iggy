@@ -7210,6 +7210,7 @@ name = "metadata"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "bit-set 0.11.1",
  "blake3",
  "bytemuck",
  "bytes",
@@ -7220,6 +7221,7 @@ dependencies = [
  "iggy_common",
  "journal",
  "left-right",
+ "libc",
  "message_bus",
  "paste",
  "rmp",

@@ -116,13 +116,34 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
-/// The marker of the builds whose data directory this build takes over.
+/// The markers of the builds whose data directory this build takes over.
 ///
-/// Their revision records have no checksum, and this build reads them. They
-/// take a record with one for damage and refuse its partition. So boot replaces
-/// this marker before it writes anything else, and they refuse the whole
-/// directory instead.
-const PREVIOUS_STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
+/// This build reads each file of such a directory. Those builds do not read
+/// what this build writes: their snapshot load refuses the metadata snapshot
+/// of this build, and the build of the older marker also takes a revision
+/// record with a checksum for damage and refuses its partition. So boot
+/// replaces either marker with [`STORAGE_FORMAT`] before it writes anything
+/// else, and those builds refuse the whole directory instead.
+const PREVIOUS_STORAGE_FORMATS: [&[u8]; 2] = [
+    b"IGGY-REVISION-CHECKSUMS-1\n",
+    b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
+];
+/// The most bytes of a marker file that the gate reads and a refusal
+/// prints. A marker file can hold any bytes at any length. Each marker that
+/// this file names is at most 28 bytes, so 64 shows a marker of a build
+/// whole and keeps the refusal short.
+const STORAGE_FORMAT_READ_MAX: usize = 64;
+
+// The gate compares what it read with a whole marker. A marker as long as
+// the read limit would also match a longer file that starts with it.
+const _: () = {
+    assert!(STORAGE_FORMAT.len() < STORAGE_FORMAT_READ_MAX);
+    let mut index = 0;
+    while index < PREVIOUS_STORAGE_FORMATS.len() {
+        assert!(PREVIOUS_STORAGE_FORMATS[index].len() < STORAGE_FORMAT_READ_MAX);
+        index += 1;
+    }
+};
 
 /// Load the server configuration from the active config provider.
 ///
@@ -159,7 +180,13 @@ pub async fn prepare_runtime_dirs(
     if fresh {
         wipe_system_path(config).await?;
     }
-    if format != Some(STORAGE_FORMAT) {
+    if format == Some(STORAGE_FORMAT) {
+        // The boot that published this marker can have stopped between the
+        // rename and the sync of the directory. Until that sync, a power loss
+        // can bring the marker of an earlier build back, after this boot
+        // wrote files that the earlier build does not read.
+        persist_storage_format(&system_path)?;
+    } else {
         publish_storage_format(&system_path)?;
         if format.is_some() {
             info!(
@@ -189,24 +216,27 @@ pub async fn prepare_runtime_dirs(
 
 /// The marker of the data directory at `system_path`, `None` when the directory
 /// is missing or empty. A marker that this build does not take is an error.
+/// The gate writes nothing.
 fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, ServerError> {
     let path = system_path.join(STORAGE_FORMAT_FILE);
     match std::fs::File::open(&path) {
         Ok(file) => {
-            // One byte more than any marker, so a longer file matches none.
-            let limit = STORAGE_FORMAT.len().max(PREVIOUS_STORAGE_FORMAT.len()) + 1;
-            let mut found = Vec::with_capacity(limit);
-            file.take(limit as u64)
+            let mut found = Vec::with_capacity(STORAGE_FORMAT_READ_MAX);
+            file.take(STORAGE_FORMAT_READ_MAX as u64)
                 .read_to_end(&mut found)
                 .map_err(|source| ServerError::StorageFormatIo {
                     path: path.clone(),
                     source,
                 })?;
-            [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT]
-                .into_iter()
+            std::iter::once(STORAGE_FORMAT)
+                .chain(PREVIOUS_STORAGE_FORMATS)
                 .find(|format| *format == found)
                 .map(Some)
-                .ok_or(ServerError::UnsupportedStorage { path })
+                .ok_or(ServerError::UnsupportedStorage {
+                    path,
+                    found: Some(found),
+                    expected: STORAGE_FORMAT,
+                })
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read_dir(system_path) {
@@ -229,6 +259,8 @@ fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, 
                         }
                         return Err(ServerError::UnsupportedStorage {
                             path: system_path.to_owned(),
+                            found: None,
+                            expected: STORAGE_FORMAT,
                         });
                     }
                 }
@@ -254,10 +286,20 @@ fn publish_storage_format(system_path: &Path) -> Result<(), ServerError> {
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(STORAGE_FORMAT)?;
         file.sync_all()?;
-        std::fs::rename(temporary, &path)?;
-        std::fs::File::open(system_path)?.sync_all()
+        std::fs::rename(temporary, &path)
     })()
-    .map_err(|source| ServerError::StorageFormatIo { path, source })
+    .map_err(|source| ServerError::StorageFormatIo { path, source })?;
+    persist_storage_format(system_path)
+}
+
+/// Make the directory entry of the marker file durable.
+fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
+    std::fs::File::open(system_path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ServerError::StorageFormatIo {
+            path: system_path.join(STORAGE_FORMAT_FILE),
+            source,
+        })
 }
 
 /// Delete the configured system path so the server boots on empty state.
@@ -864,7 +906,7 @@ async fn shard_main(
         journal_for_metadata,
         snapshot_for_metadata,
         superblock_for_metadata,
-        checkpoint_seed,
+        snapshot_checksum,
         recovered_client_table,
     ) = if let Some(owner) = owner_state {
         // `recover()` already opened the superblock, read `recovered_state`, and
@@ -879,11 +921,11 @@ async fn shard_main(
             Some(owner.journal),
             owner.snapshot,
             Some(superblock),
-            owner.snapshot_checkpoint,
+            owner.snapshot_checkpoint.1,
             Some(owner.client_table),
         )
     } else {
-        (None, None, None, None, (0, 0), None)
+        (None, None, None, None, 0, None)
     };
     let metadata = ServerMetadata::new(
         metadata_consensus,
@@ -923,8 +965,13 @@ async fn shard_main(
     }
     // Seed the coordinator's last-checkpoint pairing so the first post-boot
     // view-change superblock write records the real (checkpoint_op, checksum)
-    // instead of (0, 0). No-op on peer shards, which have no coordinator.
-    metadata.seed_checkpoint_ref(checkpoint_seed.0, checkpoint_seed.1);
+    // instead of (0, 0). Peer shards and a node without a checkpoint hold no
+    // snapshot, and a new coordinator already records no checkpoint.
+    // The seed takes the segment files that the recovered root lists, so the
+    // first root that drops one removes its file.
+    if let Some(snapshot) = metadata.snapshot.as_ref() {
+        metadata.seed_checkpoint_ref(snapshot, snapshot_checksum);
+    }
     // Keep the forced-checkpoint margin >= the configured prepare-queue
     // depth: ops already pipelined while a checkpoint runs append into that
     // margin (config validation keeps journal_slots >= 4x this).
@@ -1614,29 +1661,39 @@ mod tests {
     #[compio::test]
     async fn given_missing_empty_or_previous_storage_when_booting_should_publish_this_format_without_wiping()
      {
+        const PREVIOUS_DATA: &[u8] = b"data of the previous format";
         let mut logging = Logging::new(crate::VERSION);
         logging.early_init();
-        for (exists, interrupted, previous) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
-            (true, true, true),
-        ] {
+        let cases = [
+            (false, false, None),
+            (true, false, None),
+            (true, true, None),
+        ]
+        .into_iter()
+        .chain(
+            PREVIOUS_STORAGE_FORMATS
+                .into_iter()
+                .flat_map(|previous| [(true, false, Some(previous)), (true, true, Some(previous))]),
+        );
+        for (exists, interrupted, previous) in cases {
+            let case = format!(
+                "exists {exists}, interrupted {interrupted}, previous {:?}",
+                previous.map(String::from_utf8_lossy)
+            );
             let directory = tempfile::tempdir().unwrap();
             let data_path = directory.path().join("data");
             let marker = data_path.join(STORAGE_FORMAT_FILE);
-            let sentinel = data_path.join("existing-data");
-            let bytes = b"preserve existing data";
+            let temporary = data_path.join(STORAGE_FORMAT_TEMP_FILE);
+            let previous_data = data_path.join("previous-data");
             if exists {
                 std::fs::create_dir(&data_path).unwrap();
             }
             if interrupted {
-                std::fs::write(data_path.join(STORAGE_FORMAT_TEMP_FILE), b"IGGY-").unwrap();
+                std::fs::write(&temporary, b"IGGY-").unwrap();
             }
-            if previous {
-                std::fs::write(&marker, PREVIOUS_STORAGE_FORMAT).unwrap();
-                std::fs::write(&sentinel, bytes).unwrap();
+            if let Some(previous) = previous {
+                std::fs::write(&marker, previous).unwrap();
+                std::fs::write(&previous_data, PREVIOUS_DATA).unwrap();
             }
             let mut config = ServerConfig {
                 path: data_path.to_string_lossy().into_owned(),
@@ -1646,11 +1703,18 @@ mod tests {
             config.telemetry.enabled = false;
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
-                .unwrap();
-            assert_eq!(std::fs::read(&marker).unwrap(), STORAGE_FORMAT);
-            if previous {
-                assert_eq!(std::fs::read(&sentinel).unwrap(), bytes);
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(std::fs::read(&marker).unwrap(), STORAGE_FORMAT, "{case}");
+            assert!(!temporary.exists(), "{case}: the publish left its file");
+            if previous.is_some() {
+                assert_eq!(
+                    std::fs::read(&previous_data).unwrap(),
+                    PREVIOUS_DATA,
+                    "{case}"
+                );
             }
+            let sentinel = data_path.join("existing-data");
+            let bytes = b"preserve existing data";
             std::fs::write(&sentinel, bytes).unwrap();
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
@@ -1672,7 +1736,10 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&wal).unwrap(), bytes);
         assert!(!marker.exists());
-        for format in [
+        let mangled = std::iter::once(STORAGE_FORMAT)
+            .chain(PREVIOUS_STORAGE_FORMATS)
+            .flat_map(|taken| [taken[..taken.len() - 1].to_vec(), [taken, b"\n"].concat()]);
+        let refused = [
             b"old format\n".as_slice(),
             b"IGGY-NO-PURGE-1\n",
             b"IGGY-OWNERSHIP-HISTORY-3\n",
@@ -1688,12 +1755,12 @@ mod tests {
             b"IGGY-METADATA-CHANGE-LOG-2\n",
             b"IGGY-METADATA-CHANGE-LOG-3\n",
             b"IGGY-TIERED-SEGMENT-CHAIN-1\n",
-            &PREVIOUS_STORAGE_FORMAT[..PREVIOUS_STORAGE_FORMAT.len() - 1],
-            &STORAGE_FORMAT[..STORAGE_FORMAT.len() - 1],
-            &[STORAGE_FORMAT, b"\n"].concat(),
-            &[PREVIOUS_STORAGE_FORMAT, b"\n"].concat(),
-        ] {
-            std::fs::write(&marker, format).unwrap();
+        ]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .chain(mangled);
+        for format in refused {
+            std::fs::write(&marker, &format).unwrap();
             assert!(matches!(
                 validate_storage_format(directory.path()),
                 Err(ServerError::UnsupportedStorage { .. })
@@ -1709,18 +1776,70 @@ mod tests {
             assert!(matches!(error, ServerError::UnsupportedStorage { .. }));
             let diagnostic = error.to_string();
             assert!(diagnostic.contains("startup refused without modifying data"));
-            assert!(diagnostic.contains("No in-place upgrade is supported"));
+            assert!(diagnostic.contains("No in-place upgrade of this storage is supported"));
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
             assert_eq!(std::fs::read(&marker).unwrap(), format);
             assert_eq!(std::fs::read(&wal).unwrap(), bytes);
         }
-        for format in [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT] {
+        for format in std::iter::once(STORAGE_FORMAT).chain(PREVIOUS_STORAGE_FORMATS) {
             std::fs::write(&marker, format).unwrap();
             assert_eq!(
                 validate_storage_format(directory.path()).unwrap(),
                 Some(format)
             );
+            assert_eq!(
+                std::fs::read(&marker).unwrap(),
+                format,
+                "the gate itself must write nothing"
+            );
         }
+    }
+
+    #[test]
+    fn given_refused_storage_when_printing_the_refusal_should_name_the_found_and_the_expected_marker()
+     {
+        const EXPECTED: &str = r#"this build expects "IGGY-METADATA-SEGMENTS-1\n""#;
+        /// A control byte and a byte that is no UTF-8, ahead of the filler.
+        const HOSTILE_PREFIX: [u8; 2] = [0x1b, 0xff];
+        const FILLER: &str = "#";
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join(STORAGE_FORMAT_FILE);
+        let refusal = || {
+            validate_storage_format(directory.path())
+                .unwrap_err()
+                .to_string()
+        };
+
+        std::fs::write(directory.path().join("journal"), b"existing durable data").unwrap();
+        let without_marker = refusal();
+        assert!(
+            without_marker.contains("found marker absent"),
+            "{without_marker}"
+        );
+        assert!(without_marker.contains(EXPECTED), "{without_marker}");
+
+        std::fs::write(&marker, b"IGGY-TIERED-SEGMENT-CHAIN-1\n").unwrap();
+        let older = refusal();
+        assert!(
+            older.contains(r#"found marker "IGGY-TIERED-SEGMENT-CHAIN-1\n""#),
+            "{older}"
+        );
+        assert!(older.contains(EXPECTED), "{older}");
+
+        let mut hostile = HOSTILE_PREFIX.to_vec();
+        hostile.extend(FILLER.repeat(STORAGE_FORMAT_READ_MAX * 4).bytes());
+        std::fs::write(&marker, &hostile).unwrap();
+        let bounded = refusal();
+        assert!(
+            !bounded.contains(char::from(HOSTILE_PREFIX[0])),
+            "a control byte reached the text: {bounded:?}"
+        );
+        let printed_filler = STORAGE_FORMAT_READ_MAX - HOSTILE_PREFIX.len();
+        assert!(
+            bounded.contains(&FILLER.repeat(printed_filler))
+                && !bounded.contains(&FILLER.repeat(printed_filler + 1)),
+            "the text must hold the first {STORAGE_FORMAT_READ_MAX} bytes of the file: {bounded}"
+        );
     }
 
     #[test]
@@ -1816,8 +1935,10 @@ mod tests {
             b"IGGY-RESOURCE-OPTIONS-1\n",
             b"IGGY-METADATA-CHANGE-LOG-1\n",
             b"IGGY-METADATA-CHANGE-LOG-2\n",
-            PREVIOUS_STORAGE_FORMAT,
-        ] {
+        ]
+        .into_iter()
+        .chain(PREVIOUS_STORAGE_FORMATS)
+        {
             assert_ne!(
                 message_bus::replica::handshake::binary_identity(crate::VERSION, STORAGE_FORMAT),
                 message_bus::replica::handshake::binary_identity(crate::VERSION, older_format),
