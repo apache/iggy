@@ -1,0 +1,479 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! What the link does next for one linked shadow partition, decided from
+//! the replies of the origin and of the partition alone, so that no socket
+//! is needed to test it.
+
+use std::time::{Duration, Instant};
+
+use partitions::LinkedAppendError;
+use peer_link::{BatchAssembler, FetchedBatch, FetchedPartition, LinkError};
+
+use super::HandoverStop;
+
+/// Where the pull of a linked shadow partition stands, as the
+/// `geo_link_pull_state` gauge shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PullState {
+    Pulling,
+    /// The link to the origin, or the origin's partition, does not answer.
+    WaitingForLink,
+    /// The origin's partition ends below the shadow's: the origin lost a
+    /// tail that the shadow holds. Nothing is pulled until the origin's log
+    /// passes the shadow's end again.
+    OriginLostTail,
+    /// The origin's partition is another history than the one adopted. The
+    /// link never pulls into this shadow partition again.
+    Fenced,
+}
+
+impl PullState {
+    pub const ALL: [Self; 4] = [
+        Self::Pulling,
+        Self::WaitingForLink,
+        Self::OriginLostTail,
+        Self::Fenced,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pulling => "pulling",
+            Self::WaitingForLink => "waiting_for_link",
+            Self::OriginLostTail => "origin_lost_tail",
+            Self::Fenced => "fenced",
+        }
+    }
+}
+
+/// How a handed over batch continues the shadow's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverGap {
+    /// It starts at the log's next offset.
+    Next,
+    /// It starts above `from`, the log's next offset, and the origin no
+    /// longer holds the offsets in between.
+    AfterGap { from: u64 },
+}
+
+/// One whole batch of the origin for the shadow partition to append.
+#[derive(Debug)]
+pub struct Handover {
+    pub batch: FetchedBatch,
+    pub gap: HandoverGap,
+}
+
+/// When the partition is read next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRead {
+    /// At once, from [`PartitionFollow::fetch_from`].
+    Now,
+    /// After [`PartitionFollow::backoff`].
+    AfterBackoff,
+    /// After the pause of a partition that waits for the origin's log.
+    AfterPause,
+    /// Never: the partition is fenced.
+    Never,
+}
+
+/// What the pull does after the pump handled a handover.
+#[derive(Debug)]
+pub enum AfterHandover {
+    Read(NextRead),
+    /// The partition takes no batch now. `rest` goes to it once a commit
+    /// frees its pipeline.
+    WaitForRoom(Vec<Handover>),
+    /// The partition is gone, or this replica no longer leads its log. A
+    /// batch the pump proposed before still commits or fails on its own.
+    Stop,
+}
+
+/// Offsets the shadow will never hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Skip {
+    pub from: u64,
+    /// The offset after the last skipped one.
+    pub to: u64,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The origin no longer holds them: a read from `from` came back
+    /// starting at `to`.
+    Gone,
+    /// The origin holds them inside a batch that starts below the shadow's
+    /// end, and a partition appends only whole batches.
+    InsideBatch,
+}
+
+/// What [`PartitionFollow::on_fetched`] decided.
+#[derive(Debug)]
+pub struct Step {
+    pub handovers: Vec<Handover>,
+    /// Ranges skipped in the middle of the shadow's log, to report.
+    pub skips: Vec<Skip>,
+    /// The offset an empty shadow starts at, when the origin no longer holds
+    /// its first offsets. Not a skip: the shadow never held anything.
+    pub starts_at: Option<u64>,
+    pub next: NextRead,
+}
+
+impl Step {
+    const fn without_batches(next: NextRead) -> Self {
+        Self {
+            handovers: Vec::new(),
+            skips: Vec::new(),
+            starts_at: None,
+            next,
+        }
+    }
+
+    /// The offsets of [`Self::skips`].
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.skips.iter().map(|skip| skip.to - skip.from).sum()
+    }
+}
+
+/// Offsets from `from` that the origin proved it no longer holds, up to
+/// `to`. It stands while the shadow's next offset is `from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProvenGap {
+    from: u64,
+    to: u64,
+}
+
+/// The pull of one linked shadow partition.
+///
+/// Every read starts at [`Self::fetch_from`], and its reply goes to
+/// [`Self::on_fetched`] with the offset the read started at. The shadow's
+/// next offset passed to both is the partition's
+/// `linked_next_offset`, read after the handovers of the step before were
+/// proposed.
+#[derive(Debug, Default)]
+pub struct PartitionFollow {
+    assembler: BatchAssembler,
+    gap: Option<ProvenGap>,
+    state: Option<PullState>,
+    failures: u32,
+    origin_end: Option<u64>,
+}
+
+impl PartitionFollow {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            assembler: BatchAssembler::new(),
+            gap: None,
+            state: None,
+            failures: 0,
+            origin_end: None,
+        }
+    }
+
+    /// `Pulling` until a reply says otherwise.
+    #[must_use]
+    pub fn state(&self) -> PullState {
+        self.state.unwrap_or(PullState::Pulling)
+    }
+
+    /// One past the last offset the origin committed at the last read, once
+    /// a read answered.
+    #[must_use]
+    pub const fn origin_end(&self) -> Option<u64> {
+        self.origin_end
+    }
+
+    /// How long to wait before the next read after failures in a row,
+    /// doubling from `min` up to `max`.
+    #[must_use]
+    pub fn backoff(&self, min: Duration, max: Duration) -> Duration {
+        let doublings = self.failures.saturating_sub(1).min(16);
+        min.saturating_mul(1 << doublings).min(max)
+    }
+
+    /// The offset the next read starts at: after the piece of a batch the
+    /// assembler holds, after a gap the origin proved, else the shadow's
+    /// next offset.
+    pub fn fetch_from(&mut self, shadow_next: u64) -> u64 {
+        let resume = self.resume_at(shadow_next);
+        match self.assembler.held() {
+            Some(held) if held.first_offset() == resume => held.end_offset(),
+            Some(_) => {
+                self.assembler.reset();
+                resume
+            }
+            None => resume,
+        }
+    }
+
+    /// Decide what the reply `fetched` of a read from `requested` means for
+    /// a shadow whose next offset is `shadow_next`.
+    pub fn on_fetched(
+        &mut self,
+        shadow_next: u64,
+        requested: u64,
+        fetched: FetchedPartition,
+    ) -> Step {
+        if let Err(error) = &fetched.status {
+            return self.on_failed(error);
+        }
+        if self.fetch_from(shadow_next) != requested {
+            // The shadow moved since the read started, so the reply does not
+            // continue it.
+            self.assembler.reset();
+            return Step::without_batches(NextRead::Now);
+        }
+        self.failures = 0;
+        let origin_end = fetched.current_offset.saturating_add(1);
+        self.origin_end = Some(origin_end);
+        let held_before = self.assembler.held().is_some();
+        if fetched.batches.is_empty() && fetched.next_offset <= requested {
+            if origin_end < requested {
+                self.assembler.reset();
+                self.state = Some(PullState::OriginLostTail);
+                return Step::without_batches(NextRead::AfterPause);
+            }
+            self.state = Some(PullState::Pulling);
+            if fetched.reached_end() && held_before {
+                return self.hand_over(shadow_next, requested, fetched);
+            }
+            return Step::without_batches(NextRead::Now);
+        }
+        self.state = Some(PullState::Pulling);
+        self.hand_over(shadow_next, requested, fetched)
+    }
+
+    /// The whole fetch failed before any partition was read.
+    pub const fn on_link_failed(&mut self) -> NextRead {
+        self.failures = self.failures.saturating_add(1);
+        self.state = Some(PullState::WaitingForLink);
+        NextRead::AfterBackoff
+    }
+
+    /// The partition refused a handed over batch.
+    pub fn on_refused(&mut self, error: LinkedAppendError) -> NextRead {
+        self.assembler.reset();
+        self.gap = None;
+        match error {
+            // The log holds those offsets already, or a batch before this one
+            // did not reach it. Either way the next read starts at the log's
+            // next offset.
+            LinkedAppendError::RepeatsOffsets { .. } | LinkedAppendError::SkipsOffsets { .. } => {
+                NextRead::Now
+            }
+            LinkedAppendError::NotLinked | LinkedAppendError::NotLinkedBatch => NextRead::Never,
+        }
+    }
+
+    /// The partition did not take a batch now: its pipeline was full or it
+    /// could not propose for a while. The batch is read again.
+    pub fn on_not_accepted(&mut self) -> NextRead {
+        self.assembler.reset();
+        self.failures = self.failures.saturating_add(1);
+        NextRead::AfterBackoff
+    }
+
+    /// What to do once the pump handled a handover: `stop` says why it
+    /// proposed no more of it, and `then` is when the step that brought the
+    /// batches wanted the next read.
+    pub fn after_handover(&mut self, stop: Option<HandoverStop>, then: NextRead) -> AfterHandover {
+        match stop {
+            None => AfterHandover::Read(then),
+            Some(HandoverStop::Gone | HandoverStop::NotPrimary) => {
+                self.assembler.reset();
+                self.gap = None;
+                AfterHandover::Stop
+            }
+            Some(HandoverStop::NoRoom(rest)) => AfterHandover::WaitForRoom(rest),
+            Some(HandoverStop::Refused(error)) => AfterHandover::Read(self.on_refused(error)),
+            Some(HandoverStop::Malformed) => AfterHandover::Read(self.on_not_accepted()),
+        }
+    }
+
+    fn on_failed(&mut self, error: &LinkError) -> Step {
+        self.assembler.reset();
+        if matches!(error, LinkError::Fenced) {
+            self.gap = None;
+            self.state = Some(PullState::Fenced);
+            return Step::without_batches(NextRead::Never);
+        }
+        Step::without_batches(self.on_link_failed())
+    }
+
+    const fn resume_at(&mut self, shadow_next: u64) -> u64 {
+        match self.gap {
+            Some(gap) if gap.from == shadow_next => gap.to,
+            Some(_) => {
+                self.gap = None;
+                shadow_next
+            }
+            None => shadow_next,
+        }
+    }
+
+    /// Turn the records of `fetched` into the whole batches that continue
+    /// the shadow's log.
+    fn hand_over(&mut self, shadow_next: u64, requested: u64, fetched: FetchedPartition) -> Step {
+        let lead = fetched
+            .batches
+            .first()
+            .map_or(fetched.next_offset, FetchedBatch::first_offset);
+        let held_before = self.assembler.held().is_some();
+        let mut whole = Vec::new();
+        if self.assembler.push(fetched, &mut whole).is_err() {
+            self.gap = None;
+            return Step::without_batches(NextRead::Now);
+        }
+        // A read gives the offsets it finds in order from where it started,
+        // so whatever lies below the first record it returned is gone. Only
+        // a read that did not continue a held piece starts at a gap.
+        let reported_to = self.resume_at(shadow_next);
+        let mut proven_to = reported_to;
+        if !held_before && requested <= proven_to {
+            proven_to = proven_to.max(lead);
+        }
+        let mut skips = Skips {
+            reported_to,
+            empty_log: shadow_next == 0,
+            step: Step::without_batches(NextRead::Now),
+        };
+        let mut log_next = shadow_next;
+        let mut cursor = shadow_next;
+        let mut broke = false;
+        for batch in whole {
+            let (first, end) = (batch.first_offset(), batch.end_offset());
+            if end <= cursor {
+                continue;
+            }
+            if first > cursor {
+                if first > proven_to {
+                    // Not proven gone: read again from the log's end, which
+                    // the next reply proves gone or fills.
+                    self.assembler.reset();
+                    broke = true;
+                    break;
+                }
+                skips.report(cursor, first, SkipReason::Gone);
+                cursor = first;
+            }
+            if first < cursor || batch.is_head_cut() {
+                skips.report(cursor, end, SkipReason::InsideBatch);
+                cursor = end;
+                continue;
+            }
+            if batch.verify().is_err() {
+                // A partition refuses a batch whose checksums fail, so it is
+                // read again.
+                self.assembler.reset();
+                self.failures = self.failures.saturating_add(1);
+                skips.step.next = NextRead::AfterBackoff;
+                broke = true;
+                break;
+            }
+            let gap = if cursor > log_next {
+                HandoverGap::AfterGap { from: log_next }
+            } else {
+                HandoverGap::Next
+            };
+            skips.step.handovers.push(Handover { batch, gap });
+            skips.empty_log = false;
+            log_next = end;
+            cursor = end;
+        }
+        if !broke && proven_to > cursor {
+            // A reply without records that points past the log's end.
+            skips.report(cursor, proven_to, SkipReason::Gone);
+            cursor = proven_to;
+        }
+        self.gap = (cursor > log_next).then_some(ProvenGap {
+            from: log_next,
+            to: cursor,
+        });
+        skips.step
+    }
+}
+
+/// The skips of one step, each offset reported once across steps.
+struct Skips {
+    /// Offsets below it were reported by an earlier step.
+    reported_to: u64,
+    /// The shadow holds nothing and no batch was handed over yet.
+    empty_log: bool,
+    step: Step,
+}
+
+impl Skips {
+    fn report(&mut self, from: u64, to: u64, reason: SkipReason) {
+        let from = from.max(self.reported_to);
+        if from >= to {
+            return;
+        }
+        self.reported_to = to;
+        if self.empty_log {
+            self.step.starts_at = Some(to);
+        } else {
+            self.step.skips.push(Skip { from, to, reason });
+        }
+    }
+}
+
+/// When the link stores the shadow's committed offset on the origin: once
+/// per `interval` at most, only when it moved, one store at a time.
+#[derive(Debug, Default)]
+pub struct PositionPacer {
+    stored: Option<u64>,
+    storing: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl PositionPacer {
+    /// The offset to store now for a shadow whose committed offsets end
+    /// before `committed_next`, or `None`. A `Some` starts a store that
+    /// [`Self::on_stored`] or [`Self::on_failed`] ends.
+    pub fn due(&mut self, committed_next: u64, now: Instant, interval: Duration) -> Option<u64> {
+        let offset = committed_next.checked_sub(1)?;
+        if self.storing
+            || self.stored == Some(offset)
+            || self
+                .last_attempt
+                .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return None;
+        }
+        self.storing = true;
+        self.last_attempt = Some(now);
+        Some(offset)
+    }
+
+    pub const fn on_stored(&mut self, offset: u64) {
+        self.storing = false;
+        self.stored = Some(offset);
+    }
+
+    pub const fn on_failed(&mut self) {
+        self.storing = false;
+    }
+
+    /// The last offset the origin took.
+    #[must_use]
+    pub const fn stored(&self) -> Option<u64> {
+        self.stored
+    }
+}

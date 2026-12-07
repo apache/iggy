@@ -55,6 +55,8 @@ use partitions::CheckpointTrigger;
 use server_common::sharding::IggyNamespace;
 
 mod durability;
+mod link_pulls;
+pub use link_pulls::{LinkedPartitionLabel, LinkedPartitionStateLabel};
 mod long_term;
 mod object_store;
 mod partition_state;
@@ -558,6 +560,8 @@ pub struct ShardMetrics {
     partition_io_timeouts: Counter,
 
     pub(crate) deferred_polls: DeferredPollMetrics,
+    /// What the link pulls into each linked shadow partition led here.
+    link_pulls: link_pulls::LinkPullMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -901,6 +905,7 @@ impl ShardMetrics {
             partition_io_fenced: Counter::default(),
             partition_io_timeouts: Counter::default(),
             deferred_polls: DeferredPollMetrics::default(),
+            link_pulls: link_pulls::LinkPullMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
