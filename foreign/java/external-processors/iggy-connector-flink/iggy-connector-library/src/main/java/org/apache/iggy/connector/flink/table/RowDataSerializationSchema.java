@@ -21,6 +21,7 @@ package org.apache.iggy.connector.flink.table;
 
 import org.apache.flink.api.common.serialization.SerializationSchema.InitializationContext;
 import org.apache.flink.table.data.RowData;
+import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.SerializationSchema;
 
 import javax.annotation.Nullable;
@@ -49,7 +50,16 @@ final class RowDataSerializationSchema implements SerializationSchema<RowData> {
 
     @Override
     public byte[] serialize(RowData row) {
-        return format.serialize(row);
+        byte[] payload = format.serialize(row);
+        if (payload == null) {
+            // The raw format encodes a NULL value as null, a tombstone for Kafka, which no Iggy message can carry.
+            throw new ConnectorException(
+                    "The format encoded a row as null, as the raw format does for a NULL value, and an Iggy message"
+                            + " needs a payload",
+                    ConnectorException.ErrorCode.SERIALIZATION_ERROR,
+                    false);
+        }
+        return payload;
     }
 
     @Override

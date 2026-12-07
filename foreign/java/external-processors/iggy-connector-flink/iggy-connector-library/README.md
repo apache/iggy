@@ -50,8 +50,8 @@ The `org.apache.iggy.connector.flink.*` packages provide Flink-specific implemen
 
 ```kotlin
 dependencies {
-    implementation("org.apache.iggy:iggy-connector-library:0.6.0")
-    compileOnly("org.apache.flink:flink-streaming-java:1.18.0")
+    implementation("org.apache.iggy:flink-connector:<version>")
+    compileOnly("org.apache.flink:flink-streaming-java:2.3.0")
 }
 ```
 
@@ -222,6 +222,16 @@ writes insert-only rows to a topic of this cluster. Any Flink format that
 encodes or decodes rows serves as the `format`, such as `json`, `csv`, `raw`
 or `avro`, when its jar is on the classpath. The job needs the Flink table
 modules, which a Flink distribution ships in `lib/`.
+
+For `sql-client.sh` and other SQL jobs that bring no jar of their own, put
+`org.apache.iggy:flink-sql-connector` into the `lib/` directory of the Flink
+distribution, as `flink-sql-connector-kafka` for Kafka. It bundles the
+connector with the Iggy SDK and its dependencies, relocated under
+`org.apache.iggy.connector.flink.shaded`, and leaves out Flink and the
+logging, which the distribution provides. Build it from source with
+`./gradlew :iggy-connector-library:shadowJar`, into
+`build/libs/flink-sql-connector-<version>.jar`. A job that builds its own jar
+depends on `org.apache.iggy:flink-connector` instead.
 
 ```sql
 CREATE TABLE payments (

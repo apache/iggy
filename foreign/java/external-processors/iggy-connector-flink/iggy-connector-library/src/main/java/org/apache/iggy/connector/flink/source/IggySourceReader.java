@@ -157,8 +157,9 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
         PolledRecord<T> polled = polledRecords.poll();
         if (polled != null) {
-            if (polled.value() != null) {
-                splitOutputs.get(polled.split().splitId()).collect(polled.value(), polled.timestampMillis());
+            SourceOutput<T> splitOutput = splitOutputs.get(polled.split().splitId());
+            for (T value : polled.values()) {
+                splitOutput.collect(value, polled.timestampMillis());
             }
             polled.split().markEmitted(polled.offset());
             return InputStatus.MORE_AVAILABLE;

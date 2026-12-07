@@ -110,6 +110,22 @@ class IggyTableSourceSqlTest {
     }
 
     @Test
+    void aMessageWithAJsonArrayBecomesARowPerObject() throws Exception {
+        iggy.append(
+                "orders",
+                "payments",
+                0,
+                List.of("[{\"id\": 1, \"amount\": 10}, {\"id\": 2, \"amount\": 20}]", "{\"id\": 3, \"amount\": 30}"));
+        TableEnvironment tableEnv = tableEnvironment(new Configuration());
+        tableEnv.executeSql(createTable(
+                "id BIGINT, amount INT, `offset` BIGINT METADATA VIRTUAL", "'json.ignore-parse-errors' = 'true'"));
+
+        List<Row> rows = take(tableEnv.executeSql("SELECT id, amount, `offset` FROM payments"), 3);
+
+        assertThat(rows).containsExactly(Row.of(1L, 10, 0L), Row.of(2L, 20, 0L), Row.of(3L, 30, 1L));
+    }
+
+    @Test
     void shadowsOnlyReadsNoRowOfTheLocalTopic() throws Exception {
         iggy.append("orders", "payments", 0, List.of("{\"id\": 1, \"amount\": 10}"));
         iggy.append(shadowStream, "payments", 0, List.of("{\"id\": 2, \"amount\": 20}"));

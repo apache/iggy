@@ -17,8 +17,11 @@
  * under the License.
  */
 
+import com.github.jengelman.gradle.plugins.shadow.transformers.IncludeResourceTransformer
+
 plugins {
     id("iggy.java-library-conventions")
+    alias(libs.plugins.shadow)
 }
 
 dependencies {
@@ -124,6 +127,61 @@ tasks.register<Test>("e2eTest") {
     }
 }
 
+// The SQL connector bundle for the lib/ directory of a Flink installation, as flink-sql-connector-kafka is for Kafka:
+// the connector with the Iggy SDK and its dependencies, relocated so that they cannot clash with the jars of the job
+// or of the cluster. Flink and the logging come from the cluster.
+shadow {
+    addShadowVariantIntoJavaComponent = false
+}
+
+// The Apache License of the bundle: the LICENSE of the Java tree without its section on the Gradle wrapper, which
+// only the sources hold. Every bundled dependency is under the Apache License, apart from the parts of jackson-core
+// whose licenses jackson-core ships as files of their own.
+val sqlBundleLicense by tasks.registering {
+    val source = rootProject.file("LICENSE")
+    val target = layout.buildDirectory.file("sql-bundle/LICENSE")
+    inputs.file(source)
+    outputs.file(target)
+    doLast {
+        val license = source.readText().substringBefore("\n=====").trimEnd() + "\n"
+        target.get().asFile.writeText(license)
+    }
+}
+
+tasks.shadowJar {
+    archiveBaseName.set("flink-sql-connector")
+    archiveClassifier.set("")
+    dependsOn(sqlBundleLicense)
+    dependencies {
+        exclude(dependency("org.slf4j:.*"))
+        // Annotations that only the compiler and SpotBugs read. spotbugs-annotations is LGPL.
+        exclude(dependency("com.github.spotbugs:spotbugs-annotations"))
+        exclude(dependency("com.google.code.findbugs:jsr305"))
+    }
+    val shadedPrefix = "org.apache.iggy.connector.flink.shaded"
+    listOf(
+        "io.netty",
+        "tools.jackson",
+        "com.fasterxml.jackson",
+        "org.apache.hc",
+        "org.apache.commons.lang3",
+        "com.dynatrace.hash4j",
+    ).forEach { relocate(it, "$shadedPrefix.$it") }
+    mergeServiceFiles()
+    exclude("module-info.class", "META-INF/versions/*/module-info.class", "META-INF/maven/**")
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/native-image/**")
+    // The dependencies' own LICENSE and NOTICE files give way to those of the bundle, whose NOTICE carries theirs.
+    exclude("META-INF/LICENSE", "META-INF/LICENSE.txt", "META-INF/NOTICE", "META-INF/NOTICE.txt", "META-INF/DEPENDENCIES")
+    transform<IncludeResourceTransformer> {
+        file.set(layout.buildDirectory.file("sql-bundle/LICENSE"))
+        resource.set("META-INF/LICENSE")
+    }
+    transform<IncludeResourceTransformer> {
+        file.set(layout.projectDirectory.file("src/sql-bundle/NOTICE"))
+        resource.set("META-INF/NOTICE")
+    }
+}
+
 publishing {
     publications {
         named<MavenPublication>("maven") {
@@ -132,6 +190,36 @@ publishing {
             pom {
                 name = "Apache Iggy - Flink Connector"
                 description = "Apache Iggy connector library supporting Apache Flink"
+            }
+        }
+
+        create<MavenPublication>("sqlConnector") {
+            artifactId = "flink-sql-connector"
+            artifact(tasks.shadowJar)
+            artifact(tasks.named("sourcesJar"))
+            artifact(tasks.named("javadocJar"))
+
+            pom {
+                name = "Apache Iggy - Flink SQL Connector"
+                description = "Apache Iggy connector for Flink SQL with its dependencies, for the lib/ directory of Flink"
+                url = "https://github.com/apache/iggy"
+                licenses {
+                    license {
+                        name = "Apache License, Version 2.0"
+                        url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+                    }
+                }
+                developers {
+                    developer {
+                        name = "Apache Iggy"
+                        email = "dev@iggy.apache.org"
+                    }
+                }
+                scm {
+                    url = "https://github.com/apache/iggy"
+                    connection = "scm:git:git://github.com/apache/iggy.git"
+                    developerConnection = "scm:git:git://github.com/apache/iggy.git"
+                }
             }
         }
     }

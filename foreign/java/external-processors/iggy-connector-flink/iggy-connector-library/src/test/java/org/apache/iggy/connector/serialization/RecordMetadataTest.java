@@ -19,9 +19,20 @@
 
 package org.apache.iggy.connector.serialization;
 
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderValue;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -163,5 +174,66 @@ class RecordMetadataTest {
         RecordMetadata empty2 = RecordMetadata.empty();
 
         assertThat(empty1).isSameAs(empty2);
+    }
+
+    @Test
+    void polledHeadersAreConvertedOnlyWhenRead() {
+        AtomicInteger conversions = new AtomicInteger();
+        Map<HeaderKey, HeaderValue> userHeaders = new HashMap<>() {
+            @Override
+            public void forEach(BiConsumer<? super HeaderKey, ? super HeaderValue> action) {
+                conversions.incrementAndGet();
+                super.forEach(action);
+            }
+        };
+        userHeaders.put(HeaderKey.fromString("trace"), HeaderValue.fromString("t-1"));
+
+        RecordMetadata metadata =
+                RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.empty(), 1_000L, userHeaders);
+
+        assertThat(conversions).hasValue(0);
+        assertThat(metadata.getHeaders()).containsOnlyKeys("trace");
+        assertThat(metadata.getHeaders().get("trace")).isEqualTo("t-1".getBytes(StandardCharsets.UTF_8));
+        assertThat(conversions).hasValue(1);
+    }
+
+    @Test
+    void polledHeadersEqualTheSameHeadersGivenAsBytes() throws Exception {
+        RecordMetadata polled = RecordMetadata.ofPolled(
+                "orders",
+                "payments",
+                0,
+                7L,
+                Optional.of("dc-b"),
+                1_000L,
+                Map.of(HeaderKey.fromString("trace"), HeaderValue.fromString("t-1")));
+        RecordMetadata given = RecordMetadata.of(
+                "orders",
+                "payments",
+                0,
+                7L,
+                Optional.of("dc-b"),
+                1_000L,
+                Map.of("trace", "t-1".getBytes(StandardCharsets.UTF_8)));
+
+        assertThat(polled).isEqualTo(given).hasSameHashCodeAs(given);
+        assertThat(roundTrip(polled)).isEqualTo(given);
+    }
+
+    @Test
+    void aPolledMessageWithoutHeadersHasNone() {
+        assertThat(RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.empty(), 1_000L, Map.of())
+                        .getHeaders())
+                .isEmpty();
+    }
+
+    private static RecordMetadata roundTrip(RecordMetadata metadata) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(metadata);
+        }
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            return (RecordMetadata) in.readObject();
+        }
     }
 }

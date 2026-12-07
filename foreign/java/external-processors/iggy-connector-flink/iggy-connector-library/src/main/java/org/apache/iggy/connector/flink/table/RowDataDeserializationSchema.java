@@ -23,6 +23,7 @@ import org.apache.flink.api.common.serialization.DeserializationSchema.Initializ
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.utils.JoinedRowData;
+import org.apache.flink.util.Collector;
 import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.connector.serialization.RecordMetadata;
@@ -30,12 +31,14 @@ import org.apache.iggy.connector.serialization.TypeDescriptor;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Decodes a message with the table's format and appends the metadata columns that the query reads.
  *
  * <p>A message that the format cannot decode fails the source, as Flink's other SQL connectors do. A format option
- * such as {@code 'json.ignore-parse-errors'} makes the format skip it instead.
+ * such as {@code 'json.ignore-parse-errors'} makes the format skip it instead. A message may hold several rows, such
+ * as a JSON array of objects, and each becomes a row of the table.
  */
 final class RowDataDeserializationSchema implements DeserializationSchema<RowData> {
 
@@ -62,15 +65,30 @@ final class RowDataDeserializationSchema implements DeserializationSchema<RowDat
         try {
             physical = format.deserialize(data);
         } catch (IOException e) {
-            throw new ConnectorException(
-                    "Failed to decode the message at offset " + metadata.getOffset() + " of partition "
-                            + metadata.getPartitionId() + " of " + metadata.getStreamId() + "/"
-                            + metadata.getTopicId(),
-                    e,
-                    ConnectorException.ErrorCode.SERIALIZATION_ERROR,
-                    false);
+            throw decodeFailure(metadata, e);
         }
-        if (physical == null || metadataColumns.isEmpty()) {
+        return physical == null ? null : withMetadata(physical, metadata);
+    }
+
+    @Override
+    public void deserialize(byte[] data, RecordMetadata metadata, Consumer<RowData> out) {
+        try {
+            format.deserialize(data, new Collector<>() {
+                @Override
+                public void collect(RowData physical) {
+                    out.accept(withMetadata(physical, metadata));
+                }
+
+                @Override
+                public void close() {}
+            });
+        } catch (IOException e) {
+            throw decodeFailure(metadata, e);
+        }
+    }
+
+    private RowData withMetadata(RowData physical, RecordMetadata metadata) {
+        if (metadataColumns.isEmpty()) {
             return physical;
         }
         GenericRowData metadataRow = new GenericRowData(metadataColumns.size());
@@ -78,6 +96,15 @@ final class RowDataDeserializationSchema implements DeserializationSchema<RowDat
             metadataRow.setField(position, metadataColumns.get(position).read(metadata));
         }
         return new JoinedRowData(physical.getRowKind(), physical, metadataRow);
+    }
+
+    private static ConnectorException decodeFailure(RecordMetadata metadata, IOException cause) {
+        return new ConnectorException(
+                "Failed to decode the message at offset " + metadata.getOffset() + " of partition "
+                        + metadata.getPartitionId() + " of " + metadata.getStreamId() + "/" + metadata.getTopicId(),
+                cause,
+                ConnectorException.ErrorCode.SERIALIZATION_ERROR,
+                false);
     }
 
     @Override

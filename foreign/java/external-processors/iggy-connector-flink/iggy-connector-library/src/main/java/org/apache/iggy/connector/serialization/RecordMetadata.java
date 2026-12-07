@@ -19,8 +19,15 @@
 
 package org.apache.iggy.connector.serialization;
 
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderValue;
+
+import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -47,7 +54,11 @@ public final class RecordMetadata implements Serializable {
     private final Long offset;
     private final String origin;
     private final Long timestampMicros;
-    private final Map<String, byte[]> headers;
+    private Map<String, byte[]> headers;
+
+    // Most deserializers read no header, so a polled message's headers are converted only when getHeaders() asks for
+    // them.
+    private transient Map<HeaderKey, HeaderValue> userHeaders;
 
     private RecordMetadata(
             String streamId,
@@ -109,6 +120,36 @@ public final class RecordMetadata implements Serializable {
                 Map.copyOf(Objects.requireNonNull(headers, "headers")));
     }
 
+    /**
+     * The metadata of a message that a source polled, with the message's user headers as Iggy returned them.
+     *
+     * @param streamId the stream the message was read from
+     * @param topicId the topic the message was read from
+     * @param partitionId the partition the message was read from
+     * @param offset the offset of the message
+     * @param origin the origin of a message of a shadow topic, empty for a topic of this cluster
+     * @param timestampMicros the time the message was appended to the log, in microseconds since the epoch
+     * @param userHeaders the user headers of the message, which the metadata reads and does not change
+     * @return the metadata
+     */
+    public static RecordMetadata ofPolled(
+            String streamId,
+            String topicId,
+            Integer partitionId,
+            Long offset,
+            Optional<String> origin,
+            long timestampMicros,
+            Map<HeaderKey, HeaderValue> userHeaders) {
+        if (userHeaders == null || userHeaders.isEmpty()) {
+            return new RecordMetadata(
+                    streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, Map.of());
+        }
+        RecordMetadata metadata =
+                new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null), timestampMicros, null);
+        metadata.userHeaders = userHeaders;
+        return metadata;
+    }
+
     public String getStreamId() {
         return streamId;
     }
@@ -151,6 +192,12 @@ public final class RecordMetadata implements Serializable {
      * @return the headers, empty when the message has none
      */
     public Map<String, byte[]> getHeaders() {
+        if (headers == null) {
+            Map<String, byte[]> converted = new HashMap<>(userHeaders.size() * 2);
+            userHeaders.forEach((key, value) -> converted.put(key.toString(), value.value()));
+            headers = Collections.unmodifiableMap(converted);
+            userHeaders = null;
+        }
         return headers;
     }
 
@@ -169,13 +216,13 @@ public final class RecordMetadata implements Serializable {
                 && Objects.equals(offset, that.offset)
                 && Objects.equals(origin, that.origin)
                 && Objects.equals(timestampMicros, that.timestampMicros)
-                && headersEqual(headers, that.headers);
+                && headersEqual(getHeaders(), that.getHeaders());
     }
 
     @Override
     public int hashCode() {
         int headersHash = 0;
-        for (Map.Entry<String, byte[]> header : headers.entrySet()) {
+        for (Map.Entry<String, byte[]> header : getHeaders().entrySet()) {
             headersHash += header.getKey().hashCode() ^ Arrays.hashCode(header.getValue());
         }
         return Objects.hash(streamId, topicId, partitionId, offset, origin, timestampMicros, headersHash);
@@ -190,8 +237,13 @@ public final class RecordMetadata implements Serializable {
                 + ", offset=" + offset
                 + (origin == null ? "" : ", origin='" + origin + '\'')
                 + (timestampMicros == null ? "" : ", timestampMicros=" + timestampMicros)
-                + (headers.isEmpty() ? "" : ", headers=" + headers.keySet())
+                + (getHeaders().isEmpty() ? "" : ", headers=" + getHeaders().keySet())
                 + '}';
+    }
+
+    private void writeObject(ObjectOutputStream out) throws IOException {
+        getHeaders();
+        out.defaultWriteObject();
     }
 
     private static boolean headersEqual(Map<String, byte[]> left, Map<String, byte[]> right) {

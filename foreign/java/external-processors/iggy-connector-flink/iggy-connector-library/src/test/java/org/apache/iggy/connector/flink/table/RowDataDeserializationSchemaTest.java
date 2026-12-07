@@ -26,12 +26,14 @@ import org.apache.flink.table.data.MapData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.util.Collector;
 import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -126,7 +128,38 @@ class RowDataDeserializationSchemaTest {
                 .hasMessageContaining("offset 5 of partition 1 of orders/payments");
     }
 
-    /** One STRING column of the UTF-8 payload; skips an empty payload and fails on a 0xff byte. */
+    @Test
+    void eachRowOfAMessageGetsTheMessagesMetadata() {
+        RowDataDeserializationSchema schema =
+                new RowDataDeserializationSchema(new TextFormat(), List.of(ReadableMetadata.OFFSET));
+        List<RowData> rows = new ArrayList<>();
+
+        schema.deserialize(
+                "card,cash".getBytes(StandardCharsets.UTF_8),
+                RecordMetadata.of("orders", "payments", 0, 12L),
+                rows::add);
+
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getString(0).toString()).isEqualTo("card");
+        assertThat(rows.get(1).getString(0).toString()).isEqualTo("cash");
+        assertThat(rows).allSatisfy(row -> assertThat(row.getLong(1)).isEqualTo(12L));
+    }
+
+    @Test
+    void aMessageWithSeveralRowsThatTheFormatCannotDecodeFailsTheSource() {
+        RowDataDeserializationSchema schema = new RowDataDeserializationSchema(new TextFormat(), List.of());
+        byte[] undecodable = {(byte) 0xff};
+
+        assertThatThrownBy(() ->
+                        schema.deserialize(undecodable, RecordMetadata.of("orders", "payments", 1, 5L), row -> {}))
+                .isInstanceOf(ConnectorException.class)
+                .hasMessageContaining("offset 5 of partition 1 of orders/payments");
+    }
+
+    /**
+     * One STRING column of the UTF-8 payload; skips an empty payload and fails on a 0xff byte. Given a collector, it
+     * emits a row for each comma separated part, as flink-json does for each object of an array.
+     */
     private static final class TextFormat implements DeserializationSchema<RowData> {
 
         @Override
@@ -138,6 +171,18 @@ class RowDataDeserializationSchemaTest {
                 throw new IOException("not text");
             }
             return GenericRowData.of(StringData.fromBytes(message));
+        }
+
+        @Override
+        public void deserialize(byte[] message, Collector<RowData> out) throws IOException {
+            if (message.length > 0 && message[0] == (byte) 0xff) {
+                throw new IOException("not text");
+            }
+            for (String part : new String(message, StandardCharsets.UTF_8).split(",")) {
+                if (!part.isEmpty()) {
+                    out.collect(GenericRowData.of(StringData.fromString(part)));
+                }
+            }
         }
 
         @Override
