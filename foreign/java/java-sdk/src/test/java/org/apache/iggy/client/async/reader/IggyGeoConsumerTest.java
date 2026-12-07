@@ -217,7 +217,7 @@ class IggyGeoConsumerTest {
     void givenAShadowStreamWithoutTheTopicWhenTheTopicArrivesShouldReadItFromALaterSearch() throws Exception {
         FakeGeoCatalog catalog = new FakeGeoCatalog();
         catalog.addShadow("dc-b");
-        String stream = IggyGeoConsumer.shadowStreamName("dc-b", STREAM);
+        String stream = GeoTopicFinder.shadowStreamName("dc-b", STREAM);
         catalog.holding.remove(stream);
         IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
         TimeUnit.MILLISECONDS.sleep(DISCOVERY.toMillis() * 3);
@@ -256,7 +256,7 @@ class IggyGeoConsumerTest {
         await(() -> consumer.origins().size() == 2);
         Log gone = catalog.shadow("dc-b");
         // The listing still holds the stream, but it no longer holds the topic.
-        catalog.holding.remove(IggyGeoConsumer.shadowStreamName("dc-b", STREAM));
+        catalog.holding.remove(GeoTopicFinder.shadowStreamName("dc-b", STREAM));
         gone.fail(readError(IggyErrorCode.TOPIC_NAME_NOT_FOUND));
 
         CompletableFuture<GeoReceivedMessage> next = consumer.next();
@@ -280,7 +280,7 @@ class IggyGeoConsumerTest {
         GeoReadException error = nextError(consumer);
 
         assertThat(error.origin()).contains(DC_B);
-        assertThat(error.stream()).contains(IggyGeoConsumer.shadowStreamName("dc-b", STREAM));
+        assertThat(error.stream()).contains(GeoTopicFinder.shadowStreamName("dc-b", STREAM));
         assertThat(error.getCause()).isInstanceOf(ReadException.class);
         catalog.shadow("dc-b").offer(9);
         assertThat(next(consumer).origin()).isEqualTo(DC_B);
@@ -408,7 +408,7 @@ class IggyGeoConsumerTest {
         FakeGeoCatalog catalog = new FakeGeoCatalog();
         catalog.addShadow("dc-b");
         catalog.addShadow("dc-c");
-        catalog.refusals.put(IggyGeoConsumer.shadowStreamName("dc-b", STREAM), serverError(IggyErrorCode.UNAUTHORIZED));
+        catalog.refusals.put(GeoTopicFinder.shadowStreamName("dc-b", STREAM), serverError(IggyErrorCode.UNAUTHORIZED));
         IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
 
         GeoReadException error = nextError(consumer);
@@ -493,22 +493,22 @@ class IggyGeoConsumerTest {
         IggyGeoConsumer consumer = started(catalog, GeoSources.BOTH);
         catalog.names = new LogCatalog.TopicNames("sales", TOPIC);
         // A shadow of the old name is not a shadow of the stream any longer.
-        catalog.shadows = List.of(new ShadowStream(IggyGeoConsumer.shadowStreamName("dc-c", STREAM), "dc-c"));
-        catalog.holding.add(IggyGeoConsumer.shadowStreamName("dc-c", STREAM));
+        catalog.shadows = List.of(new ShadowStream(GeoTopicFinder.shadowStreamName("dc-c", STREAM), "dc-c"));
+        catalog.holding.add(GeoTopicFinder.shadowStreamName("dc-c", STREAM));
 
         catalog.addShadow("dc-b");
 
         await(() -> consumer.origins().contains(DC_B));
         TimeUnit.MILLISECONDS.sleep(DISCOVERY.toMillis() * 2);
         assertThat(consumer.origins()).containsExactly(GeoOrigin.local(), DC_B);
-        assertThat(catalog.opened).containsOnlyKeys(IggyGeoConsumer.shadowStreamName("dc-b", "sales"));
+        assertThat(catalog.opened).containsOnlyKeys(GeoTopicFinder.shadowStreamName("dc-b", "sales"));
         shutdown(consumer);
     }
 
     @Test
     void givenAJoinInFlightWhenASearchFindsTheStreamRenamedShouldCloseItsReaderBeforeItYields() throws Exception {
         FakeGeoCatalog catalog = new FakeGeoCatalog();
-        String oldShadow = IggyGeoConsumer.shadowStreamName("dc-b", STREAM);
+        String oldShadow = GeoTopicFinder.shadowStreamName("dc-b", STREAM);
         CompletableFuture<Void> gate = new CompletableFuture<>();
         catalog.openGates.put(oldShadow, gate);
         catalog.addShadow("dc-b");
@@ -578,7 +578,7 @@ class IggyGeoConsumerTest {
         Log idle = catalog.shadow("dc-b");
 
         // Another topic keeps the shadow stream in the listing.
-        catalog.holding.remove(IggyGeoConsumer.shadowStreamName("dc-b", STREAM));
+        catalog.holding.remove(GeoTopicFinder.shadowStreamName("dc-b", STREAM));
 
         await(() -> idle.shutdowns.get() == 1);
         assertThat(consumer.origins()).containsExactly(GeoOrigin.local());

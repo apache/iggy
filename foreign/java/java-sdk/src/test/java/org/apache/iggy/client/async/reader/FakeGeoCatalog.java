@@ -68,7 +68,7 @@ final class FakeGeoCatalog implements LogCatalog {
 
     /** Lists the shadow stream of {@code origin}, which holds the topic. */
     void addShadow(String origin) {
-        String stream = IggyGeoConsumer.shadowStreamName(origin, names.stream());
+        String stream = GeoTopicFinder.shadowStreamName(origin, names.stream());
         holding.add(stream);
         List<ShadowStream> next = new CopyOnWriteArrayList<>(shadows);
         next.add(new ShadowStream(stream, origin));
@@ -76,7 +76,7 @@ final class FakeGeoCatalog implements LogCatalog {
     }
 
     void removeShadow(String origin) {
-        String stream = IggyGeoConsumer.shadowStreamName(origin, names.stream());
+        String stream = GeoTopicFinder.shadowStreamName(origin, names.stream());
         holding.remove(stream);
         shadows =
                 shadows.stream().filter(shadow -> !shadow.name().equals(stream)).toList();
@@ -84,7 +84,7 @@ final class FakeGeoCatalog implements LogCatalog {
 
     /** The latest consumer of the shadow stream of {@code origin}. */
     Log shadow(String origin) {
-        List<Log> logs = opened.get(IggyGeoConsumer.shadowStreamName(origin, names.stream()));
+        List<Log> logs = opened.get(GeoTopicFinder.shadowStreamName(origin, names.stream()));
         return logs == null ? null : logs.get(logs.size() - 1);
     }
 

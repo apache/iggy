@@ -21,6 +21,8 @@ package org.apache.iggy.connector.serialization;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Optional;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RecordMetadataTest {
@@ -33,6 +35,20 @@ class RecordMetadataTest {
         assertThat(metadata.getTopicId()).isEqualTo("topic1");
         assertThat(metadata.getPartitionId()).isEqualTo(5);
         assertThat(metadata.getOffset()).isEqualTo(1000L);
+    }
+
+    @Test
+    void shouldCarryTheOriginOfAShadowTopic() {
+        RecordMetadata shadow = RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-b"));
+        RecordMetadata local = RecordMetadata.of("orders", "payments", 0, 7L);
+
+        assertThat(shadow.getOrigin()).hasValue("dc-b");
+        assertThat(local.getOrigin()).isEmpty();
+        assertThat(RecordMetadata.empty().getOrigin()).isEmpty();
+        assertThat(shadow)
+                .isNotEqualTo(RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-c")));
+        assertThat(shadow).isEqualTo(RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-b")));
+        assertThat(shadow.toString()).contains("origin='dc-b'");
     }
 
     @Test
