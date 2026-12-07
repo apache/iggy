@@ -137,17 +137,20 @@ pub fn matches(
 }
 
 /// The index of the first item of `actual` that does not match the item of
-/// `expected` at the same place, or the length of the shorter list when all
-/// pairs match. `None` when the lists match as a whole.
+/// `expected` at the same place. As in [`matches()`], lists of different
+/// lengths differ first in their length, at the length of the shorter list,
+/// so an earlier item that differs never hides an extra or a missing one.
+/// `None` when the lists match as a whole.
 #[must_use]
 pub fn first_mismatch(expected: &[Value], actual: &[Value], captures: &Captures) -> Option<usize> {
-    let mut attempt = captures.clone();
-    for (index, (item, actual_item)) in expected.iter().zip(actual).enumerate() {
-        if match_at(item, actual_item, &mut attempt, "").is_err() {
-            return Some(index);
-        }
+    if expected.len() != actual.len() {
+        return Some(expected.len().min(actual.len()));
     }
-    (expected.len() != actual.len()).then(|| expected.len().min(actual.len()))
+    let mut attempt = captures.clone();
+    expected
+        .iter()
+        .zip(actual)
+        .position(|(item, actual_item)| match_at(item, actual_item, &mut attempt, "").is_err())
 }
 
 /// Replaces every `{$$ref: name}` in call arguments with its captured value.
@@ -827,6 +830,24 @@ mod tests {
         assert_eq!(
             first_mismatch(&expected, &[json!({"a": 1}), json!({"a": 2})], &captures),
             None
+        );
+    }
+
+    #[test]
+    fn given_lists_of_different_lengths_when_an_earlier_item_differs_should_name_the_length() {
+        let captures = Captures::default();
+        let expected = [json!({"a": 1}), json!({"a": 2})];
+        assert_eq!(
+            first_mismatch(
+                &expected,
+                &[json!({"a": 9}), json!({"a": 2}), json!({"a": 4})],
+                &captures
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            first_mismatch(&expected, &[json!({"a": 9})], &captures),
+            Some(1)
         );
     }
 

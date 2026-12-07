@@ -28,6 +28,7 @@ mod fd_limit;
 mod handoff;
 mod learners;
 mod listeners;
+mod memory;
 mod recovery;
 #[cfg(feature = "systemd")]
 pub mod systemd;
@@ -49,6 +50,7 @@ use crate::boot::handoff::{
 use crate::boot::listeners::{
     make_replica_delegation_fns, make_shard_zero_client_accept_fns, start_tcp_runtime,
 };
+use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
     RecoveredOwnerState, ShardBuild, build_shard_for_thread, restore_metadata_consensus,
 };
@@ -114,6 +116,13 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
+/// The marker of the builds whose data directory this build takes over.
+///
+/// Their revision records have no checksum, and this build reads them. They
+/// take a record with one for damage and refuse its partition. So boot replaces
+/// this marker before it writes anything else, and they refuse the whole
+/// directory instead.
+const PREVIOUS_STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 
 /// Load the server configuration from the active config provider.
 ///
@@ -142,16 +151,22 @@ pub async fn prepare_runtime_dirs(
     fresh: bool,
 ) -> Result<(), ServerError> {
     let system_path = PathBuf::from(config.get_system_path());
-    let format_present = if fresh {
-        false
+    let format = if fresh {
+        None
     } else {
         validate_storage_format(&system_path)?
     };
     if fresh {
         wipe_system_path(config).await?;
     }
-    if !format_present {
+    if format != Some(STORAGE_FORMAT) {
         publish_storage_format(&system_path)?;
+        if format.is_some() {
+            info!(
+                system_path = %system_path.display(),
+                "took over the data directory of an earlier build, which refuses it from now on"
+            );
+        }
     }
     create_directories(config).await.map_err(|source| {
         error!(
@@ -172,26 +187,26 @@ pub async fn prepare_runtime_dirs(
     Ok(())
 }
 
-fn validate_storage_format(system_path: &Path) -> Result<bool, ServerError> {
+/// The marker of the data directory at `system_path`, `None` when the directory
+/// is missing or empty. A marker that this build does not take is an error.
+fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, ServerError> {
     let path = system_path.join(STORAGE_FORMAT_FILE);
     match std::fs::File::open(&path) {
-        Ok(mut file) => {
-            let result = (|| -> std::io::Result<bool> {
-                if file.metadata()?.len() != STORAGE_FORMAT.len() as u64 {
-                    return Ok(false);
-                }
-                let mut bytes = vec![0; STORAGE_FORMAT.len()];
-                file.read_exact(&mut bytes)?;
-                Ok(bytes == STORAGE_FORMAT)
-            })()
-            .map_err(|source| ServerError::StorageFormatIo {
-                path: path.clone(),
-                source,
-            })?;
-            if !result {
-                return Err(ServerError::UnsupportedStorage { path });
-            }
-            Ok(true)
+        Ok(file) => {
+            // One byte more than any marker, so a longer file matches none.
+            let limit = STORAGE_FORMAT.len().max(PREVIOUS_STORAGE_FORMAT.len()) + 1;
+            let mut found = Vec::with_capacity(limit);
+            file.take(limit as u64)
+                .read_to_end(&mut found)
+                .map_err(|source| ServerError::StorageFormatIo {
+                    path: path.clone(),
+                    source,
+                })?;
+            [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT]
+                .into_iter()
+                .find(|format| *format == found)
+                .map(Some)
+                .ok_or(ServerError::UnsupportedStorage { path })
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read_dir(system_path) {
@@ -225,7 +240,7 @@ fn validate_storage_format(system_path: &Path) -> Result<bool, ServerError> {
                     });
                 }
             }
-            Ok(false)
+            Ok(None)
         }
         Err(source) => Err(ServerError::StorageFormatIo { path, source }),
     }
@@ -307,7 +322,7 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// function were called twice with the same inboxes.
 #[allow(clippy::too_many_lines)]
 pub fn bootstrap(
-    config: ServerConfig,
+    mut config: ServerConfig,
     current_replica_id: Option<u8>,
     admission: Option<&JoinRecord>,
     lost_voters: &[u8],
@@ -333,6 +348,7 @@ pub fn bootstrap(
     let object_store_answered =
         crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
     crate::geo_peers::preflight(&config.geo)?;
+    crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
     let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
     let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
     // The sync GetStats read path has no access to server config, so capture
@@ -344,6 +360,12 @@ pub fn bootstrap(
     crate::sysinfo_probe::start_system_stats_sampler(sysinfo_print_interval)
         .map_err(|source| ServerError::SystemStatsSamplerSpawnFailed { source })?;
     let (assignments, total_shards) = resolve_shard_assignments(&config.sharding)?;
+    let partition_shards = PartitionShards::new(
+        total_shards,
+        config.cluster.coordinator.skip_shard_zero_for_partitions,
+    );
+    check_partition_shards(partition_shards)?;
+    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards.owner_count())?;
     let shards_count = assignments.len();
 
     // Re-check the full valid range, not just the zero floor: a caller
@@ -391,11 +413,6 @@ pub fn bootstrap(
         &config,
         total_shards,
     )?));
-    let partition_shards = PartitionShards::new(
-        total_shards,
-        config.cluster.coordinator.skip_shard_zero_for_partitions,
-    );
-    check_partition_shards(partition_shards)?;
     if partition_frames_cross_shard_zero(&config.cluster, total_shards) {
         warn!(
             "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
@@ -407,12 +424,6 @@ pub fn bootstrap(
     let owning_shards = partition_shards.owner_count();
     check_repair_ring_share(&config.partition, owning_shards)?;
     check_wal_reload_share(&config.partition, owning_shards)?;
-    let repair_memory = Arc::new(partitions::RepairMemoryBudget::new(
-        usize::try_from(config.partition.repair_memory_bytes_max.as_bytes_u64()).map_err(|_| {
-            ServerError::Config(configs::ConfigurationError::InvalidConfigurationValue)
-        })?,
-    ));
-
     // Single-shot bundle handoff (see `MetadataHandoff`): shard 0 sends
     // one cloned `ServerMetadataBundle` per peer; each peer drains
     // exactly one. Bounded to the peer count so shard 0's broadcast
@@ -486,7 +497,7 @@ pub fn bootstrap(
         let config_for_shard = Arc::clone(&config);
         let shutdown_flag_for_shard = Arc::clone(&shutdown_flag);
         let owner_table_for_shard = Arc::clone(&owner_table);
-        let repair_memory_for_shard = Arc::clone(&repair_memory);
+        let memory_for_shard = partition_memory.clone();
         let metadata_handoff_for_shard = if shard_id == 0 {
             MetadataHandoff::Owner {
                 bundle_tx: metadata_bundle_tx.clone(),
@@ -535,7 +546,7 @@ pub fn bootstrap(
                     metadata_handoff_for_shard,
                     barrier_for_shard,
                     owner_table_for_shard,
-                    repair_memory_for_shard,
+                    memory_for_shard,
                     roster_cells_for_shard,
                     applied_frontier_for_shard,
                     shard_metrics_for_shard,
@@ -616,7 +627,7 @@ async fn shard_main(
     metadata_handoff: MetadataHandoff,
     barrier: BootstrapBarrier,
     owner_table: Arc<ReplicaOwnerTable>,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
     roster_cells: RosterCells,
     metadata_applied_frontier: Arc<AppliedFrontier>,
     shard_metrics_all: Vec<ShardMetrics>,
@@ -945,7 +956,7 @@ async fn shard_main(
         reply_inbox,
         shard_metrics,
         &roster_cells,
-        repair_memory,
+        partition_memory,
     ))
     .await?;
 
@@ -1601,18 +1612,31 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_missing_or_empty_storage_when_booting_should_initialize_without_wiping_on_restart()
+    async fn given_missing_empty_or_previous_storage_when_booting_should_publish_this_format_without_wiping()
      {
         let mut logging = Logging::new(crate::VERSION);
         logging.early_init();
-        for (exists, interrupted) in [(false, false), (true, false), (true, true)] {
+        for (exists, interrupted, previous) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let data_path = directory.path().join("data");
+            let marker = data_path.join(STORAGE_FORMAT_FILE);
+            let sentinel = data_path.join("existing-data");
+            let bytes = b"preserve existing data";
             if exists {
                 std::fs::create_dir(&data_path).unwrap();
             }
             if interrupted {
                 std::fs::write(data_path.join(STORAGE_FORMAT_TEMP_FILE), b"IGGY-").unwrap();
+            }
+            if previous {
+                std::fs::write(&marker, PREVIOUS_STORAGE_FORMAT).unwrap();
+                std::fs::write(&sentinel, bytes).unwrap();
             }
             let mut config = ServerConfig {
                 path: data_path.to_string_lossy().into_owned(),
@@ -1623,12 +1647,10 @@ mod tests {
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
                 .unwrap();
-            assert_eq!(
-                std::fs::read(data_path.join(STORAGE_FORMAT_FILE)).unwrap(),
-                STORAGE_FORMAT
-            );
-            let sentinel = data_path.join("existing-data");
-            let bytes = b"preserve existing data";
+            assert_eq!(std::fs::read(&marker).unwrap(), STORAGE_FORMAT);
+            if previous {
+                assert_eq!(std::fs::read(&sentinel).unwrap(), bytes);
+            }
             std::fs::write(&sentinel, bytes).unwrap();
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
@@ -1666,7 +1688,10 @@ mod tests {
             b"IGGY-METADATA-CHANGE-LOG-2\n",
             b"IGGY-METADATA-CHANGE-LOG-3\n",
             b"IGGY-TIERED-SEGMENT-CHAIN-1\n",
+            &PREVIOUS_STORAGE_FORMAT[..PREVIOUS_STORAGE_FORMAT.len() - 1],
             &STORAGE_FORMAT[..STORAGE_FORMAT.len() - 1],
+            &[STORAGE_FORMAT, b"\n"].concat(),
+            &[PREVIOUS_STORAGE_FORMAT, b"\n"].concat(),
         ] {
             std::fs::write(&marker, format).unwrap();
             assert!(matches!(
@@ -1689,8 +1714,13 @@ mod tests {
             assert_eq!(std::fs::read(&marker).unwrap(), format);
             assert_eq!(std::fs::read(&wal).unwrap(), bytes);
         }
-        std::fs::write(&marker, STORAGE_FORMAT).unwrap();
-        assert!(validate_storage_format(directory.path()).unwrap());
+        for format in [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT] {
+            std::fs::write(&marker, format).unwrap();
+            assert_eq!(
+                validate_storage_format(directory.path()).unwrap(),
+                Some(format)
+            );
+        }
     }
 
     #[test]
@@ -1786,6 +1816,7 @@ mod tests {
             b"IGGY-RESOURCE-OPTIONS-1\n",
             b"IGGY-METADATA-CHANGE-LOG-1\n",
             b"IGGY-METADATA-CHANGE-LOG-2\n",
+            PREVIOUS_STORAGE_FORMAT,
         ] {
             assert_ne!(
                 message_bus::replica::handshake::binary_identity(crate::VERSION, STORAGE_FORMAT),

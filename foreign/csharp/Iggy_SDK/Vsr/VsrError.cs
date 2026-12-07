@@ -67,6 +67,7 @@ internal static class VsrError
     internal const int CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
     internal const int TOO_MANY_CONSUMER_GROUPS = 5010;
     internal const int INVALID_MESSAGES_COUNT = 4009;
+    internal const int CANNOT_READ_MESSAGE = 4011;
     internal const int UNSUPPORTED_OPTION_KEY = 4041;
     internal const int INVALID_OFFSET = 4100;
     internal const int OPTION_NOT_UPDATABLE = 4103;

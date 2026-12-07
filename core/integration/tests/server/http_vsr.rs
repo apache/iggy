@@ -1059,7 +1059,7 @@ async fn given_ack_none_when_denied_before_the_partition_should_answer_the_deny(
 /// inline fence at the mint writes the same block on the first send, so both
 /// routes still commit with the create-time claim deleted;
 /// `given_a_fresh_solo_partition_when_building_should_record_its_first_claim`
-/// in `core/server/src/partition_helpers.rs` reads the durable record and is
+/// in `core/server/src/partition_helpers/tests.rs` reads the durable record and is
 /// the test that fails without it.
 ///
 /// Both partitions are produced to exactly once, so a per-partition regression

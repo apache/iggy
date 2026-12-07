@@ -15,10 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::args::common::{parse_micros, timestamp_from_micros};
+use chrono::DateTime;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{ArgGroup, Args, Subcommand};
 use iggy::prelude::*;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MICROSECOND_FRACTION_DIGITS: usize = 6;
+const NANOS_PER_MICROSECOND: u128 = 1_000;
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum MessageAction {
@@ -44,8 +50,11 @@ pub(crate) enum MessageAction {
     ///  iggy message poll --offset 0 stream 2 1
     ///  iggy message poll --offset 0 1 topic 1
     ///  iggy message poll --offset 0 stream topic 1
+    ///  iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
+    ///  iggy message poll --timestamp 1791453600000000 stream topic 1
+    ///  iggy message poll --since 15min stream topic 1
     ///  iggy message poll --consumer-group group --next stream topic
-    ///  iggy message poll --consumer-group group --follow stream topic
+    ///  iggy message poll --consumer-group group --next --follow stream topic
     #[clap(verbatim_doc_comment, visible_alias = "p")]
     Poll(PollMessagesArgs),
 }
@@ -231,6 +240,15 @@ pub(crate) struct PollMessagesArgs {
     #[clap(verbatim_doc_comment)]
     #[clap(short, long, default_value_t = false, group = "polling_strategy")]
     pub(crate) next: bool,
+    /// Polling strategy - start at or after the given timestamp
+    ///
+    /// Use an RFC 3339 timestamp, Unix microseconds, or a positive duration such as 15min.
+    /// Relative durations use the CLI host's clock.
+    #[clap(verbatim_doc_comment, long, value_name = "TIME", group = "polling_strategy", value_parser = parse_poll_timestamp)]
+    pub(crate) timestamp: Option<IggyTimestamp>,
+    /// Polling strategy - look back from the CLI host's current time (e.g. 15min)
+    #[clap(long, value_name = "DURATION", group = "polling_strategy", value_parser = parse_since)]
+    pub(crate) since: Option<IggyTimestamp>,
     /// Regular consumer which will poll messages
     ///
     /// Consumer ID can be specified as a consumer name or ID
@@ -280,6 +298,20 @@ pub(crate) struct PollMessagesArgs {
 }
 
 impl PollMessagesArgs {
+    pub(crate) fn polling_strategy(&self) -> PollingStrategy {
+        if let Some(timestamp) = self.timestamp.or(self.since) {
+            PollingStrategy::timestamp(timestamp)
+        } else if let Some(offset) = self.offset {
+            PollingStrategy::offset(offset)
+        } else if self.first {
+            PollingStrategy::first()
+        } else if self.last {
+            PollingStrategy::last()
+        } else {
+            PollingStrategy::next()
+        }
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         // clap skips `requires` when the missing argument conflicts with one that is present,
         // as `--consumer-group` does with `PARTITION_ID`.
@@ -293,12 +325,130 @@ impl PollMessagesArgs {
     }
 }
 
+fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return parse_micros(raw);
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(raw) {
+        let micros = u64::try_from(time.timestamp_micros())
+            .map_err(|_| "timestamp is before the Unix epoch")?;
+        // RFC 3339 permits more fractional digits than chrono retains.
+        let round_up = raw.split_once('.').is_some_and(|(_, fraction)| {
+            fraction
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .skip(MICROSECOND_FRACTION_DIGITS)
+                .any(|digit| digit != b'0')
+        });
+        return timestamp_from_micros(micros + u64::from(round_up));
+    }
+    let duration = IggyDuration::from_str(raw).map_err(|_| {
+        "expected an RFC 3339 timestamp such as 2026-10-08T10:00:00Z, Unix microseconds, or a duration such as 15min"
+    })?;
+    timestamp_since(duration)
+}
+
+fn parse_since(raw: &str) -> Result<IggyTimestamp, String> {
+    let duration = IggyDuration::from_str(raw)
+        .map_err(|_| "expected a positive duration with a unit, such as 15min")?;
+    timestamp_since(duration)
+}
+
+fn timestamp_since(duration: IggyDuration) -> Result<IggyTimestamp, String> {
+    if duration.is_zero() {
+        return Err("expected a positive duration".into());
+    }
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| now.checked_sub(duration.get_duration()))
+        .ok_or("timestamp is before the Unix epoch")?;
+    let micros = u64::try_from(since_epoch.as_nanos().div_ceil(NANOS_PER_MICROSECOND))
+        .map_err(|_| "timestamp exceeds the Unix microsecond range")?;
+    timestamp_from_micros(micros)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::args::{Command, IggyConsoleArgs};
     use clap::Parser;
     use std::str::FromStr;
+
+    #[test]
+    fn given_absolute_poll_timestamp_should_use_first_microsecond_at_or_after_it() {
+        for (input, expected) in [
+            ("0", 0),
+            ("1123456", 1_123_456),
+            ("1970-01-01T01:00:01.123456+01:00", 1_123_456),
+            ("1970-01-01T00:00:01.1234567Z", 1_123_457),
+            ("1970-01-01T00:00:01.1234560001Z", 1_123_457),
+        ] {
+            assert_eq!(
+                parse_poll_timestamp(input).unwrap().as_micros(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_relative_poll_time_should_use_the_local_clock() {
+        const FIFTEEN_MINUTES_IN_MICROS: u64 = 900_000_000;
+        for option in ["--timestamp", "--since"] {
+            let earliest = IggyTimestamp::now().as_micros();
+            let parsed = IggyConsoleArgs::try_parse_from([
+                "iggy", "message", "poll", option, "15min", "stream", "topic", "0",
+            ])
+            .unwrap();
+            let Some(Command::Message(MessageAction::Poll(args))) = parsed.command else {
+                panic!("Expected the message poll command");
+            };
+            let latest = IggyTimestamp::now().as_micros() + 1;
+            let local_time = args.polling_strategy().value + FIFTEEN_MINUTES_IN_MICROS;
+            assert!((earliest..=latest).contains(&local_time));
+        }
+    }
+
+    #[test]
+    fn given_invalid_poll_timestamp_should_return_a_parse_error() {
+        for input in [
+            "yesterday",
+            "none",
+            "1969-12-31T23:59:59Z",
+            "18446744073710s",
+        ] {
+            assert!(parse_poll_timestamp(input).is_err(), "{input}");
+        }
+        #[cfg(windows)]
+        assert!(parse_poll_timestamp("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn given_timestamp_with_another_polling_strategy_should_conflict() {
+        for other in [
+            &["--first"][..],
+            &["--last"],
+            &["--next"],
+            &["--offset", "0"],
+            &["--since", "1h"],
+        ] {
+            let args = [
+                "iggy",
+                "message",
+                "poll",
+                "--timestamp",
+                "0",
+                "stream",
+                "topic",
+                "0",
+            ];
+            let error =
+                IggyConsoleArgs::try_parse_from(args.into_iter().chain(other.iter().copied()))
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
 
     #[test]
     fn given_valid_message_key_when_sending_should_preserve_key_bytes() {

@@ -24,7 +24,8 @@ import { debug } from '../client/client.debug.js';
 import { FetchProgressUncertainError, LaneBlockedError, OperationUncertainError } from '../client/client.operation.js';
 import type { CommandResponse, RawClient, SendCommandOptions } from '../client/client.type.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
-import { responseError } from '../wire/error.utils.js';
+import { ResponseError, responseError } from '../wire/error.utils.js';
+import { serializeIdentifier } from '../wire/identifier.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { HeaderKeyFactory, HeaderValue, serializeHeaders } from '../wire/message/header.utils.js';
 import { encodeMessagesBatch } from '../wire/message/message.utils.js';
@@ -166,6 +167,14 @@ class FakeTopic {
   readonly joins: number[] = [];
   /** How many times the member left. */
   leaves = 0;
+  /** How many groups the client created. */
+  creates = 0;
+  /** The group that exists before the client creates one. */
+  group?: { id: number, name: string };
+  /** How many times the client looked a group up. */
+  groupLookups = 0;
+  /** Each join fails with this status, as the server refuses the join of a group that does not exist with 5000. */
+  joinRefusal?: number;
   /**
    * The next group write with this command code lands and then fails with an unknown outcome. The client keeps that
    * operation, so each later group write fails with 14007 until the reader abandons it.
@@ -228,8 +237,8 @@ class FakeTopic {
   readonly unservedPolls: PartitionContext[] = [];
   readonly emptyPartitions = new Set<number>();
   idleWait = 50;
-  /** Every offset store fails with this error. */
-  storeFailure?: Error;
+  /** Every offset store rejects with this value. */
+  storeFailure?: unknown;
   /** Every offset lookup fails with this error. */
   lookupFailure?: Error;
   /** Every offset delete fails with this error. */
@@ -367,6 +376,7 @@ class FakeTopic {
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.JoinGroup) {
+      if (this.joinRefusal !== undefined) throw responseError(code, this.joinRefusal);
       this.groupWrite(code, () => {
         this.joins.push(Date.now());
         if (!this.forgetsJoins) this.forgottenRefusal = undefined;
@@ -374,10 +384,16 @@ class FakeTopic {
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.LeaveGroup || code === COMMAND_CODE.CreateGroup) {
-      this.groupWrite(code, code === COMMAND_CODE.LeaveGroup ? () => { this.leaves += 1; } : undefined);
+      this.groupWrite(code, code === COMMAND_CODE.LeaveGroup ? () => { this.leaves += 1; } : () => { this.creates += 1; });
       return reply(Buffer.alloc(0));
     }
-    if (code === COMMAND_CODE.GetGroup) return reply(Buffer.alloc(0));
+    if (code === COMMAND_CODE.GetGroup) {
+      this.groupLookups += 1;
+      const { group } = this;
+      const named = group && [group.id, group.name].map((id) => serializeIdentifier(id))
+        .some((id) => payload.subarray(-id.length).equals(id));
+      return reply(named ? groupBody(group) : Buffer.alloc(0));
+    }
     if (code === COMMAND_CODE.SyncGroup) {
       setImmediate(() => this.emitter.emit('synced'));
       if (this.forgottenRefusal !== undefined) return reply(Buffer.alloc(0));
@@ -652,6 +668,14 @@ const fetchReply = (sections: { partition: number, status: number, start: bigint
 const consumer = { kind: ConsumerKind.Single, id: 4 };
 
 /** Opens a member of group 5 on `client`. */
+const groupBody = ({ id, name }: { id: number, name: string }): Buffer => {
+  const body = Buffer.alloc(13 + name.length);
+  body.writeUInt32LE(id, 0);
+  body.writeUInt8(name.length, 12);
+  body.write(name, 13);
+  return body;
+};
+
 const openGroup = (client: RawClient) => PartitionReader.open(async () => client, {
   streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 20
 });
@@ -3607,6 +3631,67 @@ describe('partition reader', () => {
     }
   });
 
+  for (const name of [7, 'readers']) {
+    it(`joins a group by its ${typeof name === 'number' ? 'id' : 'name'} without auto-creation`, async () => {
+      const topic = new FakeTopic(0n);
+      topic.assigned = [1];
+      topic.group = { id: 7, name: 'readers' };
+      const client = topic.client();
+      const consumer = await openConsumerGroup(async () => client)({ name, streamId: 1, topicId: 2, createGroup: false });
+      await consumer.shutdown();
+      assert.deepEqual([topic.creates, topic.joins.length, topic.leaves], [0, 1, 1]);
+    });
+  }
+
+  // A lookup on a replica that did not apply the create yet misses the group, so only the join decides.
+  it('joins without a lookup when auto-creation is off, also a group that a lookup would miss', async () => {
+    const topic = new FakeTopic(0n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const consumer = await openConsumerGroup(async () => client)({
+      name: 'readers', streamId: 1, topicId: 2, createGroup: false
+    });
+    await consumer.shutdown();
+    assert.deepEqual([topic.groupLookups, topic.creates, topic.joins.length], [0, 0, 1]);
+  });
+
+  const missingGroup = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === 5003 &&
+    error.cause instanceof ResponseError && error.cause.errorCode === 5000;
+
+  for (const createGroup of [false, true]) {
+    it(`fails with 5003 when the join finds no group, ${createGroup ? 'after a lookup found it' : 'without auto-creation'}, ` +
+      'and creates and joins nothing', async () => {
+      const topic = new FakeTopic(0n);
+      // With auto-creation the lookup finds the group, which another client deletes before the join.
+      if (createGroup) topic.group = { id: 7, name: 'readers' };
+      topic.joinRefusal = 5000;
+      const client = topic.client();
+      await assert.rejects(
+        openConsumerGroup(async () => client)({ name: 'readers', streamId: 1, topicId: 2, createGroup }), missingGroup);
+      assert.deepEqual([topic.creates, topic.joins.length], [0, 0]);
+    });
+  }
+
+  for (const id of [5, 'readers']) {
+    it(`opens no group reader of a missing group named by ${typeof id === 'number' ? 'id' : 'name'}, with 5003`,
+      async () => {
+        const topic = new FakeTopic(0n);
+        topic.joinRefusal = 5000;
+        const client = topic.client();
+        await assert.rejects(PartitionReader.open(async () => client, {
+          streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id }
+        }), missingGroup);
+      });
+  }
+
+  it('keeps any other refusal of the join of an open', async () => {
+    const topic = new FakeTopic(0n);
+    topic.joinRefusal = UNAUTHORIZED;
+    const client = topic.client();
+    await assert.rejects(openGroup(client), (error: unknown) =>
+      error instanceof ResponseError && error.errorCode === UNAUTHORIZED);
+  });
+
   for (const [write, first] of [
     ['the leave of the close with an unknown outcome', async (topic: FakeTopic, client: RawClient) => {
       const reader = await openGroup(client);
@@ -4442,6 +4527,51 @@ describe('consumer', () => {
 
     assert.equal(outcome, 'closed');
   });
+
+  const shutdownError = new Error('offset store refused');
+  const unprintableFailure = {
+    [Symbol.toPrimitive]() {
+      throw new Error('cannot convert rejection to a string');
+    }
+  };
+  for (const { name, failure, streamError } of [
+    { name: 'emits the shutdown error when destroyed', failure: shutdownError },
+    { name: 'keeps the stream error when shutdown also fails', failure: shutdownError, streamError: new Error('stream failed') },
+    { name: 'closes after emitting a wrapped shutdown rejection that cannot be converted to a string', failure: unprintableFailure }
+  ]) {
+    it(name, { timeout: 5_000 },
+      async () => {
+        const topic = new FakeTopic(2n);
+        const commit = CommitPolicy.Auto({ interval: 3_600_000, after: CommitAfter.Processing });
+        const consumer = new IggyConsumer(await open(topic, [1], { commit }), CommitAfter.Processing);
+        const readable = consumer.toReadable();
+        const events: (Error | 'close')[] = [];
+        readable.on('error', (error: Error) => events.push(error));
+        const closed = new Promise<void>((resolve) => readable.once('close', () => {
+          events.push('close');
+          resolve();
+        }));
+
+        await once(readable, 'readable');
+        const { message } = readable.read();
+        topic.storeFailure = failure;
+        readable.destroy(streamError);
+        await closed;
+
+        assert.equal(message.headers.offset, 0n);
+        assert.equal(topic.stored.get(1), undefined);
+        assert.equal(events.length, 2);
+        const [error, close] = events;
+        if (failure instanceof Error) {
+          assert.equal(error, streamError ?? failure);
+        } else {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, 'Consumer shutdown failed');
+          assert.equal(error.cause, failure);
+        }
+        assert.equal(close, 'close');
+      });
+  }
 
   for (const [action, end, leaves] of [
     ['commit', (consumer, checkpoint, signal) => consumer.commit(checkpoint, { signal }), 0],

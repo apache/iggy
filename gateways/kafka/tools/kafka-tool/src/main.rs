@@ -634,6 +634,17 @@ fn build_payload(api_key: i16, version: i16) -> Result<Bytes> {
                 .encode(&mut buf, version)
                 .context("OffsetDelete")?;
         }
+        35 => {
+            // v5 has the v4 request layout, and `kafka-protocol` 0.18 encodes up to v4.
+            DescribeLogDirsRequest::default()
+                .with_topics(Some(vec![
+                    describe_log_dirs_request::DescribableLogDirTopic::default()
+                        .with_topic(TopicName::from(StrBytes::from_static_str("test-topic")))
+                        .with_partitions(vec![0]),
+                ]))
+                .encode(&mut buf, version.min(4))
+                .context("DescribeLogDirs")?;
+        }
         60 => {
             DescribeClusterRequest::default()
                 .with_include_cluster_authorized_operations(false)

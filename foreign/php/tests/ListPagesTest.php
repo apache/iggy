@@ -114,21 +114,27 @@ final class ListPagesTest extends TestCase
                 assert_not_null($details, $case);
                 assert_same(
                     [
+                        $details->created_at,
                         $details->name,
+                        $details->size_bytes,
                         $details->messages_count,
                         $details->topics_count,
                         $details->options,
                         $details->derived_options,
+                        $details->option_kinds,
                         $details->encryption_key_source,
                         $details->encryption_key_fingerprint,
                         $details->encryption_kek_fingerprint,
                     ],
                     [
+                        $stream->created_at,
                         $stream->name,
+                        $stream->size_bytes,
                         $stream->messages_count,
                         $stream->topics_count,
                         $stream->options,
                         $stream->derived_options,
+                        $stream->option_kinds,
                         $stream->encryption_key_source,
                         $stream->encryption_key_fingerprint,
                         $stream->encryption_kek_fingerprint,
@@ -139,6 +145,36 @@ final class ListPagesTest extends TestCase
                 self::assertGreaterThan(0, $stream->created_at, $case);
             }
         }
+    }
+
+    #[DataProvider('transports')]
+    #[TestDox('getStreams() and getTopics() return the entries of every page on $transport')]
+    public function testGivenStreamsAndTopicsWhenReadingWholeListsShouldReturnEveryPage(string $transport): void
+    {
+        $client = new_transport_client($transport);
+        $created = [];
+        foreach (range(1, self::STREAM_COUNT) as $index) {
+            $created[] = $this->createStream($client, unique_name("lists-stream-{$index}"));
+            $client->createTopic($created[0], "topic-{$index}", $index);
+        }
+        $streamPages = self::walk(static fn (?string $cursor): StreamsPage => $client->getStreamsPage(
+            limit: self::PAGE_LIMIT,
+            cursor: $cursor,
+        ));
+        $topicPages = self::walk(static fn (?string $cursor): TopicsPage => $client->getTopicsPage(
+            $created[0],
+            limit: self::PAGE_LIMIT,
+            cursor: $cursor,
+        ));
+
+        $streams = $client->getStreams();
+        $topics = $client->getTopics($created[0]);
+
+        self::assertEquals($streamPages, $streams);
+        assert_same([], array_diff($created, self::ids($streams)));
+        self::assertEquals($topicPages, $topics);
+        assert_same([1, 2, 3], array_map(static fn (Topic $topic): int => $topic->partitions_count, $topics));
+        assert_same([], $client->getTopics(unique_name('lists-missing')));
     }
 
     #[DataProvider('transports')]
@@ -188,8 +224,12 @@ final class ListPagesTest extends TestCase
         $details = $client->getTopic($streamId, $matching);
         assert_not_null($details);
         assert_same(
-            [$details->id, $details->name, $details->messages_count, $details->partitions_count, $details->options, $details->derived_options],
-            [$topic->id, $topic->name, $topic->messages_count, $topic->partitions_count, $topic->options, $topic->derived_options],
+            [$details->id, $details->created_at, $details->name, $details->size_bytes, $details->messages_count, $details->partitions_count],
+            [$topic->id, $topic->created_at, $topic->name, $topic->size_bytes, $topic->messages_count, $topic->partitions_count],
+        );
+        assert_same(
+            [$details->options, $details->derived_options, $details->option_kinds],
+            [$topic->options, $topic->derived_options, $topic->option_kinds],
         );
         assert_same(0, $topic->size_bytes);
         self::assertGreaterThan(0, $topic->created_at);
@@ -200,12 +240,10 @@ final class ListPagesTest extends TestCase
     public function testGivenConsumerGroupWhenFilteringByItsNameShouldReturnIt(string $transport): void
     {
         $client = new_transport_client($transport);
-        $streamName = unique_name('pages-groups');
-        $streamId = $this->createStream($client, $streamName);
+        $streamId = $this->createStream($client, unique_name('pages-groups'));
         $client->createTopic($streamId, self::TOPIC, 1, null, null, null, null);
         $groupName = unique_name('pages-group');
-        // The client has no call that only creates a group: a consumer creates it and leaves.
-        new_client()->consumerGroup($groupName, $streamName, self::TOPIC)->shutdown();
+        $client->createConsumerGroup($streamId, self::TOPIC, $groupName);
 
         $groups = self::walk(static fn (?string $cursor): ConsumerGroupsPage => $client->getConsumerGroupsPage(
             $streamId,

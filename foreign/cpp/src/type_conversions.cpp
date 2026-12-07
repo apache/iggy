@@ -119,6 +119,10 @@ rust::Vec<std::uint8_t> TextToFfiBytes(const std::string &text) {
 
 }  // namespace
 
+ConnectionInfo ConnectionInfo::FromFfi(ffi::ConnectionInfo info) {
+    return ConnectionInfo(std::string(info.protocol), std::string(info.server_address));
+}
+
 LoginInfo LoginInfo::FromFfi(ffi::LoginInfo login_info) {
     std::optional<std::string> access_token;
     std::optional<std::uint64_t> access_token_expiry;

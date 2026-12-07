@@ -34,10 +34,11 @@
 #include "world.hpp"
 
 GIVEN("^I have no streams in the system$") {
+    iggy::ffi::ErrorInfo error_info{};
     cucumber::ScenarioScope<bdd::GlobalContext> context;
     ASSERT_NE(context->client, nullptr);
 
-    const auto streams = context->client->get_streams();
+    const auto streams = context->client->get_streams(error_info);
     EXPECT_EQ(streams.size(), static_cast<std::size_t>(0));
 }
 
@@ -50,17 +51,19 @@ WHEN("^I create a stream with name \"([^\"]{1,255})\"$") {
 }
 
 THEN("^the stream should be created successfully$") {
+    iggy::ffi::ErrorInfo error_info{};
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
-    const auto streams = context->client->get_streams();
+    const auto streams = context->client->get_streams(error_info);
     EXPECT_EQ(streams.size(), static_cast<std::size_t>(1));
 }
 
 THEN("^the stream should have name \"([^\"]{1,255})\"$") {
+    iggy::ffi::ErrorInfo error_info{};
     REGEX_PARAM(std::string, name);
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
-    const auto stream = context->client->get_stream(bdd::make_numeric_identifier(0));
+    const auto stream = bdd::require_found(context->client->get_stream(bdd::make_numeric_identifier(0), error_info));
     EXPECT_EQ(std::string(stream.name), name);
 }
 
@@ -87,26 +90,29 @@ WHEN("^I create a topic with name \"([^\"]{1,255})\" in stream ([0-9]+) with ([0
 }
 
 THEN("^the topic should be created successfully$") {
+    iggy::ffi::ErrorInfo error_info{};
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
-    const auto stream = context->client->get_stream(bdd::make_numeric_identifier(0));
+    const auto stream = bdd::require_found(context->client->get_stream(bdd::make_numeric_identifier(0), error_info));
     EXPECT_FALSE(stream.topics.empty());
 }
 
 THEN("^the topic should have name \"([^\"]{1,255})\"$") {
+    iggy::ffi::ErrorInfo error_info{};
     REGEX_PARAM(std::string, name);
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
-    const auto stream = context->client->get_stream(bdd::make_numeric_identifier(0));
+    const auto stream = bdd::require_found(context->client->get_stream(bdd::make_numeric_identifier(0), error_info));
     ASSERT_FALSE(stream.topics.empty());
     EXPECT_EQ(std::string(stream.topics[0].name), name);
 }
 
 THEN("^the topic should have ([0-9]+) partitions$") {
+    iggy::ffi::ErrorInfo error_info{};
     REGEX_PARAM(int, partitions_count);
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
-    const auto stream = context->client->get_stream(bdd::make_numeric_identifier(0));
+    const auto stream = bdd::require_found(context->client->get_stream(bdd::make_numeric_identifier(0), error_info));
     ASSERT_FALSE(stream.topics.empty());
     EXPECT_EQ(stream.topics[0].partitions_count, static_cast<std::uint32_t>(partitions_count));
 }

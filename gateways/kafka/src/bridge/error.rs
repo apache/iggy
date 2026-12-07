@@ -99,6 +99,10 @@ pub enum BridgeError {
          Write to that geo topic, and manage it, in its own datacenter"
     )]
     ShadowTopic { kafka_topic: String, origin: String },
+    /// A write to `__consumer_offsets`, which the gateway fills itself. 17, as Kafka refuses a
+    /// client's append to an internal topic.
+    #[error("topic '{kafka_topic}' is internal: the gateway writes it, Kafka clients only read it")]
+    InternalTopic { kafka_topic: String },
     /// The bridge has not read Iggy's shadows yet, so it cannot tell whether `kafka_topic` names
     /// one. Retriable: 6.
     #[error(
@@ -162,9 +166,9 @@ impl BridgeError {
                 ERROR_NOT_LEADER_OR_FOLLOWER
             }
             Self::PartitionCountMismatch { .. } => ERROR_TOPIC_ALREADY_EXISTS,
-            Self::InvalidKafkaTopicName { .. } | Self::ShadowTopic { .. } => {
-                ERROR_INVALID_TOPIC_EXCEPTION
-            }
+            Self::InvalidKafkaTopicName { .. }
+            | Self::ShadowTopic { .. }
+            | Self::InternalTopic { .. } => ERROR_INVALID_TOPIC_EXCEPTION,
             // Same code the wire-validation layer already uses for this exact condition - this
             // is the same failure reached through a different door, not a new kind of error.
             Self::InvalidPartitionCount { .. } => ERROR_INVALID_PARTITIONS,
