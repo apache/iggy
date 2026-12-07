@@ -119,7 +119,8 @@ impl Connection {
         settings: &PeerLinkSettings,
         session: Rc<RefCell<Session>>,
     ) -> Result<Self, LinkError> {
-        let (mut read, mut write) = dial(address, tls).await.map_err(|error| {
+        let host = settings.host_name(address.ip());
+        let (mut read, mut write) = dial(address, tls, host).await.map_err(|error| {
             debug!(%address, %error, "cannot connect to the peer node");
             LinkError::Unreachable
         })?;

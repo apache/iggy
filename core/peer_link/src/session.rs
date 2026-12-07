@@ -35,6 +35,17 @@ pub struct Session {
     metadata_watermark: u64,
 }
 
+/// The session a link holds on the peer cluster now.
+///
+/// Two values are equal only for the same session of the same cluster: the
+/// link draws a new client id for each session it starts, and a cluster that
+/// did not register the session refuses its connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerSession {
+    client_id: u128,
+    session: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bound {
     pub(crate) session: u64,
@@ -73,6 +84,17 @@ impl Session {
 
     pub(crate) const fn bind(&mut self, bound: Bound) {
         self.bound = Some(bound);
+    }
+
+    /// The session as callers of the link tell it apart from the next one.
+    pub(crate) const fn current(&self) -> Option<PeerSession> {
+        match self.bound {
+            Some(bound) => Some(PeerSession {
+                client_id: self.client_id,
+                session: bound.session,
+            }),
+            None => None,
+        }
     }
 
     pub(crate) const fn identity(&self) -> Option<SessionIdentity> {

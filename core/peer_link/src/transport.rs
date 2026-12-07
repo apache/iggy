@@ -70,9 +70,12 @@ impl TlsContext {
 }
 
 /// Connects to one node. The caller bounds the whole call with its timeout.
+/// `host` is the name the node is known under, which its certificate is
+/// verified against when the link sets no domain.
 pub async fn dial(
     address: SocketAddr,
     tls: Option<&TlsContext>,
+    host: Option<&str>,
 ) -> io::Result<(ReadHalf, WriteHalf)> {
     let stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
@@ -80,8 +83,8 @@ pub async fn dial(
         let (read, write) = stream.into_split();
         return Ok((ReadHalf::Plain(read), WriteHalf::Plain(write)));
     };
-    let stream = match &tls.domain {
-        Some(domain) => tls.connector.connect(domain, stream).await?,
+    let stream = match tls.domain.as_deref().or(host) {
+        Some(name) => tls.connector.connect(name, stream).await?,
         None => {
             tls.connector
                 .connect(&address.ip().to_string(), stream)

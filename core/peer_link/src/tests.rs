@@ -630,6 +630,7 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
         ]
     );
     assert!(link.nodes()[0].is_leader);
+    assert_eq!(link.unresolved_hosts(), ["node-c.peer"]);
 }
 
 #[compio::test]
@@ -789,8 +790,29 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
         domain: Some("another.example".to_string()),
     });
 
-    assert_cut_batch_is_joined(&PeerLink::new(trusted).unwrap()).await;
+    // Without a domain the certificate is checked against the name the
+    // node is listed under.
+    let mut by_host = trusted.clone();
+    by_host.tls = Some(PeerTlsSettings {
+        ca_file: Some(ca_file.path().to_path_buf()),
+        domain: None,
+    });
+    by_host.host_addresses = vec![("localhost".to_string(), peer.address.ip())];
+    let mut by_wrong_host = by_host.clone();
+    by_wrong_host.host_addresses = vec![("another.example".to_string(), peer.address.ip())];
+
+    let trusted = PeerLink::new(trusted).unwrap();
+    assert!(trusted.session().is_none());
+    assert_cut_batch_is_joined(&trusted).await;
+    let session = trusted.session();
+    assert!(session.is_some());
+    trusted.connect().await.unwrap();
+    assert_eq!(trusted.session(), session);
     let refused = PeerLink::new(wrong_name).unwrap().connect().await;
+    let named = PeerLink::new(by_host).unwrap().connect().await;
+    let misnamed = PeerLink::new(by_wrong_host).unwrap().connect().await;
 
     assert!(matches!(refused, Err(LinkError::Unreachable)));
+    assert!(named.is_ok());
+    assert!(matches!(misnamed, Err(LinkError::Unreachable)));
 }

@@ -70,8 +70,10 @@ pub struct PeerTlsSettings {
     /// PEM file of the certificate authorities to trust. `None` trusts the
     /// public web roots.
     pub ca_file: Option<PathBuf>,
-    /// Name to verify the peer certificate against. `None` verifies the IP
-    /// address of the node.
+    /// Name to verify the peer certificate against. `None` verifies each
+    /// node against the host name it has in
+    /// [`PeerLinkSettings::host_addresses`], and against its IP address
+    /// when no name there has that address.
     pub domain: Option<String>,
 }
 
@@ -105,6 +107,15 @@ impl PeerLinkSettings {
                 host.eq_ignore_ascii_case("localhost")
                     .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST))
             })
+    }
+
+    /// The host name that `address` has in [`Self::host_addresses`], the
+    /// first one when several share it.
+    pub(crate) fn host_name(&self, address: IpAddr) -> Option<&str> {
+        self.host_addresses
+            .iter()
+            .find(|(_, listed)| *listed == address)
+            .map(|(name, _)| name.as_str())
     }
 
     pub(crate) fn validate(&self) -> Result<(), SettingsError> {

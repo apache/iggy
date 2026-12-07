@@ -46,4 +46,5 @@ pub use error::{LinkError, SettingsError};
 pub use fetch::{FetchRequest, FetchStart, FetchTarget, FetchedBatch, FetchedPartition};
 pub use link::{PartitionTarget, PeerLink, PeerNode};
 pub use routes::{PartitionKey, PartitionRoute};
+pub use session::PeerSession;
 pub use settings::{PeerLinkSettings, PeerTlsSettings};

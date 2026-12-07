@@ -19,7 +19,7 @@ use crate::connection::{Connection, Expect, FetchedSection, Reply};
 use crate::error::LinkError;
 use crate::fetch::{FetchRequest, FetchedPartition};
 use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
-use crate::session::Session;
+use crate::session::{PeerSession, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
@@ -75,6 +75,9 @@ struct Inner {
     /// The node that takes the metadata writes.
     leader: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
+    /// The host names of the last roster that the settings give no address
+    /// for.
+    unresolved_hosts: RefCell<Vec<String>>,
     /// A cluster of one node serves every partition, whatever replica id a
     /// route names.
     single_node: Cell<bool>,
@@ -147,6 +150,7 @@ impl PeerLink {
                 nodes: RefCell::new(nodes),
                 leader: Cell::new(None),
                 nodes_known: Cell::new(false),
+                unresolved_hosts: RefCell::new(Vec::new()),
                 single_node: Cell::new(false),
                 routes: RefCell::new(RouteCache::default()),
                 metadata_lane: Lane::default(),
@@ -172,6 +176,26 @@ impl PeerLink {
             .borrow()
             .bound()
             .map(|bound| bound.user_id)
+    }
+
+    /// The session the link holds on the peer now, `None` before the first
+    /// call reached the peer and after the peer dropped the session.
+    ///
+    /// A caller that checked something about the peer in one session reads
+    /// it again here: the same value says that every call in between ran in
+    /// that session, on the cluster that registered it.
+    #[must_use]
+    pub fn session(&self) -> Option<PeerSession> {
+        self.inner.session.borrow().current()
+    }
+
+    /// The host names under which the peer cluster last listed nodes that
+    /// the link has no address for, so it does not reach them. The owner of
+    /// the link resolves them and builds a link whose
+    /// [`PeerLinkSettings::host_addresses`] holds them.
+    #[must_use]
+    pub fn unresolved_hosts(&self) -> Vec<String> {
+        self.inner.unresolved_hosts.borrow().clone()
     }
 
     /// The nodes the link knows now.
@@ -872,6 +896,7 @@ impl PeerLink {
             inner.leader.set(Some(via.address));
             inner.single_node.set(true);
             inner.nodes_known.set(true);
+            inner.unresolved_hosts.borrow_mut().clear();
             return;
         }
         inner.single_node.set(false);
@@ -880,9 +905,13 @@ impl PeerLink {
             node.replica_id.set(None);
         }
         let mut leader = None;
+        let mut unresolved = Vec::new();
         for listed in &roster.nodes {
             let Some(ip) = inner.settings.host_address(&listed.ip) else {
-                warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
+                if !inner.unresolved_hosts.borrow().contains(&listed.ip) {
+                    warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
+                }
+                unresolved.push(listed.ip.clone());
                 continue;
             };
             if listed.tcp_port == 0 {
@@ -904,6 +933,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
+        inner.unresolved_hosts.replace(unresolved);
     }
 
     /// The node for a call to the cluster: the leader, unless it is the node
