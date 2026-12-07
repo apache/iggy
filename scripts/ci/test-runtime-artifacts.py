@@ -35,7 +35,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
+SETUP_RUST = "./.github/actions/utils/setup-rust"
 REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
+# Swatinem/rust-cache hashes the variables with these prefixes into its cache key.
+RUST_CACHE_KEY_VARIABLE = re.compile(r"(?:echo|printf)\s+[\"']?(?:CARGO|CC|CFLAGS|CXX|CMAKE|RUST)\w*=")
 
 
 def run(*args, cwd=REPO_ROOT, env=None):
@@ -47,6 +50,32 @@ def env_without_git(**extra):
     GIT_INDEX_FILE aim git at the caller's repository, not at its working directory."""
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     return env | extra
+
+
+def step_lists():
+    """Yield the steps of every composite action and of every job under .github."""
+    for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
+        document = yaml.safe_load(path.read_text())
+        name = path.relative_to(REPO_ROOT)
+        yield name, document.get("runs", {}).get("steps", [])
+        for job in document.get("jobs", {}).values():
+            yield name, job.get("steps", [])
+
+
+def reads_rust_cache(step):
+    inputs = step.get("with") or {}
+    return step.get("uses") == SETUP_RUST and str(inputs.get("read-cache", "true")).lower() != "false"
+
+
+def restores_runtime(step):
+    if step.get("uses") == DOWNLOAD_RUNTIME:
+        return str((step.get("with") or {}).get("restore", "true")).lower() != "false"
+    return "restore-runtime.sh" in (step.get("run") or "")
+
+
+def exports_rust_cache_key_variable(step):
+    script = step.get("run") or ""
+    return "GITHUB_ENV" in script and RUST_CACHE_KEY_VARIABLE.search(script) is not None
 
 
 class RuntimeArtifacts(unittest.TestCase):
@@ -516,14 +545,30 @@ class RuntimeSelection(unittest.TestCase):
 
 class RuntimeConsumers(unittest.TestCase):
     def test_every_server_start_follows_a_runtime_download(self):
-        for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
-            document = yaml.safe_load(path.read_text())
-            step_lists = [document.get("runs", {}).get("steps", [])]
-            step_lists += [job.get("steps", []) for job in document.get("jobs", {}).values()]
-            for steps in step_lists:
-                uses = [step.get("uses") for step in steps]
-                if SERVER_START in uses:
-                    self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path.relative_to(REPO_ROOT))
+        for path, steps in step_lists():
+            uses = [step.get("uses") for step in steps]
+            if SERVER_START in uses:
+                self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path)
+
+    def test_every_rust_cache_restore_precedes_the_runtime_binaries(self):
+        # A partial hit of the Rust cache deletes the files in target/debug,
+        # the server and the CLI too.
+        for path, steps in step_lists():
+            restored = False
+            for step in steps:
+                if reads_rust_cache(step):
+                    self.assertFalse(restored, f"{path}: {step.get('name')} comes after the runtime binaries")
+                restored = restored or restores_runtime(step)
+
+    def test_every_rust_cache_restore_precedes_its_cargo_variables(self):
+        # An exported Cargo variable changes the cache key, and no saved cache
+        # has that key.
+        for path, steps in step_lists():
+            exported = False
+            for step in steps:
+                if reads_rust_cache(step):
+                    self.assertFalse(exported, f"{path}: {step.get('name')} comes after a Cargo variable export")
+                exported = exported or exports_rust_cache_key_variable(step)
 
     def test_readme_timeout_fails_and_stops_remaining_commands(self):
         with tempfile.TemporaryDirectory() as directory:
