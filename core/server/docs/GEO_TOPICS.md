@@ -126,6 +126,7 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Create a geo topic in mode `geo_link`, which replicates first and tiers later | Yes             |
 | A link between clusters that adopts each `geo_link` topic in the peers        | Yes             |
 | Pull the messages of a `geo_link` topic over that link                        | No              |
+| Consumer positions of a `geo_link` topic that move over that link             | Yes             |
 | The `geo_tiered` mode, and a switch between modes                             | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
@@ -408,6 +409,11 @@ The account of the link needs these permissions in the peer:
   grants are not listed, and their topics are not adopted.
 - To pull messages, once a later version does: `poll_messages` on each of those topics. A read or
   manage grant of streams or topics, global, on the stream or on the topic, also gives it.
+- To read consumer positions, with `GetGeoPositions` (code 125): `poll_messages` on each topic of
+  the peer whose positions this cluster takes. Those are the peer's `geo_link` topics that this
+  cluster shadows, and the shadow topics in the peer of this cluster's own `geo_link` topics. The
+  same grants give it. A topic outside the grants gives this cluster no positions, and the node
+  counts the refusals in `geo_peer_position_failures_total`.
 
 It needs no other permission, `manage_servers` included.
 
@@ -855,6 +861,8 @@ other datacenters carry that name. The six durations of a geo topic are accepted
 `tombstone_grace` has an effect: it is how long the tombstone of the topic's object stays in
 the bucket after a delete. The topic keeps no fresh objects and no positions there, and a
 delete removes its segments as it does for any tiered topic, without waiting for that grace.
+Its consumer positions move over the link instead, see
+[Positions of `geo_link` topics](#positions-of-geo_link-topics).
 
 ### What a create refuses
 
@@ -1109,6 +1117,39 @@ The other SDKs read the topic and each shadow topic with a consumer of their own
   partitions of the topic and of shadow topics at once, and two members can hold different totals.
 - Grant read permissions on each shadow stream as on any other stream.
 
+#### Positions of `geo_link` topics
+
+The positions of a `geo_link` topic and of its shadow topics follow every rule above, with the
+link in place of the buckets. They are the same positions, merged and taken the same way, so a
+group that moves between datacenters resumes as it does on a `geo` topic. A position is never
+stored in a bucket, and a peer that has only a bucket gets none.
+
+- Each node keeps, in memory, the positions of the partitions of each `geo_link` log that it
+  leads, and the last ones it held of those it led before, as its object in a bucket would hold
+  them. It updates them every `[geo] positions_publish_interval`.
+- Every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a
+  `geo_link` topic or of a linked shadow topic asks each peer it has a link to for the positions
+  of every such log, on every node of the peer, and takes the highest of each holder. So
+  positions move from the origin to its shadows, from each shadow back to the origin, and
+  between two clusters that shadow the same origin, through any link between two of them.
+- A node takes nothing from a link that changed its session during the read, and nothing for a
+  shadow topic whose stream came from another cluster than the one the link reaches now. A
+  detached shadow topic neither gives nor takes positions.
+- The groups whose names start with `__link_` belong to the link itself, such as the group that
+  holds the retention of a topic for a peer that pulls it. They are never sent or taken.
+- A group that stores its offset itself is answered at the commit. The other datacenters ask for
+  the positions, so nothing in this cluster can wait until they hold one. A failover can read
+  again what a group consumed in the last `positions_publish_interval` plus the peer's
+  `positions_poll_interval`.
+- After a start, the group polls of a `geo_link` topic or a linked shadow topic wait for the
+  positions of every peer this node has a link to and that did not retire, for at most
+  `[geo] positions_resume_timeout`. A peer that has a link and no bucket counts, and the bucket of
+  a peer counts only for `geo` topics. Until a node has read the positions of its own partitions
+  once since it started, it answers the peers' requests with `TransientNotAccepted` (58), so they
+  ask again rather than take nothing.
+- A peer that has no link settings gets no positions of `geo_link` topics. The node that adopted
+  shadow topics of such a peer logs it once and counts them in `geo_shadow_topics_unlinked`.
+
 ### Plain consumers and Kafka groups
 
 A plain consumer, which reads without a group, carries its positions between datacenters too. So
@@ -1256,6 +1297,7 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 | Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                                                            |
 | Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                                                    |
 | Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                                                                   |
+| `geo_link` offset store | Taken by another datacenter          | Up to `[geo] positions_publish_interval` until the node that leads the partition holds it, then up to the other cluster's `[geo] positions_poll_interval`, one request to each node over the link and one commit in that cluster.                                                                                                                                                    |
 | Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                                                                   |
 | Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                                                               |
 
@@ -1567,6 +1609,9 @@ per peer:
 - every `[geo] manifest_poll_interval`, shard 0 of each node lists the manifests of each peer
   stream for which the node leads a shadow partition, and the shard that owns the partition reads
   each manifest that changed;
+- every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a
+  `geo_link` topic or of a linked shadow topic sends each node of each linked peer one
+  `GetGeoPositions` per such log. An answer that did not change since the last one is 9 bytes;
 - gets for the segments and indexes that polls of the shadow topics read.
 
 Only the last item grows with what consumers read. The others stand, whether or not anyone reads
@@ -1630,7 +1675,7 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 | `geo_peer_manifest_listed_seconds`      | Per `origin`: Unix time of the last listing that succeeded, on shard 0.                                                                                                        |
 | `geo_shadow_partitions_behind`          | Per `origin`: shadow partitions whose committed manifest is behind the listed one.                                                                                             |
 | `geo_shadow_manifest_lag_seconds`       | Per `origin`: the longest time one of them has been behind.                                                                                                                    |
-| `geo_peer_position_requests_total`      | Per `origin` and `request`, `list` or `get`: requests for the peer's consumer group positions.                                                                                 |
+| `geo_peer_position_requests_total`      | Per `origin` and `request`, `list` or `get` in the bucket, or `link` for one node over the link: requests for the peer's consumer group positions.                             |
 | `geo_peer_position_failures_total`      | The same requests that failed.                                                                                                                                                 |
 | `geo_peer_positions_adopted_total`      | Per `origin`: positions of the peer that the partitions here proposed to take.                                                                                                 |
 | `geo_positions_stored_total`            | Objects of consumer group positions that the node stored in its bucket.                                                                                                        |
@@ -1755,7 +1800,7 @@ Alert on these first:
 | `[tiered_storage.jobs] fresh_uploads`            | `16`     | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
 | `[geo] positions_publish_interval`               | `1 s`    | How often a node stores the consumer group positions of the partitions it leads in its bucket, when they changed. A group that commits on read and fails over reads again at most this long, plus the poll interval of the other datacenter. A geo topic can set its own.                                                                                                                                                                 |
 | `[geo] consumer_offset_upload_interval`          | `50 ms`  | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
-| `[geo] positions_poll_interval`                  | `1 s`    | How often a node lists the positions that each peer stores, and takes those that win. A shorter interval lists the peer's bucket more often. The node lists at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                                                                                                    |
+| `[geo] positions_poll_interval`                  | `1 s`    | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |
 | `[geo] positions_resume_timeout`                 | `10 s`   | How long, after a node starts, the group polls of geo and shadow topics wait for the positions of every peer that did not retire. A peer that does not answer delays them this long. A geo topic can set its own.                                                                                                                                                                                                                         |
 | `[geo] manifest_poll_interval`                   | `5 s`    | How often shard 0 of each node lists the manifests of each peer stream for which the node leads a shadow partition. A shorter interval brings published messages to shadow topics sooner, and lists the peer's bucket more often.                                                                                                                                                                                                         |
 | `[geo] long_term_rewrite_max_interval`           | `10 s`   | The longest wait between two rewrites of a geo partition into long-term segments, which a partition with little load waits. Its shadow topics are about this plus `manifest_poll_interval` behind. A lower value publishes sooner, and leaves more and smaller segments on quiet partitions: more merges and manifest stores, still at most one a second. At least `1 s`, which rewrites every second. A geo topic can set its own.       |
@@ -1823,7 +1868,13 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   the link adopts it as an empty shadow topic in each peer. Nothing carries its messages to the
   other datacenters in this version, and
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) refuses a bucket that holds
-  one.
+  one. Its consumer positions do move, and a position ahead of the empty shadow is kept.
+- **Offset stores of `geo_link` topics do not wait for the peers.** They are answered at the
+  commit, so a datacenter that fails right after one can leave the other datacenters up to
+  `positions_publish_interval` plus their `positions_poll_interval` behind it.
+- **A whole cluster that restarts serves no positions of `geo_link` topics until its first
+  round.** Its nodes keep them in memory only and read them again from their partitions, at
+  most `positions_publish_interval` after the start.
 - **Each cluster's geo topic is created there.** Adoption creates only shadow topics. Nothing
   checks that the geo topics of the same name in two clusters have the same partition count or
   options.
