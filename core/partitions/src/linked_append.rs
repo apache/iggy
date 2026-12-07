@@ -33,7 +33,9 @@
 //! caller lets continue the log above its next offset
 //! ([`LinkedGap::Continue`]): the other cluster deleted the offsets between.
 //! The primary marks that batch, and every replica then starts a new segment
-//! at its base offset.
+//! at its base offset. Only a log held in memory does that so far. A
+//! partition with segment files refuses such a batch, so its log starts at
+//! offset zero and has no gap.
 
 use crate::{IggyPartition, Segment};
 use iggy_binary_protocol::batch::BatchHeader;
