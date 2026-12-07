@@ -17,8 +17,11 @@
  * under the License.
  */
 
+import com.github.jengelman.gradle.plugins.shadow.transformers.IncludeResourceTransformer
+
 plugins {
     id("iggy.java-library-conventions")
+    alias(libs.plugins.shadow)
 }
 
 dependencies {
@@ -124,6 +127,119 @@ tasks.register<Test>("e2eTest") {
     }
 }
 
+// The SQL connector bundle for the lib/ directory of a Flink installation, as flink-sql-connector-kafka is for Kafka:
+// the connector with the Iggy SDK and its dependencies, relocated so that they cannot clash with the jars of the job
+// or of the cluster. Flink and the logging come from the cluster.
+shadow {
+    addShadowVariantIntoJavaComponent = false
+}
+
+// Matched against group:name. spotbugs-annotations (LGPL) and jsr305 are annotations that only the compiler reads.
+val sqlBundleExcludedDependencies = listOf(
+    "org.slf4j:.*",
+    "com.github.spotbugs:spotbugs-annotations",
+    "com.google.code.findbugs:jsr305",
+)
+
+// The LICENSE and NOTICE of the bundle: the Apache License and the NOTICE of the Java tree, followed by the sections
+// in src/sql-bundle on the bundled components. The section of the Java LICENSE on the Gradle wrapper only covers the
+// sources, so it is left out.
+val sqlBundleLegalFiles = tasks.register("sqlBundleLegalFiles") {
+    val license = rootProject.file("LICENSE")
+    val notice = rootProject.file("NOTICE")
+    val bundledLicense = file("src/sql-bundle/LICENSE")
+    val bundledNotice = file("src/sql-bundle/NOTICE")
+    val target = layout.buildDirectory.dir("sql-bundle")
+    inputs.files(license, notice, bundledLicense, bundledNotice)
+    outputs.dir(target)
+    doLast {
+        val apacheLicense = license.readText().substringBefore("\n=====").trimEnd()
+        target.get().file("LICENSE").asFile.writeText(apacheLicense + "\n\n" + bundledLicense.readText())
+        target.get().file("NOTICE").asFile.writeText(notice.readText().trimEnd() + "\n\n" + bundledNotice.readText())
+    }
+}
+
+// Fails when the third-party artifacts in the bundle and the list in src/sql-bundle/LICENSE differ, so that a
+// dependency change cannot slip past the LICENSE and NOTICE of the bundle.
+val checkSqlBundleLicense = tasks.register("checkSqlBundleLicense") {
+    description = "Checks that src/sql-bundle/LICENSE lists exactly the third-party artifacts of the SQL bundle."
+    group = "verification"
+    val bundledLicense = file("src/sql-bundle/LICENSE")
+    val excluded = sqlBundleExcludedDependencies.map(::Regex)
+    val bundled = configurations.runtimeClasspath.flatMap { it.incoming.artifacts.resolvedArtifacts }.map { artifacts ->
+        artifacts.map { it.id.componentIdentifier }
+            .filterIsInstance<ModuleComponentIdentifier>()
+            .map { "${it.group}:${it.module}" }
+            .filterNot { module -> excluded.any { it.matches(module) } }
+            .toSortedSet()
+    }
+    inputs.file(bundledLicense)
+    inputs.property("bundled", bundled)
+    doLast {
+        val listed = Regex("""^- (\S+:\S+)$""", RegexOption.MULTILINE)
+            .findAll(bundledLicense.readText()).map { it.groupValues[1] }.toSortedSet()
+        val actual = bundled.get()
+        val missing = actual - listed
+        val extra = listed - actual
+        if (missing.isNotEmpty() || extra.isNotEmpty()) {
+            throw GradleException(
+                "src/sql-bundle/LICENSE does not match the SQL bundle. Bundled but not listed: $missing. " +
+                    "Listed but not bundled: $extra. Update LICENSE, NOTICE and src/sql-bundle/licenses " +
+                    "from the NOTICE and license files of the changed artifacts.",
+            )
+        }
+    }
+}
+
+tasks.check {
+    dependsOn(checkSqlBundleLicense)
+}
+
+tasks.shadowJar {
+    archiveBaseName.set("flink-sql-connector")
+    archiveClassifier.set("")
+    dependsOn(sqlBundleLegalFiles)
+    dependencies {
+        sqlBundleExcludedDependencies.forEach { exclude(dependency(it)) }
+    }
+    val shadedPrefix = "org.apache.iggy.connector.flink.shaded"
+    listOf(
+        "io.netty",
+        "tools.jackson",
+        "com.fasterxml.jackson",
+        "org.apache.hc",
+        "org.apache.commons.lang3",
+        "com.dynatrace.hash4j",
+    ).forEach { relocate(it, "$shadedPrefix.$it") }
+    // Service files of several jars must reach the merging transformer, other duplicates keep the first copy.
+    duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    mergeServiceFiles()
+    filesNotMatching("META-INF/services/**") {
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
+    exclude("module-info.class", "META-INF/versions/*/module-info.class", "META-INF/maven/**")
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/native-image/**")
+    // The LICENSE and NOTICE of the bundle take in those of the dependencies.
+    exclude(
+        "META-INF/LICENSE",
+        "META-INF/LICENSE.txt",
+        "META-INF/NOTICE",
+        "META-INF/NOTICE.txt",
+        "META-INF/DEPENDENCIES",
+    )
+    from("src/sql-bundle/licenses") {
+        into("META-INF/licenses")
+    }
+    transform<IncludeResourceTransformer> {
+        file.set(layout.buildDirectory.file("sql-bundle/LICENSE"))
+        resource.set("META-INF/LICENSE")
+    }
+    transform<IncludeResourceTransformer> {
+        file.set(layout.buildDirectory.file("sql-bundle/NOTICE"))
+        resource.set("META-INF/NOTICE")
+    }
+}
+
 publishing {
     publications {
         named<MavenPublication>("maven") {
@@ -132,6 +248,36 @@ publishing {
             pom {
                 name = "Apache Iggy - Flink Connector"
                 description = "Apache Iggy connector library supporting Apache Flink"
+            }
+        }
+
+        create<MavenPublication>("sqlConnector") {
+            artifactId = "flink-sql-connector"
+            artifact(tasks.shadowJar)
+            artifact(tasks.named("sourcesJar"))
+            artifact(tasks.named("javadocJar"))
+
+            pom {
+                name = "Apache Iggy - Flink SQL Connector"
+                description = "Apache Iggy connector for Flink SQL with its dependencies, for the lib/ directory of Flink"
+                url = "https://github.com/apache/iggy"
+                licenses {
+                    license {
+                        name = "Apache License, Version 2.0"
+                        url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+                    }
+                }
+                developers {
+                    developer {
+                        name = "Apache Iggy"
+                        email = "dev@iggy.apache.org"
+                    }
+                }
+                scm {
+                    url = "https://github.com/apache/iggy"
+                    connection = "scm:git:git://github.com/apache/iggy.git"
+                    developerConnection = "scm:git:git://github.com/apache/iggy.git"
+                }
             }
         }
     }
