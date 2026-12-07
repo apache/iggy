@@ -1720,15 +1720,16 @@ mod tests {
     use crate::host::NoopHost;
     use crate::metrics::ShardMetrics;
     use crate::partition_placement_tests::{PlacementShard, owner};
-    use crate::shards_table::PapayaShardsTable;
+    use crate::shards_table::{PapayaShardsTable, PartitionShards};
     use crate::{
         PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology,
         ShardIdentity, TaggedSender, shard_channel, shard_mesh_channels,
     };
     use consensus::{LocalPipeline, VsrConsensus, build_deny_reply_from_request_header};
     use iggy_binary_protocol::{
-        Command, ConsensusError, GenericHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
-        ReplyHeader, RoutedRequestHeader, prepare_identity_checksum_bytes,
+        Command, ConsensusError, ConsensusHeader, GenericHeader, HEADER_SIZE, HeartbeatState,
+        PrepareHeader, ReplyHeader, RoutedRequestHeader, StartViewChangeHeader,
+        prepare_identity_checksum_bytes,
     };
     use iggy_common::{IggyByteSize, IggyError, IggyTimestamp, PartitionStats, variadic};
     use message_bus::IggyMessageBus;
@@ -1989,6 +1990,63 @@ mod tests {
             matches!(reply.try_recv(), Ok(None)),
             "a staged denial without its owner must not fill an HTTP slot"
         );
+    }
+
+    #[test]
+    fn given_an_empty_routing_table_when_frames_arrive_should_distinguish_partition_zero_from_metadata()
+     {
+        for skip in [false, true] {
+            let (mut shard, _) = owner(0);
+            let (senders, inboxes, _replies) = shard_mesh_channels(4, 4, 1);
+            shard.attach_senders(senders);
+            shard.partition_shards = PartitionShards::new(4, skip);
+            let inboxes: Vec<_> = inboxes.into_iter().map(Option::unwrap).collect();
+            let partition_owner = if skip { 2 } else { 1 };
+            for (group, target, operation) in [
+                (METADATA_GROUP, 0, Operation::CreateStream),
+                (0, partition_owner, Operation::SendMessages),
+            ] {
+                let request = Message::<RoutedRequestHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut RoutedRequestHeader| {
+                        header.command = Command::Request;
+                        header.client = 1;
+                        header.session = 1;
+                        header.request = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.operation = operation;
+                        header.group = group;
+                    },
+                );
+                let control = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut StartViewChangeHeader| {
+                        header.command = Command::StartViewChange;
+                        header.view = 1;
+                        header.replica = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.group = group;
+                        header.seal();
+                    },
+                );
+                shard.dispatch(request.into_generic());
+                shard.dispatch(control.into_generic());
+                let inbox = &inboxes[target];
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::Request(_),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::StartViewChange(_),
+                        ..
+                    })
+                ));
+                assert_eq!(usize::from(shard.group_shard(group)), target);
+            }
+        }
     }
 
     #[test]

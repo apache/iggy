@@ -267,13 +267,13 @@ fn given_an_encrypted_stream_when_applying_a_geo_topic_create_should_refuse_it_a
     assert_eq!(topic.resolved.topic_type, TopicType::Geo);
     assert_eq!(
         topic.resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     assert!(topic.resolved.runtime.places_batches);
 }
 
 #[test]
-fn given_a_geo_topic_when_applying_a_patch_or_a_resize_should_refuse_it_and_keep_the_topic() {
+fn given_a_geo_topic_when_applying_a_patch_should_refuse_it_and_keep_the_topic() {
     let mut inner = StreamsInner::new();
     create_stream(&mut inner, "stream");
     assert_eq!(
@@ -311,32 +311,9 @@ fn given_a_geo_topic_when_applying_a_patch_or_a_resize_should_refuse_it_and_keep
             IggyError::OptionNotUpdatable(String::new()).as_code()
         );
     }
-    let resize = CreatePartitionsWithAssignmentsRequest {
-        request: WireCreatePartitionsRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            partitions_count: 1,
-        },
-        partitions: vec![CreatedPartitionAssignment {
-            initial_view: 0,
-            partition_id: 0,
-            consensus_group_id: 3,
-            members: Vec::new(),
-        }],
-    };
-    assert_eq!(
-        crate::stm::lifecycle::apply_with_lifecycle_completion(
-            &resize,
-            &mut inner,
-            IggyTimestamp::now()
-        )
-        .code,
-        IggyError::PartitionResizeDisabled.as_code()
-    );
     let topic = &inner.items[0].topics[0];
     assert_eq!(topic.name.as_ref(), "geo");
     assert_eq!(topic.options, before);
-    assert_eq!(topic.partitions.len(), 1);
     assert_eq!(inner.revision, revision);
 
     assert_eq!(
@@ -344,6 +321,155 @@ fn given_a_geo_topic_when_applying_a_patch_or_a_resize_should_refuse_it_and_keep
         0,
         "a normal topic takes the same patch"
     );
+}
+
+fn grow(partitions_count: u32, first_group: u64) -> CreatePartitionsWithAssignmentsRequest {
+    CreatePartitionsWithAssignmentsRequest {
+        request: WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count,
+        },
+        partitions: (0..partitions_count)
+            .map(|offset| CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id: offset,
+                consensus_group_id: first_group + u64::from(offset),
+                members: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn shrink(partitions_count: u32) -> DeletePartitionsRequest {
+    DeletePartitionsRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        partitions_count,
+    }
+}
+
+fn resize<R: StateHandler<State = StreamsInner>>(inner: &mut StreamsInner, request: &R) -> u32 {
+    crate::stm::lifecycle::apply_with_lifecycle_completion(request, inner, IggyTimestamp::now())
+        .code
+}
+
+#[test]
+fn given_a_geo_topic_when_adding_partitions_should_add_them_under_the_topics_revision() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    assert_eq!(
+        apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+        0
+    );
+    let incarnation = inner.items[0].topics[0].partitions[0].created_revision;
+    let before = inner.revision;
+
+    assert_eq!(resize(&mut inner, &grow(3, 10)), 0);
+
+    let topic = &inner.items[0].topics[0];
+    let ids: Vec<usize> = topic
+        .partitions
+        .iter()
+        .map(|partition| partition.id)
+        .collect();
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+    assert!(
+        topic
+            .partitions
+            .iter()
+            .all(|partition| partition.created_revision == incarnation),
+        "every partition of a geo topic keeps the topic's revision"
+    );
+    assert!(
+        inner.revision > before,
+        "the growth still moves the revision"
+    );
+    let changes: Vec<PartitionChange> = inner
+        .partition_changes_since(before)
+        .unwrap()
+        .copied()
+        .collect();
+    assert_eq!(changes.len(), 3);
+    assert!(changes.iter().all(|change| {
+        change.created_revision == incarnation
+            && change.kind == PartitionChangeKind::Created
+            && change.skips_object_deletes
+    }));
+}
+
+#[test]
+fn given_a_geo_topic_when_deleting_partitions_should_refuse_it_and_keep_them() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    assert_eq!(
+        apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+        0
+    );
+    assert_eq!(resize(&mut inner, &grow(1, 10)), 0);
+    let revision = inner.revision;
+
+    assert_eq!(
+        resize(&mut inner, &shrink(1)),
+        IggyError::PartitionResizeDisabled.as_code()
+    );
+    assert_eq!(inner.items[0].topics[0].partitions.len(), 2);
+    assert_eq!(inner.revision, revision);
+}
+
+#[test]
+fn given_a_normal_topic_when_adding_partitions_should_give_them_the_new_revision() {
+    let mut inner = streams_with_resize_policy(None);
+    let before = inner.revision;
+
+    assert_eq!(resize(&mut inner, &grow(1, 10)), 0);
+
+    let added = inner.items[0].topics[0].partitions.last().unwrap();
+    assert_eq!(added.created_revision, inner.revision);
+    assert!(added.created_revision > before);
+}
+
+#[test]
+fn given_a_grown_geo_topic_when_restored_from_a_snapshot_should_keep_its_partitions_and_policy() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    assert_eq!(
+        apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+        0
+    );
+    assert_eq!(resize(&mut inner, &grow(2, 10)), 0);
+    let held = |inner: &StreamsInner| -> Vec<(usize, u64, u64)> {
+        inner.items[0].topics[0]
+            .partitions
+            .iter()
+            .map(|partition| {
+                (
+                    partition.id,
+                    partition.created_revision,
+                    partition.consensus_group_id,
+                )
+            })
+            .collect()
+    };
+    let partitions = held(&inner);
+    let streams: Streams = inner.into();
+    let mut snapshot = MetadataSnapshot::new(1);
+    snapshot.streams = Some(streams.to_snapshot());
+    let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+    let mut restored = StreamsInner::inner_from_snapshot(decoded.streams.unwrap(), Arc::default());
+
+    assert_eq!(held(&restored), partitions);
+    let topic = &restored.items[0].topics[0];
+    assert_eq!(
+        topic.resolved.partition_resize_policy,
+        PartitionResizePolicy::GrowOnly
+    );
+    assert_eq!(
+        resize(&mut restored, &shrink(1)),
+        IggyError::PartitionResizeDisabled.as_code()
+    );
+    assert_eq!(resize(&mut restored, &grow(1, 20)), 0);
+    assert_eq!(restored.items[0].topics[0].partitions.len(), 4);
 }
 
 #[test]

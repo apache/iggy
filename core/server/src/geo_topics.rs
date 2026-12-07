@@ -44,7 +44,12 @@
 //!
 //! Only the caught-up metadata primary writes. A deposed primary that has
 //! not learned of the new view yet can still write for a moment, so a peer
-//! can see the tombstone of a live topic until the next sweep repairs it.
+//! can see the tombstone of a live topic until the next sweep repairs it. A
+//! write never lowers the partition count that the store holds for the same
+//! incarnation, see [`TopicObject::put_keeping_count`]: a partition added to
+//! the topic takes messages once the object counts it, and a recovery of
+//! this cluster from its store and the delete of the topic both read the
+//! count.
 //! The node reads the stores of its peers through read-only stores, see
 //! [`crate::geo_peers`], and never writes to them.
 

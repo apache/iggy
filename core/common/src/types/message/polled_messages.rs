@@ -228,6 +228,13 @@ impl PolledMessages {
         })
     }
 
+    #[cfg(feature = "reader-diagnostics")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn encoded_records_len(&self) -> Option<usize> {
+        self.records.as_ref().map(Bytes::len)
+    }
+
     /// The record of the message at `index` as the reply carried it, for a message that does
     /// not decrypt. `None` for a batch decoded from JSON, which carries no records.
     #[doc(hidden)]

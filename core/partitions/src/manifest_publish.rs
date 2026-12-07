@@ -358,9 +358,13 @@ where
 
     /// Whether this replica is the one that publishes the partition's
     /// manifest: the settled primary of a tiered partition, or of one that
-    /// places its batches.
+    /// places its batches. A geo topic's partition publishes only once this
+    /// view read a topic object that counts it, as it takes messages: the
+    /// delete of a topic deletes the manifests of the partitions its object
+    /// counts, and would leave the manifest of one added after it behind.
     fn publishes_manifest(&self) -> bool {
-        self.deletes_objects() || (self.places_batches() && self.state_machines_current())
+        (self.deletes_objects() || (self.places_batches() && self.state_machines_current()))
+            && self.takes_messages_of_its_topic()
     }
 
     /// Whether this replica is the primary of a partition that places its

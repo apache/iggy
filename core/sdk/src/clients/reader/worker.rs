@@ -880,19 +880,28 @@ impl Worker {
                 .pop_front()
                 .or_else(|| self.pending_errors.pop_first().map(|(_, refusal)| refusal))
         {
-            self.deliver(Reply {
-                epoch: self.epoch,
-                assignment: self.assignment,
-                result: Err(refusal),
-                capacity,
-            });
+            self.deliver(Err(refusal), capacity);
         }
     }
 
     /// The application takes one reply per demand and asks again for the next. Each reply
     /// holds a slot, and the channel has one place per slot, so the send never fails.
-    fn deliver(&self, reply: Reply) {
+    fn deliver(&self, result: Result<Vec<PolledMessages>, Refusal>, capacity: Arc<FetchCapacity>) {
         self.shared.demand.store(false, ORDERING);
+        let reply = Reply {
+            #[cfg(feature = "reader-diagnostics")]
+            ticket: None,
+            epoch: self.epoch,
+            assignment: self.assignment,
+            result,
+            capacity,
+        };
+        #[cfg(feature = "reader-diagnostics")]
+        let reply = if tracing::enabled!(target: "iggy::reader_queue", tracing::Level::TRACE) {
+            self.config.track_reply(reply)
+        } else {
+            reply
+        };
         let _ = self.sender.send(reply);
     }
 
@@ -1852,12 +1861,7 @@ impl Worker {
             self.shared.progress.forget_undecoded_covered(batch);
         }
         if !batches.is_empty() {
-            self.deliver(Reply {
-                epoch: self.epoch,
-                assignment: self.assignment,
-                result: Ok(batches),
-                capacity,
-            });
+            self.deliver(Ok(batches), capacity);
         }
     }
 
@@ -2156,12 +2160,7 @@ impl Worker {
             }
             self.set_position(partition, continuation_at(partition, next, context));
             polled.set_stamp(self.shared.progress.stamp(completed.generation));
-            self.deliver(Reply {
-                epoch: self.epoch,
-                assignment: self.assignment,
-                result: Ok(vec![polled]),
-                capacity: completed.capacity,
-            });
+            self.deliver(Ok(vec![polled]), completed.capacity);
         }
         match failure {
             Some((failed, error, record)) => {
@@ -2339,15 +2338,13 @@ impl Worker {
                 .get(&partition)
                 .copied()
                 .unwrap_or_default();
-            self.deliver(Reply {
-                epoch: self.epoch,
-                assignment: self.assignment,
-                result: Err(Refusal {
+            self.deliver(
+                Err(Refusal {
                     error: lost_range(partition, operation, lost),
                     generation: Some(completed.generation),
                 }),
-                capacity: completed.capacity,
-            });
+                completed.capacity,
+            );
             self.set_position(partition, continuation_at(partition, first, context));
             return Vec::new();
         }
@@ -2363,12 +2360,7 @@ impl Worker {
             }
         }
         polled.set_stamp(self.shared.progress.stamp(completed.generation));
-        self.deliver(Reply {
-            epoch: self.epoch,
-            assignment: self.assignment,
-            result: Ok(vec![polled]),
-            capacity: completed.capacity,
-        });
+        self.deliver(Ok(vec![polled]), completed.capacity);
         if let Some(error) = overflow {
             self.refuse(&[partition], error);
         }
@@ -2524,15 +2516,13 @@ impl Worker {
             );
             let error = lost_range(partition, operation, position.value..=lost_end);
             if let Some(retained) = &retained {
-                self.deliver(Reply {
-                    epoch: self.epoch,
-                    assignment: self.assignment,
-                    result: Err(Refusal {
+                self.deliver(
+                    Err(Refusal {
                         error,
                         generation: retained.batch.stamp().map(|stamp| stamp.generation),
                     }),
-                    capacity: Arc::clone(&retained.capacity),
-                });
+                    Arc::clone(&retained.capacity),
+                );
             } else {
                 self.report(error);
             }
@@ -2544,12 +2534,7 @@ impl Worker {
                 .retain(|message| message.header.offset >= position.value);
             retained.batch.count = u32::try_from(retained.batch.messages.len()).unwrap_or(u32::MAX);
             if !retained.batch.messages.is_empty() {
-                self.deliver(Reply {
-                    epoch: self.epoch,
-                    assignment: self.assignment,
-                    result: Ok(vec![retained.batch]),
-                    capacity: retained.capacity,
-                });
+                self.deliver(Ok(vec![retained.batch]), retained.capacity);
             }
         }
     }
