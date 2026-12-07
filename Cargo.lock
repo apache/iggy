@@ -5920,6 +5920,7 @@ dependencies = [
  "iggy_binary_protocol",
  "iggy_common",
  "iggy_kafka_wire",
+ "ipnet",
  "kafka-protocol",
  "libc",
  "prometheus-client",
