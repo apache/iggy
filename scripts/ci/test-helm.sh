@@ -311,7 +311,6 @@ server:
       readOnly: true
 EOF
   helm template iggy "$CHART_DIR" \
-    --set server.users.root.createSecret=false \
     -f "$HELM_RENDER_DIR/ca-bundle-values.yaml" \
     > "$HELM_RENDER_DIR/extra-volumes.yaml"
   grep -q '^      initContainers:$' "$HELM_RENDER_DIR/extra-volumes.yaml"
