@@ -19,7 +19,7 @@
 
 package org.apache.iggy.connector.flink.source;
 
-import javax.annotation.Nullable;
+import java.util.List;
 
 /**
  * A message that a split reader polled and the source reader has not emitted yet.
@@ -27,10 +27,6 @@ import javax.annotation.Nullable;
  * @param split the reader of the partition that the message came from
  * @param offset the offset of the message
  * @param timestampMillis the time the message was appended to the log, in milliseconds
- * @param value the deserialized message, or null when it could not be deserialized
+ * @param values the records deserialized from the message, empty when it could not be deserialized
  */
-record PolledRecord<T>(
-        IggyPartitionSplitReader<T> split,
-        long offset,
-        long timestampMillis,
-        @Nullable T value) {}
+record PolledRecord<T>(IggyPartitionSplitReader<T> split, long offset, long timestampMillis, List<T> values) {}

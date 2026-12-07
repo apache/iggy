@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -66,12 +67,14 @@ class IggySourceGeoReaderTest {
         assertThat(output.emitted())
                 .extracting(RecordingOutput.Emitted::splitId)
                 .containsExactly(LOCAL.splitId(), SHADOW_SPLIT.splitId(), SHADOW_SPLIT.splitId());
+        long firstMicros = FakeIggy.FIRST_TIMESTAMP_MICROS;
         assertThat(output.values())
                 .containsExactly(
-                        RecordMetadata.of("orders", "payments", 0, 0L),
-                        RecordMetadata.of(SHADOW, "payments", 0, 0L, Optional.of("dc-b")),
-                        RecordMetadata.of(SHADOW, "payments", 0, 1L, Optional.of("dc-b")));
-        long firstMillis = FakeIggy.FIRST_TIMESTAMP_MICROS / 1000;
+                        RecordMetadata.of("orders", "payments", 0, 0L, Optional.empty(), firstMicros, Map.of()),
+                        RecordMetadata.of(SHADOW, "payments", 0, 0L, Optional.of("dc-b"), firstMicros, Map.of()),
+                        RecordMetadata.of(
+                                SHADOW, "payments", 0, 1L, Optional.of("dc-b"), firstMicros + 1000, Map.of()));
+        long firstMillis = firstMicros / 1000;
         assertThat(output.emitted())
                 .extracting(RecordingOutput.Emitted::timestamp)
                 .containsExactly(firstMillis, firstMillis, firstMillis + 1);

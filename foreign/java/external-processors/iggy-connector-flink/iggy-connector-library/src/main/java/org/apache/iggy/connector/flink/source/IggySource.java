@@ -222,11 +222,11 @@ public class IggySource<T>
     }
 
     /**
-     * Creates an async Iggy TCP client based on connection configuration.
+     * Creates an async Iggy TCP client based on connection configuration, connected and logged in.
      *
      * @return configured async Iggy client
      */
-    private AsyncIggyTcpClient createAsyncIggyClient() {
+    protected AsyncIggyTcpClient createAsyncIggyClient() {
         try {
             TcpEndpoint endpoint = TcpEndpoint.parse(connectionConfig.getServerAddress());
 

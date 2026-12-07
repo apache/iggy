@@ -193,9 +193,7 @@ public class IggyPartitionSplitReader<T> {
         }
         List<T> values = new ArrayList<>(messages.size());
         for (PolledRecord<T> polled : records(messages)) {
-            if (polled.value() != null) {
-                values.add(polled.value());
-            }
+            values.addAll(polled.values());
             markEmitted(polled.offset());
         }
         return values;
@@ -243,8 +241,9 @@ public class IggyPartitionSplitReader<T> {
         List<PolledRecord<T>> records = new ArrayList<>(messages.size());
         for (Message message : messages) {
             long offset = message.header().offset().longValueExact();
-            long timestampMillis = message.header().timestamp().longValue() / MICROS_PER_MILLI;
-            records.add(new PolledRecord<>(this, offset, timestampMillis, deserialize(message, offset)));
+            long timestampMicros = message.header().timestamp().longValue();
+            records.add(new PolledRecord<>(
+                    this, offset, timestampMicros / MICROS_PER_MILLI, deserialize(message, offset, timestampMicros)));
         }
         return records;
     }
@@ -517,14 +516,22 @@ public class IggyPartitionSplitReader<T> {
                         .orElse(OptionalLong.empty()));
     }
 
-    private T deserialize(Message message, long offset) {
+    private List<T> deserialize(Message message, long offset, long timestampMicros) {
         try {
-            RecordMetadata metadata = RecordMetadata.of(
-                    split.getStreamId(), split.getTopicId(), split.getPartitionId(), offset, split.getOrigin());
-            return deserializer.deserialize(message.payload(), metadata);
+            RecordMetadata metadata = RecordMetadata.ofPolled(
+                    split.getStreamId(),
+                    split.getTopicId(),
+                    split.getPartitionId(),
+                    offset,
+                    split.getOrigin(),
+                    timestampMicros,
+                    message.userHeaders());
+            List<T> values = new ArrayList<>(1);
+            deserializer.deserialize(message.payload(), metadata, values::add);
+            return values;
         } catch (IOException e) {
             log.warn("Failed to deserialize message at offset {}: {}", offset, e.getMessage(), e);
-            return null;
+            return List.of();
         }
     }
 
