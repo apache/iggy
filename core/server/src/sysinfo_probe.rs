@@ -171,15 +171,17 @@ impl SystemStats {
                 let sample = DiskSample {
                     total: stats.total_space(),
                     free: stats.available_space(),
-                    used: stats.total_space().saturating_sub(stats.free_space()),
                 };
-                Some((sample, sample.used))
+                Some((
+                    sample,
+                    stats.total_space().saturating_sub(stats.free_space()),
+                ))
             })
         });
         // A failed sample keeps the last one: neither refusing messages nor
         // accepting them again on a disk that could not be measured.
-        if let (Some(reserve), Some(sample)) = (FREE_SPACE_RESERVE.get(), disk) {
-            observe_free_space(reserve, sample);
+        if let (Some(reserve), Some((sample, settled_bytes))) = (FREE_SPACE_RESERVE.get(), disk) {
+            observe_free_space(reserve, sample, settled_bytes);
         }
         Self {
             process_id: probe.process_id,
@@ -204,15 +206,15 @@ impl SystemStats {
             os_name: host.os_name.clone(),
             os_version: host.os_version.clone(),
             kernel_version: host.kernel_version.clone(),
-            free_disk_space: disk.map_or(0, |sample| sample.free),
-            total_disk_space: disk.map_or(0, |sample| sample.total),
+            free_disk_space: disk.map_or(0, |(sample, _)| sample.free),
+            total_disk_space: disk.map_or(0, |(sample, _)| sample.total),
         }
     }
 }
 
-fn observe_free_space(reserve: &FreeSpaceReserve, sample: DiskSample) {
+fn observe_free_space(reserve: &FreeSpaceReserve, sample: DiskSample, settled_bytes: u64) {
     let reserve_bytes = reserve.reserve_bytes();
-    let change = reserve.observe(sample);
+    let change = reserve.observe(sample, settled_bytes);
     // A reserve of 0 is installed only to share the sample with transfers.
     if reserve_bytes == 0 {
         return;

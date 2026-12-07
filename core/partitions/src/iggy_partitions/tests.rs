@@ -74,13 +74,17 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
     static USAGE: DiskUsage = DiskUsage::new();
-    USAGE.rebase(|| Some(((), USED)));
     let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
-    node.observe(DiskSample {
-        total: 2 * USED,
-        free: RESERVE + 100,
-        used: USED,
-    });
+    let (sample, settled_bytes) = USAGE
+        .rebase(|| {
+            let sample = DiskSample {
+                total: 2 * USED,
+                free: RESERVE + 100,
+            };
+            Some((sample, USED))
+        })
+        .expect("the measurement succeeds");
+    node.observe(sample, settled_bytes);
     let shard = |id| {
         IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
             .with_transfer_space(Some(Arc::clone(&node)))

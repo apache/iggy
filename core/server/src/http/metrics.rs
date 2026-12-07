@@ -554,6 +554,21 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
+    /// Measures a 102 MiB data disk as the sampler does: the sample goes with
+    /// the settled bytes of its re-base.
+    fn observe_disk(reserve: &partitions::FreeSpaceReserve, usage: &DiskUsage, free: u64) {
+        let (sample, settled_bytes) = usage
+            .rebase(|| {
+                let sample = DiskSample {
+                    total: 102 * MIB,
+                    free,
+                };
+                Some((sample, 102 * MIB - free))
+            })
+            .unwrap();
+        reserve.observe(sample, settled_bytes);
+    }
+
     #[derive(Debug)]
     struct SampledFreeSpace(Arc<partitions::FreeSpaceReserve>);
 
@@ -566,13 +581,8 @@ mod tests {
     #[test]
     fn given_a_short_data_disk_when_scraping_should_export_the_reserve_and_the_refusals() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), 100 * MIB)));
         let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
-        reserve.observe(DiskSample {
-            total: 102 * MIB,
-            free: 2 * MIB,
-            used: 100 * MIB,
-        });
+        observe_disk(&reserve, &USAGE, 2 * MIB);
         // Written since the sample, so the scrape shows it before the next one.
         drop(USAGE.charge(MIB + 1));
         assert!(!reserve.admit(0));
@@ -582,12 +592,7 @@ mod tests {
 
         let mut short = String::new();
         encode(&mut short, &registry).unwrap();
-        USAGE.rebase(|| Some(((), 98 * MIB)));
-        reserve.observe(DiskSample {
-            total: 102 * MIB,
-            free: 4 * MIB,
-            used: 98 * MIB,
-        });
+        observe_disk(&reserve, &USAGE, 4 * MIB);
         let mut recovered = String::new();
         encode(&mut recovered, &registry).unwrap();
 
@@ -621,26 +626,19 @@ mod tests {
     #[test]
     fn given_a_short_data_disk_when_it_loses_its_size_should_drop_only_the_free_bytes() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), 100 * MIB)));
         let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
         let mut registry = Registry::default();
         registry.register_collector(Box::new(SampledFreeSpace(Arc::clone(&reserve))));
         let unsampled = scrape(&registry);
-        reserve.observe(DiskSample {
-            total: 102 * MIB,
-            free: MIB - 1,
-            used: 100 * MIB,
-        });
+        observe_disk(&reserve, &USAGE, MIB - 1);
         assert!(!reserve.admit(0));
         reserve.count_refusal();
         let short = scrape(&registry);
 
-        USAGE.rebase(|| Some(((), 0)));
-        reserve.observe(DiskSample {
-            total: 0,
-            free: 0,
-            used: 0,
-        });
+        let (no_size, settled_bytes) = USAGE
+            .rebase(|| Some((DiskSample { total: 0, free: 0 }, 0)))
+            .unwrap();
+        reserve.observe(no_size, settled_bytes);
         let sizeless = scrape(&registry);
 
         assert!(reserve.admit(1));

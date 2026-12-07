@@ -36,7 +36,6 @@ const fn sized(free: u64) -> DiskSample {
     DiskSample {
         total: TOTAL_BYTES,
         free,
-        used: USED_BYTES,
     }
 }
 
@@ -47,9 +46,8 @@ const ROOMY_BYTES: u64 = 2 * RESERVE_BYTES;
 static USAGE: DiskUsage = DiskUsage::new();
 
 fn reserve_with(free_bytes: u64) -> Arc<FreeSpaceReserve> {
-    USAGE.rebase(|| Some(((), USED_BYTES)));
     let reserve = Arc::new(FreeSpaceReserve::new(RESERVE_BYTES, &USAGE));
-    reserve.observe(sized(free_bytes));
+    reserve.observe(sized(free_bytes), 0);
     reserve
 }
 
@@ -92,7 +90,7 @@ async fn given_a_short_data_disk_when_the_primary_gets_messages_should_refuse_th
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(sized(ROOMY_BYTES));
+    reserve.observe(sized(ROOMY_BYTES), 0);
     partition.on_request(send_request(&partition), None).await;
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
     assert_eq!(reserve.refused_requests(), 1);
@@ -120,13 +118,7 @@ async fn given_a_short_data_disk_when_it_loses_its_size_should_accept_messages()
         IggyError::TransientNotAccepted.as_code()
     );
 
-    // No rebase: the other tests share the estimate, and a disk with no size
-    // ignores it.
-    reserve.observe(DiskSample {
-        total: 0,
-        free: 0,
-        used: 0,
-    });
+    reserve.observe(DiskSample { total: 0, free: 0 }, 0);
     partition.on_request(send_request(&partition), None).await;
 
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
@@ -318,7 +310,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
             .is_ok()
     );
 
-    reserve.observe(sized(RESERVE_BYTES - 1));
+    reserve.observe(sized(RESERVE_BYTES - 1), 0);
     partition.drain_request_queue_into_prepares(1).await;
 
     assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
@@ -328,7 +320,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(sized(ROOMY_BYTES));
+    reserve.observe(sized(ROOMY_BYTES), 0);
     assert!(
         partition
             .consensus
