@@ -24,6 +24,12 @@
 # Untouched flags carry forward their previous master report, which stays
 # accurate because their sources did not change. workflow_dispatch forces a
 # full run (manual backfill).
+#
+# A squash merge usually commits the tree that the last Pre-merge run of the
+# pull request tested. On a push, the replay job uploads the coverage of that
+# run again for each gated flag whose bundles tested this tree
+# (scripts/ci/coverage-replay.sh). The language jobs run only for the gated
+# flags that it cannot replay.
 
 name: Coverage baseline
 
@@ -79,31 +85,164 @@ jobs:
           >> "$GITHUB_OUTPUT"
         shell: bash
 
+  replay:
+    name: Replay pull request coverage
+    needs: detect
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      # Replay is an optimization. Unless the replayed files were saved, this
+      # is empty and every gated language job runs.
+      flags: ${{ steps.save.outcome == 'success' && steps.plan.outputs.flags || '[]' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Plan replay
+        id: plan
+        if: github.event_name == 'push'
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATES: ${{ toJSON(needs.detect.outputs) }}
+        run: scripts/ci/coverage-replay.sh plan "$RUNNER_TEMP/codecov-replay" "$GATES"
+        shell: bash
+
+      - name: Save replayed coverage
+        id: save
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.flags != '' && steps.plan.outputs.flags != '[]'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: codecov-replay
+          path: ${{ runner.temp }}/codecov-replay
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  replay-upload:
+    name: Replay ${{ matrix.flag }}
+    needs: replay
+    if: needs.replay.outputs.flags != '' && needs.replay.outputs.flags != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      rust: ${{ steps.uploaded.outputs.rust }}
+      rust-bdd: ${{ steps.uploaded.outputs.rust-bdd }}
+      java: ${{ steps.uploaded.outputs.java }}
+      csharp: ${{ steps.uploaded.outputs.csharp }}
+      python: ${{ steps.uploaded.outputs.python }}
+      php: ${{ steps.uploaded.outputs.php }}
+      node: ${{ steps.uploaded.outputs.node }}
+      node-e2e: ${{ steps.uploaded.outputs.node-e2e }}
+      go: ${{ steps.uploaded.outputs.go }}
+      cpp: ${{ steps.uploaded.outputs.cpp }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flag: ${{ fromJSON(needs.replay.outputs.flags) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Download replayed coverage
+        uses: actions/download-artifact@v8
+        with:
+          name: codecov-replay
+          path: codecov-replay
+
+      - name: List coverage files
+        id: files
+        env:
+          FLAG: ${{ matrix.flag }}
+        run: |
+          mapfile -d '' -t reports < <(find "codecov-replay/$FLAG" -type f -print0 | sort -z)
+          ((${#reports[@]} > 0)) || exit 1
+          for report in "${reports[@]}"; do
+            [[ "$report" != *','* && "$report" != *$'\n'* && "$report" != *$'\r'* ]] || exit 1
+          done
+          IFS=,
+          echo "files=${reports[*]}" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Upload to Codecov
+        id: upload
+        if: env.CODECOV_TOKEN != ''
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        uses: ./.github/actions/utils/codecov-upload
+        with:
+          flag: ${{ matrix.flag }}
+          files: ${{ steps.files.outputs.files }}
+          require-upload: "true"
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Record uploaded flag
+        id: uploaded
+        if: steps.upload.outcome == 'success'
+        env:
+          FLAG: ${{ matrix.flag }}
+        run: echo "$FLAG=true" >> "$GITHUB_OUTPUT"
+
+  fallback:
+    name: Select baseline tests
+    needs: [detect, replay-upload]
+    if: ${{ !cancelled() && needs.detect.result == 'success' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      tests: ${{ steps.select.outputs.tests }}
+    steps:
+      - id: select
+        env:
+          GATES: ${{ toJSON(needs.detect.outputs) }}
+          UPLOADED: ${{ toJSON(needs.replay-upload.outputs) }}
+        run: |
+          tests=$(jq -cn --argjson gates "$GATES" --argjson uploaded "$UPLOADED" '
+            $gates + {"rust-bdd": $gates.rust, "node-e2e": $gates.node}
+            | [to_entries[] | select(.value == "true") | .key
+               | if $uploaded[.] != "true" then .
+                 elif . == "rust" then "kafka"
+                 else empty end]')
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+        shell: bash
+
   runtime:
     name: Runtime binaries
-    needs: detect
-    if: contains(toJSON(needs.detect.outputs), 'true')
+    needs: [detect, fallback]
+    if: >-
+      !cancelled() && needs.fallback.result == 'success' &&
+      contains(toJSON(needs.detect.outputs), 'true')
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
       task: runtime
+      archive-runtime: ${{ needs.fallback.outputs.tests != '[]' }}
       save-cache: true
       build-metadata: true
 
   rust-test-build:
     name: Rust test artifacts
-    needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    needs: [detect, fallback]
+    if: ${{ !cancelled() && needs.fallback.result == 'success' && needs.detect.outputs.rust == 'true' }}
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
       task: test-build
-      test-scope: workspace
+      test-scope: ${{ contains(fromJSON(needs.fallback.outputs.tests), 'kafka') && 'kafka' || 'workspace' }}
       save-cache: true
       build-metadata: true
 
   rust-coverage:
     name: Rust
-    needs: [detect, runtime, rust-test-build]
-    if: needs.detect.outputs.rust == 'true'
+    needs: [fallback, runtime, rust-test-build]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      needs.rust-test-build.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'rust')
     permissions:
       contents: read
     uses: ./.github/workflows/_rust_tests.yml
@@ -112,10 +251,30 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+  # A pull request run generates the Kafka wire fixtures only when it changes
+  # gateways/**, so the replayed rust flag can lack the fixture and
+  # real-client suites. This job runs the gateway tests with the fixtures.
+  kafka-coverage:
+    name: Kafka gateway
+    needs: [fallback, runtime, rust-test-build]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      needs.rust-test-build.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'kafka')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_rust_tests.yml
+    with:
+      partitions: "[1]"
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
   rust-bdd-coverage:
     name: Rust BDD
-    needs: [detect, runtime]
-    if: needs.detect.outputs.rust == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'rust-bdd')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -130,8 +289,10 @@ jobs:
 
   java-coverage:
     name: Java
-    needs: [detect, runtime]
-    if: needs.detect.outputs.java == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'java')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -167,18 +328,18 @@ jobs:
           log-file: ${{ steps.iggy.outputs.log_file }}
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: java
           files: foreign/java/build/reports/jacoco/aggregate/jacocoAggregated.xml
-          disable_search: true
-          flags: java
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   csharp-coverage:
     name: C#
-    needs: [detect, runtime]
-    if: needs.detect.outputs.csharp == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'csharp')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -196,8 +357,6 @@ jobs:
         with:
           install-system-dependencies: "false"
 
-      # The one CI build without LICENSE_STAGE=license-skip: it keeps the
-      # default `license-gen` stage of the Dockerfile under test.
       - name: Build Iggy server Docker image
         id: docker_build
         run: |
@@ -207,6 +366,7 @@ jobs:
             -t iggy-server:test \
             --build-arg PREBUILT_IGGY_SERVER=target/debug/iggy-server \
             --build-arg PREBUILT_IGGY_CLI=target/debug/iggy \
+            --build-arg LICENSE_STAGE=license-skip \
             .
           echo "docker_image=iggy-server:test" >> "$GITHUB_OUTPUT"
 
@@ -260,18 +420,18 @@ jobs:
 
       - name: Upload to Codecov
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: csharp
           files: foreign/csharp/reports/unit/net8.0/coverage.cobertura.xml,foreign/csharp/reports/unit/net10.0/coverage.cobertura.xml,foreign/csharp/reports/integration/net8.0/coverage.cobertura.xml,foreign/csharp/reports/integration/net10.0/coverage.cobertura.xml
-          disable_search: true
-          flags: csharp
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   python-coverage:
     name: Python
-    needs: [detect, runtime]
-    if: needs.detect.outputs.python == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'python')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -313,12 +473,12 @@ jobs:
           python-version: "3.11"
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-llvm-cov
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Install dependencies
         run: |
@@ -390,18 +550,18 @@ jobs:
         shell: bash
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: python
           files: reports/python-coverage.lcov
-          disable_search: true
-          flags: python
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   php-coverage:
     name: PHP
-    needs: [detect, runtime]
-    if: needs.detect.outputs.php == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'php')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -413,18 +573,19 @@ jobs:
           task: test
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: php
           files: reports/php-coverage.lcov
-          disable_search: true
-          flags: php
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   node-coverage:
     name: Node
-    needs: [detect, runtime]
-    if: needs.detect.outputs.node == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      (contains(fromJSON(needs.fallback.outputs.tests), 'node') ||
+       contains(fromJSON(needs.fallback.outputs.tests), 'node-e2e'))
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -478,19 +639,26 @@ jobs:
           pid-file: ${{ steps.iggy.outputs.pid_file }}
           log-file: ${{ steps.iggy.outputs.log_file }}
 
-      - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+      - name: Upload unit coverage to Codecov
+        uses: ./.github/actions/utils/codecov-upload
         with:
+          flag: node
+          files: reports/node-coverage/unit/lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: reports/node-coverage/unit/lcov.info,reports/node-coverage/e2e/lcov.info
-          disable_search: true
-          flags: node
-          fail_ci_if_error: false
+
+      - name: Upload e2e coverage to Codecov
+        uses: ./.github/actions/utils/codecov-upload
+        with:
+          flag: node-e2e
+          files: reports/node-coverage/e2e/lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   go-coverage:
     name: Go
-    needs: [detect, runtime]
-    if: needs.detect.outputs.go == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'go')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -567,18 +735,18 @@ jobs:
           log-file: ${{ steps.iggy.outputs.log_file }}
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: go
           files: reports/go-coverage.out
-          disable_search: true
-          flags: go
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   cpp-coverage:
     name: C++
-    needs: [detect, runtime]
-    if: needs.detect.outputs.cpp == 'true'
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'cpp')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -590,13 +758,11 @@ jobs:
           task: test
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: cpp
           files: reports/cpp-coverage.lcov
-          disable_search: true
-          flags: cpp
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   warm-cache-macos:
     name: Warm macOS cache

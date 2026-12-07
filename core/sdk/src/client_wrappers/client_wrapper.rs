@@ -42,19 +42,22 @@ use iggy_common::{
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
 use async_broadcast::Receiver;
 use iggy_common::{
-    BatchProducer, Checkpoint, Client, ClientInfo, ClientInfoDetails, ClusterClient,
-    ClusterMetadata, ConsumerGroup, ConsumerGroupAssignment, ConsumerGroupClient,
-    ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo, DecodeError, DiagnosticEvent,
-    IdentityInfo, MetadataChanges, MetadataChangesQuery, NamedPageQuery, NonZeroIggyDuration,
-    OptionSpec, OptionsScope, Page, PageQuery, Partition, PartitionClient, Permissions,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo, PolledMessages,
-    RawPersonalAccessToken, SegmentClient, Snapshot, SnapshotCompression, Stats, Stream,
-    StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions, SystemSnapshotType,
-    Topic, TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions, UserClient,
-    UserCreateOptions, UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
+    AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client, ClientInfo,
+    ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
+    ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
+    DecodeError, DiagnosticEvent, IdentityInfo, MetadataChanges, MetadataChangesQuery,
+    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
+    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
+    PersonalAccessTokenInfo, PolledMessages, RawPersonalAccessToken, SegmentClient, Snapshot,
+    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
+    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
+    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
+    UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::time::timeout;
 
 // `whichever` writes `impl <Trait> for ClientWrapper` for each client trait: one `match` per
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
@@ -190,7 +193,10 @@ impl ClientWrapper {
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         match self {
             Self::Iggy(client) => Box::pin(client.client.read().await.keepalive()).await,
-            Self::Http(client) => client.ping().await.map(|()| true),
+            Self::Http(client) => timeout(client.heartbeat_interval.get_duration(), client.ping())
+                .await
+                .map_err(|_| IggyError::TaskTimeout)?
+                .map(|()| true),
             Self::Tcp(client) => client.keepalive().await,
             Self::Quic(client) => client.keepalive().await,
             Self::WebSocket(client) => client.keepalive().await,

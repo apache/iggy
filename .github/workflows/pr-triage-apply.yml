@@ -88,12 +88,18 @@ name: PR Triage Apply
 #                             manual triage. A good first issue PR that passes
 #                             gets a note for maintainers if its author has
 #                             other PRs open
-# A pull_request workflow does not run while a PR has a merge conflict, so
-# a PR opened with one is never seen opening. An open, non-draft PR that has
-# never carried an S-* label is treated as just opened: it gets the issue
-# check and the prolific author check, but no welcome. A PR opened as a
-# draft is checked again when it first gets an S-* label, because nothing
-# records that its opening check ran.
+# A pull_request workflow does not run while a PR has a merge conflict, and
+# is held for approval on a fork PR by a first-time contributor, so a PR
+# opened in either state is seen opening late or never. An open, non-draft
+# PR that has never carried an S-* label is treated as just opened: it gets
+# the issue check and the prolific author check, but no welcome. A PR opened
+# as a draft is checked again when it first gets an S-* label, because
+# nothing records that its opening check ran. Neither applies to a PR that
+# github-actions[bot] closed, and a rerun of the run for the open does not
+# close such a PR either. That bot closes for the issue check and for
+# stale-prs.yml. Only Triage or higher can reopen a PR that someone else
+# closed, so a reopen after such a close is deliberate and overrides the
+# issue check.
 # Then every apply run, whatever triggered it, converges the PR's S-*
 # labels on its live state:
 #   closed or draft        -> remove both S-* labels, then stop
@@ -105,9 +111,9 @@ name: PR Triage Apply
 #                             commands (marker-guarded, best-effort)
 #   ready_for_review, converted_to_draft, closed
 #                          -> nothing beyond the convergence above
-# pull_request workflows do not run while a PR has a merge conflict, so
-# pr-triage-reconcile.yml repeats the convergence on a schedule for the
-# PRs the collector never saw.
+# pull_request workflows do not run while a PR has a merge conflict, and
+# wait for approval on a held fork PR, so pr-triage-reconcile.yml repeats
+# the convergence on a schedule for the PRs the collector has not seen.
 #
 # SECURITY:
 # - workflow_run is the trigger for events. workflow_dispatch needs write
@@ -139,7 +145,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: PR to converge, with the opening checks if it never had an S-* label
+        description: PR to converge, with the opening checks if they never ran
         required: true
 
 permissions:
@@ -184,7 +190,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
           # The collect workflow runs the PR head's own copy of itself on the
           # pull_request_review and pull_request paths, so a fork can upload
           # any payload it likes. Nothing in the artifact is trusted for
@@ -219,18 +224,22 @@ jobs:
           # path, while the issue_comment path only ever sees an artifact
           # written by the default branch's collect. Any other event is
           # rejected.
-          payload=( payload/*.json )
-          f="${payload[0]:-}"
-          if [[ -z "$f" && "$UPSTREAM_EVENT" != workflow_dispatch ]]; then
-            echo "triage payload not found under payload/" >&2
-            ls -la payload/ >&2 || true
+          # A fixed path, not a glob: the fork chooses its artifact's file
+          # names, and jq prints the file name in an error, where it can run
+          # as a workflow command.
+          f=payload/event.json
+          if [[ "$UPSTREAM_EVENT" != workflow_dispatch && ! -f "$f" ]]; then
+            echo "triage payload ${f} not found" >&2
             exit 1
           fi
 
           # A forged newline in an artifact id must never reach a step output.
+          # The id is not printed either: the runner runs workflow commands
+          # from stderr as well as stdout, and a legacy ##[command] runs from
+          # anywhere in a line.
           require_num() {
             case "$1" in
-              ''|*[!0-9]*) echo "non-numeric ${2}: '${1}'" >&2; exit 1 ;;
+              ''|*[!0-9]*) echo "non-numeric ${2}" >&2; exit 1 ;;
             esac
           }
 
@@ -276,9 +285,15 @@ jobs:
             fi
           }
 
-          # Mirrors COMMAND_RE in the Dispatch step; keep the two in sync.
+          # A looser form of COMMAND_RE in the Dispatch step, which makes the
+          # real decision: a body COMMAND_RE accepts must pass here too, or
+          # its command is dropped with no reaction. An extra pass only costs
+          # a wait for the label lock. grep reads \t in a bracket as a
+          # backslash or a t, and [[:space:]] misses Unicode spaces such as
+          # U+00A0 that \s matches, so any whitespace may lead and anything
+          # but a name character may follow.
           has_command() {
-            grep -qE '^[ \t]*/(request-review|ready|author|unpin|pin)([[:space:]]|$)' <<<"$1"
+            grep -qE '^[[:space:]]*/(request-review|ready|author|unpin|pin)([^-_[:alnum:]]|$)' <<<"$1"
           }
 
           pr=""; cid=""; rid=""; lifecycle=""
@@ -362,7 +377,9 @@ jobs:
               case "$lifecycle" in
                 opened|ready_for_review|converted_to_draft|closed) ;;
                 *)
-                  echo "pull_request action '${lifecycle}' is not handled here, skipping"
+                  # Never print the action: it is fork-controlled, and the runner
+                  # runs workflow commands from any line a step prints.
+                  echo "pull_request action is not handled here, skipping"
                   echo "skip=true" >> "$GITHUB_OUTPUT"
                   exit 0
                   ;;
@@ -911,28 +928,41 @@ jobs:
             // contributor is checked: closing a maintainer's PR on a failed
             // lookup is worse than missing one. A close made with
             // GITHUB_TOKEN never reaches the collector, so
-            // closeIfIssueCheckFails clears the S-* labels itself.
+            // closeIfIssueCheckFails clears the S-* labels itself. A PR that
+            // github-actions[bot] closed before is never closed again, see
+            // isBotClose.
             const lifecycleAction = eventName === 'pull_request'
               ? process.env.LIFECYCLE_ACTION : '';
+            // github-actions[bot] closes a PR for the issue check and for
+            // stale-prs.yml. Only Triage or higher can reopen a PR that
+            // someone else closed, so an open PR with such a close was
+            // reopened on purpose, and the reopen overrides the issue check.
+            // Keep in sync with openingChecked in pr-triage-reconcile.yml.
+            const isBotClose = (e) => e.event === 'closed'
+              && e.actor && e.actor.login === 'github-actions[bot]';
+            const listIssueEvents = () => withRetry(() => github.paginate(
+              github.rest.issues.listEvents,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                per_page: 100,
+              },
+            ), 'listEvents');
             // An open PR that never carried an S-* label was opened while
-            // conflicted, so its opening checks never ran. Checked only when
-            // no S-* label is present, which is rare.
-            const neverHadState = async () => {
-              const events = await withRetry(() => github.paginate(
-                github.rest.issues.listEvents,
-                {
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: prNumber,
-                  per_page: 100,
-                },
-              ), 'listEvents');
-              return !events.some(e => e.event === 'labeled'
-                && e.label && (e.label.name === LABEL_REVIEW || e.label.name === LABEL_AUTHOR));
+            // conflicted or held for approval, so its opening checks have
+            // not run. Checked only when no S-* label is present, which is
+            // rare. Keep in sync with openingChecked in
+            // pr-triage-reconcile.yml.
+            const openingUnchecked = async () => {
+              const events = await listIssueEvents();
+              return !events.some(e => (e.event === 'labeled'
+                  && e.label && (e.label.name === LABEL_REVIEW || e.label.name === LABEL_AUTHOR))
+                || isBotClose(e));
             };
             const missedOpening = lifecycleAction !== 'opened'
               && pr.state === 'open' && !pr.draft && !hasState
-              && await neverHadState();
+              && await openingUnchecked();
             const opening = lifecycleAction === 'opened' || missedOpening;
             if (missedOpening) {
               core.info('PR never carried an S-* label, running the opening checks');
@@ -946,7 +976,12 @@ jobs:
                 && prAuthor && !prAuthorIsBot
               ? await writeAccess(prAuthor)
               : null;
-            if (access === false && await closeIfIssueCheckFails(prAuthor, pr.body, pr.title)) {
+            // A rerun of the run for the open can come after a reopen. A
+            // missed opening never has a github-actions[bot] close, so only
+            // an `opened` run reads the events here.
+            if (access === false
+                && !(lifecycleAction === 'opened' && (await listIssueEvents()).some(isBotClose))
+                && await closeIfIssueCheckFails(prAuthor, pr.body, pr.title)) {
               return;
             }
 
@@ -1064,9 +1099,10 @@ jobs:
             const reviewWantsAuthor = reviewState === 'changes_requested';
 
             // Skip everything if there is neither a command line nor an
-            // actionable review state. The resolve job already applied the
-            // same test (has_command) before starting this job; this is the
-            // copy that decides the reaction, and the two must stay in sync.
+            // actionable review state. The resolve job already applied a
+            // looser form of this test (has_command) before starting this
+            // job; this is the copy that decides, and has_command must
+            // accept every body this accepts.
             // Leading whitespace is tolerated so that "  /ready" matches
             // the same way the line-by-line dispatch (which trims) does.
             // The trailing `(?:\s|$)` rejects suffixed prose like
@@ -1079,16 +1115,26 @@ jobs:
             }
 
             // A review is applied once, by the run its own submission
-            // started. Skip it when its author or a committer has given a
-            // later command on this PR, so a rerun or a replay cannot undo
-            // that reversal.
+            // started. A rerun, a replay, or a held run that a maintainer
+            // approves later must not undo a command given after the review,
+            // so each effect of the review is skipped once a later command
+            // reverses it: /ready, /author or a "Request changes" review
+            // reverses its state change, and /pin or /unpin its pin.
+            // /request-review only adds reviewers, and nothing reverses it.
+            // A later command counts only if the gate below admits its
+            // author, because a denied command changed nothing. A late run
+            // then leaves the labels an on-time run leaves. /ready, /pin and
+            // /unpin admit a committer or the PR author, and /author or a
+            // "Request changes" review admits a review flipper. As for
+            // isCommitter, the association can hide a committer, so write
+            // access is looked up where it changes the answer.
+            let stateSuperseded = false;
+            let pinSuperseded = false;
             if (eventName === 'pull_request_review') {
               const submitted = Date.parse(trigger.submitted_at);
-              const reviewer = (trigger.user && trigger.user.login) || '';
-              const counts = (item, at) => Date.parse(at) > submitted
-                && (COMMAND_RE.test(item.body || '') || item.state === 'CHANGES_REQUESTED')
-                && ((item.user && item.user.login) === reviewer
-                    || COMMITTER_ASSOCS.has(item.author_association));
+              const READY_RE = /^[ \t]*\/ready(?:\s|$)/m;
+              const AUTHOR_RE = /^[ \t]*\/author(?:\s|$)/m;
+              const PIN_RE = /^[ \t]*\/(unpin|pin)(?:\s|$)/m;
               const [reviews, comments] = await Promise.all([
                 withRetry(() => github.paginate(github.rest.pulls.listReviews, {
                   owner: context.repo.owner,
@@ -1104,11 +1150,51 @@ jobs:
                   per_page: 100,
                 }), 'listComments'),
               ]);
-              const later = reviews.find(r => r.id !== reviewId && counts(r, r.submitted_at))
-                || comments.find(c => counts(c, c.created_at));
-              if (later) {
-                core.info(`review ${reviewId} superseded by a later command from ${later.user.login}, skipping`);
-                return;
+              const later = [
+                ...reviews.filter(r => r.id !== reviewId && Date.parse(r.submitted_at) > submitted),
+                ...comments.filter(c => Date.parse(c.created_at) > submitted),
+              ].filter(item => item.user && item.user.login).map(item => {
+                const text = item.body || '';
+                const ready = READY_RE.test(text);
+                const author = AUTHOR_RE.test(text);
+                return {
+                  login: item.user.login,
+                  assoc: item.author_association,
+                  ready,
+                  // A command in a review body overrides its implicit /author.
+                  flip: author || (item.state === 'CHANGES_REQUESTED' && !ready),
+                  pin: PIN_RE.test(text),
+                };
+              }).filter(cmd => cmd.ready || cmd.flip || cmd.pin);
+              // The gates of the command loop and the implicit flip below.
+              const admits = (cmd, write) => {
+                const human = !/\[bot\]$/.test(cmd.login);
+                const committer = human && (COMMITTER_ASSOCS.has(cmd.assoc) || write);
+                const committerOrPrAuthor = committer || (human && cmd.login === prAuthor);
+                const flipper = committer || (human && REVIEW_AUTHOR_ASSOCS.has(cmd.assoc));
+                return {
+                  state: (cmd.ready && committerOrPrAuthor) || (cmd.flip && flipper),
+                  pin: cmd.pin && committerOrPrAuthor,
+                };
+              };
+              const lookups = new Set(later.filter(cmd => {
+                const without = admits(cmd, false);
+                const withWrite = admits(cmd, true);
+                return withWrite.state !== without.state || withWrite.pin !== without.pin;
+              }).map(cmd => cmd.login));
+              const writers = new Set();
+              for (const login of lookups) {
+                if (await hasWriteAccess(login)) writers.add(login);
+              }
+              const stateBy = later.find(cmd => admits(cmd, writers.has(cmd.login)).state);
+              const pinBy = later.find(cmd => admits(cmd, writers.has(cmd.login)).pin);
+              if (stateBy) {
+                stateSuperseded = true;
+                core.info(`review ${reviewId}: state change superseded by a later command from ${stateBy.login}`);
+              }
+              if (pinBy) {
+                pinSuperseded = true;
+                core.info(`review ${reviewId}: pin superseded by a later command from ${pinBy.login}`);
               }
             }
 
@@ -1192,7 +1278,9 @@ jobs:
               }
               if (!sawReady && /^\/ready(?:\s|$)/.test(line)) {
                 sawReady = true;
-                if (!(isCommitter || isPrAuthor)) {
+                if (stateSuperseded) {
+                  core.info('/ready: skipped, superseded by a later state command');
+                } else if (!(isCommitter || isPrAuthor)) {
                   core.info(`/ready: ignored, ${commentAuthor} lacks permission`);
                   denied = true;
                 } else {
@@ -1208,7 +1296,9 @@ jobs:
                 // contributor (>=1 merged commit) can flip any PR to the
                 // author queue. Same gate as the implicit /author from a
                 // changes_requested review.
-                if (!isReviewFlipper) {
+                if (stateSuperseded) {
+                  core.info('/author: skipped, superseded by a later state command');
+                } else if (!isReviewFlipper) {
                   core.info(`/author: ignored, ${commentAuthor} not a committer or returning contributor`);
                   denied = true;
                 } else {
@@ -1223,7 +1313,9 @@ jobs:
               // visible as a label, so it does not need the wider /author gate.
               if (!sawPin && /^\/pin(?:\s|$)/.test(line)) {
                 sawPin = true;
-                if (!(isCommitter || isPrAuthor)) {
+                if (pinSuperseded) {
+                  core.info('/pin: skipped, superseded by a later /pin or /unpin');
+                } else if (!(isCommitter || isPrAuthor)) {
                   core.info(`/pin: ignored, ${commentAuthor} lacks permission`);
                   denied = true;
                 } else if (await setPinned(true)) {
@@ -1236,7 +1328,9 @@ jobs:
               }
               if (!sawUnpin && /^\/unpin(?:\s|$)/.test(line)) {
                 sawUnpin = true;
-                if (!(isCommitter || isPrAuthor)) {
+                if (pinSuperseded) {
+                  core.info('/unpin: skipped, superseded by a later /pin or /unpin');
+                } else if (!(isCommitter || isPrAuthor)) {
                   core.info(`/unpin: ignored, ${commentAuthor} lacks permission`);
                   denied = true;
                 } else {
@@ -1285,7 +1379,9 @@ jobs:
             // command: any prior contributor, not just committers (see
             // REVIEW_AUTHOR_ASSOCS).
             if (reviewWantsAuthor && !sawReady && !sawAuthor) {
-              if (!isReviewFlipper) {
+              if (stateSuperseded) {
+                core.info('review changes_requested: skipped, superseded by a later state command');
+              } else if (!isReviewFlipper) {
                 core.info(`review changes_requested: ignored, ` +
                           `${commentAuthor} (${commentAssoc}) not permitted`);
               } else {

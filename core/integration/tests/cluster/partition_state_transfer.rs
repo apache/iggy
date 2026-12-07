@@ -442,8 +442,8 @@ async fn given_transfer_peer_dies_when_stalled_should_leave_dead_peer_and_recove
     let abandons_before_kill = harness.node(2).stdout_occurrences(ABANDON_MARKER);
     let rearms_before_kill = harness.node(2).stdout_occurrences(REARM_ON_VIEW_MARKER);
     harness
-        .stop_node(0)
-        .expect("stop the serving peer (node 0)");
+        .kill_node(0)
+        .expect("kill the serving peer during the transfer");
 
     // The pull was in flight against a peer that is gone, so node 2 must leave
     // the dead session by one of the two routes off it, whichever fires first.

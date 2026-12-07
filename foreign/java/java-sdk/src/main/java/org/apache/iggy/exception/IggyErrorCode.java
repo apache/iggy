@@ -134,6 +134,8 @@ public enum IggyErrorCode {
     CANNOT_CREATE_SEGMENT_LOG_FILE(4003),
 
     // Message errors
+    /** The read found damaged data, which a retry does not change. */
+    CANNOT_READ_MESSAGE(4011),
     TOO_BIG_MESSAGE_PAYLOAD(4022),
     TOO_MANY_MESSAGES(4023),
     /** Obsolete: nothing raises it, because an empty payload is valid. */
@@ -171,6 +173,17 @@ public enum IggyErrorCode {
     OPERATION_NOT_RETAINED(14008),
     PARTITION_LANE_BLOCKED(14009),
     FETCH_PROGRESS_UNCERTAIN(14010),
+
+    // Cluster membership errors
+    CLUSTER_REVISION_CHANGED(15000),
+    CLUSTER_REQUEST_MISMATCH(15001),
+    CLUSTER_OPERATION_ACTIVE(15002),
+    CLUSTER_OPERATION_NOT_FOUND(15003),
+    CLUSTER_NODE_CONFLICT(15004),
+    CLUSTER_HISTORY_FULL(15005),
+    CLUSTER_JOIN_REQUIRES_AUTH(15006),
+    CLUSTER_ADMISSION_REFUSED(15007),
+    CLUSTER_INVALID_ADMISSION_EXPIRY(15008),
 
     // Unknown error code
     UNKNOWN(-1);

@@ -22,7 +22,7 @@ note: previous works on node.js http client has been moved to [iggy-node-http-cl
 npm i --save apache-iggy@edge
 ```
 
-This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.2 accepts that protocol and requires fresh storage with marker `IGGY-TIERED-SEGMENT-CHAIN-2`. For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
+This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.3 accepts that protocol. Its current build uses storage marker `IGGY-REVISION-CHECKSUMS-1` and keeps data directories marked `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
 
 ## basic usage
 
@@ -88,7 +88,9 @@ owns a shared session, a monotonic request counter and one multiplexed link per
 replica. Healthy links survive primary changes. Each link dials the address
 that its node advertises in the cluster roster. With a one-node roster, the
 link dials the configured endpoint instead. A single node behind a port
-mapping or a port-forward thus stays reachable. The legacy `poolSize` option
+mapping or a port-forward thus stays reachable. `client.getConnectionInfo()`
+returns the transport and the address of the metadata primary once the roster
+names it, and the configured endpoint before that. The legacy `poolSize` option
 accepts only one logical client. It does not limit replica links or concurrency.
 The public `Client._pool` property has been removed. Applications should use the
 client methods directly. The client owns its replica connections.
@@ -117,15 +119,25 @@ Explicit relogin logs out the previous session first.
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
 after the server refuses those credentials, it does not sign in by itself, and
-a call fails with status 40 until the caller signs in again. A sign-in or
-logout of the caller ends each earlier call that has to wait for a new session:
+a call fails with status 40 until the caller signs in again. A sign-in, logout
+or disconnect of the caller ends each earlier call that has to wait for a new session:
 with status 40 if it sent nothing, or with `OperationUncertainError` if its
 outcome is unknown. A Next poll that commits nothing, which has no operation ID, ends with status 57 instead, and an auto-commit poll ends with `FetchProgressUncertainError` (see below). A typed send, a group poll and a whole-list read can send more than one
-command. If the caller signs in or logs out before the next command of such a
+command. If the caller signs in, logs out or disconnects before the next command of such a
 call, the call fails with status 40. Only a call that waits for the client's own sign-in goes on
 under the new session. If the server refuses that sign-in, the call fails with
 status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
+
+`client.disconnect()` closes every link and ends the session, and keeps the
+client, as `disconnect` of the Rust SDK does. A sign-in that still runs fails
+with status 40. No later session can replay a write, so a write with an unknown
+outcome leaves the client: `resolveOperation` fails, and its lane is free. A
+committing read with an unknown outcome blocks its partition until
+`abandonOperation`. The next call signs in again as the last sign-in of the
+caller, unless the disconnect ended that sign-in. `client.connect()` dials the
+configured endpoint at once and does not sign in. The next sign-in uses that
+link. `destroy()` ends the client instead.
 
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
@@ -281,7 +293,9 @@ try {
   same way. So neither blocks a later metadata write of the client. When the
   join of `open()` has an unknown outcome, `open()` releases it in the client
   and fails with it, so a later `open()` can join. A join that landed anyway
-  keeps its member in the group until the session ends.
+  keeps its member in the group until the session ends. A group that does not
+  exist fails `open()` with 5003 (`ConsumerGroupNameNotFound`), as in the Rust
+  SDK.
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
   and the reader retries by itself. Error 87 stops a partition until `seek`
@@ -435,7 +449,8 @@ await consumer.shutdown();
 
 - `client.consumerGroup` creates the group when it is missing and joins it.
   When that create has an unknown outcome, the call releases it in the client
-  and fails with it. `client.consumer` reads the given `partitions` under the
+  and fails with it. With `createGroup: false` it only joins, and a missing
+  group fails with 5003 (`ConsumerGroupNameNotFound`). `client.consumer` reads the given `partitions` under the
   consumer `name`.
 - Under `CommitAfter.Processing` a message counts once the iterator is read
   again or its handler returns. A handler that throws ends `consume` with its
@@ -524,7 +539,7 @@ deadline. After uncertainty, only committed-result proof can release the lane.
 
 An auto-commit poll (100/106) or a committing fetch (109) with an unknown outcome throws `FetchProgressUncertainError` (local code 14010) and retains progress blocks for every affected partition history. Its `operationId` is a client-lifetime recovery key, not a server replay receipt. A lost reply, a transport failure after the send, a disconnect or a logout while the call waits leave the outcome unknown.
 
-So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 1009, 1010, 2010, 2011, 3007, 3024, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 3007, 3024 and 5009 for a fetch section.
+So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 96, 1009, 1010, 2010, 2011, 3007, 3024, 4011, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 96, 3007, 3024, 4011 and 5009 for a fetch section.
 
 Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` carrying that ID, the blocked partition and `errorCode` 14009. Stateless reads, `GetOffset` inspection and sends remain available. Reconnect, sign-in and late replies do not clear these blocks.
 

@@ -808,7 +808,7 @@ mod review_4092_tests {
     const ENOSPC: i32 = 28;
 
     /// `tick_partitions` turns a partition's `fatal()` into a server shutdown
-    /// (`shard/src/lib.rs:7378-7382`). A refused offset write leaves prior bytes
+    /// (`shard/src/ticks.rs`). A refused offset write leaves prior bytes
     /// intact and nothing undefined, so it should fence the partition at worst,
     /// the way `mark_materialization_missing` and `partitions.tombstone` already
     /// do for an unserviceable namespace.

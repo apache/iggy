@@ -854,6 +854,15 @@ impl MessageBag {
     /// of that group. `None` for client requests and metadata-only frames.
     #[must_use]
     pub fn partition_source_replica(&self) -> Option<u8> {
+        let (_, group) = self.routing();
+        self.sender_member().filter(|_| group != METADATA_GROUP)
+    }
+
+    /// The member index of its group that a consensus frame names as its
+    /// sender. `None` for client requests, batches, repaired prepares and the
+    /// frames that name a node id.
+    #[must_use]
+    pub fn sender_member(&self) -> Option<u8> {
         let generic = match self {
             Self::Prepare(message) => message.as_generic(),
             Self::PrepareOk(message) => message.as_generic(),
@@ -882,8 +891,7 @@ impl MessageBag {
             | Self::PrimaryRebalance(_)
             | Self::SegmentDelete(_) => return None,
         };
-        let (_, group) = self.routing();
-        (group != METADATA_GROUP).then(|| generic.header().replica)
+        Some(generic.header().replica)
     }
 
     /// Discard the classification and hand back the underlying frame.
@@ -1397,6 +1405,52 @@ mod tests {
         let bag = dispatch(Command::Prepare, HEADER_SIZE as u32).expect("dispatch Prepare");
         assert!(!MessageBag::routes_to_metadata(bag.command()));
         assert_ne!(bag.routing().1, METADATA_GROUP);
+    }
+
+    #[test]
+    fn given_frames_of_each_plane_when_reading_their_sender_should_name_the_member_only_for_partition_groups()
+     {
+        let metadata = prepare_ok_of(METADATA_GROUP, 2);
+        let partition = prepare_ok_of(17, 1);
+        let rebalance = MessageBag::PrimaryRebalance(primary_rebalance_frame(
+            PrimaryRebalanceKind::MetadataProbe,
+        ));
+
+        assert_eq!(
+            (
+                metadata.sender_member(),
+                metadata.partition_source_replica()
+            ),
+            (Some(2), None)
+        );
+        assert_eq!(
+            (
+                partition.sender_member(),
+                partition.partition_source_replica()
+            ),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (
+                rebalance.sender_member(),
+                rebalance.partition_source_replica()
+            ),
+            (None, None),
+            "a rebalance frame names a node id"
+        );
+    }
+
+    fn prepare_ok_of(group: u64, member: u8) -> MessageBag {
+        MessageBag::PrepareOk(
+            Message::<PrepareOkHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut PrepareOkHeader| {
+                    header.command = Command::PrepareOk;
+                    header.size = HEADER_SIZE as u32;
+                    header.group = group;
+                    header.replica = member;
+                },
+            ),
+        )
     }
 
     fn primary_rebalance_frame(kind: PrimaryRebalanceKind) -> Message<PrimaryRebalanceHeader> {

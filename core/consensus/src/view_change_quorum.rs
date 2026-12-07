@@ -214,19 +214,44 @@ pub struct StoredDvc {
     /// The sender's log may lack ops it acknowledged before a restart. See
     /// `DoViewChangeHeader::flags` and `merge_view_change`.
     pub untrusted_log: bool,
+    /// The sender built this vote from its own journal, so a vote with nothing
+    /// in it reports a journal that holds nothing. Unset on the log-less vote
+    /// of a replica barred from electing. See `DoViewChangeHeader::flags`.
+    pub log_scanned: bool,
 }
 
 impl StoredDvc {
     /// Whether this is the log-less vote a recovering replica barred from
-    /// electing casts. See `VsrAction::is_empty_vote`.
+    /// electing casts. See [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {
-        self.untrusted_log
-            && self.log_view == 0
-            && self.op == 0
-            && self.commit == 0
-            && self.suffix.is_empty()
+        is_empty_vote(
+            self.untrusted_log,
+            self.log_scanned,
+            self.log_view,
+            self.op,
+            self.commit,
+            self.suffix.is_empty(),
+        )
     }
+}
+
+/// Whether a `DoViewChange` with these fields is an empty vote.
+///
+/// A recovering replica barred from electing casts it. It vouches for no
+/// history, so a partition awaiting a state transfer may still send it. A vote
+/// built from a journal that holds nothing has the same numbers but sets
+/// `log_scanned`.
+#[must_use]
+pub const fn is_empty_vote(
+    untrusted_log: bool,
+    log_scanned: bool,
+    log_view: u32,
+    op: u64,
+    commit: u64,
+    suffix_empty: bool,
+) -> bool {
+    untrusted_log && !log_scanned && log_view == 0 && op == 0 && commit == 0 && suffix_empty
 }
 
 /// Array type for storing DVC messages from all replicas.
