@@ -23,9 +23,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The shed releases bodies until the charge above the floor is this part
-/// under what the budget allows. With no gap, a shard at its budget sheds a
-/// few bytes on every tick.
+/// under what the budget allows, or `SHED_SLACK_BYTES_MAX` under it if that is
+/// less. With no gap, a shard at its budget sheds a few bytes on every tick.
 pub const LOW_WATERMARK_DIVISOR: usize = 8;
+
+/// Caps the gap under the budget. The shed holds the shard thread while it
+/// frees the bodies, so an eighth of a large budget stalls every partition of
+/// the shard for milliseconds.
+const SHED_SLACK_BYTES_MAX: usize = 1024 * 1024;
 
 /// Byte budget for the journal memory of the partitions on one shard.
 ///
@@ -248,7 +253,8 @@ impl RepairRingBudget {
     /// [`Self::excess`] measured against the low watermark.
     pub(crate) fn excess_over_low_watermark(&self) -> Option<usize> {
         let sheddable_max = self.sheddable_max();
-        self.excess_over(sheddable_max - sheddable_max / LOW_WATERMARK_DIVISOR)
+        let slack = (sheddable_max / LOW_WATERMARK_DIVISOR).min(SHED_SLACK_BYTES_MAX);
+        self.excess_over(sheddable_max - slack)
     }
 
     /// `Some(over)` when the floor rose past the budget, or fell back under
@@ -781,6 +787,21 @@ mod tests {
         charge.update(ring(BUDGET + FLOOR), BUDGET + 1, true);
         assert_eq!(budget.excess(), Some(FLOOR - 1));
         assert_eq!(budget.excess_over_low_watermark(), Some(FLOOR - 1));
+    }
+
+    /// The work of one shed must not grow with the budget.
+    #[test]
+    fn given_a_large_budget_when_past_it_should_take_a_bounded_slack_below_it() {
+        const BUDGET: usize = 512 * 1024 * 1024;
+        let budget = Rc::new(RepairRingBudget::new(BUDGET));
+        let charge = RingCharge::new(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+
+        charge.update(ring(BUDGET + 1), 0, true);
+
+        assert_eq!(
+            budget.excess_over_low_watermark(),
+            Some(SHED_SLACK_BYTES_MAX + 1)
+        );
     }
 
     /// The floor reports once when it passes the budget, and once when it is
