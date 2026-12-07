@@ -57,6 +57,7 @@ const (
 	GetOffsetCode             Code = 120
 	StoreOffsetCode           Code = 121
 	DeleteConsumerOffsetCode  Code = 122
+	GetGeoPositionsCode       Code = 125
 	GetStreamCode             Code = 200
 	GetStreamsCode            Code = 201
 	CreateStreamCode          Code = 202

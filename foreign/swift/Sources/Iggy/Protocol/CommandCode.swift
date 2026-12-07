@@ -60,6 +60,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case storeConsumerOffset = 121
     case deleteConsumerOffset = 122
     // 123 and 124 are retired and must never be reused.
+    case getGeoPositions = 125
     case getStream = 200
     case getStreams = 201
     case createStream = 202
@@ -124,6 +125,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getConsumerOffset: "consumer_offset.get"
         case .storeConsumerOffset: "consumer_offset.store"
         case .deleteConsumerOffset: "consumer_offset.delete"
+        case .getGeoPositions: "consumer_offset.geo_positions"
         case .getStream: "stream.get"
         case .getStreams: "stream.list"
         case .createStream: "stream.create"
