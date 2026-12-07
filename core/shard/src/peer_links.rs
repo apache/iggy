@@ -592,27 +592,37 @@ impl PeerLinks {
         identity: &ClusterIdentityResponse,
     ) -> Result<VerifiedLink, LinkUnusable> {
         let expected = peer.status.get().cluster_uid;
-        match IdentityVerdict::of(&peer.origin, expected, identity) {
+        let cluster_uid = self.admit_identity(peer, expected, identity)?;
+        peer.checked.set(Some((session, cluster_uid)));
+        self.transition(peer, LinkState::Connected, &identity.name);
+        Ok(VerifiedLink {
+            link,
+            session,
+            cluster_uid,
+        })
+    }
+
+    /// The cluster that `identity` proves the link to `peer` reached, judged
+    /// against `expected`, the cluster that the node's status named when
+    /// this check read it. A refusal forgets the last check and reports why.
+    fn admit_identity(
+        &self,
+        peer: &LinkedPeer,
+        expected: Option<u128>,
+        identity: &ClusterIdentityResponse,
+    ) -> Result<u128, LinkUnusable> {
+        let unusable = match IdentityVerdict::of(&peer.origin, expected, identity) {
             IdentityVerdict::Verified { cluster_uid: found } => {
                 // Another shard can record its first cluster between the
                 // read of `expected` and this one.
                 let cluster_uid = peer.status.expect_cluster(found);
-                if cluster_uid != found {
-                    peer.checked.set(None);
-                    let unusable = LinkUnusable::WrongCluster {
-                        expected: cluster_uid,
-                        found,
-                    };
-                    self.mismatched(peer, &unusable);
-                    return Err(unusable);
+                if cluster_uid == found {
+                    return Ok(cluster_uid);
                 }
-                peer.checked.set(Some((session, cluster_uid)));
-                self.transition(peer, LinkState::Connected, &identity.name);
-                Ok(VerifiedLink {
-                    link,
-                    session,
-                    cluster_uid,
-                })
+                LinkUnusable::WrongCluster {
+                    expected: cluster_uid,
+                    found,
+                }
             }
             IdentityVerdict::NotReady => {
                 peer.checked.set(None);
@@ -621,21 +631,16 @@ impl PeerLinks {
                     LinkState::Connecting,
                     "the cluster names no geo origin or no cluster_uid yet",
                 );
-                Err(LinkUnusable::NotReady)
+                return Err(LinkUnusable::NotReady);
             }
-            IdentityVerdict::WrongOrigin { found } => {
-                peer.checked.set(None);
-                let unusable = LinkUnusable::WrongOrigin { found };
-                self.mismatched(peer, &unusable);
-                Err(unusable)
-            }
+            IdentityVerdict::WrongOrigin { found } => LinkUnusable::WrongOrigin { found },
             IdentityVerdict::WrongCluster { expected, found } => {
-                peer.checked.set(None);
-                let unusable = LinkUnusable::WrongCluster { expected, found };
-                self.mismatched(peer, &unusable);
-                Err(unusable)
+                LinkUnusable::WrongCluster { expected, found }
             }
-        }
+        };
+        peer.checked.set(None);
+        self.mismatched(peer, &unusable);
+        Err(unusable)
     }
 
     fn mismatched(&self, peer: &LinkedPeer, unusable: &LinkUnusable) {
@@ -858,6 +863,44 @@ mod tests {
         assert_eq!(status.expect_cluster(PEER_UID), PEER_UID);
         assert_eq!(status.expect_cluster(OTHER_UID), PEER_UID);
         assert_eq!(status.get().cluster_uid, Some(PEER_UID));
+    }
+
+    #[test]
+    fn given_another_shard_recorded_another_cluster_when_a_check_admits_its_own_should_refuse_and_count_it()
+     {
+        let links = PeerLinks::new(
+            vec![entry("dc-b", Some(dial()), &["127.0.0.1:8090"])],
+            ShardMetrics::for_shard(),
+        );
+        let peer = links.peer("dc-b").expect("the peer");
+        // This check read no cluster, and another shard recorded its own
+        // before this one got its answer.
+        let expected = peer.status.get().cluster_uid;
+        assert_eq!(peer.status.expect_cluster(OTHER_UID), OTHER_UID);
+
+        let refused = links.admit_identity(peer, expected, &identity("dc-b", Some(PEER_UID)));
+
+        assert!(matches!(
+            refused,
+            Err(LinkUnusable::WrongCluster {
+                expected: OTHER_UID,
+                found: PEER_UID
+            })
+        ));
+        assert_eq!(peer.status.get().cluster_uid, Some(OTHER_UID));
+        assert_eq!(peer.status.get().state, LinkState::WrongCluster);
+        assert!(peer.checked.get().is_none());
+        let metrics = links.metrics.as_ref().expect("metrics");
+        assert_eq!(metrics.geo_link_identity_mismatches_value("dc-b"), 1);
+        assert_eq!(metrics.geo_link_state_value("dc-b"), Some("wrong_cluster"));
+
+        let admitted = links.admit_identity(
+            peer,
+            peer.status.get().cluster_uid,
+            &identity("dc-b", Some(OTHER_UID)),
+        );
+        assert_eq!(admitted.ok(), Some(OTHER_UID));
+        assert_eq!(metrics.geo_link_identity_mismatches_value("dc-b"), 1);
     }
 
     #[test]

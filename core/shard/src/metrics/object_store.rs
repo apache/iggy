@@ -282,6 +282,18 @@ impl ShardMetrics {
             .inc();
     }
 
+    /// The count of checks in which the link to the geo peer `origin`
+    /// reached another cluster.
+    #[cfg(test)]
+    #[must_use]
+    pub fn geo_link_identity_mismatches_value(&self, origin: &str) -> u64 {
+        self.geo_link_identity_mismatches_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .get()
+    }
+
     /// Set the count of shadow topics of the geo peer `origin` that nothing
     /// pulls for want of link settings.
     pub fn set_geo_shadow_topics_unlinked(&self, origin: &str, unlinked: usize) {
