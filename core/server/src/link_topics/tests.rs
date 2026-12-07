@@ -340,3 +340,30 @@ fn given_a_read_that_fails_when_listed_should_fail_the_whole_listing() {
         Err(LinkError::Unreachable)
     ));
 }
+
+#[test]
+fn given_a_topic_that_added_partitions_when_listing_again_should_count_them_under_its_incarnation()
+{
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(3, "payments", &geo(GeoMode::GeoLink)), 41)],
+    );
+    let mut incarnations = Incarnations::default();
+    let first = run(&peer, &[], &mut incarnations).unwrap();
+    assert_eq!(first.topics[0].partition_count, 2);
+    let reads = peer.topic_reads.get();
+
+    peer.streams[0].topics[0].partitions_count = 4;
+    let grown = run(&peer, &[key(1, 3, 41)], &mut incarnations).unwrap();
+
+    assert_eq!(grown.topics.len(), 1);
+    assert_eq!(grown.topics[0].key, key(1, 3, 41));
+    assert_eq!(grown.topics[0].partition_count, 4);
+    assert!(grown.gone.is_empty() && grown.unlisted.is_empty());
+    assert_eq!(
+        peer.topic_reads.get(),
+        reads,
+        "a growth keeps the creation time, so the incarnation is not read again"
+    );
+}

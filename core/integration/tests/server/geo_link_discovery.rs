@@ -34,6 +34,8 @@ use super::http_client::HttpClient;
 const STREAM: &str = "orders";
 const TOPIC: &str = "payments";
 const PARTITIONS: u32 = 2;
+/// The partition count a `geo_link` topic grows to.
+const GROWN: u32 = 4;
 /// How long a cluster may take to adopt a topic of its peer over the link:
 /// the identity check, a listing every 5 s, then a pass of the planner every
 /// 5 s.
@@ -254,6 +256,68 @@ async fn given_a_peer_without_link_settings_when_it_has_a_geo_link_topic_should_
     }
 }
 
+#[tokio::test]
+async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_link_only_peer_lists_it_should_add_the_partitions_and_keep_them_after_a_restart()
+ {
+    let mut pair = started(GeoClusterPair::builder().link_only()).await;
+    let topic_id = create_topic(pair.a()).await;
+    wait_for_shadow(pair.b(), topic_id).await;
+
+    let client = pair.a().root_client().await.expect("a client");
+    let topic = Identifier::numeric(topic_id).unwrap();
+    client
+        .create_partitions(&named(STREAM), &topic, GROWN - PARTITIONS)
+        .await
+        .expect("the origin adds partitions without its bucket");
+    let origin = client
+        .get_topic(&named(STREAM), &topic)
+        .await
+        .expect("read the topic")
+        .expect("the topic exists");
+    assert_eq!(origin.partitions_count, GROWN);
+    assert_eq!(
+        client
+            .delete_partitions(&named(STREAM), &topic, 1)
+            .await
+            .expect_err("a geo_link topic never deletes a partition")
+            .as_code(),
+        IggyError::PartitionResizeDisabled.as_code()
+    );
+
+    wait_for_shadow_partitions(pair.b(), topic_id, GROWN).await;
+
+    let b = pair.cluster_mut(GeoSide::B);
+    b.stop().await.expect("stop");
+    b.start().await.expect("start again");
+
+    let shadow = shadow_topic(pair.b(), topic_id).await.expect("the shadow");
+    assert_eq!(shadow.partitions_count, GROWN);
+    wait_for_link_state(pair.b(), "connected").await;
+    sleep(QUIET_WAIT).await;
+    let shadow = shadow_topic(pair.b(), topic_id).await.expect("the shadow");
+    assert_eq!(shadow.partitions_count, GROWN);
+}
+
+#[tokio::test]
+async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_peer_reads_only_its_bucket_should_add_the_partitions()
+ {
+    let pair = started(GeoClusterPair::builder()).await;
+    let topic_id = create_topic(pair.a()).await;
+    wait_for_shadow(pair.b(), topic_id).await;
+
+    let client = pair.a().root_client().await.expect("a client");
+    client
+        .create_partitions(
+            &named(STREAM),
+            &Identifier::numeric(topic_id).unwrap(),
+            GROWN - PARTITIONS,
+        )
+        .await
+        .expect("add partitions");
+
+    wait_for_shadow_partitions(pair.b(), topic_id, GROWN).await;
+}
+
 /// Builds and starts a pair whose clusters create `geo_link` topics.
 async fn started(builder: GeoClusterPairBuilder) -> GeoClusterPair {
     let mut pair = builder
@@ -297,6 +361,27 @@ async fn wait_for_shadow(cluster: &GeoCluster, topic_id: u32) -> Topic {
         assert!(
             Instant::now() < deadline,
             "{} never adopted topic {topic_id} of {}",
+            cluster.origin(),
+            cluster.peer_origin()
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Waits until the shadow topic of `topic_id` in `cluster` holds
+/// `partitions` partitions.
+async fn wait_for_shadow_partitions(cluster: &GeoCluster, topic_id: u32, partitions: u32) {
+    let deadline = Instant::now() + ADOPT_TIMEOUT;
+    loop {
+        let held = shadow_topic(cluster, topic_id)
+            .await
+            .map(|shadow| shadow.partitions_count);
+        if held == Some(partitions) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} holds {held:?} partitions of topic {topic_id} of {}",
             cluster.origin(),
             cluster.peer_origin()
         );

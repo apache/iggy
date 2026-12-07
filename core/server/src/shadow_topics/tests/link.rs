@@ -363,3 +363,122 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
     assert!(view.objects.contains_key(&recreated_key()));
     assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
 }
+
+/// The peer's `geo_link` topic with `partition_count` partitions.
+fn linked_count(partition_count: u32) -> TopicObject {
+    TopicObject {
+        partition_count,
+        ..linked(key())
+    }
+}
+
+/// The growth of the shadow topic in `stream_id` to `partition_count`
+/// partitions that a plan proposes, from the two it was adopted with.
+fn growth_to(stream_id: u32, partition_count: u32) -> ShadowTopicRequest {
+    growth(target(stream_id), partition_count, 2)
+}
+
+#[test]
+fn given_a_link_only_peer_that_grows_its_topic_when_planning_should_add_the_partitions_once() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let links = link_view([linked_count(4)], &[], false);
+    let views = Views {
+        stores: &NO_VIEWS,
+        links: &links,
+    };
+
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    apply_plan(&mut inner, views);
+
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+    let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT];
+    assert!(
+        topic
+            .partitions
+            .iter()
+            .all(|partition| partition.created_revision == topic.partitions[0].created_revision)
+    );
+    assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW), None);
+}
+
+#[test]
+fn given_a_listing_with_fewer_partitions_when_planning_should_report_it_and_keep_them() {
+    let (inner, stream_id) = adopted_over_the_link();
+
+    let plan = plan(
+        &inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &link_view([linked_count(1)], &[], false),
+        },
+        NOW,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    );
+
+    assert_eq!(plan.proposal, None);
+    assert_eq!(
+        plan.reports,
+        vec![Report::Shrunk {
+            origin: PEER.to_owned(),
+            key: key(),
+            published: 1,
+            held: 2,
+        }]
+    );
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+}
+
+#[test]
+fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_one_once() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let stores = store_view_beside_a_link([linked_count(4)]);
+    let links = link_view([linked_count(4)], &[], true);
+    // A peer without link settings grows the shadow through its store
+    // alone, with the operation that the link plans.
+    let store_only = view([linked_count(4)]);
+
+    assert_eq!(
+        proposal(&inner, &store_only, &NO_VIEWS, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    assert_eq!(
+        proposal(&inner, &stores, &link_view([linked(key())], &[], true), NOW),
+        None,
+        "the store of a peer with a link does not grow a linked shadow topic"
+    );
+    apply_plan(
+        &mut inner,
+        Views {
+            stores: &stores,
+            links: &links,
+        },
+    );
+
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+    assert_eq!(proposal(&inner, &stores, &links, NOW), None);
+    assert_eq!(proposal(&inner, &store_only, &NO_VIEWS, NOW), None);
+}
+
+#[test]
+fn given_a_detached_linked_shadow_when_its_listing_grows_should_add_no_partition() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    detach(&mut inner, stream_id, NOW);
+    let links = link_view([linked_count(4)], &[], false);
+
+    let proposal = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert!(
+        !matches!(proposal, Some(ShadowTopicRequest::AddPartitions { .. })),
+        "{proposal:?}"
+    );
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+}
