@@ -333,7 +333,7 @@ mod tests {
         let prefix = format!("iggyt_{}_isolated_", std::process::id());
         let binding = AtomicBool::new(true);
 
-        let seen = thread::scope(|scope| {
+        let (all_bound, seen) = thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 let mut seen = BTreeSet::new();
                 while binding.load(Ordering::Acquire) {
@@ -357,15 +357,19 @@ mod tests {
                     })
                 })
                 .collect();
+            // A failed bind must not skip the stop of the reader, or the scope
+            // waits for it forever.
+            let mut all_bound = true;
             for binder in binders {
-                binder.join().unwrap();
+                all_bound &= binder.join().is_ok();
             }
             binding.store(false, Ordering::Release);
-            reader.join().unwrap()
+            (all_bound, reader.join())
         });
 
         remove_prefix_files(&prefix).unwrap();
-        assert_eq!(seen, BTreeSet::from([before]));
+        assert!(all_bound, "a bind failed, its panic is above");
+        assert_eq!(seen.unwrap(), BTreeSet::from([before]));
     }
 
     #[test]
