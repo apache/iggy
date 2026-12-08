@@ -201,7 +201,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .is_none_or(|header| self.pipeline_holds_entry(header.op, header.prepare_checksum))
     }
 
-    fn queued_prepare_ok(message: &Message<GenericHeader>) -> Option<&PrepareOkHeader> {
+    pub(super) fn queued_prepare_ok(message: &Message<GenericHeader>) -> Option<&PrepareOkHeader> {
         if message.header().command != Command::PrepareOk {
             return None;
         }

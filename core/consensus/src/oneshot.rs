@@ -404,4 +404,15 @@ mod tests {
             other => panic!("expected Ready(Ok(123)), got {other:?}"),
         }
     }
+
+    #[test]
+    fn given_a_channel_when_formatted_should_name_each_end_and_the_cancellation() {
+        let (tx, rx) = channel::<u64>();
+        assert_eq!(format!("{tx:?}"), "Sender { .. }");
+        assert_eq!(format!("{rx:?}"), "Receiver { .. }");
+        assert_eq!(
+            Canceled.to_string(),
+            "oneshot sender dropped without sending"
+        );
+    }
 }

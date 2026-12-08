@@ -598,6 +598,65 @@ mod tests {
     }
 
     #[test]
+    fn given_an_op_with_a_result_enum_when_the_code_is_undeclared_should_not_be_recognized() {
+        const UNDECLARED_CODE: u32 = u32::MAX;
+        for operation in [
+            Operation::CreateStream,
+            Operation::UpdateStreamResolved,
+            Operation::DeleteStream,
+            Operation::CreateTopic,
+            Operation::CreateTopicWithAssignments,
+            Operation::UpdateTopicResolved,
+            Operation::UpdateResource,
+            Operation::DeleteTopic,
+            Operation::CreatePartitions,
+            Operation::CreatePartitionsWithAssignments,
+            Operation::DeletePartitions,
+            Operation::TruncatePartition,
+            Operation::ShadowTopic,
+            Operation::CreateUser,
+            Operation::UpdateUserResolved,
+            Operation::DeleteUser,
+            Operation::ChangePassword,
+            Operation::UpdatePermissions,
+            Operation::CreatePersonalAccessToken,
+            Operation::DeletePersonalAccessToken,
+            Operation::CreateConsumerGroup,
+            Operation::DeleteConsumerGroup,
+            Operation::JoinConsumerGroup,
+            Operation::LeaveConsumerGroup,
+            Operation::ManageCluster,
+            Operation::ManageClusterResolved,
+            Operation::BindClusterNode,
+        ] {
+            assert!(
+                result_code_recognized(operation, 0),
+                "{operation:?} must accept Ok"
+            );
+            assert!(
+                !result_code_recognized(operation, UNDECLARED_CODE),
+                "{operation:?} must reject a code that its result enum does not declare"
+            );
+        }
+    }
+
+    #[test]
+    fn given_update_resource_when_one_scope_declares_the_code_should_be_recognized() {
+        // Each code is declared by exactly one of the three scopes, so every
+        // scope must be consulted.
+        for code in [
+            u32::from(UpdateStreamResult::InvalidStreamName),
+            u32::from(UpdateTopicResult::TopicNotFound),
+            u32::from(UpdateUserResult::UserNotFound),
+        ] {
+            assert!(
+                result_code_recognized(Operation::UpdateResource, code),
+                "UpdateResource must accept code {code}"
+            );
+        }
+    }
+
+    #[test]
     fn given_an_op_without_a_lifecycle_gate_when_lifecycle_busy_should_not_be_recognized() {
         for operation in [
             Operation::CreateUser,

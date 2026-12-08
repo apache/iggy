@@ -16,6 +16,12 @@
 // under the License.
 
 use super::*;
+use crate::change_log::AppliedChange;
+use crate::stm::cluster::tests::bound_cluster;
+use crate::stm::consumer_group::tests::{complete_pending_revocations, join};
+use iggy_binary_protocol::primitives::metadata_changes::{
+    WireMetadataChange, WirePartitionHandedOverBody,
+};
 
 fn numeric_id(id: usize) -> WireIdentifier {
     WireIdentifier::numeric(u32::try_from(id).unwrap())
@@ -1051,6 +1057,777 @@ fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_sam
         assert_eq!(again, bytes, "capture of step {step}");
         assert_ne!(again, encoded, "the catalog changed after step {step}");
     }
+}
+
+const ROUTED_CLIENT: u128 = 7;
+const JOINING_CLIENT: u128 = 9;
+const ROUTED_GROUP: u32 = 0;
+
+/// Stream "orders" sits in slab 1 behind "alpha" and holds "audit" (one
+/// partition on every node) and "events" (three partitions on nodes 1 and
+/// 2), so a lookup that returns 0 or 1 or a count of 1 is wrong.
+fn routed_catalog() -> StreamsInner {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "alpha");
+    create_stream(&mut inner, "orders");
+    create_counted_topic(&mut inner, 1, "audit", 1, 1);
+    let mut request = make_topic_request(1, 3, "events");
+    request.options = TopicCreateOptions {
+        replication_factor: Some(2),
+        ..TopicCreateOptions::default()
+    }
+    .to_wire()
+    .unwrap();
+    commit_counted(
+        &mut inner,
+        &CreateTopicWithAssignmentsRequest {
+            request,
+            derived_options: WireOptions::empty(),
+            partitions: (0..3)
+                .map(|partition_id| CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id,
+                    consensus_group_id: u64::from(partition_id) + 2,
+                    members: vec![1, 2],
+                })
+                .collect(),
+        },
+    );
+    inner
+}
+
+#[test]
+fn given_a_catalog_when_resolving_a_topic_should_return_its_slabs_partitions_and_route() {
+    let mut inner = routed_catalog();
+    let incarnation = committed_partition(&inner, 1, 1, 2).created_revision;
+    let tiered = &mut inner.items.make_mut(1, WITHOUT_OP).unwrap().topics[1].resolved;
+    tiered.tiered_storage = true;
+    tiered.local_retention_age = IggyExpiry::from(7_000_000u64);
+    tiered.local_retention_size = MaxTopicSize::from(9_000_000u64);
+    let streams = Streams::from(inner);
+    let orders = WireIdentifier::String(WireName::new("orders").unwrap());
+    let events = WireIdentifier::String(WireName::new("events").unwrap());
+    let missing = WireIdentifier::String(WireName::new("missing").unwrap());
+
+    assert_eq!(streams.resolve_topic_ids(&orders, &events), Some((1, 1)));
+    assert_eq!(streams.resolve_topic_ids(&orders, &missing), None);
+    assert_eq!(streams.topic_partitions_count(&orders, &events), Some(3));
+    assert_eq!(streams.topic_partitions_count(&orders, &missing), None);
+    assert_eq!(
+        streams.topic_partition_ids(&orders, &events),
+        Some(vec![0, 1, 2])
+    );
+    assert_eq!(streams.topic_partition_ids(&missing, &events), None);
+    assert_eq!(
+        streams.partition_route(IggyNamespace::new(1, 1, 2)),
+        Some((incarnation, 3))
+    );
+    assert_eq!(streams.partition_route(IggyNamespace::new(1, 1, 3)), None);
+    assert_eq!(
+        streams.topic_local_retention(1, 1),
+        Some((
+            IggyExpiry::from(7_000_000u64),
+            MaxTopicSize::from(9_000_000u64)
+        ))
+    );
+    assert_eq!(
+        streams.topic_local_retention(1, 0),
+        None,
+        "a topic that is not tiered keeps everything locally"
+    );
+}
+
+#[test]
+fn given_a_view_when_picking_the_primary_should_rotate_over_the_members_or_every_node() {
+    let members = ReplicaSet::new(&[1, 2]).unwrap();
+    assert_eq!(primary_of(Some(members), 3, 5), Some(2));
+    assert_eq!(primary_of(None, 7, 3), Some(1));
+    assert_eq!(primary_of(None, 7, 1), Some(0));
+    assert_eq!(primary_of(None, 7, 0), None, "no nodes, no primary");
+}
+
+#[test]
+fn given_a_shadow_stream_when_its_origin_retires_should_report_it_retired() {
+    let mut inner = routed_catalog();
+    inner.items.make_mut(1, WITHOUT_OP).unwrap().shadow = Some(ShadowStream {
+        origin: "eu".to_owned(),
+        cluster_uid: 3,
+        stream_id: 7,
+    });
+    let orders = WireIdentifier::numeric(1);
+    assert!(!Streams::from(inner.clone()).is_retired_shadow_stream(&orders));
+
+    inner.retired_origins.insert(
+        "eu".to_owned(),
+        RetiredOrigin {
+            cluster_uids: vec![3],
+            retired_at: 17,
+        },
+    );
+    let streams = Streams::from(inner);
+    assert!(streams.is_retired_shadow_stream(&orders));
+    assert!(
+        !streams.is_retired_shadow_stream(&WireIdentifier::numeric(0)),
+        "a local stream serves no origin"
+    );
+}
+
+#[test]
+fn given_a_partition_handed_to_a_new_member_when_resolving_consumer_metadata_should_stop_polls_but_keep_offset_commits()
+ {
+    let mut inner = routed_catalog();
+    create_counted_group(&mut inner, 1, 1, "billing");
+    join(&mut inner, 1, 1, ROUTED_GROUP, ROUTED_CLIENT);
+    complete_pending_revocations(&mut inner);
+    assert!(!Streams::from(inner.clone()).has_pending_revocations());
+    join(&mut inner, 1, 1, ROUTED_GROUP, JOINING_CLIENT);
+    let handovers: Vec<_> = inner.pending_revocations.values().copied().collect();
+    let [handover] = handovers[..] else {
+        panic!("three partitions over two members move one: {handovers:?}");
+    };
+    let handed = handover.partition_id as usize;
+    let kept = (0..3).find(|&id| id != handed).unwrap();
+    let group_id = u64::from(ROUTED_GROUP);
+    let owner = inner.items[1].topics[1].consumer_groups[&group_id].assignments[&kept]
+        .owner
+        .unwrap();
+    let incarnation = committed_partition(&inner, 1, 1, kept).created_revision;
+    let streams = Streams::from(inner);
+    assert!(streams.has_pending_revocations());
+
+    let handed = IggyNamespace::new(1, 1, handed);
+    assert_eq!(
+        streams.poll_metadata(handed, Some(group_id), ROUTED_CLIENT),
+        None,
+        "the source stops polling what it hands over"
+    );
+    let draining = streams
+        .consumer_offset_metadata(handed, Some(group_id), ROUTED_CLIENT)
+        .expect("the source commits offsets while it drains");
+    assert!(draining.is_valid_for_offset(&streams, handed));
+    assert!(!draining.is_valid(&streams, handed));
+
+    let kept = IggyNamespace::new(1, 1, kept);
+    let metadata = streams
+        .poll_metadata(kept, Some(group_id), ROUTED_CLIENT)
+        .expect("the source keeps polling what it keeps");
+    assert_eq!(metadata.client_id(), ROUTED_CLIENT);
+    assert!(metadata.is_valid(&streams, kept));
+    assert!(metadata.matches_partition(Some(incarnation)));
+    assert!(!metadata.matches_partition(Some(incarnation + 1)));
+    assert!(!metadata.matches_partition(None));
+    let recreated = PollMetadata {
+        created_revision: incarnation + 1,
+        ..metadata
+    };
+    assert!(!recreated.is_valid(&streams, kept));
+    assert!(!recreated.is_valid_for_offset(&streams, kept));
+
+    assert!(metadata.is_installed_owner(group_id, owner));
+    let unregistered = PollMetadata {
+        client_id: 0,
+        ..metadata
+    };
+    for (poller, refused, reason) in [
+        (
+            metadata,
+            ConsumerGroupOwner {
+                client_id: JOINING_CLIENT,
+                ..owner
+            },
+            "another client",
+        ),
+        (
+            metadata,
+            ConsumerGroupOwner {
+                generation: owner.generation + 1,
+                ..owner
+            },
+            "a later generation",
+        ),
+        (
+            unregistered,
+            ConsumerGroupOwner {
+                client_id: 0,
+                session: 0,
+                ..owner
+            },
+            "an unassigned slot",
+        ),
+    ] {
+        assert!(!poller.is_installed_owner(group_id, refused), "{reason}");
+    }
+}
+
+#[test]
+fn given_a_member_when_a_register_carries_no_session_should_keep_its_session() {
+    let mut inner = routed_catalog();
+    create_counted_group(&mut inner, 1, 1, "billing");
+    join(&mut inner, 1, 1, ROUTED_GROUP, ROUTED_CLIENT);
+    let streams = Streams::from(inner);
+    let sessions = || {
+        streams.read(|inner| {
+            inner.items[1].topics[1].consumer_groups[&u64::from(ROUTED_GROUP)]
+                .members
+                .iter()
+                .map(|(_, member)| member.session)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let changes =
+        streams.refresh_consumer_group_session(ROUTED_CLIENT, 0, 10, IggyTimestamp::from(1), None);
+    assert_eq!(changes, [] as [AppliedChange; 0]);
+    assert_eq!(sessions(), [Some(1)]);
+
+    streams.refresh_consumer_group_session(ROUTED_CLIENT, 2, 11, IggyTimestamp::from(2), None);
+    assert_eq!(sessions(), [Some(2)]);
+}
+
+#[test]
+fn given_partition_reports_when_recording_should_take_counters_only_of_committed_partitions_stored_elsewhere()
+ {
+    let inner = routed_catalog();
+    let incarnation = committed_partition(&inner, 1, 1, 0).created_revision;
+    let audit_incarnation = committed_partition(&inner, 1, 0, 0).created_revision;
+    let streams = Streams::from(inner);
+    let report = |namespace: IggyNamespace, created_revision| PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision,
+        view: 0,
+        commit: 0,
+        current_offset: 41,
+        messages_count: 42,
+        size_bytes: 43,
+        segments_count: 2,
+        in_sync_nodes: 0,
+    };
+    let remote = report(IggyNamespace::new(1, 1, 0), incarnation);
+    let uncommitted = report(IggyNamespace::new(1, 1, 1), incarnation + 1);
+    let stored = report(IggyNamespace::new(1, 0, 0), audit_incarnation);
+
+    streams.record_partition_statuses(&[remote, uncommitted, stored], 0, 3, Instant::now());
+
+    let registry = streams.read(|inner| Arc::clone(&inner.stats_registry));
+    let counters = registry
+        .partition_get(1, 1, 0)
+        .expect("a partition stored elsewhere takes its primary's counters");
+    assert_eq!(
+        (
+            counters.size_bytes_inconsistent(),
+            counters.messages_count_inconsistent(),
+            counters.current_offset()
+        ),
+        (43, 42, 41)
+    );
+    assert!(
+        registry.partition_get(1, 1, 1).is_none(),
+        "a report of an incarnation not committed"
+    );
+    assert!(
+        registry.partition_get(1, 0, 0).is_none(),
+        "a partition this node stores keeps its own counters"
+    );
+
+    assert_eq!(streams.partition_status_count(), 3);
+    assert_eq!(streams.partition_status_last_change(), 3);
+    assert_eq!(
+        streams.partition_status_changes(0, 8),
+        (vec![remote, stored], 3),
+        "a report of an incarnation not committed is not passed on"
+    );
+    streams.mark_partition_statuses_changed(&[stored.namespace]);
+    assert_eq!(streams.partition_status_last_change(), 4);
+    assert_eq!(streams.partition_status_changes(3, 8), (vec![stored], 4));
+}
+
+const ROUTED_NODES: u8 = 3;
+
+fn add_events_partition(inner: &mut StreamsInner, initial_view: u32, consensus_group_id: u64) {
+    commit_counted(
+        inner,
+        &CreatePartitionsWithAssignmentsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(1),
+                partitions_count: 1,
+            },
+            partitions: vec![CreatedPartitionAssignment {
+                initial_view,
+                partition_id: 0,
+                consensus_group_id,
+                members: vec![1, 2],
+            }],
+        },
+    );
+}
+
+fn delete_events_partitions(partitions_count: u32) -> DeletePartitionsRequest {
+    DeletePartitionsRequest {
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(1),
+        partitions_count,
+    }
+}
+
+#[test]
+fn given_retirement_debts_when_listing_them_for_a_node_should_name_only_current_incarnations_it_stores()
+ {
+    let mut inner = routed_catalog();
+    let debt = |inner: &StreamsInner, topic_id, partition_id| RetirementDebt {
+        namespace: IggyNamespace::new(1, topic_id, partition_id).inner(),
+        created_revision: committed_partition(inner, 1, topic_id, partition_id).created_revision,
+    };
+    let audit = debt(&inner, 0, 0);
+    let events = debt(&inner, 1, 0);
+    let replaced = debt(&inner, 1, 2);
+    commit_counted(
+        &mut inner,
+        &RecordRetirementDebtRequest {
+            debts: vec![audit, events, replaced],
+        },
+    );
+    let debt_op = inner.apply_context.metadata_op;
+    commit_counted(&mut inner, &delete_events_partitions(1));
+    add_events_partition(&mut inner, 0, 5);
+    assert_ne!(debt(&inner, 1, 2), replaced);
+    let streams = Streams::from(inner);
+    let owed = |debt: RetirementDebt| {
+        (
+            IggyNamespace::from_raw(debt.namespace),
+            debt.created_revision,
+            debt_op,
+        )
+    };
+
+    assert_eq!(
+        streams.retirement_debts_stored_by(0, ROUTED_NODES),
+        (vec![owed(audit)], debt_op),
+        "node 0 stores no partition of events"
+    );
+    assert_eq!(
+        streams.retirement_debts_stored_by(1, ROUTED_NODES),
+        (vec![owed(audit), owed(events)], debt_op),
+        "a stored partition without a debt owes nothing"
+    );
+    assert_eq!(
+        streams.retirement_debts_since(0, 0, ROUTED_NODES),
+        Some((vec![owed(audit)], debt_op)),
+        "node 0 stores no partition of events"
+    );
+    assert_eq!(
+        streams.retirement_debts_since(0, 1, ROUTED_NODES),
+        Some((vec![owed(audit), owed(events)], debt_op)),
+        "the recreated partition does not inherit the debt of the deleted one"
+    );
+    assert_eq!(
+        streams.retirement_debts_since(debt_op, 1, ROUTED_NODES),
+        Some((vec![], debt_op))
+    );
+}
+
+#[test]
+fn given_a_partition_when_reading_its_route_inputs_should_return_members_created_view_and_reported_view()
+ {
+    let mut inner = routed_catalog();
+    add_events_partition(&mut inner, 4, 5);
+    let added = IggyNamespace::new(1, 1, 3);
+    let unreported = IggyNamespace::new(1, 1, 1);
+    let incarnation = committed_partition(&inner, 1, 1, 3).created_revision;
+    let committed = committed_partition(&inner, 1, 1, 1).created_revision;
+    let streams = Streams::from(inner);
+    let report = |namespace: IggyNamespace, created_revision, view| PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision,
+        view,
+        commit: 0,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: 0,
+    };
+    streams.record_partition_statuses(
+        &[
+            report(added, incarnation, 6),
+            report(unreported, committed + 1, 7),
+        ],
+        0,
+        ROUTED_NODES,
+        Instant::now(),
+    );
+    let members = Some(ReplicaSet::new(&[1, 2]).unwrap());
+
+    assert_eq!(
+        streams.partition_route_inputs(added),
+        Some((members, 4, Some(6)))
+    );
+    assert_eq!(
+        streams.partition_route_inputs(unreported),
+        Some((members, 0, None)),
+        "a report of another incarnation"
+    );
+    assert_eq!(
+        streams.partition_route_inputs(IggyNamespace::new(1, 0, 0)),
+        Some((None, 0, None)),
+        "a partition every node stores"
+    );
+    for missing in [
+        IggyNamespace::new(1, 1, 4),
+        IggyNamespace::new(1, 2, 0),
+        IggyNamespace::new(2, 0, 0),
+    ] {
+        assert_eq!(streams.partition_route_inputs(missing), None);
+    }
+}
+
+#[test]
+fn given_member_lists_when_seeding_namespaces_should_build_dense_partitions_with_the_callers_groups()
+ {
+    let streams = Streams::default();
+    let persisted = iggy_common::Durability::Persisted;
+    streams.seed_namespace_on(IggyNamespace::new(1, 1, 1), 70, 3, persisted, &[1, 2]);
+    streams.seed_namespace_on(IggyNamespace::new(1, 1, 3), 90, 3, persisted, &[1, 2]);
+    streams.seed_namespace_on(IggyNamespace::new(0, 0, 0), 50, 3, persisted, &[]);
+    let replicated = |stream_id: usize, topic_id: usize| {
+        streams.read(|inner| {
+            let topic = &inner.items[stream_id].topics[topic_id];
+            let partitions: Vec<_> = topic
+                .partitions
+                .iter()
+                .map(|partition| {
+                    (
+                        partition.id,
+                        partition.consensus_group_id,
+                        partition.members,
+                        partition.created_view,
+                    )
+                })
+                .collect();
+            let factor =
+                TopicCreateOptions::from_resource_options(&topic.options).replication_factor;
+            (partitions, factor)
+        })
+    };
+
+    let (partitions, factor) = replicated(1, 1);
+    assert_eq!(factor, Some(2));
+    let ids: Vec<_> = partitions.iter().map(|partition| partition.0).collect();
+    assert_eq!(ids, [0, 1, 2, 3], "a sibling seed fills the gap below it");
+    assert_eq!((partitions[1].1, partitions[3].1), (70, 90));
+    let groups: BTreeSet<_> = partitions.iter().map(|partition| partition.1).collect();
+    assert_eq!(groups.len(), 4, "every partition runs its own group");
+    let members = Some(ReplicaSet::new(&[1, 2]).unwrap());
+    assert!(
+        partitions
+            .iter()
+            .all(|partition| (partition.2, partition.3) == (members, 3))
+    );
+    assert!(
+        streams.read(|inner| inner.items[1].topics[0].partitions.is_empty()),
+        "a filler topic holds no partition"
+    );
+
+    assert_eq!(replicated(0, 0), (vec![(0, 50, None, 3)], None));
+}
+
+/// A restarted node allocates new groups above this value, so it has to
+/// cover every topic, not only the newest one.
+#[test]
+fn given_partitions_in_several_topics_when_finding_the_highest_consensus_group_should_take_the_maximum()
+ {
+    assert_eq!(Streams::default().highest_partition_consensus_group_id(), 0);
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "alpha");
+    create_counted_topic(&mut inner, 0, "late", 7, 2);
+    create_counted_topic(&mut inner, 0, "early", 2, 3);
+    assert_eq!(
+        Streams::from(inner).highest_partition_consensus_group_id(),
+        8
+    );
+}
+
+/// Admission refuses a zero count, but a replayed legacy entry still
+/// applies, and every replica has to treat it as the same no-op.
+#[test]
+fn given_a_replayed_zero_count_delete_when_applying_should_change_nothing() {
+    let mut inner = routed_catalog();
+    let revisions = |inner: &StreamsInner| (inner.revision, inner.namespace_revision);
+    let partition_ids = |inner: &StreamsInner| {
+        inner.items[1].topics[1]
+            .partitions
+            .iter()
+            .map(|partition| partition.id)
+            .collect::<Vec<_>>()
+    };
+    let before = revisions(&inner);
+
+    let reply = StateHandler::apply(
+        &delete_events_partitions(0),
+        &mut inner,
+        IggyTimestamp::now(),
+    );
+    assert_eq!((reply.code, reply.changes.len()), (0, 0));
+    assert_eq!(revisions(&inner), before);
+    assert_eq!(partition_ids(&inner), [0, 1, 2]);
+
+    commit_counted(&mut inner, &delete_events_partitions(1));
+    assert_ne!(revisions(&inner), before);
+    assert_eq!(partition_ids(&inner), [0, 1]);
+}
+
+#[test]
+fn given_invalid_partition_members_when_restoring_a_snapshot_should_refuse() {
+    const INVALID_MEMBERS: &str = "partition member list is empty, oversized or repeats a node";
+    let valid = Streams::from(routed_catalog()).to_snapshot();
+    let decode = |section: StreamsSnapshot| {
+        let mut snapshot = MetadataSnapshot::new(1);
+        snapshot.streams = Some(section);
+        MetadataSnapshot::decode(&snapshot.encode().unwrap())
+    };
+    assert!(Streams::from_snapshot(valid.clone()).is_ok());
+    assert!(decode(valid.clone()).is_ok());
+
+    let past_limit = u8::try_from(consensus::REPLICAS_MAX).unwrap();
+    for (members, rule) in [
+        (vec![1, 1], "a repeated node"),
+        (vec![1, past_limit], "a node id past the replica limit"),
+    ] {
+        let mut section = valid.clone();
+        section.items[1].1.topics[1].1.partitions[0].members = members;
+        assert!(
+            matches!(
+                Streams::from_snapshot(section.clone()),
+                Err(SnapshotError::InvalidState(INVALID_MEMBERS))
+            ),
+            "{rule}"
+        );
+        assert!(
+            matches!(
+                decode(section),
+                Err(SnapshotError::InvalidState(INVALID_MEMBERS))
+            ),
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn given_bound_admissions_when_reading_the_cluster_should_return_the_membership_and_its_bound_nodes()
+ {
+    let mut inner = StreamsInner::new();
+    inner.cluster = bound_cluster();
+    let streams = Streams::from(inner);
+
+    assert_eq!(streams.cluster_state(), bound_cluster());
+    let bound: Vec<_> = streams
+        .bound_nodes()
+        .iter()
+        .map(|admission| (admission.operation_id, admission.slot.get()))
+        .collect();
+    assert_eq!(bound, [(12, 3), (10, 5)]);
+}
+
+#[test]
+fn given_a_shadow_partition_when_its_origin_retires_should_give_its_incarnation_retention_and_partition_count()
+ {
+    const RETENTION: ShadowRetention = ShadowRetention {
+        message_expiry: 3_600_000_000,
+        max_topic_size: 500_000,
+    };
+    let retiring = |origin: &str| {
+        let mut inner = populated_catalog();
+        let stream = inner.items.make_mut(0, WITHOUT_OP).unwrap();
+        stream.shadow = Some(ShadowStream {
+            origin: "eu".to_owned(),
+            cluster_uid: 9,
+            stream_id: 7,
+        });
+        let topic = &mut stream.topics[0];
+        topic.shadow = Some(ShadowTopic {
+            created_revision: 3,
+            deleted_at: None,
+            retention: RETENTION,
+            geo_mode: GeoMode::Geo,
+        });
+        topic.partitions[0].created_revision = 22;
+        topic.partitions[1].created_revision = 23;
+        inner.retired_origins.insert(
+            origin.to_owned(),
+            RetiredOrigin {
+                cluster_uids: vec![9],
+                retired_at: 17,
+            },
+        );
+        Streams::from(inner)
+    };
+    let logs = |stream_id, partition_id| IggyNamespace::new(stream_id, 0, partition_id);
+
+    let retired = retiring("eu");
+    assert_eq!(
+        retired.retired_shadow_retention(logs(0, 1)),
+        Some((23, RETENTION, 2))
+    );
+    assert_eq!(retired.retired_shadow_retention(logs(0, 2)), None);
+    assert_eq!(retired.retired_shadow_retention(logs(1, 0)), None);
+    assert_eq!(
+        retiring("ap").retired_shadow_retention(logs(0, 1)),
+        None,
+        "the origin of the stream still serves it"
+    );
+}
+
+#[test]
+fn given_a_completion_with_a_trailing_byte_or_no_partition_op_when_decoding_should_refuse_it() {
+    let completion = |partition_op| CompleteConsumerGroupRevocationRequest {
+        stream_id: WireIdentifier::numeric(3),
+        topic_id: WireIdentifier::numeric(4),
+        partition_id: 6,
+        installation: InstallConsumerGroupOwnerRequest {
+            incarnation: 7,
+            group_id: 8,
+            owner: ConsumerGroupOwner {
+                client_id: 9,
+                session: 10,
+                generation: 11,
+            },
+            metadata_op: 12,
+        },
+        partition_op,
+    };
+    let decoded =
+        CompleteConsumerGroupRevocationRequest::decode_from(&completion(13).to_bytes()).unwrap();
+    assert_eq!(
+        (decoded.stream_id, decoded.topic_id, decoded.partition_id),
+        (WireIdentifier::numeric(3), WireIdentifier::numeric(4), 6)
+    );
+    assert_eq!(
+        (decoded.installation, decoded.partition_op),
+        (completion(13).installation, 13)
+    );
+
+    let mut trailing = completion(13).to_bytes().to_vec();
+    trailing.push(0);
+    for (body, rule) in [
+        (trailing, "a trailing byte"),
+        (completion(0).to_bytes().to_vec(), "partition op 0"),
+    ] {
+        assert!(
+            matches!(
+                CompleteConsumerGroupRevocationRequest::decode_from(&body),
+                Err(iggy_binary_protocol::WireError::Validation(_))
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// Clients 7 and 9 join "events" of `routed_catalog` in slots 0 and 1,
+/// both in session 1, and leave the three handovers undone.
+fn two_member_group() -> StreamsInner {
+    let mut inner = routed_catalog();
+    create_counted_group(&mut inner, 1, 1, "billing");
+    join(&mut inner, 1, 1, ROUTED_GROUP, ROUTED_CLIENT);
+    join(&mut inner, 1, 1, ROUTED_GROUP, JOINING_CLIENT);
+    inner
+}
+
+fn handed_over(
+    inner: &StreamsInner,
+    partition_id: u32,
+    member_id: Option<u32>,
+    actor_user_id: Option<u32>,
+) -> AppliedChange {
+    AppliedChange::new(
+        &WireMetadataChange::ConsumerGroupPartitionHandedOver(WirePartitionHandedOverBody {
+            topic: inner.topic_key(1, 1).unwrap(),
+            group_id: ROUTED_GROUP,
+            partition_id,
+            member_id,
+        }),
+        actor_user_id,
+    )
+}
+
+#[test]
+fn given_two_members_in_one_session_when_completing_handovers_should_install_and_name_each_new_owner()
+ {
+    let mut inner = two_member_group();
+    let transitions: Vec<_> = inner.pending_revocations.values().copied().collect();
+    let mut records = Vec::new();
+    for transition in transitions {
+        inner.apply_context.metadata_op += 1;
+        let reply = StateHandler::apply(
+            &CompleteConsumerGroupRevocationRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(1),
+                partition_id: transition.partition_id,
+                installation: transition.installation,
+                partition_op: 1,
+            },
+            &mut inner,
+            IggyTimestamp::now(),
+        );
+        records.extend(reply.changes);
+    }
+
+    // The members share their session, so only the client id tells them apart.
+    assert_eq!(
+        records,
+        [
+            handed_over(&inner, 0, Some(0), None),
+            handed_over(&inner, 1, Some(0), None),
+            handed_over(&inner, 2, Some(1), None),
+        ]
+    );
+    let group = &inner.items[1].topics[1].consumer_groups[&u64::from(ROUTED_GROUP)];
+    assert_eq!(group.generation, 5, "two joins and three completions");
+    let owned: Vec<_> = group
+        .members
+        .iter()
+        .map(|(_, member)| (member.client_id, member.partitions.clone()))
+        .collect();
+    assert_eq!(
+        owned,
+        [(ROUTED_CLIENT, vec![0, 1]), (JOINING_CLIENT, vec![2])]
+    );
+}
+
+/// In its new session the client owns nothing, so the member that kept a
+/// partition takes the one above the fair share of one each.
+#[test]
+fn given_an_owner_in_a_new_session_when_refreshing_should_report_its_partitions_and_hand_them_over()
+{
+    let mut inner = two_member_group();
+    complete_pending_revocations(&mut inner);
+    inner.apply_context.metadata_op += 1;
+
+    let reply = StateHandler::apply(
+        &RefreshConsumerGroupSessionRequest {
+            client_id: ROUTED_CLIENT,
+            session: 2,
+            actor_user_id: Some(4),
+        },
+        &mut inner,
+        IggyTimestamp::now(),
+    );
+
+    assert_eq!(
+        reply.changes,
+        [
+            handed_over(&inner, 0, None, Some(4)),
+            handed_over(&inner, 1, None, Some(4)),
+        ]
+    );
+    let targets: Vec<_> = inner
+        .pending_revocations
+        .values()
+        .map(|transition| {
+            let owner = transition.installation.owner;
+            (transition.partition_id, owner.client_id, owner.session)
+        })
+        .collect();
+    assert_eq!(targets, [(0, ROUTED_CLIENT, 2), (1, JOINING_CLIENT, 1)]);
 }
 
 /// A checkpoint writes only the streams stamped after the checkpoint

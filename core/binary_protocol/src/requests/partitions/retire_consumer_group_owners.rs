@@ -128,12 +128,7 @@ mod tests {
 
     #[test]
     fn given_retirement_catalog_when_decoded_should_preserve_live_and_future_groups() {
-        let request = RetireConsumerGroupOwnersRequest {
-            incarnation: 7,
-            metadata_op: 11,
-            next_group_id: 6,
-            live_group_ids: vec![1, 4],
-        };
+        let request = catalog();
         let encoded = request.to_bytes();
         assert_eq!(
             RetireConsumerGroupOwnersRequest::decode_from(&encoded).unwrap(),
@@ -153,5 +148,54 @@ mod tests {
         assert!(RetireConsumerGroupOwnersRequest::decode_from(&invalid.to_bytes()).is_err());
         invalid.live_group_ids = vec![6];
         assert!(RetireConsumerGroupOwnersRequest::decode_from(&invalid.to_bytes()).is_err());
+    }
+
+    fn catalog() -> RetireConsumerGroupOwnersRequest {
+        RetireConsumerGroupOwnersRequest {
+            incarnation: 7,
+            metadata_op: 11,
+            next_group_id: 6,
+            live_group_ids: vec![1, 4],
+        }
+    }
+
+    #[test]
+    fn given_a_damaged_catalog_when_decoding_should_name_the_broken_rule() {
+        const INVALID: &str = "invalid owner retirement catalog";
+        const TRUNCATED: &str = "truncated owner retirement catalog";
+        const METADATA_OP_AT: usize = 8;
+        const COUNT_AT: usize = 24;
+        const CATALOG_AT: usize = 28;
+        let encoded = catalog().to_bytes().to_vec();
+        let patched = |offset: usize, field: &[u8]| {
+            let mut body = encoded.clone();
+            body[offset..offset + field.len()].copy_from_slice(field);
+            body
+        };
+        // A count the body cannot hold is refused before the catalog is
+        // allocated. Only a count above the ceiling is invalid on its own.
+        for (body, reason) in [
+            (patched(METADATA_OP_AT, &0_u64.to_le_bytes()), INVALID),
+            (
+                patched(COUNT_AT, &(CONSUMER_GROUP_OWNERS_MAX + 1).to_le_bytes()),
+                INVALID,
+            ),
+            (
+                patched(COUNT_AT, &CONSUMER_GROUP_OWNERS_MAX.to_le_bytes()),
+                TRUNCATED,
+            ),
+        ] {
+            assert_eq!(
+                RetireConsumerGroupOwnersRequest::decode(&body),
+                Err(WireError::Validation(reason.into()))
+            );
+        }
+        for length in CATALOG_AT..encoded.len() {
+            assert_eq!(
+                RetireConsumerGroupOwnersRequest::decode(&encoded[..length]),
+                Err(WireError::Validation(TRUNCATED.into())),
+                "catalog cut at {length}"
+            );
+        }
     }
 }

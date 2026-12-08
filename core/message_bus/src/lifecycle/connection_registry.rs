@@ -739,17 +739,7 @@ where
             // flushing `write_vectored_all` never loses budget to any
             // other entry in the same drain batch.
             let writer = drain_handle(entry.writer_handle.take(), deadline, &key).await;
-            // Reader gets at least half of what is left after the writer
-            // returns, or READER_DRAIN_FLOOR, whichever is larger. This
-            // prevents a slow writer from force-cancelling the reader
-            // even though reader exit is usually immediate on socket
-            // half-close.
-            let reader_deadline = {
-                let now = Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
-                let reader_budget = std::cmp::max(remaining / 2, READER_DRAIN_FLOOR);
-                now + reader_budget
-            };
+            let reader_deadline = reader_deadline(deadline, Instant::now());
             let reader = drain_handle(entry.reader_handle.take(), reader_deadline, &key).await;
             (writer, reader)
         })
@@ -773,6 +763,16 @@ where
         background_clean: 0,
         background_force: 0,
     }
+}
+
+/// The deadline of a reader whose writer returned at `now`. Reader gets at
+/// least half of what is left of the drain `deadline`, or
+/// `READER_DRAIN_FLOOR`, whichever is larger. This prevents a slow writer
+/// from force-cancelling the reader even though reader exit is usually
+/// immediate on socket half-close.
+fn reader_deadline(deadline: Instant, now: Instant) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    now + std::cmp::max(remaining / 2, READER_DRAIN_FLOOR)
 }
 
 #[derive(Debug)]
@@ -1156,6 +1156,29 @@ mod tests {
         assert_eq!(outcome.force, 1);
     }
 
+    #[test]
+    fn given_time_left_of_a_drain_when_setting_the_reader_deadline_should_give_half_but_at_least_the_floor()
+     {
+        let now = Instant::now();
+        for (left, budget) in [
+            (4 * READER_DRAIN_FLOOR, 2 * READER_DRAIN_FLOOR),
+            (READER_DRAIN_FLOOR, READER_DRAIN_FLOOR),
+            (Duration::ZERO, READER_DRAIN_FLOOR),
+        ] {
+            assert_eq!(
+                reader_deadline(now + left, now),
+                now + budget,
+                "{left:?} left"
+            );
+        }
+        let late = now + READER_DRAIN_FLOOR;
+        assert_eq!(
+            reader_deadline(now, late),
+            late + READER_DRAIN_FLOOR,
+            "a drain deadline that passed"
+        );
+    }
+
     #[compio::test]
     async fn close_peer_closes_sender_awaits_writer() {
         let reg: ConnectionRegistry<u8> = ConnectionRegistry::new();
@@ -1365,6 +1388,87 @@ mod tests {
             .await;
         assert!(closed);
         assert!(!reg.contains(2u8));
+    }
+
+    /// Insert a replica entry under `key` whose writer drains the queue and
+    /// whose reader exits on `token`. Returns a handle on the same queue.
+    fn insert_replica(
+        reg: &ReplicaRegistry,
+        key: u8,
+        token: &crate::lifecycle::ShutdownToken,
+    ) -> (InstanceToken, BusSender) {
+        let (tx, rx) = async_channel::bounded(8);
+        let instance = reg
+            .insert(
+                key,
+                tx.clone(),
+                spawn_dummy_writer(rx),
+                spawn_dummy_reader(token.clone()),
+                dummy_conn_shutdown(),
+            )
+            .expect("free registry slot");
+        (instance, tx)
+    }
+
+    /// A late cleanup of a replaced link presents its old token. It must
+    /// leave the reinstall routable and the count of live entries intact.
+    #[compio::test]
+    async fn given_replica_reinstall_when_removing_by_stale_token_should_keep_the_new_entry() {
+        let reg = ReplicaRegistry::new();
+        let (_shutdown, token) = Shutdown::new();
+        assert!(reg.is_empty());
+        insert_replica(&reg, 1u8, &token);
+        let (stale, _) = insert_replica(&reg, 2u8, &token);
+        assert!(!reg.is_empty());
+        assert_eq!(reg.len(), 2);
+
+        assert!(reg.remove(2u8));
+        assert!(!reg.remove(2u8));
+        assert_eq!(reg.len(), 1);
+        let (fresh, fresh_queue) = insert_replica(&reg, 2u8, &token);
+
+        assert!(!reg.remove_if_token_matches(2u8, stale));
+        assert_eq!(
+            reg.with_sender(2u8, |sender| sender.same_channel(&fresh_queue)),
+            Some(true)
+        );
+        assert_eq!(reg.len(), 2);
+
+        assert!(reg.remove_if_token_matches(2u8, fresh));
+        assert_eq!(reg.with_sender(2u8, |_| ()), None);
+        assert_eq!(reg.len(), 1);
+    }
+
+    /// Closing a link and draining the rest close every queue, so each
+    /// writer flushes and exits, and leave nothing in the registry.
+    #[compio::test]
+    async fn given_replica_entries_when_closed_and_drained_should_close_every_queue_and_empty() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        let reg = ReplicaRegistry::new();
+        let (shutdown, token) = Shutdown::new();
+        let (_, closed_queue) = insert_replica(&reg, 1u8, &token);
+        let (fenced, fenced_queue) = insert_replica(&reg, 2u8, &token);
+        let (_, drained_queue) = insert_replica(&reg, 3u8, &token);
+
+        reg.close_peer(1u8, TIMEOUT).await;
+        assert!(!reg.contains(1u8));
+        assert!(closed_queue.is_closed());
+        assert_eq!(reg.len(), 2);
+
+        assert!(reg.close_peer_if_token_matches(2u8, fenced, TIMEOUT).await);
+        assert!(fenced_queue.is_closed());
+        assert_eq!(reg.len(), 1);
+
+        shutdown.trigger();
+        assert_eq!(
+            reg.drain(TIMEOUT).await,
+            DrainOutcome {
+                clean: 2,
+                ..DrainOutcome::default()
+            }
+        );
+        assert!(drained_queue.is_closed());
+        assert!(reg.is_empty());
     }
 
     /// Fast-path: slot present, queue accepts. Verifies the consuming

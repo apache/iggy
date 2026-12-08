@@ -173,6 +173,14 @@ mod tests {
     }
 
     #[test]
+    fn given_a_segment_delete_header_when_read_as_a_consensus_header_should_report_its_own_frame() {
+        let header = header();
+
+        assert_eq!(header.command(), Command::SegmentDelete);
+        assert_eq!(header.size(), 256);
+    }
+
+    #[test]
     fn given_segment_delete_exchange_when_invalid_should_reject_before_use() {
         for change in [
             |value: &mut SegmentDeleteHeader| value.command = Command::Commit,

@@ -31,15 +31,19 @@ use common::{
     TestRelease, install_dialed_replicas_locally, install_replicas_locally, loopback,
     release_identity, self_signed_replica_tls_ctx, set_replica_ctx, set_replica_ctx_of_release,
 };
-use compio::net::TcpStream;
+use compio::net::{TcpListener, TcpStream};
+use compio::runtime::JoinHandle;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 use iggy_common::IggyError;
 use message_bus::connector::start as start_connector;
 use message_bus::framing::{self, MAX_MESSAGE_SIZE};
 use message_bus::replica::auth::{
-    self, HandshakeStatus, HeartbeatTimings, LinkPlacement, ReplicaAuth,
+    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, LinkPlacement, ReplicaAuth, Transcript,
 };
-use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;
+use message_bus::replica::directory::PeerDirectory;
+use message_bus::replica::handshake::{
+    MAX_COMPATIBLE_RELEASES, ReplicaHandshakeCtx, acceptor_handshake,
+};
 use message_bus::replica::listener::{MessageHandler, bind, run};
 use message_bus::replica::preamble::{Preamble, read_preamble, write_preamble};
 use message_bus::{IggyMessageBus, MessageBus, MessageBusConfig};
@@ -59,6 +63,12 @@ const LINK_0_OF_REPLICA_0: Preamble = Preamble { dialer: 0, link: 0 };
 const OLDER_RELEASE: &str = "1.0.0";
 const NEWER_RELEASE: &str = "1.0.1";
 const OTHER_RELEASE: &str = "0.9.0";
+/// The build identity `set_replica_ctx` gives a test node.
+const TEST_IDENTITY: [u8; auth::IDENTITY_LEN] = [0x5a; auth::IDENTITY_LEN];
+const OTHER_CLUSTER: u128 = 0xDEAD;
+/// Long enough for a refused link to be closed, short enough that waiting it
+/// out on an admitted link keeps the test fast.
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
 
 fn noop_handler() -> MessageHandler {
     Rc::new(|_peer, _msg| {})
@@ -834,6 +844,172 @@ async fn acceptor_rejects_wrong_command_on_frame3() {
     acceptor.shutdown(Duration::from_secs(2)).await;
 }
 
+/// The MAC does not cover the header of the finish, so the acceptor checks
+/// that header itself. Each refused finish carries a valid MAC and differs
+/// from the admitted one in one field.
+#[compio::test]
+async fn given_finish_that_differs_from_the_link_in_one_field_when_accepting_should_refuse_it() {
+    const OTHER_IDENTITY: [u8; auth::IDENTITY_LEN] = [0xa5; auth::IDENTITY_LEN];
+    for (case, command, cluster, replica, identity, admitted) in [
+        (
+            "valid",
+            Command::ReplicaFinish,
+            CLUSTER,
+            0,
+            TEST_IDENTITY,
+            true,
+        ),
+        (
+            "command",
+            Command::Prepare,
+            CLUSTER,
+            0,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "cluster",
+            Command::ReplicaFinish,
+            OTHER_CLUSTER,
+            0,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "replica",
+            Command::ReplicaFinish,
+            CLUSTER,
+            2,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "identity",
+            Command::ReplicaFinish,
+            CLUSTER,
+            0,
+            OTHER_IDENTITY,
+            false,
+        ),
+    ] {
+        let psk = ReplicaAuth::new(SECRET_A);
+        let (mut stream, acceptor) = acceptor_link(1, Some(ReplicaAuth::new(SECRET_A)), 0).await;
+        let nonce_d = auth::random_nonce().expect("nonce");
+        let hello = build_hello(CLUSTER, 0, Some(&nonce_d));
+        let hello_hash = blake3::hash(hello.as_slice());
+        framing::write_message(&mut stream, hello)
+            .await
+            .expect("write hello");
+        let challenge = framing::read_message(&mut stream, MAX_MESSAGE_SIZE)
+            .await
+            .expect("read challenge");
+        let transcript = Transcript {
+            hello_hash,
+            binary_identity: TEST_IDENTITY,
+            placement: PLACEMENT,
+            cluster_id: CLUSTER,
+            dialer_id: 0,
+            acceptor_id: 1,
+            nonce_d,
+            nonce_a: auth::read_nonce(&challenge.header().reserved_command),
+            binding: ChannelBinding::Plaintext,
+            extension: None,
+        };
+        let finish = finish_frame(
+            build_raw(cluster, replica, command),
+            &identity,
+            &psk.dialer_mac(&transcript),
+        );
+        framing::write_message(&mut stream, finish)
+            .await
+            .expect("write finish");
+        assert_eq!(
+            acceptor.await.expect("acceptor task").is_ok(),
+            admitted,
+            "{case}"
+        );
+    }
+}
+
+/// A replica accepts a link only from a lower id, so it refuses a dialer that
+/// announces its own id or a higher roster id even when the placement names
+/// that same dialer.
+#[compio::test]
+async fn given_dialer_that_is_the_acceptor_or_above_it_when_accepting_should_refuse_it() {
+    const SELF_ID: u8 = 1;
+    for (dialer, status) in [
+        (SELF_ID - 1, HandshakeStatus::Ok),
+        (SELF_ID, HandshakeStatus::DirectionalRule),
+        (SELF_ID + 1, HandshakeStatus::DirectionalRule),
+    ] {
+        let (mut stream, acceptor) = acceptor_link(SELF_ID, None, dialer).await;
+        framing::write_message(&mut stream, build_hello(CLUSTER, dialer, None))
+            .await
+            .expect("write hello");
+        let response = framing::read_message(&mut stream, MAX_MESSAGE_SIZE)
+            .await
+            .expect("read response");
+        assert_eq!(
+            auth::read_status(&response.header().reserved_command),
+            status,
+            "dialer {dialer}"
+        );
+        assert_eq!(
+            acceptor.await.expect("acceptor task").is_ok(),
+            status == HandshakeStatus::Ok,
+            "dialer {dialer}"
+        );
+    }
+}
+
+/// A dialer links only with the replica it dialed, in its own cluster. Each
+/// refused challenge differs from the admitted one in one field.
+#[compio::test]
+async fn given_challenge_from_another_cluster_or_replica_when_dialing_should_refuse_it() {
+    for (case, cluster, replica, linked) in [
+        ("valid", CLUSTER, 1, true),
+        ("cluster", OTHER_CLUSTER, 1, false),
+        ("replica", CLUSTER, 2, false),
+    ] {
+        let (listener, addr) = bind(loopback()).await.expect("bind");
+        let peer = compio::runtime::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            read_preamble(&mut stream, PREAMBLE_WAIT)
+                .await
+                .expect("read preamble");
+            framing::read_message(&mut stream, MAX_MESSAGE_SIZE)
+                .await
+                .expect("read hello");
+            let challenge = build_raw(cluster, replica, Command::ReplicaChallenge)
+                .transmute_header(|old, header: &mut GenericHeader| {
+                    *header = old;
+                    header.reserved_command
+                        [auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]
+                        .copy_from_slice(&TEST_IDENTITY);
+                    HeartbeatTimings::default().write(&mut header.reserved_command);
+                });
+            framing::write_message(&mut stream, challenge)
+                .await
+                .expect("write challenge");
+            let closed = compio::time::timeout(
+                CLOSE_WAIT,
+                framing::read_message(&mut stream, MAX_MESSAGE_SIZE),
+            )
+            .await
+            .is_ok();
+            (closed, stream)
+        });
+        let dialer = Rc::new(IggyMessageBus::new(0));
+        spawn_dialer(&dialer, None, addr).await;
+        // The peer end stays open until the registry is read. Closing it
+        // lets the dialer remove an admitted link first.
+        let (closed, _stream) = peer.await.expect("peer task");
+        assert_eq!(closed, !linked, "{case}");
+        assert_eq!(dialer.replicas().contains(1), linked, "{case}");
+        dialer.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 #[compio::test]
 async fn acceptor_refuses_a_hello_whose_placement_differs() {
     for (placement, status) in [
@@ -1095,7 +1271,7 @@ fn build_hello(
         h.replica = replica_id;
         h.size = HEADER_SIZE as u32;
         h.reserved_command[auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]
-            .copy_from_slice(&[0x5a; auth::IDENTITY_LEN]);
+            .copy_from_slice(&TEST_IDENTITY);
         if let Some(nonce) = nonce {
             h.reserved_command[..auth::NONCE_LEN].copy_from_slice(nonce);
         }
@@ -1136,6 +1312,59 @@ fn build_raw(cluster_id: u128, replica_id: u8, command: Command) -> Message<Gene
         h.replica = replica_id;
         h.size = HEADER_SIZE as u32;
     })
+}
+
+/// `frame` with `mac` and `identity` where a `ReplicaFinish` carries them.
+fn finish_frame(
+    frame: Message<GenericHeader>,
+    identity: &[u8; auth::IDENTITY_LEN],
+    mac: &[u8; auth::MAC_LEN],
+) -> Message<GenericHeader> {
+    frame.transmute_header(|old, header: &mut GenericHeader| {
+        *header = old;
+        header.reserved_command[auth::NONCE_LEN..auth::NONCE_LEN + auth::MAC_LEN]
+            .copy_from_slice(mac);
+        header.reserved_command[auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]
+            .copy_from_slice(identity);
+    })
+}
+
+/// A loopback link for link 0 whose accepting end runs the acceptor
+/// handshake of replica `self_id` of a three-node cluster against
+/// `expected_peer`, the dialer a placement preamble named. The test drives
+/// the returned dialing end.
+#[allow(clippy::future_not_send)]
+async fn acceptor_link(
+    self_id: u8,
+    auth: Option<ReplicaAuth>,
+    expected_peer: u8,
+) -> (TcpStream, JoinHandle<Result<(), IggyError>>) {
+    let ctx = handshake_ctx(self_id, auth);
+    let listener = TcpListener::bind(loopback()).await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (accepted, dialer) = futures::join!(listener.accept(), TcpStream::connect(addr));
+    let (mut stream, _) = accepted.expect("accept");
+    let acceptor = compio::runtime::spawn(async move {
+        acceptor_handshake(
+            &mut stream,
+            &ctx,
+            &PeerDirectory::default(),
+            expected_peer,
+            PLACEMENT,
+            ChannelBinding::Plaintext,
+        )
+        .await
+    });
+    (dialer.expect("connect"), acceptor)
+}
+
+/// The handshake context of replica `self_id` of a three-node cluster.
+fn handshake_ctx(self_id: u8, auth: Option<ReplicaAuth>) -> ReplicaHandshakeCtx {
+    let bus = IggyMessageBus::new(0);
+    set_replica_ctx(&bus, CLUSTER, self_id, 3, auth);
+    bus.replica_handshake_ctx()
+        .expect("replica handshake ctx")
+        .clone()
 }
 
 fn handshake_frame_with_body(
