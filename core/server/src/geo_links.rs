@@ -45,10 +45,12 @@ use configs::geo::GeoConfig;
 use configs::geo_link::{GeoPeerLinkConfig, GeoPeerLinkCredentials, LINK_PARTITIONS_PER_READ_MAX};
 use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
 use iggy_common::{Credentials, IggyByteSize};
+use partitions::LinkHoldCap;
 use peer_link::PeerTlsSettings;
 use rustls::pki_types::ServerName;
 use secrecy::SecretString;
 use shard::geo_link_positions::LinkPositions;
+use shard::link_holds::LinkHoldSettings;
 use shard::link_pulls::LinkPullSettings;
 use shard::peer_links::{
     LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
@@ -177,6 +179,24 @@ pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
         position_interval: config.link_position_interval.get_duration(),
         manifest_interval: config.manifest_poll_interval.get_duration(),
         ..defaults
+    }
+}
+
+/// Which peers hold the retention of this cluster's `geo_link` topics: every
+/// peer of `[geo]`, with a link or not, up to the `link_hold_*` cap.
+#[must_use]
+pub fn hold_settings(config: &GeoConfig) -> LinkHoldSettings {
+    let max_bytes = config.link_hold_max_size.as_bytes_u64();
+    LinkHoldSettings {
+        peers: config
+            .peers
+            .iter()
+            .map(|peer| peer.origin.clone())
+            .collect(),
+        cap: LinkHoldCap {
+            max_age: Some(config.link_hold_max_age),
+            max_bytes: (max_bytes > 0).then_some(max_bytes),
+        },
     }
 }
 

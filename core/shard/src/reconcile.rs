@@ -239,24 +239,34 @@ where
         M: StreamsFrontend,
     {
         // The peers that pull a `geo_link` topic hold what they did not pull
-        // yet, through the positions they keep here.
+        // yet, through the positions they keep here, up to the cap.
+        let settings = self.link_hold_settings();
         let holders = self
             .plane
             .metadata()
             .mux_stm
             .streams()
-            .geo_link_holders(namespace);
+            .geo_link_holders(namespace, &settings.peers);
+        let group_ids: Vec<u32> = holders.iter().map(|holder| holder.group_id).collect();
         // The policy and the watermark belong to `created_revision`. Judged
         // against any other incarnation they would truncate a topic that
         // never had this policy.
-        let decision = self
+        let retention = self
             .plane
             .partitions()
             .get_by_ns(&namespace)
             .filter(|partition| partition.created_revision() == created_revision)
             .and_then(|partition| {
-                partition.total_retention_end_held(now, message_expiry, max_bytes, &holders)
+                partition.total_retention_end_held(
+                    now,
+                    message_expiry,
+                    max_bytes,
+                    &group_ids,
+                    settings.cap,
+                )
             });
+        self.report_link_holds(namespace, &holders, retention.as_ref());
+        let decision = retention.and_then(|retention| retention.end);
         // The same decision comes back on every tick until the replicas
         // enforce it, and committing it again would only wake every
         // reconciler.
@@ -269,6 +279,13 @@ where
                 up_to_offset,
             });
         }
+    }
+
+    /// Drop what this shard keeps of the partition of `namespace` beside the
+    /// partition itself.
+    fn forget_removed_partition(&self, namespace: IggyNamespace) {
+        self.forget_parked_votes(namespace.inner());
+        self.forget_link_holds(namespace);
     }
 
     /// Stage an eviction pass for `namespace` on this shard's pump. A refused
@@ -421,7 +438,7 @@ where
                     // inline: its compio file handles close through io_uring
                     // without blocking, and no fsync is wanted on data that is
                     // already gone.
-                    self.forget_parked_votes(namespace.inner());
+                    self.forget_removed_partition(namespace);
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);

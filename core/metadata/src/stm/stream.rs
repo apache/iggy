@@ -82,7 +82,7 @@ use std::time::Instant;
 mod groups;
 mod handlers;
 mod lookups;
-pub use lookups::LinkedShadowSource;
+pub use lookups::{GeoLinkHolder, LinkedShadowSource};
 mod partition_queries;
 mod replication;
 #[cfg(any(test, feature = "simulator"))]

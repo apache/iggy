@@ -1248,6 +1248,7 @@ async fn shard_main(
         &geo_peer_auth,
     );
     crate::geo_links::start(&shard, &geo_links);
+    shard.set_link_hold_settings(crate::geo_links::hold_settings(&config.geo));
     shard.set_geo_positions(crate::peer_positions::settings(&config.geo, &geo_links));
     // Every shard pulls the linked shadow partitions whose log it leads. A
     // cluster without an origin has no name the origins keep its position

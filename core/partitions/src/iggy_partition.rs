@@ -1821,9 +1821,11 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
 }
 
 mod checkpoint_policy;
+mod link_hold;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
+pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};

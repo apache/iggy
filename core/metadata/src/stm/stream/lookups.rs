@@ -23,7 +23,7 @@ use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
 };
-use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_link_group_name};
+use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, link_group_origin};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 
@@ -44,6 +44,15 @@ pub struct LinkedShadowSource {
     /// the topic carries, the ones the peer added later included. A fetch
     /// pins it so that a topic the peer created again answers as fenced.
     pub incarnation: u64,
+}
+
+/// A consumer group under which a peer that pulls a `geo_link` topic keeps
+/// its position, see [`Streams::geo_link_holders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoLinkHolder {
+    pub group_id: u32,
+    /// The `geo.origin` of the peer, from the group's name.
+    pub origin: String,
 }
 
 impl Streams {
@@ -370,9 +379,15 @@ impl Streams {
     /// The consumer groups of the `geo_link` topic of `namespace` whose
     /// stored offsets hold its retention: the groups under which the peers
     /// that pull the topic keep their positions, see
-    /// [`iggy_common::link_group_name`]. Empty for any other topic.
+    /// [`iggy_common::link_group_name`], of the peers whose origin `peers`
+    /// names. The group of any other peer holds nothing. Empty for any other
+    /// topic.
     #[must_use]
-    pub fn geo_link_holders(&self, namespace: IggyNamespace) -> Vec<u32> {
+    pub fn geo_link_holders(
+        &self,
+        namespace: IggyNamespace,
+        peers: &[String],
+    ) -> Vec<GeoLinkHolder> {
         self.inner.read(|inner| {
             let Some(topic) = inner
                 .items
@@ -385,8 +400,16 @@ impl Streams {
             topic
                 .consumer_groups
                 .values()
-                .filter(|group| is_link_group_name(&group.name))
-                .filter_map(|group| u32::try_from(group.id).ok())
+                .filter_map(|group| {
+                    let origin = link_group_origin(&group.name)?;
+                    if !peers.iter().any(|peer| peer == origin) {
+                        return None;
+                    }
+                    Some(GeoLinkHolder {
+                        group_id: u32::try_from(group.id).ok()?,
+                        origin: origin.to_owned(),
+                    })
+                })
                 .collect()
         })
     }

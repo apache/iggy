@@ -49,6 +49,7 @@ pub use peer_copies::{
     PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
     SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
 };
+pub mod link_holds;
 pub mod link_pulls;
 pub mod peer_links;
 mod peer_manifest_follows;
@@ -2524,6 +2525,8 @@ where
     /// The batches that the link pulled for the linked shadow partitions
     /// here, until the pump proposes them.
     link_handovers: link_pulls::LinkHandovers,
+    /// The holds that the peers keep on the `geo_link` partitions led here.
+    link_holds: link_holds::LinkHolds,
     /// The merges of small long-term segments of the placing partitions
     /// here: the merger, the results the inbox refused, and when the shard
     /// looks for the next merge.

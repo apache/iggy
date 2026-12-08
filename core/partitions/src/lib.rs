@@ -186,8 +186,9 @@ pub use iggy_index::IggyIndex;
 pub use iggy_index_reader::IggyIndexReader;
 pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, IggyPartition, LocalEnvelope,
-    RetirementDebtStatus, SegmentEviction, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
+    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentEviction, SegmentRemoval,
+    copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
