@@ -292,6 +292,15 @@ mod tests {
     }
 
     #[test]
+    fn given_a_rebalance_header_when_read_as_a_consensus_header_should_report_its_own_frame() {
+        let mut probe = header(PrimaryRebalanceKind::MetadataProbe);
+        probe.size = u32::try_from(HEADER_SIZE + 2 * PartitionStatusEntry::ENCODED_SIZE).unwrap();
+
+        assert_eq!(probe.command(), Command::PrimaryRebalance);
+        assert_eq!(probe.size(), 392);
+    }
+
+    #[test]
     fn given_rebalance_phases_when_encoded_should_preserve_the_fixed_layout_and_seal() {
         assert_eq!(offset_of!(PrimaryRebalanceHeader, nonce), 128);
         assert_eq!(offset_of!(PrimaryRebalanceHeader, namespace), 144);

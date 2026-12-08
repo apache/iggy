@@ -563,6 +563,21 @@ mod tests {
         assert_eq!(namespaces(directory.batch(Some(5), 10)), [1, 2, 3, 4, 5]);
     }
 
+    /// A retired report must take its change along, or the change log grows
+    /// with every partition ever deleted and a cursor moves past changes that
+    /// no held report backs.
+    #[test]
+    fn given_the_newest_change_retired_when_reading_changes_should_stop_at_the_last_held_report() {
+        let directory = PartitionDirectory::default();
+        directory.record([report(1, 1, 0), report(2, 1, 0)], Instant::now());
+        directory.retain_chunk(None, 8, |entry| entry.namespace != 2);
+        assert_eq!(directory.report_count(), 1);
+        assert_eq!(
+            directory.changed_after(0, 8, |_| true),
+            (vec![report(1, 1, 0)], 1)
+        );
+    }
+
     #[test]
     fn given_a_chunked_retain_when_cycling_should_visit_every_report_eventually() {
         let directory = PartitionDirectory::default();

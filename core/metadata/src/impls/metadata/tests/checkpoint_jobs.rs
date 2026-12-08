@@ -46,7 +46,8 @@ async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_a
     );
     assert_eq!(journal_floor(&md), 0);
     drop(held);
-    assert_eq!(await_jobs(&jobs).await, 1);
+    let (jobs_run, events) = logged_events_while(await_jobs(&jobs)).await;
+    assert_eq!(jobs_run, 1);
 
     assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
     assert_eq!(coordinator.superblock_checkpoint_op.get(), JOB_TRIGGER_OP);
@@ -57,6 +58,11 @@ async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_a
     assert_eq!(
         LAST_COMPLETED_CHECKPOINT.get(),
         Some((CheckpointOrigin::Job, CheckpointTrimmer::Job))
+    );
+    let checkpoint_op = JOB_TRIGGER_OP.to_string();
+    assert_eq!(
+        completed_checkpoint_logs(&events),
+        [[Some(checkpoint_op.as_str()), Some("job"), Some("job")]]
     );
 }
 
@@ -380,7 +386,8 @@ async fn given_a_parked_job_when_appends_reach_the_margin_should_wait_and_trim_t
         "the append at the margin waits for the job"
     );
     drop(held);
-    waiter.await.unwrap();
+    let (waited, events) = logged_events_while(waiter).await;
+    waited.unwrap();
 
     assert!(journaled(&md, JOB_MARGIN_OP + 1));
     assert_eq!(
@@ -389,6 +396,11 @@ async fn given_a_parked_job_when_appends_reach_the_margin_should_wait_and_trim_t
         "the waiter trims to the job's checkpoint instead of checkpointing inline"
     );
     assert_eq!(COMPLETED_CHECKPOINTS.get(), 1);
+    let checkpoint_op = JOB_TRIGGER_OP.to_string();
+    assert_eq!(
+        completed_checkpoint_logs(&events),
+        [[Some(checkpoint_op.as_str()), Some("job"), Some("margin")]]
+    );
     assert_eq!(await_jobs(&jobs).await, 1);
     assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
     assert_eq!(
@@ -465,10 +477,19 @@ async fn given_a_failed_job_when_commits_continue_should_back_off_and_retry_inli
 
         superblock.fail.set(false);
         ack_self(&md).await;
-        commit_on_primary(&md, JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2).await;
+        let ((), events) = logged_events_while(commit_on_primary(
+            &md,
+            JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2,
+        ))
+        .await;
         assert_eq!(coordinator.last_checkpoint().0, JOB_MARGIN_OP + 1);
         assert_eq!(journal_floor(&md), JOB_MARGIN_OP, "the inline retry trims");
         assert_eq!(COMPLETED_CHECKPOINTS.get(), 1);
+        let checkpoint_op = (JOB_MARGIN_OP + 1).to_string();
+        assert_eq!(
+            completed_checkpoint_logs(&events),
+            [[Some(checkpoint_op.as_str()), Some("inline"), Some("margin")]]
+        );
         assert_eq!(
             LAST_COMPLETED_CHECKPOINT.get(),
             Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))

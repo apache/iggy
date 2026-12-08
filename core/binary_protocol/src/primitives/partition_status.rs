@@ -164,4 +164,35 @@ mod tests {
         assert!(decode_status_entries(&body[..body.len() - 1]).is_err());
         assert_eq!(decode_status_entries(&[]).unwrap(), []);
     }
+
+    /// An entry at the head of a longer buffer takes its own 68 bytes. A
+    /// buffer one byte short is refused before any field is read.
+    #[test]
+    fn given_a_buffer_around_one_entry_when_decoding_should_take_exactly_its_bytes() {
+        let entry = PartitionStatusEntry {
+            namespace: 1,
+            created_revision: 2,
+            configuration_epoch: 10,
+            view: 3,
+            commit: 4,
+            current_offset: 5,
+            messages_count: 6,
+            size_bytes: 7,
+            segments_count: 8,
+            in_sync_nodes: 9,
+        };
+        let mut bytes = entry.to_bytes().to_vec();
+        assert_eq!((entry.encoded_size(), bytes.len()), (68, 68));
+
+        bytes.push(0xff);
+        assert_eq!(PartitionStatusEntry::decode(&bytes), Ok((entry, 68)));
+        assert_eq!(
+            PartitionStatusEntry::decode(&bytes[..67]),
+            Err(WireError::UnexpectedEof {
+                offset: 0,
+                need: 68,
+                have: 67
+            })
+        );
+    }
 }

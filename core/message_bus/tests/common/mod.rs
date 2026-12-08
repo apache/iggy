@@ -132,7 +132,8 @@ pub fn set_replica_ctx_of_release(
     let compatible_releases = release
         .compatible_with
         .iter()
-        .map(|release| CompatibleRelease::new(release, STORAGE_FORMAT))
+        .copied()
+        .map(compatible_release)
         .collect();
     install_replica_ctx(
         bus,
@@ -170,6 +171,12 @@ fn install_replica_ctx(
 #[must_use]
 pub fn release_identity(release: &str) -> [u8; 32] {
     binary_identity(release, STORAGE_FORMAT)
+}
+
+/// The entry for `release` in the compatibility row of a test node.
+#[must_use]
+pub fn compatible_release(release: &str) -> CompatibleRelease {
+    CompatibleRelease::new(release, STORAGE_FORMAT)
 }
 
 /// [`set_replica_ctx`] variant with a replica TLS context attached.

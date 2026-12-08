@@ -1604,7 +1604,7 @@ async fn commit_on_spy_bus_primary(
 
 /// Adopts `view` from its primary with a log that ends at the committed
 /// `head`, as the shard does on a `StartView`.
-fn adopt_view(consensus: &VsrConsensus<ReplicaSendSpyBus>, view: u32, head: u64) {
+pub(super) fn adopt_view<B: MessageBus>(consensus: &VsrConsensus<B>, view: u32, head: u64) {
     let start_view = StartViewHeader {
         checksum: 0,
         checksum_body: 0,

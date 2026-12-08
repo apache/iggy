@@ -132,3 +132,84 @@ impl WireDecode for ConsumerGroupOwner {
         Ok((owner, owner.encoded_size()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RequestHeader;
+
+    const CONTEXT: PartitionContext = PartitionContext {
+        incarnation: 0x0102_0304_0506_0708,
+        owner_generation: 9,
+        metadata_op: 10,
+    };
+
+    #[test]
+    fn given_a_context_when_stamping_a_request_should_write_its_three_fields() {
+        let mut header = RequestHeader::default();
+
+        CONTEXT.stamp(&mut header);
+
+        assert_eq!(
+            (
+                header.partition_incarnation,
+                header.owner_generation,
+                header.minimum_metadata_op
+            ),
+            (0x0102_0304_0506_0708, 9, 10)
+        );
+    }
+
+    #[test]
+    fn given_one_nonzero_field_when_checking_a_context_should_keep_it() {
+        assert_eq!(PartitionContext::default().non_zero(), None);
+        for context in [
+            PartitionContext {
+                incarnation: 1,
+                ..PartitionContext::default()
+            },
+            PartitionContext {
+                owner_generation: 1,
+                ..PartitionContext::default()
+            },
+            PartitionContext {
+                metadata_op: 1,
+                ..PartitionContext::default()
+            },
+        ] {
+            assert_eq!(context.non_zero(), Some(context));
+        }
+    }
+
+    #[test]
+    fn given_a_context_when_encoding_should_write_three_little_endian_words() {
+        let bytes = CONTEXT.to_bytes();
+
+        assert_eq!(CONTEXT.encoded_size(), 24);
+        assert_eq!(
+            bytes[..],
+            [
+                8, 7, 6, 5, 4, 3, 2, 1, 9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(PartitionContext::decode(&bytes), Ok((CONTEXT, 24)));
+    }
+
+    #[test]
+    fn given_owner_identities_when_checking_should_be_unassigned_only_with_both_zero() {
+        for (client_id, session, unassigned) in
+            [(0, 0, true), (1, 0, false), (0, 1, false), (1, 1, false)]
+        {
+            let owner = ConsumerGroupOwner {
+                client_id,
+                session,
+                generation: 5,
+            };
+            assert_eq!(
+                owner.is_unassigned(),
+                unassigned,
+                "client {client_id} session {session}"
+            );
+        }
+    }
+}

@@ -254,13 +254,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_min.set(commit_min);
     }
 
-    /// `StartViewChange` votes needed from other replicas before sending `DoViewChange`.
-    /// This is f for 2f+1 replicas, not the failure bound for every quorum configuration.
-    #[must_use]
-    pub const fn max_faulty(&self) -> usize {
-        (self.replica_count.get() as usize - 1) / 2
-    }
-
     /// Replicas that must ack before an op is committed; see [`quorum_replication`].
     #[must_use]
     pub const fn quorum_replication(&self) -> usize {

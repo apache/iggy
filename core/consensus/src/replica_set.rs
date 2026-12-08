@@ -199,4 +199,10 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn given_a_refused_set_when_reported_should_name_the_offending_node() {
+        let error = ReplicaSet::new(&[1, 2, 1]).expect_err("node 1 repeats");
+        assert!(error.to_string().contains("node 1"), "{error}");
+    }
 }

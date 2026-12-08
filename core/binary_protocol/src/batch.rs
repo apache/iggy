@@ -737,18 +737,40 @@ mod tests {
 
     #[allow(clippy::cast_possible_truncation)]
     fn batch_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
-        let blob: Vec<u8> = frames.concat();
+        stamped_batch(&frames.concat(), frames.len() as u32)
+    }
+
+    /// A batch of `blob` whose stored checksum matches its header, so that a
+    /// decode can refuse it only for the rule a test breaks.
+    fn stamped_batch(blob: &[u8], message_count: u32) -> Vec<u8> {
         let mut header = BatchHeader::new(
             7,
             1_000,
             (BATCH_HEADER_SIZE + blob.len()) as u64,
-            frames.len() as u32,
+            message_count,
         );
-        header.batch_checksum = calculate_batch_checksum(&header, &blob);
+        header.batch_checksum = header.checksum_for_blob(blob);
         let mut bytes = vec![0u8; BATCH_HEADER_SIZE];
         header.encode_into(&mut bytes);
-        bytes.extend_from_slice(&blob);
+        bytes.extend_from_slice(blob);
         bytes
+    }
+
+    /// The hasher after the header fields of a batch without a producer,
+    /// hashed as every earlier build hashed them.
+    fn header_fields_hasher(header: &BatchHeader) -> XxHash3_64 {
+        let mut hasher = XxHash3_64::new();
+        for field in [
+            header.partition_id,
+            header.base_offset,
+            header.base_timestamp,
+            header.origin_timestamp,
+            header.batch_length,
+        ] {
+            hasher.write(&field.to_le_bytes());
+        }
+        hasher.write(&header.message_count.to_le_bytes());
+        hasher
     }
 
     #[test]
@@ -811,6 +833,43 @@ mod tests {
         assert!(decode_batch_slice_with(&bytes, BatchIntegrity::LayoutOnly).is_err());
     }
 
+    /// Each row breaks one tiling rule and keeps a matching batch checksum,
+    /// so only the tiling check can refuse it.
+    #[test]
+    fn given_frames_that_do_not_tile_the_message_count_when_verifying_should_refuse() {
+        let single = frame(1, 0, 0, b"payload");
+        let mut trailing = single.clone();
+        trailing.extend_from_slice(&[0; 10]);
+        for (blob, message_count, broken) in [
+            (&single, 2, "one frame short of the count"),
+            (&trailing, 1, "bytes past the last frame"),
+        ] {
+            assert!(
+                matches!(
+                    decode_batch_slice(&stamped_batch(blob, message_count)),
+                    Err(WireError::Validation(_))
+                ),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_header_only_batch_length_when_decoding_should_accept_it_and_refuse_one_byte_less() {
+        let mut bytes = vec![0u8; BATCH_HEADER_SIZE];
+        BatchHeader::new(7, 1_000, 256, 0).encode_into(&mut bytes);
+        assert_eq!(
+            BatchHeader::decode(&bytes).map(|header| header.batch_length),
+            Ok(256)
+        );
+
+        BatchHeader::new(7, 1_000, 255, 0).encode_into(&mut bytes);
+        assert!(matches!(
+            BatchHeader::decode(&bytes),
+            Err(WireError::Validation(_))
+        ));
+    }
+
     #[test]
     fn decode_rejects_truncated_batch() {
         let bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
@@ -864,17 +923,7 @@ mod tests {
     fn given_no_producer_when_checksumming_should_match_the_earlier_format() {
         let bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
         let header = BatchHeader::decode(&bytes).unwrap();
-        let mut hasher = XxHash3_64::new();
-        for field in [
-            header.partition_id,
-            header.base_offset,
-            header.base_timestamp,
-            header.origin_timestamp,
-            header.batch_length,
-        ] {
-            hasher.write(&field.to_le_bytes());
-        }
-        hasher.write(&header.message_count.to_le_bytes());
+        let mut hasher = header_fields_hasher(&header);
         hasher.write(&bytes[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + 8]);
 
         assert_eq!(header.batch_checksum, hasher.finish());
@@ -970,11 +1019,59 @@ mod tests {
         }
     }
 
+    /// A stretch takes the frames that start before its end, so a frame that
+    /// starts at the end waits for the next stretch.
+    #[test]
+    fn given_a_stretch_ending_where_a_frame_starts_when_checksumming_should_leave_that_frame_out() {
+        let frames = [frame(1, 0, 0, b"first"), frame(2, 1, 0, b"second")];
+        let bytes = batch_bytes(&frames);
+        let header = BatchHeader::decode(&bytes).unwrap();
+        let mut checksum = BatchChecksum::new(&header, &bytes[BATCH_HEADER_SIZE..]);
+        let mut expected = header_fields_hasher(&header);
+
+        checksum.take_until(0);
+        assert_eq!(checksum.finish(), expected.finish(), "no frame before 0");
+
+        checksum.take_until(frames[0].len());
+        expected.write(&frames[0][..8]);
+        assert_eq!(checksum.finish(), expected.finish(), "only the first frame");
+
+        checksum.take_until(frames[0].len() + 1);
+        expected.write(&frames[1][..8]);
+        assert_eq!(checksum.finish(), expected.finish(), "both frames");
+    }
+
     #[test]
     fn given_a_batch_across_the_sequence_limit_when_computing_its_last_sequence_should_wrap() {
         let producer = BatchProducer::new(1, 0, BatchProducer::SEQUENCE_MAX - 1).unwrap();
         assert_eq!(producer.last_sequence(2), BatchProducer::SEQUENCE_MAX);
         assert_eq!(producer.last_sequence(4), 1);
         assert_eq!(producer.last_sequence(1), BatchProducer::SEQUENCE_MAX - 1);
+    }
+
+    #[test]
+    fn given_a_producer_when_reading_its_fields_should_return_the_ones_it_was_built_with() {
+        let producer = producer();
+
+        assert_eq!(
+            (
+                producer.producer_id(),
+                producer.epoch(),
+                producer.base_sequence()
+            ),
+            (4_000, 3, 17)
+        );
+    }
+
+    #[test]
+    fn given_a_producer_when_moving_to_the_next_batch_should_advance_only_its_sequence() {
+        let next = producer().next(5);
+        assert_eq!(
+            (next.producer_id(), next.epoch(), next.base_sequence()),
+            (4_000, 3, 22)
+        );
+
+        let last = BatchProducer::new(1, 0, BatchProducer::SEQUENCE_MAX).unwrap();
+        assert_eq!(last.next(1).base_sequence(), 0);
     }
 }

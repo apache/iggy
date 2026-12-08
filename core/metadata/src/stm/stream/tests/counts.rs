@@ -37,6 +37,11 @@ fn given_creates_and_deletes_when_counting_resources_should_match_a_walk() {
     create_counted_group(&mut inner, 0, 0, "billing");
     create_counted_group(&mut inner, 0, 0, "audit");
     create_counted_group(&mut inner, 1, 0, "readers");
+    let streams = Streams::from(inner.clone());
+    assert_eq!(
+        (streams.consumer_group_count(), streams.partition_count()),
+        (3, 6)
+    );
     commit_counted(
         &mut inner,
         &CreatePartitionsWithAssignmentsRequest {

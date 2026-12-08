@@ -278,6 +278,14 @@ mod tests {
     }
 
     #[test]
+    fn given_a_wire_name_when_inspecting_should_be_non_empty_and_debug_its_text() {
+        let name = WireName::new("orders").unwrap();
+
+        assert!(!name.is_empty());
+        assert_eq!(format!("{name:?}"), r#"WireName("orders")"#);
+    }
+
+    #[test]
     fn wire_name_empty_rejected() {
         assert!(WireName::new("").is_err());
     }

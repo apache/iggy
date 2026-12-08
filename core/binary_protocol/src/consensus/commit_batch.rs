@@ -254,6 +254,30 @@ mod tests {
         }
     }
 
+    /// The flags byte is on the wire: bit 0 storage recovering, bit 1 acks
+    /// fenced, bit 2 leaving.
+    #[test]
+    fn given_one_flag_bit_when_reading_a_commit_reply_entry_should_report_only_that_flag() {
+        let entry = CommitReplyEntry::new(7, 1, 2, 3, 1, 0);
+        for (flags, expected) in [
+            (0b001, (true, false, false)),
+            (0b010, (false, true, false)),
+            (0b100, (false, false, true)),
+        ] {
+            let flagged = CommitReplyEntry { flags, ..entry };
+            assert_eq!(
+                (
+                    flagged.storage_recovering(),
+                    flagged.acks_fenced(),
+                    flagged.leaving()
+                ),
+                expected,
+                "flags {flags:#05b}"
+            );
+            assert_eq!(flagged.validate(), Ok(()), "flags {flags:#05b}");
+        }
+    }
+
     #[test]
     fn given_every_state_byte_when_decoding_should_accept_only_the_three_states() {
         for byte in 0..=u8::MAX {
@@ -281,5 +305,18 @@ mod tests {
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX).is_some());
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX + 1).is_none());
         assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_398_096);
+    }
+
+    #[test]
+    fn given_the_reply_frame_limit_when_sizing_should_refuse_one_entry_past_it() {
+        assert_eq!(COMMIT_REPLY_BATCH_ENTRIES_MAX, 1_677_715);
+        assert_eq!(
+            batch_frame_size::<CommitReplyEntry>(COMMIT_REPLY_BATCH_ENTRIES_MAX),
+            Some(64 * 1024 * 1024 - 8)
+        );
+        assert_eq!(
+            batch_frame_size::<CommitReplyEntry>(COMMIT_REPLY_BATCH_ENTRIES_MAX + 1),
+            None
+        );
     }
 }

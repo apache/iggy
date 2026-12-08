@@ -21,7 +21,7 @@
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;
-use crate::{LocalPipeline, ViewChangeReason};
+use crate::{LocalPipeline, RecoveryReply, ViewChangeReason};
 use iggy_binary_protocol::DoViewChangeHeader;
 use server_common::sharding::METADATA_GROUP;
 
@@ -485,7 +485,7 @@ fn given_an_empty_vote_for_the_next_view_should_keep_the_primary_in_its_view() {
     assert_eq!(consensus.view(), VIEW);
 }
 
-/// With 4 replicas `max_faulty` is 1, but a view-change quorum is 3. A
+/// With 4 replicas f = (4 - 1) / 2 is 1, but a view-change quorum is 3. A
 /// `DoViewChange` pulls every replica into its view, so one vote beside a
 /// replica that entered the view alone must not send one.
 #[test]
@@ -515,4 +515,66 @@ fn given_two_replicas_when_a_replica_is_alone_in_a_view_change_should_wait_for_t
 
     assert!(!sends_do_view_change(&alone), "{alone:?}");
     assert!(sends_do_view_change(&with_peer), "{with_peer:?}");
+}
+/// A barred replica answers a vote with an empty one, but not while it still
+/// binds its recovery view: it does not know yet which view it is in.
+#[test]
+fn given_a_barred_replica_awaiting_its_recovery_view_when_a_peer_votes_should_answer_only_once_bound()
+ {
+    let consensus = replica(BACKUP);
+    consensus.set_recovered_log_complete(false);
+    consensus.set_recovery_election_allowed(false);
+    consensus.require_recovery_view();
+
+    assert!(start_view_change(&consensus, CANDIDATE, NEXT_VIEW).is_empty());
+
+    for member in [PRIMARY, CANDIDATE] {
+        consensus.record_recovery_view(RecoveryReply {
+            member,
+            view: VIEW,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert!(!consensus.awaits_recovery_view());
+    let actions = start_view_change(&consensus, CANDIDATE, NEXT_VIEW);
+    assert!(sends_do_view_change(&actions), "{actions:?}");
+}
+
+/// A vote counts toward a `DoViewChange` only for the view this replica is
+/// changing to: not for an older view, not for its own view while normal,
+/// and not for its view once it votes to leave it.
+#[test]
+fn given_a_vote_for_a_view_it_is_not_changing_to_when_counted_should_send_no_do_view_change() {
+    /// Led by `CANDIDATE`, so `BACKUP` is a backup there too.
+    const CHANGING_VIEW: u32 = 4;
+    for (case, changing, leaving, vote_view) in [
+        ("older view", true, false, CHANGING_VIEW - 1),
+        ("own view while normal", false, false, VIEW),
+        (
+            "own view while voting to leave it",
+            true,
+            true,
+            CHANGING_VIEW,
+        ),
+    ] {
+        let consensus = replica(BACKUP);
+        if changing {
+            let _ = consensus.enter_view_change(
+                PLANE,
+                CHANGING_VIEW,
+                ViewChangeReason::ReceivedStartViewChange,
+            );
+        }
+        if leaving {
+            let _ = consensus.vote_for_next_view(PLANE, ViewChangeReason::ViewChangeStatusTimeout);
+            assert!(consensus.votes_to_leave_view(), "{case}");
+        }
+
+        let actions = start_view_change(&consensus, PRIMARY, vote_view);
+
+        assert!(!sends_do_view_change(&actions), "{case}: {actions:?}");
+    }
 }

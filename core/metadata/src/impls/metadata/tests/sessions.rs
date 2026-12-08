@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admission::primary_with_clients;
+use super::logouts::GROUP_MEMBER_USER;
 use super::*;
 
 #[test]
@@ -154,6 +156,51 @@ async fn given_a_token_expired_at_the_prepare_timestamp_when_registering_should_
         Err(MetadataSubmitError::Unauthenticated)
     );
     assert!(!metadata.client_table.borrow().contains(77));
+}
+
+/// A caught-up primary checks the proof before it prepares the register, so
+/// a refused login answers at once instead of waiting for a quorum.
+#[compio::test]
+async fn given_a_caught_up_primary_when_registering_with_a_wrong_proof_should_refuse_before_preparing()
+ {
+    const REFUSED_CLIENT: u128 = 21;
+    const ADMITTED_CLIENT: u128 = 22;
+    let metadata = primary_with_clients(
+        NoopBus,
+        session_users(),
+        StreamsInner::new(),
+        GROUP_MEMBER_USER,
+        std::iter::empty(),
+    );
+    let consensus = metadata.consensus.as_ref().unwrap();
+    // The user was created at 1, so a proof naming 2 is for another user.
+    for (client, user_created_at, refused) in
+        [(REFUSED_CLIENT, 2, true), (ADMITTED_CLIENT, 1, false)]
+    {
+        let registration = RegisterRequest {
+            credential: CredentialProof::account(user_created_at, 1),
+            bind_verifier: [0x5a; 32],
+        };
+        let mut register = std::pin::pin!(metadata.submit_register_in_process(
+            client,
+            GROUP_MEMBER_USER,
+            registration
+        ));
+        let polled = futures::poll!(register.as_mut());
+        if refused {
+            assert!(
+                matches!(
+                    polled,
+                    std::task::Poll::Ready(Err(MetadataSubmitError::Unauthenticated))
+                ),
+                "{polled:?}"
+            );
+            assert_eq!(consensus.pipeline_len(), 0);
+        } else {
+            assert!(polled.is_pending());
+            assert_eq!(consensus.pipeline_len(), 1);
+        }
+    }
 }
 
 // The login frame's `client` field is caller-supplied and
@@ -367,23 +414,31 @@ async fn given_committed_lifecycle_intent_when_waiting_for_completion_should_not
         "a committed intent cannot prove its final outcome before every partition finishes"
     );
 
-    metadata
-        .submit_complete_lifecycle_in_process(
-            CompleteLifecycleRequest::new(
-                intent_op,
-                0,
-                vec![LifecycleCompletion {
-                    topic_id: 0,
-                    partition_id: 0,
-                    partition_op: 1,
-                }],
-            )
-            .unwrap(),
-            0,
+    // A batch for another stream does not apply, and the reporter learns it
+    // from the result.
+    for (stream_id, applied) in [(1, false), (0, true)] {
+        let completion = CompleteLifecycleRequest::new(
+            intent_op,
+            stream_id,
+            vec![LifecycleCompletion {
+                topic_id: 0,
+                partition_id: 0,
+                partition_op: 1,
+            }],
         )
-        .await
         .unwrap();
-    assert!(!metadata.mux_stm.streams().lifecycle_pending(intent_op));
+        assert_eq!(
+            metadata
+                .submit_complete_lifecycle_in_process(completion, 0)
+                .await,
+            Ok(applied),
+            "stream {stream_id}"
+        );
+        assert_eq!(
+            metadata.mux_stm.streams().lifecycle_pending(intent_op),
+            !applied
+        );
+    }
     let final_reply = metadata
         .client_table
         .borrow()

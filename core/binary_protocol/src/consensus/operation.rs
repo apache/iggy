@@ -528,6 +528,41 @@ mod tests {
     }
 
     #[test]
+    fn given_codes_this_build_defines_when_checking_should_be_known() {
+        for code in [0, 1, 128, 160, 171] {
+            assert!(Operation::is_known_code(code), "operation code {code}");
+        }
+    }
+
+    #[test]
+    fn given_partition_fences_when_classifying_should_be_the_only_lifecycle_operations() {
+        for code in 0..=u8::MAX {
+            if !Operation::is_known_code(code) {
+                continue;
+            }
+            let operation: Operation = bytemuck::checked::cast(code);
+            assert_eq!(
+                operation.is_partition_lifecycle(),
+                matches!(code, 167..=169),
+                "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_data_plane_and_session_operations_when_classifying_should_not_be_result_framed() {
+        for operation in [
+            Operation::SendMessages,
+            Operation::RollSegment,
+            Operation::Register,
+            Operation::NonReplicated,
+        ] {
+            assert!(!operation.is_result_framed(), "{operation:?}");
+        }
+        assert!(Operation::StoreConsumerOffset.is_result_framed());
+    }
+
+    #[test]
     fn given_rewrap_operation_when_classifying_should_be_internal_metadata_and_not_client_allowed()
     {
         let rewrap = Operation::RewrapStreamKeys;

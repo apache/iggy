@@ -529,7 +529,7 @@ where
     /// Records that learner `node` was served this group's history through `op`.
     pub fn note_staged(&self, node: u8, op: u64) {
         let mut staged = self.staged_learners.borrow_mut();
-        let through = staged.entry(node).or_default();
+        let through = staged.get_or_insert_default().entry(node).or_default();
         *through = (*through).max(op);
     }
 
@@ -548,15 +548,20 @@ where
         let commit = self.consensus().commit_min();
         self.staged_learners
             .borrow()
-            .get(&node)
+            .as_ref()
+            .and_then(|staged| staged.get(&node))
             .is_some_and(|through| through.saturating_add(lag) >= commit)
     }
 
     /// Forgets the progress of every node `stages` no longer names.
     pub fn retain_staged(&self, stages: impl Fn(u8) -> bool) {
-        self.staged_learners
-            .borrow_mut()
-            .retain(|node, _| stages(*node));
+        let mut progress = self.staged_learners.borrow_mut();
+        if let Some(learners) = progress.as_mut() {
+            learners.retain(|node, _| stages(*node));
+            if learners.is_empty() {
+                *progress = None;
+            }
+        }
     }
 
     /// Whether every write the source accepted settled, so its cut can follow.

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::commit_walk::adopt_view;
 use super::*;
 
 /// Register is the one op that still honors the catch-up gate (its
@@ -497,6 +498,7 @@ async fn given_a_durable_pairing_and_a_failed_trim_when_retrying_at_the_same_op_
 #[compio::test]
 async fn given_a_saved_snapshot_and_failed_superblock_when_retrying_should_finish_the_same_checkpoint()
  {
+    const RETRY_FAILED: &str = "checkpoint superblock write failed again; withholding WAL drain";
     let directory = tempfile::tempdir().unwrap();
     let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir).unwrap();
@@ -562,15 +564,34 @@ async fn given_a_saved_snapshot_and_failed_superblock_when_retrying_should_finis
     // A failed write may have reached the disk, so each retry must keep
     // the snapshot that it paired: a capture here would trip the boundary.
     STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::TableCaptured));
-    metadata.checkpoint_if_needed(consensus, journal).await;
+    let retry_failures = |events: Vec<LoggedEvent>| -> Vec<LoggedEvent> {
+        events
+            .into_iter()
+            .filter(|event| event.field("message") == Some(RETRY_FAILED))
+            .collect()
+    };
+    let ((), events) = logged_events_while(metadata.checkpoint_if_needed(consensus, journal)).await;
     assert_eq!(
         superblock.writes.get(),
         2,
         "the retry writes the superblock"
     );
     assert!(coordinator.checkpoint_pending.get());
+    assert_eq!(
+        retry_failures(events),
+        [LoggedEvent {
+            target: "iggy.metadata.diag",
+            level: tracing::Level::ERROR,
+            fields: vec![
+                ("checkpoint_op", "1".to_owned()),
+                ("message", RETRY_FAILED.to_owned()),
+                ("plane", "metadata".to_owned()),
+                ("replica_id", "0".to_owned()),
+            ],
+        }]
+    );
     superblock.fail.set(false);
-    metadata.checkpoint_if_needed(consensus, journal).await;
+    let ((), events) = logged_events_while(metadata.checkpoint_if_needed(consensus, journal)).await;
     assert_eq!(
         STOP_CHECKPOINT_AFTER.take(),
         Some(CheckpointBoundary::TableCaptured),
@@ -579,6 +600,7 @@ async fn given_a_saved_snapshot_and_failed_superblock_when_retrying_should_finis
     assert!(!coordinator.checkpoint_pending.get());
     assert_eq!(coordinator.superblock_checkpoint_op.get(), 1);
     assert_eq!(superblock.writes.get(), 3);
+    assert_eq!(retry_failures(events), []);
     metadata.checkpoint_if_needed(consensus, journal).await;
     assert_eq!(superblock.writes.get(), 3);
 }
@@ -781,7 +803,7 @@ const TAIL_USER: u32 = 7;
 
 /// The snapshot at `snapshot_op` and the client table of a primary that
 /// committed `tail` requests of [`TAIL_CLIENT`] above it.
-fn transfer_with_tail(snapshot_op: u64, tail: u64) -> (Vec<u8>, ClientTable) {
+pub(super) fn transfer_with_tail(snapshot_op: u64, tail: u64) -> (Vec<u8>, ClientTable) {
     let mut table = ClientTable::new(CLIENTS_TABLE_MAX);
     table.commit_capacity(CLIENTS_TABLE_MAX).unwrap();
     table
@@ -1392,15 +1414,18 @@ async fn given_a_crash_after_the_transfer_truncate_when_restarting_should_stay_c
 #[compio::test]
 async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_keep_its_prefix() {
     const FIRST_TAIL: u64 = TRANSFER_FLOOR + 1;
+    const DROPPED_WARNING_START: &str = "state transfer dropped ";
     for coordinated in [true, false] {
-        for (retained, boundary_matches, bound_at_boundary) in [
-            (TRANSFER_FLOOR, true, false),
-            (FIRST_TAIL, true, false),
-            (TRANSFER_RECEIVER_HEAD, true, false),
-            (FIRST_TAIL, false, false),
-            (TRANSFER_RECEIVER_HEAD, false, false),
-            (FIRST_TAIL, false, true),
-            (TRANSFER_RECEIVER_HEAD, false, true),
+        // `dropped` counts the entries above `retained` and a boundary that
+        // does not match, which the operator is warned about.
+        for (retained, boundary_matches, bound_at_boundary, dropped) in [
+            (TRANSFER_FLOOR, true, false, 2),
+            (FIRST_TAIL, true, false, 1),
+            (TRANSFER_RECEIVER_HEAD, true, false, 0),
+            (FIRST_TAIL, false, false, 2),
+            (TRANSFER_RECEIVER_HEAD, false, false, 1),
+            (FIRST_TAIL, false, true, 2),
+            (TRANSFER_RECEIVER_HEAD, false, true, 1),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let md = transfer_receiver(directory.path(), coordinated).await;
@@ -1476,15 +1501,16 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
             let mut snapshot =
                 IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
             snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-            md.install_state_transfer(
+            consensus.set_local_dvc_suffix(consensus::DvcSuffix::empty());
+            let (installed, events) = logged_events_while(md.install_state_transfer(
                 &snapshot.encode().unwrap(),
                 Vec::new(),
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
-            )
-            .await
-            .unwrap();
+            ))
+            .await;
+            installed.unwrap();
             assert_eq!(
                 journal.last_op(),
                 Some(retained),
@@ -1496,9 +1522,52 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
                     .is_some(),
                 boundary_matches
             );
-            if bound_at_boundary {
-                assert!(consensus.history_certificate().unwrap().op < TRANSFER_FLOOR);
-            }
+            let dropped_warnings: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    event
+                        .field("message")
+                        .is_some_and(|message| message.starts_with(DROPPED_WARNING_START))
+                })
+                .collect();
+            let expected_warnings: Vec<_> = (dropped > 0)
+                .then(|| LoggedEvent {
+                    target: "metadata::impls::metadata",
+                    level: tracing::Level::WARN,
+                    fields: vec![
+                        (
+                            "message",
+                            format!("{DROPPED_WARNING_START}{dropped} unvouched journal entries"),
+                        ),
+                        ("removed", dropped.to_string()),
+                        ("snapshot_seq", TRANSFER_FLOOR.to_string()),
+                        ("truncate_from", (retained + 1).to_string()),
+                    ],
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(
+                dropped_warnings, expected_warnings,
+                "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+            );
+            // A binding to the removed boundary falls below the floor.
+            let bound_op = if bound_at_boundary {
+                TRANSFER_FLOOR - 1
+            } else {
+                retained
+            };
+            assert_eq!(
+                consensus.history_certificate().unwrap().op,
+                bound_op,
+                "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+            );
+            // A suffix cached before a removal offers bodies this replica
+            // no longer holds.
+            assert_eq!(
+                consensus.local_dvc_suffix_stale(),
+                retained < TRANSFER_RECEIVER_HEAD || !boundary_matches,
+                "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+            );
             for (op, checksum) in &expected {
                 assert_eq!(
                     journal
@@ -1522,6 +1591,55 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
             );
         }
     }
+}
+
+/// The truncate removes the entry that the durable binding names, so the
+/// lowered binding must reach the superblock first. When that write fails,
+/// the install refuses and keeps the whole WAL.
+#[compio::test]
+async fn given_a_failed_superblock_write_when_an_install_lowers_the_binding_should_refuse_and_keep_the_wal()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let md = transfer_receiver(directory.path(), false).await;
+    assert!(
+        !md.consensus.as_ref().unwrap().history_certified(),
+        "no entry above the floor is vouched, so the install truncates from it"
+    );
+    // The receiver's write used A. Refuse B's atomic rename.
+    std::fs::create_dir(
+        directory
+            .path()
+            .join(crate::impls::METADATA_DIR)
+            .join(journal::superblock::SLOT_FILE_NAMES[1]),
+    )
+    .unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = md
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+        )
+        .await;
+
+    assert!(
+        matches!(
+            installed,
+            Err(SnapshotError::HistoryBindingNotDurable {
+                snapshot_seq: TRANSFER_FLOOR
+            })
+        ),
+        "{installed:?}"
+    );
+    assert_eq!(
+        md.journal.as_ref().unwrap().handle().last_op(),
+        Some(TRANSFER_RECEIVER_HEAD)
+    );
 }
 
 #[compio::test]
@@ -2262,6 +2380,103 @@ async fn given_a_pending_wal_trim_when_a_request_arrives_should_queue_it_until_t
         Some(consensus.sequencer().current_sequence()),
         "the tick promotes the queued request once the trim ended"
     );
+}
+
+/// The superblock holds only the view its write captured. A view adopted
+/// while that write is in flight is not durable when the write lands, so
+/// the send that waited on it stays withheld until the next write.
+#[compio::test]
+async fn given_a_view_adopted_during_a_superblock_write_when_it_lands_should_withhold_the_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let superblock = Rc::new(CheckpointSuperblock::default());
+    let (md, _jobs) = job_metadata(dir.path(), 0, 3, Some(Rc::clone(&superblock))).await;
+    let consensus = md.consensus.as_ref().unwrap();
+    adopt_view(consensus, 1, 0);
+    superblock.park.set(true);
+    {
+        let mut persist = std::pin::pin!(md.persist_superblock_if_needed(consensus));
+        assert!(futures::poll!(persist.as_mut()).is_pending());
+        assert_eq!(superblock.writes.get(), 1);
+        adopt_view(consensus, 2, 0);
+        assert!(!persist.await, "the write holds view 1 only");
+    }
+    assert!(consensus.needs_superblock_persist());
+
+    superblock.park.set(false);
+    assert!(md.persist_superblock_if_needed(consensus).await);
+    assert!(!consensus.needs_superblock_persist());
+    assert_eq!(superblock.writes.get(), 2);
+}
+
+/// Diagnostics read the count to find a replica fenced by its disk.
+#[compio::test]
+async fn given_failing_superblock_writes_when_one_lands_should_count_them_then_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let superblock = Rc::new(CheckpointSuperblock::default());
+    let (md, _jobs) = job_metadata(dir.path(), 0, 3, Some(Rc::clone(&superblock))).await;
+    let consensus = md.consensus.as_ref().unwrap();
+    adopt_view(consensus, 1, 0);
+    superblock.fail.set(true);
+    for failures in 1..=2 {
+        md.superblock_retry_after_micros.set(0);
+        assert!(!md.persist_superblock_if_needed(consensus).await);
+        assert_eq!(md.superblock_write_failures(), failures);
+    }
+
+    superblock.fail.set(false);
+    md.superblock_retry_after_micros.set(0);
+    assert!(md.persist_superblock_if_needed(consensus).await);
+    assert_eq!(md.superblock_write_failures(), 0);
+}
+
+/// A wall clock that stands still, so a test can read exactly a deadline.
+struct FixedClock(u64);
+
+impl clock::Clock for FixedClock {
+    type Realtime = IggyTimestamp;
+
+    fn realtime(&self) -> Self::Realtime {
+        IggyTimestamp::from(self.0)
+    }
+}
+
+/// The backoff after a failed write ends at its deadline, so the retry
+/// runs when the clock reads the deadline, not one tick later.
+#[compio::test]
+async fn given_a_superblock_retry_deadline_when_the_clock_reaches_it_should_write_again() {
+    const NOW_MICROS: u64 = 1_700_000_000_000_000;
+    for (retry_after, written) in [(NOW_MICROS + 1, false), (NOW_MICROS, true)] {
+        let consensus = VsrConsensus::with_clock(
+            1,
+            0,
+            3,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+            consensus::ConsensusClock::new(Rc::new(FixedClock(NOW_MICROS))),
+        );
+        consensus.init();
+        let superblock = Rc::new(CheckpointSuperblock::default());
+        let md: IggyMetadata<_, (), (), TestMux, CheckpointSuperblock> = IggyMetadata::new(
+            Some(consensus),
+            None,
+            None,
+            Some(Rc::clone(&superblock)),
+            TestMux::default(),
+            None,
+        );
+        let consensus = md.consensus.as_ref().unwrap();
+        adopt_view(consensus, 1, 0);
+        md.superblock_retry_after_micros.set(retry_after);
+
+        assert_eq!(
+            md.persist_superblock_if_needed(consensus).await,
+            written,
+            "retry after {retry_after}"
+        );
+        assert_eq!(superblock.writes.get(), usize::from(written));
+        assert_eq!(consensus.needs_superblock_persist(), !written);
+    }
 }
 
 /// The unvouched boundary is removed too. A durable snapshot can anchor the

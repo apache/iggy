@@ -777,6 +777,28 @@ mod tests {
             assert!(body.len() <= MAX_JOIN_ANSWER_LEN);
             assert_eq!(decode_decision(&body), Ok(decision));
         }
+        let directory = JoinDecision::Accepted(acceptance(MAX_JOIN_MEMBERS));
+        assert_eq!(
+            encode_decision(&directory).expect("encodes").len() + JoinVoters::MAX_LEN,
+            MAX_JOIN_ANSWER_LEN
+        );
+    }
+
+    #[test]
+    fn given_each_refusal_when_labeled_should_use_its_stable_name() {
+        for (refusal, label) in [
+            (JoinRefusal::UnknownOperation, "unknown_operation"),
+            (JoinRefusal::SecretMismatch, "secret_mismatch"),
+            (JoinRefusal::Consumed, "consumed"),
+            (JoinRefusal::Expired, "expired"),
+            (JoinRefusal::Cancelled, "cancelled"),
+            (JoinRefusal::Unavailable, "unavailable"),
+            (JoinRefusal::EndpointMismatch, "endpoint_mismatch"),
+            (JoinRefusal::SlotMismatch { admitted: 3 }, "slot_mismatch"),
+        ] {
+            assert_eq!(refusal.as_str(), label);
+            assert_eq!(refusal.to_string(), label);
+        }
     }
 
     #[test]
@@ -811,6 +833,9 @@ mod tests {
             body
         };
         let truncated = accepted[..accepted.len() - 1].to_vec();
+        let mut repeated_second_member =
+            encode_decision(&JoinDecision::Accepted(acceptance(3))).expect("encodes");
+        repeated_second_member[ACCEPTED_FIXED_LEN + 2 * MEMBER_LEN] = 1;
         let length = |expected, actual| JoinWireError::Length { expected, actual };
         for (body, error) in [
             (vec![9], JoinWireError::AnswerKind(9)),
@@ -837,6 +862,7 @@ mod tests {
                 with(ACCEPTED_FIXED_LEN + MEMBER_LEN, 0),
                 JoinWireError::DuplicateMember(0),
             ),
+            (repeated_second_member, JoinWireError::DuplicateMember(1)),
         ] {
             assert_eq!(decode_decision(&body), Err(error), "{body:?}");
         }

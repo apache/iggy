@@ -358,7 +358,11 @@ where
     /// Monotonic deadline of the drain before this source's cut.
     pub(crate) handover_drain: Option<std::time::Instant>,
     /// Per staged learner node, the op through which the primary served it.
-    pub(crate) staged_learners: RefCell<BTreeMap<u8, u64>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "an idle partition stores only the pointer"
+    )]
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].

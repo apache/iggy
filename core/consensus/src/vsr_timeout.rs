@@ -727,6 +727,37 @@ mod tests {
             ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare),
             AFTER
         );
+        timeouts.backoff_prepare(salt);
+        let first = AFTER << 1;
+        let waited = ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare);
+        assert!(
+            (first..=2 * first).contains(&waited),
+            "a restart must back off from the first attempt again: waited {waited} ticks"
+        );
+    }
+
+    #[test]
+    fn given_configured_retransmit_intervals_when_started_should_fire_after_them() {
+        const RETRANSMIT: u64 = 3;
+        const REQUEST_START_VIEW: u64 = 5;
+        let (clock, mut timeouts) = manager();
+        timeouts.set_view_change_retransmit_ticks(RETRANSMIT);
+        timeouts.set_request_start_view_ticks(REQUEST_START_VIEW);
+        assert_eq!(timeouts.request_start_view_ticks(), REQUEST_START_VIEW);
+
+        for (kind, after) in [
+            (TimeoutKind::StartViewChangeMessage, RETRANSMIT),
+            (TimeoutKind::DoViewChangeMessage, RETRANSMIT),
+            (TimeoutKind::RequestStartViewMessage, REQUEST_START_VIEW),
+        ] {
+            timeouts.start(kind);
+            assert_eq!(
+                ticks_until_fired(&clock, &timeouts, kind),
+                after,
+                "{kind:?}"
+            );
+            timeouts.stop(kind);
+        }
     }
 
     #[test]
@@ -782,6 +813,16 @@ mod tests {
             ticks_until_fired(&clock, &timeouts, TimeoutKind::ViewChangeStatus),
             AFTER
         );
+    }
+
+    #[test]
+    fn given_fixed_inputs_when_drawing_jitter_should_draw_the_reference_value() {
+        // XXH3-64 with seed 7 of the attempt in the high and the tick in the low
+        // 64 bits, little-endian, computed outside this crate. A seeded run
+        // replays only while every build draws the same value.
+        assert_eq!(jitter(7, 3, 1000, u64::MAX), 0x6656_4144_c71e_904b);
+        assert_eq!(jitter(7, 4, 1000, u64::MAX), 0x86c2_c5cc_8ad5_254c);
+        assert_eq!(jitter(7, 3, 1000, 99), 59);
     }
 
     #[test]

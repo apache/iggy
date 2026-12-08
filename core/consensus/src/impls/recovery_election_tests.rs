@@ -33,6 +33,8 @@ use iggy_binary_protocol::{
     RequestStartViewHeader, StartViewChangeHeader, StartViewHeader,
 };
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+use server_common::tracing_capture::{LoggedEvent, logged_events};
+use tracing::Level;
 
 const REPLICA_COUNT: u8 = 3;
 /// Primary of `OLD_VIEW`, crashed holding only part of what it committed.
@@ -936,6 +938,93 @@ fn given_untrusted_primary_candidate_when_a_quorum_reports_should_wait_for_every
     candidate.start_pending_view(plane);
     assert_eq!(candidate.status(), Status::Normal);
     assert!(!candidate.has_untrusted_log());
+}
+
+/// A restarted candidate that elected alone on its untrusted log, halted
+/// in the view change it leads.
+fn halted_candidate(plane: PlaneKind) -> VsrConsensus<NoopBus, LocalPipeline> {
+    let candidate = restarted(LAGGING_BACKUP, LAGGING_HEAD, false);
+    while candidate.status() == Status::Recovering {
+        advance_and_tick(&candidate, plane);
+    }
+    assert_eq!(candidate.status(), Status::ViewChange);
+    assert!(candidate.has_untrusted_log());
+    candidate
+}
+
+/// The halt looks like an ordinary stuck view change, so the warning names
+/// the view, its primary and the voters whose `DoViewChange` it waits for.
+#[test]
+fn given_an_untrusted_candidate_when_its_view_change_halts_should_warn_naming_the_voters_it_awaits()
+{
+    const HALTED_VIEW: u32 = OLD_VIEW + 1;
+    let plane = PlaneKind::Partitions;
+    let candidate = halted_candidate(plane);
+    assert_eq!(candidate.view(), HALTED_VIEW);
+
+    let events = logged_events(|| {
+        let _ = candidate.handle_view_change_status_timeout(plane);
+    });
+
+    assert_eq!(
+        events
+            .into_iter()
+            .filter(|event| event.level == Level::WARN)
+            .collect::<Vec<_>>(),
+        [LoggedEvent {
+            target: "consensus::impls",
+            level: Level::WARN,
+            fields: vec![
+                ("awaited_do_view_change", "[0, 2]".to_owned()),
+                (
+                    "message",
+                    "view change halted: this replica elected on a log that may lack \
+                     acknowledged ops, so no view starts until a quorum of replicas with \
+                     intact logs, or every replica, reports"
+                        .to_owned()
+                ),
+                ("namespace_raw", group().to_string()),
+                ("primary", LAGGING_BACKUP.to_string()),
+                ("replica", LAGGING_BACKUP.to_string()),
+                ("view", HALTED_VIEW.to_string()),
+                ("view_change_timeouts", "1".to_owned()),
+            ],
+        }]
+    );
+}
+
+/// A halt can last hours, so the warning repeats on the 1st, 2nd, 4th ...
+/// 64th status timeout and then on every 64th, with the count so far.
+#[test]
+fn given_a_halted_untrusted_view_change_when_status_timeouts_repeat_should_warn_on_powers_of_two_then_every_64th()
+ {
+    const TIMEOUTS: u32 = 193;
+    const WARNED: [u32; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 192];
+    let plane = PlaneKind::Partitions;
+    let candidate = halted_candidate(plane);
+
+    let warned: Vec<(u32, Option<String>)> = (1..=TIMEOUTS)
+        .flat_map(|timeout| {
+            logged_events(|| {
+                let _ = candidate.handle_view_change_status_timeout(plane);
+            })
+            .into_iter()
+            .filter(|event| event.level == Level::WARN)
+            .map(move |event| {
+                let count = event
+                    .fields
+                    .into_iter()
+                    .find(|(name, _)| *name == "view_change_timeouts")
+                    .map(|(_, count)| count);
+                (timeout, count)
+            })
+        })
+        .collect();
+
+    assert_eq!(
+        warned,
+        WARNED.map(|timeout| (timeout, Some(timeout.to_string())))
+    );
 }
 
 /// The lagging backup never restarted, so it trusts its log and is the

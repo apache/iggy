@@ -484,6 +484,207 @@ fn given_a_committed_bind_reply_when_reading_should_tell_bound_from_refused() {
     assert!(NodeBinding::try_from(&[0u8, 0][..]).is_err());
 }
 
+#[test]
+fn given_admissions_in_every_state_when_listing_bound_nodes_should_list_bound_disks_in_slot_order()
+{
+    let bound_slots = |state: &ClusterState| {
+        state
+            .bound_nodes()
+            .map(|admission| admission.slot.get())
+            .collect::<Vec<_>>()
+    };
+    let mut state = bound_cluster();
+    assert_eq!(bound_slots(&state), [3, 5]);
+
+    let pending = admission_from(14, state.revision, None, "10.0.0.11");
+    assert_eq!(
+        reply(&state.manage(&pending, &StreamsInner::new(), &client(14), at(START_US))).node_id,
+        4
+    );
+    assert_eq!(
+        bound_slots(&state),
+        [3, 5],
+        "a pending admission has no disk yet"
+    );
+    reply(&state.bind(&bind(14, 79), &server(15), at(START_US)));
+    assert_eq!(bound_slots(&state), [3, 4, 5]);
+
+    let cancelled = admission_from(16, state.revision, None, "10.0.0.12");
+    assert_eq!(
+        reply(&state.manage(&cancelled, &StreamsInner::new(), &client(16), at(START_US))).node_id,
+        6
+    );
+    reply(&state.manage(
+        &cancel(17, 16, 16),
+        &StreamsInner::new(),
+        &client(17),
+        at(START_US),
+    ));
+    assert_eq!(
+        bound_slots(&state),
+        [3, 4, 5],
+        "a cancelled admission never gets a disk"
+    );
+}
+
+#[test]
+fn given_a_pending_admission_when_binding_from_another_proposer_or_an_unbound_disk_should_refuse() {
+    let mut state = ClusterState::default();
+    admitted(&mut state, 10);
+    let before = state.clone();
+    let rows = [
+        (
+            bind(10, 77),
+            ApplyContext {
+                client_id: CLIENT,
+                ..server(11)
+            },
+            BindClusterNodeResult::Unauthorized,
+            "a client session",
+        ),
+        (
+            bind(10, 77),
+            ApplyContext {
+                user_id: ADMIN,
+                ..server(11)
+            },
+            BindClusterNodeResult::Unauthorized,
+            "a signed-in user",
+        ),
+        (
+            bind(10, 0),
+            server(11),
+            BindClusterNodeResult::AdmissionRefused,
+            "an unbound disk",
+        ),
+    ];
+    for (request, context, result, rule) in rows {
+        let refused = state.bind(&request, &context, at(START_US));
+        assert_eq!(refused.code, u32::from(result), "{rule}");
+        assert_eq!(state, before, "{rule}");
+    }
+    reply(&state.bind(&bind(10, 77), &server(11), at(START_US)));
+}
+
+#[test]
+fn given_a_pending_admission_when_binding_at_its_expiry_should_bind_and_refuse_one_microsecond_later()
+ {
+    let mut state = ClusterState::default();
+    admitted(&mut state, 10);
+    let admission = state.admission(10).unwrap();
+    assert_eq!(
+        admission.state_at(EXPIRES_US),
+        ClusterOperationState::Pending
+    );
+    assert_eq!(
+        admission.state_at(EXPIRES_US + 1),
+        ClusterOperationState::Expired
+    );
+    let late = state
+        .clone()
+        .bind(&bind(10, 77), &server(11), at(EXPIRES_US + 1));
+    assert_refused(&late, BindClusterNodeResult::AdmissionRefused);
+    reply(&state.bind(&bind(10, 77), &server(11), at(EXPIRES_US)));
+}
+
+/// A bound node keeps its slot also once the static roster names it, as
+/// after it was promoted to a replica.
+#[test]
+fn given_bound_nodes_when_admitting_another_should_hand_out_only_a_free_slot() {
+    const PROMOTED_ROSTER: u32 = 0b1111;
+    let state = bound_cluster();
+    let admit = |static_roster: u32, requested_slot: Option<u8>| {
+        let mut request = admission_from(20, state.revision, requested_slot, "10.0.0.12");
+        request.static_roster = static_roster;
+        state
+            .clone()
+            .manage(&request, &StreamsInner::new(), &client(20), at(START_US))
+    };
+    for static_roster in [STATIC_ROSTER, PROMOTED_ROSTER] {
+        assert_eq!(
+            reply(&admit(static_roster, None)).node_id,
+            4,
+            "roster {static_roster:#b}"
+        );
+        for taken in [3, 5] {
+            assert_eq!(
+                admit(static_roster, Some(taken)).code,
+                u32::from(ManageClusterResult::NodeConflict),
+                "roster {static_roster:#b}, slot {taken}"
+            );
+        }
+    }
+}
+
+#[test]
+fn given_a_history_past_either_limit_when_validating_should_refuse_it_as_above_the_limit() {
+    const HISTORY_LIMIT: &str = "cluster history above its limit";
+    let mut full = full_history();
+    for index in full.requests.len()..MAX_CLUSTER_REQUESTS {
+        full.requests.insert(
+            u128::MAX - 1 - index as u128,
+            RequestRecord {
+                fingerprint: [0; 32],
+                operation_id: 2,
+            },
+        );
+    }
+    full.validate()
+        .expect("a history at both limits is consistent");
+
+    let mut admissions_over = full.clone();
+    let operation_id = MAX_CLUSTER_OPERATIONS as u64 + 1;
+    let mut record = admitted_record(operation_id);
+    record.state = AdmissionState::Cancelled;
+    record.verifier = None;
+    admissions_over.admissions.insert(operation_id, record);
+    admissions_over.revision = operation_id;
+    let mut requests_over = full;
+    requests_over.requests.insert(
+        u128::MAX,
+        RequestRecord {
+            fingerprint: [0; 32],
+            operation_id: 2,
+        },
+    );
+    for (state, rule) in [
+        (admissions_over, "one admission too many"),
+        (requests_over, "one request too many"),
+    ] {
+        assert!(
+            matches!(
+                state.validate(),
+                Err(SnapshotError::InvalidState(HISTORY_LIMIT))
+            ),
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn given_a_third_bound_node_when_validating_should_refuse_a_slot_or_endpoint_already_bound() {
+    const SHARED: &str = "bound admissions share a slot or replica endpoint";
+    let mut valid = bound_cluster();
+    bound_admission(&mut valid, 14, 4, "10.0.0.11");
+    valid
+        .validate()
+        .expect("three bound nodes on their own slots and endpoints");
+
+    let mut same_slot = valid.clone();
+    same_slot.admissions.get_mut(&14).unwrap().slot = ClusterNodeId::try_from(5).unwrap();
+    let mut same_endpoint = valid;
+    same_endpoint.admissions.get_mut(&14).unwrap().endpoint.ip = "10.0.0.9".to_owned();
+    for (state, rule) in [
+        (same_slot, "the slot of the first node"),
+        (same_endpoint, "the endpoint of the first node"),
+    ] {
+        assert!(
+            matches!(state.validate(), Err(SnapshotError::InvalidState(SHARED))),
+            "{rule}"
+        );
+    }
+}
+
 /// An admission of `10.0.0.9` into a three node static roster.
 #[test]
 fn given_a_static_node_when_binding_its_disk_should_record_it_once() {
@@ -1588,6 +1789,19 @@ pub fn admission_request(
     )
 }
 
+fn admission_from(
+    request_id: u128,
+    expected_revision: u64,
+    requested_slot: Option<u8>,
+    ip: &str,
+) -> ManageClusterResolvedRequest {
+    let mut request = admission_request(request_id, expected_revision, requested_slot, EXPIRES_US);
+    if let WireClusterAction::AdmitNode(admission) = &mut request.request.action {
+        admission.endpoint = endpoint(ip);
+    }
+    request
+}
+
 pub fn endpoint(ip: &str) -> WireNodeEndpoint {
     WireNodeEndpoint {
         name: WireName::new("joiner").unwrap(),
@@ -1955,6 +2169,23 @@ fn admitted(state: &mut ClusterState, op: u64) -> ManageClusterResolvedRequest {
     let request = admission_request(u128::from(op), state.revision, None, EXPIRES_US);
     reply(&state.manage(&request, &StreamsInner::new(), &client(op), at(START_US)));
     request
+}
+
+/// `10.0.0.9` bound to slot 5 by ops 10 and 11, then `10.0.0.10` bound to
+/// slot 3 by ops 12 and 13, so op order and slot order differ.
+pub fn bound_cluster() -> ClusterState {
+    let mut state = ClusterState::default();
+    bound_admission(&mut state, 10, 5, "10.0.0.9");
+    bound_admission(&mut state, 12, 3, "10.0.0.10");
+    state
+}
+
+/// Admits `ip` to `slot` at `op` and binds a disk numbered `op` at the
+/// next op.
+fn bound_admission(state: &mut ClusterState, op: u64, slot: u8, ip: &str) {
+    let request = admission_from(u128::from(op), state.revision, Some(slot), ip);
+    reply(&state.manage(&request, &StreamsInner::new(), &client(op), at(START_US)));
+    reply(&state.bind(&bind(op, u128::from(op)), &server(op + 1), at(START_US)));
 }
 
 /// `MAX_CLUSTER_OPERATIONS` cancelled admissions with request records, the

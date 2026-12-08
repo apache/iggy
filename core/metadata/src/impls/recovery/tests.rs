@@ -48,6 +48,8 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod reports;
+
 type TestStm = MuxStateMachine<()>;
 
 mod bootstrap;
