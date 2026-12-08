@@ -49,7 +49,7 @@ use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyByteSize, IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
@@ -176,6 +176,23 @@ pub struct GeoConfig {
     #[serde(default = "default_link_position_interval")]
     #[config_env(leaf)]
     pub link_position_interval: IggyDuration,
+    /// How much longer than its `message_expiry` a `geo_link` topic keeps
+    /// the messages that a peer did not pull yet. Past it, retention removes
+    /// them whatever the peer's position. Has no effect on a topic that
+    /// never expires.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_hold_max_age")]
+    #[config_env(leaf)]
+    pub link_hold_max_age: IggyDuration,
+    /// How many bytes more than its share of `max_topic_size` each partition
+    /// of a `geo_link` topic keeps for a peer that did not pull them yet.
+    /// Zero, the default, is unlimited. Has no effect on a topic without a
+    /// `max_topic_size`.
+    // The derived parser of a byte size takes no "unlimited".
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(default)]
+    #[config_env(leaf)]
+    pub link_hold_max_size: IggyByteSize,
 }
 
 impl Default for GeoConfig {
@@ -198,6 +215,8 @@ impl Default for GeoConfig {
             link_partition_read_bytes: default_link_partition_read_bytes(),
             link_partitions_per_read: default_link_partitions_per_read(),
             link_position_interval: default_link_position_interval(),
+            link_hold_max_age: default_link_hold_max_age(),
+            link_hold_max_size: IggyByteSize::default(),
         }
     }
 }
@@ -372,8 +391,8 @@ impl Display for GeoConfig {
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
              positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
              link_partition_read_bytes: {}, link_partitions_per_read: {}, \
-             link_position_interval: {}, recover_cluster_uid: {}, recover_unproven: {}, \
-             recover_accept_link_loss: {} }}",
+             link_position_interval: {}, link_hold_max_age: {}, link_hold_max_size: {}, \
+             recover_cluster_uid: {}, recover_unproven: {}, recover_accept_link_loss: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -386,6 +405,8 @@ impl Display for GeoConfig {
             self.link_partition_read_bytes,
             self.link_partitions_per_read,
             self.link_position_interval,
+            self.link_hold_max_age,
+            self.link_hold_max_size.as_human_string_with_zero_as_unlimited(),
             self.recover_cluster_uid,
             self.recover_unproven,
             self.recover_accept_link_loss
@@ -979,6 +1000,10 @@ fn default_link_position_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
+fn default_link_hold_max_age() -> IggyDuration {
+    IggyDuration::new_from_secs(7 * 24 * 60 * 60)
+}
+
 #[cfg(test)]
 mod tests {
     use figment::Figment;
@@ -1173,6 +1198,35 @@ mod tests {
         }
         for accepted in ["1 s", "1001 ms", "1 h"] {
             assert!(config(accepted).validate().is_ok(), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn given_the_link_hold_keys_when_loading_should_default_to_a_week_and_no_size_limit() {
+        let defaults: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
+        let tuned: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"2 h","link_hold_max_size":"10 GiB"}"#,
+        )
+        .unwrap();
+        let unlimited: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"0 s","link_hold_max_size":"unlimited"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            defaults.link_hold_max_age.get_duration(),
+            Duration::from_secs(7 * 24 * 60 * 60)
+        );
+        assert_eq!(defaults.link_hold_max_size.as_bytes_u64(), 0);
+        assert_eq!(
+            tuned.link_hold_max_age.get_duration(),
+            Duration::from_secs(2 * 60 * 60)
+        );
+        assert_eq!(tuned.link_hold_max_size.as_bytes_u64(), 10 << 30);
+        assert!(unlimited.link_hold_max_age.is_zero());
+        assert_eq!(unlimited.link_hold_max_size.as_bytes_u64(), 0);
+        for config in [defaults, tuned, unlimited] {
+            assert!(config.validate().is_ok(), "{config}");
         }
     }
 

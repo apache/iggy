@@ -954,6 +954,8 @@ mod tests {
             ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
             ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
             ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
+            ("IGGY_GEO_LINK_HOLD_MAX_AGE", "3 days"),
+            ("IGGY_GEO_LINK_HOLD_MAX_SIZE", "50 GiB"),
         ];
         let known = ServerConfig::all_env_var_names();
         for (name, value) in vars {
@@ -1001,6 +1003,11 @@ mod tests {
             cfg.geo.link_position_interval.get_duration(),
             Duration::from_millis(500)
         );
+        assert_eq!(
+            cfg.geo.link_hold_max_age.get_duration(),
+            Duration::from_secs(3 * 24 * 60 * 60)
+        );
+        assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
         for secret in [
             "IGGY_GEO_PEERS_0_LINK_PASSWORD",
             "IGGY_GEO_PEERS_0_LINK_TOKEN",

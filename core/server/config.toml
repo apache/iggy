@@ -1930,6 +1930,17 @@ handshake_grace = "10 s"
 # every message above it, so a lagging or stopped peer holds the origin's
 # retention.
 #link_position_interval = "1 s"
+# How much longer than a geo_link topic's message_expiry the position of a
+# peer keeps the messages that the peer did not pull yet. Past it, retention
+# removes them whatever the peer's position, and the peer skips them when it
+# returns. Only the primary of each partition reads it. No effect on a topic
+# that never expires. "0 s" keeps nothing past the expiry.
+#link_hold_max_age = "7 days"
+# How many bytes more than its share of max_topic_size each partition of a
+# geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
+# default, lets the peers hold the size without limit. No effect on a topic
+# without a max_topic_size.
+#link_hold_max_size = "unlimited"
 # The cluster_uid of a cluster that lost every disk, as the store identity
 # object "<prefix>/meta/identity" names it, whose geo topics this cluster
 # takes back from that store. Only replica 0 reads it: set it there, in the
