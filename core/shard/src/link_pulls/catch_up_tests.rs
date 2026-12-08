@@ -19,20 +19,23 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
+use iggy_binary_protocol::PartitionContext;
 use iggy_object_store::{
     KeyLayout, ManifestSegment, MemoryStore, ObjectPrefix, ObjectStore, PartitionManifest, PutBody,
     PutOptions, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
 };
+use peer_link::FetchedPartition;
 
 use super::bucket::{BucketReadError, read_manifest, read_segment};
-use super::catch_up::{index_position, take_batches};
-use super::tests::record;
+use super::catch_up::{behind_by_more_than_a_read, index_position, take_batches};
+use super::tests::{piece_of, record};
 use super::{
     CatchUp, CatchUpRead, HandoverGap, PeerBucket, PullState, SegmentRead, SegmentStart, TakeError,
 };
 use crate::peers::{PeerIdentity, PeerStatus, SharedPeerStatus};
 
 const INTERVAL: Duration = Duration::from_secs(5);
+const READ_BYTES: u32 = 1 << 20;
 
 fn segment(start_offset: u64, end_offset: u64) -> ManifestSegment {
     ManifestSegment {
@@ -163,6 +166,36 @@ fn given_an_origin_that_lost_its_tail_or_fenced_the_shadow_when_deciding_should_
             "{state:?}"
         );
     }
+}
+
+/// An answer of `count` messages from `first`, read when the origin's last
+/// committed offset was `current_offset`.
+fn answer_of(first: u64, count: u32, current_offset: u64) -> FetchedPartition {
+    FetchedPartition {
+        partition_id: 0,
+        status: Ok(()),
+        current_offset,
+        next_offset: first + u64::from(count),
+        messages_count: count,
+        context: PartitionContext::default(),
+        batches: vec![piece_of(first, count)],
+    }
+}
+
+#[test]
+fn given_link_answers_when_judging_the_backlog_should_count_only_more_than_a_read_left() {
+    assert!(
+        !behind_by_more_than_a_read(&answer_of(10, 1, 11), READ_BYTES),
+        "an answer that a commit overtook leaves one message, no backlog"
+    );
+    assert!(
+        !behind_by_more_than_a_read(&answer_of(10, 2, 11), READ_BYTES),
+        "an answer that reached the origin's end"
+    );
+    assert!(behind_by_more_than_a_read(
+        &answer_of(10, 2, 10_000_000),
+        READ_BYTES
+    ));
 }
 
 #[test]

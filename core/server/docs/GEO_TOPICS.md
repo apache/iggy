@@ -955,9 +955,13 @@ the sealed segments of the peer's `geo_link` topics from the peer's bucket when 
 falls far behind, so that the origin does not serve the whole backlog over the link. A node with a
 link and no store pulls everything over the link.
 
-1. A read of the link that stops at `link_partition_read_bytes` before the origin's end says that
-   the shadow partition is more than one read behind. Only then does the shard read the manifest
-   of the origin's partition from the peer's bucket, at most once per `[geo] manifest_poll_interval`.
+1. A read of the link that stops before the origin's end, with more than
+   `link_partition_read_bytes` of messages of the size it brought still ahead, says that the
+   shadow partition is more than one read behind. Only then does the shard read the manifest of
+   the origin's partition from the peer's bucket, at most once per `[geo] manifest_poll_interval`.
+   A read that stops a few messages short, as one does when commits overtake it, reads no
+   manifest. Until the first answer after the link comes back, the link keeps one read of the
+   partition out, so a shadow far behind finds out before the link pulls more.
 2. While the shadow's next offset is below the first offset of the newest segment that the
    manifest names, at least one whole sealed segment lies ahead of the shadow in the bucket. The
    shard reads the segment that holds the shadow's next offset, 4 MiB at a time, a batch longer

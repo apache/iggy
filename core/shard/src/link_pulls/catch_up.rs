@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_object_store::{ManifestSegment, PartitionManifest};
-use peer_link::FetchedBatch;
+use peer_link::{FetchedBatch, FetchedPartition};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 
@@ -99,6 +99,30 @@ pub enum TakeError {
     Checksum,
     #[error("the segment holds a batch from offset {found} where offset {expected} was due")]
     Misaligned { expected: u64, found: u64 },
+}
+
+/// Whether more than `read_bytes` of the origin's messages lie past the
+/// answer `fetched`, judged by the size of the messages it brought: the
+/// shadow is more than one read behind. An answer that stopped a few
+/// messages short of the origin's end, as one does when commits overtake
+/// the read, says nothing of a backlog, and a read of the manifest for it
+/// would hold back the link for a round trip to the bucket.
+#[must_use]
+pub fn behind_by_more_than_a_read(fetched: &FetchedPartition, read_bytes: u32) -> bool {
+    if !fetched.tail_may_be_cut() || fetched.messages_count == 0 {
+        return false;
+    }
+    let brought: u64 = fetched
+        .batches
+        .iter()
+        .map(|batch| batch.bytes().len() as u64)
+        .sum();
+    let per_message = brought.div_ceil(u64::from(fetched.messages_count)).max(1);
+    let left = fetched
+        .current_offset
+        .saturating_add(1)
+        .saturating_sub(fetched.next_offset);
+    left.saturating_mul(per_message) > u64::from(read_bytes)
 }
 
 /// Where the reads of one segment stand: the byte after the last batch

@@ -61,7 +61,7 @@ use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
 
 use super::bucket::{BucketReadError, PeerBucket, SegmentChunk, read_manifest, read_segment};
-use super::catch_up::{CatchUp, CatchUpRead, SegmentRead};
+use super::catch_up::{CatchUp, CatchUpRead, SegmentRead, behind_by_more_than_a_read};
 use super::follow::{
     AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, PullState, Step,
 };
@@ -990,7 +990,10 @@ impl<L: LinkedLogs> TopicPull<L> {
             return self.after(partition_id, NextRead::Now);
         }
         if fetched.status.is_ok() {
-            pulled.catch_up.note_link_read(fetched.tail_may_be_cut());
+            pulled.catch_up.note_link_read(behind_by_more_than_a_read(
+                &fetched,
+                self.settings.partition_read_bytes,
+            ));
         }
         let step = if matches!(fetched.status, Err(LinkError::NotRead)) {
             pulled.follow.on_not_read(next, requested, waited)
