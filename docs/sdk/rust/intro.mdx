@@ -214,7 +214,7 @@ if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
 }
 ```
 
-`uses_ipc()` gives the state at the time of the call. If a link closes between two calls and its connection moves to a new link before the second call, both calls return `true`. To see such a close, call `ipc_link_closes()` on the TCP client. It returns the number of shared memory links that closed while they served the client, since the client was created. If the number grows between two calls, a connection left the link in between. A `disconnect()` closes the links without a count.
+`uses_ipc()` gives the state at the time of the call. If a link closes between two calls and its connection moves to a new link before the second call, both calls return `true`. To see such a change, call `tcp_link_starts()` on the TCP client. It returns the number of TCP links that started to serve the client, since the client was created. A connection serves on a new TCP link after its shared memory link closed, and so does the connection to a replica that the client finds later. If the number grows between two calls, a connection used TCP in between.
 
 ### Link name
 

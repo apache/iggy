@@ -20,7 +20,8 @@
 //! since the wait. The client signs in over TCP and moves in the background,
 //! so without the wait a run with `--ipc` measures TCP until the move, or for
 //! the whole run when a connection cannot move. A connection whose link
-//! closes uses TCP until it moves again.
+//! closes uses TCP until it moves again, and so does the connection to a
+//! replica that the client finds later.
 
 use std::time::Duration;
 
@@ -43,9 +44,8 @@ const IPC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The shared memory link of one bench client, from the end of its wait on.
 pub struct IpcMonitor {
     client: IggyRwLock<ClientWrapper>,
-    /// The shared memory links of the client that closed before the wait
-    /// ended.
-    closes: u64,
+    /// The TCP links of the client that started before the wait ended.
+    starts: u64,
 }
 
 /// Returns once every connection of `client` uses the shared memory link.
@@ -61,58 +61,58 @@ pub async fn wait_until_client_uses_link(
     actor_id: u32,
 ) -> Result<IpcMonitor, IggyError> {
     let client = client.client();
-    let closes = wait_until(deadline, actor, actor_id, || link_closes(&client)).await?;
-    Ok(IpcMonitor { client, closes })
+    let starts = wait_until(deadline, actor, actor_id, || tcp_link_starts(&client)).await?;
+    Ok(IpcMonitor { client, starts })
 }
 
 impl IpcMonitor {
     /// Fails when a connection of the client used TCP after the wait: it uses
-    /// TCP now, or one of its shared memory links closed, also when the
-    /// connection moved to a new link since. `actor` and `actor_id` name the
-    /// client in the log.
+    /// TCP now, or a TCP link of the client started, also when the connection
+    /// moved to a new shared memory link since. `actor` and `actor_id` name
+    /// the client in the log.
     ///
     /// # Errors
     /// [`IggyError::CannotEstablishConnection`] when a connection used TCP.
     pub async fn check(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        if link_closes(&self.client).await == Some(self.closes) {
+        if tcp_link_starts(&self.client).await == Some(self.starts) {
             return Ok(());
         }
         error!(
-            "{actor} #{actor_id} stops the run: a connection of its client left the shared memory link, so its last batch can have used TCP."
+            "{actor} #{actor_id} stops the run: a connection of its client used TCP after the wait for the shared memory link, so its last batch can have used TCP."
         );
         Err(IggyError::CannotEstablishConnection)
     }
 }
 
-/// The shared memory links of `client` that closed so far, if every
-/// connection of `client` uses the link now. The count comes before the look
-/// at the connections, so every close after a wait that ends here shows in a
+/// The TCP links of `client` that started so far, if every connection of
+/// `client` uses the shared memory link now. The count comes before the look
+/// at the connections, so every start after a wait that ends here shows in a
 /// later count.
-async fn link_closes(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
+async fn tcp_link_starts(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
     match &*client.read().await {
         ClientWrapper::Tcp(tcp) => {
-            let closes = tcp.ipc_link_closes();
-            tcp.uses_ipc().then_some(closes)
+            let starts = tcp.tcp_link_starts();
+            tcp.uses_ipc().then_some(starts)
         }
         _ => None,
     }
 }
 
-/// Asks `link_closes` every [`IPC_POLL_INTERVAL`] until it answers or
+/// Asks `tcp_link_starts` every [`IPC_POLL_INTERVAL`] until it answers or
 /// `deadline` passes, and returns the answer.
 async fn wait_until<F, Fut>(
     deadline: Instant,
     actor: ActorKind,
     actor_id: u32,
-    mut link_closes: F,
+    mut tcp_link_starts: F,
 ) -> Result<u64, IggyError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<u64>>,
 {
     loop {
-        if let Some(closes) = link_closes().await {
-            return Ok(closes);
+        if let Some(starts) = tcp_link_starts().await {
+            return Ok(starts);
         }
         if Instant::now() >= deadline {
             error!(
@@ -133,7 +133,7 @@ mod tests {
 
     const ACTOR_ID: u32 = 1;
     const LOOKS_UNTIL_MOVED: u32 = 3;
-    const CLOSES_BEFORE_THE_MOVE: u64 = 2;
+    const STARTS_BEFORE_THE_MOVE: u64 = 2;
 
     #[tokio::test(start_paused = true)]
     async fn given_a_client_that_moves_after_some_looks_when_waiting_should_pass_at_that_look_with_its_count()
@@ -147,13 +147,13 @@ mod tests {
             ACTOR_ID,
             || {
                 looks.set(looks.get() + 1);
-                ready((looks.get() == LOOKS_UNTIL_MOVED).then_some(CLOSES_BEFORE_THE_MOVE))
+                ready((looks.get() == LOOKS_UNTIL_MOVED).then_some(STARTS_BEFORE_THE_MOVE))
             },
         )
         .await;
 
         assert!(
-            matches!(outcome, Ok(closes) if closes == CLOSES_BEFORE_THE_MOVE),
+            matches!(outcome, Ok(starts) if starts == STARTS_BEFORE_THE_MOVE),
             "{outcome:?}"
         );
         assert_eq!(looks.get(), LOOKS_UNTIL_MOVED);

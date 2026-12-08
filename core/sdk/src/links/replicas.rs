@@ -205,8 +205,9 @@ struct Table {
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
     retired: Vec<RetiredLink>,
-    /// The shared memory links that closed while they served a slot.
-    ipc_link_closes: u64,
+    /// The TCP links that started to serve: a slot link at its install, and
+    /// the bootstrap link of a sweep.
+    tcp_link_starts: u64,
 }
 
 #[derive(Debug)]
@@ -305,7 +306,7 @@ impl ReplicaLinks {
             roster: Vec::new(),
             cluster_name: String::new(),
             retired: Vec::new(),
-            ipc_link_closes: 0,
+            tcp_link_starts: 0,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -532,11 +533,12 @@ impl ReplicaLinks {
             })
     }
 
-    /// The shared memory links that closed while they served a slot, since
-    /// the links were created. A disconnect closes links without a count.
+    /// The TCP links that started to serve since the links were created. A
+    /// slot whose shared memory link closed serves on a new TCP link until
+    /// it moves again, and so does a replica that a new roster names.
     #[cfg(any(test, feature = "ipc"))]
-    pub(crate) fn ipc_link_closes(&self) -> u64 {
-        self.shared.table().ipc_link_closes
+    pub(crate) fn tcp_link_starts(&self) -> u64 {
+        self.shared.table().tcp_link_starts
     }
 
     pub(crate) fn metadata_primary(&self) -> Option<u8> {
@@ -884,6 +886,7 @@ impl LinksShared {
             },
             watcher: None,
         });
+        table.count_tcp_start(link);
         table.state = ClientState::Connected;
         Ok(())
     }
@@ -1467,6 +1470,7 @@ impl LinksShared {
         });
         let peer = link.peer();
         let replicas = table.replicas_linked_to(peer);
+        table.count_tcp_start(&link);
         let retired = if table.metadata_primary == Some(id) {
             table.retire_bootstrap()
         } else {
@@ -1518,9 +1522,6 @@ impl LinksShared {
             return true;
         }
         slot.link = None;
-        if matches!(link.transport(), Transport::SharedMemory) {
-            table.ipc_link_closes = table.ipc_link_closes.saturating_add(1);
-        }
         if table.ready_count() == 0 {
             self.publish(DiagnosticEvent::Disconnected);
         }
@@ -1733,6 +1734,12 @@ impl Table {
             })
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    fn count_tcp_start(&mut self, link: &Link) {
+        if matches!(link.transport(), Transport::Tcp { .. }) {
+            self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
+        }
     }
 
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {

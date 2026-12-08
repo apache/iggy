@@ -1095,7 +1095,7 @@ async fn given_a_slot_on_shared_memory_when_the_application_disconnects_should_n
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_slot_on_shared_memory_and_one_on_tcp_when_their_links_close_should_count_only_the_shared_memory_close()
+async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_count_each_tcp_link_that_starts()
  {
     let cluster = FakeCluster::new(2);
     let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
@@ -1104,7 +1104,11 @@ async fn given_a_slot_on_shared_memory_and_one_on_tcp_when_their_links_close_sho
         is_shared_memory(&links, 1)
     })
     .await;
-    assert_eq!(links.ipc_link_closes(), 0);
+    assert_eq!(
+        links.tcp_link_starts(),
+        2,
+        "the bootstrap link that slot 0 adopted, and the first link of slot 1"
+    );
 
     let dials = cluster.dials_to(&endpoint(0)).len();
     cluster.drop_connections(&endpoint(0));
@@ -1112,23 +1116,51 @@ async fn given_a_slot_on_shared_memory_and_one_on_tcp_when_their_links_close_sho
         cluster.dials_to(&endpoint(0)).len() > dials && links.ready_replicas() == [0, 1]
     })
     .await;
-    assert_eq!(
-        links.ipc_link_closes(),
-        0,
-        "a closed TCP link does not count"
-    );
+    assert_eq!(links.tcp_link_starts(), 3, "the new link of slot 0");
 
     cluster.drop_connections(&shm(1));
     eventually("slot 1 moves to shared memory again", || {
         attempts(&links, 1).len() == 2 && is_shared_memory(&links, 1)
     })
     .await;
-    assert_eq!(links.ipc_link_closes(), 1);
+    assert_eq!(
+        links.tcp_link_starts(),
+        4,
+        "the link that served slot 1 until its next move"
+    );
 
     links.disconnect();
-    assert_eq!(
-        links.ipc_link_closes(),
-        1,
-        "a disconnect closes the links without a count"
-    );
+    assert_eq!(links.tcp_link_starts(), 4, "a disconnect starts no link");
+}
+
+/// The move of a new replica can end before the next look, so only the
+/// count shows that the replica used TCP.
+#[tokio::test(start_paused = true)]
+async fn given_every_slot_on_shared_memory_when_a_roster_read_adds_a_replica_should_count_its_tcp_link()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(2), [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    links.connect().await.unwrap();
+    eventually("every slot uses shared memory", || links.uses_ipc()).await;
+    let starts = links.tcp_link_starts();
+
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .push(node(2, &ip(2), PORT, false));
+    links
+        .refresh_roster(&slot_link(&links, 0).unwrap())
+        .await
+        .unwrap();
+    eventually("slot 2 serves on TCP", || is_tcp(&links, 2)).await;
+    eventually("slot 2 moves to shared memory", || {
+        is_shared_memory(&links, 2)
+    })
+    .await;
+
+    assert!(links.uses_ipc());
+    assert_eq!(links.tcp_link_starts(), starts + 1);
 }
