@@ -48,6 +48,7 @@ fn link_view(
     with_store: bool,
 ) -> BTreeMap<String, PeerView> {
     let view = PeerView {
+        predecessors: Vec::new(),
         share: Share::Linked { with_store },
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
@@ -337,6 +338,7 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
     let listing = |gone: Vec<TopicKey>| {
         Ok(LinkListing {
             cluster_uid: PEER_CLUSTER,
+            predecessors: Vec::new(),
             topics: vec![linked(recreated_key())],
             gone,
             unlisted: Vec::new(),
@@ -481,4 +483,68 @@ fn given_a_detached_linked_shadow_when_its_listing_grows_should_add_no_partition
         "{proposal:?}"
     );
     assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+}
+
+/// The view of a link that reaches `cluster_uid`, which names
+/// `predecessors`, and lists the peer's topic as that cluster's.
+fn successor_view(cluster_uid: u128, predecessors: &[u128]) -> BTreeMap<String, PeerView> {
+    let mut links = link_view(
+        [TopicObject {
+            cluster_uid,
+            ..linked(key())
+        }],
+        &[],
+        false,
+    );
+    for view in links.values_mut() {
+        view.cluster_uid = Some(cluster_uid);
+        view.predecessors = predecessors.to_vec();
+    }
+    links
+}
+
+#[test]
+fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning_should_move_the_shadows_to_it_first()
+ {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER]);
+
+    let follow = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert_eq!(
+        follow,
+        Some(ShadowTopicRequest::FollowSuccessor {
+            source: ShadowStream {
+                stream_id: 0,
+                ..source()
+            },
+            successor: OTHER_CLUSTER,
+        })
+    );
+    apply(&mut inner, &follow.unwrap());
+    assert_eq!(
+        inner.recorded_cluster_uids(PEER),
+        BTreeSet::from([OTHER_CLUSTER])
+    );
+    assert!(
+        inner.items[stream_id as usize]
+            .topics
+            .contains(usize::try_from(key().topic_id).unwrap())
+    );
+    assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW), None);
+}
+
+#[test]
+fn given_a_link_that_reaches_a_cluster_naming_other_predecessors_when_planning_should_move_nothing()
+{
+    let (inner, _) = adopted_over_the_link();
+    for predecessors in [&[][..], &[0x0d0d]] {
+        let links = successor_view(OTHER_CLUSTER, predecessors);
+
+        assert_eq!(
+            proposal(&inner, &NO_VIEWS, &links, NOW),
+            None,
+            "{predecessors:?}"
+        );
+    }
 }

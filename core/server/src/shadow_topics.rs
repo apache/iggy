@@ -225,6 +225,9 @@ struct PeerView {
     share: Share,
     /// The cluster that owned the store when the pass read it.
     cluster_uid: Option<u128>,
+    /// The clusters that the link's cluster names its predecessors. Empty
+    /// for a store.
+    predecessors: Vec<u128>,
     /// The last listing failed, or the node reads nothing from the peer.
     stale: bool,
     /// The last listing succeeded, so a key that it lacks is gone from the
@@ -656,6 +659,7 @@ fn record_listing(
         }
     }
     view.cluster_uid = Some(listing.cluster_uid);
+    view.predecessors = listing.predecessors;
     view.stale = false;
     view.complete = true;
 }
@@ -1196,6 +1200,12 @@ fn plan<'a>(
     let followed = views
         .each()
         .filter(|(origin, ..)| !inner.retired_origins.contains_key(*origin));
+    for (origin, view, _) in followed.clone() {
+        if let Some(proposal) = follow_successor(inner, origin, view) {
+            plan.proposal = Some(proposal);
+            return plan;
+        }
+    }
     let mut change = TopicChange::new(growths);
     for (origin, view, sibling) in followed.clone() {
         if let Some(proposal) = retire(
@@ -1524,6 +1534,33 @@ impl Lineage {
     }
 }
 
+/// The move of the shadow streams of `origin` to the cluster that its link
+/// reaches, when that cluster names the one they came from its
+/// predecessor: it took back that cluster's store in an origin recovery,
+/// and goes on with the logs the shadows follow.
+fn follow_successor(
+    inner: &StreamsInner,
+    origin: &str,
+    view: &PeerView,
+) -> Option<ShadowTopicRequest> {
+    if !view.share.is_link() || view.stale {
+        return None;
+    }
+    let successor = view.cluster_uid?;
+    let predecessor = inner
+        .recorded_cluster_uids(origin)
+        .into_iter()
+        .find(|recorded| *recorded != successor && view.predecessors.contains(recorded))?;
+    Some(ShadowTopicRequest::FollowSuccessor {
+        source: ShadowStream {
+            origin: origin.to_owned(),
+            cluster_uid: predecessor,
+            stream_id: 0,
+        },
+        successor,
+    })
+}
+
 /// A detach or a removal that committed metadata lacks for `origin`.
 ///
 /// It notes in `change` the partition growth and the change of the read
@@ -1845,6 +1882,11 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
         ShadowTopicRequest::SetReadCache { target, read_cache } => format!(
             "set read_cache_size {:?} and read_ahead {:?} of topic {} of stream {}",
             read_cache.size, read_cache.read_ahead, target.topic_id, target.stream_id
+        ),
+        ShadowTopicRequest::FollowSuccessor { source, successor } => format!(
+            "follow cluster {successor:032x}, the successor of cluster {:032x}, in the shadow \
+             streams of {}",
+            source.cluster_uid, source.origin
         ),
         ShadowTopicRequest::AddPartitions {
             target,
