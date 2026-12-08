@@ -20,7 +20,7 @@
 //! the topic's own limits.
 
 use super::retention_end;
-use crate::segment::RetainedSegment;
+use crate::segment::{RetainedSegment, Segment};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
 
 /// How much longer, and how much more, the holds of the peers may keep a
@@ -64,7 +64,7 @@ pub struct HeldRetention {
 }
 
 impl HeldRetention {
-    /// Whether the cap released any hold.
+    /// Whether the partition lost what any hold held.
     #[must_use]
     pub fn released(&self) -> bool {
         self.holds.iter().any(|hold| hold.released)
@@ -77,7 +77,9 @@ pub struct HoldEffect {
     /// Bytes of the segments that the hold keeps past the topic's own
     /// retention.
     pub kept_bytes: u64,
-    /// Whether the cap moved retention past the hold's position.
+    /// Whether retention removes, or removed before, messages above the
+    /// hold's position, which the cap alone lets it do. It stays so until
+    /// the position passes the gap.
     pub released: bool,
 }
 
@@ -86,8 +88,8 @@ pub struct HoldEffect {
 /// position, never below the end that the topic's limits widened by `cap`
 /// give, and never above the end without holds. A hold that is `None` holds
 /// nothing.
-pub fn held_retention<S: RetainedSegment>(
-    segments: &[S],
+pub fn held_retention(
+    segments: &[Segment],
     now: IggyTimestamp,
     expiry: IggyExpiry,
     max_bytes: Option<u64>,
@@ -107,6 +109,7 @@ pub fn held_retention<S: RetainedSegment>(
         barrier,
     );
     let end = held.max(hard.min(unheld));
+    let first_offset = segments.first().map(|segment| segment.start_offset);
     let holds = holds
         .iter()
         .map(|position| {
@@ -124,7 +127,8 @@ pub fn held_retention<S: RetainedSegment>(
             });
             HoldEffect {
                 kept_bytes,
-                released: end.is_some_and(|end| position < end),
+                released: end.is_some_and(|end| position < end)
+                    || first_offset.is_some_and(|first| position.saturating_add(1) < first),
             }
         })
         .collect();

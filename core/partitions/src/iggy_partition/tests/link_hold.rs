@@ -233,3 +233,33 @@ fn given_no_holds_should_remove_what_the_topic_alone_removes() {
         assert!(!retention.released());
     }
 }
+
+#[test]
+fn given_a_hold_below_the_first_offset_held_should_stay_released_until_it_passes_the_gap() {
+    // The partition already lost 0 to 19 past the cap of a hold at 5.
+    let trimmed = &segments()[2..];
+    let decide_at = |position| {
+        held_retention(
+            trimmed,
+            now(),
+            seconds(50),
+            None,
+            None,
+            &[Some(position)],
+            age_cap(1_000),
+        )
+    };
+
+    let behind = decide_at(5);
+    assert_eq!(behind.end, None);
+    assert_eq!(
+        behind.holds,
+        [HoldEffect {
+            kept_bytes: SEGMENT_BYTES,
+            released: true,
+        }]
+    );
+
+    let caught_up = decide_at(19);
+    assert!(!caught_up.released(), "the peer skipped the gap");
+}
