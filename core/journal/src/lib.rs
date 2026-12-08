@@ -29,6 +29,7 @@ pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
 pub mod superblock;
+mod write_back;
 
 pub trait Journal {
     type Header;

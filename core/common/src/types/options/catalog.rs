@@ -222,8 +222,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             "Immutable after creation: mutable permits partition addition/deletion without a \
-             bounded cutover or per-key ordering across layouts; fixed rejects both. Retention \
-             and topic deletion remain destructive."
+             bounded cutover or per-key ordering across layouts; fixed rejects both. A geo \
+             topic always has grow_only, which permits addition and rejects deletion, and \
+             only a geo topic can have it. Retention and topic deletion remain destructive."
                 .to_owned()
         },
     },
@@ -466,8 +467,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              the other datacenters through the object store, and its geo_mode says how they \
              get there. Geo needs an object store on every node of the cluster: while one is \
              not ready, it is refused. A geo topic refuses tiered_storage and an encrypted \
-             stream, and keeps its name, options and partition count"
-                .to_owned()
+             stream, keeps its name and options, and can add partitions but never delete \
+             one"
+            .to_owned()
         },
     },
     OptionDescriptor {
@@ -908,8 +910,8 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 /// The catalog default of every map key in `scope` that `explicit` does not
 /// set, as derived entries, so a create stores a concrete value for each.
 ///
-/// A geo topic's values differ from the catalog's: its partition count is
-/// `fixed`, it has the `geo` mode unless `explicit` names one, and its mode
+/// A geo topic's values differ from the catalog's: its partition resize
+/// policy is `grow_only`, it has the `geo` mode unless `explicit` names one, and its mode
 /// can fix both of [`Durability::KEYS`], which [`drop_options_fixed_by_type`]
 /// removed from `explicit`.
 ///
@@ -940,7 +942,9 @@ pub fn derived_defaults(
             continue;
         }
         let default = match descriptor.key {
-            OptionKey::PartitionResizePolicy if geo => Some(PartitionResizePolicy::Fixed.encode()?),
+            OptionKey::PartitionResizePolicy if geo => {
+                Some(PartitionResizePolicy::GrowOnly.encode()?)
+            }
             key if fixed_durability.is_some() && Durability::KEYS.contains(&key) => {
                 fixed_durability.clone()
             }
@@ -1307,7 +1311,8 @@ pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Resu
 }
 
 /// Report a topic of a shadow stream as the geo topic it shadows, with the
-/// peer's `geo_mode`, as derived entries. The topic is stored as a normal
+/// peer's `geo_mode` and the `grow_only` policy of every geo topic, as
+/// derived entries. The topic is stored as a normal
 /// topic, so this cluster runs none of a geo topic's write path for it.
 ///
 /// The durability that the mode fixes is not added here: the stored options
@@ -1329,6 +1334,10 @@ pub fn project_shadow_topic(
     public.insert(
         HeaderKey::from(OptionKey::GeoMode),
         OptionValue::derived(geo_mode.encode()?),
+    );
+    public.insert(
+        HeaderKey::from(OptionKey::PartitionResizePolicy),
+        OptionValue::derived(PartitionResizePolicy::GrowOnly.encode()?),
     );
     Ok(())
 }

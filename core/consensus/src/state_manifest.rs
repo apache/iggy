@@ -27,11 +27,12 @@
 //! address the `RequestStateChunk`/`StateChunk` frames pull by, and the
 //! per-artifact checksum is the integrity stamp (chunks carry none).
 //!
-//! Plane-agnostic by construction: the metadata plane ships two entries
-//! (snapshot + client table); the partition plane ships N (segment logs,
-//! consumer offsets, ...) through the same frames by appending [`kind`]
-//! values. Entries carry their own length on the wire (`entry_len`), so new
-//! per-entry fields can be appended without breaking old decoders.
+//! Plane-agnostic by construction. The metadata plane ships its snapshot, its
+//! client table and one entry for each segment file that the snapshot lists.
+//! The partition plane ships N (segment logs, consumer offsets, ...) through
+//! the same frames by appending [`kind`] values. Entries carry their own
+//! length on the wire (`entry_len`), so new per-entry fields can be appended
+//! without breaking old decoders.
 //!
 //! [`kind`]: StateArtifact::kind
 
@@ -41,7 +42,9 @@ use twox_hash::XxHash3_64;
 
 /// Artifact kinds. Wire-pinned: never reorder or reuse.
 pub mod artifact_kind {
-    /// Metadata plane: `snapshot.bin` bytes verbatim.
+    /// Metadata plane: the payload of `snapshot.bin`, with its integrity
+    /// trailer verified and removed. `frontier` = the sequence number of the
+    /// snapshot.
     pub const METADATA_SNAPSHOT: u8 = 0;
     /// Metadata plane: [`crate::ClientTable::encode`] bytes.
     pub const CLIENT_TABLE: u8 = 1;
@@ -56,6 +59,10 @@ pub mod artifact_kind {
     /// trim point and the latest record of every segment; `frontier` = the
     /// offer's `commit_op`.
     pub const SEGMENT_CHAIN: u8 = 4;
+    /// Metadata plane: the payload of one segment file that the snapshot
+    /// lists, with its integrity trailer verified and removed. `frontier` =
+    /// the id of the segment in the snapshot of the serving peer.
+    pub const METADATA_STREAM_SEGMENT: u8 = 5;
 }
 
 /// One artifact a serving peer offers: what it is, where its receiver-side
@@ -181,6 +188,26 @@ pub const STATE_MANIFEST_ENTRY_LEN: u8 = 25;
 /// its retained segments plus a handful of trailers; 65k is a corruption
 /// guard, not a target.
 pub const STATE_MANIFEST_ENTRIES_MAX: u32 = 1 << 16;
+
+/// Most bytes of one artifact that a metadata plane receiver takes.
+///
+/// The receiver reserves the buffer of an artifact from the length in the
+/// manifest, so a corrupt length field must not OOM the shard. Far above any
+/// real metadata snapshot or client table.
+///
+/// A receiver ignores a manifest past this limit or past
+/// [`METADATA_MANIFEST_TOTAL_LEN_MAX`], so a sender refuses to offer one.
+pub const METADATA_ARTIFACT_LEN_MAX: u64 = 1 << 30;
+
+/// Most bytes across the WHOLE manifest that a metadata plane receiver takes.
+///
+/// The per-artifact limit alone does not bound the total:
+/// [`STATE_MANIFEST_ENTRIES_MAX`] allows 65k entries, and the receiver
+/// reserves its buffers eagerly, so per-artifact limits would still admit a
+/// 64 TiB reservation and abort the process. The manifest checksum only
+/// proves it arrived intact, not that the peer computed it sanely, so this
+/// bounds what a receiver is willing to reserve.
+pub const METADATA_MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
 
 /// Encode a manifest.
 ///
