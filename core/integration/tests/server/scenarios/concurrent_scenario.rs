@@ -27,6 +27,11 @@ const USER_PASSWORD: &str = "secret";
 const TEST_STREAM_NAME: &str = "race-test-stream";
 const TEST_TOPIC_NAME: &str = "race-test-topic";
 const PARTITIONS_COUNT: u32 = 1;
+const LOGIN_USER_PREFIX: &str = "race-login-user-";
+/// The server logs this line for each binary sign-in that it refuses. The
+/// login scenario signs in with valid credentials only, so every line is a
+/// refusal that the SDK must answer with a new attempt.
+const LOGIN_REFUSAL_LOG: &str = "login/register failed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceType {
@@ -52,6 +57,13 @@ pub fn barrier_off() -> bool {
 }
 
 type OperationResult = Result<(), IggyError>;
+type LoginResult = (IggyClient, Result<IdentityInfo, IggyError>);
+
+struct LoginAccount {
+    username: String,
+    password: &'static str,
+    user_id: u32,
+}
 
 async fn create_client_for_transport(
     harness: &TestHarness,
@@ -138,6 +150,26 @@ pub async fn run(
         validate_server_state(harness, transport, resource_type, scenario_type).await;
         cleanup_resources(&root_client, resource_type).await;
     }
+}
+
+/// Signs `CONCURRENT_CLIENTS` connections in at once: hot as one user per
+/// client, cold as root on every client. Unlike a create, a sign-in has no
+/// loser, so every one must succeed in both scenarios, also when the server
+/// refuses some of them for a full metadata queue.
+pub async fn run_login(
+    harness: &TestHarness,
+    transport: TransportProtocol,
+    scenario_type: ScenarioType,
+    use_barrier: bool,
+) {
+    let root_client = create_client_for_transport(harness, transport).await;
+    let accounts = login_accounts(&root_client, scenario_type).await;
+
+    let signed_in = execute_logins(harness, transport, &accounts, use_barrier).await;
+
+    validate_logins(&signed_in, &accounts);
+    validate_sessions(&signed_in, &accounts).await;
+    validate_login_refusals(harness, transport, use_barrier);
 }
 
 async fn execute_users_hot(
@@ -976,4 +1008,142 @@ async fn cleanup_resources(client: &IggyClient, resource_type: ResourceType) {
                 .await;
         }
     }
+}
+
+async fn login_accounts(
+    root_client: &IggyClient,
+    scenario_type: ScenarioType,
+) -> Vec<LoginAccount> {
+    match scenario_type {
+        ScenarioType::Hot => {
+            let mut accounts = Vec::with_capacity(CONCURRENT_CLIENTS);
+            for client_id in 0..CONCURRENT_CLIENTS {
+                let username = format!("{LOGIN_USER_PREFIX}{client_id}");
+                let user = root_client
+                    .create_user(
+                        &username,
+                        USER_PASSWORD,
+                        UserStatus::Active,
+                        None,
+                        &UserCreateOptions::default(),
+                    )
+                    .await
+                    .expect("Failed to create login user");
+                accounts.push(LoginAccount {
+                    username,
+                    password: USER_PASSWORD,
+                    user_id: user.id,
+                });
+            }
+            accounts
+        }
+        ScenarioType::Cold => (0..CONCURRENT_CLIENTS)
+            .map(|_| LoginAccount {
+                username: DEFAULT_ROOT_USERNAME.to_string(),
+                password: DEFAULT_ROOT_PASSWORD,
+                user_id: DEFAULT_ROOT_USER_ID,
+            })
+            .collect(),
+    }
+}
+
+async fn execute_logins(
+    harness: &TestHarness,
+    transport: TransportProtocol,
+    accounts: &[LoginAccount],
+    use_barrier: bool,
+) -> Vec<LoginResult> {
+    let barrier = use_barrier.then(|| Arc::new(Barrier::new(accounts.len())));
+
+    let mut handles = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        // A login on connect would sign the clients in one by one.
+        let client = harness
+            .client_builder_for(transport)
+            .expect("Failed to create client builder")
+            .connect()
+            .await
+            .expect("Failed to connect client");
+        let barrier = barrier.clone();
+        let username = account.username.clone();
+        let password = account.password;
+
+        handles.push(tokio::spawn(async move {
+            if let Some(b) = barrier {
+                b.wait().await;
+            }
+            let identity = client.login_user(&username, password).await;
+            (client, identity)
+        }));
+    }
+
+    join_all(handles)
+        .await
+        .into_iter()
+        .map(|r| r.expect("task panicked"))
+        .collect()
+}
+
+fn validate_logins(signed_in: &[LoginResult], accounts: &[LoginAccount]) {
+    let failures: Vec<_> = signed_in
+        .iter()
+        .zip(accounts)
+        .filter_map(|((_, identity), account)| {
+            identity
+                .as_ref()
+                .err()
+                .map(|error| (&account.username, error))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "Expected all {} sign-ins to succeed, but {} failed: {:?}",
+        accounts.len(),
+        failures.len(),
+        failures
+    );
+
+    for ((_, identity), account) in signed_in.iter().zip(accounts) {
+        if let Ok(identity) = identity {
+            assert_eq!(
+                identity.user_id, account.user_id,
+                "Sign-in as {} returned user {}, expected {}",
+                account.username, identity.user_id, account.user_id
+            );
+        }
+    }
+}
+
+// Any user can read its own record, so this check needs no permissions.
+async fn validate_sessions(signed_in: &[LoginResult], accounts: &[LoginAccount]) {
+    for ((client, _), account) in signed_in.iter().zip(accounts) {
+        let user = client
+            .get_user(&Identifier::named(&account.username).unwrap())
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{} failed to read its own user: {error}", account.username)
+            })
+            .unwrap_or_else(|| panic!("{} did not find its own user", account.username));
+        assert_eq!(
+            user.id, account.user_id,
+            "{} read user {}, expected {}",
+            account.username, user.id, account.user_id
+        );
+    }
+}
+
+// Without a refused sign-in the SDK never sends one again, so a pass would
+// prove nothing. Only the barrier makes the burst dependable: without it, the
+// QUIC handshakes spread the sign-ins so far apart that the queue rarely
+// fills. An HTTP sign-in only issues a token, without consensus, so the
+// metadata queue never refuses it.
+fn validate_login_refusals(harness: &TestHarness, transport: TransportProtocol, use_barrier: bool) {
+    if !use_barrier || transport == TransportProtocol::Http {
+        return;
+    }
+    let refusals = harness.server().stdout_occurrences(LOGIN_REFUSAL_LOG);
+    assert!(
+        refusals > 0,
+        "No sign-in was refused, so the burst did not fill the metadata prepare queue"
+    );
 }
