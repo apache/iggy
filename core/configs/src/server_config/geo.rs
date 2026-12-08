@@ -406,7 +406,8 @@ impl Display for GeoConfig {
             self.link_partitions_per_read,
             self.link_position_interval,
             self.link_hold_max_age,
-            self.link_hold_max_size.as_human_string_with_zero_as_unlimited(),
+            self.link_hold_max_size
+                .as_human_string_with_zero_as_unlimited(),
             self.recover_cluster_uid,
             self.recover_unproven,
             self.recover_accept_link_loss

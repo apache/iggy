@@ -196,7 +196,13 @@ mod tests {
     fn given_group_names_when_asked_for_the_peer_of_a_link_group_should_name_only_that_origin() {
         assert_eq!(link_group_origin(&link_group_name("dc-b")), Some("dc-b"));
         assert_eq!(link_group_origin("__link___link_x"), Some("__link_x"));
-        for name in [LINK_GROUP_PREFIX, "billing", "_link_dc-b", "x__link_dc-b", ""] {
+        for name in [
+            LINK_GROUP_PREFIX,
+            "billing",
+            "_link_dc-b",
+            "x__link_dc-b",
+            "",
+        ] {
             assert_eq!(link_group_origin(name), None, "{name}");
         }
     }
