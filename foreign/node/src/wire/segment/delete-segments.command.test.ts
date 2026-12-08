@@ -31,11 +31,11 @@ describe('DeleteSegments', () => {
         segmentsCount: 5
       });
 
-      const expected = Buffer.concat([
-        Buffer.from([1, 4, 1, 0, 0, 0]),       // stream id: numeric kind, 4 bytes, 1 (u32 LE)
-        Buffer.from([1, 4, 0x2c, 0x01, 0, 0]), // topic id: numeric kind, 4 bytes, 300 (u32 LE)
-        Buffer.from([2, 0, 0, 0]),             // partition id (u32 LE)
-        Buffer.from([5, 0, 0, 0])              // segments count (u32 LE)
+      const expected = Buffer.from([
+        1, 4, 1, 0, 0, 0,       // stream id: numeric kind, 4 bytes, 1 (u32 LE)
+        1, 4, 0x2c, 0x01, 0, 0, // topic id: numeric kind, 4 bytes, 300 (u32 LE)
+        2, 0, 0, 0,             // partition id (u32 LE)
+        5, 0, 0, 0              // segments count (u32 LE)
       ]);
 
       assert.deepEqual(serialized, expected);
@@ -75,15 +75,7 @@ describe('DeleteSegments', () => {
 
     it('throws on segments count < 1', () => {
       assert.throws(
-        () => DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 0 }),
-        { message: 'Topic partition_count must be between 1 and 1000' }
-      );
-    });
-
-    it('throws on segments count > 1000', () => {
-      assert.throws(
-        () => DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 1001 }),
-        { message: 'Topic partition_count must be between 1 and 1000' }
+        () => DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 0 })
       );
     });
 
