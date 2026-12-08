@@ -103,6 +103,7 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// hold the streams, as a trailing, defaulted field. A root lists its streams
 /// inline or in segment files, never both. A snapshot of version 21 or 22 has
 /// no list, so it reads as a root with every stream inline.
+///
 /// Version 24: `ClusterState` gained the static disk bindings, the partition
 /// moves, the metadata group's committed voters and the transitions of its
 /// own voters, the store claim and the settled store objects of each node,
@@ -118,7 +119,7 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 24;
 /// it could only restore accounts and sessions that no credential proves, and
 /// is refused.
 ///
-/// A node keeps a root of format 21 or 22 until its first checkpoint above the
+/// A node keeps a root of format 21 through 23 until its first checkpoint above the
 /// op of that root. A state transfer ships such a root as it is, and the receiver
 /// writes the bytes that it received. So a node of this build can hold one
 /// at any time: raise this minimum only together with the storage format

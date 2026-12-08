@@ -205,6 +205,25 @@ pub fn test_partition_with_replicas(replica_count: u8) -> IggyPartition<IggyMess
     test_partition_with_pipeline(replica_count, LocalPipeline::new())
 }
 
+/// On a cloneable bus, as entering a configuration needs one.
+pub fn test_partition_on_shared_bus(replica_count: u8) -> IggyPartition<Rc<IggyMessageBus>> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        replica_count,
+        namespace.inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    )
+}
+
 pub fn test_partition_with_pipeline(
     replica_count: u8,
     pipeline: LocalPipeline,

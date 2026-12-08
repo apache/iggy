@@ -1270,15 +1270,15 @@ impl ClusterState {
             })
     }
 
+    /// A finished move stays until the active placement that started it settles it.
     pub(crate) fn oldest_prunable_move(&self) -> Option<u64> {
         self.moves
             .values()
             .find(|record| {
                 !record.is_active()
-                    && !self
-                        .placements
-                        .values()
-                        .any(|placement| placement.inflight.contains(&record.operation_id))
+                    && !self.placements.values().any(|placement| {
+                        placement.is_active() && placement.inflight.contains(&record.operation_id)
+                    })
             })
             .map(|record| record.operation_id)
     }

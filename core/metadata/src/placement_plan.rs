@@ -304,13 +304,19 @@ pub fn placement_status(
     } else {
         0
     };
+    let running = record
+        .inflight
+        .iter()
+        .filter_map(|operation_id| inner.cluster.moves.get(operation_id))
+        .filter(|movement| movement.is_active())
+        .count();
     let status = WirePlacementStatus {
         phase,
         operation_revision: record.revision,
         subject_nodes: record.kind.subject_nodes(),
         awaiting_voters,
         groups_remaining: inner.placement_remaining(record),
-        moves_in_flight: u32::try_from(record.inflight.len()).unwrap_or(u32::MAX),
+        moves_in_flight: u32::try_from(running).unwrap_or(u32::MAX),
         moves_started: record.moves_started,
         moves_completed: record.moves_completed,
         moves_abandoned: record.moves_abandoned,
@@ -727,9 +733,10 @@ mod tests {
     use super::*;
     use crate::stm::cluster::StoredConfiguration;
     use crate::stm::cluster::tests::{
-        STATIC_ROSTER, apply_at, client, learner_fixture, movable, partition_mut, reply,
-        resolved_request,
+        STATIC_ROSTER, apply_at, assert_refused, client, disks, learner_fixture, movable,
+        move_partition, partition_mut, reply, resolved_request, stored_move,
     };
+    use crate::stm::result::ManageClusterResult;
     use crate::stm::store_duties::StoreClaim;
     use consensus::ReplicaSet;
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
@@ -1083,9 +1090,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_a_full_history_of_running_moves_when_planning_should_block_where_moving_refuses() {
+        let mut inner = movable();
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        fill_move_history(&mut inner, MovePhase::Staging);
+        let record = inner.cluster.placement(20).unwrap();
+
+        assert_eq!(
+            plan(&inner, record, &context(0b1111)),
+            PlacementPlan::Blocked(blocked(WireClusterBlocker::HistoryFull, None, None))
+        );
+        let (status, blocker) = placement_status(&inner, record, Some(&context(0b1111)));
+        assert_eq!(blocker, WireClusterBlocker::HistoryFull);
+        assert_eq!(status.choices, choices::CANCEL | choices::WAIT);
+        assert_refused(
+            &move_partition(&mut inner, 3_001, 0, &[0, 1, 3], 3),
+            ManageClusterResult::HistoryFull,
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_placement_when_its_moves_finished_should_release_them_from_the_history() {
+        let mut inner = movable();
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        fill_move_history(&mut inner, MovePhase::Completed);
+        let placement = inner.cluster.placements.get_mut(&20).unwrap();
+        placement.inflight.insert(FIRST_STORED_MOVE);
+        placement.moves_started = 1;
+        assert_eq!(
+            inner.cluster.oldest_prunable_move(),
+            None,
+            "an active placement keeps its finished move until it settles"
+        );
+
+        inner.cluster.cancel_placement(20, 3_000).unwrap();
+
+        let record = inner.cluster.placement(20).unwrap();
+        assert_eq!(placement_status(&inner, record, None).0.moves_in_flight, 0);
+        reply(&move_partition(&mut inner, 3_001, 0, &[0, 1, 3], 3));
+        assert!(!inner.cluster.moves.contains_key(&FIRST_STORED_MOVE));
+    }
+
+    #[test]
+    fn given_a_group_one_epoch_from_exhaustion_when_planning_should_skip_it_where_moving_refuses() {
+        let mut inner = movable();
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        for (partition_id, epoch) in [(0, u64::MAX - 1), (1, u64::MAX - 2)] {
+            let partition = partition_mut(&mut inner, partition_id);
+            partition.configuration_epoch = epoch;
+            partition.incarnations = disks(&[0x10, 0x11, 0x12]);
+        }
+        let record = inner.cluster.placement(20).unwrap();
+
+        assert_eq!(
+            plan(&inner, record, &context(0b1111)),
+            PlacementPlan::Step(WirePlacementStep::Move {
+                namespace: namespace(1),
+                partition_incarnation: 1,
+                from: 2,
+                to: 3,
+                primary: 0,
+            })
+        );
+        assert_refused(
+            &move_partition(&mut inner, 3_001, 0, &[0, 1, 3], 3),
+            ManageClusterResult::ConfigurationEpochExhausted,
+        );
+        reply(&move_partition(&mut inner, 3_002, 1, &[0, 1, 3], 3));
+    }
+
     fn start(inner: &mut StreamsInner, op: u64, action: WireClusterAction) {
         let request = resolved_request(u128::from(op), inner.cluster.revision, action);
         reply(&apply_at(inner, &request, client(op)));
+    }
+
+    const FIRST_STORED_MOVE: u64 = 1_000;
+
+    /// Fills the move history with moves of other partitions, the first in
+    /// `first_phase` and every other one running.
+    fn fill_move_history(inner: &mut StreamsInner, first_phase: MovePhase) {
+        let last = FIRST_STORED_MOVE + MAX_CLUSTER_OPERATIONS as u64 - 1;
+        for operation_id in FIRST_STORED_MOVE..=last {
+            let elsewhere = IggyNamespace::new(9, 0, usize::try_from(operation_id).unwrap());
+            let phase = if operation_id == FIRST_STORED_MOVE {
+                first_phase
+            } else {
+                MovePhase::Staging
+            };
+            let record = stored_move(operation_id, elsewhere, 1, phase);
+            inner.cluster.moves.insert(operation_id, record);
+        }
+        inner.cluster.revision = 3_000;
     }
 
     fn context(available: u32) -> PlacementContext {

@@ -319,6 +319,8 @@ iggy cluster cancel 42
 
 `admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
 
+The IP given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that IP to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
+
 `--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
 
 To repeat a request whose reply was lost, repeat the original arguments with the printed `--request-id` and `--expires-at`, and the printed join secret in `--secret` or `IGGY_CLUSTER_JOIN_SECRET`. A fresh `admit` ignores `IGGY_CLUSTER_JOIN_SECRET` and mints a new secret, so a value still exported from an earlier admission does not match it. `--secret` wins over the variable. The retry returns the original operation and does not print the secret again. `--secret` and `--expires-at` require `--request-id`.

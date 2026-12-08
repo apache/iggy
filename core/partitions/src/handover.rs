@@ -461,7 +461,7 @@ where
         self.handover_drain = Some(deadline);
     }
 
-    /// Admit writes again, after a drain gave up or its cut committed.
+    /// Admit writes again, after a drain gave up, its cut committed or the replica left the source.
     pub const fn end_handover_drain(&mut self) {
         self.handover_drain = None;
     }
@@ -639,6 +639,8 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        // The open cut seals the group until its confirmation, so the drain is over.
+        self.end_handover_drain();
         Ok(open.cut)
     }
 }

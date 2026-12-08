@@ -17,15 +17,15 @@
 
 use std::time::{Duration, Instant};
 
-use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet};
+use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, target_view_after};
 use iggy_common::{IggyError, StorageIncarnation};
-use message_bus::IggyMessageBus;
+use message_bus::MessageBus;
 
 use super::{
     AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupConfirm, GroupCut, HANDOVER_MACHINE, Handover,
 };
 use crate::IggyPartition;
-use crate::iggy_partition::tests::test_partition_with_replicas;
+use crate::iggy_partition::tests::{test_partition_on_shared_bus, test_partition_with_replicas};
 use crate::state_machine::tests::{commit_all, head, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
 use crate::tiered_floor::AdvanceTieredFloor;
@@ -254,6 +254,40 @@ async fn given_a_committed_cut_when_the_copy_stays_in_the_source_should_seal_it_
     assert!(partition.sealed_source());
 }
 
+#[compio::test]
+async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_and_stay_sealed() {
+    let mut partition = with_handover(test_partition_on_shared_bus(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+
+    assert_eq!(partition.handover_drain_deadline(), None);
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    let write = partition
+        .advance_tiered_floor_request(&advance, 2)
+        .expect("advance request");
+    assert_eq!(
+        refusal(&mut partition, write).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+}
+
 #[test]
 fn given_a_confirmed_copy_when_its_history_is_quarantined_should_witness_nothing() {
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -335,7 +369,7 @@ async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_stag
 }
 
 /// Registered the way every builder does it. Boxed: a partition is large.
-fn with_handover(partition: IggyPartition<IggyMessageBus>) -> Box<IggyPartition<IggyMessageBus>> {
+fn with_handover<B: MessageBus>(partition: IggyPartition<B>) -> Box<IggyPartition<B>> {
     let mut partition = Box::new(partition);
     partition
         .register_builtin_state_machines()

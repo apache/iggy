@@ -75,7 +75,8 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 ///   to the object, on a thread of its own. Every such put of the key takes
 ///   the same lock, in any process, and NFS takes the lock at its server, so
 ///   of two puts that read the same object, one replaces it and the other
-///   fails. Overwrites and deletes take the same lock. The lock file stays after its object goes.
+///   fails. An overwrite or a delete of the key takes no lock, so it is not
+///   ordered against one. The lock file stays after its object goes.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
@@ -751,30 +752,29 @@ async fn replace(
     target: &Path,
     mode: &PutMode,
 ) -> Result<(), ObjectStoreError> {
-    let expected = match mode {
-        PutMode::IfMatch(etag) => Some(etag.clone()),
-        _ => None,
-    };
-    let scratch = scratch.to_owned();
-    let replaced = locked(target, move |path| {
-        if let Some(expected) = expected {
-            let file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(error) if is_missing(&error) => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            let mut prefix = Vec::new();
-            file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
-            let header = Header::try_from(prefix.as_slice())
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if header.etag.to_string() != expected {
-                return Ok(false);
-            }
+    let replaced = match mode {
+        PutMode::IfMatch(expected) => {
+            let (scratch, expected) = (scratch.to_owned(), expected.clone());
+            locked(target, move |path| {
+                let file = match std::fs::File::open(path) {
+                    Ok(file) => file,
+                    Err(error) if is_missing(&error) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                let mut prefix = Vec::new();
+                file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
+                let header = Header::try_from(prefix.as_slice())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if header.etag.to_string() != expected {
+                    return Ok(false);
+                }
+                std::fs::rename(scratch, path)?;
+                Ok(true)
+            })
+            .await
         }
-        std::fs::rename(scratch, path)?;
-        Ok(true)
-    })
-    .await
+        _ => compio::fs::rename(scratch, target).await.map(|()| true),
+    }
     .map_err(|error| match error.kind() {
         io::ErrorKind::IsADirectory | io::ErrorKind::DirectoryNotEmpty => clash(key),
         _ => io_error(key, "renaming", &error),
@@ -791,7 +791,7 @@ async fn replace(
 /// Unlinks the object file at `path`. Returns `false` when nothing, or only a
 /// directory, is under the key.
 async fn remove_object(path: &Path) -> io::Result<bool> {
-    match locked(path, |path| std::fs::remove_file(path)).await {
+    match compio::fs::remove_file(path).await {
         Ok(()) => {
             note(|| format!("remove {}", path.display()));
             Ok(true)

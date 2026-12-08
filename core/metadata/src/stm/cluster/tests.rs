@@ -1978,7 +1978,7 @@ pub fn partition_mut(inner: &mut StreamsInner, partition_id: usize) -> &mut Part
         .partitions[partition_id]
 }
 
-fn disks(incarnations: &[u128]) -> Vec<StorageIncarnation> {
+pub fn disks(incarnations: &[u128]) -> Vec<StorageIncarnation> {
     incarnations
         .iter()
         .copied()
@@ -1987,7 +1987,7 @@ fn disks(incarnations: &[u128]) -> Vec<StorageIncarnation> {
 }
 
 /// A move of `namespace` from the static nodes 0 to 2 to nodes 0, 1 and 3.
-fn stored_move(
+pub fn stored_move(
     operation_id: u64,
     namespace: IggyNamespace,
     partition_incarnation: u64,

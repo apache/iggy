@@ -107,6 +107,8 @@ Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. 
 
 Optional client-facing address handed out in cluster metadata and leader redirects. Set it when `ip` is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive `ip`.
 
+Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the replica-plane IP of its admission, so that IP must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
+
 ### `advertised_addresses`
 
 Per-client-network overrides for split networks, where one catch-all `advertised_address` would route in-VPC clients out through the public side:

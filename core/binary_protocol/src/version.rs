@@ -189,6 +189,8 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// Snapshot format 24 records disk bindings, group membership and transitions. Operation 79
 /// reports progress. Partition status entries occupy 68 bytes with the epoch at bytes 16 to 24.
 /// HTTP relay requests and redirections also identify the configuration epoch.
+/// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
+/// Revision 11 is reserved for another wire change, so this one follows 10.
 pub const REPLICA_WIRE_REVISION: u32 = 12;
 
 /// Oldest protocol version this build accepts at login.
