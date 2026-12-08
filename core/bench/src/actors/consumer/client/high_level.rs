@@ -199,19 +199,16 @@ impl ConsumerClient for HighLevelConsumerClient {
 }
 
 impl BenchmarkInit for HighLevelConsumerClient {
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "The initialized consumer moves into self and must retain its prefetch reservations."
-    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let client = self.client_factory.create_authenticated_client().await?;
-        let mut consumer = self.build_consumer(&client)?;
-        consumer.init().await?;
-        self.consumer = Some(consumer);
         self.client = Some(Box::new(client));
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The initialized consumer moves into self and must retain its prefetch reservations."
+    )]
     async fn wait_until_uses_ipc(
         &mut self,
         actor: ActorKind,
@@ -222,6 +219,11 @@ impl BenchmarkInit for HighLevelConsumerClient {
             .client_factory
             .wait_until_uses_ipc(client, actor, actor_id)
             .await?;
+        // The reader of a consumer fetches as soon as it starts, so a reader
+        // that started before the wait measures replies that came over TCP.
+        let mut consumer = self.build_consumer(client)?;
+        consumer.init().await?;
+        self.consumer = Some(consumer);
         Ok(())
     }
 
@@ -238,3 +240,73 @@ impl ApiLabel for HighLevelConsumerClient {
 }
 
 impl BenchmarkConsumerClient for HighLevelConsumerClient {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::warmup::BenchmarkWarmup;
+    use async_trait::async_trait;
+    use bench_report::numeric_parameter::BenchmarkNumericParameter;
+    use std::time::Duration;
+
+    const SERVER_ADDRESS: &str = "127.0.0.1:8090";
+
+    /// Gives clients that never connect, so each request fails at once.
+    struct NeverConnected;
+
+    #[async_trait]
+    impl ClientFactory for NeverConnected {
+        async fn create_client(&self) -> ClientWrapper {
+            let config = TcpClientConfig {
+                server_address: SERVER_ADDRESS.to_owned(),
+                ..TcpClientConfig::default()
+            };
+            ClientWrapper::Tcp(TcpClient::create(Arc::new(config)).unwrap())
+        }
+
+        fn transport(&self) -> TransportProtocol {
+            TransportProtocol::Tcp
+        }
+
+        fn server_addr(&self) -> String {
+            SERVER_ADDRESS.to_owned()
+        }
+
+        fn username(&self) -> &str {
+            DEFAULT_ROOT_USERNAME
+        }
+
+        fn password(&self) -> &str {
+            DEFAULT_ROOT_PASSWORD
+        }
+
+        async fn create_authenticated_client(&self) -> Result<IggyClient, IggyError> {
+            Ok(IggyClient::create(self.create_client().await, None, None))
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_never_connected_when_setting_up_should_send_nothing_before_the_ipc_wait()
+     {
+        let waited = {
+            let mut client = HighLevelConsumerClient::new(
+                Arc::new(NeverConnected),
+                BenchmarkConsumerConfig {
+                    consumer_id: 1,
+                    consumer_group_id: None,
+                    stream_id: "bench-stream-1".to_owned(),
+                    messages_per_batch: BenchmarkNumericParameter::Value(1),
+                    warmup: BenchmarkWarmup::start(IggyDuration::new(Duration::ZERO)),
+                    polling_kind: PollingKind::Offset,
+                    poll_options: PollOptions::default(),
+                    origin_timestamp_latency_calculation: false,
+                    pretty: false,
+                },
+            );
+            client.setup().await.unwrap();
+            client.wait_until_uses_ipc(ActorKind::Consumer, 1).await
+        };
+
+        assert!(matches!(waited, Err(IggyError::Disconnected)), "{waited:?}");
+    }
+}
