@@ -1,0 +1,354 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! `dc-a` loses every disk and a cluster on an empty disk recovers its
+//! `geo_link` topic: the sealed segments from its bucket and the tail that
+//! only `dc-b`'s shadow holds over the link. `dc-b` takes the new cluster as
+//! the successor and goes on pulling into the same shadow.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::time::Duration;
+
+use iggy::prelude::*;
+use iggy_common::link_group_name;
+use iggy_object_store::SegmentObject;
+use integration::harness::{Bucket, GeoCluster, GeoClusterPair, GeoSide};
+use tokio::time::{Instant, sleep};
+
+use super::geo_link_flow_fs::{
+    DEADLINE, Linked, QUIET_WAIT, RETRY, assert_offsets, assert_same_messages, create_and_follow,
+    geo_link_options, link_pair, pull_labels, read_range, send, serves, sized_message, started,
+    wait_for, wait_for_link_offset, wait_for_series, wait_until_served, with_state,
+};
+
+/// A segment seals after about ten messages of [`MESSAGE_BYTES`].
+const SEGMENT_BYTES: u64 = 1024 * 1024;
+const MESSAGE_BYTES: usize = 100 * 1024;
+/// Messages sent before `dc-a` loses its disks: two sealed segments and a
+/// tail that only the local disk and `dc-b` hold.
+const SENT: u64 = 25;
+/// Messages sent to the recovered `dc-a`.
+const SENT_AFTER: u64 = 5;
+/// Sealed segments that the bucket must hold before `dc-a` loses its disks.
+const UPLOADED_SEGMENTS: usize = 2;
+
+#[tokio::test]
+async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it_should_take_the_tail_from_the_peer_byte_for_byte_and_keep_the_peers_shadow_pulling()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, written, retired) = sent_and_pulled(&pair).await;
+
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+
+    let client_a = booted_client(pair.a()).await;
+    wait_until_served(&client_a, linked.own(), 0, SENT - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    assert_offsets(&recovered, 0..SENT, "the recovered dc-a");
+    assert_same_messages(&written, &recovered, "the recovered dc-a");
+
+    send_sized(&client_a, linked.own(), SENT..SENT + SENT_AFTER).await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_until_served(&client_b, linked.shadow(), 0, SENT + SENT_AFTER - 1).await;
+    let origin = read_range(&client_a, linked.own(), 0, 0..SENT + SENT_AFTER).await;
+    let shadow = read_range(&client_b, linked.shadow(), 0, 0..SENT + SENT_AFTER).await;
+    assert_offsets(&shadow, 0..SENT + SENT_AFTER, "the shadow");
+    assert_same_messages(&origin, &shadow, "the shadow after the recovery");
+    assert_eq!(
+        shadow_stream_ids(&client_b).await,
+        vec![linked.shadow_stream_id],
+        "dc-b pulls into the shadow it had and adopts nothing again"
+    );
+    wait_for_link_offset(
+        &client_a,
+        linked.own(),
+        0,
+        &link_group_name(pair.b().origin()),
+        SENT + SENT_AFTER - 1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn given_a_recovery_that_cannot_reach_the_peer_when_the_link_returns_should_refuse_sends_until_it_takes_the_tail()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, written, retired) = sent_and_pulled(&pair).await;
+    let relay = pair.a().link_relay().expect("a link of dc-a");
+
+    relay.cut();
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    let client_a = booted_client(pair.a()).await;
+    assert_refuses_sends(&client_a, linked, pair.a().bucket(), retired).await;
+
+    pair.a().link_relay().expect("a link of dc-a").restore();
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+    wait_until_served(&client_a, linked.own(), 0, SENT - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    assert_offsets(&recovered, 0..SENT, "the recovered dc-a");
+    assert_same_messages(&written, &recovered, "the recovered dc-a");
+    send_sized(&client_a, linked.own(), SENT..SENT + 1).await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_until_served(&client_b, linked.shadow(), 0, SENT).await;
+}
+
+#[tokio::test]
+async fn given_a_recovery_that_cannot_reach_the_peer_when_the_operator_accepts_the_loss_should_restart_at_the_bucket_end_and_the_shadow_should_report_the_lost_tail()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, written, retired) = sent_and_pulled(&pair).await;
+
+    pair.a().link_relay().expect("a link of dc-a").cut();
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    let client_a = booted_client(pair.a()).await;
+    assert_refuses_sends(&client_a, linked, pair.a().bucket(), retired).await;
+    drop(client_a);
+
+    recover_on_empty_disk(
+        &mut pair,
+        retired,
+        &[("IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS", "true")],
+    );
+    successor_of(pair.a().bucket(), retired).await;
+    let client_a = booted_client(pair.a()).await;
+    let held = wait_for(
+        || current_offset(&client_a, linked),
+        Option::is_some,
+        "the end of the recovered partition",
+    )
+    .await
+    .expect("the recovered partition holds messages");
+    assert!(
+        held < SENT - 1,
+        "the recovered dc-a holds through {held}, so it took the tail it could not reach"
+    );
+    let recovered = read_range(&client_a, linked.own(), 0, 0..held + 1).await;
+    assert_offsets(&recovered, 0..held + 1, "the recovered dc-a");
+    let kept = usize::try_from(held + 1).expect("an index");
+    assert_same_messages(&written[..kept], &recovered, "the recovered dc-a");
+    assert!(
+        !serves(&client_a, &linked.own(), 0, held + 1).await,
+        "the recovered dc-a serves nothing past the bucket's end"
+    );
+
+    let labels = pull_labels(pair.a().origin(), linked, 0);
+    wait_for_series(
+        pair.b(),
+        "geo_link_pull_state",
+        &with_state(&labels, "origin_lost_tail"),
+        |state| state == Some(1),
+    )
+    .await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let shadow = read_range(&client_b, linked.shadow(), 0, 0..SENT).await;
+    assert_offsets(
+        &shadow,
+        0..SENT,
+        "the shadow of an origin that lost its tail",
+    );
+    assert_same_messages(&written, &shadow, "the shadow keeps the lost tail");
+}
+
+/// Create a `geo_link` topic in `dc-a`, send [`SENT`] messages to it, and
+/// wait until the bucket holds [`UPLOADED_SEGMENTS`] sealed segments and
+/// `dc-b` pulled every message. Returns the topic, the messages `dc-a`
+/// serves and the cluster that claimed the bucket.
+async fn sent_and_pulled(pair: &GeoClusterPair) -> (Linked, Vec<IggyMessage>, u128) {
+    let linked = create_and_follow(pair, GeoSide::A, &small_segments()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    send_sized(&client_a, linked.own(), 0..SENT).await;
+    wait_for(
+        || async { uploaded_segments(pair.a().bucket()) },
+        |uploaded| *uploaded >= UPLOADED_SEGMENTS,
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await;
+    wait_until_served(&client_b, linked.shadow(), 0, SENT - 1).await;
+    let written = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    let shadow = read_range(&client_b, linked.shadow(), 0, 0..SENT).await;
+    assert_same_messages(&written, &shadow, "the shadow before the loss");
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+    (linked, written, retired)
+}
+
+/// [`geo_link_options`] of one partition whose segments seal within a test.
+fn small_segments() -> TopicCreateOptions {
+    TopicCreateOptions {
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        ..geo_link_options(1)
+    }
+}
+
+/// Segments whose log and index the bucket holds.
+fn uploaded_segments(bucket: &Bucket) -> usize {
+    let files = bucket.files().expect("list the bucket");
+    let mut logs = BTreeSet::new();
+    let mut indexes = BTreeSet::new();
+    for (path, _) in files {
+        let Ok(relative) = path.strip_prefix(bucket.path()) else {
+            continue;
+        };
+        let Some(key) = bucket
+            .layout()
+            .parse_segment_key(&relative.to_string_lossy())
+        else {
+            continue;
+        };
+        match key.object {
+            SegmentObject::Log => logs.insert(key.start_offset),
+            SegmentObject::Index => indexes.insert(key.start_offset),
+        };
+    }
+    logs.intersection(&indexes).count()
+}
+
+/// Kill every node of `dc-a`.
+fn lose_disks(pair: &mut GeoClusterPair) {
+    pair.cluster_mut(GeoSide::A)
+        .harness_mut()
+        .kill_cluster()
+        .expect("dc-a loses its nodes");
+}
+
+/// Start `dc-a` on an empty disk, told to recover `retired` and given
+/// `envs`.
+fn recover_on_empty_disk(pair: &mut GeoClusterPair, retired: u128, envs: &[(&str, &str)]) {
+    let harness = pair.cluster_mut(GeoSide::A).harness_mut();
+    let node = harness.node_mut(0);
+    node.add_env("IGGY_GEO_RECOVER_CLUSTER_UID", format!("{retired:032x}"));
+    for (key, value) in envs {
+        node.add_env(*key, (*value).to_owned());
+    }
+    harness
+        .restart_node_from_clean_slate(0)
+        .expect("dc-a starts on an empty disk");
+}
+
+/// Wait until the bucket names another cluster than `retired`, and return
+/// that cluster.
+async fn successor_of(bucket: &Bucket, retired: u128) -> u128 {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        if let Ok(Some(claim)) = bucket.cluster_uid().await
+            && claim != retired
+        {
+            return claim;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no cluster took the root of {retired:032x}"
+        );
+        sleep(RETRY).await;
+    }
+}
+
+/// For [`QUIET_WAIT`], `dc-a` takes no send to `linked` and its bucket
+/// still names `retired`.
+async fn assert_refuses_sends(client: &IggyClient, linked: Linked, bucket: &Bucket, retired: u128) {
+    let (stream, topic) = linked.own();
+    let until = Instant::now() + QUIET_WAIT;
+    while Instant::now() < until {
+        let mut messages = vec![sized_message(SENT, MESSAGE_BYTES)];
+        let sent = client
+            .send_messages(
+                &stream,
+                &topic,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await;
+        assert!(
+            sent.is_err(),
+            "dc-a took a send before it recovered the tail"
+        );
+        assert_eq!(
+            bucket.cluster_uid().await.expect("read the claim"),
+            Some(retired),
+            "dc-a replaced the identity before it recovered the tail"
+        );
+        sleep(RETRY).await;
+    }
+}
+
+/// The current offset of the one partition of `linked` in `dc-a`, `None`
+/// before the topic holds messages.
+async fn current_offset(client: &IggyClient, linked: Linked) -> Option<u64> {
+    let (stream, topic) = linked.own();
+    let topic = client.get_topic(&stream, &topic).await.ok().flatten()?;
+    topic
+        .partitions
+        .first()
+        .map(|partition| partition.current_offset)
+        .filter(|offset| *offset > 0)
+}
+
+/// The ids of every shadow stream of `dc-b`.
+async fn shadow_stream_ids(client: &IggyClient) -> Vec<u32> {
+    client
+        .get_streams()
+        .await
+        .expect("list the streams of dc-b")
+        .into_iter()
+        .filter(|stream| stream.name.starts_with("__shadow_"))
+        .map(|stream| stream.id)
+        .collect()
+}
+
+/// A root client of `cluster`, retried while it boots.
+async fn booted_client(cluster: &GeoCluster) -> IggyClient {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match cluster.root_client().await {
+            Ok(client) => return client,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} never took a client: {error}",
+                    cluster.origin()
+                );
+                sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+/// Send one message of [`MESSAGE_BYTES`] per index of `indexes`, each in a
+/// send of its own.
+async fn send_sized(client: &IggyClient, topic: (Identifier, Identifier), indexes: Range<u64>) {
+    for index in indexes {
+        send(
+            client,
+            topic.clone(),
+            0,
+            vec![sized_message(index, MESSAGE_BYTES)],
+        )
+        .await;
+    }
+}

@@ -73,6 +73,11 @@ mod geo_link_flow_retention_fs;
 // Consumer positions of a geo_link topic whose messages the peer pulled: a
 // group or a plain consumer resumes in the peer after a failover.
 mod geo_link_flow_positions;
+// An origin of geo_link topics that lost every disk: the recovery takes the
+// sealed segments from the bucket and the tail from the peer's shadow, waits
+// for the peer or restarts at the bucket's end, and the peer's shadow goes
+// on pulling from the successor.
+mod geo_link_recovery_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
