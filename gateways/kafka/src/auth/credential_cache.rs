@@ -28,29 +28,33 @@
 //!
 //! - The [`PermissionBoard`] follows Iggy's metadata change log. Without it, a password change
 //!   does not show here, so each connection logs in to Iggy, as without the cache.
-//! - The board read no current state since the login. A gap in the log makes it read one, and
-//!   the gap can hide a password change.
+//! - The board missed no part of the log since the login: it found no gap in the log and did
+//!   not stop reading it. A gap can hide a password change.
 //! - The board shows no change of the user since the login: no password change, no revoke, no
 //!   rename and no permission change.
 //! - The login is younger than the lifetime that `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` sets.
 //!
-//! A connection that the cache admitted closes once the board reads the current state again, so
-//! that its client signs in again ([`AuthenticatedPrincipal::cached_login`]).
+//! A connection that the cache admitted closes at its next request once the board misses part of
+//! the log, so that its client signs in again ([`AuthenticatedPrincipal::cached_login`]).
 //!
 //! The cache keeps an Argon2id hash of the password with a random salt, as Iggy does, and never
 //! the password. Concurrent first logins of one user wait for one Iggy login. At most as many
-//! Argon2 jobs run at once as the gateway runs credential checks.
+//! Argon2 jobs run at once as the gateway runs credential checks. While the board follows the
+//! log, a login that fails costs one Argon2 verify whether or not the cache holds its user, so
+//! that its time does not tell which.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash};
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::{Mutex as Turn, Semaphore, SemaphorePermit};
+use tokio::sync::{
+    Mutex as Turn, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, SemaphorePermit,
+};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::debug;
@@ -70,6 +74,13 @@ const MAX_USERS: usize = 4096;
 /// it once each.
 const FULL_SWEEP_SPACING: Duration = Duration::from_secs(1);
 
+/// The hash that a login that failed verifies its password against, when the cache kept no login
+/// of its user to verify it against. The result is discarded. Iggy runs the same kind of verify
+/// for a username that it does not know.
+static DECOY_HASH: LazyLock<String> = LazyLock::new(|| {
+    hash_password(&SecretString::from("kafka-gateway-timing-guard")).unwrap_or_default()
+});
+
 /// A [`SaslAuthenticator`] that asks `inner` once for each user, and answers a repeat of a login
 /// that succeeded from that answer. The module documentation says when.
 pub struct CachedAuthenticator {
@@ -85,7 +96,7 @@ pub struct CachedAuthenticator {
 /// The users that the cache holds, by username.
 struct Users {
     by_name: HashMap<String, Arc<UserLogins>>,
-    /// When the cache last dropped the users that no login answers for.
+    /// When the cache last dropped the logins that outlived the lifetime.
     swept: Instant,
 }
 
@@ -93,9 +104,9 @@ struct Users {
 /// Iggy.
 #[derive(Default)]
 struct UserLogins {
-    /// Held while a connection asks Iggy. The other connections of the user wait for its answer
-    /// instead of asking too.
-    turn: Turn<()>,
+    /// Held while a connection asks Iggy, and then until the cache keeps its login. The other
+    /// connections of the user wait for that login instead of asking too.
+    turn: Arc<Turn<()>>,
     verified: ArcSwapOption<Verified>,
 }
 
@@ -114,8 +125,8 @@ struct Verified {
 impl CachedAuthenticator {
     /// Asks `inner`, and lets each login that succeeded answer its repeats for `lifetime` while
     /// `board` follows the change log. At most `hashes` Argon2 jobs run at once: the verifies of
-    /// the repeats and the hashes of the logins that the cache keeps. `main` passes
-    /// `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS`.
+    /// the repeats and of the logins that fail, and the hashes of the logins that the cache keeps.
+    /// `main` passes `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS`.
     #[must_use]
     pub fn new(
         inner: Arc<dyn SaslAuthenticator>,
@@ -123,6 +134,8 @@ impl CachedAuthenticator {
         lifetime: Duration,
         hashes: usize,
     ) -> Self {
+        // Here rather than in the first login that fails, which would take one hash longer.
+        LazyLock::force(&DECOY_HASH);
         Self {
             inner,
             board,
@@ -135,7 +148,7 @@ impl CachedAuthenticator {
         }
     }
 
-    /// Drops the users whose last login outlived the lifetime, once a lifetime.
+    /// Drops the logins that outlived the lifetime, once a lifetime.
     fn sweep(&self) {
         lock(&self.users).sweep_if_due(self.lifetime);
     }
@@ -157,94 +170,133 @@ impl CachedAuthenticator {
         Some(user)
     }
 
-    /// The principal of `verified` if it may answer `credentials` now and they hold its password.
-    /// The principal names the login, so that its connection closes at the next read of the
-    /// current state.
+    /// The principal of `login` if `credentials` hold its password and it may still answer them
+    /// after the verify. The principal names the login, so that its connection signs in again
+    /// once the board misses part of the log.
     async fn reuse(
         &self,
-        verified: Option<&Arc<Verified>>,
+        login: &Arc<Verified>,
         credentials: &PlainCredentials,
     ) -> Option<AuthenticatedPrincipal> {
-        let verified = verified.filter(|verified| self.answers(verified, &credentials.username))?;
         let password = credentials.password.clone();
-        let held = Arc::clone(verified);
+        let held = Arc::clone(login);
         let same = self
             .hash_job(move || matches_hash(&password, &held.hash))
             .await
             .unwrap_or(false);
-        // The board can read the current state, or a change of the user, while the verify runs.
-        (same && self.answers(verified, &credentials.username)).then(|| AuthenticatedPrincipal {
-            cached_login: Some(verified.revision),
-            ..verified.principal.clone()
+        // The board can miss part of the log, or show a change of the user, while the verify runs.
+        (same && self.answers(login, &credentials.username)).then(|| AuthenticatedPrincipal {
+            cached_login: Some(login.revision),
+            ..login.principal.clone()
         })
     }
 
-    /// Runs `job` in Tokio's blocking pool, since a hash takes tens of milliseconds. The job holds
-    /// one of [`Self::hashes`] until it ends, also when its caller stops waiting, so that the
-    /// Argon2 memory stays bounded. `None` if the job did not run to its end.
+    /// Asks Iggy. `verified_here` says whether the connection verified its password against a
+    /// login that the cache keeps. See [`Self::even_out`].
+    async fn ask_iggy(
+        &self,
+        credentials: &PlainCredentials,
+        slot: SemaphorePermit<'_>,
+        verified_here: bool,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        let answer = self.inner.authenticate(credentials, slot).await;
+        if answer.is_err() {
+            self.even_out(credentials, verified_here).await;
+        }
+        answer
+    }
+
+    /// Verifies the password of a login that failed against [`DECOY_HASH`], unless the connection
+    /// verified it against a login that the cache keeps. So each login that fails costs one
+    /// Argon2 verify, and its time does not tell whether the cache holds its user.
+    async fn even_out(&self, credentials: &PlainCredentials, verified_here: bool) {
+        if verified_here {
+            return;
+        }
+        let password = credentials.password.clone();
+        self.hash_job(move || matches_hash(&password, &DECOY_HASH))
+            .await;
+    }
+
+    /// Runs `job` once one of [`Self::hashes`] is free. See [`run_hash`].
     async fn hash_job<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         // Never closed, so the wait does not fail.
         let permit = Arc::clone(&self.hashes).acquire_owned().await.ok()?;
-        spawn_blocking(move || {
-            let done = job();
-            drop(permit);
-            done
-        })
-        .await
-        .ok()
+        run_hash(permit, job).await
     }
 
-    /// Whether `verified` may answer a login of `username`: it is young enough, and the board
-    /// follows the change log and shows no change of the user and no read of the current state
-    /// since.
-    fn answers(&self, verified: &Verified, username: &str) -> bool {
+    /// Whether `login` may answer a login of `username`: [`can_answer`] holds, and the board
+    /// follows the change log and shows no change of the user since.
+    fn answers(&self, login: &Verified, username: &str) -> bool {
         let unchanged = |user| {
-            let mut seen = verified.revision;
+            let mut seen = login.revision;
             self.board
                 .changed_since(user, username, &mut seen)
                 .is_none()
         };
-        verified.at.elapsed() < self.lifetime
+        can_answer(&self.board, self.lifetime, login.revision, login.at)
             && self.board.follows()
-            && !self.board.rebuilt_since(verified.revision)
             // By name too: a rename or a revoke of a user that the board did not hold yet.
-            && unchanged(verified.principal.user)
+            && unchanged(login.principal.user)
             && unchanged(None)
     }
 
-    /// Keeps the login that `principal` answers for `credentials` as the last one of `user`.
+    /// Keeps the login that `principal` answers for `credentials` as the last one of `user`, in a
+    /// task of its own: Iggy accepted the credentials, so the client does not wait for a hash
+    /// permit. The task holds `turn` until it keeps the login, so that the other connections of
+    /// the user reuse the login instead of asking Iggy each. So one task at most runs for each
+    /// user that the cache holds.
     ///
-    /// A login whose user could not be read is not kept, so the next one reads its permissions.
-    async fn remember(
+    /// A login whose user could not be read is not kept, so that the next one reads its
+    /// permissions. Nor is a login that [`can_answer`] refuses, before or after the wait for a
+    /// permit: its hash would answer nothing.
+    fn remember(
         &self,
-        user: &UserLogins,
+        user: Arc<UserLogins>,
+        turn: OwnedMutexGuard<()>,
         credentials: &PlainCredentials,
         principal: &AuthenticatedPrincipal,
         (revision, at): (u64, Instant),
     ) {
-        if principal.user.is_none() || !principal.permissions_known {
+        if principal.user.is_none()
+            || !principal.permissions_known
+            || !can_answer(&self.board, self.lifetime, revision, at)
+        {
             return;
         }
+        let (board, lifetime) = (Arc::clone(&self.board), self.lifetime);
+        let hashes = Arc::clone(&self.hashes);
         let password = credentials.password.clone();
-        let Some(Some(hash)) = self.hash_job(move || hash_password(&password)).await else {
-            return;
-        };
-        user.verified.store(Some(Arc::new(Verified {
-            hash,
-            principal: principal.clone(),
-            revision,
-            at,
-        })));
+        let principal = principal.clone();
+        tokio::spawn(async move {
+            // Never closed, so the wait does not fail.
+            let Ok(permit) = hashes.acquire_owned().await else {
+                return;
+            };
+            if !can_answer(&board, lifetime, revision, at) {
+                return;
+            }
+            if let Some(Some(hash)) = run_hash(permit, move || hash_password(&password)).await {
+                user.verified.store(Some(Arc::new(Verified {
+                    hash,
+                    principal,
+                    revision,
+                    at,
+                })));
+            }
+            drop(turn);
+        });
     }
 }
 
 impl Users {
-    /// Drops each user that no connection holds and whose last login, if any, outlived
-    /// `lifetime`. Once a lifetime, so that the hash of a deleted user goes too, and at most once
-    /// a [`FULL_SWEEP_SPACING`] while the cache is full.
+    /// Drops each login that outlived `lifetime`, also of a user that a connection holds, and
+    /// each user that holds no login and that no connection holds. Once a lifetime, so that the
+    /// hash of a deleted user goes too, and at most once a [`FULL_SWEEP_SPACING`] while the
+    /// cache is full.
     fn sweep_if_due(&mut self, lifetime: Duration) {
         let since = self.swept.elapsed();
         let full = self.by_name.len() >= MAX_USERS;
@@ -252,13 +304,23 @@ impl Users {
             return;
         }
         self.by_name.retain(|_, user| {
-            Arc::strong_count(user) > 1
-                || user
-                    .verified
-                    .load_full()
-                    .is_some_and(|verified| verified.at.elapsed() < lifetime)
+            user.forget_older_than(lifetime);
+            Arc::strong_count(user) > 1 || user.verified.load().is_some()
         });
         self.swept = Instant::now();
+    }
+}
+
+impl UserLogins {
+    /// Drops the last login if it outlived `lifetime`, unless a newer one took its place.
+    fn forget_older_than(&self, lifetime: Duration) {
+        let last = self.verified.load();
+        if last
+            .as_ref()
+            .is_some_and(|login| login.at.elapsed() >= lifetime)
+        {
+            self.verified.compare_and_swap(&last, None);
+        }
     }
 }
 
@@ -271,21 +333,28 @@ impl SaslAuthenticator for CachedAuthenticator {
     ) -> Result<AuthenticatedPrincipal, AuthError> {
         // Without the log, no login answers another. Each connection then asks Iggy at once, as
         // without the cache, and waits for no other connection of its user. The old logins still
-        // go once their lifetime ends.
+        // go once their lifetime ends. No login verifies a password here, so none needs a decoy.
         if !self.board.follows() {
             self.sweep();
             return self.inner.authenticate(credentials, slot).await;
         }
         let Some(user) = self.user(&credentials.username) else {
-            return self.inner.authenticate(credentials, slot).await;
+            return self.ask_iggy(credentials, slot, false).await;
         };
         let mut seen = user.verified.load_full();
+        let mut verified_here = false;
         loop {
-            if let Some(principal) = self.reuse(seen.as_ref(), credentials).await {
-                debug!("SASL login answered by an earlier login of the same credentials");
-                return Ok(principal);
+            if let Some(login) = seen
+                .as_ref()
+                .filter(|login| self.answers(login, &credentials.username))
+            {
+                verified_here = true;
+                if let Some(principal) = self.reuse(login, credentials).await {
+                    debug!("SASL login answered by an earlier login of the same credentials");
+                    return Ok(principal);
+                }
             }
-            let turn = user.turn.lock().await;
+            let turn = Arc::clone(&user.turn).lock_owned().await;
             // A connection that held the turn meanwhile may have logged in with these
             // credentials. This one verifies that login without the turn, so that the other
             // connections of the user do not wait for the verify.
@@ -299,13 +368,17 @@ impl SaslAuthenticator for CachedAuthenticator {
                 // The log stopped while this connection waited. Its login could answer no other
                 // connection, so they do not wait for it.
                 drop(turn);
-                return self.inner.authenticate(credentials, slot).await;
+                return self.ask_iggy(credentials, slot, verified_here).await;
             }
             let started = (self.board.revision(), Instant::now());
-            let principal = self.inner.authenticate(credentials, slot).await?;
-            self.remember(&user, credentials, &principal, started).await;
-            drop(turn);
-            return Ok(principal);
+            let answer = self.inner.authenticate(credentials, slot).await;
+            if let Ok(principal) = &answer {
+                self.remember(user, turn, credentials, principal, started);
+            } else {
+                drop(turn);
+                self.even_out(credentials, verified_here).await;
+            }
+            return answer;
         }
     }
 }
@@ -320,6 +393,28 @@ impl fmt::Debug for CachedAuthenticator {
             .field("users", &users)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a login from the board's revision `revision` that started at `at` can still answer
+/// another: it is younger than `lifetime`, and `board` missed no change after it.
+fn can_answer(board: &PermissionBoard, lifetime: Duration, revision: u64, at: Instant) -> bool {
+    at.elapsed() < lifetime && !board.missed_changes_since(revision)
+}
+
+/// Runs `job` in Tokio's blocking pool, since a hash takes tens of milliseconds. The job holds
+/// `permit` until it ends, also when its caller stops waiting, so that the Argon2 memory stays
+/// bounded. `None` if the job did not run to its end.
+async fn run_hash<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    spawn_blocking(move || {
+        let done = job();
+        drop(permit);
+        done
+    })
+    .await
+    .ok()
 }
 
 /// The Argon2id hash of `password` with a random salt, as Iggy keeps it. `None` if hashing failed.
@@ -471,6 +566,20 @@ mod tests {
         cache.authenticate(&credentials, slot).await
     }
 
+    /// A login of `username` with a wrong password.
+    async fn login_as(
+        cache: &CachedAuthenticator,
+        username: &str,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        let slots = Semaphore::new(1);
+        let credentials = PlainCredentials {
+            username: username.to_owned(),
+            password: SecretString::from("guess"),
+        };
+        let slot = slots.acquire().await.expect("an open semaphore");
+        cache.authenticate(&credentials, slot).await
+    }
+
     /// Fills `cache` with users that each hold a login from now.
     fn fill(cache: &CachedAuthenticator) {
         let held = (0..MAX_USERS).map(|index| {
@@ -488,6 +597,38 @@ mod tests {
 
     fn held_users(cache: &CachedAuthenticator) -> usize {
         lock(&cache.users).by_name.len()
+    }
+
+    /// Waits until the cache kept the last login of `alice` or gave it up: its task holds the
+    /// turn until then.
+    async fn kept(cache: &CachedAuthenticator) {
+        let alice = lock(&cache.users).by_name.get("alice").cloned();
+        if let Some(alice) = alice {
+            drop(alice.turn.lock().await);
+        }
+    }
+
+    /// Holds the Argon2 permit of a cache that has one, until the returned sender sends or is
+    /// dropped.
+    async fn hold_the_permit(cache: &CachedAuthenticator) -> std::sync::mpsc::Sender<()> {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let started = timeout(
+            Duration::from_millis(10),
+            cache.hash_job(move || ended.recv().ok()),
+        )
+        .await;
+        assert!(started.is_err(), "the job waits for the sender");
+        end
+    }
+
+    /// A cache whose Argon2 jobs run one at a time.
+    fn one_hash_at_a_time(iggy: &Arc<FakeIggy>) -> CachedAuthenticator {
+        CachedAuthenticator::new(
+            Arc::clone(iggy) as Arc<dyn SaslAuthenticator>,
+            board(),
+            DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+            1,
+        )
     }
 
     #[tokio::test]
@@ -702,6 +843,7 @@ mod tests {
         let board = board();
         let cache = cache(&iggy, &board);
         login(&cache, "secret").await.expect("the first login");
+        kept(&cache).await;
         board.show_lost_log();
 
         advance(DEFAULT_CREDENTIAL_CACHE_LIFETIME).await;
@@ -792,6 +934,80 @@ mod tests {
             "its login goes to Iggy, uncached"
         );
         assert_eq!(held_users(&cache), MAX_USERS);
+    }
+
+    /// Iggy already accepted the credentials, so the client does not wait for a hash permit. The
+    /// user's next login still waits for the hash and reuses it.
+    #[tokio::test]
+    async fn given_busy_argon2_jobs_when_iggy_accepts_a_login_should_answer_before_its_hash() {
+        let iggy = FakeIggy::new("secret");
+        let cache = one_hash_at_a_time(&iggy);
+        let busy = hold_the_permit(&cache).await;
+
+        let accepted = timeout(Duration::from_millis(200), login(&cache, "secret")).await;
+        drop(busy);
+        let repeat = login(&cache, "secret").await;
+
+        assert!(matches!(accepted, Ok(Ok(_))), "{accepted:?}");
+        assert!(repeat.is_ok(), "{repeat:?}");
+        assert_eq!(iggy.logins(), 1, "the repeat reused the login");
+    }
+
+    /// The refusal of a user that the cache does not hold verifies against the decoy. It waits
+    /// for a permit, as the refusal of a user that the cache holds does for its verify.
+    #[tokio::test]
+    async fn given_logins_that_fail_should_each_run_an_argon2_job_whether_or_not_the_cache_holds_the_user()
+     {
+        let iggy = FakeIggy::new("secret");
+        let cache = one_hash_at_a_time(&iggy);
+        login(&cache, "secret")
+            .await
+            .expect("a login that the cache keeps");
+        kept(&cache).await;
+
+        let mut refusals = Vec::new();
+        for username in ["alice", "mallory"] {
+            let busy = hold_the_permit(&cache).await;
+            let while_busy = timeout(Duration::from_millis(50), login_as(&cache, username)).await;
+            drop(busy);
+            refusals.push((while_busy.is_err(), login_as(&cache, username).await));
+        }
+
+        for (waited, refusal) in refusals {
+            assert!(waited, "the refusal waits for an Argon2 permit");
+            assert!(matches!(refusal, Err(AuthError::Rejected)), "{refusal:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_iggy_login_slower_than_the_lifetime_should_not_hash_it() {
+        let cache = CachedAuthenticator::new(
+            FakeIggy::slow("secret", Duration::from_secs(2)) as Arc<dyn SaslAuthenticator>,
+            board(),
+            Duration::from_secs(1),
+            HASHES,
+        );
+
+        login(&cache, "secret").await.expect("a slow login");
+
+        let alice = lock(&cache.users).by_name.get("alice").cloned();
+        let alice = alice.expect("the entry of alice");
+        assert!(alice.turn.try_lock().is_ok(), "no task waits to hash it");
+        assert!(alice.verified.load().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_user_that_a_connection_holds_should_still_drop_its_login_once_it_is_old() {
+        let cache = cache(&FakeIggy::new("secret"), &board());
+        login(&cache, "secret").await.expect("the first login");
+        kept(&cache).await;
+        let held = cache.user("alice").expect("the entry of alice");
+
+        advance(DEFAULT_CREDENTIAL_CACHE_LIFETIME).await;
+        cache.sweep();
+
+        assert!(held.verified.load().is_none(), "the hash went");
+        assert_eq!(held_users(&cache), 1, "a connection still holds the entry");
     }
 
     #[test]

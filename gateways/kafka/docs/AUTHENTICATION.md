@@ -92,7 +92,8 @@ With a verification on every connection, the login rate follows the connection r
 several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
 franz-go clients filled the metadata prepare queue of Iggy: 32 operations in flight and 64 waiting. Iggy then
 refused the logins with `metadata prepare queue is full`, the clients timed out, reconnected and logged in
-again. The SDK also sends a refused login again every 50 ms to 1 s, and each attempt costs another Argon2
+again. The SDK also sends a login that Iggy refused for such a transient reason again. It waits a random
+time below a ceiling that starts at 50 ms and doubles up to 1 s, and each attempt costs another Argon2
 verify.
 
 So `CachedAuthenticator` (`src/auth/credential_cache.rs`) sits in front of the Iggy login. The first
@@ -103,26 +104,34 @@ principal of that login, while all of these hold:
   2 s ago. The bridge reads the log every 250 ms. A password change, a revoke, a rename or a permission
   change of the user then shows on the `PermissionBoard` within 2 s. The replication lag of the node that
   the bridge reads adds to that.
-- The board read no current state since the login. The bridge reads the current state after a gap in the
-  log, for example once Iggy no longer holds the changes after the bridge's position. A gap can hide a
-  password change, so no login from before it answers another.
+- The bridge found no gap in the log since the login, and did not stop reading the log. A gap is a part of
+  the log that the bridge cannot read, for example once Iggy no longer holds the changes after the bridge's
+  position. A gap can hide a password change, so no login from before it answers another. Nor does a login
+  that started before the bridge read the current state after the gap.
 - The board shows no change of the user since the login.
 - The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`, 300 s by default. `0` turns the
   cache off.
 
 The cache checks these conditions again after the Argon2 verify, since the board can change while the
 verify runs. Otherwise the connection logs in to Iggy. While the board follows the log, connections of one
-user that find no login wait for one Iggy login instead of starting one each. Without the log, each
-connection logs in to Iggy at once, as without the cache, and the cache keeps no new login.
+user that find no login wait for one Iggy login instead of starting one each. The connection whose login
+Iggy accepted gets its answer at once. The others wait until the cache keeps the hash of that login, and
+then reuse the login. Without the log, each connection logs in to Iggy at once, as without the cache, and
+the cache keeps no new login.
 
-A connection that the cache admitted closes once the bridge reads the current state after a gap, with the
-cause `reauthentication_required`. Its client then signs in again. The cache answers no login from before
-that read, so the first sign-in of each user goes to Iggy. A connection whose password Iggy checked stays
-open.
+A connection that the cache admitted closes at its next request once the bridge finds a gap or stops
+reading the log, with the cause `reauthentication_required`. It does not wait for the read of the current
+state, which can fail or never come. Its client then signs in again. Until the bridge follows the log again,
+each of these sign-ins goes to Iggy and waits at the gate below. After that, the cache answers no login from
+before the gap, so the first sign-in of each user goes to Iggy. A connection whose password Iggy checked
+stays open. A gap is rare. By default, Iggy keeps the last 65,536 changes of users and resources
+(`[metadata] change_log_resource_capacity`), and sessions do not count against them.
 
-The cache holds at most 4096 users. It drops each user whose last login is older than the lifetime: at the
-first SASL login after each lifetime, with or without the log, and at a login that finds the cache full.
-So the hash of a deleted user goes at the first login after two lifetimes at the latest.
+The cache holds at most 4096 users. It drops each login that is older than the lifetime, and each user
+without a login that no connection uses: at the first SASL login after each lifetime, with or without the
+log, and at a login that finds the cache full. A login in progress keeps its user in the cache, but not the
+old hash of that user. So the hash of a deleted user goes at the first login after two lifetimes at the
+latest. A login that read the hash before that keeps it until the login ends.
 
 An earlier revision of this document rejected two caches, and this one is neither:
 
@@ -134,11 +143,15 @@ An earlier revision of this document rejected two caches, and this one is neithe
   disk. Nothing in it logs in to Iggy, and guessing a password from it costs what guessing one from Iggy's
   own state costs.
 
-A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. At
+A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. While
+the board follows the log, a login that fails also costs one Argon2 verify on the gateway: against the
+login that the cache keeps, or else against a fixed decoy hash. So the time of a refusal does not tell
+whether the cache holds the user. Iggy runs the same decoy verify for a username that it does not know. At
 most `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` Argon2 jobs of the cache run at once, the hashes of new
-logins included. A job keeps its place until it ends, also after its check timed out. A connection that
-the cache answers follows the change log from the revision before the first login. So a change of the
-user during that login still reaches it.
+logins and the decoy verifies included. A job keeps its place until it ends, also after its check timed
+out. The cache does not hash a login that can answer nothing, for example one whose Iggy login took longer
+than the lifetime. A connection that the cache answers follows the change log from the revision before the
+first login. So a change of the user during that login still reaches it.
 
 The Iggy sign-ins of a gateway also wait at one gate: the credential check, the clients of the bridge and
 the Produce sessions. The gate counts dials. A dial signs in to the first node that answers. On each
@@ -147,8 +160,10 @@ stops waiting. So at most 80 dials start in a second. The bridge's clients sign 
 the start of the traffic, those calls come together. Iggy can see more sign-ins than the gate starts:
 
 - One dial can try several nodes, one after the other, until one answers.
-- The SDK sends a sign-in that Iggy refused again every 50 ms to 1 s, inside its dial. Each attempt costs
-  another Argon2 verify on Iggy.
+- The SDK sends a sign-in again inside its dial when Iggy refused it for a transient reason, such as a full
+  prepare queue. Before each attempt, it waits a random time between zero and a ceiling. The ceiling starts
+  at 50 ms and doubles with each attempt, up to 1 s. So an attempt can follow the one before at once. Each
+  attempt costs another Argon2 verify on Iggy. A refusal of the credentials ends the dial.
 - The SDK signs a client in again by itself once Iggy ended its session, for example after the gateway
   lost every node for longer than the session timeout, 36 s by default. The gateway does not see that
   sign-in.

@@ -121,6 +121,9 @@ pub(super) struct Follower {
 pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
+    /// The revision of the last time the board lost track of the log: a gap in it, the end of the
+    /// reads, or a read of the current state. See [`Self::missed_changes_since`].
+    missed: AtomicU64,
     users: Mutex<Users>,
     /// Until when the board follows the log: [`FRESH_FOR`] after the start of the last read that
     /// reached the end of the log. `None` before the first one, after a gap in the log, and once
@@ -147,9 +150,6 @@ struct Users {
     /// The revision of the last rebuild that dropped revokes. A connection that looked before it
     /// cannot tell whether one was of its user.
     dropped: u64,
-    /// The revision of the last read of the current state. The gap in the log that made the
-    /// follower read it can hide any change of a user.
-    rebuilt: u64,
 }
 
 #[derive(Debug)]
@@ -176,11 +176,12 @@ impl PermissionBoard {
         lock(&self.fresh_until).is_some_and(|until| Instant::now() < until)
     }
 
-    /// Whether the board read the current state again after revision `seen`. The gap in the log
-    /// before that read can hide any change of a user, a password change among them.
+    /// Whether the board can have missed a change of a user after revision `seen`: it found a gap
+    /// in the log since, stopped reading the log, or read the current state. A password change
+    /// can hide in the part it missed. Takes no lock, so a connection can ask at each request.
     #[must_use]
-    pub fn rebuilt_since(&self, seen: u64) -> bool {
-        lock(&self.users).rebuilt > seen
+    pub fn missed_changes_since(&self, seen: u64) -> bool {
+        self.missed.load(Ordering::Acquire) > seen
     }
 
     /// Records a read that started at `started` and reached the end of the log.
@@ -188,8 +189,18 @@ impl PermissionBoard {
         *lock(&self.fresh_until) = Some(started + FRESH_FOR);
     }
 
+    /// Stops following the log, after a gap in it and once the gateway stops reading it. From
+    /// here on the board can miss changes, so [`Self::missed_changes_since`] moves past every
+    /// revision before, also if no read of the current state follows.
     fn stop_following(&self) {
         *lock(&self.fresh_until) = None;
+        self.lose_track(&lock(&self.users));
+    }
+
+    /// Moves [`Self::missed_changes_since`] past every revision before. `_users` is the users
+    /// lock, under which the revision moves.
+    fn lose_track(&self, _users: &Users) {
+        self.missed.store(self.next_revision(), Ordering::Release);
     }
 
     /// What changed for Iggy user `user`, named `username`, after revision `seen`, if anything
@@ -269,7 +280,7 @@ impl PermissionBoard {
 
     /// The users of a current state read. A user that it left out is revoked. Revoked users that
     /// it left out are dropped, so users that never come back do not pile up. The read moves
-    /// [`Self::rebuilt_since`] past every revision before it.
+    /// [`Self::missed_changes_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
         let held = users.by_key.len();
@@ -301,8 +312,10 @@ impl PermissionBoard {
             let revision = self.next_revision();
             users.set(user, &username, access, revision);
         }
-        // A user that the read shows unchanged can still have changed its password in the gap.
-        users.rebuilt = self.next_revision();
+        // A user that the read shows unchanged can still have changed its password in the gap,
+        // also during a login that started after the gap was found.
+        self.lose_track(&users);
+        drop(users);
     }
 
     /// Under the users lock only, so a reader that sees the revision also sees the entry.
@@ -2536,7 +2549,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_current_state_read_should_count_each_earlier_revision_as_rebuilt() {
+    fn given_a_current_state_read_should_count_each_earlier_revision_as_missed() {
         let board = PermissionBoard::default();
         board.set(ALICE, "alice", reads_nothing());
         let before = board.revision();
@@ -2547,10 +2560,10 @@ mod tests {
         )]));
 
         assert!(
-            board.rebuilt_since(before),
+            board.missed_changes_since(before),
             "a user the read shows unchanged can hide a password change"
         );
-        assert!(!board.rebuilt_since(board.revision()));
+        assert!(!board.missed_changes_since(board.revision()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2600,12 +2613,17 @@ mod tests {
 
         sleep(FOLLOW_INTERVAL).await;
         let in_the_gap = followed.permissions.follows();
+        let missed_in_the_gap = followed.permissions.missed_changes_since(before);
         sleep(FOLLOW_INTERVAL).await;
 
         assert!(following);
         assert!(!in_the_gap, "the board misses the changes of the gap");
+        assert!(
+            missed_in_the_gap,
+            "the gap counts before a read of the current state, which can fail"
+        );
         assert!(followed.permissions.follows());
-        assert!(followed.permissions.rebuilt_since(before));
+        assert!(followed.permissions.missed_changes_since(before));
         followed.task.abort();
     }
 
@@ -2615,6 +2633,7 @@ mod tests {
         let followed = follow(&log);
         sleep(FOLLOW_INTERVAL / 2).await;
         let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
 
         followed.task.abort();
         let stopped = followed.task.await;
@@ -2622,5 +2641,9 @@ mod tests {
         assert!(following);
         assert!(stopped.is_err_and(|error| error.is_cancelled()));
         assert!(!followed.permissions.follows());
+        assert!(
+            followed.permissions.missed_changes_since(before),
+            "no read of the current state follows, and the board misses every change from now on"
+        );
     }
 }

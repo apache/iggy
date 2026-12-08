@@ -229,10 +229,10 @@ pub struct AuthenticatedPrincipal {
     /// value that was never read.
     pub permissions_known: bool,
     /// Set when the SASL credential cache admitted the connection: the board's revision from
-    /// before the Iggy login whose password the cache matched. The connection closes once the
-    /// board reads the current state after a gap in the change log, since the gap can hide a
-    /// password change. Its client then signs in again. `None` when Iggy checked the credentials
-    /// of this connection itself.
+    /// before the Iggy login whose password the cache matched. The connection closes at its next
+    /// request once the bridge finds a gap in the change log or stops reading it, since the part
+    /// that it misses can hide a password change. Its client then signs in again. `None` when
+    /// Iggy checked the credentials of this connection itself.
     pub cached_login: Option<u64>,
 }
 

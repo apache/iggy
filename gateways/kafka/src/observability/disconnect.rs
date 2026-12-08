@@ -53,9 +53,9 @@ pub enum CloseCause {
     Shutdown,
     /// The Iggy user of the connection was deleted, deactivated or renamed.
     UserRevoked,
-    /// The SASL credential cache admitted the connection, and the gateway then missed part of
-    /// Iggy's metadata change log and read the current state. A password change can hide in the
-    /// part it missed, so the client signs in again.
+    /// The SASL credential cache admitted the connection, and the gateway then found a gap in
+    /// Iggy's metadata change log or stopped reading it. A password change can hide in the part
+    /// that it missed, so the client signs in again.
     ReauthenticationRequired,
     /// A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS`.
     ReadTimeout,
@@ -159,9 +159,9 @@ impl CloseCause {
                 "Kafka connection closed: its Iggy user was deleted, deactivated or renamed"
             }
             Self::ReauthenticationRequired => {
-                "Kafka connection closed: the credential cache admitted it, and a gap in Iggy's \
-                 metadata change log can hide a password change since, so the client signs in \
-                 again"
+                "Kafka connection closed: the credential cache admitted it, and the gateway \
+                 missed part of Iggy's metadata change log since, which can hide a password \
+                 change, so the client signs in again"
             }
             Self::ReadTimeout => {
                 "Kafka connection closed: a request did not arrive in full within \
