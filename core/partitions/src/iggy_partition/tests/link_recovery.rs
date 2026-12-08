@@ -128,10 +128,7 @@ fn given_a_tail_of_batches_when_cut_into_segments_should_cut_only_between_batche
 
     let cut = plan.tail_segments(two as u64).unwrap();
 
-    assert_eq!(
-        cut,
-        [(0, &tail[..two]), (3, &tail[two..])]
-    );
+    assert_eq!(cut, [(0, &tail[..two]), (3, &tail[two..])]);
     assert_eq!(plan.tail_segments(1).unwrap().len(), 3);
     assert_eq!(
         plan.tail_segments(u64::MAX).unwrap(),
@@ -168,4 +165,10 @@ fn given_a_tail_that_does_not_continue_the_log_when_encoding_should_refuse_the_p
             "{case}"
         );
     }
+    let mut of_another = tail_plan(origin_batch(0, 1));
+    of_another.prefix.partition_id += 1;
+    assert!(matches!(
+        of_another.encode(),
+        Err(crate::link_recovery::LinkRecoveryPlanError::Tail { .. })
+    ));
 }

@@ -75,13 +75,18 @@ use metadata::stm::shadow::{
 };
 use metadata::stm::stream::StreamsInner;
 use partitions::{
-    DropReason, FreshScan, PartitionRecovery, RecoveryPlanError, SkipReason, list_topic_keys,
-    plan_partition, scan_fresh_objects,
+    DropReason, FreshScan, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError, SkipReason,
+    StopReason, StoreWalk, list_topic_keys, plan_partition, scan_fresh_objects,
+    walk_stored_segments,
 };
 use serde::Serialize;
+use shard::peer_links::PeerLinks;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
+use link_tail::{PeerAnswer, TailChoice, TailTarget};
+
+mod link_tail;
 
 /// What `[geo]` asks of a recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +95,9 @@ pub struct OriginRecovery {
     retired_cluster_uid: u128,
     /// Whether to take the batches no proof names.
     adopt_unproven: bool,
+    /// Whether to restart a `geo_link` partition at the store's end when no
+    /// linked peer answers.
+    accept_link_loss: bool,
     /// `[geo] origin`, which the retired cluster's topic objects must name.
     origin: String,
 }
@@ -109,11 +117,17 @@ pub enum OriginRecoveryError {
     #[error("the geo topic object {0:?} writes in a mode this build does not recover")]
     GeoMode(TopicKey),
     #[error(
-        "the geo topic object {0:?} is of a geo_link topic. The store holds only the sealed \
-         segments of its log, and the shadow topic of a linked peer holds more, so this build \
-         restores no geo_link topic from the store and takes no root that holds one"
+        "no linked peer answered for the geo_link partition {prefix:?} ({peers}). Only the \
+         shadow topics of the peers hold what it committed past the store's sealed segments, \
+         so the recovery waits for a peer. Set [geo] recover_accept_link_loss to restart it at \
+         the store's end instead"
     )]
-    GeoLinkTopic(TopicKey),
+    LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
+    #[error("the geo_link partition {prefix:?} cannot be planned: {reason}")]
+    LinkPlan {
+        prefix: ObjectPrefix,
+        reason: String,
+    },
     #[error(
         "the geo topic object {key:?}, whose format marker is \"{marker}\", does not decode: \
          {error}. The recovery takes the root only once it reads every topic object under it"
@@ -158,9 +172,57 @@ pub struct RecoveryReport {
     pub successor_cluster_uid: String,
     pub recovered_at: u64,
     pub adopt_unproven: bool,
+    pub accept_link_loss: bool,
     /// The fresh objects the recovery did not read, and why.
     pub skipped_objects: Vec<SkippedReport>,
     pub partitions: Vec<PartitionReport>,
+    /// The partitions of `geo_link` topics.
+    pub linked_partitions: Vec<LinkedPartitionReport>,
+}
+
+/// What a recovery took of one partition of a `geo_link` topic.
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkedPartitionReport {
+    pub stream_id: u64,
+    pub topic_id: u64,
+    pub partition_id: u64,
+    pub created_revision: u64,
+    /// The first offset of the store's segments, when it holds one.
+    pub store_from: Option<u64>,
+    /// The last offset of the store's segments that the walk took.
+    pub store_through: Option<u64>,
+    /// The start of the first listed segment the walk did not take, and why.
+    pub store_stopped_at: Option<u64>,
+    pub store_stop_reason: Option<String>,
+    pub segments_left_out: usize,
+    /// The peer whose shadow gave the tail, `None` without a tail.
+    pub tail_from: Option<String>,
+    /// The last offset the rebuilt partition holds: where it goes on.
+    pub cutover_through: Option<u64>,
+    /// The peers that answered, and the end each one held.
+    pub peers: Vec<PeerReport>,
+    /// No peer answered, and the partition restarts at the store's end.
+    pub link_loss_accepted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerReport {
+    pub origin: String,
+    /// One past the last offset the peer's shadow holds, `None` when it gave
+    /// no answer.
+    pub end: Option<u64>,
+    /// Why the peer gave no answer, or why its shadow cannot continue the
+    /// log.
+    pub reason: Option<String>,
+}
+
+/// The plan of one partition of a `geo_link` topic and how it came about.
+struct LinkedRecovery {
+    plan: LinkRecoveryPlan,
+    walk: StoreWalk,
+    peers: Vec<(String, PeerAnswer)>,
+    tail_from: Option<String>,
+    link_loss_accepted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +267,7 @@ impl OriginRecovery {
         Some(Self {
             retired_cluster_uid: geo.recovered_cluster_uid()?,
             adopt_unproven: geo.recover_unproven,
+            accept_link_loss: geo.recover_accept_link_loss,
             origin: geo.origin.clone(),
         })
     }
@@ -234,10 +297,19 @@ impl OriginRecovery {
         let streams = streams_of(&topics);
         check_metadata_holds_only(shard, &streams)?;
         let scan = scan_fresh_objects(store, layout, retired).await?;
+        let links = shard.peer_links();
         let mut recoveries = Vec::new();
+        let mut linked = Vec::new();
         for topic in &topics {
             for partition_id in 0..u64::from(topic.partition_count) {
                 let prefix = topic.key.partition_prefix(partition_id);
+                if topic.geo_mode == TopicGeoMode::GeoLink {
+                    linked.push(
+                        self.plan_linked(store, layout, &links, topic, prefix)
+                            .await?,
+                    );
+                    continue;
+                }
                 let manifest = read_manifest(store, layout, &prefix).await?;
                 let recovery =
                     plan_partition(retired, prefix, manifest, &scan, self.adopt_unproven)
@@ -250,10 +322,22 @@ impl OriginRecovery {
                 recovery.plan.store(store, layout).await?;
             }
         }
-        let report = self.report(successor_cluster_uid, now, &scan, &recoveries);
+        for recovery in &linked {
+            if recovery.plan.holds_anything() {
+                recovery.plan.store(store, layout).await?;
+            }
+        }
+        let report = self.report(successor_cluster_uid, now, &scan, &recoveries, &linked);
         store_report(store, layout, retired, &report).await?;
-        self.fence_record(store, layout, successor_cluster_uid, now, &recoveries)
-            .await?;
+        self.fence_record(
+            store,
+            layout,
+            successor_cluster_uid,
+            now,
+            &recoveries,
+            &linked,
+        )
+        .await?;
         restore_metadata(shard, retired, &self.origin, &streams, &topics).await?;
         StoreIdentity {
             cluster_uid: successor_cluster_uid,
@@ -284,17 +368,8 @@ impl OriginRecovery {
                 });
             }
             match topic.geo_mode {
-                TopicGeoMode::Geo => {}
+                TopicGeoMode::Geo | TopicGeoMode::GeoLink => {}
                 TopicGeoMode::GeoTiered => return Err(OriginRecoveryError::GeoMode(topic.key)),
-                // A recovery rebuilds a log from fresh objects and their
-                // proofs, which a geo_link topic never writes. Restored from
-                // its sealed segments, its log would restart below offsets
-                // that the shadows of its peers already hold, and leaving it
-                // out would hand its object to the sweep, whose tombstone
-                // makes those peers drop the copy that survived.
-                TopicGeoMode::GeoLink => {
-                    return Err(OriginRecoveryError::GeoLinkTopic(topic.key));
-                }
             }
             topics.push(topic);
         }
@@ -317,6 +392,7 @@ impl OriginRecovery {
         successor_cluster_uid: u128,
         now: IggyTimestamp,
         recoveries: &[PartitionRecovery],
+        linked: &[LinkedRecovery],
     ) -> Result<(), OriginRecoveryError> {
         let mut partitions: Vec<RecoveredCutover> = recoveries
             .iter()
@@ -326,6 +402,12 @@ impl OriginRecovery {
                 proven_end: recovery.plan.proven_end,
                 cutover: recovery.plan.cutover(),
             })
+            .chain(linked.iter().map(|recovery| RecoveredCutover {
+                prefix: recovery.plan.prefix,
+                published_end: recovery.plan.store_end(),
+                proven_end: recovery.plan.cutover(),
+                cutover: recovery.plan.cutover(),
+            }))
             .collect();
         partitions.sort_by_key(|cutover| cutover.prefix);
         let record = RecoveryRecord {
@@ -357,12 +439,14 @@ impl OriginRecovery {
         now: IggyTimestamp,
         scan: &FreshScan,
         recoveries: &[PartitionRecovery],
+        linked: &[LinkedRecovery],
     ) -> RecoveryReport {
         RecoveryReport {
             retired_cluster_uid: format!("{:032x}", self.retired_cluster_uid),
             successor_cluster_uid: format!("{successor_cluster_uid:032x}"),
             recovered_at: now.as_micros(),
             adopt_unproven: self.adopt_unproven,
+            accept_link_loss: self.accept_link_loss,
             skipped_objects: scan
                 .skipped()
                 .iter()
@@ -372,8 +456,144 @@ impl OriginRecovery {
                 })
                 .collect(),
             partitions: recoveries.iter().map(PartitionReport::of).collect(),
+            linked_partitions: linked.iter().map(LinkedPartitionReport::of).collect(),
         }
     }
+
+    /// Walk the store's segments of the `geo_link` partition `prefix` of
+    /// `topic`, and read the tail past them from the linked peer that holds
+    /// the most.
+    async fn plan_linked<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        links: &PeerLinks,
+        topic: &RetiredTopic,
+        prefix: ObjectPrefix,
+    ) -> Result<LinkedRecovery, OriginRecoveryError> {
+        let walk = walk_stored_segments(store, layout, prefix).await?;
+        let store_end = walk.end();
+        let partition_id = u32::try_from(prefix.partition_id)
+            .map_err(|_| OriginRecoveryError::Unrestorable(topic.key))?;
+        let target = TailTarget::new(
+            &self.origin,
+            &topic.stream_name,
+            &topic.topic_name,
+            partition_id,
+            store_end,
+        )
+        .ok_or(OriginRecoveryError::Unrestorable(topic.key))?;
+        let mut peers = Vec::new();
+        for origin in links.origins() {
+            let answer = link_tail::probe(links, origin, &target).await;
+            peers.push((origin.to_owned(), answer));
+        }
+        let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
+        let (tail, tail_from, link_loss_accepted) =
+            match link_tail::choose(&answers, store_end, self.accept_link_loss) {
+                TailChoice::Pull { peer, end } => {
+                    let (origin, answer) = &peers[peer];
+                    let PeerAnswer::Holds { incarnation, .. } = answer else {
+                        unreachable!("a tail comes only from a peer that holds one");
+                    };
+                    let tail = link_tail::pull(links, origin, &target, end, *incarnation)
+                        .await
+                        .map_err(|reason| OriginRecoveryError::LinkPlan { prefix, reason })?;
+                    (tail, Some(origin.clone()), false)
+                }
+                TailChoice::Nothing => (Vec::new(), None, false),
+                TailChoice::AcceptLoss => (Vec::new(), None, true),
+                TailChoice::Wait => {
+                    return Err(OriginRecoveryError::LinkTailUnavailable {
+                        prefix,
+                        peers: describe_peers(&peers),
+                    });
+                }
+            };
+        let plan = LinkRecoveryPlan {
+            retired_cluster_uid: self.retired_cluster_uid,
+            prefix,
+            segments: walk.segments.clone(),
+            tail,
+        };
+        Ok(LinkedRecovery {
+            plan,
+            walk,
+            peers,
+            tail_from,
+            link_loss_accepted,
+        })
+    }
+}
+
+impl LinkedPartitionReport {
+    fn of(recovery: &LinkedRecovery) -> Self {
+        let plan = &recovery.plan;
+        Self {
+            stream_id: plan.prefix.stream_id,
+            topic_id: plan.prefix.topic_id,
+            partition_id: plan.prefix.partition_id,
+            created_revision: plan.prefix.created_revision,
+            store_from: plan.segments.first().map(|segment| segment.start_offset),
+            store_through: plan.segments.last().map(|segment| segment.end_offset),
+            store_stopped_at: recovery.walk.stopped_at.as_ref().map(|(start, _)| *start),
+            store_stop_reason: recovery
+                .walk
+                .stopped_at
+                .as_ref()
+                .map(|(_, reason)| stop_reason(reason)),
+            segments_left_out: recovery.walk.left_out,
+            tail_from: recovery.tail_from.clone(),
+            cutover_through: plan.cutover().checked_sub(1),
+            peers: recovery
+                .peers
+                .iter()
+                .map(|(origin, answer)| PeerReport {
+                    origin: origin.clone(),
+                    end: match answer {
+                        PeerAnswer::Holds { end, .. } => Some(*end),
+                        PeerAnswer::Gap { .. } | PeerAnswer::NoAnswer(_) => None,
+                    },
+                    reason: match answer {
+                        PeerAnswer::Holds { .. } => None,
+                        PeerAnswer::Gap { first } => Some(format!(
+                            "its shadow goes on at {first}, above the store's end"
+                        )),
+                        PeerAnswer::NoAnswer(reason) => Some(reason.clone()),
+                    },
+                })
+                .collect(),
+            link_loss_accepted: recovery.link_loss_accepted,
+        }
+    }
+}
+
+fn stop_reason(reason: &StopReason) -> String {
+    match reason {
+        StopReason::Incomplete => "incomplete".to_owned(),
+        StopReason::Gone => "gone".to_owned(),
+        StopReason::Unreadable(error) => format!("unreadable: {error}"),
+        StopReason::Metadata(error) => format!("metadata: {error}"),
+        StopReason::NoChecksum => "no_checksum".to_owned(),
+        StopReason::Hole { previous_end } => format!("hole_after: {previous_end}"),
+        StopReason::Overlap { previous_end } => format!("overlap_with: {previous_end}"),
+    }
+}
+
+/// The peers and why each gave no answer, for the log.
+fn describe_peers(peers: &[(String, PeerAnswer)]) -> String {
+    if peers.is_empty() {
+        return "no peer has link settings".to_owned();
+    }
+    peers
+        .iter()
+        .map(|(origin, answer)| match answer {
+            PeerAnswer::NoAnswer(reason) => format!("{origin}: {reason}"),
+            PeerAnswer::Holds { end, .. } => format!("{origin}: holds up to {end}"),
+            PeerAnswer::Gap { first } => format!("{origin}: goes on at {first}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl PartitionReport {
@@ -786,7 +1006,10 @@ fn restored_topic(
             bytes => MaxTopicSize::Custom(IggyByteSize::from(bytes)),
         }),
         topic_type: Some(TopicType::Geo),
-        geo_mode: Some(GeoMode::Geo),
+        geo_mode: Some(match object.geo_mode {
+            TopicGeoMode::GeoLink => GeoMode::GeoLink,
+            TopicGeoMode::Geo | TopicGeoMode::GeoTiered => GeoMode::Geo,
+        }),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
             tombstone_grace: (object.tombstone_grace != 0)
@@ -836,10 +1059,43 @@ fn log_report(report: &RecoveryReport, key: &str) {
             );
         }
     }
+    for partition in &report.linked_partitions {
+        info!(
+            stream_id = partition.stream_id,
+            topic_id = partition.topic_id,
+            partition_id = partition.partition_id,
+            store_from = ?partition.store_from,
+            store_through = ?partition.store_through,
+            tail_from = ?partition.tail_from,
+            cutover_through = ?partition.cutover_through,
+            "recovered a geo_link partition of the retired cluster"
+        );
+        if let Some(stopped_at) = partition.store_stopped_at {
+            warn!(
+                stream_id = partition.stream_id,
+                topic_id = partition.topic_id,
+                partition_id = partition.partition_id,
+                stopped_at,
+                reason = ?partition.store_stop_reason,
+                left_out = partition.segments_left_out,
+                "the walk of a geo_link partition's segments in the store stopped before one it \
+                 lists; the partition is recovered below it"
+            );
+        }
+        if partition.link_loss_accepted {
+            warn!(
+                stream_id = partition.stream_id,
+                topic_id = partition.topic_id,
+                partition_id = partition.partition_id,
+                "no linked peer answered and recover_accept_link_loss is set; the geo_link \
+                 partition restarts at the store's end, and what it committed past it is lost"
+            );
+        }
+    }
     info!(
         retired_cluster_uid = report.retired_cluster_uid,
         successor_cluster_uid = report.successor_cluster_uid,
-        partitions = report.partitions.len(),
+        partitions = report.partitions.len() + report.linked_partitions.len(),
         skipped_objects = report.skipped_objects.len(),
         report = key,
         "the retired cluster's geo topics are recovered and this cluster owns the store; \

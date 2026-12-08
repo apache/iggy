@@ -517,6 +517,12 @@ impl LinkRecoveryPlan {
             if len < BATCH_HEADER_SIZE || len > rest.len() {
                 return Err(refused("its length runs past the tail".to_owned()));
             }
+            if header.partition_id != self.prefix.partition_id {
+                return Err(refused(format!(
+                    "it is of partition {}",
+                    header.partition_id
+                )));
+            }
             if header.message_count == 0 || header.base_offset != next {
                 return Err(refused(format!(
                     "it starts at {} with {} messages",
