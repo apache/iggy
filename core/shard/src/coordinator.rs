@@ -157,24 +157,13 @@ impl ShardZeroCoordinator {
     /// When `total_shards > 1` and `cfg.skip_shard_zero_for_clients` is
     /// true, the selection wraps over `[1, total_shards)`. Default false.
     fn next_client_target(&self) -> u16 {
+        // Plain round robin, as before the placement score: the score piled
+        // up to 4 client sockets on one shard and 3 on shard 0.
         let first = u16::from(self.cfg.skip_shard_zero_for_clients && self.total_shards > 1);
-        let start = self.client_scan_start.get().max(first);
-        let target = (start..self.total_shards)
-            .chain(first..start)
-            .min_by_key(|&shard| {
-                let index = usize::from(shard);
-                let sender = &self.senders[index];
-                let (sockets, links, partitions) = sender.placement().client_placement_score();
-                (
-                    sender.is_full() || sender.is_disconnected(),
-                    sockets,
-                    links,
-                    partitions,
-                )
-            })
-            .expect("at least one eligible shard");
-        self.client_scan_start.set((target + 1) % self.total_shards);
-        target
+        let width = self.total_shards.saturating_sub(first).max(1);
+        let cur = self.client_scan_start.get();
+        self.client_scan_start.set(cur.wrapping_add(1));
+        first + (cur % width)
     }
 
     /// Mint a client id: `target_shard` in the top 16 bits, this boot's nonce
