@@ -38,7 +38,7 @@ use crate::{LifecycleFrame, ShardFrame};
 
 /// One batch record of `count` messages from `base_offset`, starting at its
 /// message `first_delta` as a read that began inside the batch returns it.
-fn record(partition_id: u64, base_offset: u64, first_delta: u32, count: u32) -> Vec<u8> {
+pub(super) fn record(partition_id: u64, base_offset: u64, first_delta: u32, count: u32) -> Vec<u8> {
     let mut blob = Vec::new();
     for position in 0..count {
         let delta = first_delta + position;
@@ -76,6 +76,10 @@ fn piece(base_offset: u64, first_delta: u32, count: u32) -> FetchedBatch {
 
 fn batch(base_offset: u64, count: u32) -> FetchedBatch {
     piece(base_offset, 0, count)
+}
+
+pub(super) fn piece_of(base_offset: u64, count: u32) -> FetchedBatch {
+    batch(base_offset, count)
 }
 
 /// A reply of a partition whose last committed offset is `current_offset`.

@@ -31,6 +31,9 @@ use super::HandoverStop;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PullState {
     Pulling,
+    /// The shadow takes the origin's sealed segments from the origin's
+    /// bucket, and the link pulls the rest after them.
+    CatchingUp,
     /// The link to the origin, or the origin's partition, does not answer.
     WaitingForLink,
     /// The origin's partition ends below the shadow's: the origin lost a
@@ -43,8 +46,9 @@ pub enum PullState {
 }
 
 impl PullState {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Pulling,
+        Self::CatchingUp,
         Self::WaitingForLink,
         Self::OriginLostTail,
         Self::Fenced,
@@ -54,6 +58,7 @@ impl PullState {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pulling => "pulling",
+            Self::CatchingUp => "catching_up",
             Self::WaitingForLink => "waiting_for_link",
             Self::OriginLostTail => "origin_lost_tail",
             Self::Fenced => "fenced",
@@ -316,6 +321,11 @@ impl PartitionFollow {
             }
             Err(error) => self.on_failed(error).next,
         }
+    }
+
+    /// The partition took batches from the origin's bucket.
+    pub const fn on_bucket_taken(&mut self) {
+        self.state = Some(PullState::CatchingUp);
     }
 
     /// The whole fetch failed before any partition was read.

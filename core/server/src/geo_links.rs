@@ -162,8 +162,9 @@ pub fn link_dial(link: &GeoPeerLinkConfig) -> Option<LinkDial> {
 const _: () = assert!(LINK_PARTITIONS_PER_READ_MAX == MAX_PARTITIONS_PER_REQUEST);
 
 /// How the shards pull the linked shadow topics: the `link_*` keys of
-/// `[geo]`, which `Validatable::validate` bounded, over the defaults of the
-/// rest.
+/// `[geo]`, which `Validatable::validate` bounded, and its
+/// `manifest_poll_interval` for the manifests that a catch-up from a peer's
+/// bucket reads, over the defaults of the rest.
 #[must_use]
 pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
     let defaults = LinkPullSettings::new(config.origin.clone());
@@ -174,6 +175,7 @@ pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
         read_bytes: bytes(config.link_read_bytes),
         partition_read_bytes: bytes(config.link_partition_read_bytes),
         position_interval: config.link_position_interval.get_duration(),
+        manifest_interval: config.manifest_poll_interval.get_duration(),
         ..defaults
     }
 }
@@ -470,6 +472,7 @@ mod tests {
             link_partition_read_bytes: IggyByteSize::from(512 << 10),
             link_partitions_per_read: 64,
             link_position_interval: IggyDuration::new(Duration::from_millis(500)),
+            manifest_poll_interval: IggyDuration::new_from_secs(3),
             ..GeoConfig::default()
         };
         let defaults = LinkPullSettings::new("dc-a".to_owned());
@@ -482,6 +485,7 @@ mod tests {
         assert_eq!(settings.partition_read_bytes, 512 << 10);
         assert_eq!(settings.partitions_per_read, 64);
         assert_eq!(settings.position_interval, Duration::from_millis(500));
+        assert_eq!(settings.manifest_interval, Duration::from_secs(3));
         assert_eq!(settings.scan_interval, defaults.scan_interval);
         assert_eq!(settings.read_count, defaults.read_count);
         assert_eq!(settings.tick, defaults.tick);

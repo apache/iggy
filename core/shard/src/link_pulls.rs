@@ -37,7 +37,15 @@
 //! Each pull also stores the shadow's committed offset on the origin, as the
 //! offset of the external group [`iggy_common::link_group_name`] of this
 //! cluster, so that the origin keeps what the shadow has not pulled yet.
+//!
+//! On a node that also reads the origin's bucket, a shadow that is more than
+//! one sealed segment behind takes those segments from the bucket, through
+//! the same linked requests, and the link pulls the rest (see `catch_up`).
 
+mod bucket;
+mod catch_up;
+#[cfg(test)]
+mod catch_up_tests;
 mod follow;
 mod task;
 #[cfg(test)]
@@ -67,6 +75,8 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame};
 use iggy_binary_protocol::PrepareHeader;
 
+pub use bucket::PeerBucket;
+pub use catch_up::{CatchUp, CatchUpRead, SegmentRead, SegmentStart, TakeError, Taken};
 pub use follow::{
     AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, PullState,
     Skip, SkipReason, Step,
@@ -108,6 +118,15 @@ pub struct LinkPullSettings {
     /// How often a pull refreshes its partitions, stores positions and
     /// updates the metrics.
     pub tick: Duration,
+    /// How old the manifest of an origin's partition may get before a
+    /// shadow that is behind reads it again from the origin's bucket.
+    pub manifest_interval: Duration,
+    /// The most bytes of one read of a segment of the origin's bucket. A
+    /// longer batch is read whole.
+    pub bucket_read_bytes: u64,
+    /// How long the link alone pulls a partition after a read of the
+    /// origin's bucket failed.
+    pub bucket_pause: Duration,
 }
 
 impl LinkPullSettings {
@@ -126,6 +145,9 @@ impl LinkPullSettings {
             max_backoff: Duration::from_secs(5),
             lost_tail_pause: Duration::from_secs(1),
             tick: Duration::from_millis(250),
+            manifest_interval: Duration::from_secs(5),
+            bucket_read_bytes: 4 << 20,
+            bucket_pause: Duration::from_secs(5),
         }
     }
 }
@@ -194,6 +216,10 @@ pub trait LinkedLogs: 'static {
     fn metrics(&self) -> ShardMetrics;
 
     fn peer_links(&self) -> Rc<PeerLinks>;
+
+    /// The bucket of the peer `origin`, `None` on a node that does not read
+    /// it.
+    fn peer_bucket(&self, origin: &str) -> Option<PeerBucket>;
 
     /// The linked shadow partitions of this shard whose log this replica
     /// leads, in namespace order.
@@ -291,7 +317,7 @@ pub async fn run_link_pulls<L: LinkedLogs>(
 
 impl<B, MJ, S, M, T, SB> LinkedLogs for IggyShard<B, MJ, S, M, T, SB>
 where
-    B: MessageBus + 'static,
+    B: MessageBus + Clone + Unpin + 'static,
     MJ: JournalHandle + 'static,
     <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     S: 'static,
@@ -309,6 +335,16 @@ where
 
     fn peer_links(&self) -> Rc<PeerLinks> {
         Self::peer_links(self)
+    }
+
+    fn peer_bucket(&self, origin: &str) -> Option<PeerBucket> {
+        let stores = self.peer_stores();
+        let peer = stores.get(origin)?;
+        Some(PeerBucket {
+            objects: peer.manifest_objects(),
+            layout: peer.layout().clone(),
+            status: peer.shared_status().clone(),
+        })
     }
 
     fn linked_partitions(&self) -> Vec<LinkedShadowPartition> {

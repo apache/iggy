@@ -52,6 +52,8 @@ pub struct LinkPullMetrics {
     time_lag_ms: Family<LinkedPartitionLabel, Gauge>,
     pulled_bytes: Family<LinkedPartitionLabel, Counter>,
     pulled_batches: Family<LinkedPartitionLabel, Counter>,
+    bucket_bytes: Family<LinkedPartitionLabel, Counter>,
+    bucket_batches: Family<LinkedPartitionLabel, Counter>,
     skipped_offsets: Family<LinkedPartitionLabel, Counter>,
     state: Family<LinkedPartitionStateLabel, Gauge>,
 }
@@ -80,6 +82,16 @@ impl LinkPullMetrics {
             self.pulled_batches.clone(),
         );
         registry.register(
+            "geo_link_bucket_bytes",
+            "Bytes of batches that the linked shadow partition took from the origin's bucket",
+            self.bucket_bytes.clone(),
+        );
+        registry.register(
+            "geo_link_bucket_batches",
+            "Batches that the linked shadow partition took from the origin's bucket",
+            self.bucket_batches.clone(),
+        );
+        registry.register(
             "geo_link_skipped_offsets",
             "Offsets that the linked shadow partition will never hold: the origin removed them \
              before the link pulled them",
@@ -87,8 +99,8 @@ impl LinkPullMetrics {
         );
         registry.register(
             "geo_link_pull_state",
-            "1 for the state of the pull of the linked shadow partition: pulling, waiting_for_link, \
-             origin_lost_tail or fenced",
+            "1 for the state of the pull of the linked shadow partition: pulling, catching_up, \
+             waiting_for_link, origin_lost_tail or fenced",
             self.state.clone(),
         );
     }
@@ -113,6 +125,17 @@ impl ShardMetrics {
             .inc_by(batches);
         self.link_pulls
             .pulled_bytes
+            .get_or_create(label)
+            .inc_by(bytes);
+    }
+
+    pub fn record_geo_link_bucket(&self, label: &LinkedPartitionLabel, batches: u64, bytes: u64) {
+        self.link_pulls
+            .bucket_batches
+            .get_or_create(label)
+            .inc_by(batches);
+        self.link_pulls
+            .bucket_bytes
             .get_or_create(label)
             .inc_by(bytes);
     }
