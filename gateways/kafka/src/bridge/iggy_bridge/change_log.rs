@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
 use std::ops::BitOrAssign;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -118,6 +118,10 @@ pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
     users: Mutex<Users>,
+    /// Whether the last read of the change log succeeded. Then each change of a user shows here
+    /// within a read interval. False before the first read, after a read that failed, after a
+    /// gap in the log, and once the gateway stops reading the log.
+    following: AtomicBool,
 }
 
 /// What an Iggy user can do, as the change log last said.
@@ -155,6 +159,17 @@ impl PermissionBoard {
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Whether the last read of the change log succeeded, so that each change of a user since a
+    /// revision shows in [`Self::changed_since`] within a read interval.
+    #[must_use]
+    pub fn follows(&self) -> bool {
+        self.following.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_following(&self, following: bool) {
+        self.following.store(following, Ordering::Release);
     }
 
     /// What changed for Iggy user `user`, named `username`, after revision `seen`, if anything
@@ -204,7 +219,7 @@ impl PermissionBoard {
             })
     }
 
-    fn set(&self, user: UserKey, username: &str, access: UserAccess) {
+    pub(crate) fn set(&self, user: UserKey, username: &str, access: UserAccess) {
         let mut users = lock(&self.users);
         let revision = self.next_revision();
         users.set(user, username, access, revision);
@@ -212,7 +227,7 @@ impl PermissionBoard {
 
     /// Closes the connections signed in as `user` and keeps what it may do, as
     /// a password change ends the user's sessions and leaves the account active.
-    fn end_sessions(&self, user: UserKey, username: &str) {
+    pub(crate) fn end_sessions(&self, user: UserKey, username: &str) {
         let mut users = lock(&self.users);
         let revision = self.next_revision();
         users.end_sessions(user, username, revision);
@@ -220,7 +235,7 @@ impl PermissionBoard {
 
     /// Sets the permissions of `user` while it is active. The change has no status, so it neither
     /// re-activates a revoked user nor adds one the board does not hold.
-    fn set_permissions(&self, user: UserKey, username: &str, grants: Grants) {
+    pub(crate) fn set_permissions(&self, user: UserKey, username: &str, grants: Grants) {
         let mut users = lock(&self.users);
         let active = users
             .by_key
@@ -435,11 +450,18 @@ impl Follower {
                     pause = RETRY_PAUSE_FIRST;
                     match next {
                         Next::Rebuilt(anchor) => {
+                            self.permissions.set_following(true);
                             position = Some(anchor);
                             continue;
                         }
-                        Next::At(cursor) => position = Some(cursor),
-                        Next::Rebuild => position = None,
+                        Next::At(cursor) => {
+                            self.permissions.set_following(true);
+                            position = Some(cursor);
+                        }
+                        Next::Rebuild => {
+                            self.permissions.set_following(false);
+                            position = None;
+                        }
                     }
                     FOLLOW_INTERVAL
                 }
@@ -450,6 +472,7 @@ impl Follower {
                          groups that hold offsets with one Iggy call per topic instead, and an \
                          open connection keeps its permissions until it closes"
                     );
+                    self.permissions.set_following(false);
                     self.groups.fall_back();
                     return;
                 }
@@ -463,6 +486,7 @@ impl Follower {
                          the Kafka groups that hold offsets with one Iggy call per topic instead, \
                          and an open connection keeps its permissions until it closes"
                     );
+                    self.permissions.set_following(false);
                     self.groups.fall_back();
                     return;
                 }
@@ -473,6 +497,7 @@ impl Follower {
                         warn!(%error, "could not read Iggy's metadata change log; retrying");
                         failing = true;
                     }
+                    self.permissions.set_following(false);
                     self.groups.failed();
                     let wait = pause;
                     pause = pause.saturating_mul(2).min(RETRY_PAUSE_MAX);

@@ -35,6 +35,7 @@ use crate::auth::{AuthError, AuthenticatedPrincipal, PrincipalResolver, resolve_
 use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS};
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::validate_kafka_topic_name;
 use crate::bridge::topic_settings::TopicDefaults;
 
@@ -468,6 +469,20 @@ impl IggyBridge {
         self.config.nodes.clone()
     }
 
+    /// The gate of the bridge's sign-ins. A SASL login passes it too, so the gateway's sign-ins
+    /// take turns.
+    #[must_use]
+    pub fn sign_ins(&self) -> SignIns {
+        self.config.sign_ins.clone()
+    }
+
+    /// [`Self::permission_board`] for a holder that keeps it apart from the bridge, such as the
+    /// SASL credential cache.
+    #[must_use]
+    pub fn shared_permission_board(&self) -> Arc<PermissionBoard> {
+        Arc::clone(&self.permissions)
+    }
+
     /// Settings of the topics the gateway creates, where the request names none.
     #[must_use]
     pub const fn topic_defaults(&self) -> &TopicDefaults {
@@ -710,6 +725,7 @@ impl IggyBridge {
             tls: crate::bridge::IggyTls::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         };
         let client = Arc::new(client);
@@ -743,14 +759,20 @@ impl IggyBridge {
 
 /// A client for `config`, connected and signed in. See [`IggyBridge::connect`].
 ///
-/// Dials `config.address` first, then each node of the last roster, until one answers. A node
-/// that answers and refuses the sign-in ends the dial, since every node would refuse it.
+/// Waits for a slot of the sign-in gate, `config.sign_ins`. Then it dials `config.address`, then
+/// each node of the last roster, until one answers. A node that answers and refuses the sign-in
+/// ends the dial, since every node would refuse it.
 async fn connect_client(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     if config.address.trim().is_empty() {
         return Err(BridgeError::InvalidConfig(
             "Iggy address must not be empty".to_string(),
         ));
     }
+    config.sign_ins.run(dial(config)).await
+}
+
+/// [`connect_client`] once its sign-in may start.
+async fn dial(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     let mut failure = BridgeError::Iggy(IggyError::CannotEstablishConnection);
     for address in config.nodes.dial_order(&config.address) {
         match connect_client_to(config, &address).await {

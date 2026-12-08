@@ -26,7 +26,9 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use iggy_gateway_kafka::auth::IggyAuthenticator;
+use iggy_gateway_kafka::auth::{
+    CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIME, IggyAuthenticator, SaslAuthenticator,
+};
 use iggy_gateway_kafka::bridge::{
     BridgeError, DEFAULT_TOPIC_PARTITIONS, IggyBridge, IggyBridgeConfig, IggyTls,
     MAX_TOPIC_PARTITIONS,
@@ -77,6 +79,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let sasl_enabled = config.sasl_enabled();
+    let credential_cache = load_credential_cache(sasl_enabled, bridge_enabled()?)?;
     let plaintext_sasl = config
         .listeners
         .iter()
@@ -111,7 +114,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if sasl_enabled {
         let mut authenticator = IggyAuthenticator::from_env()?;
         if let Some(bridge) = &bridge {
-            authenticator = authenticator.with_nodes(bridge.known_nodes());
+            authenticator = authenticator
+                .with_nodes(bridge.known_nodes())
+                .with_sign_ins(bridge.sign_ins());
         }
         if plaintext_sasl {
             // This is the hop the Kafka client's password actually crosses. The warning is tied
@@ -129,7 +134,20 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         info!("SASL/PLAIN enabled; credentials verified against {authenticator}");
-        server = server.with_authenticator(Arc::new(authenticator));
+        let mut checker: Arc<dyn SaslAuthenticator> = Arc::new(authenticator);
+        if let (Some(bridge), Some(lifetime)) = (&bridge, credential_cache) {
+            info!(
+                lifetime_secs = lifetime.as_secs(),
+                "a SASL login that succeeded answers its repeats while Iggy's metadata change log \
+                 shows no change of the user"
+            );
+            checker = Arc::new(CachedAuthenticator::new(
+                checker,
+                bridge.shared_permission_board(),
+                lifetime,
+            ));
+        }
+        server = server.with_authenticator(checker);
     }
 
     let (tx, rx) = broadcast::channel(1);
@@ -241,6 +259,7 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_SASL_ENABLED",
     "IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS",
     "IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS",
+    "IGGY_KAFKA_CREDENTIAL_CACHE_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
     "IGGY_KAFKA_HTTP_ADDR",
@@ -744,6 +763,29 @@ fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+/// `IGGY_KAFKA_CREDENTIAL_CACHE_SECS`: how long a SASL login that succeeded answers its repeats.
+/// `None` turns the cache off: with `0`, or without SASL or the bridge, whose change log the cache
+/// follows. Set while nothing would read it, the variable is refused rather than ignored.
+fn load_credential_cache(
+    sasl_enabled: bool,
+    bridge_enabled: bool,
+) -> Result<Option<Duration>, String> {
+    let Some(raw) = env_var("IGGY_KAFKA_CREDENTIAL_CACHE_SECS") else {
+        return Ok((sasl_enabled && bridge_enabled).then_some(DEFAULT_CREDENTIAL_CACHE_LIFETIME));
+    };
+    if !sasl_enabled || !bridge_enabled {
+        return Err(
+            "IGGY_KAFKA_CREDENTIAL_CACHE_SECS is set but nothing reads it: the credential \
+             cache needs a SASL listener and IGGY_KAFKA_BRIDGE_ENABLED=true"
+                .to_string(),
+        );
+    }
+    let secs: u64 = raw
+        .parse()
+        .map_err(|e| format!("invalid IGGY_KAFKA_CREDENTIAL_CACHE_SECS `{raw}`: {e}"))?;
+    Ok((secs > 0).then_some(Duration::from_secs(secs)))
+}
+
 /// Parse a strictly-positive value, rejecting `0` (which for connection caps and timeouts would
 /// silently disable the listener) and unparsable input.
 fn parse_positive<T>(key: &str, raw: &str) -> Result<T, String>
@@ -833,12 +875,13 @@ mod tests {
     use serial_test::serial;
 
     use iggy_gateway_kafka::CoordinatorLog;
+    use iggy_gateway_kafka::auth::DEFAULT_CREDENTIAL_CACHE_LIFETIME;
     use iggy_gateway_kafka::listener::SecurityProtocol;
     use iggy_gateway_kafka::tls::ClientAuth;
 
     use super::{
-        KNOWN_KAFKA_ENV_VARS, bridge_enabled, load_config, load_http_addr, parse_positive,
-        reject_unknown_kafka_env_vars, reject_unread_iggy_tls,
+        KNOWN_KAFKA_ENV_VARS, bridge_enabled, load_config, load_credential_cache, load_http_addr,
+        parse_positive, reject_unknown_kafka_env_vars, reject_unread_iggy_tls,
     };
 
     /// Leaves every variable `load_config` reads unset, so one test's value cannot decide
@@ -883,6 +926,37 @@ mod tests {
     /// makes this sound, by excluding every other `#[serial]`-tagged test in this binary while
     /// this one runs; being single-threaded within this function is necessary but not sufficient
     /// on its own.
+    /// On by default beside SASL and the bridge, off with `0`, and refused where nothing reads it.
+    #[test]
+    #[serial]
+    fn given_the_credential_cache_variable_should_set_turn_off_or_refuse_the_cache() {
+        clear_gateway_env();
+        let unset = load_credential_cache(true, true);
+        let unset_without_sasl = load_credential_cache(false, true);
+        let unset_without_bridge = load_credential_cache(true, false);
+        let read = |value: &str, sasl: bool, bridge: bool| {
+            unsafe {
+                std::env::set_var("IGGY_KAFKA_CREDENTIAL_CACHE_SECS", value);
+            }
+            load_credential_cache(sasl, bridge)
+        };
+        let off = read("0", true, true);
+        let set = read("90", true, true);
+        let without_sasl = read("90", false, true);
+        let without_bridge = read("90", true, false);
+        let invalid = read("soon", true, true);
+        clear_gateway_env();
+
+        assert_eq!(unset, Ok(Some(DEFAULT_CREDENTIAL_CACHE_LIFETIME)));
+        assert_eq!(unset_without_sasl, Ok(None));
+        assert_eq!(unset_without_bridge, Ok(None));
+        assert_eq!(off, Ok(None));
+        assert_eq!(set, Ok(Some(Duration::from_secs(90))));
+        assert!(without_sasl.is_err(), "{without_sasl:?}");
+        assert!(without_bridge.is_err(), "{without_bridge:?}");
+        assert!(invalid.is_err(), "{invalid:?}");
+    }
+
     #[test]
     #[serial]
     fn reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys() {

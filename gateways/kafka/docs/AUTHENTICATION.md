@@ -19,9 +19,10 @@ are an Iggy username and password. The gateway forwards them to a login and keep
 no mapping table of its own. An Iggy account is created for each Kafka principal, and the Iggy server stays
 the only place a credential is defined or verified.
 
-**Identity: one Iggy user per Kafka principal.** Not one shared account for everyone. Credentials are
-verified on every connection, against Iggy, and that verification is deliberately not cached. See
-[Verification is per connection](#verification-is-per-connection-and-cannot-be-cached).
+**Identity: one Iggy user per Kafka principal.** Not one shared account for everyone. The first
+connection of a user verifies its credentials against Iggy. A later connection with the same credentials
+reuses that verification while Iggy's change log shows no change of the user. See
+[Verification and the credential cache](#verification-and-the-credential-cache).
 
 **Authorization is meant to stay in Iggy.** The gateway will not implement its own ACL model. The intent is
 to carry the authenticated Iggy identity onto the data plane and let the server's existing permission checks
@@ -80,36 +81,60 @@ client and every stream the bridge account can reach.
 
 That is a larger security surface than the one it removes.
 
-## Verification is per connection, and cannot be cached
+## Verification and the credential cache
 
-A Kafka principal is the SASL `authcid`. Every SASL exchange verifies the presented credentials by
-logging into Iggy with them, and that verification happens on every connection.
+A Kafka principal is the SASL `authcid`. The gateway verifies the presented credentials by logging into
+Iggy with them. The gateway reaches Iggy over the binary TCP transport only, so there is no way to check a
+password without a full session. One verification costs one Argon2 verify on an Iggy shard thread, one
+replicated `Register` and one replicated `Logout`.
 
-The gateway reaches Iggy over the binary TCP transport only. Nothing uses the HTTP API, so there is no way
-to check a password without establishing a full session. First contact for a connection therefore costs one
-Argon2 verify, run inline on the shard thread, and one replicated `Register`.
+With a verification on every connection, the login rate follows the connection rate. A Kafka client opens
+several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
+franz-go clients filled the metadata prepare queue of Iggy: 32 operations in flight and 64 waiting. Iggy then
+refused the logins with `metadata prepare queue is full`, the clients timed out, reconnected and logged in
+again. The SDK also sends a refused login again every 50 ms to 1 s, and each attempt costs another Argon2
+verify.
 
-An earlier revision of this document proposed caching the authenticated client per principal and attaching
-later connections to it. That is wrong, and implementing it surfaced why. A cache keyed on the username
-alone lets a second connection present *any* password for a principal already seen, which is an
-authentication bypass rather than an optimisation. Keying it on the credential instead means holding
-something password-equivalent in gateway memory for every principal seen. Neither is acceptable, so
-verification stays on the connection path.
+So `CachedAuthenticator` (`src/auth/credential_cache.rs`) sits in front of the Iggy login. The first
+connection of a user logs in to Iggy. A later connection with the same username and password gets the
+principal of that login, while all of these hold:
 
-Two consequences worth naming rather than discovering:
+- The bridge reads Iggy's metadata change log, and its last read succeeded. A password change, a revoke,
+  a rename or a permission change of the user then shows on the `PermissionBoard` within a read interval,
+  250 ms.
+- The board shows no change of the user since the login.
+- The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_SECS`, 300 s by default. `0` turns the cache
+  off.
 
-- **Login rate tracks connection rate.** A client that reconnects frequently drives an Argon2 verify per
-  reconnect, on a shard runtime with no blocking pool, where it competes with ordinary produce and fetch
-  traffic on that shard. Measured on debug builds, a single login takes about 10 ms and 32 concurrent
-  logins take about 75 ms each, with throughput flattening near 410 per second. The shape is the point,
-  latency climbing while throughput plateaus, not the absolute numbers. `MANUAL_TESTING.md` has the table.
+Otherwise the connection logs in to Iggy, as before. Connections of one user that find no login wait for
+one Iggy login instead of starting one each.
+
+An earlier revision of this document rejected two caches, and this one is neither:
+
+- A cache keyed on the username alone lets a second connection present any password for a principal
+  already seen. Here, the presented password must match the hash of the login that the cache keeps. A
+  different password goes to Iggy, which decides.
+- A cache keyed on something password-equivalent puts every password at risk in a memory dump. Here, the
+  cache keeps an Argon2id hash with a random salt and Iggy's parameters, the same thing that Iggy keeps on
+  disk. Nothing in it logs in to Iggy, and guessing a password from it costs what guessing one from Iggy's
+  own state costs.
+
+A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. A
+connection that the cache answers follows the change log from the revision before the first login. So a
+change of the user during that login still reaches it.
+
+Every Iggy sign-in of a gateway also waits at one gate: the credential check, the clients of the bridge
+and the Produce sessions. At most 4 sign-ins run at once, and at most 80 start in a second. The bridge's
+clients sign in at their first call. At the start of the traffic, those calls come together.
+
+One consequence remains:
+
 - **Nothing holds the verified session.** The connection that proved a credential signs out at once.
   Produce and Fetch act as the bridge's Iggy user for every client. A data client per principal needs
   pooling, a separate question from how credentials are verified. Pooling is gateway-side code over the
   public SDK and needs no SDK change.
 
-If either consequence starts to hurt, the lever is below, and it is a smaller change than a credential
-cache because it moves cost off the server without weakening what the gateway checks.
+If the login cost still hurts, the lever is below.
 
 ### Personal access tokens, if login cost becomes a problem
 

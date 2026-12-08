@@ -34,6 +34,8 @@ path = "src/main.rs"
 
 [dependencies]
 arc-swap = { workspace = true }
+# Hashes a password that the SASL credential cache keeps, as Iggy hashes it.
+argon2 = { workspace = true }
 async-trait = { workspace = true }
 # The HTTP endpoint of metrics, readiness and liveness (`IGGY_KAFKA_HTTP_ADDR`).
 axum = { workspace = true }
