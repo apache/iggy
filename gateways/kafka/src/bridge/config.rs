@@ -183,8 +183,8 @@ pub struct IggyBridgeConfig {
     /// The nodes of the last roster the bridge read, which each new client dials after `address`.
     /// No variable sets it: the bridge fills it, and every clone of this config shares it.
     pub nodes: KnownNodes,
-    /// The gate of every sign-in of the bridge's clients. No variable sets it, and every clone of
-    /// this config shares it.
+    /// The gate of the sign-ins of the bridge's clients. [`SignIns`] names the two that skip it.
+    /// No variable sets it, and every clone of this config shares it.
     pub sign_ins: SignIns,
     /// Settings of the topics the gateway creates, where the request names none.
     pub topic_defaults: TopicDefaults,

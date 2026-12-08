@@ -104,7 +104,7 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | 256 | Dedicated producer clients. Zero shares one client |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `false` | Pass producer batch identity to Iggy |
 | `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve a read-only `__consumer_offsets` for Burrow and kminion. Needs a gateway release newer than 0.2.0 |
-| `IGGY_KAFKA_CREDENTIAL_CACHE_SECS` | 300 | Seconds a SASL login answers later logins with the same credentials. Zero turns it off. Needs a gateway release newer than 0.2.0 |
+| `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` | 300 | Seconds a SASL login answers later logins with the same credentials, while the bridge reads Iggy's metadata change log. Zero turns it off. Needs a gateway release newer than 0.2.0 |
 
 Do not mix `LISTENERS` with the single-listener advertised host/port or SASL toggle. Use matching `ADVERTISED_LISTENERS`. TLS needs `IGGY_KAFKA_TLS_CERT_FILE` and `IGGY_KAFKA_TLS_KEY_FILE`. The bridge hop uses `IGGY_KAFKA_IGGY_TLS_ENABLED`, `IGGY_KAFKA_IGGY_TLS_DOMAIN` and `IGGY_KAFKA_IGGY_TLS_CA_FILE`.
 

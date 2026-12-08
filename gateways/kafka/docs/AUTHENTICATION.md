@@ -99,15 +99,24 @@ So `CachedAuthenticator` (`src/auth/credential_cache.rs`) sits in front of the I
 connection of a user logs in to Iggy. A later connection with the same username and password gets the
 principal of that login, while all of these hold:
 
-- The bridge reads Iggy's metadata change log, and its last read succeeded. A password change, a revoke,
-  a rename or a permission change of the user then shows on the `PermissionBoard` within a read interval,
-  250 ms.
+- The bridge follows Iggy's metadata change log: a read that reached the end of the log started less than
+  2 s ago. The bridge reads the log every 250 ms. A password change, a revoke, a rename or a permission
+  change of the user then shows on the `PermissionBoard` within 2 s. The replication lag of the node that
+  the bridge reads adds to that.
+- The board read no current state since the login. The bridge reads the current state after a gap in the
+  log, for example once Iggy no longer holds the changes after the bridge's position. A gap can hide a
+  password change, so no login from before it answers another.
 - The board shows no change of the user since the login.
-- The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_SECS`, 300 s by default. `0` turns the cache
-  off.
+- The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`, 300 s by default. `0` turns the
+  cache off.
 
-Otherwise the connection logs in to Iggy, as before. Connections of one user that find no login wait for
-one Iggy login instead of starting one each.
+Otherwise the connection logs in to Iggy. While the board follows the log, connections of one user that
+find no login wait for one Iggy login instead of starting one each. Without the log, each connection logs
+in to Iggy at once, as without the cache, and the cache keeps nothing.
+
+The cache holds at most 4096 users. It drops each user whose last login is older than the lifetime: at the
+first SASL login after each lifetime, and at a login that finds the cache full. So the hash of a deleted
+user goes at the first login after two lifetimes at the latest.
 
 An earlier revision of this document rejected two caches, and this one is neither:
 
@@ -123,9 +132,20 @@ A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool,
 connection that the cache answers follows the change log from the revision before the first login. So a
 change of the user during that login still reaches it.
 
-Every Iggy sign-in of a gateway also waits at one gate: the credential check, the clients of the bridge
-and the Produce sessions. At most 4 sign-ins run at once, and at most 80 start in a second. The bridge's
-clients sign in at their first call. At the start of the traffic, those calls come together.
+The Iggy sign-ins of a gateway also wait at one gate: the credential check, the clients of the bridge and
+the Produce sessions. At most 4 sign-ins run at once, and at most 80 start in a second. The bridge's
+clients sign in at their first call. At the start of the traffic, those calls come together. Two sign-ins
+skip the gate:
+
+- The SDK signs a client in again by itself once Iggy ended its session, for example after the gateway
+  lost every node for longer than the session timeout, 36 s by default. The gateway does not see that
+  sign-in.
+- The reach probe of `/ready` dials every known node at once while it has no client, so that a node that
+  does not answer delays no other.
+
+`IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` bounds the credential checks that run at once. A check that
+the cache answers costs one Argon2 verify on the gateway, with about 19 MiB of memory. A check that goes
+to Iggy also waits at the gate, so a value above 4 adds no Iggy logins.
 
 One consequence remains:
 
@@ -313,9 +333,9 @@ without `manage_topics` cannot. Only a gateway whose listeners all name nobody l
 ungated.
 
 The principal a certificate yields is the same `AuthenticatedPrincipal` a SASL login yields, with its
-permissions read at admission, so everything written about the SASL identity above holds: it is a snapshot,
-it is not cached across connections, and nothing acts as it on the data plane yet
-([#4518](https://github.com/apache/iggy/issues/4518)).
+permissions read at admission. It is a snapshot. Unlike a SASL login, it is read again for each
+connection, because the credential cache answers SASL logins only. Nothing acts as it on the data plane
+yet ([#4518](https://github.com/apache/iggy/issues/4518)).
 
 The snapshot follows Iggy's metadata change log when the bridge's Iggy user can read it, which needs root
 or the global `manage_servers` permission. A connection then takes each permission change of its user

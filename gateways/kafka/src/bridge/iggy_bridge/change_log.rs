@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
 use std::ops::BitOrAssign;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -61,6 +61,10 @@ const FOLLOWED: [MetadataChangeGroup; 5] = [
 /// The pause between two reads once the follower has read every record. Another gateway's
 /// change shows here within about this long, plus the replication lag of the node it reads.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long after the start of a read that reached the end of the log the board still follows the
+/// log. A follower that reads every [`FOLLOW_INTERVAL`] stays inside it through a few slow reads.
+const FRESH_FOR: Duration = Duration::from_secs(2);
 
 /// The first pause, and the longest, after a read that failed.
 const RETRY_PAUSE_FIRST: Duration = Duration::from_millis(250);
@@ -118,10 +122,10 @@ pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
     users: Mutex<Users>,
-    /// Whether the last read of the change log succeeded. Then each change of a user shows here
-    /// within a read interval. False before the first read, after a read that failed, after a
-    /// gap in the log, and once the gateway stops reading the log.
-    following: AtomicBool,
+    /// Until when the board follows the log: [`FRESH_FOR`] after the start of the last read that
+    /// reached the end of the log. `None` before the first one, after a gap in the log, and once
+    /// the gateway stops reading the log.
+    fresh_until: Mutex<Option<Instant>>,
 }
 
 /// What an Iggy user can do, as the change log last said.
@@ -143,6 +147,9 @@ struct Users {
     /// The revision of the last rebuild that dropped revokes. A connection that looked before it
     /// cannot tell whether one was of its user.
     dropped: u64,
+    /// The revision of the last read of the current state. The gap in the log that made the
+    /// follower read it can hide any change of a user.
+    rebuilt: u64,
 }
 
 #[derive(Debug)]
@@ -161,15 +168,28 @@ impl PermissionBoard {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Whether the last read of the change log succeeded, so that each change of a user since a
-    /// revision shows in [`Self::changed_since`] within a read interval.
+    /// Whether the board follows Iggy's metadata change log: a read that reached the end of the
+    /// log started less than 2 s ago. Each change of a user that the node it read committed
+    /// before that start shows in [`Self::changed_since`].
     #[must_use]
     pub fn follows(&self) -> bool {
-        self.following.load(Ordering::Acquire)
+        lock(&self.fresh_until).is_some_and(|until| Instant::now() < until)
     }
 
-    pub(crate) fn set_following(&self, following: bool) {
-        self.following.store(following, Ordering::Release);
+    /// Whether the board read the current state again after revision `seen`. The gap in the log
+    /// before that read can hide any change of a user, a password change among them.
+    #[must_use]
+    pub fn rebuilt_since(&self, seen: u64) -> bool {
+        lock(&self.users).rebuilt > seen
+    }
+
+    /// Records a read that started at `started` and reached the end of the log.
+    fn reached_the_end(&self, started: Instant) {
+        *lock(&self.fresh_until) = Some(started + FRESH_FOR);
+    }
+
+    fn stop_following(&self) {
+        *lock(&self.fresh_until) = None;
     }
 
     /// What changed for Iggy user `user`, named `username`, after revision `seen`, if anything
@@ -219,7 +239,7 @@ impl PermissionBoard {
             })
     }
 
-    pub(crate) fn set(&self, user: UserKey, username: &str, access: UserAccess) {
+    fn set(&self, user: UserKey, username: &str, access: UserAccess) {
         let mut users = lock(&self.users);
         let revision = self.next_revision();
         users.set(user, username, access, revision);
@@ -227,7 +247,7 @@ impl PermissionBoard {
 
     /// Closes the connections signed in as `user` and keeps what it may do, as
     /// a password change ends the user's sessions and leaves the account active.
-    pub(crate) fn end_sessions(&self, user: UserKey, username: &str) {
+    fn end_sessions(&self, user: UserKey, username: &str) {
         let mut users = lock(&self.users);
         let revision = self.next_revision();
         users.end_sessions(user, username, revision);
@@ -235,7 +255,7 @@ impl PermissionBoard {
 
     /// Sets the permissions of `user` while it is active. The change has no status, so it neither
     /// re-activates a revoked user nor adds one the board does not hold.
-    pub(crate) fn set_permissions(&self, user: UserKey, username: &str, grants: Grants) {
+    fn set_permissions(&self, user: UserKey, username: &str, grants: Grants) {
         let mut users = lock(&self.users);
         let active = users
             .by_key
@@ -248,7 +268,8 @@ impl PermissionBoard {
     }
 
     /// The users of a current state read. A user that it left out is revoked. Revoked users that
-    /// it left out are dropped, so users that never come back do not pile up.
+    /// it left out are dropped, so users that never come back do not pile up. The read moves
+    /// [`Self::rebuilt_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
         let held = users.by_key.len();
@@ -280,11 +301,42 @@ impl PermissionBoard {
             let revision = self.next_revision();
             users.set(user, &username, access, revision);
         }
+        // A user that the read shows unchanged can still have changed its password in the gap.
+        users.rebuilt = self.next_revision();
     }
 
     /// Under the users lock only, so a reader that sees the revision also sees the entry.
     fn next_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+/// What the follower shows on the board, for the tests of the SASL credential cache.
+#[cfg(test)]
+impl PermissionBoard {
+    pub(crate) fn show_user(&self, user: UserKey, username: &str, access: UserAccess) {
+        self.set(user, username, access);
+    }
+
+    pub(crate) fn show_password_change(&self, user: UserKey, username: &str) {
+        self.end_sessions(user, username);
+    }
+
+    pub(crate) fn show_permissions(&self, user: UserKey, username: &str, grants: Grants) {
+        self.set_permissions(user, username, grants);
+    }
+
+    pub(crate) fn show_current_state(&self, current: HashMap<UserKey, (String, UserAccess)>) {
+        self.replace(current);
+    }
+
+    /// The board follows the log for `period` from now.
+    pub(crate) fn show_following_for(&self, period: Duration) {
+        *lock(&self.fresh_until) = Some(Instant::now() + period);
+    }
+
+    pub(crate) fn show_lost_log(&self) {
+        self.stop_following();
     }
 }
 
@@ -356,8 +408,11 @@ impl UserAccess {
 enum Next {
     /// It read the current state, anchored at this cursor. The changes after it come at once.
     Rebuilt(MetadataChangeCursor),
-    /// Read the changes after this cursor after a pause.
+    /// It read every change up to the end of the log. Read the changes after this cursor after a
+    /// pause.
     At(MetadataChangeCursor),
+    /// The node has not applied this cursor yet. Read from it again after a pause.
+    Behind(MetadataChangeCursor),
     /// Read the current state after a pause: the log no longer holds the changes after the
     /// position, or the node answered behind during a current state read.
     Rebuild,
@@ -432,11 +487,14 @@ impl Follower {
         F: Fn(MetadataChangesQuery) -> Fut + Send + Sync,
         Fut: Future<Output = Result<MetadataChanges, BridgeError>> + Send,
     {
+        // However the follower stops, the board stops following at once.
+        let _stopped = StopsFollowing(Arc::clone(&self.permissions));
         let mut mirror = Mirror::default();
         let mut position = None;
         let mut pause = RETRY_PAUSE_FIRST;
         let mut failing = false;
         loop {
+            let started = Instant::now();
             let next = match position {
                 None => self.rebuild(&read, &mut mirror).await,
                 Some(cursor) => self.catch_up(&read, &mut mirror, cursor).await,
@@ -450,16 +508,18 @@ impl Follower {
                     pause = RETRY_PAUSE_FIRST;
                     match next {
                         Next::Rebuilt(anchor) => {
-                            self.permissions.set_following(true);
                             position = Some(anchor);
                             continue;
                         }
                         Next::At(cursor) => {
-                            self.permissions.set_following(true);
+                            self.permissions.reached_the_end(started);
                             position = Some(cursor);
                         }
+                        Next::Behind(cursor) => position = Some(cursor),
                         Next::Rebuild => {
-                            self.permissions.set_following(false);
+                            // The board misses the changes of the gap until it reads the
+                            // current state again.
+                            self.permissions.stop_following();
                             position = None;
                         }
                     }
@@ -469,10 +529,10 @@ impl Follower {
                     warn!(
                         "the bridge's Iggy user lacks the manage_servers permission, so the \
                          gateway cannot read Iggy's metadata change log. It lists the Kafka \
-                         groups that hold offsets with one Iggy call per topic instead, and an \
-                         open connection keeps its permissions until it closes"
+                         groups that hold offsets with one Iggy call per topic instead, an open \
+                         connection keeps its permissions until it closes, and every SASL login \
+                         goes to Iggy, since the credential cache needs the log"
                     );
-                    self.permissions.set_following(false);
                     self.groups.fall_back();
                     return;
                 }
@@ -484,12 +544,13 @@ impl Follower {
                         %error,
                         "Iggy does not serve its metadata change log to the gateway. It lists \
                          the Kafka groups that hold offsets with one Iggy call per topic instead, \
-                         and an open connection keeps its permissions until it closes"
+                         an open connection keeps its permissions until it closes, and every \
+                         SASL login goes to Iggy, since the credential cache needs the log"
                     );
-                    self.permissions.set_following(false);
                     self.groups.fall_back();
                     return;
                 }
+                // The board keeps what it read, and stops following once that read is too old.
                 Err(error) => {
                     if failing {
                         debug!(%error, "could not read Iggy's metadata change log");
@@ -497,7 +558,6 @@ impl Follower {
                         warn!(%error, "could not read Iggy's metadata change log; retrying");
                         failing = true;
                     }
-                    self.permissions.set_following(false);
                     self.groups.failed();
                     let wait = pause;
                     pause = pause.saturating_mul(2).min(RETRY_PAUSE_MAX);
@@ -563,7 +623,7 @@ impl Follower {
             match page.status {
                 MetadataChangeStatus::Ok => {}
                 // A node that has not applied the position yet. The same read works later.
-                MetadataChangeStatus::Behind => return Ok(Next::At(cursor)),
+                MetadataChangeStatus::Behind => return Ok(Next::Behind(cursor)),
                 MetadataChangeStatus::Expired | MetadataChangeStatus::Reset => {
                     info!(
                         status = %page.status,
@@ -627,6 +687,15 @@ fn query(start: MetadataChangeStart) -> MetadataChangesQuery {
         groups: FOLLOWED.to_vec(),
         limit: MAX_METADATA_CHANGES_LIMIT,
         ..MetadataChangesQuery::default()
+    }
+}
+
+/// Makes the board stop following the log when the follower drops it.
+struct StopsFollowing(Arc<PermissionBoard>);
+
+impl Drop for StopsFollowing {
+    fn drop(&mut self) {
+        self.0.stop_following();
     }
 }
 
@@ -2464,5 +2533,94 @@ mod tests {
             "the first read of the current state reports nothing"
         );
         followed.task.abort();
+    }
+
+    #[test]
+    fn given_a_current_state_read_should_count_each_earlier_revision_as_rebuilt() {
+        let board = PermissionBoard::default();
+        board.set(ALICE, "alice", reads_nothing());
+        let before = board.revision();
+
+        board.replace(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), reads_nothing()),
+        )]));
+
+        assert!(
+            board.rebuilt_since(before),
+            "a user the read shows unchanged can hide a password change"
+        );
+        assert!(!board.rebuilt_since(board.revision()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_to_the_end_of_the_log_should_follow_it() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+
+        sleep(FRESH_FOR * 4).await;
+
+        assert!(followed.permissions.follows());
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_node_that_stays_behind_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Ok(page(MetadataChangeStatus::Behind, Some(cursor(5))))));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads behind the position since"
+        );
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_expired_position_should_stop_following_until_it_read_the_current_state_again()
+    {
+        let log = FakeLog::new(vec![
+            Ok(current(5, "kafka.cg.first-app")),
+            Ok(changes(5, vec![])),
+            Ok(page(MetadataChangeStatus::Expired, None)),
+            Ok(current(50, "kafka.cg.first-app")),
+        ]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let before = followed.permissions.revision();
+        let following = followed.permissions.follows();
+
+        sleep(FOLLOW_INTERVAL).await;
+        let in_the_gap = followed.permissions.follows();
+        sleep(FOLLOW_INTERVAL).await;
+
+        assert!(following);
+        assert!(!in_the_gap, "the board misses the changes of the gap");
+        assert!(followed.permissions.follows());
+        assert!(followed.permissions.rebuilt_since(before));
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_follower_that_stops_should_stop_following_at_once() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let following = followed.permissions.follows();
+
+        followed.task.abort();
+        let stopped = followed.task.await;
+
+        assert!(following);
+        assert!(stopped.is_err_and(|error| error.is_cancelled()));
+        assert!(!followed.permissions.follows());
     }
 }

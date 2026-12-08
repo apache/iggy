@@ -347,7 +347,7 @@ async fn given_a_cached_sasl_login_when_the_password_changes_should_refuse_the_o
     let bridge = IggyBridge::connect(server.test_config())
         .await
         .expect("bridge should connect");
-    let board = bridge.shared_permission_board();
+    let board = Arc::clone(bridge.permission_board());
     let follows = wait_for(|| board.follows() && board.active_user("alice").is_some()).await;
     let iggy = Arc::new(CountedLogins::new(IggyAuthenticator::new(
         server.test_config().address,
@@ -416,7 +416,7 @@ async fn given_a_bridge_that_cannot_read_the_change_log_should_send_each_sasl_lo
     })
     .await
     .expect("bridge should connect");
-    let board = bridge.shared_permission_board();
+    let board = Arc::clone(bridge.permission_board());
     let iggy = Arc::new(CountedLogins::new(IggyAuthenticator::new(
         server.test_config().address,
     )));

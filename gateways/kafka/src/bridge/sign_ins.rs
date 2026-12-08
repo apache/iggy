@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The gate that every Iggy sign-in of one gateway passes.
+//! The gate that the Iggy sign-ins of one gateway pass.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -39,6 +39,15 @@ const SIGN_IN_SPACING: Duration = Duration::from_millis(50);
 /// their first call, and those calls come together when the traffic starts. The SDK sends a
 /// refused sign-in again every 50 ms to 1 s, and each attempt costs another hash. Without one
 /// gate, a gateway fills that queue with its own sign-ins and Iggy refuses the rest.
+///
+/// Two sign-ins do not pass the gate:
+///
+/// - The SDK signs a client in again by itself once Iggy ended its session, for example after the
+///   gateway lost every node for longer than the session timeout, 36 s by default. The gateway does
+///   not see that sign-in.
+/// - The reach probe of `/ready` dials every known node at once while it has no client, so that a
+///   node that does not answer delays no other. It signs in on each node that answers, and keeps
+///   one client.
 ///
 /// Every clone shares the slots.
 #[derive(Debug, Clone)]

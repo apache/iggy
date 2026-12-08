@@ -1618,7 +1618,8 @@ struct PermissionFollow<'a> {
 
 impl<'a> PermissionFollow<'a> {
     fn new(bridge: Option<&'a IggyBridge>, follows: bool) -> Self {
-        let board = bridge.map(IggyBridge::permission_board);
+        let board: Option<&PermissionBoard> =
+            bridge.map(|bridge| bridge.permission_board().as_ref());
         Self {
             board,
             seen: board.map_or(0, PermissionBoard::revision),

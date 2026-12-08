@@ -143,7 +143,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             );
             checker = Arc::new(CachedAuthenticator::new(
                 checker,
-                bridge.shared_permission_board(),
+                Arc::clone(bridge.permission_board()),
                 lifetime,
             ));
         }
@@ -259,7 +259,7 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_SASL_ENABLED",
     "IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS",
     "IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS",
-    "IGGY_KAFKA_CREDENTIAL_CACHE_SECS",
+    "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
     "IGGY_KAFKA_HTTP_ADDR",
@@ -763,26 +763,26 @@ fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// `IGGY_KAFKA_CREDENTIAL_CACHE_SECS`: how long a SASL login that succeeded answers its repeats.
-/// `None` turns the cache off: with `0`, or without SASL or the bridge, whose change log the cache
-/// follows. Set while nothing would read it, the variable is refused rather than ignored.
+/// `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`: how long a SASL login that succeeded answers its
+/// repeats. `None` turns the cache off: with `0`, or without SASL or the bridge, whose change log
+/// the cache follows. Set while nothing would read it, the variable is refused rather than ignored.
 fn load_credential_cache(
     sasl_enabled: bool,
     bridge_enabled: bool,
 ) -> Result<Option<Duration>, String> {
-    let Some(raw) = env_var("IGGY_KAFKA_CREDENTIAL_CACHE_SECS") else {
+    let Some(raw) = env_var("IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS") else {
         return Ok((sasl_enabled && bridge_enabled).then_some(DEFAULT_CREDENTIAL_CACHE_LIFETIME));
     };
     if !sasl_enabled || !bridge_enabled {
         return Err(
-            "IGGY_KAFKA_CREDENTIAL_CACHE_SECS is set but nothing reads it: the credential \
+            "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS is set but nothing reads it: the credential \
              cache needs a SASL listener and IGGY_KAFKA_BRIDGE_ENABLED=true"
                 .to_string(),
         );
     }
     let secs: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid IGGY_KAFKA_CREDENTIAL_CACHE_SECS `{raw}`: {e}"))?;
+        .map_err(|e| format!("invalid IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS `{raw}`: {e}"))?;
     Ok((secs > 0).then_some(Duration::from_secs(secs)))
 }
 
@@ -910,22 +910,6 @@ mod tests {
         loaded
     }
 
-    /// Sequential (not two separate `#[test]` fns), and `#[serial]` (unkeyed - this binary's
-    /// default group), shared with the instance-id and TLS tests below since all of them touch the
-    /// process environment. The `#[serial]` tests in this module are the only ones compiled into
-    /// *this* binary (`main.rs` -> the `iggy-gateway-kafka` bin's own test harness) - `auth`'s,
-    /// `bridge::config`'s and `server`'s env-touching tests compile into the separate lib test
-    /// binary, and `serial_test`'s mutex is process-local, so it does not (and does not need to)
-    /// coordinate with any of those; `server.rs`'s own `#[serial]` test makes the mirror-image
-    /// note.
-    ///
-    /// # Safety
-    /// Edition 2024's `env::set_var`/`remove_var` are unsound against *any* concurrent env read
-    /// or write on another thread in this process, not merely one touching this same key - env
-    /// vars are process-wide C `environ` state, and the race is at that level. `#[serial]` is what
-    /// makes this sound, by excluding every other `#[serial]`-tagged test in this binary while
-    /// this one runs; being single-threaded within this function is necessary but not sufficient
-    /// on its own.
     /// On by default beside SASL and the bridge, off with `0`, and refused where nothing reads it.
     #[test]
     #[serial]
@@ -936,7 +920,7 @@ mod tests {
         let unset_without_bridge = load_credential_cache(true, false);
         let read = |value: &str, sasl: bool, bridge: bool| {
             unsafe {
-                std::env::set_var("IGGY_KAFKA_CREDENTIAL_CACHE_SECS", value);
+                std::env::set_var("IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS", value);
             }
             load_credential_cache(sasl, bridge)
         };
@@ -957,6 +941,22 @@ mod tests {
         assert!(invalid.is_err(), "{invalid:?}");
     }
 
+    /// Sequential (not two separate `#[test]` fns), and `#[serial]` (unkeyed - this binary's
+    /// default group), shared with the instance-id and TLS tests below since all of them touch the
+    /// process environment. The `#[serial]` tests in this module are the only ones compiled into
+    /// *this* binary (`main.rs` -> the `iggy-gateway-kafka` bin's own test harness) - `auth`'s,
+    /// `bridge::config`'s and `server`'s env-touching tests compile into the separate lib test
+    /// binary, and `serial_test`'s mutex is process-local, so it does not (and does not need to)
+    /// coordinate with any of those; `server.rs`'s own `#[serial]` test makes the mirror-image
+    /// note.
+    ///
+    /// # Safety
+    /// Edition 2024's `env::set_var`/`remove_var` are unsound against *any* concurrent env read
+    /// or write on another thread in this process, not merely one touching this same key - env
+    /// vars are process-wide C `environ` state, and the race is at that level. `#[serial]` is what
+    /// makes this sound, by excluding every other `#[serial]`-tagged test in this binary while
+    /// this one runs; being single-threaded within this function is necessary but not sufficient
+    /// on its own.
     #[test]
     #[serial]
     fn reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys() {

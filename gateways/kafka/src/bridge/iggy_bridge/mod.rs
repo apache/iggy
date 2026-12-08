@@ -339,9 +339,9 @@ impl IggyBridge {
     }
 
     /// What the change log last said of each Iggy user. A connection applies it to the
-    /// permissions its principal authenticated with.
+    /// permissions its principal authenticated with, and the SASL credential cache keeps a clone.
     #[must_use]
-    pub fn permission_board(&self) -> &PermissionBoard {
+    pub const fn permission_board(&self) -> &Arc<PermissionBoard> {
         &self.permissions
     }
 
@@ -474,13 +474,6 @@ impl IggyBridge {
     #[must_use]
     pub fn sign_ins(&self) -> SignIns {
         self.config.sign_ins.clone()
-    }
-
-    /// [`Self::permission_board`] for a holder that keeps it apart from the bridge, such as the
-    /// SASL credential cache.
-    #[must_use]
-    pub fn shared_permission_board(&self) -> Arc<PermissionBoard> {
-        Arc::clone(&self.permissions)
     }
 
     /// Settings of the topics the gateway creates, where the request names none.

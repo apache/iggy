@@ -126,8 +126,8 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_BRIDGE_ENABLED` | `true` | Connect the Iggy bridge at startup. `false` is stub mode: every API answers with its stub, the gateway stores nothing and warns, and the `IGGY_KAFKA_IGGY_*` variables below are read by nothing. If Iggy does not answer, startup tries again 1 s after each failed connect, for up to 60 s, and then the gateway stops. A wrong password or a missing permission stops it at once. It never falls back to stubs. |
 | `IGGY_KAFKA_SASL_ENABLED` | `false` | Single-listener form: require SASL/PLAIN before serving any other API (`true` or `false`, nothing else). With `IGGY_KAFKA_LISTENERS`, a `SASL_PLAINTEXT` or `SASL_SSL` listener says the same |
 | `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` | `15` | Seconds an unauthenticated connection may sit between frames. Waiting for an authentication slot and the verification itself each get this budget, the verification's starting once it holds a slot. Separate from the 10-minute idle timeout that applies once authenticated |
-| `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` | `4` | Credential verifications the gateway runs at once, across all connections. Each costs a password hash on an Iggy shard thread. This bounds the gateway's side only: a check that times out frees its slot while its hash keeps running inside Iggy. Size it below the Iggy node's shard count |
-| `IGGY_KAFKA_CREDENTIAL_CACHE_SECS` | `300` | Seconds a SASL login that succeeded answers later logins of the same username and password, with no new Iggy login. A password change, a revoke, a rename or a permission change of the user ends it at once. The cache works only while the bridge reads Iggy's metadata change log, which needs `manage_servers` on the bridge's user. Without the log, every connection logs in to Iggy. The cache keeps an Argon2id hash of the password, never the password. `0` turns the cache off. Refused without a SASL listener or the bridge. See [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#verification-and-the-credential-cache) |
+| `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` | `4` | Credential checks the gateway runs at once, across all connections. A check that the credential cache answers costs one Argon2 verify on the gateway, about 19 MiB of memory. A check that goes to Iggy costs a password hash on an Iggy shard, and it waits at the sign-in gate, which runs 4 Iggy sign-ins at once. A check that times out frees its slot while its hash keeps running inside Iggy |
+| `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` | `300` | Seconds a SASL login that succeeded answers later logins of the same username and password, with no new Iggy login. A password change, a revoke, a rename or a permission change of the user ends it within 2 s. A gap in Iggy's metadata change log ends it too. The cache works only while the bridge reads that log, which needs `manage_servers` on the bridge's user. Without the log, every connection logs in to Iggy. The cache keeps an Argon2id hash of the password, never the password. `0` turns the cache off. Refused without a SASL listener or the bridge. See [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#verification-and-the-credential-cache) |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
@@ -642,11 +642,14 @@ Four things to know before switching it on:
   come from it.
 - **Enabling it breaks every existing client at once.** The two SASL keys appear in the
   `ApiVersions` advertisement only while it is on, and unauthenticated clients are refused.
-- **Every connection costs a login**, meaning one password hash on an Iggy shard thread and one
-  replicated registration. The check then signs out, so its Iggy session ends at once. Without
-  the sign out, Iggy keeps the session for 36 s, and a full session table refuses new logins.
-  Verification is deliberately not cached, since caching it per username would let a second
-  connection present any password. Connection churn is therefore server load.
+- **The first connection of a user costs a login**, meaning one password hash on an Iggy shard
+  thread and one replicated registration. The check then signs out, so its Iggy session ends at
+  once. Without the sign out, Iggy keeps the session for 36 s, and a full session table refuses new
+  logins. A later connection with the same username and password reuses that login, for
+  `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` at most. It does so only while the bridge reads Iggy's
+  metadata change log and the log shows no change of the user. The presented password must match the
+  Argon2id hash that the cache keeps, so a different password goes to Iggy. Without the log, every
+  connection costs a login, and connection churn is server load.
   `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` bounds the checks the gateway runs at once, and a peer
   whose login was rejected is refused for a delay that doubles per rejection, from 0.5s up to 30s.
 - **Authentication and an ACL view, not enforcement.** The gateway verifies the credentials and
