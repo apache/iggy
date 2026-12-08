@@ -255,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn given_an_admission_when_debugging_should_show_the_fields_but_not_the_verifier() {
+        let rendered = format!("{:?}", admit());
+        for shown in [
+            "WireAdmitNode",
+            "requested_slot: Some(3)",
+            "\"r1\"",
+            "grant_verifier: \"[REDACTED]\"",
+            "expires_at_us: 2571",
+        ] {
+            assert!(rendered.contains(shown), "{shown} missing from {rendered}");
+        }
+        assert!(!rendered.contains("171"), "{rendered}");
+    }
+
+    #[test]
     fn given_each_action_when_round_tripping_should_keep_it() {
         for request in requests() {
             let bytes = request.to_bytes();

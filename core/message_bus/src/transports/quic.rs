@@ -763,7 +763,7 @@ mod tests {
     use compio_quic::ClientBuilder;
     use iggy_binary_protocol::requests::messages::{
         FetchMessagesTarget, MAX_DEFERRED_POLL_TIMEOUT_US, MAX_DEFERRED_POLL_WAIT_US,
-        MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
+        MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US, PollMessagesRequest,
     };
     use iggy_binary_protocol::{
         Command, GenericHeader, HEADER_SIZE, Operation, SIZE_FIELD_OFFSET, WireConsumer,
@@ -894,9 +894,21 @@ mod tests {
         Connection,
         (QuicTransportListener, Endpoint),
     ) {
+        connect_tuned(&tuning(max_concurrent_bidi_streams)).await
+    }
+
+    /// [`connect`] to a server that runs `tuning`.
+    #[allow(clippy::future_not_send)]
+    async fn connect_tuned(
+        tuning: &QuicTuning,
+    ) -> (
+        QuicTransportConn,
+        Connection,
+        (QuicTransportListener, Endpoint),
+    ) {
         install_crypto_provider();
         let (cert, key) = self_signed();
-        let server = server_endpoint(cert.clone(), key, &tuning(max_concurrent_bidi_streams)).await;
+        let server = server_endpoint(cert.clone(), key, tuning).await;
         let server_addr = server.local_addr().unwrap();
         let listener = QuicTransportListener::new(server);
         let client = client_endpoint(cert).await;
@@ -1535,6 +1547,72 @@ mod tests {
                 None,
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn given_a_deferred_poll_body_when_its_deferred_timeout_is_read_should_give_its_request_timeout()
+     {
+        let max_bytes = u32::try_from(MIN_DEFERRED_POLL_MAX_BYTES).expect("a u32 byte limit");
+        let poll = DeferredPollMessagesRequest {
+            poll: PollMessagesRequest {
+                consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(1),
+                partition_id: Some(1),
+                strategy: WirePollingStrategy::next(),
+                count: 1,
+                auto_commit: false,
+            },
+            wait_us: NO_WAIT_US,
+            min_count: 1,
+            max_bytes,
+            request_timeout_us: FETCH_REQUEST_TIMEOUT_US,
+        };
+        assert_eq!(
+            deferred_timeout(POLL_MESSAGES_DEFERRED_CODE, &poll.to_bytes()),
+            Some(Duration::from_micros(FETCH_REQUEST_TIMEOUT_US))
+        );
+    }
+
+    #[test]
+    fn given_streams_that_ended_without_a_reply_when_released_should_forget_only_their_waiters() {
+        let mut router = ReplyRouter::new(UNCLAIMED_MAX);
+        drop(router.register(FIRST_REQUEST));
+        router.release(FIRST_REQUEST);
+        assert!(
+            !router.waiters.contains_key(&FIRST_REQUEST),
+            "a request whose streams all ended keeps no waiter"
+        );
+
+        let mut live = router.register(SECOND_REQUEST);
+        drop(router.register(SECOND_REQUEST));
+        router.release(SECOND_REQUEST);
+        assert_eq!(
+            router.waiters.get(&SECOND_REQUEST).map(VecDeque::len),
+            Some(1)
+        );
+        router.route(reply(SECOND_REQUEST, SECOND_COMMIT));
+        assert_eq!(routed_commit(&mut live), Some(SECOND_COMMIT));
+    }
+
+    /// A connection that carries nothing closes after the idle timeout of the
+    /// server, unless the server keeps it alive with shorter pings.
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_an_idle_connection_when_the_idle_timeout_passes_should_close_it_unless_kept_alive()
+     {
+        const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+        const KEEP_ALIVE: Duration = Duration::from_millis(50);
+        for (keep_alive_interval, closes) in [(Duration::ZERO, true), (KEEP_ALIVE, false)] {
+            let tuning = QuicTuning {
+                max_idle_timeout: IDLE_TIMEOUT,
+                keep_alive_interval,
+                ..QuicTuning::default()
+            };
+            let (_server, client, _endpoints) = connect_tuned(&tuning).await;
+            let closed = compio::time::timeout(5 * IDLE_TIMEOUT, client.closed()).await;
+            assert_eq!(closed.is_ok(), closes, "keep alive {keep_alive_interval:?}");
         }
     }
 

@@ -47,3 +47,39 @@ impl ClusterEvidence {
         self.nodes.iter().find(|evidence| evidence.node == node)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_evidence_listed_out_of_node_order_when_looking_up_a_node_should_find_its_own() {
+        let seen = |node, reachability, answer_age_us| NodeEvidence {
+            node,
+            reachability,
+            ready: true,
+            answer_age_us,
+        };
+        let evidence = ClusterEvidence {
+            cluster_id: 1,
+            observer: 0,
+            observer_role: WireObserverRole::Primary,
+            metadata_view: 4,
+            configuration_epoch: 0,
+            nodes: vec![
+                seen(2, WireReachability::Unknown, 900),
+                seen(0, WireReachability::Reachable, 10),
+            ],
+        };
+
+        assert_eq!(
+            evidence.node(0),
+            Some(&seen(0, WireReachability::Reachable, 10))
+        );
+        assert_eq!(
+            evidence.node(2),
+            Some(&seen(2, WireReachability::Unknown, 900))
+        );
+        assert_eq!(evidence.node(1), None, "no evidence of node 1");
+    }
+}

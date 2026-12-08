@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::server::http_client::HttpClient;
 use crate::server::scenarios::{message_size_scenario, single_message_per_batch_scenario};
 use crate::server::scenarios::{reconnect_after_restart_scenario, restart_offset_skip_scenario};
 use crate::server::scenarios::{
@@ -24,8 +25,10 @@ use iggy::prelude::*;
 use integration::harness::TestHarness;
 use integration::iggy_harness;
 use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const TLS_CLIENTS_PER_SHARD: usize = 2;
@@ -216,6 +219,7 @@ async fn assert_tls_client_sharding_and_cleanup(
 
     // Each fresh observer has no partition connection and lives on a different
     // shard. Seeing every observer proves that the gather includes every shard.
+    wait_for_empty_client_shards(harness, shard_count).await;
     let observers = harness.root_clients(shard_count).await.unwrap();
     let observer_ids =
         assert_tls_client_sharding(harness, &observers, transport, shard_count).await;
@@ -279,6 +283,12 @@ async fn assert_tls_client_sharding(
                     fields.contains(&format!("shard-{owner}").as_str()),
                     "{line}"
                 );
+                assert!(
+                    fields.iter().any(|field| field
+                        .strip_prefix("peer_addr=")
+                        .is_some_and(|address| address.parse::<SocketAddr>().is_ok())),
+                    "missing peer address: {line}"
+                );
                 assert!(installed.insert(wire_id), "client installed twice: {line}");
                 counts[owner] += 1;
             }
@@ -300,13 +310,44 @@ async fn stalled_tls_clients(harness: &TestHarness, shard_count: usize) -> Vec<T
         TransportProtocol::WebSocket => harness.server().websocket_addr().unwrap(),
         transport => panic!("expected TCP-TLS or WSS, got {transport:?}"),
     };
+    for _ in 0..shard_count {
+        let mut invalid = TcpStream::connect(address).await.unwrap();
+        invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        let closed = tokio::time::timeout(TLS_TEST_TIMEOUT, invalid.read_to_end(&mut response))
+            .await
+            .expect("server must close an invalid TLS handshake");
+        if let Err(error) = closed {
+            assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        }
+    }
+    wait_for_empty_client_shards(harness, shard_count).await;
     let mut clients = Vec::with_capacity(shard_count);
     for _ in 0..shard_count {
         clients.push(TcpStream::connect(address).await.unwrap());
     }
-    for _ in 0..shard_count {
-        let mut invalid = TcpStream::connect(address).await.unwrap();
-        invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-    }
     clients
+}
+
+async fn wait_for_empty_client_shards(harness: &TestHarness, shard_count: usize) {
+    let http = HttpClient::login_root(harness).await;
+    tokio::time::timeout(TLS_TEST_TIMEOUT, async {
+        loop {
+            let response = http.get("/metrics").await.error_for_status().unwrap();
+            let metrics = response.text().await.unwrap();
+            if (0..shard_count).all(|shard| {
+                let empty = format!("client_sockets_delegated{{shard=\"{shard}\"}} 0");
+                metrics.lines().any(|line| line == empty)
+            }) {
+                break;
+            }
+            tokio::time::sleep(TLS_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("previously delegated sockets must release their shard slots");
+    http.delete("/users/logout")
+        .await
+        .error_for_status()
+        .unwrap();
 }

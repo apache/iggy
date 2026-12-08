@@ -34,6 +34,8 @@ mod segment_storage;
 pub mod send_messages;
 pub mod sharding;
 mod storage;
+#[cfg(feature = "tracing-capture")]
+pub mod tracing_capture;
 mod write_back;
 
 pub use bootstrap::create_directories;

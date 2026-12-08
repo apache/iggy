@@ -50,3 +50,15 @@ impl WireDecode for EmptyResponse {
         Ok((Self, 0))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_an_empty_response_when_encoding_or_decoding_should_take_no_bytes() {
+        assert_eq!(EmptyResponse.encoded_size(), 0);
+        assert!(EmptyResponse.to_bytes().is_empty());
+        assert_eq!(EmptyResponse::decode(&[]), Ok((EmptyResponse, 0)));
+    }
+}

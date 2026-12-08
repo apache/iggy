@@ -514,23 +514,56 @@ mod tests {
         append_body(&log, 2, Bytes::from(vec![0; MAX_PAGE_BYTES / 2]));
         append_body(&log, 3, Bytes::from(vec![0; MAX_PAGE_BYTES / 2]));
 
-        let mut pages = Vec::new();
-        let mut start = MetadataChangeStart::Earliest;
-        loop {
-            let answer = page(&log, 3, start, &[], 10);
-            let next = answer.next.expect("ok pages carry a cursor");
-            start = MetadataChangeStart::After(MetadataChangeCursor::from(next));
-            pages.push(positions(&answer));
-            if !answer.has_more {
-                break;
-            }
-        }
-
         assert_eq!(
-            pages,
+            every_page(&log, 3),
             [vec![(1, 0)], vec![(2, 0)], vec![(3, 0)]],
             "a record larger than the budget still makes progress"
         );
+    }
+
+    #[test]
+    fn given_records_filling_the_byte_budget_exactly_when_paging_should_keep_them_on_one_page() {
+        // A record without an actor takes 43 bytes besides its body.
+        const RECORD_WITHOUT_BODY: usize = 43;
+        const ONE_MIB: usize = 1_048_576;
+        let half = ONE_MIB / 2 - RECORD_WITHOUT_BODY;
+        for (second_body, pages) in [
+            (half, vec![vec![(1, 0), (2, 0)]]),
+            (half + 1, vec![vec![(1, 0)], vec![(2, 0)]]),
+        ] {
+            let log = MetadataChangeLog::new(ChangeLogCapacities::default());
+            append_body(&log, 1, Bytes::from(vec![0; half]));
+            append_body(&log, 2, Bytes::from(vec![0; second_body]));
+
+            assert_eq!(every_page(&log, 2), pages, "second body {second_body}");
+        }
+    }
+
+    #[test]
+    fn given_a_cursor_below_the_floor_of_another_class_when_checking_should_expire_for_readers_of_both()
+     {
+        let log = MetadataChangeLog::new(ChangeLogCapacities {
+            resource: 1,
+            activity: 4,
+        });
+        append(&log, 1, &[Kind::SessionRegistered]);
+        append(&log, 2, &[Kind::StreamCreated]);
+        append(&log, 3, &[Kind::StreamCreated]);
+        let after_first = MetadataChangeStart::After(MetadataChangeCursor {
+            log_id: LOG_ID,
+            op: 1,
+            checksum: LOG_ID,
+            ordinal: 0,
+        });
+
+        assert_eq!(
+            page(&log, 3, after_first.clone(), &[], 10).status,
+            WireMetadataChangeStatus::Expired,
+            "the stream change of op 2 is gone, though op 1 is still held"
+        );
+        let sessions = page(&log, 3, after_first, &[MetadataChangeGroup::Sessions], 10);
+        assert_eq!(sessions.status, WireMetadataChangeStatus::Ok);
+        assert_eq!(sessions.records, NO_RECORDS);
     }
 
     #[test]
@@ -633,6 +666,21 @@ mod tests {
         let groups = query.validate().expect("valid query");
         log.read(|log| change_page(log, head_op, &query, groups).expect("change start"))
             .expect("readable")
+    }
+
+    /// The positions of each page from the earliest one on, in every group.
+    fn every_page(log: &MetadataChangeLog, head_op: u64) -> Vec<Vec<(u64, u32)>> {
+        let mut pages = Vec::new();
+        let mut start = MetadataChangeStart::Earliest;
+        loop {
+            let answer = page(log, head_op, start, &[], 10);
+            let next = answer.next.expect("ok pages carry a cursor");
+            start = MetadataChangeStart::After(MetadataChangeCursor::from(next));
+            pages.push(positions(&answer));
+            if !answer.has_more {
+                return pages;
+            }
+        }
     }
 
     fn positions(answer: &GetMetadataChangesResponse) -> Vec<(u64, u32)> {

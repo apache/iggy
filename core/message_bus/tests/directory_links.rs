@@ -131,6 +131,19 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
     }
 }
 
+/// The first learner slot sits right past the roster. Both ends bind its
+/// incarnation into the link, as for any higher slot, or the MACs differ.
+#[compio::test]
+async fn given_learner_at_the_first_slot_past_the_roster_when_a_voter_dials_should_link() {
+    let voter = spawn_node(VOTER, Some(cluster_auth()), None).await;
+    let learner = spawn_learner(ROSTER, INCARNATION, Some(cluster_auth()), None).await;
+    set_peer(&voter, ROSTER, &learner, INCARNATION);
+    wait_until(|| linked(&voter, ROSTER) && linked(&learner, VOTER)).await;
+    send(&voter, ROSTER, Command::Commit).await;
+    assert_eq!(receive(&learner).await, (VOTER, Command::Commit));
+    shutdown([voter, learner]).await;
+}
+
 #[compio::test]
 async fn given_directory_peer_below_self_when_it_dials_should_accept_it() {
     let lower = spawn_learner(LEARNER, INCARNATION, Some(cluster_auth()), None).await;
