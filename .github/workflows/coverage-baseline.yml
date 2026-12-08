@@ -473,7 +473,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.8
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-llvm-cov
 
