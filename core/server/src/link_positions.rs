@@ -48,7 +48,7 @@ use futures::future::{LocalBoxFuture, join_all};
 use iggy_binary_protocol::codes::GET_GEO_POSITIONS_CODE;
 use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::responses::consumer_offsets::GeoPositionsResponse;
-use iggy_binary_protocol::{PrepareHeader, WireDecode, WireEncode};
+use iggy_binary_protocol::{PrepareHeader, WireDecode};
 use iggy_common::{IggyError, IggyTimestamp};
 use iggy_object_store::{GeoLog, GeoPosition, PositionHolder};
 use journal::superblock::SuperblockStore;
@@ -68,7 +68,6 @@ use tracing::{debug, info, warn};
 
 use crate::peer_manifests::{NodePlace, backoff, micros};
 use crate::peer_positions::leads_partition_of;
-use crate::responses::NonReplicatedResponse;
 use crate::shell::{ShellBus, ShellShard};
 use crate::store_identity::own_cluster_uid;
 
@@ -182,7 +181,7 @@ pub fn build_geo_positions_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
     user_id: Option<u32>,
-) -> Result<NonReplicatedResponse, IggyError>
+) -> Result<GeoPositionsResponse, IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -194,9 +193,7 @@ where
         GetGeoPositionsRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
     let user_id = user_id.ok_or(IggyError::Unauthenticated)?;
     let Some(settings) = shard.geo_settings() else {
-        return Ok(NonReplicatedResponse::Bytes(
-            GeoPositionsResponse::NotHeld.to_bytes(),
-        ));
+        return Ok(GeoPositionsResponse::NotHeld);
     };
     let own_cluster_uid = own_cluster_uid(shard);
     let held = shard
@@ -205,7 +202,7 @@ where
         .mux_stm
         .streams()
         .read(|inner| held_link_log(inner, &settings.origin, own_cluster_uid, &request));
-    let response = answer(
+    answer(
         held,
         |stream_id, topic_id| {
             shard
@@ -219,8 +216,7 @@ where
         },
         &settings.link_positions,
         request.known_marker,
-    )?;
-    Ok(NonReplicatedResponse::Bytes(response.to_bytes()))
+    )
 }
 
 /// The stream and topic ids of the topic of this cluster that holds the log
