@@ -481,6 +481,11 @@ public final class PartitionReader implements AutoCloseable {
         return autoCommit;
     }
 
+    /** The calls that wait for a batch, a cancelled one included until the reader prunes it. For the tests. */
+    CompletableFuture<Integer> waitingCalls() {
+        return call(waiters::size);
+    }
+
     /** A close fails the waiting calls, and a later call fails through {@link #call}, also once the loop stopped. */
     private CompletableFuture<PolledMessages> waitForBatch(boolean delivers) {
         CompletableFuture<PolledMessages> result = new CompletableFuture<>();
@@ -488,6 +493,8 @@ public final class PartitionReader implements AutoCloseable {
                     if (delivers) {
                         countUncounted();
                     }
+                    // Only demanded() prunes the cancelled calls otherwise, and a reader without groups never asks it.
+                    waiters.removeIf(waiter -> waiter.future.isDone());
                     waiters.addLast(new Waiter(result, delivers));
                     handOver();
                     pump();
