@@ -171,6 +171,15 @@ jobs:
         if: matrix.task == 'examples-go'
         run: ./scripts/run-examples-from-readme.sh --language go
 
+      # Hosted images ship the .NET SDK and self-hosted runners do not.
+      - name: Setup .NET for examples
+        if: matrix.task == 'examples-csharp'
+        uses: actions/setup-dotnet@v5
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Run C# examples
         if: matrix.task == 'examples-csharp'
         run: ./scripts/run-examples-from-readme.sh --language csharp
