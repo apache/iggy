@@ -17,6 +17,7 @@
 
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Enums;
+using Apache.Iggy.Exceptions;
 
 namespace Apache.Iggy.IggyClient;
 
@@ -30,11 +31,42 @@ public interface IIggySystem
     ///     Establishes a connection to the Iggy server.
     /// </summary>
     /// <remarks>
-    ///     This method initializes the connection and prepares the client for subsequent operations.
+    ///     This method initializes the connection and prepares the client for subsequent operations. Over TCP, with
+    ///     credentials from its last sign-in or from
+    ///     <see cref="Configuration.IggyClientConfigurator.AutoLoginSettings" />, it also signs in. A sign-out
+    ///     withdraws both until the next sign-in. Over HTTP it sends nothing, and the client signs in with
+    ///     <see cref="IIggyUsers.LoginUserAsync" />.
     /// </remarks>
     /// <param name="token">The cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     Task ConnectAsync(CancellationToken token = default);
+
+    /// <summary>
+    ///     Closes the connection to the Iggy server without a sign-out, as a lost network does.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The client also drops its session, which the server keeps until it expires. With the session, the
+    ///         client forgets each write whose outcome it does not know, such as a send that threw
+    ///         <see cref="VsrRequestOutcomeUnknownException" />. A later
+    ///         <see cref="IIggyClient.ResolveOperationAsync" /> of that write throws
+    ///         <see cref="VsrOperationNotRetainedException" />, which does not tell whether the write committed. So
+    ///         resolve or abandon those writes before the disconnect. A committing read in flight ends with an unknown
+    ///         outcome and keeps its partition blocked until <see cref="IIggyClient.AbandonOperationAsync" />.
+    ///     </para>
+    ///     <para>
+    ///         <see cref="ConnectAsync" /> opens the client again. With credentials, it also signs in, in a new
+    ///         session. A sign-in after that signs out of that session and opens another one. So sign in after
+    ///         <see cref="ConnectAsync" /> only for a client without credentials, as after
+    ///         <see cref="IIggyUsers.LogoutUserAsync" />.
+    ///     </para>
+    ///     <para>
+    ///         HTTP holds no connection, so there this call does nothing. An implementation of this interface outside
+    ///         the SDK can leave the method out. The call then throws <see cref="FeatureUnavailableException" />.
+    ///     </para>
+    /// </remarks>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    Task DisconnectAsync() => Task.FromException(new FeatureUnavailableException());
 
     /// <summary>
     ///     Retrieves information about all connected clients.
@@ -119,6 +151,23 @@ public interface IIggySystem
     ///     permission.
     /// </exception>
     Task<MetadataChanges> GetMetadataChangesAsync(MetadataChangesQuery query, CancellationToken token = default);
+
+    /// <summary>
+    ///     Retires the geo peer <paramref name="origin" />, a datacenter that never returns.
+    /// </summary>
+    /// <remarks>
+    ///     The cluster then follows nothing of it again: its shadow topics serve what they hold until their retention
+    ///     removes it, and a client may delete them. A datacenter that comes back needs another origin name. Requires
+    ///     root or the global manage servers permission. Available over TCP and HTTP.
+    /// </remarks>
+    /// <param name="origin">The origin name of the geo peer, 1 to 255 UTF-8 bytes.</param>
+    /// <param name="token">The cancellation token to cancel the operation.</param>
+    /// <returns>A task that completes when the cluster has retired the origin.</returns>
+    /// <exception cref="ArgumentException">An origin the request cannot carry, before anything is sent.</exception>
+    /// <exception cref="Exceptions.IggyInvalidStatusCodeException">
+    ///     Unauthorized (code 41) without the manage servers permission.
+    /// </exception>
+    Task RetireGeoOriginAsync(string origin, CancellationToken token = default);
 
     /// <summary>
     ///     Sends a ping request to the server to verify connectivity.

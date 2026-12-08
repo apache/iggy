@@ -27,6 +27,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case bindSession = 15
     case updateResource = 16
     case getMetadataChanges = 17
+    case retireGeoOrigin = 18
     case getMe = 20
     case getClient = 21
     case getClients = 22
@@ -79,6 +80,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case joinConsumerGroup = 604
     case leaveConsumerGroup = 605
     case syncConsumerGroup = 606
+    case getClusterMembers = 700
+    case getClusterOperation = 701
+    case manageCluster = 702
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -91,6 +95,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .bindSession: "session.bind"
         case .updateResource: "resource.update"
         case .getMetadataChanges: "metadata.changes"
+        case .retireGeoOrigin: "geo.retire_origin"
         case .getMe: "me"
         case .getClient: "client.get"
         case .getClients: "client.list"
@@ -136,6 +141,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .joinConsumerGroup: "consumer_group.join"
         case .leaveConsumerGroup: "consumer_group.leave"
         case .syncConsumerGroup: "consumer_group.sync"
+        case .getClusterMembers: "cluster.members"
+        case .getClusterOperation: "cluster.operation"
+        case .manageCluster: "cluster.manage"
         }
     }
 

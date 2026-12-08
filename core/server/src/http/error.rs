@@ -71,13 +71,20 @@ impl IntoResponse for CustomError {
                     | IggyError::ConsumerGroupNameNotFound(_, _)
                     | IggyError::ConsumerGroupMemberNotFound(_, _, _)
                     | IggyError::ConsumerOffsetNotFound(_)
-                    | IggyError::ResourceNotFound(_) => StatusCode::NOT_FOUND,
+                    | IggyError::ResourceNotFound(_)
+                    | IggyError::ClusterOperationNotFound => StatusCode::NOT_FOUND,
                     IggyError::Unauthenticated
                     | IggyError::AccessTokenMissing
                     | IggyError::InvalidAccessToken
                     | IggyError::InvalidPersonalAccessToken => StatusCode::UNAUTHORIZED,
                     IggyError::Unauthorized => StatusCode::FORBIDDEN,
-                    IggyError::PartitionHistoryChanged => StatusCode::CONFLICT,
+                    IggyError::PartitionHistoryChanged
+                    | IggyError::ClusterRevisionChanged
+                    | IggyError::ClusterRequestMismatch
+                    | IggyError::ClusterOperationActive
+                    | IggyError::ClusterNodeConflict
+                    | IggyError::ClusterHistoryFull
+                    | IggyError::ClusterAdmissionRefused => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -167,8 +174,9 @@ impl ErrorResponse {
 pub(in crate::http) enum AuthError {
     Unauthenticated(IggyError),
     /// The Register provably never entered the consensus pipeline (not
-    /// primary, not caught up, or the prepare queue was full), so the request
-    /// is safe to re-issue anywhere. Rendered with the `TransientNotAccepted`
+    /// primary, not caught up, or the prepare queue was full), or this node
+    /// has not applied the account revision the bearer was issued at, so the
+    /// request is safe to re-issue anywhere. Rendered with the `TransientNotAccepted`
     /// body so a forwarding follower recognizes it as retryable against a
     /// re-resolved primary; a plain client sees the same retryable 503 either
     /// way.
@@ -1022,6 +1030,28 @@ mod tests {
                 "field": null,
             })
         );
+    }
+
+    #[test]
+    fn given_cluster_membership_refusals_when_rendering_should_map_not_found_and_conflicts() {
+        for (error, status) in [
+            (IggyError::ClusterOperationNotFound, StatusCode::NOT_FOUND),
+            (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
+            (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
+            (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
+            (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
+            (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),
+            (
+                IggyError::ClusterInvalidAdmissionExpiry,
+                StatusCode::BAD_REQUEST,
+            ),
+            (IggyError::ClusterAdmissionRefused, StatusCode::CONFLICT),
+        ] {
+            let response = WriteError::Rejected(error.clone()).into_response();
+            assert_eq!(response.status(), status, "{error:?}");
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+        }
     }
 
     // The ownership refusal is permanent and deterministic. Rendering it as

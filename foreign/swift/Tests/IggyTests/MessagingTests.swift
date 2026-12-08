@@ -161,6 +161,45 @@ struct MessagingTests {
         await client.shutdown()
     }
 
+    /// The poll replays the records of the send, so the payloads and headers
+    /// it returns are the ones the send encoded.
+    @Test func emptyPayloadsAreSentAndPolledBack() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = try await connectedClient(server)
+        let headers: UserHeaders = ["trace-id": "abc"]
+        var batch = [try IggyMessage(payload: []), try IggyMessage(payload: [], userHeaders: headers)]
+        try await client.sendMessages(streamID: 1, topicID: 2, partitioning: .partition(1), messages: &batch)
+
+        let send = try #require(await requests(server, .sendMessages).first)
+        let metadataLength = Int(UInt32(littleEndianBytes: send.payload[0..<4]))
+        let records = send.payload[(4 + metadataLength)...]
+        let decoded = try Batch.decodeMessages(records, expectedCount: 2, verifyChecksums: true)
+        #expect(decoded.map(\.payload) == [[], []])
+
+        var polledBody = ByteWriter()
+        polledBody.write(UInt32(1))
+        polledBody.write(UInt64(1))
+        polledBody.write(UInt32(2))
+        FakeVSRServer.routeContext.encode(into: &polledBody)
+        polledBody.write(records)
+        let reply = polledBody.bytes
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .pollMessages, .pollMessagesDeferred:
+                return .ok(reply)
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let polled = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), options: PollOptions(count: 2))
+        #expect(polled.messages.map(\.id) == batch.map(\.id))
+        #expect(polled.messages.map(\.payload) == [[], []])
+        #expect(polled.messages[0].rawUserHeaders == nil)
+        #expect(polled.messages[1].userHeaders == headers)
+        await client.shutdown()
+    }
+
     /// A send lost with its connection may have committed, so a history
     /// refusal of its resumed replay is an unknown outcome: the send is only
     /// replayed under its own request id, never sent again under a new
@@ -176,7 +215,7 @@ struct MessagingTests {
             return FakeVSRServer.defaultReply(request, address: server.address)
         }
         let client = try await connectedClient(server, requestTimeout: .seconds(1))
-        await expectCode(.transientNotCommitted) {
+        await expectCode(.operationUncertain) {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
         }
         let sends = await requests(server, .sendMessages)
@@ -251,6 +290,40 @@ struct MessagingTests {
         try await client.deleteTopic(streamID: 1, topicID: 9)
         try await client.sendBatch(streamID: 1, topicID: 2, messages: ["f"])
         #expect(await requests(server, .getTopic).count == 2)
+        await client.shutdown()
+    }
+
+    /// A partition change can add partitions, so the cached partition counts
+    /// go once it may have committed: when its outcome is unknown, and when
+    /// its resolution proves that it committed. The next balanced send reads
+    /// the topic again.
+    @Test func aPartitionChangeWithAnUnknownOutcomeOrResolvedDropsThePartitionCounts() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let contexts = (1...3).map { PartitionContext(incarnation: UInt64($0), ownerGeneration: 0, metadataOp: 5) }
+        let committing = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.getTopic.rawValue {
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            }
+            if request.operation == .createPartitions, !committing.withLock({ $0 }) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server, requestTimeout: .milliseconds(500))
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["a"])
+        #expect(await requests(server, .getTopic).count == 1)
+
+        let uncertain = try await reportedError { try await client.createPartitions(streamID: 1, topicID: 2, count: 2) }
+        #expect(uncertain.code == .operationUncertain)
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["b"])
+        #expect(await requests(server, .getTopic).count == 2)
+
+        committing.withLock { $0 = true }
+        try await client.resolveOperation(try #require(uncertain.operationID), timeout: .seconds(5))
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["c"])
+        #expect(await requests(server, .getTopic).count == 3)
         await client.shutdown()
     }
 
@@ -1841,11 +1914,12 @@ struct MessagingTests {
     }
 
     /// A partition write that stays "not committed" until its deadline ends
-    /// with that unknown outcome, after replays under its own request id.
+    /// with that unknown outcome, after replays under its own request id. The
+    /// client keeps a send for a resolution, but not an offset write.
     @Test(arguments: partitionWritePaths)
     func aPartitionWriteUncommittedUntilItsDeadlineStaysUnknown(_ write: CommandCode, clustered: Bool) async throws {
         let (attempts, failure) = try await Self.uncommittedWrite(write, clustered: clustered, uncommitted: nil)
-        #expect(failure == .transientNotCommitted)
+        #expect(failure == (write == .sendMessages ? .operationUncertain : .transientNotCommitted))
         #expect(attempts.count > 1)
         #expect(Set(attempts.map(\.requestID)).count == 1)
     }

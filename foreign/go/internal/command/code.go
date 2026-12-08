@@ -28,6 +28,7 @@ const (
 	BindSessionCode          Code = 15
 	UpdateResourceCode       Code = 16
 	GetMetadataChangesCode   Code = 17
+	RetireGeoOriginCode      Code = 18
 	GetMeCode                Code = 20
 	GetClientCode            Code = 21
 	GetClientsCode           Code = 22
@@ -74,6 +75,9 @@ const (
 	JoinGroupCode             Code = 604
 	LeaveGroupCode            Code = 605
 	SyncGroupCode             Code = 606
+	GetClusterMembersCode     Code = 700
+	GetClusterOperationCode   Code = 701
+	ManageClusterCode         Code = 702
 )
 
 //    internal const int GET_PERSONAL_ACCESS_TOKENS_CODE = 41;

@@ -76,6 +76,17 @@ pub enum Operation {
     /// key-encryption key rotation. Proposed by the metadata primary, no
     /// client wire code.
     RewrapStreamKeys = 75,
+    /// Server-originated: adopt, detach or remove the shadow of a peer
+    /// cluster's geo topic, or rename or remove a shadow stream. Proposed by
+    /// the metadata primary from what the peer's store holds, no client wire
+    /// code.
+    ShadowTopic = 76,
+    /// Prepare-resolved `ManageCluster`, with the static roster the metadata
+    /// primary knew. Claimed by the streams state machine.
+    ManageClusterResolved = 77,
+    /// Server-originated: bind the disk of a joining node to its admission.
+    /// Proposed by the seed that verified the node's grant.
+    BindClusterNode = 78,
 
     // Metadata operations (shard 0)
     CreateStream = 128,
@@ -107,6 +118,12 @@ pub enum Operation {
     /// Generic option patch for a stream, topic or user. Prepare rewrites it to
     /// the resolved operation of the target's scope.
     UpdateResource = 150,
+    /// A geo peer that never returns: this cluster stops following it, and
+    /// its shadow topics expire by their own retention.
+    RetireGeoOrigin = 151,
+    /// A change of the cluster membership. The body names the action. Prepare
+    /// rewrites it to `ManageClusterResolved`.
+    ManageCluster = 152,
 
     // Partition operations (routed by namespace)
     SendMessages = 160,
@@ -122,6 +139,10 @@ pub enum Operation {
     /// but is stored in the partition's state-machine log, never in its
     /// segments. The body names the command kind. No client wire code.
     StateMachineCommand = 170,
+    /// Server-originated: seal a non-empty active segment before retention
+    /// removes it. The primary submits this through partition consensus so
+    /// every replica rotates at the same log position.
+    RollSegment = 171,
 }
 
 impl Operation {
@@ -152,6 +173,7 @@ impl Operation {
                 Self::UpdateResource
             }
             Self::TruncatePartition => Self::DeleteSegments,
+            Self::ManageClusterResolved => Self::ManageCluster,
             operation => *operation,
         }
     }
@@ -169,6 +191,7 @@ impl Operation {
                     | Self::TransitionPartitionHistory
                     | Self::RetireConsumerGroupOwners
                     | Self::StateMachineCommand
+                    | Self::RollSegment
             )
     }
 
@@ -212,6 +235,8 @@ impl Operation {
                 | Self::JoinConsumerGroup
                 | Self::LeaveConsumerGroup
                 | Self::UpdateResource
+                | Self::RetireGeoOrigin
+                | Self::ManageCluster
         )
     }
 
@@ -295,6 +320,9 @@ impl Operation {
             | Self::UpdateTopicResolved
             | Self::UpdateUserResolved
             | Self::RewrapStreamKeys
+            | Self::ShadowTopic
+            | Self::ManageClusterResolved
+            | Self::BindClusterNode
             | Self::RemoveConsumerGroupMember
             | Self::CompleteConsumerGroupRevocation
             | Self::TruncatePartition
@@ -304,7 +332,8 @@ impl Operation {
             | Self::InstallConsumerGroupOwner
             | Self::TransitionPartitionHistory
             | Self::RetireConsumerGroupOwners
-            | Self::StateMachineCommand => None,
+            | Self::StateMachineCommand
+            | Self::RollSegment => None,
             Self::CreateStream
             | Self::DeleteStream
             | Self::CreateTopic
@@ -323,6 +352,8 @@ impl Operation {
             | Self::JoinConsumerGroup
             | Self::LeaveConsumerGroup
             | Self::UpdateResource
+            | Self::RetireGeoOrigin
+            | Self::ManageCluster
             | Self::SendMessages
             | Self::StoreConsumerOffset
             | Self::DeleteConsumerOffset => match crate::dispatch::lookup_by_operation(*self) {
@@ -369,6 +400,8 @@ mod tests {
             Operation::JoinConsumerGroup,
             Operation::LeaveConsumerGroup,
             Operation::UpdateResource,
+            Operation::RetireGeoOrigin,
+            Operation::ManageCluster,
             Operation::SendMessages,
             Operation::StoreConsumerOffset,
             Operation::DeleteConsumerOffset,
@@ -439,6 +472,10 @@ mod tests {
         assert!(!Operation::TruncatePartition.is_client_allowed());
         assert!(Operation::StoreConsumerOffset.is_partition());
         assert!(Operation::DeleteConsumerOffset.is_partition());
+        assert!(Operation::RollSegment.is_internal());
+        assert!(Operation::RollSegment.is_partition());
+        assert!(!Operation::RollSegment.is_metadata());
+        assert!(!Operation::RollSegment.is_client_allowed());
     }
 
     /// Every operation belongs to exactly one plane, or to the short list
@@ -486,6 +523,41 @@ mod tests {
     }
 
     #[test]
+    fn given_codes_this_build_defines_when_checking_should_be_known() {
+        for code in [0, 1, 128, 160, 171] {
+            assert!(Operation::is_known_code(code), "operation code {code}");
+        }
+    }
+
+    #[test]
+    fn given_partition_fences_when_classifying_should_be_the_only_lifecycle_operations() {
+        for code in 0..=u8::MAX {
+            if !Operation::is_known_code(code) {
+                continue;
+            }
+            let operation: Operation = bytemuck::checked::cast(code);
+            assert_eq!(
+                operation.is_partition_lifecycle(),
+                matches!(code, 167..=169),
+                "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_data_plane_and_session_operations_when_classifying_should_not_be_result_framed() {
+        for operation in [
+            Operation::SendMessages,
+            Operation::RollSegment,
+            Operation::Register,
+            Operation::NonReplicated,
+        ] {
+            assert!(!operation.is_result_framed(), "{operation:?}");
+        }
+        assert!(Operation::StoreConsumerOffset.is_result_framed());
+    }
+
+    #[test]
     fn given_rewrap_operation_when_classifying_should_be_internal_metadata_and_not_client_allowed()
     {
         let rewrap = Operation::RewrapStreamKeys;
@@ -497,6 +569,52 @@ mod tests {
         assert_eq!(rewrap.to_command_code(), None);
         assert_eq!(rewrap.request_operation(), rewrap);
         assert!(!Operation::is_known_code(69));
+    }
+
+    #[test]
+    fn given_shadow_topic_operation_when_classifying_should_be_internal_metadata_and_not_client_allowed()
+     {
+        let shadow = Operation::ShadowTopic;
+        assert_eq!(shadow as u8, 76);
+        assert!(shadow.is_internal());
+        assert!(shadow.is_metadata());
+        assert!(shadow.is_result_framed());
+        assert!(!shadow.is_client_allowed());
+        assert_eq!(shadow.to_command_code(), None);
+        assert_eq!(shadow.request_operation(), shadow);
+    }
+
+    #[test]
+    fn given_manage_cluster_when_classifying_should_be_a_client_metadata_operation() {
+        let manage = Operation::ManageCluster;
+        assert_eq!(manage as u8, 152);
+        assert!(manage.is_metadata());
+        assert!(manage.is_metadata_plane());
+        assert!(manage.is_result_framed());
+        assert!(manage.is_client_allowed());
+        assert!(!manage.is_internal());
+        assert_eq!(
+            manage.to_command_code(),
+            Some(crate::codes::MANAGE_CLUSTER_CODE)
+        );
+        assert_eq!(manage.request_operation(), manage);
+    }
+
+    #[test]
+    fn given_resolved_and_bind_cluster_operations_when_classifying_should_be_internal_metadata() {
+        let resolved = Operation::ManageClusterResolved;
+        let bind = Operation::BindClusterNode;
+        assert_eq!(resolved as u8, 77);
+        assert_eq!(bind as u8, 78);
+        for operation in [resolved, bind] {
+            assert!(operation.is_internal(), "{operation:?}");
+            assert!(operation.is_metadata(), "{operation:?}");
+            assert!(operation.is_result_framed(), "{operation:?}");
+            assert!(!operation.is_client_allowed(), "{operation:?}");
+            assert_eq!(operation.to_command_code(), None);
+        }
+        assert_eq!(resolved.request_operation(), Operation::ManageCluster);
+        assert_eq!(bind.request_operation(), bind);
     }
 
     #[test]

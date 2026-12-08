@@ -121,7 +121,7 @@ The administration tools `get_personal_access_tokens`, `create_personal_access_t
 
 `get_streams`, `get_topics`, `get_consumer_groups` and `get_users` return the whole list as an array. The array follows `order` and `descending` and holds only the items that match `name`. With `limit` or `cursor`, they return one page as `{items, next}` instead. To read the next page, call the tool again with `next` as `cursor` and the same other parameters. The last page has no `next`. `get_partitions` always returns one page and takes the same page parameters except `name`.
 
-`send_messages` takes UTF-8 payloads, and `poll_messages` returns payloads base64 encoded. A batch with an invalid message, such as an empty payload, is refused and nothing is sent.
+`send_messages` takes UTF-8 payloads, and `poll_messages` returns payloads base64 encoded. An empty string is a valid payload. The HTTP transport refuses a request over 4 MiB with status 413, and nothing is sent. The stdio transport drops a line over 16 MiB and sends no reply.
 
 ## Recovering uncertain writes
 

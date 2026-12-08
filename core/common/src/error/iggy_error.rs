@@ -303,6 +303,8 @@ pub enum IggyError {
     InvalidTopicSize(MaxTopicSize, IggyByteSize) = 1019,
     #[error("Too many streams")]
     TooManyStreams = 1020,
+    #[error("The stream is a shadow of another cluster's stream and takes no writes")]
+    ShadowStreamReadOnly = 1021,
     #[error("Cannot create topics directory for stream with ID: {0}, Path: {1}")]
     CannotCreateTopicsDirectory(Identifier, String) = 2000,
     #[error("Failed to create directory for topic with ID: {0} for stream with ID: {1}, Path: {2}")]
@@ -448,14 +450,21 @@ pub enum IggyError {
     InvalidHeaderValue = 4019,
     #[error("Cannot read message length")]
     CannotReadMessageLength = 4020,
-    #[error("Cannot save messages to segment")]
+    /// The poll decoders raise it for a message record that does not decode:
+    /// a batch or message header is malformed, or the parts of a record run
+    /// past the bytes that hold it.
+    #[error("Cannot read message payload")]
     CannotReadMessagePayload = 4021,
     #[error("Too big message payload")]
     TooBigMessagePayload = 4022,
     #[error("Too many messages")]
     TooManyMessages = 4023,
+    /// Obsolete: nothing raises it, because an empty payload is valid.
     #[error("Empty message payload")]
     EmptyMessagePayload = 4024,
+    /// Obsolete: nothing raises it. An empty payload is valid, and the poll
+    /// decoders raise [`Self::CannotReadMessagePayload`] for a record that
+    /// does not decode.
     #[error("Invalid message payload length")]
     InvalidMessagePayloadLength = 4025,
     #[error("Cannot read message checksum")]
@@ -686,6 +695,27 @@ pub enum IggyError {
     /// replacement. Only explicit abandonment frees progress.
     #[error("Read {0} has unknown progress, explicit abandonment is required")]
     FetchProgressUncertain(u64) = 14010,
+
+    #[error("Cluster membership changed since the revision the request expected")]
+    ClusterRevisionChanged = 15000,
+    #[error("Cluster request identity was used with other parameters")]
+    ClusterRequestMismatch = 15001,
+    #[error("Another cluster operation is in progress")]
+    ClusterOperationActive = 15002,
+    #[error("Cluster operation not found")]
+    ClusterOperationNotFound = 15003,
+    #[error(
+        "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+    )]
+    ClusterNodeConflict = 15004,
+    #[error("Cluster operation history is full")]
+    ClusterHistoryFull = 15005,
+    #[error("Joining a cluster requires replica authentication")]
+    ClusterJoinRequiresAuth = 15006,
+    #[error("Cluster admission refused")]
+    ClusterAdmissionRefused = 15007,
+    #[error("Cluster admission expiry is outside the allowed TTL window")]
+    ClusterInvalidAdmissionExpiry = 15008,
 }
 
 impl IggyError {

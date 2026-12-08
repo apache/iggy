@@ -45,7 +45,11 @@ use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, CoordinationConfig};
 use crate::error::{KafkaProtocolError, Result};
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
-use crate::listener::{BrokerEntry, ListenerConfig, SecurityProtocol, check_brokers, peers_of};
+use crate::listener::{
+    BROKERS_BY_CLIENT_CIDR, BrokerEntry, ClientNetworkBroker, ListenerConfig, NetworkEndpoints,
+    SecurityProtocol, check_brokers, check_brokers_by_client_cidr, endpoints_by_network, peers_of,
+    select_endpoints,
+};
 use crate::observability::{
     Census, CensusSource, CloseCause, Disconnect, FrameTimeout, ListenerCensus, Observability,
     Pool, PoolCensus,
@@ -184,6 +188,10 @@ pub struct GatewayConfig {
     /// Every gateway in front of the Iggy cluster, this one included (`IGGY_KAFKA_BROKERS`).
     /// Empty for a gateway alone.
     pub brokers: Vec<BrokerEntry>,
+    /// The endpoints advertised to the clients of named networks instead of the listener's own
+    /// (`IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`). Empty by default, so every client gets the listener's
+    /// endpoints.
+    pub brokers_by_client_cidr: Vec<ClientNetworkBroker>,
     /// Whether the gateways share the consumer groups through the coordinator log in Iggy
     /// (`IGGY_KAFKA_COORDINATOR_LOG`). Off here by default. `load_config` in `main.rs` makes it
     /// [`CoordinatorLog::Preferred`] when the bridge is on, `IGGY_KAFKA_BROKERS` lists the
@@ -215,6 +223,7 @@ impl Default for GatewayConfig {
             auto_topic_creation: AutoTopicCreationConfig::default(),
             node_id: DEFAULT_NODE_ID,
             brokers: Vec::new(),
+            brokers_by_client_cidr: Vec::new(),
             coordinator_log: CoordinatorLog::Off,
             coordination: CoordinationConfig::default(),
         }
@@ -397,6 +406,8 @@ struct Listener {
     broker: BrokerAdvertise,
     /// The gateways this listener lists in Metadata.
     brokers: Arc<Brokers>,
+    /// The endpoints the clients of named networks are told instead of `broker` and `brokers`.
+    networks: Vec<NetworkEndpoints>,
     /// Whether this listener names a principal, by SASL or by a verified client certificate.
     /// Decides whether `DescribeAcls` is advertised and answered.
     acls_enabled: bool,
@@ -407,13 +418,16 @@ struct Listener {
 }
 
 impl Listener {
-    fn connection_state(&self) -> ConnectionState {
-        ConnectionState::for_listener(
-            self.broker.clone(),
-            self.protocol.uses_sasl(),
-            self.acls_enabled,
-        )
-        .with_brokers(Arc::clone(&self.brokers))
+    /// The state of a connection from `peer`, with the endpoints of the longest network that
+    /// holds it, or the listener's own.
+    fn connection_state(&self, peer: SocketAddr) -> ConnectionState {
+        let (broker, brokers) = select_endpoints(&self.networks, peer.ip())
+            .map_or((&self.broker, &self.brokers), |endpoints| {
+                (&endpoints.broker, &endpoints.brokers)
+            });
+        ConnectionState::for_listener(broker.clone(), self.protocol.uses_sasl(), self.acls_enabled)
+            .with_brokers(Arc::clone(brokers))
+            .with_peer(peer)
     }
 
     const fn advertisement(&self) -> Advertisement {
@@ -550,11 +564,13 @@ impl KafkaGateway {
             );
             let protocol = config.protocol;
             let brokers = self.brokers_of(protocol, &broker);
+            let networks = self.networks_of(protocol);
             bound.push((
                 Arc::new(Listener {
                     protocol,
                     broker,
                     brokers,
+                    networks,
                     acls_enabled: names_principals(protocol),
                     anonymous_without_principal: any_names_principals && !protocol.uses_sasl(),
                 }),
@@ -568,7 +584,12 @@ impl KafkaGateway {
         // otherwise hold the drain open for a full rebalance timeout.
         let cancel = CancellationToken::new();
         let cluster_id = self.cluster_id().await?;
+        // The binary prepared it before binding, with retries. This covers an embedded gateway.
+        if let Some(bridge) = &self.bridge {
+            bridge.prepare_consumer_offsets().await?;
+        }
         let state = Arc::new(self.shared_state(cluster_id, &cancel).await?);
+
         let shared_auth = Arc::new(SharedAuth::new(
             self.authenticator.clone(),
             resolver,
@@ -846,16 +867,21 @@ impl KafkaGateway {
         TlsState::load(tls_config).map(|state| Some(Arc::new(state)))
     }
 
-    /// Checks `IGGY_KAFKA_BROKERS` against the listeners, when it lists any gateway.
+    /// Checks `IGGY_KAFKA_BROKERS` and `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR` against the listeners.
     fn check_broker_list(&self, listeners: &[BoundListener]) -> Result<()> {
-        if self.config.brokers.is_empty() {
-            return Ok(());
-        }
         let configs: Vec<ListenerConfig> = listeners
             .iter()
             .map(|listener| listener.config.clone())
             .collect();
-        check_brokers(&self.config.brokers, &configs, self.config.node_id)
+        if !self.config.brokers.is_empty() {
+            check_brokers(&self.config.brokers, &configs, self.config.node_id)?;
+        }
+        check_brokers_by_client_cidr(
+            &self.config.brokers_by_client_cidr,
+            &self.config.brokers,
+            &configs,
+            self.config.node_id,
+        )
     }
 
     /// The gateways that the `protocol` listener lists in Metadata, this one at `advertised`.
@@ -866,6 +892,24 @@ impl KafkaGateway {
             node_id: i32::from(node_id),
             peers: peers_of(&self.config.brokers, protocol, node_id),
         })
+    }
+
+    /// The endpoint sets the `protocol` listener advertises to clients of each configured
+    /// network.
+    fn networks_of(&self, protocol: SecurityProtocol) -> Vec<NetworkEndpoints> {
+        let networks = endpoints_by_network(
+            &self.config.brokers_by_client_cidr,
+            protocol,
+            self.config.node_id,
+        );
+        for endpoints in &networks {
+            info!(
+                brokers = ?endpoints.brokers.listed(&endpoints.broker),
+                "{BROKERS_BY_CLIENT_CIDR}: {protocol} listener endpoints for clients in {}",
+                endpoints.network
+            );
+        }
+        networks
     }
 }
 
@@ -1408,10 +1452,7 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let connection_state = connection
-        .listener
-        .connection_state()
-        .with_peer(connection.peer);
+    let connection_state = connection.listener.connection_state(connection.peer);
     let bridge = connection.state.bridge.clone();
     let disconnect = serve_frames(stream, connection, certificate_name, &connection_state).await;
     // A producer without a producer id has its Produce session by connection, so it ends here.

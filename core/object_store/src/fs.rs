@@ -22,19 +22,19 @@ mod tests;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::mem;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
-use futures::StreamExt;
 use futures::channel::oneshot;
 use futures::lock::Mutex;
+use futures::{Stream, StreamExt};
 
 use crate::error::ObjectStoreError;
 use crate::store::{
@@ -53,6 +53,10 @@ const MAX_DURABLE_DIRECTORIES: usize = 65_536;
 /// A put syncs its scratch file each time it wrote this many body bytes
 /// since the last sync.
 const SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
+/// The fewest bytes of one write of a body but its last. A body held in
+/// memory comes in small pieces, for the deadlines of a remote store, which
+/// would otherwise cost one write each.
+const WRITE_LEN: usize = 1024 * 1024;
 
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
@@ -66,13 +70,21 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - A put writes a scratch file, a dot-name next to the object, and syncs
 ///   it. Then it renames it over the object, or links it for
 ///   [`PutMode::IfAbsent`]. A crash never leaves a torn object.
+/// - A [`PutMode::IfMatch`] put compares the etag and renames while it holds
+///   an exclusive `flock` of the lock file of its key, `.{name}.lock` next
+///   to the object, on a thread of its own. Every such put of the key takes
+///   the same lock, in any process, and NFS takes the lock at its server, so
+///   of two puts that read the same object, one replaces it and the other
+///   fails. An overwrite or a delete of the key takes no lock, so it is not
+///   ordered against one. The lock file stays after its object goes.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
 /// - A listing skips dot-names and shows every other file, so a delete can
 ///   find a damaged one. A file without a valid header shows its file length
 ///   and an empty etag. A listing removes the scratch files of crashed puts
-///   an hour after their last write.
+///   an hour after their last write, unless the store is
+///   [`FsStore::foreign`].
 /// - Directories stay after their objects go.
 /// - `root` must exist. Without it, calls fail with
 ///   [`ObjectStoreError::BucketNotFound`].
@@ -85,6 +97,8 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 #[derive(Debug)]
 pub struct FsStore {
     root: PathBuf,
+    /// Whether a listing removes the scratch files of crashed puts.
+    removes_scratch: bool,
     /// Held by the listing that runs, with what the last page read.
     listing: Arc<Mutex<ListCache>>,
     /// Keys of the directories whose entries a sync made durable.
@@ -135,9 +149,21 @@ impl FsStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            removes_scratch: true,
             listing: Arc::default(),
             durable: RefCell::default(),
             leftovers: RefCell::default(),
+        }
+    }
+
+    /// A store in `root`, a directory that another cluster writes. Its
+    /// listings leave every scratch file alone: an old one can still be a
+    /// put of that cluster, and only that cluster may remove it.
+    #[must_use]
+    pub fn foreign(root: impl Into<PathBuf>) -> Self {
+        Self {
+            removes_scratch: false,
+            ..Self::new(root)
         }
     }
 
@@ -389,12 +415,13 @@ impl ObjectStore for FsStore {
             scratch.remove().await;
             return Err(error);
         }
-        let published = match options.mode {
+        let published = match &options.mode {
             PutMode::Overwrite => replace(key, &scratch.path, &target).await,
             PutMode::IfAbsent => self.link(key, &scratch.path, &target).await,
+            PutMode::IfMatch(etag) => replace_if_match(key, &scratch.path, &target, etag).await,
         };
         // A rename takes the scratch name, and a link leaves it.
-        if published.is_ok() && options.mode == PutMode::Overwrite {
+        if published.is_ok() && options.mode != PutMode::IfAbsent {
             scratch.disarm();
         } else {
             scratch.remove().await;
@@ -492,9 +519,9 @@ impl ObjectStore for FsStore {
     async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
         validate_prefix(request.prefix)?;
         self.clean_up();
-        let walk = Walk::new(&self.root, request);
+        let walk = Walk::new(&self.root, request, self.removes_scratch);
         let mut cache = Arc::clone(&self.listing).lock_owned().await;
-        on_thread(move || walk.page(&mut cache)).await
+        on_thread("a listing", move || walk.page(&mut cache)).await
     }
 }
 
@@ -617,7 +644,7 @@ async fn write_object(
     let mut position = header.len();
     let mut checksum = 0;
     let mut unsynced = 0;
-    let mut pieces = body.into_pieces();
+    let mut pieces = coalesced(body.into_pieces());
     while let Some(piece) = pieces.next().await {
         let piece = piece.map_err(ObjectStoreError::Body)?;
         checksum = crc32c::crc32c_append(checksum, &piece);
@@ -654,6 +681,33 @@ async fn write_object(
     Ok(())
 }
 
+/// `pieces` joined into pieces of at least [`WRITE_LEN`] bytes, but for the
+/// last one. A piece that long already passes as it is.
+fn coalesced(
+    pieces: impl Stream<Item = io::Result<Bytes>> + Unpin,
+) -> impl Stream<Item = io::Result<Bytes>> + Unpin {
+    Box::pin(futures::stream::unfold(Some(pieces), |pieces| async move {
+        let mut pieces = pieces?;
+        let mut joined = BytesMut::new();
+        loop {
+            match pieces.next().await {
+                Some(Ok(piece)) if joined.is_empty() && piece.len() >= WRITE_LEN => {
+                    return Some((Ok(piece), Some(pieces)));
+                }
+                Some(Ok(piece)) => {
+                    joined.extend_from_slice(&piece);
+                    if joined.len() >= WRITE_LEN {
+                        return Some((Ok(joined.freeze()), Some(pieces)));
+                    }
+                }
+                Some(Err(error)) => return Some((Err(error), None)),
+                None if joined.is_empty() => return None,
+                None => return Some((Ok(joined.freeze()), None)),
+            }
+        }
+    }))
+}
+
 /// Renames the scratch file over the object.
 async fn replace(key: &str, scratch: &Path, target: &Path) -> Result<(), ObjectStoreError> {
     compio::fs::rename(scratch, target)
@@ -664,6 +718,66 @@ async fn replace(key: &str, scratch: &Path, target: &Path) -> Result<(), ObjectS
         })?;
     note(|| format!("rename to {key}"));
     Ok(())
+}
+
+/// Renames the scratch file over the object while the object's etag is
+/// `expected`, under the lock of the key, on a thread of its own: the lock
+/// can wait for another put, and on NFS for the server.
+async fn replace_if_match(
+    key: &str,
+    scratch: &Path,
+    target: &Path,
+    expected: &str,
+) -> Result<(), ObjectStoreError> {
+    let name = key.rsplit_once('/').map_or(key, |(_, name)| name);
+    let lock = target.with_file_name(format!(".{name}.lock"));
+    let (owned_key, scratch, target, expected) = (
+        key.to_owned(),
+        scratch.to_owned(),
+        target.to_owned(),
+        expected.to_owned(),
+    );
+    on_thread("a conditional put", move || {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .map_err(|error| io_error(&owned_key, "opening the lock of", &error))?;
+        lock.lock()
+            .map_err(|error| io_error(&owned_key, "locking", &error))?;
+        if current_etag(&owned_key, &target)?.is_none_or(|etag| etag != expected) {
+            return Err(ObjectStoreError::PreconditionFailed { key: owned_key });
+        }
+        std::fs::rename(&scratch, &target).map_err(|error| io_error(&owned_key, "renaming", &error))
+        // Dropping the lock file releases the lock, after the rename.
+    })
+    .await?;
+    note(|| format!("rename to {key}"));
+    Ok(())
+}
+
+/// The etag of the object at `target`, `None` when no object is there.
+/// Reads with blocking calls, for a thread of its own.
+fn current_etag(key: &str, target: &Path) -> Result<Option<String>, ObjectStoreError> {
+    let file = match std::fs::File::open(target) {
+        Ok(file) => file,
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(io_error(key, "opening", &error)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error(key, "reading", &error))?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let mut start = Vec::with_capacity(MAX_HEADER_LEN);
+    file.take(MAX_HEADER_LEN as u64)
+        .read_to_end(&mut start)
+        .map_err(|error| io_error(key, "reading", &error))?;
+    let header = Header::try_from(start.as_slice()).map_err(|error| malformed(key, &error))?;
+    Ok(Some(header.etag.to_string()))
 }
 
 /// Unlinks the object file at `path`. Returns `false` when nothing, or only a
@@ -716,22 +830,24 @@ fn note(step: impl FnOnce() -> String) {
 #[cfg(not(test))]
 fn note(_step: impl FnOnce() -> String) {}
 
-/// Runs `work` on a thread of its own, as shards have no blocking pool.
+/// Runs `work`, the blocking calls of `task`, on a thread of its own, as
+/// shards have no blocking pool.
 async fn on_thread<T: Send + 'static>(
+    task: &str,
     work: impl FnOnce() -> Result<T, ObjectStoreError> + Send + 'static,
 ) -> Result<T, ObjectStoreError> {
     let (sender, receiver) = oneshot::channel();
     std::thread::Builder::new()
-        .name("iggy-fs-list".to_owned())
+        .name("iggy-fs".to_owned())
         .spawn(move || {
             let _ = sender.send(work());
         })
         .map_err(|error| {
-            ObjectStoreError::Unavailable(format!("starting a listing thread: {error}"))
+            ObjectStoreError::Unavailable(format!("starting a thread for {task}: {error}"))
         })?;
     receiver
         .await
-        .map_err(|_| ObjectStoreError::Unavailable("the listing thread stopped".to_owned()))?
+        .map_err(|_| ObjectStoreError::Unavailable(format!("the thread for {task} stopped")))?
 }
 
 /// Whether `name` is a scratch name, `.{name}.{etag}`, as a put makes one.

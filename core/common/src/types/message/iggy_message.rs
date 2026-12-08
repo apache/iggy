@@ -34,11 +34,11 @@ use std::str::FromStr;
 ///
 /// This constant defines the upper limit for the size of an `IggyMessage` payload.
 /// Attempting to create a message with a payload larger than this value will result
-/// in an `IggyError::InvalidMessagePayloadLength` error.
+/// in an `IggyError::TooBigMessagePayload` error.
 ///
 /// # Constraints
 ///
-/// * Minimum payload size: 1 byte (empty payloads are not allowed)
+/// * Minimum payload size: 0 bytes (an empty payload is valid)
 /// * Maximum payload size: 64 MB
 ///
 pub const MAX_PAYLOAD_SIZE: u32 = 64 * 1000 * 1000;
@@ -166,10 +166,6 @@ impl IggyMessage {
         payload: Bytes,
         user_headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
     ) -> Result<Self, IggyError> {
-        if payload.is_empty() {
-            return Err(IggyError::InvalidMessagePayloadLength);
-        }
-
         if payload.len() > MAX_PAYLOAD_SIZE as usize {
             return Err(IggyError::TooBigMessagePayload);
         }
@@ -379,7 +375,7 @@ impl IggyMessage {
         let payload_end = position + header.payload_length as usize;
 
         if payload_end > bytes.len() {
-            return Err(IggyError::InvalidMessagePayloadLength);
+            return Err(IggyError::CannotReadMessagePayload);
         }
 
         let payload = bytes.slice(position..payload_end);
@@ -732,8 +728,87 @@ mod tests {
 
     #[test]
     fn test_empty_payload() {
-        let message = IggyMessage::builder().payload(Bytes::new()).build();
-        assert_eq!(message, Err(IggyError::InvalidMessagePayloadLength));
+        let message = IggyMessage::builder()
+            .payload(Bytes::new())
+            .build()
+            .expect("an empty payload is valid");
+        assert!(message.payload.is_empty());
+        assert_eq!(message.header.payload_length, 0);
+        assert!(message.user_headers.is_none());
+    }
+
+    #[test]
+    fn given_empty_string_when_converted_should_create_message_with_empty_payload() {
+        let from_str = IggyMessage::from_str("").expect("an empty payload is valid");
+        let from_string = IggyMessage::from(String::new());
+        let from_bytes = IggyMessage::from(Vec::<u8>::new());
+        let from_slice = IggyMessage::from(&b""[..]);
+
+        for message in [from_str, from_string, from_bytes, from_slice] {
+            assert!(message.payload.is_empty());
+            assert_eq!(message.header.payload_length, 0);
+        }
+    }
+
+    #[test]
+    fn given_empty_payload_when_encoded_and_decoded_should_keep_id_and_user_headers() {
+        let user_headers = BTreeMap::from([(
+            HeaderKey::try_from("signal").unwrap(),
+            HeaderValue::try_from("end-of-stream").unwrap(),
+        )]);
+
+        for user_headers in [None, Some(user_headers)] {
+            let original = IggyMessage::builder()
+                .id(7)
+                .payload(Bytes::new())
+                .maybe_user_headers(user_headers.clone())
+                .build()
+                .expect("an empty payload is valid");
+
+            let bytes = original.to_bytes();
+            assert_eq!(
+                bytes.len(),
+                IGGY_MESSAGE_HEADER_SIZE + original.header.user_headers_length as usize
+            );
+            let decoded = IggyMessage::from_bytes(bytes).expect("the record decodes");
+
+            assert_eq!(decoded.header.id, 7);
+            assert_eq!(decoded.header.payload_length, 0);
+            assert!(decoded.payload.is_empty());
+            assert_eq!(decoded.user_headers_map().unwrap(), user_headers);
+        }
+    }
+
+    #[test]
+    fn given_empty_payload_when_serialized_to_json_should_round_trip() {
+        let original = IggyMessage::builder()
+            .id(9)
+            .payload(Bytes::new())
+            .build()
+            .expect("an empty payload is valid");
+
+        let json = serde_json::to_value(&original).expect("JSON serialization should not fail");
+        assert_eq!(json["payload"], "");
+        let deserialized: IggyMessage =
+            serde_json::from_value(json).expect("JSON deserialization should not fail");
+
+        assert_eq!(deserialized.header.id, 9);
+        assert!(deserialized.payload.is_empty());
+    }
+
+    #[test]
+    fn given_record_shorter_than_its_payload_length_when_decoded_should_fail_to_read_payload() {
+        let message = IggyMessage::builder()
+            .payload(Bytes::from_static(b"payload"))
+            .build()
+            .unwrap();
+        let bytes = message.to_bytes();
+        let truncated = bytes.slice(..bytes.len() - 1);
+
+        assert_eq!(
+            IggyMessage::from_bytes(truncated),
+            Err(IggyError::CannotReadMessagePayload)
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::namespace::PrimaryLookup;
 use crate::reply_frame::current_metadata_commit;
 use crate::shell::{ShellBus, ShellShard};
 use consensus::MetadataHandle;
@@ -62,7 +63,7 @@ where
             .and_then(Result::ok)
             .ok_or(IggyError::TransientNotAccepted)?;
     };
-    let nonce = shard.next_forward_nonce(consensus.replica());
+    let nonce = shard.next_forward_nonce(consensus.node_id());
     let query = SegmentDeleteHeader {
         checksum: 0,
         checksum_body: 0,
@@ -71,7 +72,7 @@ where
         view: consensus.view(),
         release: 0,
         command: Command::SegmentDelete,
-        replica: consensus.replica(),
+        replica: consensus.node_id(),
         reserved_frame: [0; 66],
         nonce,
         namespace: namespace.inner(),
@@ -84,7 +85,7 @@ where
     };
     let result = shard::bus_timeout(&shard.bus, SEGMENT_DELETE_TIMEOUT, async {
         let Some(PartitionReadReply::Primary { primary, .. }) =
-            crate::namespace::partition_primary(shard, namespace).await
+            crate::namespace::partition_primary(shard, namespace, PrimaryLookup::Hold).await
         else {
             return Err(IggyError::TransientNotAccepted);
         };
@@ -129,7 +130,7 @@ pub(super) async fn answer<B, MJ, S, SB>(
         return;
     };
     let mut reply = query;
-    reply.replica = consensus.replica();
+    reply.replica = consensus.node_id();
     match shard::bus_timeout(
         &shard.bus,
         SEGMENT_DELETE_TIMEOUT,

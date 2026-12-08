@@ -178,6 +178,36 @@ mod tests {
     }
 
     #[test]
+    fn given_a_watermark_at_or_below_the_session_when_decoding_should_split_at_the_session() {
+        let identity = SessionIdentity {
+            client_id: 1,
+            session: 2,
+            metadata_watermark: 3,
+        };
+        for (metadata_watermark, valid) in [(2, true), (1, false)] {
+            let request = RetireSessionsRequest {
+                identities: vec![SessionIdentity {
+                    metadata_watermark,
+                    ..identity
+                }],
+                paid_through: 0,
+                retired_through: 0,
+            };
+            let decoded = RetireSessionsRequest::decode_from(&request.to_bytes());
+            if valid {
+                assert_eq!(decoded, Ok(request));
+            } else {
+                assert_eq!(
+                    decoded,
+                    Err(WireError::Validation(
+                        "invalid session retirement identity".into()
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn given_a_debt_payment_when_decoding_should_carry_paid_through_even_without_identities() {
         let identity = SessionIdentity {
             client_id: 1,

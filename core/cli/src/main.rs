@@ -30,6 +30,7 @@ use crate::credentials::IggyCredentials;
 use crate::error::{CmdToolError, IggyCmdError};
 use crate::logging::Logging;
 use args::context::ContextAction;
+use args::geo::GeoAction;
 use args::message::MessageAction;
 use args::metadata::MetadataAction;
 use args::partition::PartitionAction;
@@ -40,7 +41,7 @@ use clap::Parser;
 use iggy::client_provider::{self, ClientProviderConfig};
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{
-    Aes256GcmEncryptor, ClientError, EncryptorKind, MetadataChangesQuery,
+    Aes256GcmEncryptor, ClientError, ClusterNodeEndpoint, EncryptorKind, MetadataChangesQuery,
     PersonalAccessTokenExpiry, StreamUpdateOptions, TopicUpdateOptions, TransportProtocol,
 };
 use iggy_cli::commands::binary_context::common::{ContextManager, validate_transport};
@@ -56,7 +57,13 @@ use iggy_cli::commands::cli_command::DIAGNOSTIC_TARGET;
 use iggy_cli::commands::cli_command::{CliCommand, PRINT_TARGET};
 use iggy_cli::commands::{
     binary_client::{get_client::GetClientCmd, get_clients::GetClientsCmd},
-    binary_cluster::get_cluster_metadata::GetClusterMetadataCmd,
+    binary_cluster::{
+        admit_cluster_node::{AdmissionRetry, AdmitClusterNodeCmd, JOIN_SECRET_ENV},
+        cancel_cluster_admission::CancelClusterAdmissionCmd,
+        get_cluster_members::GetClusterMembersCmd,
+        get_cluster_metadata::GetClusterMetadataCmd,
+        get_cluster_operation::GetClusterOperationCmd,
+    },
     binary_consumer_groups::{
         create_consumer_group::CreateConsumerGroupCmd,
         delete_consumer_group::DeleteConsumerGroupCmd, get_consumer_group::GetConsumerGroupCmd,
@@ -66,6 +73,7 @@ use iggy_cli::commands::{
         get_consumer_offset::GetConsumerOffsetCmd, set_consumer_offset::SetConsumerOffsetCmd,
     },
     binary_context::get_contexts::GetContextsCmd,
+    binary_geo::retire_origin::RetireGeoOriginCmd,
     binary_message::{poll_messages::PollMessagesCmd, send_messages::SendMessagesCmd},
     binary_partitions::{
         create_partitions::CreatePartitionsCmd, delete_partitions::DeletePartitionsCmd,
@@ -95,6 +103,7 @@ use iggy_cli::commands::{
         update_user::{UpdateUserCmd, UpdateUserType},
     },
 };
+use std::env;
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -283,6 +292,46 @@ fn get_command(
             ClusterAction::Metadata(args) => {
                 Box::new(GetClusterMetadataCmd::new(args.list_mode.into()))
             }
+            ClusterAction::Members(args) => Box::new(GetClusterMembersCmd::new(
+                args.list_mode.into(),
+                args.page.into(),
+            )),
+            ClusterAction::Operation(args) => Box::new(GetClusterOperationCmd::new(
+                args.operation_id,
+                args.request_id,
+                args.page.into(),
+            )),
+            ClusterAction::Admit(args) => Box::new(AdmitClusterNodeCmd::new(
+                ClusterNodeEndpoint {
+                    name: args.name.clone(),
+                    ip: args.ip.to_string(),
+                    tcp: args.tcp_port,
+                    quic: args.quic_port,
+                    http: args.http_port,
+                    websocket: args.websocket_port,
+                    replica: args.replica_port,
+                },
+                args.slot,
+                args.rack.clone(),
+                args.ttl,
+                args.request_id
+                    .zip(args.secret.clone())
+                    .zip(args.expires_at)
+                    .map(|((request_id, secret), expires_at)| AdmissionRetry {
+                        request_id,
+                        secret,
+                        expires_at,
+                    }),
+                cli_options.quiet,
+            )),
+            ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
+                args.operation_id,
+                args.request_id,
+                cli_options.quiet,
+            )),
+        },
+        Command::Geo(command) => match command {
+            GeoAction::Retire(args) => Box::new(RetireGeoOriginCmd::new(args.origin.clone())),
         },
         Command::ConsumerGroup(command) => match command {
             ConsumerGroupAction::Create(create_args) => Box::new(CreateConsumerGroupCmd::new(
@@ -323,10 +372,7 @@ fn get_command(
                 poll_args.partition_id,
                 poll_args.message_count,
                 poll_args.auto_commit,
-                poll_args.offset,
-                poll_args.first,
-                poll_args.last,
-                poll_args.next,
+                poll_args.polling_strategy(),
                 poll_args.consumer.clone(),
                 poll_args.show_headers,
                 poll_args.output_file.clone(),
@@ -420,7 +466,7 @@ async fn run() -> Result<(), IggyCmdError> {
         tracing::warn!(target: DIAGNOSTIC_TARGET, "keyring backend unavailable: {e}");
     }
 
-    let command = args.command.clone().unwrap();
+    let mut command = args.command.clone().unwrap();
 
     let mut context_manager = ContextManager::default();
     let active_context = context_manager.get_active_context().await?;
@@ -437,6 +483,17 @@ async fn run() -> Result<(), IggyCmdError> {
         {
             return Err(anyhow::anyhow!("--consumer-group is not supported over HTTP").into());
         }
+    }
+    if let Command::Cluster(ClusterAction::Operation(operation_args)) = &command {
+        operation_args.validate()?;
+    }
+    if let Command::Cluster(ClusterAction::Admit(admit)) = &mut command
+        && admit.request_id.is_some()
+        && admit.secret.is_none()
+    {
+        let value = env::var(JOIN_SECRET_ENV)
+            .map_err(|_| anyhow::anyhow!("a retry requires --secret or {JOIN_SECRET_ENV}"))?;
+        admit.secret = Some(value.parse().map_err(anyhow::Error::from)?);
     }
     let server_address = iggy_args
         .get_server_address()
@@ -489,8 +546,9 @@ async fn run() -> Result<(), IggyCmdError> {
     }
     command.execute_with_iggy_client(&client).await?;
 
+    let deleted_token = command.deleted_token();
     tokio::select! {
-        logout = credentials.logout_user() => logout?,
+        logout = credentials.logout_user(deleted_token.as_deref()) => logout?,
         _ = tokio::signal::ctrl_c() => std::process::exit(130),
     }
 

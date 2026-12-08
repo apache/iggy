@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import type { ClientProvider, SendCommandOptions } from '../client/client.type.js';
+import type { ClientProvider, ConnectionInfo, SendCommandOptions } from '../client/client.type.js';
 
 import { COMMAND_CODE } from './command.code.js';
 import { responseError } from './error.utils.js';
@@ -75,6 +75,7 @@ import { snapshot } from './system/snapshot.command.js';
 import { ping } from './system/ping.command.js';
 
 import { getClusterMetadata } from './cluster/get-cluster-metadata.command.js';
+import { retireGeoOrigin } from './cluster/retire-geo-origin.command.js';
 
 import { getTokens } from './token/get-tokens.command.js';
 import { createToken } from './token/create-token.command.js';
@@ -207,7 +208,8 @@ const systemAPI = (c: ClientProvider) => ({
 type SystemAPI = ReturnType<typeof systemAPI>;
 
 const clusterAPI = (c: ClientProvider) => ({
-  getClusterMetadata: getClusterMetadata(c)
+  getClusterMetadata: getClusterMetadata(c),
+  retireGeoOrigin: retireGeoOrigin(c)
 });
 
 type ClusterAPI = ReturnType<typeof clusterAPI>;
@@ -266,6 +268,46 @@ export abstract class CommandAPI extends AbstractAPI {
     if (!client.abandonOperation)
       throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client does not support operation recovery');
     client.abandonOperation(operationId);
+  }
+
+  /**
+   * Dials now, unless the client is signed in. Calls dial and sign in on
+   * demand, so this is needed only to fail early, or to dial again after
+   * `disconnect`. It does not sign in.
+   */
+  async connect(options?: SendCommandOptions): Promise<void> {
+    const client = await this.clientProvider();
+    if (!client.connect)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client cannot connect on demand');
+    await client.connect(options);
+  }
+
+  /**
+   * Closes every connection and ends the session, and keeps the client, as
+   * `disconnect` of the Rust SDK. Each earlier call and sign-in ends. The next
+   * call signs in again with the credentials of the last sign-in, unless the
+   * disconnect ended that one. A write whose outcome is unknown can no longer
+   * be resolved, and its lane is free. A committing read whose outcome is
+   * unknown blocks its partition until `abandonOperation`. `destroy` ends the
+   * client instead.
+   */
+  async disconnect(): Promise<void> {
+    const client = await this.clientProvider();
+    if (!client.disconnect)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client cannot disconnect');
+    client.disconnect();
+  }
+
+  /**
+   * The transport and the address of the node that the client talks to, as
+   * `get_connection_info` of the Rust SDK: the metadata primary once the
+   * client knows it, else the configured endpoint.
+   */
+  async getConnectionInfo(): Promise<ConnectionInfo> {
+    const client = await this.clientProvider();
+    if (!client.connectionInfo)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client does not report its connection');
+    return client.connectionInfo();
   }
 
   /**
