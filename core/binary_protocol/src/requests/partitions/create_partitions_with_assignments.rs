@@ -167,6 +167,33 @@ mod tests {
     }
 
     #[test]
+    fn given_member_lists_when_round_tripping_should_consume_every_byte() {
+        let assignment = |partition_id, members: Vec<u8>| CreatedPartitionAssignment {
+            initial_view: 9,
+            partition_id,
+            consensus_group_id: 11,
+            members,
+        };
+        let request = CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(2),
+                partitions_count: 2,
+            },
+            partitions: vec![assignment(3, vec![1, 2, 3]), assignment(4, vec![2, 3, 4])],
+        };
+        let bytes = request.to_bytes();
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode(&bytes),
+            Ok((request.clone(), bytes.len()))
+        );
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode_from(&bytes),
+            Ok(request)
+        );
+    }
+
+    #[test]
     fn given_malformed_assignments_when_decoding_should_reject() {
         let mut request = CreatePartitionsWithAssignmentsRequest {
             request: CreatePartitionsRequest {
@@ -200,6 +227,15 @@ mod tests {
                 .to_le_bytes(),
         );
         assert!(CreatePartitionsWithAssignmentsRequest::decode_from(&embedded_trailing).is_err());
+        assert_eq!(
+            CreatePartitionsWithAssignmentsRequest::decode_from(&bytes[..request_end]),
+            Err(WireError::UnexpectedEof {
+                offset: request_end,
+                need: 4,
+                have: 0
+            }),
+            "a body cut after the request lacks the assignment count"
+        );
         assert!(matches!(
             CreatePartitionsWithAssignmentsRequest::decode_from(&u32::MAX.to_le_bytes()),
             Err(WireError::UnexpectedEof { .. })

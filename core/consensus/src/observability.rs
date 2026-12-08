@@ -1058,3 +1058,463 @@ mod roll_segment_tests {
         assert_eq!(operation_as_str(Operation::RollSegment), "roll_segment");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AckLogEvent, CommitLogEvent, ControlActionKind, ControlActionLogEvent, IgnoreReason,
+        NamespaceLogContext, PartitionDiagEvent, PlaneKind, PrepareLogEvent, ReplicaLogContext,
+        ReplicaRole, RequestLogEvent, SimEventKind, ViewChangeLogEvent, ViewChangeReason,
+        emit_namespace_progress_event, emit_partition_diag, emit_replica_event, emit_sim_event,
+        namespace_component, status_as_str,
+    };
+    use crate::Status;
+    use iggy_binary_protocol::Operation;
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
+    use tracing::Level;
+
+    const SIM_TARGET: &str = "iggy.sim";
+    const DIAG_TARGET: &str = "iggy.partitions.diag";
+
+    const REPLICA: ReplicaLogContext = ReplicaLogContext {
+        plane: PlaneKind::Partitions,
+        cluster_id: 1 << 64,
+        replica_id: 2,
+        namespace: NamespaceLogContext {
+            raw: 9_001,
+            stream_id: Some(3),
+            topic_id: Some(4),
+            partition_id: Some(5),
+        },
+        view: 11,
+        log_view: 10,
+        commit: 99,
+        status: Status::ViewChange,
+        role: ReplicaRole::Backup,
+        untrusted_log: true,
+    };
+
+    const REPLICA_FIELDS: [(&str, &str); 13] = [
+        ("plane", "partitions"),
+        ("cluster_id", "18446744073709551616"),
+        ("replica_id", "2"),
+        ("namespace_raw", "9001"),
+        ("stream_id", "3"),
+        ("topic_id", "4"),
+        ("partition_id", "5"),
+        ("view", "11"),
+        ("log_view", "10"),
+        ("commit", "99"),
+        ("status", "view_change"),
+        ("role", "backup"),
+        ("untrusted_log", "true"),
+    ];
+
+    /// The event `REPLICA` logs with `own_fields` added, its fields sorted
+    /// as the capture sorts them.
+    fn replica_event(
+        target: &'static str,
+        level: Level,
+        own_fields: &[(&'static str, &str)],
+    ) -> LoggedEvent {
+        let mut fields: Vec<_> = REPLICA_FIELDS
+            .iter()
+            .chain(own_fields)
+            .map(|&(name, value)| (name, value.to_owned()))
+            .collect();
+        fields.sort_unstable();
+        LoggedEvent {
+            target,
+            level,
+            fields,
+        }
+    }
+
+    #[test]
+    fn given_a_plane_when_named_should_return_its_log_label() {
+        for (plane, label) in [
+            (PlaneKind::Metadata, "metadata"),
+            (PlaneKind::Partitions, "partitions"),
+        ] {
+            assert_eq!(plane.as_str(), label, "{plane:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_replica_role_when_named_should_return_its_log_label() {
+        for (role, label) in [
+            (ReplicaRole::Primary, "primary"),
+            (ReplicaRole::Backup, "backup"),
+        ] {
+            assert_eq!(role.as_str(), label, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_view_change_reason_when_named_should_return_its_log_label() {
+        for (reason, label) in [
+            (
+                ViewChangeReason::NormalHeartbeatTimeout,
+                "normal_heartbeat_timeout",
+            ),
+            (ViewChangeReason::PrimaryTransfer, "primary_transfer"),
+            (ViewChangeReason::PrimaryProbedView, "primary_probed_view"),
+            (
+                ViewChangeReason::ViewProbeUnanswered,
+                "view_probe_unanswered",
+            ),
+            (
+                ViewChangeReason::ViewChangeStatusTimeout,
+                "view_change_status_timeout",
+            ),
+            (
+                ViewChangeReason::ReceivedStartViewChange,
+                "received_start_view_change",
+            ),
+            (
+                ViewChangeReason::ReceivedDoViewChange,
+                "received_do_view_change",
+            ),
+        ] {
+            assert_eq!(reason.as_str(), label, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn given_an_ignore_reason_when_named_should_return_its_log_label() {
+        for (reason, label) in [
+            (IgnoreReason::NotPrimary, "not_primary"),
+            (IgnoreReason::NotNormal, "not_normal"),
+            (IgnoreReason::StateTransfer, "state_transfer"),
+            (IgnoreReason::NewerView, "newer_view"),
+            (IgnoreReason::OlderView, "older_view"),
+            (IgnoreReason::OldPrepare, "old_prepare"),
+            (IgnoreReason::UnknownPrepare, "unknown_prepare"),
+            (IgnoreReason::DuplicateAck, "duplicate_ack"),
+            (IgnoreReason::ChecksumMismatch, "checksum_mismatch"),
+            (IgnoreReason::InvalidOperation, "invalid_operation"),
+            (IgnoreReason::ApplyFailed, "apply_failed"),
+            (IgnoreReason::PersistFailed, "persist_failed"),
+        ] {
+            assert_eq!(reason.as_str(), label, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_control_action_kind_when_named_should_return_its_log_label() {
+        for (action, label) in [
+            (
+                ControlActionKind::SendRequestStartView,
+                "send_request_start_view",
+            ),
+            (
+                ControlActionKind::SendStartViewChange,
+                "send_start_view_change",
+            ),
+            (ControlActionKind::SendDoViewChange, "send_do_view_change"),
+            (ControlActionKind::SendStartView, "send_start_view"),
+            (ControlActionKind::SendPrepareOk, "send_prepare_ok"),
+            (ControlActionKind::SendPrepare, "send_prepare"),
+            (ControlActionKind::RetryLocalWrite, "retry_local_write"),
+            (ControlActionKind::RebuildPipeline, "rebuild_pipeline"),
+            (ControlActionKind::CommitJournal, "commit_journal"),
+            (ControlActionKind::SendCommit, "send_commit"),
+            (ControlActionKind::SendCommitReply, "send_commit_reply"),
+            (
+                ControlActionKind::SendRecoveryChallenge,
+                "send_recovery_challenge",
+            ),
+        ] {
+            assert_eq!(action.as_str(), label, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_sim_event_kind_when_named_should_return_its_log_label() {
+        for (kind, label) in [
+            (SimEventKind::ClientRequestReceived, "ClientRequestReceived"),
+            (SimEventKind::PrepareQueued, "PrepareQueued"),
+            (SimEventKind::PrepareAcked, "PrepareAcked"),
+            (SimEventKind::OperationCommitted, "OperationCommitted"),
+            (SimEventKind::ClientReplyEmitted, "ClientReplyEmitted"),
+            (SimEventKind::ViewChangeStarted, "ViewChangeStarted"),
+            (SimEventKind::PrimaryElected, "PrimaryElected"),
+            (SimEventKind::ReplicaStateChanged, "ReplicaStateChanged"),
+            (
+                SimEventKind::NamespaceProgressUpdated,
+                "NamespaceProgressUpdated",
+            ),
+            (
+                SimEventKind::ControlMessageScheduled,
+                "ControlMessageScheduled",
+            ),
+        ] {
+            assert_eq!(kind.as_str(), label, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_status_when_named_should_return_its_log_label() {
+        for (status, label) in [
+            (Status::Normal, "normal"),
+            (Status::ViewChange, "view_change"),
+            (Status::Recovering, "recovering"),
+        ] {
+            assert_eq!(status_as_str(status), label, "{status:?}");
+        }
+    }
+
+    /// The metadata plane has no stream, topic or partition, and its log
+    /// lines show 0 for each.
+    #[test]
+    fn given_a_namespace_component_when_logged_should_show_its_value_or_zero_when_absent() {
+        assert_eq!(namespace_component(Some(7)), 7);
+        assert_eq!(namespace_component(None), 0);
+    }
+
+    #[test]
+    fn given_each_level_when_emitting_a_partition_diag_should_log_every_field_once_at_that_level() {
+        let diag = PartitionDiagEvent::new(REPLICA, "prepare dropped")
+            .with_operation(Operation::SendMessages)
+            .with_client(31)
+            .with_request(41)
+            .with_op(120)
+            .with_sequence(118)
+            .with_prepare_checksum(u128::MAX)
+            .with_reason("gap")
+            .with_error("disk full");
+        for level in [
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ] {
+            assert_eq!(
+                logged_events(|| emit_partition_diag(level, &diag)),
+                [replica_event(
+                    DIAG_TARGET,
+                    level,
+                    &[
+                        ("operation", "send_messages"),
+                        ("client", "31"),
+                        ("request", "41"),
+                        ("op", "120"),
+                        ("sequence", "118"),
+                        (
+                            "prepare_checksum",
+                            "340282366920938463463374607431768211455"
+                        ),
+                        ("reason", "gap"),
+                        ("error", "disk full"),
+                        ("message", "prepare dropped"),
+                    ],
+                )],
+                "{level}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_replica_event_when_emitted_should_log_the_replica_at_info() {
+        assert_eq!(
+            logged_events(|| emit_replica_event(SimEventKind::PrimaryElected, &REPLICA)),
+            [replica_event(
+                SIM_TARGET,
+                Level::INFO,
+                &[("sim_event", "PrimaryElected")],
+            )]
+        );
+    }
+
+    #[test]
+    fn given_namespace_progress_when_emitted_should_log_op_and_pipeline_depth_at_debug() {
+        assert_eq!(
+            logged_events(|| emit_namespace_progress_event(
+                SimEventKind::NamespaceProgressUpdated,
+                &REPLICA,
+                120,
+                3,
+            )),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "NamespaceProgressUpdated"),
+                    ("op", "120"),
+                    ("pipeline_depth", "3"),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn given_a_client_request_when_emitted_should_log_client_request_and_operation_at_debug() {
+        let request = RequestLogEvent {
+            replica: REPLICA,
+            client_id: 31,
+            request_id: 41,
+            operation: Operation::SendMessages,
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::ClientRequestReceived, &request)),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "ClientRequestReceived"),
+                    ("client_id", "31"),
+                    ("request_id", "41"),
+                    ("operation", "send_messages"),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn given_a_prepare_when_emitted_should_log_checksums_and_pipeline_depth_at_debug() {
+        let prepare = PrepareLogEvent {
+            replica: REPLICA,
+            op: 120,
+            parent_checksum: 17,
+            prepare_checksum: u128::MAX,
+            client_id: 31,
+            request_id: 41,
+            operation: Operation::SendMessages,
+            pipeline_depth: 3,
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::PrepareQueued, &prepare)),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "PrepareQueued"),
+                    ("op", "120"),
+                    ("parent_checksum", "17"),
+                    (
+                        "prepare_checksum",
+                        "340282366920938463463374607431768211455"
+                    ),
+                    ("client_id", "31"),
+                    ("request_id", "41"),
+                    ("operation", "send_messages"),
+                    ("pipeline_depth", "3"),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn given_an_ack_when_emitted_should_log_its_quorum_progress_at_debug() {
+        let ack = AckLogEvent {
+            replica: REPLICA,
+            op: 120,
+            prepare_checksum: u128::MAX,
+            ack_from_replica: 1,
+            ack_count: 3,
+            quorum: 2,
+            quorum_reached: true,
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::PrepareAcked, &ack)),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "PrepareAcked"),
+                    ("op", "120"),
+                    (
+                        "prepare_checksum",
+                        "340282366920938463463374607431768211455"
+                    ),
+                    ("ack_from_replica", "1"),
+                    ("ack_count", "3"),
+                    ("quorum", "2"),
+                    ("quorum_reached", "true"),
+                ],
+            )]
+        );
+    }
+
+    /// The upgrade guide in `docs/server/upgrading.mdx` has operators follow
+    /// partition commits through this event under `iggy.sim=debug`.
+    #[test]
+    fn given_a_commit_when_emitted_should_log_op_and_request_at_debug() {
+        let commit = CommitLogEvent {
+            replica: REPLICA,
+            op: 120,
+            client_id: 31,
+            request_id: 41,
+            operation: Operation::SendMessages,
+            pipeline_depth: 3,
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::OperationCommitted, &commit)),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "OperationCommitted"),
+                    ("op", "120"),
+                    ("client_id", "31"),
+                    ("request_id", "41"),
+                    ("operation", "send_messages"),
+                    ("pipeline_depth", "3"),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn given_a_view_change_when_emitted_should_log_old_and_new_view_at_info() {
+        let view_change = ViewChangeLogEvent {
+            replica: REPLICA,
+            old_view: 13,
+            new_view: 14,
+            reason: ViewChangeReason::PrimaryTransfer,
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::ViewChangeStarted, &view_change)),
+            [replica_event(
+                SIM_TARGET,
+                Level::INFO,
+                &[
+                    ("sim_event", "ViewChangeStarted"),
+                    ("old_view", "13"),
+                    ("new_view", "14"),
+                    ("reason", "primary_transfer"),
+                ],
+            )]
+        );
+    }
+
+    /// The action's own commit and untrusted flag get prefixed names, so they
+    /// do not clash with the replica's `commit` and `untrusted_log`.
+    #[test]
+    fn given_a_control_action_when_emitted_should_log_it_beside_the_replica_state_at_debug() {
+        let action = ControlActionLogEvent {
+            replica: REPLICA,
+            action: ControlActionKind::SendDoViewChange,
+            target_replica: Some(1),
+            op: Some(120),
+            commit: Some(98),
+            untrusted_log: Some(false),
+        };
+        assert_eq!(
+            logged_events(|| emit_sim_event(SimEventKind::ControlMessageScheduled, &action)),
+            [replica_event(
+                SIM_TARGET,
+                Level::DEBUG,
+                &[
+                    ("sim_event", "ControlMessageScheduled"),
+                    ("action", "send_do_view_change"),
+                    ("target_replica", "1"),
+                    ("op", "120"),
+                    ("action_commit", "98"),
+                    ("action_untrusted_log", "false"),
+                ],
+            )]
+        );
+    }
+}

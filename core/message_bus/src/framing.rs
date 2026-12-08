@@ -231,14 +231,14 @@ mod tests {
         assert!(matches!(res, Err(IggyError::InvalidCommand)));
     }
 
-    /// Two small frames from one write come out whole on an unbuffered
-    /// stream. Each lands in a buffer whose block is a whole alignment
-    /// unit, bigger than the frame, and the read still stops at the size
-    /// from the header.
+    /// Frames from one write come out whole on an unbuffered stream. Each
+    /// lands in the one alignment unit the header was read into, up to a
+    /// frame that fills it, and the read still stops at the size from the
+    /// header.
     #[compio::test]
     #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
-    async fn read_splits_back_to_back_frames_smaller_than_their_block() {
-        const FRAME_LENS: [usize; 2] = [624, 1000];
+    async fn read_splits_back_to_back_frames_that_fit_their_block() {
+        const FRAME_LENS: [usize; 3] = [624, 1000, MESSAGE_ALIGN];
         let frames: Vec<_> = FRAME_LENS
             .into_iter()
             .zip(1u8..)

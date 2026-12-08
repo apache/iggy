@@ -558,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn given_the_least_byte_limit_when_peeking_should_return_its_reply_limit() {
+        let request = FetchMessagesRequest {
+            max_bytes: MIN_BYTES,
+            ..request(vec![target(1)])
+        };
+        // The 4-byte count and one 56-byte table row, then the 344 record bytes.
+        assert_eq!(
+            FetchMessagesRequest::peek_reply_limit(&request.to_bytes()),
+            Some(4 + 56 + 344)
+        );
+    }
+
+    #[test]
     fn peek_refuses_the_reply_limits_that_validate_refuses() {
         for request in [
             request(vec![target(1)]),

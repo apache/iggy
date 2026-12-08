@@ -394,6 +394,33 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn given_the_largest_timestamp_delta_when_encoding_should_keep_it() {
+        let stream_id = numeric_id(1);
+        let topic_id = numeric_id(1);
+        let partitioning = WirePartitioning::Balanced;
+        let messages = [
+            RawMessage {
+                id: 1,
+                origin_timestamp: 5,
+                headers: None,
+                payload: b"a",
+            },
+            RawMessage {
+                id: 2,
+                origin_timestamp: 5 + u64::from(u32::MAX),
+                headers: None,
+                payload: b"b",
+            },
+        ];
+
+        let buf = encode(&stream_id, &topic_id, &partitioning, &messages);
+        let metadata_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let batch = decode_batch_slice(&buf[4 + metadata_len..]).unwrap();
+        let views: Vec<_> = batch.iter().collect();
+        assert_eq!(views[1].header.timestamp_delta, u32::MAX);
+    }
+
     // -- SendMessagesHeader --
 
     #[test]

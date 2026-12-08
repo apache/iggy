@@ -86,13 +86,26 @@ pub struct PrepareHeaderSearch {
 /// # Errors
 /// Returns an error if the WAL cannot be opened or read.
 pub fn find_prepare_header(path: &Path, op: u64) -> io::Result<PrepareHeaderSearch> {
-    let mut result = PrepareHeaderSearch::default();
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PrepareHeaderSearch::default());
+        }
         Err(error) => return Err(error),
     };
     let file_len = file.metadata()?.len();
+    scan_prepare_headers(file, file_len, op)
+}
+
+/// The scan of [`find_prepare_header`] over a WAL that was `file_len` bytes
+/// long when it was opened. Generic over the reader, so a WAL that shrinks or
+/// fails between two reads can be modeled without a real disk fault.
+fn scan_prepare_headers(
+    mut file: impl Read,
+    file_len: u64,
+    op: u64,
+) -> io::Result<PrepareHeaderSearch> {
+    let mut result = PrepareHeaderSearch::default();
     let mut position = 0;
     let mut scratch = Owned::<16>::zeroed(HEADER_SIZE);
     let mut bytes = [0u8; HEADER_SIZE];
@@ -1382,6 +1395,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
+    mod contract;
+
     /// An entry as the primary's `project` produces it: body checksum sealed.
     fn make_prepare(op: u64, body_size: usize) -> Message<PrepareHeader> {
         make_entry(op, body_size, |body| u128::from(XxHash3_64::oneshot(body)))
@@ -1528,6 +1543,16 @@ mod tests {
         }
     }
 
+    /// Boot reads an empty result as a fresh node, so a WAL it cannot open
+    /// must fail instead.
+    #[test]
+    fn given_a_wal_that_cannot_be_opened_when_finding_an_op_should_return_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        assert!(find_prepare_header(&file.join("journal.wal"), 1).is_err());
+    }
+
     #[test]
     fn given_cancelled_temporary_open_when_retrying_should_finish_cleanup_before_reuse() {
         let runtime = server_common::executor::create_shard_executor().unwrap();
@@ -1561,15 +1586,21 @@ mod tests {
         let path = directory.path().join("journal.wal");
         let orphan = directory.path().join("journal.wal.tmp.7-11");
         let legacy = directory.path().join("journal.wal.tmp");
-        let unrelated = directory.path().join("journal.wal.tmp.backup");
+        // An owned name needs both a process id and a sequence number.
+        let unrelated = ["backup", "x-11", "7-y"]
+            .map(|suffix| directory.path().join(format!("journal.wal.tmp.{suffix}")));
         std::fs::write(&orphan, b"incomplete").unwrap();
         std::fs::write(&legacy, b"legacy incomplete").unwrap();
-        std::fs::write(&unrelated, b"keep").unwrap();
+        for file in &unrelated {
+            std::fs::write(file, b"keep").unwrap();
+        }
         let journal = PrepareJournal::open(&path, 0).await.unwrap();
         assert_eq!(journal.last_op(), None);
         assert!(!orphan.exists());
         assert!(!legacy.exists());
-        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        for file in &unrelated {
+            assert_eq!(std::fs::read(file).unwrap(), b"keep");
+        }
     }
 
     #[compio::test]
@@ -2327,6 +2358,36 @@ mod tests {
         let journal = PrepareJournal::open(&path, 0).await.unwrap();
         assert_eq!(journal.last_op(), Some(2));
         assert!(journal.header(3).is_none());
+    }
+
+    #[compio::test]
+    async fn given_damage_wider_than_one_probe_pass_when_probing_should_find_the_next_complete_entry()
+     {
+        const DAMAGE_BYTES: usize = 70 * 1024;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let mut bytes = make_prepare(1, 64).as_slice().to_vec();
+        let damage_start = bytes.len() as u64;
+        bytes.resize(bytes.len() + DAMAGE_BYTES, 0);
+        let next_start = bytes.len() as u64;
+        bytes.extend_from_slice(make_prepare(2, 64).as_slice());
+        std::fs::write(&path, &bytes).unwrap();
+        let storage = FileStorage::open(&path).await.unwrap();
+        let file_len = storage.file_len();
+
+        assert_eq!(
+            find_complete_entry(&storage, damage_start, file_len)
+                .await
+                .unwrap(),
+            Some(next_start)
+        );
+        // A header whose body runs past the end is not a complete entry.
+        assert_eq!(
+            find_complete_entry(&storage, damage_start, file_len - 1)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[compio::test]

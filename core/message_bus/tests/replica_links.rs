@@ -18,18 +18,21 @@
 //! Two nodes of four shards each on one runtime, every shard its own bus
 //! over the owner table of its node. The hops the server sends through a
 //! shard inbox (frame forwards, close reports, close requests) run in a
-//! spawned task here; fd delegation is a direct install on the owner bus.
+//! spawned task here. The fd of a link moves to its owner bus as a
+//! duplicate through [`ConnectionInstaller`], as the shard router does.
 
 mod common;
 
 use common::{header_only, loopback, set_replica_ctx};
+use compio::net::TcpStream;
 use iggy_binary_protocol::Command;
 use message_bus::config::MessageBusConfig;
 use message_bus::connector::start as start_connector;
+use message_bus::fd_transfer::{self, DupedFd};
 use message_bus::replica::listener::{self, MessageHandler, bind, run};
 use message_bus::{
     AcceptedReplicaFn, ConnectionInstaller, DialedReplicaFn, IggyMessageBus, LinkLayout,
-    MessageBus, ReplicaLinkId, ReplicaOwnerTable, installer,
+    MessageBus, ReplicaLinkId, ReplicaOwnerTable,
 };
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -114,6 +117,34 @@ async fn links_route_by_shard_range_and_reform_after_one_closes() {
         assert_eq!(stats.bundles_up, 1, "node {}", node.id);
     }
 
+    shut_down(&nodes).await;
+}
+
+/// Shard 0 tears a bundle down as soon as it hears that a link of the
+/// current epoch closed, without waiting for the claims to drain.
+#[compio::test]
+#[allow(clippy::future_not_send)]
+async fn given_bundle_up_when_shard_zero_hears_a_link_closed_should_tear_it_down_at_once() {
+    let nodes = [
+        start_node(0, SHARDS, LINKS).await,
+        start_node(1, SHARDS, LINKS).await,
+    ];
+    connect(&nodes).await;
+    wait_until("both bundles up", || all_up(&nodes)).await;
+    let node = &nodes[0];
+    let peer = peer_of(node);
+    let claim = node.table.claim(peer, 0).expect("link 0 installed");
+    // The stats count from the last take, so this take starts the count.
+    let _ = node.shards[0].take_replica_link_stats();
+
+    node.shards[0].replica_link_closed(ReplicaLinkId {
+        replica: peer,
+        link: 0,
+        epoch: claim.epoch,
+    });
+
+    assert!(!node.table.is_up(peer), "the bundle is down");
+    assert_eq!(node.shards[0].take_replica_link_stats().bundle_teardowns, 1);
     shut_down(&nodes).await;
 }
 
@@ -254,9 +285,8 @@ fn accept_fn(shards: &Shards, received: &Received) -> AcceptedReplicaFn {
             stream,
             move |stream, link, owner, slot, deadline| {
                 let ack_to = Rc::clone(&shards[0]);
-                installer::install_replica_inbound(
-                    &shards[usize::from(owner)],
-                    stream,
+                shards[usize::from(owner)].install_replica_inbound_fd(
+                    hand_over(&stream),
                     link,
                     deadline,
                     on_message(&received, owner),
@@ -276,14 +306,19 @@ fn dial_fn(node: &Node) -> DialedReplicaFn {
         };
         let ack_to = Rc::clone(&shards[0]);
         ack_to.mark_dial_pending(link.replica, link.link);
-        installer::install_replica_outbound(
-            &shards[usize::from(owner)],
+        shards[usize::from(owner)].install_replica_outbound_fd(
+            hand_over(&stream),
             link,
-            stream,
             on_message(&received, owner),
             Box::new(move || ack_to.replica_outbound_handshake_done(link)),
         );
     })
+}
+
+/// The server moves a replica socket to its owner shard as a duplicated fd,
+/// and the original closes when the caller drops it.
+fn hand_over(stream: &TcpStream) -> DupedFd {
+    fd_transfer::dup_fd(stream).expect("dup replica fd")
 }
 
 fn on_message(received: &Received, shard: u16) -> MessageHandler {

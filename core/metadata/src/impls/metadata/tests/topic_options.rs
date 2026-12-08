@@ -17,7 +17,7 @@
 
 use super::*;
 
-fn update_resource_request(client: u128, body: &[u8]) -> Message<RoutedRequestHeader> {
+pub(super) fn update_resource_request(client: u128, body: &[u8]) -> Message<RoutedRequestHeader> {
     let header_size = size_of::<RoutedRequestHeader>();
     let total = header_size + body.len();
     let mut message = Message::<RoutedRequestHeader>::new(total);
@@ -37,7 +37,7 @@ fn update_resource_request(client: u128, body: &[u8]) -> Message<RoutedRequestHe
     message
 }
 
-fn prepare_topic_with(
+pub(super) fn prepare_topic_with(
     options: &iggy_common::TopicCreateOptions,
 ) -> Result<PersistedCreateTopicRequest, IggyError> {
     prepare_topic_on(&metadata_plane(), options)
