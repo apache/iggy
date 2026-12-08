@@ -28,9 +28,8 @@ use thiserror::Error;
 
 /// Shard count, links per peer and the shard-0 skip flag of one node.
 ///
-/// Every node of a cluster must run the same link count: the replica
-/// handshake refuses a peer whose count differs. Shard counts may differ,
-/// because each node places links on its own shards.
+/// The handshake requires the same effective link count on both nodes. Nodes
+/// may have different shard counts if they derive or configure the same link count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkLayout {
     shards: u16,
