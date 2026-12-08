@@ -1,0 +1,212 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The reads of one linked shadow partition that wait at the origin at
+//! once.
+//!
+//! The first read of a chain starts at the shadow's next offset, and each
+//! read after it asks the origin to start where the read before it ends.
+//! The origin answers them in turn, so while one answer travels to the
+//! shadow the next read already waits at the end of it. The answers are
+//! taken in the order the reads went out, and each with the start the
+//! origin gave it, which the answer before it tells.
+
+use std::collections::VecDeque;
+
+use peer_link::{FetchStart, FetchedPartition};
+
+/// What came back for one read of the pipeline.
+#[derive(Debug)]
+pub enum Answer {
+    /// `waited` says that the read waited out its wait, rather than
+    /// returning with the messages of another partition.
+    Fetched {
+        fetched: FetchedPartition,
+        waited: bool,
+    },
+    /// The link could not read.
+    Failed,
+}
+
+/// The oldest answer, with the start the origin gave its read.
+#[derive(Debug)]
+pub struct Taken {
+    pub requested: u64,
+    /// The read continued a chain, so the origin chose its start. Its
+    /// answer is used only when it continues the shadow exactly there.
+    pub chained: bool,
+    pub answer: Answer,
+}
+
+#[derive(Debug)]
+struct Pipelined {
+    seq: u64,
+    from: u64,
+    after: bool,
+    answer: Option<Answer>,
+}
+
+#[derive(Debug)]
+pub struct ReadPipeline {
+    depth: usize,
+    reads: VecDeque<Pipelined>,
+    /// Where the origin started the read after the last answer taken, as
+    /// long as reads of the same chain are out.
+    last_end: Option<u64>,
+    /// No read joins until the pipeline is empty again.
+    draining: bool,
+    /// An answer came back since the pipeline was made or reset. Until
+    /// then one read goes out at a time: a shadow far behind would otherwise
+    /// pull several whole reads over the link before the catch-up from the
+    /// origin's bucket learns that it is behind.
+    grows: bool,
+}
+
+impl ReadPipeline {
+    /// A pipeline of at most `depth` reads. One read sends plain offset
+    /// reads, which the origin does not chain.
+    #[must_use]
+    pub fn new(depth: usize) -> Self {
+        let depth = depth.max(1);
+        Self {
+            depth,
+            reads: VecDeque::with_capacity(depth),
+            last_end: None,
+            draining: false,
+            grows: false,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+    }
+
+    /// Whether another read may go out now.
+    #[must_use]
+    pub fn wants_read(&self) -> bool {
+        !self.draining && self.reads.len() < self.depth && (self.grows || self.reads.is_empty())
+    }
+
+    /// The first read, from `from`, the shadow's next offset as the
+    /// partition's follow gives it. Only for an empty pipeline.
+    pub fn start(&mut self, seq: u64, from: u64) -> FetchStart {
+        debug_assert!(self.reads.is_empty(), "a chain starts in an empty pipeline");
+        self.last_end = None;
+        self.draining = false;
+        self.reads.push_back(Pipelined {
+            seq,
+            from,
+            after: false,
+            answer: None,
+        });
+        if self.depth == 1 {
+            FetchStart::Offset(from)
+        } else {
+            FetchStart::ChainFrom(from)
+        }
+    }
+
+    /// One more read behind the ones out. `None` while the pipeline is
+    /// empty or full, the first read needs the shadow's offset, and before
+    /// the first answer since the pipeline was made or reset.
+    pub fn extend(&mut self, seq: u64) -> Option<FetchStart> {
+        if !self.wants_read() {
+            return None;
+        }
+        // Any offset up to the end of the read before it would do, since
+        // the origin starts the read there. This one costs a duplicate at
+        // most when the origin has no read before it.
+        let from = self.reads.back()?.from;
+        self.reads.push_back(Pipelined {
+            seq,
+            from,
+            after: true,
+            answer: None,
+        });
+        Some(FetchStart::ChainAfter(from))
+    }
+
+    /// Keep what came back for the read `seq`. `false` for a read that
+    /// the pipeline dropped since. A failure stops the pipeline from
+    /// growing, since the chain behind it may be broken.
+    pub fn answer(&mut self, seq: u64, answer: Answer) -> bool {
+        let Some(read) = self.reads.iter_mut().find(|read| read.seq == seq) else {
+            return false;
+        };
+        if matches!(answer, Answer::Failed) {
+            self.draining = true;
+        }
+        read.answer = Some(answer);
+        true
+    }
+
+    /// The oldest answer, once it came back.
+    pub fn take(&mut self) -> Option<Taken> {
+        self.reads.front()?.answer.as_ref()?;
+        let read = self.reads.pop_front()?;
+        let answer = read.answer?;
+        let requested = match (read.after, self.last_end) {
+            (true, Some(end)) => end.max(read.from),
+            _ => read.from,
+        };
+        let end = match &answer {
+            Answer::Fetched { fetched, .. } if fetched.status.is_ok() => {
+                self.grows = true;
+                fetched.next_offset.max(requested)
+            }
+            _ => requested,
+        };
+        self.last_end = Some(end);
+        Some(Taken {
+            requested,
+            chained: read.after,
+            answer,
+        })
+    }
+
+    /// Drop every read out. Their answers are dropped when they come back.
+    pub fn reset(&mut self) {
+        self.reads.clear();
+        self.last_end = None;
+        self.draining = false;
+        self.grows = false;
+    }
+
+    /// Send no more reads until the ones out came back.
+    pub const fn drain(&mut self) {
+        self.draining = true;
+    }
+}
+
+/// Whether the answer of a chained read starts exactly at `requested`, the
+/// start the shadow expects the origin gave it. A chained answer proves no
+/// gap: the shadow cannot tell that the origin chained it as expected, so
+/// one that does not continue there is read again from the shadow's end. An
+/// answer that read nothing of the partition takes nothing, so it fits.
+#[must_use]
+pub fn continues_at(fetched: &FetchedPartition, requested: u64) -> bool {
+    if fetched.status.is_err() {
+        return true;
+    }
+    fetched
+        .batches
+        .first()
+        .map_or(fetched.next_offset == requested, |batch| {
+            batch.first_offset() == requested
+        })
+}

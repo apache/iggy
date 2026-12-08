@@ -174,6 +174,7 @@ pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
     LinkPullSettings {
         read_wait: config.link_read_wait.get_duration(),
         partitions_per_read: config.link_partitions_per_read as usize,
+        reads_in_flight: config.link_reads_in_flight as usize,
         read_bytes: bytes(config.link_read_bytes),
         partition_read_bytes: bytes(config.link_partition_read_bytes),
         position_interval: config.link_position_interval.get_duration(),
@@ -491,6 +492,7 @@ mod tests {
             link_read_bytes: IggyByteSize::from(8 << 20),
             link_partition_read_bytes: IggyByteSize::from(512 << 10),
             link_partitions_per_read: 64,
+            link_reads_in_flight: 8,
             link_position_interval: IggyDuration::new(Duration::from_millis(500)),
             manifest_poll_interval: IggyDuration::new_from_secs(3),
             ..GeoConfig::default()
@@ -504,6 +506,7 @@ mod tests {
         assert_eq!(settings.read_bytes, 8 << 20);
         assert_eq!(settings.partition_read_bytes, 512 << 10);
         assert_eq!(settings.partitions_per_read, 64);
+        assert_eq!(settings.reads_in_flight, 8);
         assert_eq!(settings.position_interval, Duration::from_millis(500));
         assert_eq!(settings.manifest_interval, Duration::from_secs(3));
         assert_eq!(settings.scan_interval, defaults.scan_interval);
@@ -515,6 +518,7 @@ mod tests {
         assert_eq!(unset.read_bytes, defaults.read_bytes);
         assert_eq!(unset.partition_read_bytes, defaults.partition_read_bytes);
         assert_eq!(unset.partitions_per_read, defaults.partitions_per_read);
+        assert_eq!(unset.reads_in_flight, defaults.reads_in_flight);
         assert_eq!(unset.position_interval, defaults.position_interval);
     }
 

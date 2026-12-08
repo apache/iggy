@@ -169,6 +169,12 @@ pub struct GeoConfig {
     /// names. From 1 to 1000.
     #[serde(default = "default_link_partitions_per_read")]
     pub link_partitions_per_read: u32,
+    /// How many reads of one partition the link keeps at the origin at once.
+    /// Each starts where the one before it ends, so a message that commits
+    /// while an answer travels back finds the next read already waiting.
+    /// From 1 to 32.
+    #[serde(default = "default_link_reads_in_flight")]
+    pub link_reads_in_flight: u32,
     /// How often, at most, the link stores on the origin the offset up to
     /// which each linked shadow partition holds the origin's messages. The
     /// origin keeps every message above it.
@@ -214,6 +220,7 @@ impl Default for GeoConfig {
             link_read_bytes: default_link_read_bytes(),
             link_partition_read_bytes: default_link_partition_read_bytes(),
             link_partitions_per_read: default_link_partitions_per_read(),
+            link_reads_in_flight: default_link_reads_in_flight(),
             link_position_interval: default_link_position_interval(),
             link_hold_max_age: default_link_hold_max_age(),
             link_hold_max_size: IggyByteSize::default(),
@@ -391,8 +398,9 @@ impl Display for GeoConfig {
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
              positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
              link_partition_read_bytes: {}, link_partitions_per_read: {}, \
-             link_position_interval: {}, link_hold_max_age: {}, link_hold_max_size: {}, \
-             recover_cluster_uid: {}, recover_unproven: {}, recover_accept_link_loss: {} }}",
+             link_reads_in_flight: {}, link_position_interval: {}, link_hold_max_age: {}, \
+             link_hold_max_size: {}, recover_cluster_uid: {}, recover_unproven: {}, \
+             recover_accept_link_loss: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -404,6 +412,7 @@ impl Display for GeoConfig {
             self.link_read_bytes,
             self.link_partition_read_bytes,
             self.link_partitions_per_read,
+            self.link_reads_in_flight,
             self.link_position_interval,
             self.link_hold_max_age,
             self.link_hold_max_size
@@ -993,6 +1002,12 @@ fn default_link_partition_read_bytes() -> IggyByteSize {
 /// partition, and a large topic needs a few reads per node.
 const fn default_link_partitions_per_read() -> u32 {
     32
+}
+
+/// 4: a busy partition gets up to four reads of `link_partition_read_bytes`
+/// per round trip.
+const fn default_link_reads_in_flight() -> u32 {
+    4
 }
 
 /// A second, as `positions_publish_interval`: the origin holds about a

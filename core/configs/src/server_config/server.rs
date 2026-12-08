@@ -953,6 +953,7 @@ mod tests {
             ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
             ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
             ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
+            ("IGGY_GEO_LINK_READS_IN_FLIGHT", "8"),
             ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
             ("IGGY_GEO_LINK_HOLD_MAX_AGE", "3 days"),
             ("IGGY_GEO_LINK_HOLD_MAX_SIZE", "50 GiB"),
@@ -999,6 +1000,7 @@ mod tests {
         assert_eq!(cfg.geo.link_read_bytes.as_bytes_u64(), 8 << 20);
         assert_eq!(cfg.geo.link_partition_read_bytes.as_bytes_u64(), 512 << 10);
         assert_eq!(cfg.geo.link_partitions_per_read, 64);
+        assert_eq!(cfg.geo.link_reads_in_flight, 8);
         assert_eq!(
             cfg.geo.link_position_interval.get_duration(),
             Duration::from_millis(500)

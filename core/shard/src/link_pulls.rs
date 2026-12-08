@@ -47,6 +47,9 @@ mod catch_up;
 #[cfg(test)]
 mod catch_up_tests;
 mod follow;
+mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
 mod task;
 #[cfg(test)]
 mod tests;
@@ -86,9 +89,11 @@ pub use follow::{
 // goes into the room in front of the batch.
 const _: () = assert!(FetchedBatch::HEADER_ROOM == size_of::<RoutedRequestHeader>());
 
-/// How the link pulls. The server sets `read_wait`, `read_bytes`,
-/// `partition_read_bytes`, `partitions_per_read` and `position_interval`
-/// from the `link_*` keys of `[geo]`; the rest keep [`Self::new`]'s values.
+/// How the link pulls.
+///
+/// The server sets `read_wait`, `read_bytes`, `partition_read_bytes`,
+/// `partitions_per_read`, `reads_in_flight` and `position_interval` from the
+/// `link_*` keys of `[geo]`; the rest keep [`Self::new`]'s values.
 #[derive(Debug, Clone)]
 pub struct LinkPullSettings {
     /// This cluster's `geo.origin`. The origin keeps the position of the
@@ -101,6 +106,12 @@ pub struct LinkPullSettings {
     pub read_wait: Duration,
     /// The most partitions of one origin node in one read.
     pub partitions_per_read: usize,
+    /// The most reads of one partition at the origin at once. With more
+    /// than one, the reads form a chain that the origin answers in turn, so
+    /// a message that commits while an answer travels finds the next read
+    /// already waiting. One reads a partition again only once its answer
+    /// came back.
+    pub reads_in_flight: usize,
     /// The most messages of one read.
     pub read_count: u32,
     /// The most bytes of the records of one read.
@@ -137,6 +148,7 @@ impl LinkPullSettings {
             scan_interval: Duration::from_millis(500),
             read_wait: Duration::from_secs(5),
             partitions_per_read: 32,
+            reads_in_flight: 4,
             read_count: 10_000,
             read_bytes: 16 << 20,
             partition_read_bytes: 1 << 20,

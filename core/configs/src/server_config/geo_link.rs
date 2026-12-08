@@ -46,6 +46,12 @@ pub const LINK_REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(1);
 /// `FetchMessages` request carries.
 pub const LINK_PARTITIONS_PER_READ_MAX: u32 = 1000;
 
+/// The most reads of one partition that the link keeps at the origin at
+/// once. Each one waits there as a deferred poll of the link's session,
+/// which the origin's `sharding.deferred_poll_max_pending_per_session`
+/// bounds as well.
+pub const LINK_READS_IN_FLIGHT_MAX: u32 = 32;
+
 /// How this cluster dials one peer cluster.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
@@ -425,6 +431,9 @@ pub enum GeoLinkPullFault {
     PartitionsPerRead {
         count: u32,
     },
+    ReadsInFlight {
+        count: u32,
+    },
 }
 
 impl Display for GeoLinkPullFault {
@@ -451,6 +460,11 @@ impl Display for GeoLinkPullFault {
                 f,
                 "link_partitions_per_read is {count}, and must be from 1 to \
                  {LINK_PARTITIONS_PER_READ_MAX}"
+            ),
+            Self::ReadsInFlight { count } => write!(
+                f,
+                "link_reads_in_flight is {count}, and must be from 1 to \
+                 {LINK_READS_IN_FLIGHT_MAX}"
             ),
         }
     }
@@ -493,6 +507,11 @@ impl GeoConfig {
         if !(1..=LINK_PARTITIONS_PER_READ_MAX).contains(&self.link_partitions_per_read) {
             return Some(GeoLinkPullFault::PartitionsPerRead {
                 count: self.link_partitions_per_read,
+            });
+        }
+        if !(1..=LINK_READS_IN_FLIGHT_MAX).contains(&self.link_reads_in_flight) {
+            return Some(GeoLinkPullFault::ReadsInFlight {
+                count: self.link_reads_in_flight,
             });
         }
         None
@@ -796,6 +815,7 @@ mod tests {
         assert_eq!(config.link_read_bytes.as_bytes_u64(), 16 << 20);
         assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 1 << 20);
         assert_eq!(config.link_partitions_per_read, 32);
+        assert_eq!(config.link_reads_in_flight, 4);
         assert_eq!(
             config.link_position_interval.get_duration(),
             Duration::from_secs(1)
@@ -806,7 +826,7 @@ mod tests {
     #[test]
     fn given_link_keys_when_loading_should_take_them() {
         let config: GeoConfig = serde_json::from_str(
-            r#"{"origin":"dc-a","link_read_wait":"2 s","link_read_bytes":"32 MiB","link_partition_read_bytes":"4 MiB","link_partitions_per_read":8,"link_position_interval":"250 ms"}"#,
+            r#"{"origin":"dc-a","link_read_wait":"2 s","link_read_bytes":"32 MiB","link_partition_read_bytes":"4 MiB","link_partitions_per_read":8,"link_reads_in_flight":2,"link_position_interval":"250 ms"}"#,
         )
         .unwrap();
 
@@ -814,6 +834,7 @@ mod tests {
         assert_eq!(config.link_read_bytes.as_bytes_u64(), 32 << 20);
         assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 4 << 20);
         assert_eq!(config.link_partitions_per_read, 8);
+        assert_eq!(config.link_reads_in_flight, 2);
         assert_eq!(
             config.link_position_interval.get_duration(),
             Duration::from_millis(250)
@@ -875,13 +896,47 @@ mod tests {
                 with(|config| config.link_partitions_per_read = 1001),
                 GeoLinkPullFault::PartitionsPerRead { count: 1001 },
             ),
+            (
+                with(|config| config.link_reads_in_flight = 0),
+                GeoLinkPullFault::ReadsInFlight { count: 0 },
+            ),
+            (
+                with(|config| config.link_reads_in_flight = 33),
+                GeoLinkPullFault::ReadsInFlight { count: 33 },
+            ),
         ] {
             assert_eq!(fault.as_ref(), Some(&expected));
         }
-        let config = GeoConfig {
-            link_partitions_per_read: 0,
-            ..GeoConfig::default()
-        };
-        assert!(config.validate().is_err());
+        for config in [
+            GeoConfig {
+                link_partitions_per_read: 0,
+                ..GeoConfig::default()
+            },
+            GeoConfig {
+                link_reads_in_flight: 0,
+                ..GeoConfig::default()
+            },
+        ] {
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_reads_in_flight_fault_when_displayed_should_name_the_bounds() {
+        assert_eq!(
+            GeoLinkPullFault::ReadsInFlight { count: 33 }.to_string(),
+            "link_reads_in_flight is 33, and must be from 1 to 32"
+        );
+    }
+
+    #[test]
+    fn given_reads_in_flight_at_the_bounds_when_checked_should_have_no_fault() {
+        for count in [1, LINK_READS_IN_FLIGHT_MAX] {
+            let config = GeoConfig {
+                link_reads_in_flight: count,
+                ..GeoConfig::default()
+            };
+            assert_eq!(config.link_pull_fault(), None);
+        }
     }
 }

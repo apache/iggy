@@ -1924,6 +1924,17 @@ handshake_grace = "10 s"
 #link_partition_read_bytes = "1 MiB"
 # The most partitions of one origin node that one read names. From 1 to 1000.
 #link_partitions_per_read = 32
+# How many reads of one partition the link keeps at the origin at once. With
+# more than one, the reads of a partition form a chain that the origin answers
+# in turn: each read starts where the one before it ends, so a message that
+# commits while an answer travels to this node finds the next read already
+# waiting at the origin, and a partition gets up to this many reads of
+# link_partition_read_bytes per round trip. 1 sends the next read of a
+# partition only after the answer to the last one came back, which delays a
+# message by up to one round trip under load. Each read waits at the origin as
+# a deferred poll of this node's session, which the origin's
+# deferred_poll_max_pending_per_session bounds. From 1 to 32.
+#link_reads_in_flight = 4
 # How often, at most, the link stores on the origin the offset up to which
 # each linked shadow partition holds the origin's messages, as an offset of
 # the origin topic's consumer group "__link_<this origin>". The origin keeps
