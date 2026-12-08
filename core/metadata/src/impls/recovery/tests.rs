@@ -48,6 +48,8 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod reports;
+
 type TestStm = MuxStateMachine<()>;
 
 const HEADER_SIZE: usize = size_of::<PrepareHeader>();

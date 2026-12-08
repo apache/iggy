@@ -416,9 +416,16 @@ mod tests {
     fn truncated_at_data() {
         let entries = [(1u8, b"longkey" as &[u8], 2u8, b"v" as &[u8])];
         let encoded = encode_test_entries(&entries);
-        // Kind + length present, but data truncated
+        // Kind + length present, but 2 of the 7 key bytes
         let result = validate_user_headers(&encoded[..7]);
-        assert!(result.is_err());
+        assert_eq!(
+            result,
+            Err(WireError::UnexpectedEof {
+                offset: 5,
+                need: 7,
+                have: 2
+            })
+        );
     }
 
     #[test]

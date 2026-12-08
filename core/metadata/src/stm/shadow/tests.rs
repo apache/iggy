@@ -519,6 +519,47 @@ fn given_ids_or_a_revision_this_cluster_holds_when_restoring_should_refuse() {
     assert_eq!(inner.revision, RETIRED_REVISION);
 }
 
+#[test]
+fn given_a_target_stream_that_is_a_shadow_or_has_another_id_when_restoring_a_topic_should_refuse_it()
+ {
+    let restore_into = |stream_id: u32, source: ShadowStream| {
+        let ShadowTopicRequest::RestoreTopic { mut target, create } =
+            restoration(RETIRED_REVISION, 1)
+        else {
+            unreachable!()
+        };
+        target.stream_id = stream_id;
+        target.source = source;
+        ShadowTopicRequest::RestoreTopic { target, create }
+    };
+    let not_found = u32::from(ShadowTopicResult::StreamNotFound);
+
+    let mut inner = restored_stream();
+    assert_eq!(
+        apply(&mut inner, 3, &restore_into(0, retired_source())).code,
+        not_found,
+        "a plain stream at another id"
+    );
+    assert!(inner.items[0].topics.is_empty());
+    assert_eq!(
+        apply(&mut inner, 4, &restoration(RETIRED_REVISION, 1)).code,
+        0
+    );
+
+    let (mut inner, shadow_id) = shadowed();
+    let source = ShadowStream {
+        stream_id: u64::from(shadow_id),
+        ..retired_source()
+    };
+    let topics = inner.items[shadow_id as usize].topics.len();
+    assert_eq!(
+        apply(&mut inner, 4, &restore_into(shadow_id, source)).code,
+        not_found,
+        "a shadow stream at the retired stream's id"
+    );
+    assert_eq!(inner.items[shadow_id as usize].topics.len(), topics);
+}
+
 fn wire_id(id: u32) -> WireIdentifier {
     WireIdentifier::numeric(id)
 }
@@ -564,7 +605,9 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
     for request in requests {
         let bytes = request.to_bytes();
         assert_eq!(bytes.len(), request.encoded_size());
-        assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
+        let (decoded, consumed) = ShadowTopicRequest::decode(&bytes).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(consumed, bytes.len(), "{request:?}");
         assert!(
             ShadowTopicRequest::decode_from(&bytes[..bytes.len() - 1]).is_err(),
             "a cut body is refused: {request:?}"
@@ -593,6 +636,56 @@ fn given_an_unknown_read_cache_key_or_a_size_without_its_key_when_decoding_shoul
         ShadowTopicRequest::decode_from(&size_key).unwrap(),
         read_cache_of(4, Some(0), None)
     );
+}
+
+#[test]
+fn given_each_geo_mode_when_encoding_an_adoption_should_write_its_own_code() {
+    for (geo_mode, code) in [(GeoMode::Geo, 0), (GeoMode::GeoTiered, 1)] {
+        let ShadowTopicRequest::AdoptTopic {
+            target,
+            create,
+            retention,
+            ..
+        } = adoption(4, 1)
+        else {
+            unreachable!()
+        };
+        let request = ShadowTopicRequest::AdoptTopic {
+            target,
+            create,
+            retention,
+            geo_mode,
+        };
+        let bytes = request.to_bytes();
+
+        assert_eq!(bytes.last(), Some(&code), "{geo_mode:?}");
+        assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
+    }
+}
+
+#[test]
+fn given_a_retention_when_reading_its_limits_should_give_each_and_none_for_no_limit() {
+    assert_eq!(RETENTION.expiry_micros(), Some(86_400_000_000));
+    assert_eq!(RETENTION.max_bytes(), Some(1_073_741_824));
+    let edges = ShadowRetention {
+        message_expiry: 1,
+        max_topic_size: u64::MAX - 1,
+    };
+    assert_eq!(
+        (edges.expiry_micros(), edges.max_bytes()),
+        (Some(1), Some(u64::MAX - 1))
+    );
+    for unlimited in [0, u64::MAX] {
+        let retention = ShadowRetention {
+            message_expiry: unlimited,
+            max_topic_size: unlimited,
+        };
+        assert_eq!(
+            (retention.expiry_micros(), retention.max_bytes()),
+            (None, None),
+            "{unlimited}"
+        );
+    }
 }
 
 #[test]
@@ -1288,6 +1381,34 @@ fn given_a_renamed_peer_stream_when_renaming_should_move_the_name() {
         apply(&mut inner, 5, &rename("local")).code,
         u32::from(ShadowTopicResult::InvalidStreamName)
     );
+}
+
+#[test]
+fn given_a_shadow_name_when_renaming_to_it_should_refuse_another_streams_and_accept_its_own() {
+    let (mut inner, stream_id) = shadowed();
+    let other = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            stream_id: PEER_STREAM + 1,
+            ..source()
+        },
+        name: name("__shadow_dc-b_billing"),
+    };
+    assert_eq!(apply(&mut inner, 4, &other).code, 0);
+    let rename = |name_text: &str| ShadowTopicRequest::RenameStream {
+        stream_id,
+        source: source(),
+        name: name(name_text),
+    };
+
+    assert_eq!(
+        apply(&mut inner, 5, &rename("__shadow_dc-b_billing")).code,
+        u32::from(ShadowTopicResult::StreamNameAlreadyExists)
+    );
+    assert_eq!(&*inner.items[stream_id as usize].name, SHADOW_NAME);
+    let own = apply(&mut inner, 6, &rename(SHADOW_NAME));
+    assert_eq!(own.code, 0);
+    assert_eq!(own.changes, Vec::new());
+    assert_eq!(inner.index[SHADOW_NAME], stream_id as usize);
 }
 
 #[test]
