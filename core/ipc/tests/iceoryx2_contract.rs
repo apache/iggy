@@ -30,6 +30,7 @@ use iceoryx2::prelude::{
     SemanticString, ServiceName, SignalHandlingMode, ipc, ipc_threadsafe,
 };
 use iceoryx2::service::Service;
+use iceoryx2::service::builder::event::EventOpenError;
 use iggy_ipc::chunk::ChunkHeader;
 use iggy_ipc::connect::{self, ConnectServiceError, IPC_MAX_CLIENT_PROCESSES};
 use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus};
@@ -42,6 +43,7 @@ use iggy_ipc::stream::{
     send_chunk,
 };
 use iggy_ipc::wake::{self, IPC_MAX_CONNECTIONS_PER_SHARD, WakeError, WakeLimits, WakeListener};
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -627,6 +629,42 @@ fn event_id_above_the_limit_is_refused() {
         Err(NotifierNotifyError::EventIdOutOfBounds)
     ));
     assert_eq!(drain(&listener), NO_EVENTS);
+}
+
+/// iceoryx2 counts the distinct nodes of a service, and each slot of a
+/// shard can belong to another client process.
+#[test]
+fn shard_wake_admits_a_client_node_for_each_slot() {
+    // The client nodes with their services and notifiers hold more file
+    // descriptors than the common soft limit of 1024.
+    let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+    setrlimit(Resource::RLIMIT_NOFILE, hard, hard).unwrap();
+    let (isolated_config, _cleanup) = isolated();
+    // A cleanup of dead nodes scans every node, so 256 client nodes make the
+    // cleanups inside node creations and service opens quadratic.
+    let config = manual_cleanup(&isolated_config.global.prefix.to_string());
+    let server_node = node(&config);
+    let service = WakeLimits::SHARD.create(&server_node, WAKE_NAME).unwrap();
+    let _listener = WakeListener::new(&service).unwrap();
+    let client_nodes: Vec<_> = (0..IPC_MAX_CONNECTIONS_PER_SHARD)
+        .map(|_| node(&config))
+        .collect();
+
+    let notifiers: Vec<_> = client_nodes
+        .iter()
+        .enumerate()
+        .map(|(slot, client_node)| {
+            let client_service = WakeLimits::SHARD.open(client_node, WAKE_NAME).unwrap();
+            wake::notifier(&client_service, slot).unwrap()
+        })
+        .collect();
+
+    let late_node = node(&config);
+    assert!(matches!(
+        WakeLimits::SHARD.open(&late_node, WAKE_NAME),
+        Err(WakeError::Open(EventOpenError::ExceedsMaxNumberOfNodes))
+    ));
+    drop(notifiers);
 }
 
 #[test]

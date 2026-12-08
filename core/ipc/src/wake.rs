@@ -111,10 +111,12 @@ impl WakeLimits {
     };
 
     /// `K/<boot>/wake/<shard>`: each connection of a shard notifies with
-    /// its slot as the event id, so one wake serves all connections.
+    /// its slot as the event id, so one wake serves all connections. Each
+    /// slot can belong to another client process, so the service admits the
+    /// node of the shard and one client node for each slot.
     pub const SHARD: Self = Self {
         notifiers: IPC_MAX_CONNECTIONS_PER_SHARD,
-        nodes: IPC_MAX_CLIENT_PROCESSES + 1,
+        nodes: IPC_MAX_CONNECTIONS_PER_SHARD + 1,
         event_ids: IPC_MAX_CONNECTIONS_PER_SHARD,
     };
 
