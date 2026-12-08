@@ -16,7 +16,8 @@
 // under the License.
 
 use crate::stm::cluster::{
-    BootstrapPhase, MetadataTransitionRecord, MovePhase, MoveRecord, node_mask,
+    BootstrapPhase, MAX_CLUSTER_OPERATIONS, MetadataTransitionRecord, MovePhase, MoveRecord,
+    node_mask,
 };
 use crate::stm::placement_operation::{
     GroupPosition, MAX_PLACEMENT_MOVES_IN_FLIGHT, PlacementGroup, PlacementKind, PlacementPhase,
@@ -297,6 +298,7 @@ pub fn placement_status(
                 WireClusterBlocker::FailureBudget
                 | WireClusterBlocker::UnavailableVoter
                 | WireClusterBlocker::RackLoss => choices::RESTORE_NODE | choices::WAIT,
+                WireClusterBlocker::ConfigurationEpochExhausted => 0,
                 _ => choices::WAIT,
             })
     } else {
@@ -434,6 +436,11 @@ fn plan_move(
     walk: &mut PlacementWalk,
     limit: usize,
 ) -> PlacementPlan {
+    if inner.cluster.moves.len() >= MAX_CLUSTER_OPERATIONS
+        && inner.cluster.oldest_prunable_move().is_none()
+    {
+        return PlacementPlan::Blocked(blocked(WireClusterBlocker::HistoryFull, None, None));
+    }
     let copies = inner.copies_per_node(record.static_roster);
     let reserved = reserved_copies(inner);
     let excluded = inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes();
@@ -493,6 +500,13 @@ fn group_step(
     if group.busy || group.transition.is_some() {
         return Err(blocked(
             WireClusterBlocker::GroupBusy,
+            Some(namespace),
+            None,
+        ));
+    }
+    if group.configuration_epoch >= u64::MAX - 1 {
+        return Err(blocked(
+            WireClusterBlocker::ConfigurationEpochExhausted,
             Some(namespace),
             None,
         ));

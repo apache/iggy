@@ -264,7 +264,10 @@ pub(in crate::boot) fn resolve_root_credentials(
 
 fn validate_root_journal(metadata_path: &Path) -> Result<bool, ServerError> {
     let snapshot_path = metadata_path.join(SNAPSHOT_FILE_NAME);
-    if snapshot_path.exists() {
+    if snapshot_path
+        .try_exists()
+        .map_err(|error| ServerError::MetadataRecovery(RecoveryError::Io(error)))?
+    {
         let sequence_number = IggySnapshot::load_sequence_number(&snapshot_path)
             .map_err(|error| ServerError::MetadataRecovery(RecoveryError::Snapshot(error)))?;
         if sequence_number > 0 {
@@ -783,6 +786,22 @@ mod tests {
             Err(ServerError::MetadataRecovery(RecoveryError::Snapshot(_)))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn given_a_checkpoint_lookup_that_fails_when_validating_root_should_refuse() {
+        let metadata_path = tempfile::tempdir().unwrap();
+        let path = metadata_path.path().join(SNAPSHOT_FILE_NAME);
+        // A link to itself: the lookup fails, and not as a missing file does.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let validated = validate_root_journal(metadata_path.path());
+        assert!(
+            matches!(
+                validated,
+                Err(ServerError::MetadataRecovery(RecoveryError::Io(_)))
+            ),
+            "{validated:?}"
+        );
     }
 
     fn root_prepare_header(op: u64, operation: Operation) -> PrepareHeader {

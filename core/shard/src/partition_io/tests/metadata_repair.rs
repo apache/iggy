@@ -17,6 +17,167 @@
 
 use super::*;
 
+use journal::prepare_journal::DEFAULT_SLOT_COUNT;
+use journal::superblock::PingPongSuperblock;
+use metadata::change_log::ChangeLogCapacities;
+use metadata::impls::METADATA_DIR;
+use metadata::impls::recovery::{METADATA_JOURNAL_FILE, ReplicaIdentity, recover};
+
+#[compio::test]
+async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_and_commit_again() {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata_dir = directory.path().join(METADATA_DIR);
+    std::fs::create_dir(&metadata_dir).unwrap();
+    let store = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+    let journal = PrepareJournal::open(&metadata_dir.join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let old = metadata_prepares(3, 0);
+    for prepare in &old {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    let replacement =
+        old[1]
+            .clone()
+            .transmute_header(|mut original, header: &mut PrepareHeader| {
+                original.replica = PEER;
+                original.view = 1;
+                original.commit = 1;
+                original.checksum = original.identity_checksum();
+                *header = original;
+            });
+    let head = replacement.header().checksum;
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.sequencer().set_sequence(3);
+    group.set_last_prepare_checksum(old[2].header().checksum);
+    group.certify_view_log(3, old[2].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    metadata.superblock = Some(Rc::new(store));
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(1);
+    metadata.commit_journal().await;
+    assert_eq!(group.commit_min(), 1);
+    let checkpoint = group.vsr_state(0, 0);
+    metadata
+        .superblock
+        .as_ref()
+        .unwrap()
+        .write(&checkpoint.to_bytes())
+        .await
+        .unwrap();
+    group.mark_history_certificate_durable(checkpoint.history_certificate());
+    let nonce = Rc::new(Cell::new(None));
+    let requested = Rc::clone(&nonce);
+    owner
+        .bus
+        .set_replica_forward_fn(Box::new(move |peer, _, frame| {
+            assert_eq!(peer, PEER);
+            let request = Message::<RequestPreparesHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            requested.set(Some(request.header().nonce));
+            Ok(())
+        }));
+    connect_replica_on(&owner.bus, PEER, 1);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let size = HEADER_SIZE + replacement.as_slice().len();
+    let mut reply = Message::<RepairRangeReplyHeader>::new(size);
+    reply.as_mut_slice()[HEADER_SIZE..].copy_from_slice(replacement.as_slice());
+    let reply = reply.transmute_header(|_, header: &mut RepairRangeReplyHeader| {
+        header.command = Command::RepairDone;
+        header.cluster = 1;
+        header.group = METADATA_GROUP;
+        header.replica = PEER;
+        header.configuration_epoch = 1;
+        header.nonce = nonce.take().unwrap();
+        header.op = 2;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum_body = crate::control_body_checksum(replacement.as_slice());
+        header.seal();
+    });
+    owner.install_metadata_cut_history(&reply, PEER).await;
+    assert_eq!(
+        (group.commit_min(), group.sequencer().current_sequence()),
+        (2, 2)
+    );
+    let journal = metadata.journal.as_ref().unwrap();
+    assert_eq!(journal.header(2).unwrap().checksum, head);
+    assert_eq!(journal.last_op(), Some(2));
+    drop(owner);
+
+    let recovered = recover::<IoTestMetadata>(
+        directory.path(),
+        ReplicaIdentity {
+            cluster: 1,
+            replica_id: 0,
+            replica_count: 3,
+        },
+        DEFAULT_SLOT_COUNT,
+        consensus::CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+    let state = recovered.recovered_state.as_ref().unwrap();
+    let certificate = state.history_certificate().unwrap();
+    assert_eq!(certificate.op, 1);
+    assert!(certificate.binds(old[0].header().checksum));
+    assert_eq!(recovered.last_applied_op, Some(1));
+    assert_eq!(recovered.journal.header(2).unwrap().checksum, head);
+
+    let bus = IggyMessageBus::new(0);
+    let mut group = VsrConsensus::new(1, 0, 3, METADATA_GROUP, bus, LocalPipeline::new());
+    group.restore_view(consensus::ViewRestore {
+        durable_view: Some((state.view, recovered.history.log_view())),
+        view_fallback: Some(replacement.header().view),
+        seed_view: None,
+    });
+    group.init_as_backup();
+    group.sequencer().set_sequence(2);
+    group.restore_history(recovered.history, (2, head), Some(state));
+    group.set_last_prepare_checksum(head);
+    group.advance_commit_max(1);
+    group.advance_commit_min(1);
+    let metadata: IggyMetadata<_, _, (), _> = IggyMetadata::new(
+        Some(group),
+        Some(recovered.journal),
+        None,
+        Some(Rc::new(recovered.superblock)),
+        recovered.mux_stm,
+        None,
+    );
+    let next = old[2]
+        .clone()
+        .transmute_header(|mut original, header: &mut PrepareHeader| {
+            original.replica = PEER;
+            original.view = 1;
+            original.parent = head;
+            original.commit = 2;
+            original.checksum = original.identity_checksum();
+            *header = original;
+        });
+    metadata.on_replicate(next).await;
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(3);
+    metadata.commit_journal().await;
+    assert_eq!(group.commit_min(), 3);
+}
+
 #[compio::test]
 #[allow(clippy::too_many_lines)]
 async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_should_not_commit_it() {

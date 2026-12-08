@@ -47,7 +47,7 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 Run from your application crate. Use a release compatible with your server; for
 unreleased changes, build the SDK and server from the same source checkout.
 
-This checkout requires matching servers and SDKs with fresh storage. Older data
+This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
 Mixed versions and rolling upgrades are unsupported. Binary clients share one

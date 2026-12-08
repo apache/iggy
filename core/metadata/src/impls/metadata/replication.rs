@@ -22,11 +22,11 @@ use super::{
 };
 use crate::stm::StateMachine;
 use crate::stm::cluster::AdmissionState;
+use crate::stm::shadow::ShadowTopicRequest;
 use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
 };
-use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::partitions::{
@@ -220,27 +220,11 @@ where
                 validate_local_retention(&stored)?;
                 validate_read_cache(&stored)?;
                 let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
-                let mut counts = self.placement_counts()?;
-                let partitions = self
-                    .allocator
-                    .allocate_many(request.partitions_count as usize)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(partition_id, consensus_group_id)| {
-                        let (members, initial_view) = self.placement.borrow().select(
-                            &mut counts,
-                            consensus.view(),
-                            Some(replication_factor),
-                        )?;
-                        Ok(CreatedPartitionAssignment {
-                            partition_id: u32::try_from(partition_id)
-                                .map_err(|_| IggyError::InvalidCommand)?,
-                            consensus_group_id,
-                            initial_view,
-                            members,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let partitions = self.assign_partitions(
+                    consensus.view(),
+                    request.partitions_count,
+                    Some(replication_factor),
+                )?;
                 let body = PersistedCreateTopicRequest {
                     request,
                     derived_options,
@@ -266,27 +250,11 @@ where
                 // apply answers it with `TopicNotFound`.
                 let replication_factor =
                     self.committed_replication_factor(&request.stream_id, &request.topic_id)?;
-                let mut counts = self.placement_counts()?;
-                let partitions = self
-                    .allocator
-                    .allocate_many(request.partitions_count as usize)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(offset, consensus_group_id)| {
-                        let (members, initial_view) = self.placement.borrow().select(
-                            &mut counts,
-                            consensus.view(),
-                            replication_factor,
-                        )?;
-                        Ok(CreatedPartitionAssignment {
-                            partition_id: u32::try_from(offset)
-                                .map_err(|_| IggyError::InvalidCommand)?,
-                            consensus_group_id,
-                            initial_view,
-                            members,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let partitions = self.assign_partitions(
+                    consensus.view(),
+                    request.partitions_count,
+                    replication_factor,
+                )?;
                 let body = PersistedCreatePartitionsRequest {
                     request,
                     partitions,
@@ -529,6 +497,26 @@ where
                     .expect("create partitions with assignments prepare must decode");
                 if let Some(highest_consensus_group_id) = request
                     .partitions
+                    .iter()
+                    .map(|partition| partition.consensus_group_id)
+                    .max()
+                {
+                    self.allocator.observe(highest_consensus_group_id);
+                }
+            }
+            // A shadow adoption, restore or growth carries assignments too, and
+            // a backup promoted later must not hand out their ids again.
+            Operation::ShadowTopic => {
+                let request = ShadowTopicRequest::decode_from(body)
+                    .expect("shadow topic prepare must decode");
+                let partitions = match &request {
+                    ShadowTopicRequest::AdoptTopic { create, .. }
+                    | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => &create.partitions,
+                    _ => return,
+                };
+                if let Some(highest_consensus_group_id) = partitions
                     .iter()
                     .map(|partition| partition.consensus_group_id)
                     .max()

@@ -550,6 +550,65 @@ fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refus
     }
 }
 
+/// A restore sizes the stream slab by its highest key, so neither restore
+/// path may take a key that no stream can hold.
+#[test]
+fn given_a_stream_key_at_the_stream_limit_when_restoring_a_snapshot_should_refuse() {
+    const PAST_THE_LIMIT: &str = "a stream key is past the stream limit";
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let streams: Streams = inner.into();
+    let keyed = |key: usize| {
+        let mut section = streams.to_snapshot();
+        section.items[0].0 = key;
+        section
+    };
+    let decoded = |key: usize| {
+        let mut snapshot = MetadataSnapshot::new(1);
+        snapshot.streams = Some(keyed(key));
+        MetadataSnapshot::decode(&snapshot.encode().unwrap())
+    };
+
+    assert!(decoded(MAX_STREAMS - 1).is_ok());
+    assert!(matches!(
+        decoded(MAX_STREAMS),
+        Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+    ));
+    assert!(matches!(
+        Streams::from_snapshot(keyed(MAX_STREAMS)),
+        Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+    ));
+}
+
+/// A restore reads the inline streams only, so a section that still lists
+/// its files would restore as an empty catalog.
+#[test]
+fn given_a_section_that_lists_segment_files_when_restoring_a_snapshot_should_refuse() {
+    const LISTED: StreamSegmentRef = StreamSegmentRef {
+        id: 0,
+        run: 0,
+        len: 0,
+        checksum: 0,
+    };
+    let no_stream = Streams::from(StreamsInner::new()).to_snapshot();
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let one_stream = Streams::from(inner).to_snapshot();
+
+    for section in [no_stream, one_stream] {
+        assert_eq!(section.segments, []);
+        assert!(Streams::from_snapshot(section.clone()).is_ok());
+        let mut listed = section;
+        listed.segments.push(LISTED);
+        assert!(matches!(
+            Streams::from_snapshot(listed),
+            Err(SnapshotError::InvalidState(
+                "the root needs its segment files"
+            ))
+        ));
+    }
+}
+
 /// Pins the asymmetry that hid the fork: ascending deletes leave a free-list
 /// head the ascending rebuild happens to reproduce, so only the descending
 /// order diverges. Without this, a fix that accidentally broke the agreeing
@@ -584,7 +643,11 @@ fn given_a_moved_partition_when_reading_its_route_should_require_epoch_routes_an
         StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
         0
     );
-    let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+    let topic = &mut inner
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0];
     topic.partitions[1].configuration_epoch = 1;
     topic.partitions[1].epoch_view = 7;
     topic.partitions[2].transition = Some(20);

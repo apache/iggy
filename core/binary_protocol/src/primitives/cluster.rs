@@ -166,6 +166,7 @@ wire_code_enum! {
         UniqueRepairSource = 18,
         /// The named node still claims the store root or keeps objects in it.
         StoreDuty = 19,
+        ConfigurationEpochExhausted = 20,
     }
 }
 
@@ -440,7 +441,11 @@ mod tests {
         assert!(WireClusterOperationState::from_code(5).is_err());
         assert!(WireClusterOperationState::from_code(11).is_err());
         assert!(WireClusterBlocker::from_code(3).is_err());
-        assert!(WireClusterBlocker::from_code(20).is_err());
+        assert_eq!(
+            WireClusterBlocker::from_code(20).unwrap(),
+            WireClusterBlocker::ConfigurationEpochExhausted
+        );
+        assert!(WireClusterBlocker::from_code(21).is_err());
         assert!(WireClusterActionKind::from_code(4).is_err());
         assert!(WireClusterActionKind::from_code(12).is_err());
         assert!(WireClusterTransitionKind::from_code(0).is_err());

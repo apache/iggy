@@ -622,6 +622,7 @@ async fn load_or_fence(
             partition_metadata,
             cluster_id,
             self_replica_id,
+            dates.incarnation,
             placement,
         )
     };
@@ -1134,6 +1135,7 @@ pub async fn refused_partition_view(
     partition: &Partition,
     cluster_id: u128,
     node: u8,
+    storage: Option<StorageIncarnation>,
     placement: impl Into<GroupPlacement>,
 ) -> Result<Option<u32>, ServerError> {
     let placement: GroupPlacement = placement.into();
@@ -1168,7 +1170,7 @@ pub async fn refused_partition_view(
             namespace,
             partition.created_revision,
             node,
-            None,
+            storage,
             &placement,
         )
         .is_ok()

@@ -195,13 +195,6 @@ fn given_a_source_that_committed_its_cut_when_entering_the_target_should_start_e
     let installs = configuration_installs();
     let target = target_configuration(&[0, 1, 3]);
 
-    assert_eq!(
-        consensus.enter_configuration(target, 4),
-        Err(EntryError::View {
-            current: 4,
-            target: 4
-        })
-    );
     consensus.sequencer.set_sequence(8);
     assert_eq!(
         consensus.enter_configuration(target, 6),
@@ -341,4 +334,16 @@ fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_lear
         Err(ConfigurationInstallError::NotInGroup { node: LEARNER_NODE })
     );
     assert!(learner.learners().learner(LEARNER_NODE).is_some());
+}
+
+#[test]
+fn given_a_source_past_the_target_view_when_entering_should_probe_with_only_the_cut_view() {
+    let mut group = voter(0, &[0, 1, 2]);
+    group.set_view(8);
+    group
+        .enter_configuration(target_configuration(&[0, 1, 3]), 5)
+        .expect("enter");
+    assert_eq!(group.view(), 8);
+    assert_eq!(group.log_view(), 5);
+    assert!(group.awaits_recovery_view());
 }

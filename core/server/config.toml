@@ -1319,7 +1319,7 @@ evicted_ring_bytes_max = "64 MiB"
 # Must be > 0, and the share must be at least 1 byte.
 # Past its share, a shard sheds in three steps on each tick:
 # 1. The rings that grew earliest release batches to their segments, until
-#    the shard is one eighth under the share.
+#    the shard is one eighth or 1 MiB under the share, whichever is less.
 # 2. The partitions whose committed ops waited longest get a flush through
 #    their commit point. The flush moves those ops to the ring, where step 1
 #    releases their batches. A flush that cannot start, for example in a view
@@ -1968,6 +1968,18 @@ handshake_grace = "10 s"
 # node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# An IAM role, usually of the peer's AWS account, that the node assumes with
+# STS AssumeRole, signed with the credentials above, to read an s3 peer. The
+# role trusts the node's role and grants s3:GetObject and s3:ListBucket on
+# the peer's bucket (and kms:Decrypt on its own KMS key, if any), and the
+# node's role may call sts:AssumeRole on it. STS is the one of the peer's
+# region unless AWS_ENDPOINT_URL_STS is set. external_id is the ExternalId
+# that the role's trust policy asks for, if any. Empty reads with the
+# credentials above directly. Only for the s3 backend. With keep_copy, the
+# node reads the peer's segments with the role and writes them itself, never
+# copying them inside the store.
+#role_arn = ""
+#external_id = ""
 # Keep a copy of every long-term segment that this peer publishes in this
 # cluster's own bucket, under "<prefix>/meta/peers/<origin>/", and serve the
 # peer's shadow topics from it, so they keep serving what the peer published

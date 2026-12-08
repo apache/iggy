@@ -241,6 +241,15 @@ impl TransferSlot {
         }
     }
 
+    pub fn staged(&self, bytes: u64) {
+        let remaining = self.lease.disk.get();
+        let used = bytes.min(remaining);
+        self.lease.disk.set(remaining - used);
+        if let Some(node) = &self.lease.node {
+            node.release_pending(used);
+        }
+    }
+
     #[must_use]
     pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
         let lease = &self.lease;
@@ -299,6 +308,22 @@ mod tests {
 
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
+
+    #[test]
+    fn given_a_reserved_transfer_when_a_segment_is_staged_should_charge_its_bytes_once() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), USED)));
+        let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
+        node.observe(RESERVE + 200, USED);
+        let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1).unwrap();
+        assert!(slot.reserve(200, 50, 50));
+        drop(USAGE.charge(90));
+        slot.staged(90);
+        assert_eq!(node.free_bytes(), RESERVE);
+        assert_eq!(node.pending_bytes(), 110);
+        drop(slot);
+        assert_eq!(node.free_bytes(), RESERVE + 110);
+    }
 
     #[test]
     fn given_no_sample_when_asked_should_not_refuse() {

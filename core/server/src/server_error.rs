@@ -23,6 +23,7 @@ use partitions::{PartitionRecoveryError, StoreViewRequest};
 use server_common::log::LogError;
 use shard::ShardCtorError;
 use std::error::Error as _;
+use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -32,9 +33,18 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[non_exhaustive]
 pub enum ServerError {
     #[error(
-        "storage at {path} does not match this build's storage format; startup refused without modifying data. No in-place upgrade is supported"
+        "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade of this storage is supported",
+        StorageMarkerText(.found.as_deref()),
+        StorageMarkerText(Some(*.expected))
     )]
-    UnsupportedStorage { path: PathBuf },
+    UnsupportedStorage {
+        path: PathBuf,
+        /// The first bytes of the marker file. `None` for a directory that
+        /// holds files and no marker file.
+        found: Option<Vec<u8>>,
+        /// The marker of this build.
+        expected: &'static [u8],
+    },
     #[error("cannot validate or publish the storage format at {path}: {source}")]
     StorageFormatIo {
         path: PathBuf,
@@ -594,6 +604,20 @@ pub enum ServerError {
     GeoPeer { origin: String, reason: String },
     #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
     GeoPeerCopy { origin: String, reason: String },
+}
+
+/// A storage format marker as a refusal prints it, `None` for no marker
+/// file. A marker file can hold any bytes, so they print lossy and escaped:
+/// no control byte reaches the terminal of the operator.
+struct StorageMarkerText<'a>(Option<&'a [u8]>);
+
+impl fmt::Display for StorageMarkerText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(marker) => write!(formatter, "{:?}", String::from_utf8_lossy(marker)),
+            None => formatter.write_str("absent"),
+        }
+    }
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]

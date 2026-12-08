@@ -19,7 +19,7 @@ use super::*;
 
 use consensus::{
     CLIENTS_TABLE_MAX, ConfigurationEpoch, GroupConfiguration, LearnerSet, LocalPipeline,
-    build_reply_message_with,
+    ReplicaSet, build_reply_message_with,
 };
 
 use consensus::PartitionsHandle;

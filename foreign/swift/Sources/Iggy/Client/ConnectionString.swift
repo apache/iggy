@@ -52,8 +52,8 @@ extension ClientConfiguration {
     ///   request timeout (30 seconds by default), and fails when the wait, or
     ///   the `reconnection_interval` pause, outlasts it. An explicit
     ///   `connect()` waits it out.
-    /// - The pending operation limits are checked and then ignored, because
-    ///   the client keeps no operations to replay after a session reset.
+    /// - `max_pending_operations` and `max_pending_operation_bytes` set
+    ///   ``pendingOperations``. A limit above `Int.max` counts as `Int.max`.
     public init(connectionString: String) throws {
         self = try ConnectionString.parse(connectionString)
     }
@@ -172,6 +172,11 @@ enum ConnectionString {
             case "max_pending_operations", "max_pending_operation_bytes":
                 guard value.allSatisfy({ $0.isASCII && $0.isNumber }), let limit = UInt64(value), limit > 0 else {
                     throw IggyError(.invalidConnectionString, context: "\(pair[0]) must be a positive integer")
+                }
+                if pair[0] == "max_pending_operations" {
+                    configuration.pendingOperations.maxOperations = Int(clamping: limit)
+                } else {
+                    configuration.pendingOperations.maxBytes = Int(clamping: limit)
                 }
             case "tls": tlsEnabled = try flag(value, option: pair[0])
             case "tls_domain": tls.domain = value

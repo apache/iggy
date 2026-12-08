@@ -990,7 +990,7 @@ impl ClusterState {
         })?;
         if self.moves.len() >= MAX_CLUSTER_OPERATIONS {
             let oldest = self
-                .oldest_prunable_move(&subject, partitions)
+                .oldest_prunable_move()
                 .ok_or(ManageClusterResult::HistoryFull)?;
             self.moves.remove(&oldest);
             self.requests
@@ -1270,44 +1270,15 @@ impl ClusterState {
             })
     }
 
-    /// The oldest move no reader needs. A completed move with a release
-    /// receipt stays while it is the newest move of a live partition
-    /// incarnation, the one record proving which nodes dropped their copies.
-    fn oldest_prunable_move(
-        &self,
-        subject: &MoveSubject,
-        partitions: &StreamsInner,
-    ) -> Option<u64> {
-        let mut newest: BTreeMap<(u64, u64), u64> = self
-            .moves
-            .values()
-            .map(|record| {
-                (
-                    (record.namespace, record.partition_incarnation),
-                    record.operation_id,
-                )
-            })
-            .collect();
-        newest.insert(
-            (subject.namespace.inner(), subject.partition_incarnation),
-            u64::MAX,
-        );
+    pub(crate) fn oldest_prunable_move(&self) -> Option<u64> {
         self.moves
             .values()
-            .find(|record| match record.phase {
-                MovePhase::Abandoned => true,
-                MovePhase::Completed => {
-                    let partition = (record.namespace, record.partition_incarnation);
-                    record.released_nodes == 0
-                        || newest.get(&partition) != Some(&record.operation_id)
-                        || !partitions.holds_partition(
-                            IggyNamespace::from_raw(record.namespace),
-                            record.partition_incarnation,
-                        )
-                }
-                MovePhase::Staging
-                | MovePhase::CutCommitted { .. }
-                | MovePhase::Confirmed { .. } => false,
+            .find(|record| {
+                !record.is_active()
+                    && !self
+                        .placements
+                        .values()
+                        .any(|placement| placement.inflight.contains(&record.operation_id))
             })
             .map(|record| record.operation_id)
     }

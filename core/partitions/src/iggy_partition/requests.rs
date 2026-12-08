@@ -1156,6 +1156,10 @@ where
             return;
         }
 
+        if self.handover_drain.is_some() || self.open_cut().is_some() {
+            self.deny_queued_requests("partition handover").await;
+            return;
+        }
         self.resynchronize_consumer_offset_reservations();
         let mut promoted = 0;
         let mut consecutive_denials = 0usize;

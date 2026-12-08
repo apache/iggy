@@ -141,24 +141,28 @@ mod fs_store {
     iggy_object_store::contract_cases!(fs_store);
     iggy_object_store::if_absent_contract_cases!(fs_store);
     fs_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(fs_store);
 }
 
 mod memory_store {
     iggy_object_store::contract_cases!(memory_store);
     iggy_object_store::if_absent_contract_cases!(memory_store);
     memory_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(memory_store);
 }
 
 mod mock_s3_store {
     iggy_object_store::contract_cases!(mock_s3_store);
     iggy_object_store::if_absent_contract_cases!(mock_s3_store);
     mock_s3_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(mock_s3_store);
 }
 
 mod slow_mock_s3_store {
     iggy_object_store::contract_cases!(slow_mock_s3_store);
     iggy_object_store::if_absent_contract_cases!(slow_mock_s3_store);
     slow_mock_s3_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(slow_mock_s3_store);
 }
 
 mod without_conditional_create {

@@ -64,6 +64,7 @@ use metadata::stm::StateMachine;
 use metadata::stm::shadow::{
     ShadowReadCache, ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget,
 };
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, Streams, StreamsInner, Topic};
 use metadata::stm::user::{Users, UsersInner};
 use metadata::{IggyMetadata, MuxStateMachine};
@@ -163,6 +164,7 @@ fn metadata_prepares(head: u64, view: u32) -> Vec<Message<PrepareHeader>> {
                 header.op = op;
                 header.parent = parent;
                 header.timestamp = op;
+                header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
                 header.size = u32::try_from(size).unwrap();
                 header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
                 header.checksum = header.identity_checksum();
@@ -436,7 +438,13 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     shape: impl FnOnce(&mut Topic),
 ) -> (IoTestShard<B>, TaggedSender) {
     test_owner_of_metadata(bus, store, budgets, |inner| {
-        shape(&mut inner.items.make_mut(0).expect("the stream").topics[0]);
+        shape(
+            &mut inner
+                .items
+                .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+                .expect("the stream")
+                .topics[0],
+        );
     })
 }
 
@@ -503,7 +511,7 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
         ));
     }
     stream.topics.insert(topic);
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     shape(&mut inner);
     let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);

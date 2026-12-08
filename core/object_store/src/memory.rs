@@ -92,13 +92,22 @@ impl ObjectStore for MemoryStore {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        self.put_with_etag(key, body, options).await.map(drop)
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
-        self.objects
-            .borrow_mut()
-            .insert(key, bytes, crc32c, options, SystemTime::now())
+        let mut objects = self.objects.borrow_mut();
+        objects.insert(key, bytes, crc32c, options, SystemTime::now())?;
+        Ok(objects.etag(key))
     }
 
     async fn get_range(
@@ -203,7 +212,8 @@ impl Objects {
     ///
     /// # Errors
     /// [`ObjectStoreError::PreconditionFailed`] for a [`PutMode::IfAbsent`]
-    /// put over an object.
+    /// put over an object, and for a [`PutMode::IfMatch`] put that finds no
+    /// object of its etag.
     pub fn insert(
         &mut self,
         key: &str,
@@ -237,6 +247,10 @@ impl Objects {
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn etag(&self, key: &str) -> Option<String> {
+        self.objects.get(key).map(|object| object.etag.clone())
     }
 
     /// # Errors
@@ -365,6 +379,33 @@ mod tests {
         assert_eq!(second.crc32c, Some(crc32c::crc32c(b"second")));
         assert_eq!(store.len(), 1);
         assert!(!store.is_empty());
+    }
+
+    #[test]
+    fn given_an_etag_when_putting_if_it_matches_should_replace_only_the_object_of_that_etag() {
+        let store = MemoryStore::new();
+        let put = |bytes: &'static [u8], mode: PutMode| {
+            block_on(store.put(
+                "a/b",
+                PutBody::from_bytes(Bytes::from_static(bytes)),
+                &PutOptions {
+                    mode,
+                    ..PutOptions::default()
+                },
+            ))
+        };
+        let refused = |result: Result<(), ObjectStoreError>| {
+            matches!(result, Err(ObjectStoreError::PreconditionFailed { .. }))
+        };
+
+        assert!(refused(put(b"none", PutMode::IfMatch("0".to_owned()))));
+        put(b"first", PutMode::Overwrite).unwrap();
+        let first = block_on(store.head("a/b")).unwrap().etag;
+        put(b"second", PutMode::IfMatch(first.clone())).unwrap();
+
+        assert!(refused(put(b"stale", PutMode::IfMatch(first))));
+        let stored = block_on(store.get_range("a/b", 0..u64::MAX)).unwrap();
+        assert_eq!(stored.bytes, Bytes::from_static(b"second"));
     }
 
     #[test]

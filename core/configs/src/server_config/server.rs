@@ -989,6 +989,11 @@ mod tests {
             ("IGGY_GEO_PEERS_0_URL_STYLE", "path"),
             ("IGGY_GEO_PEERS_0_ACCESS_KEY_ID", "AKIDPEEREXAMPLE"),
             ("IGGY_GEO_PEERS_0_SECRET_ACCESS_KEY", "peerSecretKeyExample"),
+            (
+                "IGGY_GEO_PEERS_0_ROLE_ARN",
+                "arn:aws:iam::210987654321:role/iggy-geo-reader",
+            ),
+            ("IGGY_GEO_PEERS_0_EXTERNAL_ID", "dc-a-reads-dc-b"),
         ];
         let known = ServerConfig::all_env_var_names();
         for (name, value) in vars {
@@ -1024,10 +1029,16 @@ mod tests {
         assert_eq!(peer.url_style, S3UrlStyle::Path);
         assert_eq!(peer.access_key_id, "AKIDPEEREXAMPLE");
         assert_eq!(peer.secret_access_key, "peerSecretKeyExample");
+        assert_eq!(
+            peer.role_arn,
+            "arn:aws:iam::210987654321:role/iggy-geo-reader"
+        );
+        assert_eq!(peer.external_id, "dc-a-reads-dc-b");
         assert!(!peer.keep_copy, "a peer keeps no copy unless it asks");
         cfg.validate()
             .expect("a geo section from the environment validates");
         assert!(!cfg.to_string().contains("peerSecretKeyExample"));
+        assert!(!cfg.to_string().contains("dc-a-reads-dc-b"));
         assert!(
             !known.contains(&"IGGY_GEO_PEERS_16_ORIGIN"),
             "env overrides stop at geo::MAX_PEERS"

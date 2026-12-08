@@ -91,6 +91,7 @@ pub enum PlacementPhase {
 /// One committed partition group as a placement reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementGroup {
+    pub configuration_epoch: u64,
     pub namespace: IggyNamespace,
     pub partition_incarnation: u64,
     /// Node ids in member order, the static roster for a partition without a
@@ -576,6 +577,7 @@ impl StreamsInner {
         static_members: &[u8],
     ) -> Option<PlacementGroup> {
         Some(PlacementGroup {
+            configuration_epoch: partition.configuration_epoch,
             namespace: IggyNamespace::try_new(stream_id, topic_id, partition.id)?,
             partition_incarnation: partition.created_revision,
             members: partition.members.map_or_else(

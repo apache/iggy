@@ -171,7 +171,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
             topic.consumer_groups.insert(group_id, Box::new(group));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _owner_sender) = owner_with_metadata(&bus, config, namespace, metadata);
@@ -598,7 +598,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
     owner.shards_table.insert(
@@ -733,7 +733,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let users = Users::default();
     users.ensure_root_user("iggy", "password-hash");
     let metadata = PollTestMetadata::new((users, (inner.into(), ())));
@@ -1012,7 +1012,7 @@ impl BoundPoll {
                 .insert(BOUND_GROUP, Box::new(self.group.clone()));
             stream.topics.insert(topic);
             let mut inner = StreamsInner::default();
-            inner.items.insert(Arc::new(stream));
+            inner.items.insert(Arc::new(stream), WITHOUT_OP);
             let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
             let (owner, inbox) =
                 owner_with_metadata(&self.bus, self.config.clone(), self.namespace, metadata);

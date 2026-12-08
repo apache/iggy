@@ -346,7 +346,11 @@ mod tests {
         }
         let plain = StreamsInner::new();
         let mut tiered = movable();
-        tiered.items.make_mut(0).unwrap().topics[0]
+        tiered
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
             .resolved
             .tiered_storage = true;
         let claim = |successor| StoreClaim {
@@ -395,7 +399,11 @@ mod tests {
     fn given_a_claim_transfer_when_reported_should_fence_the_old_owner_and_refuse_its_stale_claim()
     {
         let mut inner = movable();
-        inner.items.make_mut(0).unwrap().topics[0]
+        inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
             .resolved
             .tiered_storage = true;
         let mut op = 100;
@@ -531,7 +539,11 @@ mod tests {
         store_data: bool,
     ) -> StreamsInner {
         let mut inner = movable();
-        inner.items.make_mut(0).unwrap().topics[0]
+        inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
             .resolved
             .tiered_storage = store_data;
         inner.cluster.store.claim = claim;
@@ -570,7 +582,11 @@ mod tests {
         let lacks = |inner: &StreamsInner, node| inner.placing_partitions_without(node, 3);
         assert_eq!(lacks(&inner, 2), [], "the topic places no batches");
 
-        inner.items.make_mut(0).unwrap().topics[0]
+        inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
             .resolved
             .runtime
             .places_batches = true;

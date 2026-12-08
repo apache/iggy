@@ -514,6 +514,75 @@ async fn given_a_bus_cap_of_two_replies_when_five_are_queued_for_one_peer_should
     assert_eq!(sent_groups, groups);
 }
 
+/// A receiver drops the link on a frame above its bus cap, so a descriptor
+/// goes out only when it fits. One at the cap still goes out.
+#[compio::test]
+async fn given_a_transfer_descriptor_above_the_bus_cap_when_answering_a_request_should_send_the_refusal()
+ {
+    const REQUESTER: u8 = 1;
+    const NONCE: u128 = 7;
+    const VIEW: u32 = 3;
+    const COMMIT_OP: u64 = 5;
+    const COMMIT_MAX: u64 = 9;
+    let (owner, sent) = batch_owner(0, VIEW, &Rc::new(Cell::new(None)));
+    let consensus = metadata_consensus(&owner);
+    let manifest = [
+        StateArtifact::for_bytes(artifact_kind::METADATA_SNAPSHOT, COMMIT_OP, b"snapshot"),
+        StateArtifact::for_bytes(artifact_kind::CLIENT_TABLE, COMMIT_OP, b"table"),
+    ];
+    let refusal_size = size_of::<StateTransferTargetHeader>();
+    let descriptor_size = refusal_size + consensus::encode_state_manifest(&manifest).len();
+
+    for (cap, available, frame_size) in [
+        (descriptor_size, 1, descriptor_size),
+        (descriptor_size - 1, 0, refusal_size),
+    ] {
+        owner.set_bus_max_message_size(cap);
+        sent.borrow_mut().clear();
+
+        owner
+            .send_state_transfer_target(
+                consensus.cluster(),
+                consensus.replica(),
+                consensus.members(),
+                TransferPeer::Member(REQUESTER),
+                NONCE,
+                METADATA_GROUP,
+                consensus.partition_incarnation(),
+                consensus.configuration_epoch(),
+                crate::TransferDescriptor::available(&manifest, COMMIT_OP, VIEW, COMMIT_MAX),
+            )
+            .await;
+
+        let replies: Vec<_> = sent
+            .borrow()
+            .iter()
+            .map(|(peer, frame)| {
+                let reply = Message::<StateTransferTargetHeader>::try_from(Owned::copy_from_slice(
+                    frame.as_slice(),
+                ))
+                .unwrap();
+                let header = reply.header();
+                (
+                    *peer,
+                    header.nonce,
+                    header.available,
+                    header.unavailable_transient,
+                    header.size as usize,
+                    header.view,
+                    header.commit_max,
+                )
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [(REQUESTER, NONCE, available, 0, frame_size, VIEW, COMMIT_MAX)],
+            "bus cap {cap}: (peer, nonce, available, transient, frame size, view, commit max) \
+             of each reply"
+        );
+    }
+}
+
 /// The read cache that a topic sets reaches each of its partitions: its
 /// size shared between them, its readahead as it is, and zero as a value
 /// that keeps nothing. What the topic leaves unset is the shard's.

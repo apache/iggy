@@ -27,6 +27,8 @@
 //! which is precisely the input under test. The SDK is still used for setup and
 //! for reading the log back, where it is the more honest observer.
 
+mod placement_upgrade;
+
 use super::partition_primary_routing::{partition_route, pause_node};
 use super::register_forwarding::connect_without_login;
 use super::wait_for_proven_storage;

@@ -35,9 +35,10 @@ use server_common::iobuf::Owned;
 #[derive(Clone, Copy)]
 pub struct CutPull {
     op: u64,
-    node: u8,
+    pub(super) node: u8,
     nonce: u128,
     sent_at: u64,
+    pub(super) transfer_epoch: Option<u64>,
 }
 
 impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, SB> {
@@ -50,6 +51,18 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             let Some(member) = consensus.members().member(node) else {
                 return;
             };
+            if self.metadata_cut_pull.get().is_some_and(|pull| {
+                pull.transfer_epoch.is_some()
+                    && self
+                        .metadata_transfer
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|session| {
+                            consensus.members().node(session.peer) == Some(pull.node)
+                        })
+            }) {
+                return;
+            }
             let op = consensus.commit_min().saturating_add(1);
             let now = self.ticks();
             if self.metadata_cut_pull.get().is_some_and(|pull| {
@@ -64,6 +77,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 node,
                 nonce,
                 sent_at: now,
+                transfer_epoch: None,
             }));
             self.send_request_prepares(
                 consensus,
@@ -132,6 +146,20 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 .ok()
                 .and_then(|op| journal.header(op).map(|h| *h))
             else {
+                if request.from_op <= journal.snapshot_op() {
+                    self.send_repair_range_reply(
+                        consensus.cluster(),
+                        consensus.node_id(),
+                        node,
+                        Command::RangeEvicted,
+                        request.nonce,
+                        request.from_op,
+                        request.group,
+                        0,
+                        consensus.configuration_epoch(),
+                    )
+                    .await;
+                }
                 return;
             };
             let Some(prepare) = journal.entry(&header).await else {
@@ -162,6 +190,22 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         })
     }
 
+    #[allow(clippy::future_not_send)]
+    async fn start_cut_transfer(&self, consensus: &VsrConsensus<B>, sender: u8, epoch: u64) {
+        let Some(peer) = consensus.members().member(sender) else {
+            return;
+        };
+        if let Some(mut pull) = self.metadata_cut_pull.get() {
+            pull.transfer_epoch = Some(epoch);
+            self.metadata_cut_pull.set(Some(pull));
+        }
+        if consensus.state_transfer_stage() == StateTransferStage::Idle {
+            consensus.begin_state_transfer_await();
+        }
+        self.arm_metadata_transfer(consensus, peer).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub(super) fn install_metadata_cut_history<'a>(
         &'a self,
         reply: &'a Message<RepairRangeReplyHeader>,
@@ -186,7 +230,10 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }
             if envelope.replica != sender
                 || consensus.members().member(sender).is_none()
-                || envelope.command != Command::RepairDone
+                || !matches!(
+                    envelope.command,
+                    Command::RepairDone | Command::RangeEvicted
+                )
                 || envelope.cluster != consensus.cluster()
                 || envelope.group != consensus.group()
                 || envelope.partition_incarnation != 0
@@ -201,25 +248,17 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             {
                 return;
             }
-            let Some(body) = control_suffix_body_verified(reply, envelope.checksum_body) else {
+            if envelope.command == Command::RangeEvicted {
+                if reply.body().is_empty() {
+                    self.start_cut_transfer(consensus, sender, envelope.configuration_epoch)
+                        .await;
+                }
                 return;
-            };
-            let Ok(prepare) = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(body))
-            else {
+            }
+            let Some(prepare) = cut_prepare(reply, consensus.configuration_epoch()) else {
                 return;
             };
             let header = *prepare.header();
-            if header.op != envelope.op
-                || header.group != envelope.group
-                || header.cluster != envelope.cluster
-                || header.command != Command::Prepare
-                || header.size as usize != body.len()
-                || header.configuration_epoch != consensus.configuration_epoch()
-                || header.checksum == 0
-                || verify_prepare_integrity(&header, body).is_err()
-            {
-                return;
-            }
             let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
                 return;
             };
@@ -247,11 +286,24 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 let Some(op) = usize::try_from(header.op).ok() else {
                     return;
                 };
-                let existing = journal.header(op).map(|h| h.checksum);
-                if existing.is_some_and(|checksum| checksum != header.checksum) {
-                    return;
+                let existing = journal
+                    .header(op)
+                    .map(|stored| (stored.view, stored.checksum));
+                let replace = existing.is_some_and(|(_, checksum)| checksum != header.checksum);
+                if replace {
+                    if existing.is_some_and(|(view, _)| view >= header.view) {
+                        return;
+                    }
+                    consensus.lower_history_certificate(header.op, previous, header.parent);
+                    if !metadata.persist_superblock_if_needed(consensus).await
+                        || journal.truncate_from(header.op).await.is_err()
+                    {
+                        return;
+                    }
+                    consensus.sequencer().set_sequence(previous);
+                    consensus.set_last_prepare_checksum(header.parent);
                 }
-                if existing.is_none() && journal.append(prepare).await.is_err() {
+                if (replace || existing.is_none()) && journal.append(prepare).await.is_err() {
                     return;
                 }
             }
@@ -267,4 +319,23 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }
         })
     }
+}
+
+fn cut_prepare(
+    reply: &Message<RepairRangeReplyHeader>,
+    epoch: u64,
+) -> Option<Message<PrepareHeader>> {
+    let envelope = reply.header();
+    let body = control_suffix_body_verified(reply, envelope.checksum_body)?;
+    let prepare = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(body)).ok()?;
+    let header = prepare.header();
+    (header.op == envelope.op
+        && header.group == envelope.group
+        && header.cluster == envelope.cluster
+        && header.command == Command::Prepare
+        && header.size as usize == body.len()
+        && header.configuration_epoch == epoch
+        && header.checksum != 0
+        && verify_prepare_integrity(header, body).is_ok())
+    .then_some(prepare)
 }

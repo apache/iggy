@@ -17,22 +17,6 @@
 
 use super::*;
 
-const JOB_RETRY_OPS: u64 = JOB_SLOTS as u64 / CHECKPOINT_JOB_RETRY_DIVISOR;
-
-/// Polls before a parked job counts as hung. Each one waits a millisecond.
-const JOB_POLL_BUDGET: usize = 10_000;
-
-/// Await every job started so far and return how many there were.
-#[allow(clippy::future_not_send)]
-async fn await_jobs(jobs: &JobHandles) -> usize {
-    let started: Vec<_> = jobs.borrow_mut().drain(..).collect();
-    let count = started.len();
-    for job in started {
-        job.await.unwrap();
-    }
-    count
-}
-
 fn spawn_replicate(md: &Rc<JobMetadata>, op: u64) -> compio::runtime::JoinHandle<()> {
     let prepare = primary_prepare(md, op);
     let md = Rc::clone(md);
@@ -83,6 +67,7 @@ async fn persist_initial_snapshot(md: &JobMetadata) {
         .persist(&md.coordinator.as_ref().unwrap().snapshot_path())
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(md);
 }
 
 #[compio::test]
@@ -320,28 +305,6 @@ async fn given_an_offer_read_in_flight_when_a_checkpoint_job_captures_should_ref
     assert_eq!(await_jobs(&jobs).await, 1);
 }
 
-/// The snapshot file holds the live state at its op, with the client table and
-/// change log of that commit. Call it before anything commits past the op.
-fn assert_snapshot_holds_live_state(md: &JobMetadata) {
-    let path = md.coordinator.as_ref().unwrap().snapshot_path();
-    let file = std::fs::read(&path).unwrap();
-    let (payload, _) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
-    let (loaded, _) = IggySnapshot::load(&path).unwrap();
-    assert_eq!(
-        loaded.sequence_number(),
-        md.consensus.as_ref().unwrap().commit_min()
-    );
-    let mut expected =
-        IggySnapshot::create(&*md.mux_stm, loaded.sequence_number(), loaded.created_at()).unwrap();
-    expected.snapshot.client_table = Some(md.client_table.borrow().to_snapshot());
-    expected.snapshot.change_log = md.change_log.snapshot();
-    assert_eq!(
-        payload,
-        expected.encode().unwrap(),
-        "the job captured a state other than its commit's"
-    );
-}
-
 /// A job stopped at any crash boundary releases its lease, and an unstopped one
 /// captures exactly the state of the commit that started it.
 #[compio::test]
@@ -567,6 +530,87 @@ async fn given_commits_lagging_the_journal_when_committing_should_start_one_job_
     assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
 }
 
+/// Damages `segment`, a file that the primary `md` lists, and builds an
+/// offer, which reads every listed file. Fails unless the offer is
+/// refused and the file is recorded as one that did not read.
+#[allow(clippy::future_not_send)]
+async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
+    let coordinator = md.coordinator.as_ref().unwrap();
+    break_listed_file(
+        &coordinator.snapshot_path(),
+        segment,
+        ListedFileFault::Damaged,
+    );
+    let refused = md.state_transfer_offer().await;
+    assert!(
+        matches!(
+            refused,
+            Err(StateTransferUnavailable::SnapshotUnreadable(
+                SnapshotError::ChecksumMismatch { .. }
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(coordinator.listed_segment_unreadable.get());
+}
+
+/// Each root lists the file until a checkpoint writes every stream, and a
+/// boot is refused until then, so that checkpoint must not wait for half
+/// the WAL. A read fault that lasts brings the file back after each such
+/// checkpoint, so the next one waits for the retry distance.
+#[compio::test]
+async fn given_a_listed_segment_file_that_did_not_read_when_one_op_commits_should_start_a_job_whose_root_lists_no_old_file_and_space_the_next_one()
+ {
+    const FIRST_OP: u64 = JOB_TRIGGER_OP + 1;
+    const RETRY_OP: u64 = FIRST_OP + JOB_RETRY_OPS;
+    let dir = tempfile::tempdir().unwrap();
+    let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    let root = coordinator.snapshot_path();
+    commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+    assert_eq!(await_jobs(&jobs).await, 1);
+    let old = coordinator.checkpoint_segments.borrow().clone();
+    offer_over_a_damaged_listed_file(&md, &old[0]).await;
+
+    commit_on_primary(&md, FIRST_OP..=FIRST_OP).await;
+
+    assert_eq!(
+        await_jobs(&jobs).await,
+        1,
+        "the job must not wait for half the WAL"
+    );
+    assert_eq!(coordinator.last_checkpoint().0, FIRST_OP);
+    assert!(!coordinator.listed_segment_unreadable.get());
+    let rewritten = coordinator.checkpoint_segments.borrow().clone();
+    assert!(
+        rewritten.iter().all(|file| !old.contains(file)),
+        "the root of the job lists a file of the list that held the damaged one"
+    );
+    assert_eq!(segment_file_names(&root), listed_file_names(&rewritten));
+    assert_snapshot_holds_live_state(&md);
+
+    offer_over_a_damaged_listed_file(&md, &rewritten[0]).await;
+    commit_on_primary(&md, FIRST_OP + 1..=RETRY_OP - 1).await;
+    assert!(
+        jobs.borrow().is_empty(),
+        "the file started a second job inside the retry distance"
+    );
+    commit_on_primary(&md, RETRY_OP..=RETRY_OP).await;
+
+    assert_eq!(
+        await_jobs(&jobs).await,
+        1,
+        "the file must start a job again after the retry distance"
+    );
+    assert_eq!(coordinator.last_checkpoint().0, RETRY_OP);
+    assert!(!coordinator.listed_segment_unreadable.get());
+    let listed = coordinator.checkpoint_segments.borrow().clone();
+    assert!(listed.iter().all(|file| !rewritten.contains(file)));
+    assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+    assert_snapshot_holds_live_state(&md);
+}
+
 /// A journal at the margin gets its room from the next append, which trims
 /// or checkpoints inline, so a commit there starts no job.
 #[compio::test]
@@ -683,30 +727,18 @@ async fn given_a_job_waiting_on_the_journal_gate_when_the_checkpoint_lock_is_tak
         consensus.advance_commit_max(op);
         md.commit_journal().await;
     }
-    for _ in 0..JOB_POLL_BUDGET {
-        if coordinator.superblock_checkpoint_op.get() == JOB_TRIGGER_OP {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let newer_job = md.checkpoint_lock.acquire().await;
     assert_eq!(
         coordinator.superblock_checkpoint_op.get(),
         JOB_TRIGGER_OP,
         "the job's checkpoint must be durable while it waits on the gate"
     );
-    let newer_job = md.checkpoint_lock.try_acquire().unwrap();
     drop(gate);
 
-    let mut ended = Box::pin(await_jobs(&jobs));
-    let mut started = None;
-    for _ in 0..JOB_POLL_BUDGET {
-        if let std::task::Poll::Ready(count) = futures::poll!(&mut ended) {
-            started = Some(count);
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(started, Some(1), "the job must end without the lock");
+    let started = compio::time::timeout(Duration::from_secs(10), await_jobs(&jobs))
+        .await
+        .expect("the job must end without the lock");
+    assert_eq!(started, 1);
     assert_eq!(journal_floor(&md), 0, "the trim is the lock holder's");
     assert_eq!(COMPLETED_CHECKPOINTS.get(), 0);
     drop(newer_job);
@@ -734,12 +766,7 @@ async fn given_a_job_waiting_on_the_journal_gate_when_asked_should_report_a_pend
         !md.checkpoint_trim_pending(),
         "a held gate alone is no pending trim"
     );
-    for _ in 0..JOB_POLL_BUDGET {
-        if md.checkpoint_trim_pending() {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    drop(md.checkpoint_lock.acquire().await);
     assert!(
         md.checkpoint_trim_pending(),
         "a job that waits for the gate must report its trim"
@@ -779,7 +806,7 @@ async fn given_a_running_job_when_a_snapshot_is_installed_should_wait_for_its_wr
     let install = compio::runtime::spawn({
         let md = Rc::clone(&md);
         async move {
-            md.install_state_transfer(&bytes, table, INSTALLED, INSTALLED)
+            md.install_state_transfer(&bytes, Vec::new(), table, INSTALLED, INSTALLED)
                 .await
         }
     });

@@ -40,10 +40,12 @@ const CHECKSUM_LEN: usize = 8;
 const STATIC_LEN: usize = HEAD_LEN + CHECKSUM_LEN;
 /// Slot and storage incarnation.
 const IDENTITY_LEN: usize = 1 + 16;
-const MAX_IDENTITIES: usize = u32::BITS as usize;
+const MAX_IDENTITIES: usize = u8::MAX as usize;
 
 #[derive(Debug, Error)]
 pub enum RetiredNodesError {
+    #[error("the retired voter record cannot hold more than {MAX_IDENTITIES} disk identities")]
+    TooManyIdentities,
     #[error("cannot read or write the retired voters at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -142,7 +144,9 @@ impl RetiredVoters {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>, RetiredNodesError> {
+        let count =
+            u8::try_from(self.disks.len()).map_err(|_| RetiredNodesError::TooManyIdentities)?;
         let version = if self.disks.is_empty() {
             STATIC_VERSION
         } else {
@@ -153,7 +157,7 @@ impl RetiredVoters {
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&self.static_fences.to_le_bytes());
         if version == IDENTITY_VERSION {
-            bytes.push(u8::try_from(self.disks.len()).unwrap_or(u8::MAX));
+            bytes.push(count);
             for disk in &self.disks {
                 bytes.push(disk.slot);
                 bytes.extend_from_slice(&u128::from(disk.incarnation).to_le_bytes());
@@ -161,7 +165,7 @@ impl RetiredVoters {
         }
         let checksum = calculate_checksum(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
-        bytes
+        Ok(bytes)
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -178,7 +182,7 @@ impl RetiredVoters {
             IDENTITY_VERSION => {
                 let count = usize::from(*body.get(HEAD_LEN)?);
                 let entries = body.get(HEAD_LEN + 1..)?;
-                if count > MAX_IDENTITIES || entries.len() != count * IDENTITY_LEN {
+                if entries.len() != count * IDENTITY_LEN {
                     return None;
                 }
                 entries
@@ -290,7 +294,7 @@ pub async fn record(directory: &Path, retired: &RetiredVoters) -> Result<(), Ret
         directory,
         RETIRED_NODES_FILE,
         RETIRED_NODES_TEMPORARY_FILE,
-        retired.encode(),
+        retired.encode()?,
     )
     .await
     .map_err(|source| RetiredNodesError::Io {
@@ -309,7 +313,31 @@ fn occupant(occupants: &[(u8, StorageIncarnation)], slot: u8) -> Option<StorageI
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use tempfile::tempdir;
+
+    #[compio::test]
+    async fn given_a_reused_slot_when_the_identity_count_fills_should_preserve_every_durable_fence()
+    {
+        let directory = tempdir().unwrap();
+        let mut voters = RetiredVoters::default();
+        for incarnation in 1..=MAX_IDENTITIES {
+            let owners = [(1, disk(incarnation as u128))];
+            voters = voters.apply(node_bit(1), 0, &owners);
+            if incarnation == 33 || incarnation == MAX_IDENTITIES {
+                record(directory.path(), &voters).await.unwrap();
+                assert_eq!(load(directory.path()).await.unwrap(), voters);
+            }
+        }
+        let full = voters.apply(node_bit(1), 0, &[(1, disk(256))]);
+        assert!(matches!(
+            record(directory.path(), &full).await,
+            Err(RetiredNodesError::TooManyIdentities)
+        ));
+        let restored = load_blocking(directory.path()).unwrap();
+        assert_eq!(restored, voters);
+        assert_eq!(restored.enforced(&[(1, disk(1))]), node_bit(1));
+    }
 
     #[compio::test]
     async fn given_no_file_when_loading_should_retire_nothing() {

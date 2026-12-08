@@ -49,8 +49,7 @@ where
     ///
     /// # Errors
     /// If this node is not a voter of `configuration`, its epoch does not
-    /// follow the installed one, an op above the commit point remains, or
-    /// `view` does not follow the current view.
+    /// follow the installed one, or an op above the commit point remains.
     pub fn enter_configuration(
         &mut self,
         configuration: GroupConfiguration,
@@ -84,12 +83,7 @@ where
             return Err(EntryError::Uncommitted { commit, op });
         }
         let current = self.view.get();
-        if view <= current {
-            return Err(EntryError::View {
-                current,
-                target: view,
-            });
-        }
+        let late = view <= current;
         let pipeline = std::mem::take(&mut *self.pipeline.borrow_mut());
         let mut entered = Self::with_member_index(
             self.cluster,
@@ -142,8 +136,10 @@ where
         entered
             .last_prepare_checksum
             .set(self.last_prepare_checksum.get());
-        entered.view_durable.set(self.view_durable.get());
-        entered.log_view_durable.set(self.log_view_durable.get());
+        if !late {
+            entered.view_durable.set(self.view_durable.get());
+            entered.log_view_durable.set(self.log_view_durable.get());
+        }
         entered.retired_nodes.set(self.retired_nodes.get());
         *entered.loopback_notifier.get_mut() = self.loopback_notifier.borrow_mut().take();
         *entered.loopback_queue.get_mut() = std::mem::take(&mut *self.loopback_queue.borrow_mut());
@@ -154,13 +150,13 @@ where
             installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
             node,
         }));
-        entered.set_view(view);
+        entered.set_view(view.max(current));
         entered.log_view.set(view);
         entered.view_start_head.set(op);
         let recovering = self.is_storage_recovering();
         self.adopt(entered);
         self.init();
-        if recovering {
+        if recovering || late {
             self.require_recovery_view();
         }
         Ok(())

@@ -866,38 +866,14 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
     );
 }
 
-/// Multi-shard scenario: only the partition whose hash maps to
-/// `self.shard_id` is materialised; every other namespace gets a
-/// `shards_table` row pointing at the owning shard but no
-/// `IggyPartition` instance.
 #[compio::test]
 async fn reconcile_only_materialises_namespaces_owned_by_self() {
     let tmp = TempDir::new().expect("tempdir for system path");
     let config = test_config(&tmp);
     let total_shards: u16 = 4;
     let placement = PartitionShards::new(total_shards, false);
-
-    // Pick a partition count where the murmur3 distribution lands
-    // entries on at least two distinct shards out of four, then
-    // run the test against the most-loaded shard. This makes the
-    // assertion "self_owned > 0 && routed_only > 0" structural
-    // rather than dependent on a fixed shard_id matching the
-    // arbitrary hash output.
     let partition_count: u32 = 16;
-    let mut counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
-    for partition_id in 0..partition_count {
-        let ns = IggyNamespace::new(0, 0, partition_id as usize);
-        *counts.entry(placement.shard_for(&ns)).or_insert(0) += 1;
-    }
-    let (shard_id, _) = counts
-        .iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(s, c)| (*s, *c))
-        .expect("hash distribution must populate at least one shard");
-    assert!(
-        counts.len() >= 2,
-        "test partition count must yield a multi-shard distribution; got {counts:?}"
-    );
+    let shard_id = 1;
 
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-shard-aware");
@@ -943,14 +919,8 @@ async fn reconcile_only_materialises_namespaces_owned_by_self() {
         owned,
         "IggyPartitions size must match the count of self-owned namespaces"
     );
-    assert!(
-        owned > 0,
-        "test must run on a shard that owns ≥ 1 partition"
-    );
-    assert!(
-        routed_only > 0,
-        "test must run with ≥ 1 partition owned by another shard"
-    );
+    assert_eq!(owned, 4);
+    assert_eq!(routed_only, 12);
 }
 
 /// `CreatePartitions` on an existing topic adds new namespaces; the

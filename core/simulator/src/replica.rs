@@ -35,6 +35,7 @@ use message_bus::MessageBus;
 use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::impls::recovery::{remove_unlisted_segment_files, verify_checkpoint_pairing};
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
 use metadata::stm::snapshot::RestoreSnapshot;
@@ -107,15 +108,23 @@ pub const SIM_INBOX_CAPACITY: usize = 8192;
 ///
 /// A file that exists but does not load panics rather than reading as `None`:
 /// production refuses boot on a torn snapshot, and booting empty instead would turn
-/// a storage fault into the silent state loss this path exists to prevent.
+/// a storage fault into the silent state loss this path exists to prevent. A
+/// lookup that fails panics for the same reason.
 ///
 /// # Panics
-/// If `snapshot.bin` exists but cannot be read or decoded.
+/// If the lookup of `snapshot.bin` fails, or if it exists but cannot be read or
+/// decoded.
 fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u128)> {
     let path = data_dir
         .join(metadata::impls::METADATA_DIR)
         .join(metadata::impls::SNAPSHOT_FILE_NAME);
-    if !path.exists() {
+    let exists = path.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "metadata checkpoint at {} cannot be looked up: {error}",
+            path.display(),
+        )
+    });
+    if !exists {
         return None;
     }
     let loaded = IggySnapshot::load(&path).unwrap_or_else(|error| {
@@ -158,7 +167,9 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
 /// # Panics
 /// Panics if `senders` is not in canonical order (a bug in the caller's
 /// mesh construction), or if `reader_bundle` disagrees with `shard_idx`
-/// (peer without a bundle, or shard 0 with one).
+/// (peer without a bundle, or shard 0 with one). Panics also if the
+/// superblock of shard 0 records a checkpoint that the root on disk does
+/// not pair with: the server refuses that boot.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn new_shard(
     replica_id: u8,
@@ -251,6 +262,32 @@ pub fn new_shard(
     let checkpoint_seq = local_checkpoint
         .as_ref()
         .map_or(0, |(snapshot, _)| snapshot.snapshot().sequence_number);
+    // As the server boot does, and in its order. First the pairing check: a
+    // root that does not pair with the superblock refuses the boot and keeps
+    // every file. Then the removal: the crash dropped the record of each
+    // segment file that no root lists, so nothing else removes such a file.
+    if let Some(data_dir) = data_dir.as_deref().filter(|_| shard_idx == 0) {
+        let metadata_dir = data_dir.join(metadata::impls::METADATA_DIR);
+        let checkpoint_checksum = local_checkpoint
+            .as_ref()
+            .map_or(0, |(_, checksum)| *checksum);
+        verify_checkpoint_pairing(
+            recovered_state,
+            checkpoint_seq,
+            checkpoint_checksum,
+            &metadata_dir,
+        )
+        .unwrap_or_else(|error| {
+            panic!("metadata checkpoint does not pair with the superblock: {error}")
+        });
+        remove_unlisted_segment_files(
+            &metadata_dir,
+            local_checkpoint
+                .as_ref()
+                .map_or_default(|(snapshot, _)| snapshot.segments()),
+        )
+        .expect("the metadata directory of a simulator replica is readable");
+    }
 
     let (recovered_commit, chain_break_op) = metadata_journal
         .as_ref()
@@ -449,6 +486,7 @@ pub fn new_shard(
     if let Some(coordinator) = metadata.coordinator.as_mut() {
         coordinator.use_synchronous_io();
     }
+    metadata.verify_checkpoints();
     // Default-config PAT cap, so the sim admits exactly what a
     // default-configured server does.
     metadata.set_max_tokens_per_user(PersonalAccessTokenConfig::default().max_tokens_per_user);
@@ -456,8 +494,10 @@ pub fn new_shard(
     // Both halves are load-bearing: the pairing keeps a later view-change superblock
     // write from regressing to `(0, 0)`, and the folded table is the floor the replayed
     // suffix advances, so a session below the drained prefix keeps its watermark.
+    // The seed takes the segment files that the loaded root lists, so the first
+    // root that drops one removes its file.
     if let Some((snapshot, checksum)) = local_checkpoint.as_ref() {
-        metadata.seed_checkpoint_ref(snapshot.snapshot().sequence_number, *checksum);
+        metadata.seed_checkpoint_ref(snapshot, *checksum);
         if let Some(table) = snapshot.snapshot().client_table.clone() {
             let restored = ClientTable::from_snapshot(table)
                 .expect("the local checkpoint's client table decodes");

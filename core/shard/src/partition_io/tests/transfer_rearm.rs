@@ -1280,7 +1280,7 @@ async fn given_backup_of_a_group_when_its_transfer_is_requested_should_refuse_wi
 }
 
 /// A test owner whose served-payload budget holds one transfer slot.
-fn one_transfer_slot_owner(bus: &Rc<IggyMessageBus>) -> (IoTestShard, TaggedSender) {
+pub(super) fn one_transfer_slot_owner(bus: &Rc<IggyMessageBus>) -> (IoTestShard, TaggedSender) {
     let (owner, sender) = test_owner(bus, None);
     owner.set_served_segment_cache_bytes_max(crate::PARTITION_ARTIFACT_LEN_DEFAULT);
     assert_eq!(owner.partition_transfer_admission_cap(), 1);

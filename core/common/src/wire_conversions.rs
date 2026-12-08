@@ -611,7 +611,8 @@ mirror_wire_enum!(
     UnavailableVoter,
     RackLoss,
     UniqueRepairSource,
-    StoreDuty
+    StoreDuty,
+    ConfigurationEpochExhausted
 );
 mirror_wire_enum!(
     ClusterPlacementPhase,

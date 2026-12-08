@@ -20,7 +20,7 @@ use crate::{metadata_bootstrap, retired_nodes};
 use configs::cluster::ClusterNodeConfig;
 use consensus::{
     BootstrapEndpoint, BootstrapPhase, GroupConfiguration, MetadataBootstrap, MetadataHandle,
-    Sequencer as _, target_view_after,
+    Sequencer as _,
 };
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -143,6 +143,7 @@ impl MetadataTransitionDriver {
         .await;
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn advance<B, J, S, M, T, SB>(
         &self,
         shard: &IggyShard<B, J, S, M, T, SB>,
@@ -232,32 +233,40 @@ impl MetadataTransitionDriver {
             MetadataStep::Enter {
                 configuration,
                 view,
-            } => match consensus.enter_configuration_in_place(*configuration, view) {
-                Ok(()) => {
-                    // The entered view's log is the WAL through the cut, so it is
-                    // proven here and no view change certifies it.
-                    if let Some(journal) = metadata.journal.as_ref() {
-                        let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
-                        consensus.certify_view_log(op, checksum);
+            } => {
+                if matches!(record.phase, BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op)
+                {
+                    consensus.begin_storage_recovery();
+                }
+                match consensus.enter_configuration_in_place(*configuration, view) {
+                    Ok(()) => {
+                        // The entered view's log is the WAL through the cut, so it is
+                        // proven here and no view change certifies it.
+                        if !consensus.awaits_recovery_view()
+                            && let Some(journal) = metadata.journal.as_ref()
+                        {
+                            let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
+                            consensus.certify_view_log(op, checksum);
+                        }
+                        metadata.persist_superblock_if_needed(consensus).await;
+                        info!(
+                            operation_id,
+                            view,
+                            "Node {} entered metadata configuration epoch {} with voters {:?} at view {view}.",
+                            self.node,
+                            configuration.epoch(),
+                            configuration.members().nodes()
+                        );
                     }
-                    metadata.persist_superblock_if_needed(consensus).await;
-                    info!(
+                    Err(error) => warn!(
                         operation_id,
                         view,
-                        "Node {} entered metadata configuration epoch {} with voters {:?} at view {view}.",
+                        "Node {} cannot enter metadata configuration epoch {} yet: {error:?}",
                         self.node,
-                        configuration.epoch(),
-                        configuration.members().nodes()
-                    );
+                        configuration.epoch()
+                    ),
                 }
-                Err(error) => warn!(
-                    operation_id,
-                    view,
-                    "Node {} cannot enter metadata configuration epoch {} yet: {error:?}",
-                    self.node,
-                    configuration.epoch()
-                ),
-            },
+            }
         }
     }
 
@@ -362,15 +371,10 @@ impl MetadataTransitionDriver {
             {
                 return MetadataStep::Idle;
             }
-            let view = if target_view > local.view {
-                Some(target_view)
-            } else {
-                target_view_after(local.view, &record.target.members, record.primary_node)
-            };
-            return view.map_or(MetadataStep::Idle, |view| MetadataStep::Enter {
+            return MetadataStep::Enter {
                 configuration: Box::new(*target),
-                view,
-            });
+                view: target_view,
+            };
         }
         if record.is_confirmed() || local.epoch != target_epoch || !local.primary {
             return MetadataStep::Idle;
@@ -641,9 +645,9 @@ mod tests {
             node.next_step(&state, record, &past),
             MetadataStep::Enter {
                 configuration: Box::new(target),
-                view: 8
+                view: 5
             },
-            "a view past the record's enters where node 31 leads next"
+            "a late entrant probes from the committed target view"
         );
         assert_eq!(
             node.next_step(&state, record, &primary(2)),

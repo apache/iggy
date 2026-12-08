@@ -22,8 +22,13 @@ use crate::stm::result::{
     DeleteConsumerGroupResult, DeletePartitionsResult, LeaveConsumerGroupResult,
     UpdateStreamResult, UpdateTopicResult,
 };
+use crate::stm::segment::tests::{
+    DROPS_REMOVED, KEEPS_REMOVED, encode_files, every_stream, folded, merged, snapshot_items,
+};
+use crate::stm::segment::{first_merge_input, segment_entries};
 use crate::stm::shadow::ShadowRetention;
 use crate::stm::snapshot::MetadataSnapshot;
+use crate::stm::stamped_slab::WITHOUT_OP;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::{

@@ -73,7 +73,13 @@ where
     /// Answer a `RequestStateTransfer`: `offer = None` sends a header-only
     /// `available = 0` (the requester falls back to journal repair or
     /// retries elsewhere); an offer ships its encoded state manifest as the
-    /// frame body.
+    /// frame body. An offer whose frame exceeds the bus cap goes out as that
+    /// same refusal.
+    ///
+    /// Returns whether the descriptor carries an offer. After `false` no
+    /// chunk pull follows, so the caller must not keep the offer registered.
+    /// A frame that the bus did not send still returns `true`: the requester
+    /// asks again and must get the same offer.
     #[allow(
         clippy::future_not_send,
         clippy::cast_possible_truncation,
@@ -90,16 +96,38 @@ where
         partition_incarnation: u64,
         configuration_epoch: u64,
         descriptor: TransferDescriptor<'_>,
-    ) where
+    ) -> bool
+    where
         B: MessageBus,
     {
-        let manifest = descriptor
-            .offer
-            .map(|(entries, _)| consensus::encode_state_manifest(entries));
-        let total_size =
-            size_of::<StateTransferTargetHeader>() + manifest.as_ref().map_or(0, Vec::len);
+        let offer = descriptor.offer.and_then(|(entries, commit_op)| {
+            let manifest = consensus::encode_state_manifest(entries);
+            let frame_size = size_of::<StateTransferTargetHeader>() + manifest.len();
+            let bus_max_message_size = self.bus_max_message_size.get();
+            if frame_size <= bus_max_message_size {
+                return Some((manifest, commit_op));
+            }
+            // The receiving transport rejects a frame above the bus cap and
+            // drops the replica link, and each retry gets the same offer. A
+            // refusal keeps the link and sends the requester to its fallback
+            // at once.
+            tracing::error!(
+                target: "shard",
+                shard = self.id,
+                requester = ?target,
+                namespace_raw = namespace,
+                frame_size,
+                bus_max_message_size,
+                artifacts = entries.len(),
+                "state transfer descriptor exceeds message_bus.max_message_size; refusing the transfer"
+            );
+            None
+        });
+        let offered = offer.is_some();
+        let total_size = size_of::<StateTransferTargetHeader>()
+            + offer.as_ref().map_or(0, |(manifest, _)| manifest.len());
         let mut msg = Message::<StateTransferTargetHeader>::new(total_size);
-        if let Some(manifest) = &manifest {
+        if let Some((manifest, _)) = &offer {
             msg.as_mut_slice()[size_of::<StateTransferTargetHeader>()..].copy_from_slice(manifest);
         }
         let msg = msg.transmute_header(|_, h: &mut StateTransferTargetHeader| {
@@ -117,19 +145,20 @@ where
             h.view = descriptor.view;
             h.commit_max = descriptor.commit_max;
             h.unavailable_transient = u8::from(descriptor.transient);
-            if let Some((_, commit_op)) = descriptor.offer {
+            if let Some((_, commit_op)) = offer {
                 h.available = 1;
                 h.commit_op = commit_op;
             }
             h.seal();
         });
         let Some(node) = target.node(&members) else {
-            return;
+            return offered;
         };
         let _ = self
             .bus
             .send_to_replica(node, msg.into_generic().into_frozen())
             .await;
+        offered
     }
 
     #[allow(
@@ -178,7 +207,8 @@ where
     }
 
     /// Serve one `RequestStateTransfer`: build a fresh offer (or refuse),
-    /// cache it for the chunk pulls, and answer with the descriptor.
+    /// answer with the descriptor, and cache an offer that went out for the
+    /// chunk pulls.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn on_request_state_transfer(
         &self,
@@ -271,32 +301,37 @@ where
                     total_len = offer.total_len(),
                     "serving metadata state transfer"
                 );
-                self.send_state_transfer_target(
-                    cluster,
-                    self_id,
-                    consensus.members(),
-                    requester,
-                    header.nonce,
-                    header.group,
-                    consensus.partition_incarnation(),
-                    consensus.configuration_epoch(),
-                    TransferDescriptor::available(
-                        &offer.manifest(),
-                        offer.commit_op,
-                        consensus.view(),
-                        consensus.commit_max(),
-                    ),
-                )
-                .await;
-                self.state_transfer_offers.borrow_mut().insert(
-                    (header.group, requester),
-                    ServedStateTransfer {
-                        nonce: header.nonce,
-                        offer: ServedOffer::Metadata(offer),
-                        idle_ticks: 0,
-                        fully_served: false,
-                    },
-                );
+                let offered = self
+                    .send_state_transfer_target(
+                        cluster,
+                        self_id,
+                        consensus.members(),
+                        requester,
+                        header.nonce,
+                        header.group,
+                        consensus.partition_incarnation(),
+                        consensus.configuration_epoch(),
+                        TransferDescriptor::available(
+                            &offer.manifest(),
+                            offer.commit_op,
+                            consensus.view(),
+                            consensus.commit_max(),
+                        ),
+                    )
+                    .await;
+                // An entry for an offer that went out as a refusal would keep
+                // the payload cached in the plane, and nothing pulls it.
+                if offered {
+                    self.state_transfer_offers.borrow_mut().insert(
+                        (header.group, requester),
+                        ServedStateTransfer {
+                            nonce: header.nonce,
+                            offer: ServedOffer::Metadata(offer),
+                            idle_ticks: 0,
+                            fully_served: false,
+                        },
+                    );
+                }
             }
             Err(reason) => {
                 // Log the ACTUAL reason: "no snapshot yet" is routine and the
@@ -345,18 +380,6 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        /// Alloc cap per artifact: a corrupt length field must not OOM the
-        /// shard. Far above any real metadata snapshot or client table.
-        const ARTIFACT_LEN_MAX: u64 = 1 << 30;
-
-        /// Alloc cap across the WHOLE manifest. The per-artifact cap alone does
-        /// not bound the total: `STATE_MANIFEST_ENTRIES_MAX` allows 65k entries,
-        /// and the buffers below are reserved eagerly, so per-artifact limits
-        /// would still admit a 64 TiB reservation and abort the process. The
-        /// manifest checksum only proves it arrived intact, not that the peer
-        /// computed it sanely, so bound what this side is willing to reserve.
-        const MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
-
         let header = *msg.header();
         let planes = self.plane.inner();
         let metadata_frame = planes
@@ -438,7 +461,10 @@ where
                 return;
             }
         };
-        if let Some(oversized) = manifest.iter().find(|entry| entry.len > ARTIFACT_LEN_MAX) {
+        if let Some(oversized) = manifest
+            .iter()
+            .find(|entry| entry.len > consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX)
+        {
             tracing::error!(
                 target: "shard",
                 shard = self.id,
@@ -451,7 +477,7 @@ where
         let declared_total = manifest
             .iter()
             .fold(0u64, |total, entry| total.saturating_add(entry.len));
-        if declared_total > MANIFEST_TOTAL_LEN_MAX {
+        if declared_total > consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX {
             tracing::error!(
                 target: "shard",
                 shard = self.id,
@@ -556,7 +582,7 @@ where
             session.target_accepted = true;
             session.commit_op = header.commit_op;
             session.generation = generation;
-            // Under ARTIFACT_LEN_MAX (checked above), so the casts hold.
+            // Under METADATA_ARTIFACT_LEN_MAX (checked above), so the casts hold.
             #[allow(clippy::cast_possible_truncation)]
             {
                 session.artifacts = manifest
@@ -1059,6 +1085,8 @@ where
         // install would otherwise be silently dropped.
         let mut snapshot: Option<Vec<u8>> = None;
         let mut table: Option<(Vec<u8>, u64)> = None;
+        // In manifest order, which is the order of the list in the snapshot.
+        let mut segments: Vec<Vec<u8>> = Vec::new();
         let mut damaged = false;
         for (index, artifact) in session.artifacts.into_iter().enumerate() {
             let actual = consensus::state_artifact_checksum(&artifact.buf);
@@ -1078,6 +1106,7 @@ where
                 consensus::artifact_kind::CLIENT_TABLE => {
                     table = Some((artifact.buf, artifact.entry.frontier));
                 }
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT => segments.push(artifact.buf),
                 kind => {
                     tracing::error!(
                         target: "shard",
@@ -1095,7 +1124,7 @@ where
             None
         } else if let (Some(snapshot), Some((table_bytes, table_frontier))) = (snapshot, table) {
             match consensus::ClientTable::decode(&table_bytes) {
-                Ok(table) => Some((snapshot, table, table_frontier)),
+                Ok(table) => Some((snapshot, segments, table, table_frontier)),
                 Err(error) => {
                     tracing::error!(
                         target: "shard",
@@ -1115,7 +1144,7 @@ where
             None
         };
 
-        let Some((snapshot, table, table_frontier)) = decoded else {
+        let Some((snapshot, segments, table, table_frontier)) = decoded else {
             // Damage is usually transit corruption, which a re-fetch fixes. But
             // it can also be permanent -- a peer whose artifacts this build
             // cannot decode, or an unknown artifact kind -- and that re-offers
@@ -1153,7 +1182,7 @@ where
         consensus.set_state_transfer_stage(consensus::StateTransferStage::Installing);
         match planes
             .0
-            .install_state_transfer(&snapshot, table, table_frontier, commit_op)
+            .install_state_transfer(&snapshot, segments, table, table_frontier, commit_op)
             .await
         {
             Ok(outcome) => {

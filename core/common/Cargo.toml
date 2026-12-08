@@ -29,6 +29,9 @@ documentation = "https://iggy.apache.org/docs"
 repository = "https://github.com/apache/iggy"
 readme = "README.md"
 
+[features]
+reader-diagnostics = []
+
 [dependencies]
 aes-gcm = { workspace = true }
 aes-gcm-siv = { workspace = true }

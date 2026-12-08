@@ -1298,7 +1298,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
-    async fn send_repair_range_reply(
+    pub(super) async fn send_repair_range_reply(
         &self,
         cluster: u128,
         self_id: u8,

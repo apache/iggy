@@ -43,7 +43,7 @@ mod topic_admission_vsr;
 // Stats aggregates the cross-shard connected-client count, not a hardcoded 0.
 mod stats_vsr;
 // A geo topic on the `fs` object store: its sends reach the store before they
-// commit, and it keeps its partitions and options.
+// commit, it takes new partitions and keeps its options.
 mod geo_topic_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
@@ -70,6 +70,9 @@ mod geo_positions_fs;
 // consumer: every message once with its origin, a shadow topic that appears
 // later, and a move to the other cluster that resumes each log.
 mod geo_consumer_fs;
+// A geo topic grows from 2 to 4 partitions under traffic: the origin serves
+// the new partitions and the shadow topic in the other cluster takes them.
+mod geo_grow_partitions_fs;
 // A geo peer whose region goes down: with keep_copy, a shadow serves what the
 // peer published from the copy in this cluster's bucket; without it, nothing.
 mod geo_peer_copy_fs;

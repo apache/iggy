@@ -38,16 +38,18 @@
 //! interval is stored once the interval passed, with or without another
 //! change.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
-    PutOptions, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
-    TierScopeToken,
+    KeyLayout, ManifestError, ManifestSegment, ObjectPrefix, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -81,6 +83,9 @@ pub const MANIFEST_RETRY_AFTER_MAX: Duration = Duration::from_mins(1);
 /// cancelled first.
 pub type ManifestPublishOutcome = Result<Result<(), ObjectStoreError>, TierJobCancelled>;
 
+#[derive(Clone, Default)]
+pub struct ManifestReceipt(Rc<RefCell<Option<(ObjectPrefix, ManifestProgress, String)>>>);
+
 /// Stores the manifests of a shard's partitions, behind a pointer, so the
 /// shard does not carry the executor's type.
 pub trait ManifestPublisher {
@@ -91,6 +96,15 @@ pub trait ManifestPublisher {
         manifest: PartitionManifest,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome>;
+
+    fn publish_with_receipt(
+        &self,
+        manifest: PartitionManifest,
+        scope: TierScopeToken,
+        _receipt: ManifestReceipt,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish(manifest, scope)
+    }
 }
 
 /// Publishes through a tier executor, in its upload class.
@@ -116,11 +130,60 @@ impl<E> ExecutorManifestPublisher<E> {
     }
 }
 
+impl<E> ExecutorManifestPublisher<E> {
+    #[allow(clippy::future_not_send)]
+    async fn publication_mode(
+        store: &impl ObjectStore,
+        key: &str,
+        manifest: &PartitionManifest,
+    ) -> Result<PutMode, ObjectStoreError> {
+        let read = match store.get_range(key, 0..u64::MAX).await {
+            Ok(read) => read,
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(PutMode::IfAbsent),
+            Err(ObjectStoreError::InvalidRange { .. }) => {
+                let head = store.head(key).await?;
+                if head.size == 0 {
+                    return Ok(PutMode::IfMatch(head.etag));
+                }
+                return Err(ObjectStoreError::PreconditionFailed {
+                    key: key.to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        match PartitionManifest::decode(&read.bytes) {
+            Ok(stored) if stored.prefix == manifest.prefix => {
+                if stored.trim_point > manifest.trim_point
+                    || ManifestProgress::from(&stored) > ManifestProgress::from(manifest)
+                {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Err(error @ ManifestError::UnsupportedVersion(_)) => {
+                return Err(ObjectStoreError::Malformed(error.to_string()));
+            }
+            _ => warn!(%key, "replacing a damaged or misplaced partition manifest"),
+        }
+        Ok(PutMode::IfMatch(read.etag))
+    }
+}
+
 impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
     fn publish(
         &self,
         manifest: PartitionManifest,
         scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish_with_receipt(manifest, scope, ManifestReceipt::default())
+    }
+
+    fn publish_with_receipt(
+        &self,
+        manifest: PartitionManifest,
+        scope: TierScopeToken,
+        receipt: ManifestReceipt,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
         let key = self.layout.manifest_key(&manifest.prefix);
         let body = manifest.encode();
@@ -128,31 +191,30 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                let mode = match store.get_range(&key, 0..u64::MAX).await {
-                    Ok(read) => {
-                        let stored = PartitionManifest::decode(&read.bytes)
-                            .map_err(|error| ObjectStoreError::Malformed(error.to_string()))?;
-                        if stored.prefix != manifest.prefix {
-                            return Err(ObjectStoreError::Malformed(
-                                "manifest belongs to another partition".to_owned(),
-                            ));
-                        }
-                        if stored.trim_point > manifest.trim_point
-                            || ManifestProgress::from(&stored) > ManifestProgress::from(&manifest)
-                        {
-                            return Err(ObjectStoreError::PreconditionFailed { key });
-                        }
-                        PutMode::IfMatch(read.etag)
+                let progress = ManifestProgress::from(&manifest);
+                let cached = receipt
+                    .0
+                    .borrow_mut()
+                    .take()
+                    .filter(|(prefix, _, _)| *prefix == manifest.prefix);
+                let mode = if let Some((_, stored, etag)) = cached {
+                    if stored > progress || stored.trim_point > progress.trim_point {
+                        return Err(ObjectStoreError::PreconditionFailed { key });
                     }
-                    Err(ObjectStoreError::NotFound { .. }) => PutMode::IfAbsent,
-                    Err(error) => return Err(error),
+                    PutMode::IfMatch(etag)
+                } else {
+                    Self::publication_mode(&*store, &key, &manifest).await?
                 };
                 let options = PutOptions {
                     mode,
                     crc32c: Some(crc32c::crc32c(&body)),
                     ..PutOptions::default()
                 };
-                store.put(&key, PutBody::from_bytes(body), &options).await
+                let etag = store
+                    .put_with_etag(&key, PutBody::from_bytes(body), &options)
+                    .await?;
+                *receipt.0.borrow_mut() = etag.map(|etag| (manifest.prefix, progress, etag));
+                Ok(())
             })
             .boxed_local()
     }
@@ -212,6 +274,7 @@ impl PartialOrd for ManifestProgress {
 /// Nothing here is persisted.
 #[derive(Default)]
 pub struct ManifestPublishes {
+    receipt: Option<ManifestReceipt>,
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
@@ -378,9 +441,21 @@ where
 
     /// Whether this replica is the one that publishes the partition's
     /// manifest: the settled primary of a tiered partition, or of one that
-    /// places its batches.
+    /// places its batches. A geo topic's partition publishes only once this
+    /// view read a topic object that counts it, as it takes messages: the
+    /// delete of a topic deletes the manifests of the partitions its object
+    /// counts, and would leave the manifest of one added after it behind.
     fn publishes_manifest(&self) -> bool {
-        self.deletes_objects() || (self.places_batches() && self.state_machines_current())
+        (self.deletes_objects() || (self.places_batches() && self.state_machines_current()))
+            && self.takes_messages_of_its_topic()
+    }
+
+    #[must_use]
+    pub fn manifest_receipt(&mut self) -> ManifestReceipt {
+        self.manifest_publishes
+            .receipt
+            .get_or_insert_default()
+            .clone()
     }
 
     /// Whether this replica is the primary of a partition that places its

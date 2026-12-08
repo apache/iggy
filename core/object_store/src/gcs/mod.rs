@@ -598,6 +598,21 @@ impl ObjectStore for GcsStore {
         Ok(())
     }
 
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
+        let response = self.upload_object(key, body, options).await?;
+        // The store committed the object. Reading the answer lets the
+        // connection serve the next request.
+        let bytes = response.bytes().await.ok();
+        Ok(bytes
+            .and_then(|body| serde_json::from_slice::<json::ObjectResource>(&body).ok())
+            .map(|object| object.generation.to_string()))
+    }
+
     async fn get_range(
         &self,
         key: &str,
@@ -1532,6 +1547,23 @@ mod tests {
         assert_eq!(
             store.list_url("", None, 1000, None),
             "https://storage.googleapis.com/storage/v1/b/segments/o?maxResults=1000"
+        );
+    }
+
+    #[test]
+    fn given_an_etag_when_building_the_upload_should_ask_for_that_generation() {
+        let store = GcsStore::new(config(DEFAULT_ENDPOINT)).unwrap();
+        let options = PutOptions {
+            mode: PutMode::IfMatch("1700000000000042".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let replace = store.upload("iggy/a", &options).unwrap();
+
+        assert_eq!(
+            replace.url,
+            "https://storage.googleapis.com/upload/storage/v1/b/segments/o\
+             ?uploadType=multipart&name=iggy%2Fa&ifGenerationMatch=1700000000000042"
         );
     }
 

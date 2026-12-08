@@ -22,7 +22,6 @@ pub mod coordinator;
 pub mod host;
 pub mod metrics;
 mod partition_io;
-use consensus::LocalPipeline;
 use iggy_binary_protocol::DoViewChangeHeader;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
 use partitions::state_transfer::TransferPeer;
@@ -92,12 +91,12 @@ pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
-#[cfg(feature = "simulator")]
-use consensus::ReplicaSet;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
 };
+#[cfg(feature = "simulator")]
+use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 

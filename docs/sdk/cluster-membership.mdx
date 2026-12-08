@@ -9,7 +9,9 @@ The cluster membership reads and changes need root or the global `manage_servers
 
 `get_cluster_members_page` returns one page of the cluster's nodes in node id order. Each node carries three separate records: the membership it is meant to have (`intent`), the membership the metadata group committed (`committed_role`), and what the answering node observed of it (`observation`).
 
-The page header names the observer, its metadata role, the view, the configuration epoch and when it answered. An admitted learner reports its role as `learner`. The primary can report fresh peer observations. A backup or learner reports only its own reachability. Missing or stale peer evidence reads as unknown. The legacy `get_cluster_metadata` read keeps its shape and lists only the configured roster.
+The page header names the observer, its metadata role, the view, the configuration epoch and when it answered. An admitted learner reports its role as `learner`. The primary can report fresh peer observations. A backup or learner reports only its own reachability. Missing or stale peer evidence reads as unknown.
+
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises its admission IP and client ports. That IP must be reachable by clients, including clients following HTTP redirects.
 
 `get_cluster_operation` returns one operation with one page of the group progress the observer holds. Select the operation in progress, an operation by id, or the operation a request started. The reply names the first thing the operation waits for and never contains a grant, verifier or secret. A pending admission waits only for its joining node.
 
@@ -63,7 +65,9 @@ A bound learner follows the metadata group without voting in it. Two operations 
 | Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Makes bound learners voters, after the voters the group has. |
 | Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Takes one voter out of the group. The node stays a member of the cluster. |
 
-Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`. A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`.
+Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`.
+
+A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`.
 
 `get_cluster_operation` reports each change with kind `metadata_membership`. Its `metadata` field holds the phase (`staging`, `cut_committed` or `confirmed`), the voters before and after, the target primary and the promoted nodes that staged. The operation is `in_progress` until the metadata group confirms the target configuration and `completed` after. A node's `committed_role` shows the result.
 
@@ -83,4 +87,6 @@ A retry is answered from the request identity until its operation is dropped to 
 | --- | --- |
 | Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission`, `promote_metadata_voters`, `remove_metadata_voter`, and the placement methods of [Cluster Placement](/docs/sdk/cluster-placement) |
 
-The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters` and `POST /cluster/metadata/voters/remove`. Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The Rust HTTP client adds it to both reads.
+The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters` and `POST /cluster/metadata/voters/remove`.
+
+Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The Rust HTTP client adds it to both reads.

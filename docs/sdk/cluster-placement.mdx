@@ -5,6 +5,8 @@ description: "Move partitions, evacuate, redistribute onto or replace a node, an
 
 The placement operations need root or the global `manage_servers` permission, on the binary protocol and over HTTP, also when a follower forwards the request. In this release only the Rust SDK exposes them. Each one is a durable cluster operation with a request identity and an expected revision, retried exactly like a membership change (see [Cluster Membership](/docs/sdk/cluster-membership)).
 
+Rust supports routing to moved partitions. The Go, Java, Node.js, C# and Swift binary clients use the static partition route and receive `EpochRoutesRequired` (98) for a moved partition. In Node.js, balanced and keyed sends also need partition 0 for the topic partition count. Moving partition 0 can therefore affect sends to other partitions of that topic.
+
 ## Operations
 
 | Operation | Method | HTTP route | What it does |
@@ -35,7 +37,9 @@ Destinations are ranked by rack, by the copies a node stores and receives, by th
 
 The failure budget uses the quorums the cluster runs with: the write quorum W, the election quorum E and the nack quorum N of each group of n voters. The margin is f = min(n - E, W - 1). The source of a move must keep max(W, E, N) voters up, and the target must have E + f witnesses up. When a check fails the operation names the limiting group and node instead of moving.
 
-Scale out and scale in follow a fixed order. A redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies, and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last. The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
+Scale out and scale in follow a fixed order. A redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies, and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
+
+The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 
 ## Read the status
 
@@ -47,7 +51,9 @@ Scale out and scale in follow a fixed order. A redistribution onto bound learner
 - the moves in flight, started, completed and abandoned,
 - the blocker with the group and node it names, the choices the operator has, and whether a cancellation still stops work.
 
-Each group on the page carries its move: the phase, the target epoch and nodes, the primary, the cut and confirmation ops, the witnesses needed and present, the target nodes the next step still waits for and the source nodes that released their copy. The operation in progress is an admission first, then a metadata voter change, then the oldest placement, then the oldest move. When a group's store prevents a move, `store_blocker` names the reporting node. Its reason is `unverified_root` or `unreadable_segment` with the segment's start offset. The field clears once the node can read its retained objects again.
+Each group on the page carries its move: the phase, the target epoch and nodes, the primary, the cut and confirmation ops, the witnesses needed and present, the target nodes the next step still waits for and the source nodes that released their copy. The operation in progress is an admission first, then a metadata voter change, then the oldest placement, then the oldest move.
+
+When a group's store prevents a move, `store_blocker` names the reporting node. Its reason is `unverified_root` or `unreadable_segment` with the segment's start offset. The field clears once the node can read its retained objects again.
 
 | Blocker | Meaning | Choices |
 | --- | --- | --- |
@@ -60,6 +66,8 @@ Each group on the page carries its move: the phase, the target epoch and nodes, 
 | `primary_duties` | The node still leads partitions or the metadata group. | Wait, or cancel. |
 | `rack_loss` | Stopping the node leaves a group on one rack. | Restore a node, wait, or cancel. |
 | `unique_repair_source` | The node holds the only copy of a group. | Add a node, or cancel. |
+| `history_full` | All move records are active or await placement settlement. | Wait for a move to settle, or cancel. |
+| `configuration_epoch_exhausted` | The partition has reached its last usable configuration epoch. | Cancel. |
 | `store_duty` | The leaving node still claims the store root or keeps objects in it. | Wait for the duty to move, or cancel. |
 
 Only the metadata primary holds fresh evidence of its peers, so read with `consistency=linearizable` over HTTP to get the blocker of a running operation.

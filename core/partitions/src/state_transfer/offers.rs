@@ -119,6 +119,18 @@ where
         tail.lease.as_ref().is_some_and(RepairTailLease::is_valid)
     }
 
+    /// Ends the lease that `nonce` holds for `peer`, and removes its entry.
+    /// [`Self::retain_transfer_tail`] refuses a repeat of the nonce while an
+    /// entry without a lease stays, and the requester then tries this donor
+    /// again in place of its fallback. After a removal, a repeat pins a new
+    /// lease as a first request does.
+    pub fn release_transfer_tail(&self, peer: TransferPeer, nonce: u128) {
+        let mut tails = self.served_repair_tails.borrow_mut();
+        if tails.get(&peer).is_some_and(|tail| tail.nonce == nonce) {
+            tails.remove(&peer);
+        }
+    }
+
     /// Pull repair can precede a view-fenced progress reply. Its requests keep
     /// the suffix alive without claiming that any prefix has been proven.
     pub fn renew_transfer_tail_for_repair(&self, peer: TransferPeer, tick: u64) {

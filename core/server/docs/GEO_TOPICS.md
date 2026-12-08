@@ -32,6 +32,7 @@ positions](../README.md#consumer-group-positions).
 - [Configure each cluster](#configure-each-cluster)
 - [Create a geo topic](#create-a-geo-topic)
   - [Durations of a geo topic](#durations-of-a-geo-topic)
+  - [Add partitions](#add-partitions)
 - [Produce and consume](#produce-and-consume)
 - [Kafka clients](#kafka-clients)
 - [Delays](#delays)
@@ -111,6 +112,8 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Part                                                                          | In this version |
 | ----------------------------------------------------------------------------- | --------------- |
 | Create a geo topic in mode `geo`                                              | Yes             |
+| Add partitions to a geo topic, which its shadow topics take                   | Yes             |
+| Delete partitions of a geo topic                                              | No              |
 | Produce to a geo topic: each send is stored in the bucket before it commits   | Yes             |
 | Poll a geo topic in the cluster that wrote it                                 | Yes             |
 | Long-term segments, the partition manifest, merges, retention and deletes     | Yes             |
@@ -258,15 +261,58 @@ An `s3` peer reads with the first credentials that the node has, in this order:
 
 With web identity or an instance role, the node reads the peer's bucket with its own role. That
 role must be allowed `s3:GetObject` and `s3:ListBucket` on the peer's bucket. When the peer's
-bucket is in another AWS account, the policy of that bucket must also grant both actions to the
-role. If the peer's bucket encrypts with a KMS key of its own, the role also needs `kms:Decrypt`
-on that key. The node fetches these credentials in the background. Until they arrive, the peer
+bucket is in another AWS account, either the policy of that bucket also grants both actions to the
+role, or the node assumes a role of that account, see
+[Read a bucket in another account](#read-a-bucket-in-another-account). If the peer's bucket
+encrypts with a KMS key of its own, the role also needs `kms:Decrypt` on that key. The node fetches these credentials in the background. Until they arrive, the peer
 counts as unreachable. That is also what a node shows that chose a source which hands out
 nothing, such as an instance with no role attached or a role that refuses the token: the node
 starts, keeps fetching, and logs each failure under the peer's name. Only a node on which no
 source can be chosen does not start: no web identity variables, and
-`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role, and the own bucket
-when it takes it too, share one fetch.
+`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role from the same STS
+endpoint, and the own bucket when it takes it too, share one fetch.
+
+#### Read a bucket in another account
+
+With `role_arn` in the peer's table, an `s3` peer reads with the credentials of an IAM role, usually
+one that the peer's AWS account owns. The node takes the credentials of the list above and calls
+STS `AssumeRole` with them, so the peer's bucket policy does not have to name this cluster's role.
+In the environment the key is `IGGY_GEO_PEERS_<n>_ROLE_ARN`.
+
+```toml
+[[geo.peers]]
+origin = "dc-b"
+backend = "s3"
+bucket = "iggy-dc-b"
+region = "us-east-1"
+role_arn = "arn:aws:iam::210987654321:role/iggy-geo-reader"
+# Only when the role's trust policy asks for one. Kept out of the printed configuration.
+external_id = "dc-a-reads-dc-b"
+```
+
+- The role's trust policy lets this cluster's role assume it: the principal is the role of the
+  node (its web identity or instance role, or the IAM user of the static keys), the action
+  `sts:AssumeRole`, with a `sts:ExternalId` condition when `external_id` is set.
+- The role's permissions allow `s3:GetObject` on the peer's objects and `s3:ListBucket` on the
+  peer's bucket, and `kms:Decrypt` on the bucket's key when the bucket encrypts with a KMS key of
+  its own.
+- The node's own role is allowed `sts:AssumeRole` on `role_arn`.
+
+The node calls STS in the peer's region, never at the peer's `endpoint`, unless
+`AWS_ENDPOINT_URL_STS` is set. An empty `endpoint` is S3 in the peer's region. Both hosts, and the
+STS of web identity, are in the domain of the region's AWS partition: `amazonaws.com` for `aws`
+and `aws-us-gov`, `amazonaws.com.cn` for `aws-cn`, `c2s.ic.gov` for `aws-iso` and
+`sc2s.sgov.gov` for `aws-iso-b`. A region of another partition needs `endpoint` for S3 and
+`AWS_ENDPOINT_URL_STS` for STS, and a peer whose region is in another partition than its
+`role_arn` is refused unless `AWS_ENDPOINT_URL_STS` is set. The session is named `iggy-geo-<origin>` after this cluster's
+origin, so the peer account's CloudTrail shows which cluster reads. The node fetches the role's
+credentials in the background and fetches new ones before they expire, each time with the current
+credentials of the list above. Until the first ones arrive the peer counts as unreachable. A failed
+refresh keeps the last credentials until they expire, is logged under the peer's name and is tried
+again with a growing delay. Peers that assume the same role with the same credentials and external
+ID, from STS at the same endpoint and region, share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
+`keep_copy` has its segments read with the role and written to this cluster's bucket by the node,
+never copied inside the store, see [Copies inside the store](#copies-inside-the-store).
 
 A `gcs` peer takes a `[geo.peers.gcs]` table with the keys of `[tiered_storage.gcs]`, and gets its
 token as the `gcs` backend does: from a service account key file or the metadata server.
@@ -418,8 +464,10 @@ peer's bucket:
   `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
   buckets of Google Cloud Storage qualify, whatever their locations.
 - `fs`, two different providers, two different S3 endpoints that are not both S3 service
-  endpoints of one AWS partition, or an object above 5 GiB on S3: the node reads and writes, as
-  described above. No segment comes near 5 GiB: a
+  endpoints of one AWS partition, an `s3` peer with `role_arn`, or an object above 5 GiB on S3:
+  the node reads and writes, as described above. With `role_arn` the node reads the peer's bucket
+  with the role's credentials and writes its own with its own, since one copy request carries
+  only one identity. No segment comes near 5 GiB: a
   long-term segment holds at most 1 GiB.
 
 The node falls back to reading and writing when the store refuses a copy for a reason that a
@@ -609,9 +657,9 @@ Create the stream in each cluster first. Then create the geo topic in each clust
 producers write. Adoption creates only the read-only shadow topic in the other clusters, so a
 cluster that takes writes needs its own geo topic, created there.
 
-Choose the partition count and the retention at creation. A geo topic keeps its name, its
-partition count and its options for good, all but its durations: see
-[Durations of a geo topic](#durations-of-a-geo-topic).
+Choose the retention at creation. A geo topic keeps its name and its options for good, all but
+its durations: see [Durations of a geo topic](#durations-of-a-geo-topic). It can take new
+partitions later and never loses one: see [Add partitions](#add-partitions).
 
 With the CLI, against a node of `dc-a`:
 
@@ -662,7 +710,8 @@ The other SDKs set the same option keys, `topic_type` and `geo_mode`. `iggy opti
 every topic option the server takes.
 
 `geo_mode` defaults to `geo` on a geo topic, the only mode clients can pick in this version. The
-server stores `partition_resize_policy` as `fixed` on a geo topic.
+server stores `partition_resize_policy` as `grow_only` on a geo topic. Only a geo topic can have
+`grow_only`: a normal topic that asks for it is refused.
 
 A geo topic in the `geo` mode has no durability choice: its messages and its consumer offsets
 are always `persisted`. The server ignores the `durability` and `consumer_offset_durability`
@@ -695,19 +744,20 @@ acknowledged before that load has the guarantee of `replicated` only.
 | A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
 | `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
 | A duration of a geo topic on a normal topic                          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy=grow_only` on a normal topic                | `InvalidOptionValue` (4042)   |
 | `tiered_storage=true` on a geo topic                                 | `InvalidOptionValue` (4042)   |
-| `partition_resize_policy` other than `fixed` on a geo topic          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy` other than `grow_only` on a geo topic      | `InvalidOptionValue` (4042)   |
 | A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |
 | Any topic create in a shadow stream                                  | `ShadowStreamReadOnly` (1021) |
 
 After the create, the topic refuses changes, all but a change of its durations and of its
-`read_cache_size` and `read_ahead`:
+`read_cache_size` and `read_ahead`, and new partitions:
 
 | Request on a geo topic                                                      | Answer                           |
 | --------------------------------------------------------------------------- | -------------------------------- |
 | An update of its name or of any option but a duration or a read cache key   | `OptionNotUpdatable` (4103)      |
 | A reset of a duration or of a read cache key                                | `OptionNotResettable` (4104)     |
-| Adding or deleting partitions                                               | `PartitionResizeDisabled` (2023) |
+| Deleting partitions                                                         | `PartitionResizeDisabled` (2023) |
 
 A `FeatureUnavailable` from a cluster that is not ready is worth retrying while its nodes pass
 their store identity checks. `object_store_identity_verified` shows when each node does.
@@ -780,6 +830,36 @@ topic. An update typically reaches the shadow topics within about 35 seconds, an
 earlier shadow operations are queued, see [Delays](#delays). After a recovery of the origin, a
 shadow topic follows the successor's updates. While the origin's bucket does not answer, and after
 its origin retired, a shadow topic keeps the last values it took.
+
+### Add partitions
+
+A geo topic has the `partition_resize_policy` `grow_only`, which a create cannot change. Add
+partitions as to any topic, with `create_partitions` in an SDK, `iggy partition create` or a
+Kafka `CreatePartitions`. A delete of partitions is refused with `PartitionResizeDisabled` (2023).
+
+```sh
+iggy partition create orders payments 2
+```
+
+- Each new partition takes sends once the topic's object counts it, within about two seconds.
+  Until then it refuses sends with `TransientNotAccepted` (58), which the SDKs retry.
+- The metadata primary stores the topic's object with the new count once the new partitions
+  commit. Each peer then adds the same partitions, with the same ids, to its shadow topic,
+  within about the time an adoption takes. A new partition of a shadow topic reads as empty
+  until its origin publishes its first manifest.
+- Existing messages stay where they are. A key that is hashed to a partition can map to
+  another partition after the growth, so the messages of one key end up in two partitions, each
+  in order. Readers that need one order per key must read both.
+- `max_topic_size` stays the topic's limit, so each partition's share of it shrinks.
+- Consumer groups take the new partitions as on a normal topic, in the origin and on the
+  shadow topics. A new partition has no group position until a group commits on it in some
+  datacenter. A position that arrives from another datacenter before this cluster holds the
+  partition applies once it does.
+- The growth of each datacenter's geo topic is its own: the geo topics of the same name in
+  other datacenters keep their counts.
+- A shadow topic never loses a partition. When the object of its origin counts fewer
+  partitions than the shadow topic holds, the metadata primary logs a warning once and keeps
+  them.
 
 ### What happens after a create
 
@@ -883,7 +963,31 @@ outcome?;
 - `init()` refuses HTTP, which cannot join a consumer group, and, when the consumer reads the
   topic in this cluster, a topic that is not a geo topic or a stream that is a shadow stream.
 
+The Java SDK has the same consumer: `withShadows()` on the reader builder of a consumer group
+builds an `IggyGeoConsumer`, with `sources(GeoSources)` and `discoveryInterval(Duration)`:
+
+```java
+IggyGeoConsumer consumer = client.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .withShadows()
+        .build()
+        .get();
+// next() fails with a GeoReadException for an error of one topic, and the consumer reads on.
+GeoReceivedMessage received = consumer.next().get();
+consumer.commit(received.checkpoint()).get();
+consumer.shutdown().get();
+```
+
 The other SDKs read the topic and each shadow topic with a consumer of their own.
+
+The Flink source of the Java connector reads them as one source with `withShadows()`. It
+finds the shadow topics by the same rules, assigns their partitions as Flink splits, and stores
+each topic's group offsets when a checkpoint completes. See the
+[connector README](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#geo-topics-and-shadow-topics).
+In Flink SQL, an `iggy` table with `'shadows' = 'true'` reads them the same
+way, and its `origin` metadata column names the origin of each row, NULL for
+the topic in this cluster. See
+[Flink SQL and the Table API](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#flink-sql-and-the-table-api).
 
 ### Consumer groups and positions
 
@@ -1002,7 +1106,8 @@ does not have before it sends the request.
   `<origin>.<name>`. A longer name answers `INVALID_TOPIC_EXCEPTION` (17).
 - A geo topic keeps the configuration it was created with. `DescribeConfigs` shows its
   `retention.ms` and `retention.bytes` as read-only. The gateway refuses a configuration alter
-  of it with `INVALID_CONFIG` (40), and a `CreatePartitions` with `POLICY_VIOLATION` (44).
+  of it with `INVALID_CONFIG` (40). A `CreatePartitions` adds partitions to it, as on a normal
+  topic: see [Add partitions](#add-partitions).
 - A cluster takes geo topics only after its store identity check passes. Until then, in a
   cluster without `[geo] origin`, and in an encrypted stream, `CreateTopics` answers
   `POLICY_VIOLATION` (44). A `validate_only` request answers 44 for an encrypted stream too.
@@ -1135,6 +1240,7 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
 | A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
 | A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                         |
+| A peer's object counts fewer partitions than its shadow            | The shadow topic keeps every partition and serves what it holds. The metadata primary logs a warning once. A geo topic never deletes a partition, so only a store changed behind its cluster's back holds such an object.                                                                                                                                 |
 
 What a destroyed cluster loses for certain is what it committed and had not yet proven in a
 stored fresh object. `fresh_proof_lag_seconds` shows how far behind the proofs are. A recovery
@@ -1634,9 +1740,10 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   hidden while the shadow exists. See [Shadows for Kafka clients](#shadows-for-kafka-clients).
 - **No member check for plain consumers and Kafka groups.** A position from another datacenter
   moves them also while they read here. Read a log with one of them in one datacenter at a time.
-- **Frozen partition count and options.** A geo topic keeps its name, its options, including
-  `message_expiry` and `max_topic_size`, and its partition count. Only its durations can change.
-  In the `geo` mode it is always `persisted`.
+- **Frozen options, and partitions that only grow.** A geo topic keeps its name and its options,
+  including `message_expiry` and `max_topic_size`. Only its durations can change. It can take new
+  partitions and never loses one, and keys hashed to partitions move after a growth. In the `geo`
+  mode it is always `persisted`.
 - **No reset of a duration.** An update cannot return a duration of a geo topic to the node's
   setting. Set the node's value instead.
 - **Only the `geo` mode.** `geo_tiered` is refused, and a geo topic cannot change its mode.
@@ -1661,8 +1768,8 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   remove long-term segments. Only retention and a delete of the topic do.
 - **65,536 long-term segments per partition.** Merges keep the count down. A full log takes no new
   segment until merges or retention free room.
-- **Only the Rust SDK reads a topic with its shadow topics as one consumer.** In the other SDKs a
-  consumer reads the topic and each shadow topic separately. Stream reads mark a shadow stream
-  with `shadow_origin`.
+- **Only the Rust and Java SDKs read a topic with its shadow topics as one consumer.** In the
+  other SDKs a consumer reads the topic and each shadow topic separately. Stream reads mark a
+  shadow stream with `shadow_origin`.
 - **No origin name for the topic in this cluster.** A client cannot read the origin of the
-  cluster it is connected to, so the Rust consumer labels those messages as local only.
+  cluster it is connected to, so the Rust and Java consumers label those messages as local only.

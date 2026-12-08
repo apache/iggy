@@ -3252,6 +3252,7 @@ async fn fence_retired_member(
                 &partition,
                 ctx.cluster_id,
                 ctx.self_replica_id,
+                ctx.storage_dates.get().and_then(|dates| dates.incarnation),
                 GroupPlacement::committed(&partition, None, ctx.replica_count)
                     .unwrap_or_else(|_| members.into()),
             )

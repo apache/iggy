@@ -70,6 +70,12 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - A put writes a scratch file, a dot-name next to the object, and syncs
 ///   it. Then it renames it over the object, or links it for
 ///   [`PutMode::IfAbsent`]. A crash never leaves a torn object.
+/// - A [`PutMode::IfMatch`] put compares the etag and renames while it holds
+///   an exclusive `flock` of the lock file of its key, `.{name}.lock` next
+///   to the object, on a thread of its own. Every such put of the key takes
+///   the same lock, in any process, and NFS takes the lock at its server, so
+///   of two puts that read the same object, one replaces it and the other
+///   fails. Overwrites and deletes take the same lock. The lock file stays after its object goes.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
@@ -395,6 +401,15 @@ impl ObjectStore for FsStore {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        self.put_with_etag(key, body, options).await.map(drop)
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         self.clean_up();
@@ -425,6 +440,7 @@ impl ObjectStore for FsStore {
         // here on is permanent.
         sync_dir(self.directory_of(&target))
             .await
+            .map(|()| Some(etag.to_string()))
             .map_err(|error| unavailable(key, "syncing the directory of", &error))
     }
 
@@ -704,7 +720,7 @@ fn coalesced(
     }))
 }
 
-// Keep the directory locked through the mutation even if the submitting task is cancelled.
+// Keep the key locked through the mutation even if the submitting task is cancelled.
 async fn locked<T: Send + 'static>(
     target: &Path,
     work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
@@ -714,7 +730,15 @@ async fn locked<T: Send + 'static>(
         let directory = path
             .parent()
             .ok_or_else(|| io::Error::other("missing parent directory"))?;
-        let lock = std::fs::File::open(directory)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing file name"))?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(format!(".{}.lock", name.to_string_lossy())))?;
         lock.lock()?;
         work(&path)
     })

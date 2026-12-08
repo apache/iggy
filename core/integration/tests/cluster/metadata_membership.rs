@@ -566,6 +566,50 @@ async fn given_maintenance_of_the_metadata_primary_node_when_it_drains_should_ha
     create_stream(client, "committed-after-the-handoff").await;
 }
 
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "metadata-membership-test-secret-0123456789abcdef",
+        metadata.journal_slots = "256"
+    )
+)]
+async fn given_a_voter_offline_across_promotion_when_the_cut_leaves_the_wal_should_rejoin_from_a_snapshot(
+    harness: &mut TestHarness,
+) {
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let writer = logged_in(harness, usize::from(primary)).await;
+    bind_learner(harness, &writer, 3).await;
+    bind_learner(harness, &writer, 4).await;
+    let returning = (primary + 1) % 3;
+    stop_nodes(harness, &[usize::from(returning)]);
+    promote(&writer, &[3, 4], primary).await;
+    await_voters(&writer, &GROWN_NODES).await;
+    for op in 0..=2 * CHECKPOINT_EVERY {
+        create_stream(&writer, &format!("past-cut-{op}")).await;
+    }
+    let before = harness.node(usize::from(returning)).stdout_plain();
+    start_nodes(harness, &[usize::from(returning)]);
+    await_output(
+        harness,
+        returning,
+        &before,
+        "metadata state transfer installed",
+    )
+    .await;
+    await_output(
+        harness,
+        returning,
+        &before,
+        "entered metadata configuration epoch",
+    )
+    .await;
+    await_output(harness, returning, &before, RECOVERY_BOUND).await;
+    stop_nodes(harness, &[3, 4]);
+    create_stream(&writer, "with-the-returned-voter").await;
+}
+
 fn configure_pinned_voters(harness: &mut TestHarness, directory: &Path) {
     let mut authority = CertificateParams::default();
     authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

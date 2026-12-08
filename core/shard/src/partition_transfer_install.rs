@@ -884,6 +884,9 @@ where
                 Ok(spilled) => {
                     let meta = partition.accept_transfer_segment_spill(spilled);
                     if let Some(session) = partition.transfer_mut() {
+                        session
+                            .slot
+                            .staged(meta.size.saturating_add(meta.index_size));
                         session.artifacts[index] = TransferArtifact::Staged(meta);
                     }
                 }

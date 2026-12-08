@@ -119,7 +119,8 @@ pub trait ObjectStore {
     /// [`validate_metadata`] refuses, [`ObjectStoreError::Unsupported`] for a
     /// mode that the provider cannot honor,
     /// [`ObjectStoreError::PreconditionFailed`] when `IfAbsent` finds an
-    /// object, [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
+    /// object, or `IfMatch` finds none or one of another etag,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
     /// [`ObjectStoreError::Body`] when the body fails or yields a length other
     /// than the one it declared, and any error the store returns.
     fn put(
@@ -128,6 +129,15 @@ pub trait ObjectStore {
         body: PutBody,
         options: &PutOptions,
     ) -> impl Future<Output = Result<(), ObjectStoreError>>;
+
+    fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> impl Future<Output = Result<Option<String>, ObjectStoreError>> {
+        async { self.put(key, body, options).await.map(|()| None) }
+    }
 
     /// Reads `range` of the object under `key`, with the etag and the size of
     /// the object that the bytes come from, so a reader needs no separate
@@ -651,7 +661,10 @@ pub enum PutMode {
     /// Create the object only when no object exists under the key when the
     /// put commits. Of the puts that race on one key, at most one succeeds.
     IfAbsent,
-    /// Replace the object only if its current etag is the observed one.
+    /// Replace the object only when the one under the key when the put
+    /// commits has this etag, as [`ObjectRange::etag`] or
+    /// [`ObjectMeta::etag`] reported it. Of the puts that race on one etag,
+    /// at most one succeeds.
     IfMatch(String),
 }
 

@@ -587,9 +587,19 @@ fn given_a_partition_when_moving_should_record_its_target_and_mark_the_partition
 #[test]
 fn given_a_partition_of_a_geo_or_shadow_topic_when_moving_should_admit_it() {
     let mut geo = movable();
-    geo.items.make_mut(0).unwrap().topics[0].resolved.topic_type = TopicType::Geo;
+    geo.items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0]
+        .resolved
+        .topic_type = TopicType::Geo;
     let mut shadow = movable();
-    shadow.items.make_mut(0).unwrap().topics[0].shadow = Some(ShadowTopic {
+    shadow
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0]
+        .shadow = Some(ShadowTopic {
         created_revision: 1,
         deleted_at: None,
         retention: ShadowRetention::default(),
@@ -983,7 +993,7 @@ fn given_a_move_in_progress_when_its_topic_is_deleted_should_abandon_the_move() 
 }
 
 #[test]
-fn given_a_full_move_history_when_moving_should_drop_the_oldest_finished_move_but_keep_the_newest_release_proof()
+fn given_a_full_move_history_when_moving_should_drop_the_finished_move_after_its_source_was_released()
  {
     const FIRST: u64 = 1_000;
     let mut inner = movable();
@@ -1014,33 +1024,71 @@ fn given_a_full_move_history_when_moving_should_drop_the_oldest_finished_move_bu
         inner.cluster.moves.insert(operation_id, record);
     }
     inner.cluster.revision = 3_000;
-    let full = inner.cluster.clone();
-    assert_refused(
-        &move_partition(&mut inner, 3_001, 1, &[0, 1, 3], 3),
-        ManageClusterResult::HistoryFull,
-    );
-    assert_eq!(inner.cluster, full);
-
-    inner.cluster.moves.get_mut(&last).unwrap().phase = MovePhase::Abandoned;
-    reply(&move_partition(&mut inner, 3_002, 1, &[0, 1, 3], 3));
-    assert!(!inner.cluster.moves.contains_key(&last));
+    reply(&move_partition(&mut inner, 3_001, 1, &[0, 1, 3], 3));
+    assert!(!inner.cluster.moves.contains_key(&FIRST));
     assert!(
         inner
             .cluster
             .requests
             .values()
-            .all(|record| record.operation_id != last)
+            .all(|record| record.operation_id != FIRST)
     );
-    assert!(
-        inner.cluster.moves.contains_key(&FIRST),
-        "the newest release proof of a live partition stays"
-    );
+    assert_eq!(inner.cluster.moves.len(), MAX_CLUSTER_OPERATIONS);
+}
 
-    reply(&move_partition(&mut inner, 3_003, 0, &[0, 1, 3], 3));
-    assert!(
-        !inner.cluster.moves.contains_key(&FIRST),
-        "a newer move of the partition stands in for its proof"
-    );
+#[test]
+fn given_more_live_partitions_than_move_history_slots_when_released_should_keep_accepting_moves() {
+    let mut inner = movable();
+    for index in 0..=MAX_CLUSTER_OPERATIONS {
+        let partition_id = 2 + index;
+        let namespace = IggyNamespace::new(0, 0, partition_id).inner();
+        let mut replica = partition(&inner, 0).clone();
+        replica.id = partition_id;
+        replica.consensus_group_id = namespace;
+        inner
+            .items
+            .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+            .unwrap()
+            .topics[0]
+            .partitions
+            .push(replica);
+        let operation_id = 20 + 4 * u64::try_from(index).unwrap();
+        reply(&move_partition(
+            &mut inner,
+            operation_id,
+            u32::try_from(partition_id).unwrap(),
+            &[0, 1, 3],
+            3,
+        ));
+        let steps = [
+            ReportClusterTransitionRequest::CutCommitted {
+                operation_id,
+                namespace,
+                partition_incarnation: PARTITION_INCARNATION,
+                source_epoch: 0,
+                cut_op: 90,
+                cut_checksum: 0x00c0_ffee,
+                cut_view: 5,
+            },
+            ReportClusterTransitionRequest::Confirmed {
+                operation_id,
+                namespace,
+                partition_incarnation: PARTITION_INCARNATION,
+                target_epoch: 1,
+                confirm_op: 91,
+                acked_nodes: 0b1011,
+            },
+            ReportClusterTransitionRequest::Released {
+                operation_id,
+                node: 2,
+                incarnation: 0x12,
+            },
+        ];
+        for (op, step) in (operation_id + 1..).zip(steps) {
+            assert_eq!(report(&mut inner, step, op).code, 0);
+        }
+        assert_eq!(partition(&inner, partition_id).transition, None);
+    }
     assert_eq!(inner.cluster.moves.len(), MAX_CLUSTER_OPERATIONS);
 }
 
@@ -1405,7 +1453,11 @@ fn given_a_voter_with_copies_or_store_duties_when_removing_it_should_refuse_unti
         successor: None,
         revision: op,
     });
-    inner.items.make_mut(0).unwrap().topics[0]
+    inner
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0]
         .resolved
         .tiered_storage = true;
     for (node, refusal) in [
@@ -1704,7 +1756,12 @@ pub fn partition(inner: &StreamsInner, partition_id: usize) -> &Partition {
 }
 
 pub fn partition_mut(inner: &mut StreamsInner, partition_id: usize) -> &mut Partition {
-    &mut inner.items.make_mut(0).unwrap().topics[0].partitions[partition_id]
+    &mut inner
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0]
+        .partitions[partition_id]
 }
 
 fn disks(incarnations: &[u128]) -> Vec<StorageIncarnation> {

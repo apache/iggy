@@ -424,21 +424,35 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
-        if let TransferPeer::Learner(node) = requester {
-            partition.note_staged(node, offer.commit_op);
+        let offered = self
+            .send_state_transfer_target(
+                cluster,
+                self_id,
+                partition.consensus().members(),
+                requester,
+                header.nonce,
+                header.group,
+                partition.created_revision(),
+                partition.consensus().configuration_epoch(),
+                TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
+            )
+            .await;
+        if offered {
+            if let TransferPeer::Learner(node) = requester {
+                partition.note_staged(node, offer.commit_op);
+            }
+        } else {
+            // Nothing pulls an offer that went out as a refusal. Its entry
+            // would hold an admission slot for as long as the requester asks,
+            // its lease would keep later writes in repair memory until it
+            // expires, and the sweep releases the offer cache of a partition
+            // only for an entry that aged out.
+            self.state_transfer_offers
+                .borrow_mut()
+                .remove(&(header.group, requester));
+            partition.release_transfer_tail(requester, header.nonce);
+            partition.clear_state_transfer_offer_cache();
         }
-        self.send_state_transfer_target(
-            cluster,
-            self_id,
-            partition.consensus().members(),
-            requester,
-            header.nonce,
-            header.group,
-            partition.created_revision(),
-            partition.consensus().configuration_epoch(),
-            TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
-        )
-        .await;
     }
 
     #[allow(clippy::future_not_send)]

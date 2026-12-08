@@ -442,6 +442,7 @@ pub enum ClusterOperationBlocker {
     RackLoss,
     UniqueRepairSource,
     StoreDuty,
+    ConfigurationEpochExhausted,
 }
 
 #[cfg(test)]

@@ -75,7 +75,9 @@ where
         {
             match &message {
                 MessageBag::RepairRangeReply(reply)
-                    if epoch > consensus.configuration_epoch() && !reply.body().is_empty() =>
+                    if epoch > consensus.configuration_epoch()
+                        && (reply.header().command == Command::RangeEvicted
+                            || !reply.body().is_empty()) =>
                 {
                     self.install_metadata_cut_history(reply, origin.link_node)
                         .await;
@@ -240,8 +242,9 @@ where
             }
             if metadata
                 && epoch > local
-                && matches!(message, MessageBag::RepairRangeReply(_))
-                && matches!(consensus.role_of(link_node), Some(GroupRole::Voter { .. }))
+                && (self.cut_transfer_reply(consensus, message, link_node, epoch)
+                    || (matches!(message, MessageBag::RepairRangeReply(_))
+                        && matches!(consensus.role_of(link_node), Some(GroupRole::Voter { .. }))))
             {
                 return Some(Delivery::Group);
             }
@@ -279,6 +282,45 @@ where
             return None;
         }
         delivery
+    }
+
+    fn cut_transfer_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        message: &MessageBag,
+        link_node: u8,
+        epoch: u64,
+    ) -> bool {
+        if self
+            .metadata_cut_pull
+            .get()
+            .is_none_or(|pull| pull.node != link_node || pull.transfer_epoch != Some(epoch))
+        {
+            return false;
+        }
+        let (cluster, incarnation, nonce) = match message {
+            MessageBag::StateTransferTarget(frame) => (
+                frame.header().cluster,
+                frame.header().partition_incarnation,
+                frame.header().nonce,
+            ),
+            MessageBag::StateChunk(frame) => (
+                frame.header().cluster,
+                frame.header().partition_incarnation,
+                frame.header().nonce,
+            ),
+            _ => return false,
+        };
+        cluster == consensus.cluster()
+            && incarnation == 0
+            && self
+                .metadata_transfer
+                .borrow()
+                .as_ref()
+                .is_some_and(|session| {
+                    session.nonce == nonce
+                        && consensus.members().node(session.peer) == Some(link_node)
+                })
     }
 
     fn control_frame_is_bound(&self, message: &MessageBag, origin: FrameOrigin) -> Option<bool> {

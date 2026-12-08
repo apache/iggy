@@ -441,7 +441,11 @@ async fn given_a_released_placing_partition_and_an_inherited_namespace_when_swee
     let directory = tempfile::tempdir().unwrap();
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
-        let topic = &mut inner.items.make_mut(0).expect("stream").topics[0];
+        let topic = &mut inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .expect("stream")
+            .topics[0];
         topic.resolved.runtime.places_batches = true;
         topic.partitions[1].members = Some(ReplicaSet::new(&[2]).expect("moved voters"));
         let incarnation = iggy_common::StorageIncarnation::from(0x11);

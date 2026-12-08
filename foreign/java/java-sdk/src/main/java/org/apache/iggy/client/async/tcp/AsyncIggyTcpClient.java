@@ -633,9 +633,11 @@ public class AsyncIggyTcpClient {
      * @param consumer the consumer or consumer group whose offsets the reader reads and stores
      * @return the builder of the reader
      * @throws IggyNotConnectedException if the client is not connected
+     * @throws org.apache.iggy.exception.IggyOperationNotSupportedException for an external group, which cannot poll
      */
     public PartitionReaderBuilder reader(StreamId streamId, TopicId topicId, Consumer consumer) {
         messages();
+        consumer.requirePollable();
         return PartitionReader.builder(new TcpReaderTransport(this, streamId, topicId, consumer));
     }
 

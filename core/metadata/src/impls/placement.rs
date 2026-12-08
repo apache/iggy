@@ -445,15 +445,17 @@ impl PlacementState {
                     .map_err(|_| IggyError::InvalidCommand)?
                     .partitions
             }
-            // Only an adoption or a restore adds partitions. Every other
-            // shadow op takes an empty reservation, since the pipeline lists
-            // each of them.
+            // Only an adoption, a restore or a growth adds partitions. Every
+            // other shadow op takes an empty reservation, since the pipeline
+            // lists each of them.
             Operation::ShadowTopic => {
                 match ShadowTopicRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => create.partitions,
                     _ => Vec::new(),
                 }
             }
@@ -882,6 +884,7 @@ mod tests {
     };
     use crate::stm::lifecycle::{apply_with_lifecycle_completion, complete_lifecycle};
     use crate::stm::snapshot::Snapshotable;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use crate::stm::stream::{RECENT_PARTITION_CHANGES_RETAINED, StreamsInner};
     use iggy_binary_protocol::WireIdentifier;
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
@@ -1181,7 +1184,7 @@ mod tests {
         for topic in [1, 2] {
             inner
                 .items
-                .make_mut(0)
+                .make_mut(0, WITHOUT_OP)
                 .unwrap()
                 .topics
                 .get_mut(topic)
@@ -1248,7 +1251,7 @@ mod tests {
         let mut inner = deleting.read(Clone::clone);
         inner
             .items
-            .make_mut(0)
+            .make_mut(0, WITHOUT_OP)
             .unwrap()
             .topics
             .get_mut(HIDDEN_TOPIC)

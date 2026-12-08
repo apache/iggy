@@ -43,7 +43,7 @@ TEST_F(E2E_Partition, CreatePartitionsSucceeds) {
         client.CreatePartitions(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 43));
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
         EXPECT_EQ(stream_details.Topics()[0].Name(), topic_name);
         EXPECT_EQ(stream_details.Topics()[0].PartitionsCount(), 44u);
@@ -107,7 +107,7 @@ TEST_F(E2E_Partition, CreatePartitionsWithUnknownNumericIdentifiersThrows) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream.Topics().size(), 1u);
     const auto unknown_id = std::numeric_limits<std::uint32_t>::max();
 
@@ -163,7 +163,7 @@ TEST_F(E2E_Partition, CreatePartitionsWithBoundaryPartitionsCountValues) {
     }
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), test_cases.size());
         for (const auto &test_case : test_cases) {
             bool found = false;
@@ -192,14 +192,14 @@ TEST_F(E2E_Partition, CreatePartitionsWithNumericIdentifiersSucceeds) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream_details.Topics().size(), 1u);
 
     ASSERT_NO_THROW(client.CreatePartitions(iggy::Identifier::Numeric(stream_details.Id()),
                                             iggy::Identifier::Numeric(stream_details.Topics()[0].Id()), 43));
 
     ASSERT_NO_THROW({
-        const auto updated_stream_details = client.GetStream(iggy::Identifier::Numeric(stream_details.Id()));
+        const auto updated_stream_details = client.GetStream(iggy::Identifier::Numeric(stream_details.Id())).value();
         ASSERT_EQ(updated_stream_details.Topics().size(), 1u);
         EXPECT_EQ(updated_stream_details.Topics()[0].Id(), stream_details.Topics()[0].Id());
         EXPECT_EQ(updated_stream_details.Topics()[0].Name(), topic_name);
@@ -222,7 +222,7 @@ TEST_F(E2E_Partition, DeletePartitionsSucceeds) {
         client.DeletePartitions(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 43));
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
         EXPECT_EQ(stream_details.Topics()[0].Name(), topic_name);
         EXPECT_EQ(stream_details.Topics()[0].PartitionsCount(), 1u);
@@ -273,7 +273,7 @@ TEST_F(E2E_Partition, DeleteMorePartitionsThanExistingThrows) {
     }
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), test_cases.size());
         for (const auto &test_case : test_cases) {
             bool found = false;
@@ -305,7 +305,7 @@ TEST_F(E2E_Partition, DeletePartitionsBeforeCreatingAdditionalPartitionsSucceeds
         client.DeletePartitions(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 1));
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
         EXPECT_EQ(stream_details.Topics()[0].PartitionsCount(), 2u);
     });
@@ -331,7 +331,7 @@ TEST_F(E2E_Partition, DeletePartitionsFromTopicWithZeroPartitionsThrows) {
         iggy::IggyException);
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
         EXPECT_EQ(stream_details.Topics()[0].Name(), topic_name);
         EXPECT_EQ(stream_details.Topics()[0].PartitionsCount(), 0u);
@@ -395,7 +395,7 @@ TEST_F(E2E_Partition, DeletePartitionsWithUnknownNumericIdentifiersThrows) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(3)));
 
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream.Topics().size(), 1u);
     const auto unknown_id = std::numeric_limits<std::uint32_t>::max();
 
@@ -424,7 +424,7 @@ TEST_F(E2E_Partition, DeletePartitionsTwiceForSameTopicSucceeds) {
         client.DeletePartitions(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 20));
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
         EXPECT_EQ(stream_details.Topics()[0].Name(), topic_name);
         EXPECT_EQ(stream_details.Topics()[0].PartitionsCount(), 5u);
@@ -443,7 +443,7 @@ TEST_F(E2E_Partition, DeletePartitionsAfterStreamDeletionThrows) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(3)));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream_details.Topics().size(), 1u);
 
     ASSERT_NO_THROW(client.DeleteStream(iggy::Identifier::Numeric(stream_details.Id())));
