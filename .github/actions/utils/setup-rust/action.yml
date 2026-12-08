@@ -97,6 +97,11 @@ runs:
         # rust-cache hashes every installed toolchain, including unused runner defaults.
         active_toolchain=$(rustup show active-toolchain)
         active_toolchain=${active_toolchain%% *}
+        # Fresh homes have no default toolchain, and some builds run cargo
+        # outside the directory that rust-toolchain.toml covers.
+        if [[ "${{ runner.environment }}" == self-hosted ]]; then
+          rustup default "$active_toolchain"
+        fi
         installed_toolchains=$(rustup toolchain list --quiet)
         while read -r toolchain; do
           if [[ "$toolchain" != "$active_toolchain" ]]; then
