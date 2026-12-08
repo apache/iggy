@@ -25,6 +25,8 @@ runs:
       uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # v0.19.0
       with:
         module-root: foreign/cpp
+        # Hosted images ship bazelisk as bazel. Self-hosted runners may not.
+        bazelisk-version: ${{ runner.environment == 'self-hosted' && '1.31.0' || '' }}
 
     - name: Verify Bazel installation
       shell: bash
