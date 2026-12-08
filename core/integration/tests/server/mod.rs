@@ -82,6 +82,9 @@ mod geo_link_catchup_fs;
 // for the peer or restarts at the bucket's end, and the peer's shadow goes
 // on pulling from the successor.
 mod geo_link_recovery_fs;
+// How soon the shadow serves a committed message across a delayed link, with
+// one link read in flight and with several. Run by hand.
+mod geo_link_latency_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
