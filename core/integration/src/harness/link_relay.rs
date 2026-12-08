@@ -20,7 +20,7 @@
 //!
 //! Each relay listens on an address of its own that is known before either
 //! cluster starts, and forwards to the client TCP listener of one node once
-//! [`LinkRelay::aim`] names it. A cut relay drops its live connections and
+//! the harness aims it at that node. A cut relay drops its live connections and
 //! closes new ones, so the link sees the connection end at once.
 //!
 //! A link to a cluster of several nodes learns the nodes' own addresses
