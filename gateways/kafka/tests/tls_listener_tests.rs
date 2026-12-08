@@ -23,12 +23,18 @@
 //! certificate path against a real one is in `kafka_client_e2e_tests.rs`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use kafka_protocol::messages::{
+    DescribeClusterRequest, DescribeClusterResponse, FindCoordinatorRequest,
+    FindCoordinatorResponse, MetadataResponse,
+};
+use kafka_protocol::protocol::{Decodable, StrBytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::SemaphorePermit;
@@ -36,7 +42,7 @@ use tokio::sync::SemaphorePermit;
 use iggy_gateway_kafka::auth::{
     AuthError, AuthenticatedPrincipal, PrincipalResolver, SaslAuthenticator,
 };
-use iggy_gateway_kafka::listener::SecurityProtocol;
+use iggy_gateway_kafka::listener::{SecurityProtocol, parse_brokers, parse_brokers_by_client_cidr};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
@@ -51,6 +57,8 @@ mod codec;
 mod server;
 #[path = "common/tcp.rs"]
 mod tcp;
+#[path = "common/wire.rs"]
+mod wire;
 
 use certs::{Issued, TestPki, connect_tls, connect_tls_over};
 use codec::{Decoder, Encoder};
@@ -61,10 +69,12 @@ use tcp::{
 };
 
 const API_KEY_METADATA: i16 = 3;
+const API_KEY_FIND_COORDINATOR: i16 = 10;
 const API_KEY_SASL_HANDSHAKE: i16 = 17;
 const API_KEY_API_VERSIONS: i16 = 18;
 const API_KEY_DESCRIBE_ACLS: i16 = 29;
 const API_KEY_SASL_AUTHENTICATE: i16 = 36;
+const API_KEY_DESCRIBE_CLUSTER: i16 = 60;
 
 const ERROR_NONE: i16 = 0;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -283,6 +293,98 @@ async fn advertised_broker<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) ->
     (host, port)
 }
 
+/// Every broker endpoint one connection is told: by Metadata, by `DescribeCluster`, and as the
+/// coordinator of a group.
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoints {
+    metadata: Vec<(i32, String, i32)>,
+    cluster: Vec<(i32, String, i32)>,
+    coordinator: (i32, String, i32),
+}
+
+impl Endpoints {
+    fn of(brokers: &[(i32, &str, i32)], coordinator: (i32, &str, i32)) -> Self {
+        let brokers: Vec<(i32, String, i32)> = brokers
+            .iter()
+            .map(|(node, host, port)| (*node, (*host).to_string(), *port))
+            .collect();
+        Self {
+            metadata: brokers.clone(),
+            cluster: brokers,
+            coordinator: (coordinator.0, coordinator.1.to_string(), coordinator.2),
+        }
+    }
+}
+
+/// Connects to the `SASL_SSL` listener at `addr` from the local address `source`, signs in, and
+/// reads every endpoint the gateway names to that connection.
+async fn endpoints_seen_from(source: &str, addr: SocketAddr, pki: &Pki) -> Endpoints {
+    let socket = TcpSocket::new_v4().expect("socket");
+    socket
+        .bind(source.parse().expect("source address"))
+        .expect("bind the source address");
+    let tcp = socket.connect(addr).await.expect("connect");
+    let mut stream = connect_tls_over(tcp, pki.authority.client_config(None))
+        .await
+        .expect("TLS handshake");
+    assert_eq!(
+        sasl_plain(&mut stream, USERNAME, PASSWORD).await,
+        ERROR_NONE
+    );
+
+    let mut body = send(
+        &mut stream,
+        API_KEY_METADATA,
+        0,
+        &build_metadata_legacy_request(&[]),
+    )
+    .await;
+    let metadata = MetadataResponse::decode(&mut body, 0).expect("decode Metadata");
+
+    let mut body = send(
+        &mut stream,
+        API_KEY_DESCRIBE_CLUSTER,
+        0,
+        &wire::encode(&DescribeClusterRequest::default(), 0),
+    )
+    .await;
+    let cluster = DescribeClusterResponse::decode(&mut body, 0).expect("decode DescribeCluster");
+
+    let request = FindCoordinatorRequest::default()
+        .with_coordinator_keys(vec![StrBytes::from_static_str("orders")]);
+    let mut body = send(
+        &mut stream,
+        API_KEY_FIND_COORDINATOR,
+        4,
+        &wire::encode(&request, 4),
+    )
+    .await;
+    let response = FindCoordinatorResponse::decode(&mut body, 4).expect("decode FindCoordinator");
+    let [coordinator] = response.coordinators.as_slice() else {
+        panic!("expected one coordinator, got {:?}", response.coordinators);
+    };
+    assert_eq!(coordinator.key.as_str(), "orders");
+    assert_eq!(coordinator.error_code, ERROR_NONE);
+
+    Endpoints {
+        metadata: metadata
+            .brokers
+            .iter()
+            .map(|broker| (broker.node_id.0, broker.host.to_string(), broker.port))
+            .collect(),
+        cluster: cluster
+            .brokers
+            .iter()
+            .map(|broker| (broker.broker_id.0, broker.host.to_string(), broker.port))
+            .collect(),
+        coordinator: (
+            coordinator.node_id.0,
+            coordinator.host.to_string(),
+            coordinator.port,
+        ),
+    }
+}
+
 /// Runs the SASL/PLAIN exchange as `username`, returning the `SaslAuthenticate` error code.
 async fn sasl_plain<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -400,6 +502,56 @@ async fn given_several_listeners_when_asking_metadata_should_advertise_the_port_
     assert_eq!(
         advertised_broker(&mut authenticated).await,
         ("127.0.0.1".to_string(), i32::from(sasl_ssl.port()))
+    );
+}
+
+#[tokio::test]
+async fn given_client_networks_when_two_clients_share_a_listener_should_advertise_each_its_own_brokers()
+ {
+    let pki = Pki::new();
+    let mut config = quick_config(vec![SecurityProtocol::SaslSsl], Some(pki.tls()));
+    config.listeners[0] = config.listeners[0]
+        .clone()
+        .with_advertised("public-2.example.com", 9092);
+    config.node_id = 2;
+    config.brokers = parse_brokers("1@public-1.example.com:9092,2@public-2.example.com:9092")
+        .expect("valid brokers");
+    config.brokers_by_client_cidr = parse_brokers_by_client_cidr(
+        "127.0.0.2/32@1@private-1.example.com:19092,127.0.0.2/32@2@private-2.example.com:19093",
+    )
+    .expect("valid client networks");
+    let (addrs, _shutdown) = spawn_gateway(
+        |config| KafkaGateway::new(config).with_authenticator(Arc::new(FixedCredentials)),
+        config,
+    );
+    let addr = addrs[0];
+
+    let (public, private) = tokio::join!(
+        endpoints_seen_from("127.0.0.1:0", addr, &pki),
+        endpoints_seen_from("127.0.0.2:0", addr, &pki),
+    );
+
+    assert_eq!(
+        public,
+        Endpoints::of(
+            &[
+                (1, "public-1.example.com", 9092),
+                (2, "public-2.example.com", 9092)
+            ],
+            (1, "public-1.example.com", 9092),
+        ),
+        "a client outside every network keeps the listener's endpoints"
+    );
+    assert_eq!(
+        private,
+        Endpoints::of(
+            &[
+                (1, "private-1.example.com", 19092),
+                (2, "private-2.example.com", 19093)
+            ],
+            (1, "private-1.example.com", 19092),
+        ),
+        "a client of a named network is told that network's endpoints, the coordinator included"
     );
 }
 

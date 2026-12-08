@@ -22,10 +22,11 @@
 //! under `root`, so cases can share a store. Each run needs a fresh `root`,
 //! because a real bucket keeps the objects of earlier runs.
 //!
-//! Two macros name the cases, so the tests of a provider pick up new cases on
+//! Macros name the cases, so the tests of a provider pick up new cases on
 //! their own. [`crate::contract_cases`] names the cases that every provider
-//! runs, and [`crate::if_absent_contract_cases`] names the cases of
-//! [`PutMode::IfAbsent`]. A provider whose store cannot decide `IfAbsent`
+//! runs, [`crate::if_absent_contract_cases`] names the cases of
+//! [`PutMode::IfAbsent`], and [`crate::if_match_contract_cases`] those of
+//! [`PutMode::IfMatch`]. A provider whose store cannot decide `IfAbsent`
 //! atomically refuses it with [`ObjectStoreError::Unsupported`], and runs
 //! [`given_store_without_atomic_create_when_putting_if_absent_should_refuse_as_unsupported`]
 //! in place of the `IfAbsent` cases.
@@ -163,6 +164,19 @@ macro_rules! if_absent_contract_cases {
             given_racing_puts_when_putting_if_absent_should_let_one_win,
             given_failed_body_when_putting_if_absent_should_leave_key_free,
             given_put_dropped_mid_body_when_putting_if_absent_again_should_store_object,
+        }
+    };
+}
+
+/// Calls `$callback!` with the name of every case of
+/// [`crate::PutMode::IfMatch`] in [`crate::contract`]. A provider runs them
+/// when its store decides a conditional replacement atomically.
+#[macro_export]
+macro_rules! if_match_contract_cases {
+    ($callback:ident) => {
+        $callback! {
+            given_a_stale_etag_when_putting_if_match_should_refuse_and_keep_object,
+            given_racing_puts_when_putting_if_match_should_let_one_win,
         }
     };
 }
@@ -1079,6 +1093,95 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
     let (second_body, mut second_gate) = gated_body(b"second ", b"writer");
     let mut first = Box::pin(store.put(&key, first_body, &if_absent));
     let mut second = Box::pin(store.put(&key, second_body, &if_absent));
+
+    first_gate.reach(&mut first).await;
+    second_gate.reach(&mut second).await;
+    first_gate.release();
+    second_gate.release();
+    let results = future::join(first, second).await;
+
+    let winner: &[u8] = match &results {
+        (Ok(()), Err(ObjectStoreError::PreconditionFailed { .. })) => b"first writer",
+        (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(())) => b"second writer",
+        _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
+    };
+    assert_eq!(read_all(store, &key).await, winner);
+}
+
+/// An `IfMatch` put replaces only the object of its etag, as a range read
+/// reports it.
+pub async fn given_a_stale_etag_when_putting_if_match_should_refuse_and_keep_object(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/replaced");
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"first"),
+        &PutOptions::default(),
+    )
+    .await;
+    let stale = store.get_range(&key, 0..5).await.expect("read").etag;
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"second"),
+        &PutOptions::default(),
+    )
+    .await;
+    let current = store.get_range(&key, 0..6).await.expect("read").etag;
+    let if_match = |etag: String| PutOptions {
+        mode: PutMode::IfMatch(etag),
+        ..PutOptions::default()
+    };
+
+    let refused = store
+        .put(
+            &key,
+            PutBody::from_bytes(Bytes::from_static(b"stale")),
+            &if_match(stale),
+        )
+        .await;
+
+    assert!(
+        matches!(&refused, Err(ObjectStoreError::PreconditionFailed { key: refused }) if *refused == key),
+        "{refused:?}"
+    );
+    assert_eq!(read_all(store, &key).await, Bytes::from_static(b"second"));
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"third"),
+        &if_match(current),
+    )
+    .await;
+    assert_eq!(read_all(store, &key).await, Bytes::from_static(b"third"));
+}
+
+/// Of two `IfMatch` puts of the etag that both read, whose bodies are both
+/// in flight, exactly one replaces the object. A store that compares the
+/// etag before it writes lets both succeed.
+pub async fn given_racing_puts_when_putting_if_match_should_let_one_win(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/raced-replace");
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"read"),
+        &PutOptions::default(),
+    )
+    .await;
+    let if_match = PutOptions {
+        mode: PutMode::IfMatch(store.get_range(&key, 0..4).await.expect("read").etag),
+        ..PutOptions::default()
+    };
+    let (first_body, mut first_gate) = gated_body(b"first ", b"writer");
+    let (second_body, mut second_gate) = gated_body(b"second ", b"writer");
+    let mut first = Box::pin(store.put(&key, first_body, &if_match));
+    let mut second = Box::pin(store.put(&key, second_body, &if_match));
 
     first_gate.reach(&mut first).await;
     second_gate.reach(&mut second).await;

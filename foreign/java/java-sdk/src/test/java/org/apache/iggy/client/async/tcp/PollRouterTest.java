@@ -604,7 +604,7 @@ class PollRouterTest {
             await(() -> primary.sentContexts.size() == DEFERRED_POLL_CAPACITY + 1, "the queued fetch", TIMEOUT);
             fetched.complete(Unpooled.buffer().writeIntLE(0));
             fetch.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).release();
-            assertThat(payload.refCnt()).isZero();
+            await(() -> payload.refCnt() == 0, "the release of the fetch payload", TIMEOUT);
         } finally {
             router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
@@ -639,7 +639,7 @@ class PollRouterTest {
 
             assertServerError(queued, AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
-            assertThat(payload.refCnt()).isZero();
+            await(() -> payload.refCnt() == 0, "the release of the expired poll payload", TIMEOUT);
         } finally {
             router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);

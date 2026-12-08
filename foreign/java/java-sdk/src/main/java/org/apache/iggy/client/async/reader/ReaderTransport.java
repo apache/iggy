@@ -105,4 +105,12 @@ public interface ReaderTransport {
 
     /** Abandons the committing reads of this transport whose outcome stayed unknown, so their partitions take stores. */
     CompletableFuture<Void> abandonLost();
+
+    /**
+     * The lookups of an {@link IggyGeoConsumer} through the client of this transport. Empty for a transport that cannot
+     * serve one, which the build of a geo consumer refuses.
+     */
+    default Optional<TopicDirectory> directory() {
+        return Optional.empty();
+    }
 }

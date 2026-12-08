@@ -158,8 +158,8 @@ public struct TopicCreateOptions: Sendable, Hashable {
     /// A geo topic needs an object store on every node of the cluster: while
     /// one is not ready, the server refuses ``TopicType/geo`` with
     /// ``IggyErrorCode/featureUnavailable``. A geo topic refuses tiered
-    /// storage and an encrypted stream, and keeps its name, options and
-    /// partition count.
+    /// storage and an encrypted stream, keeps its name and options, and can
+    /// add partitions but never delete one.
     public var topicType: TopicType?
     /// Nil gives a geo topic ``GeoMode/geo``. The server refuses
     /// ``GeoMode/geoTiered`` with ``IggyErrorCode/featureUnavailable`` for
