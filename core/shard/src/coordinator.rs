@@ -85,6 +85,7 @@ pub struct ShardPlacement {
 }
 
 impl ShardPlacement {
+    #[allow(dead_code)]
     fn client_placement_score(&self) -> (i64, i64, usize) {
         (
             self.delegated_clients.get(),
