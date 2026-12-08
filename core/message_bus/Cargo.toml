@@ -43,6 +43,7 @@ futures-rustls = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 libc = { workspace = true }
+prometheus-client = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
@@ -55,6 +56,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
 [lints.clippy]

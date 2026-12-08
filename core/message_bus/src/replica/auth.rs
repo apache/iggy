@@ -935,6 +935,53 @@ mod tests {
     }
 
     #[test]
+    fn given_heartbeat_timings_when_written_should_lay_out_five_little_endian_words() {
+        let timings = HeartbeatTimings {
+            grid_ms: 0x0102_0304,
+            busy_interval_ms: 0x1112_1314,
+            busy_timeout_ms: 0x2122_2324,
+            idle_interval_ms: 0x3132_3334,
+            idle_timeout_ms: 0x4142_4344,
+        };
+        let mut reserved = [0u8; RESERVED_COMMAND_LEN];
+        timings.write(&mut reserved);
+        assert_eq!(
+            reserved[HEARTBEAT_OFFSET..HEARTBEAT_OFFSET + HEARTBEAT_LEN],
+            [
+                0x04, 0x03, 0x02, 0x01, 0x14, 0x13, 0x12, 0x11, 0x24, 0x23, 0x22, 0x21, 0x34, 0x33,
+                0x32, 0x31, 0x44, 0x43, 0x42, 0x41,
+            ]
+        );
+        assert!(
+            reserved[..HEARTBEAT_OFFSET]
+                .iter()
+                .chain(&reserved[HEARTBEAT_OFFSET + HEARTBEAT_LEN..])
+                .all(|&byte| byte == 0),
+            "the timings must not overlap any other field"
+        );
+        assert_eq!(HeartbeatTimings::read(&reserved), timings);
+    }
+
+    #[test]
+    fn given_each_status_when_labeled_should_use_its_stable_name() {
+        for (status, label) in [
+            (HandshakeStatus::Ok, "ok"),
+            (HandshakeStatus::UnknownCommand, "unknown_command"),
+            (HandshakeStatus::ClusterMismatch, "cluster_mismatch"),
+            (HandshakeStatus::DirectionalRule, "directional_rule"),
+            (HandshakeStatus::AuthRequired, "auth_required"),
+            (HandshakeStatus::MacMismatch, "mac_mismatch"),
+            (HandshakeStatus::IncompatibleBuild, "incompatible_build"),
+            (HandshakeStatus::LinkCountMismatch, "link_count_mismatch"),
+            (HandshakeStatus::PlacementMismatch, "placement_mismatch"),
+            (HandshakeStatus::HeartbeatMismatch, "heartbeat_mismatch"),
+            (HandshakeStatus::JoinRequiresAuth, "join_requires_auth"),
+        ] {
+            assert_eq!(status.as_str(), label);
+        }
+    }
+
+    #[test]
     fn status_round_trips() {
         const ALL: [HandshakeStatus; 11] = [
             HandshakeStatus::Ok,

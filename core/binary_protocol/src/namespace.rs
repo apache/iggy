@@ -102,3 +102,19 @@ const _: () = {
 // `PARTITION_MASK` admits 48,576 ids `MAX_PARTITIONS` forbids, since only the
 // former rounds to a power of two. Bound checks compare against the `MAX_*`
 // constants: a mask is the looser bound and re-opens the aliasing.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Group ids ride the wire and pick the shard, so every bit position is
+    /// part of the protocol: partition in bits 0..20, topic in 20..32 and
+    /// stream in 32..52.
+    #[test]
+    fn given_the_packed_layout_when_reading_shifts_and_masks_should_place_each_field_in_its_bits() {
+        assert_eq!((PARTITION_SHIFT, TOPIC_SHIFT, STREAM_SHIFT), (0, 20, 32));
+        assert_eq!(PARTITION_MASK, 0xF_FFFF);
+        assert_eq!(TOPIC_MASK, 0xFFF);
+        assert_eq!(STREAM_MASK, 0xF_FFFF);
+    }
+}

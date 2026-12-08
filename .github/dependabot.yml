@@ -129,6 +129,12 @@ updates:
       - "javascript"
     cooldown:
       default-days: 7
+    ignore:
+      # typescript-eslint 8.74.0 accepts only typescript < 6.1.0, so a
+      # TypeScript 7 bump fails npm install. Remove this rule when the
+      # lint toolchain supports TypeScript 7.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       web:
         patterns:
@@ -157,6 +163,13 @@ updates:
       - "javascript"
     cooldown:
       default-days: 7
+    ignore:
+      # typescript-eslint 8.74.0 accepts only typescript < 6.1.0, and
+      # @swc-node/register 1.12.1 accepts only typescript < 7, so a
+      # TypeScript 7 bump fails npm install. Remove this rule when both
+      # packages support TypeScript 7.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       node:
         patterns:

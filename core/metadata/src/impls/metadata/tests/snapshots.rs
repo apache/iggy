@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::transfers::transfer_with_tail;
 use super::*;
 
 #[test]
@@ -55,6 +56,7 @@ async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_r
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let checkpoint = metadata.checkpoint_lock.acquire().await;
     assert!(
         matches!(
@@ -76,7 +78,13 @@ async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_r
     snapshot.snapshot_mut().client_table = Some(metadata.client_table.borrow().to_snapshot());
     let incoming = snapshot.encode().unwrap();
     metadata
-        .install_state_transfer(&incoming, ClientTable::new(CLIENTS_TABLE_MAX), 1, 1)
+        .install_state_transfer(
+            &incoming,
+            Vec::new(),
+            ClientTable::new(CLIENTS_TABLE_MAX),
+            1,
+            1,
+        )
         .await
         .unwrap();
     let replaced = metadata.state_transfer_offer().await.unwrap();
@@ -112,6 +120,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let transferred = |seq| {
         let mut snapshot = IggySnapshot::create(&TestMux::default(), seq, seq).unwrap();
         snapshot.snapshot_mut().client_table = Some(metadata.client_table.borrow().to_snapshot());
@@ -125,8 +134,13 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
     assert_eq!(before.snapshot_seq, OLD_SEQ);
     let new_bytes = transferred(NEW_SEQ);
     let held = SNAPSHOT_IO.lock().await;
-    let mut installing =
-        Box::pin(metadata.install_state_transfer(&new_bytes, table(), NEW_SEQ, NEW_SEQ));
+    let mut installing = Box::pin(metadata.install_state_transfer(
+        &new_bytes,
+        Vec::new(),
+        table(),
+        NEW_SEQ,
+        NEW_SEQ,
+    ));
     assert!(futures::poll!(&mut installing).is_pending());
     assert!(matches!(
         metadata.state_transfer_offer().await,
@@ -149,7 +163,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         "the read must suspend"
     );
     metadata
-        .install_state_transfer(&newer_bytes, table(), NEWER_SEQ, NEWER_SEQ)
+        .install_state_transfer(&newer_bytes, Vec::new(), table(), NEWER_SEQ, NEWER_SEQ)
         .await
         .unwrap();
     assert!(matches!(
@@ -164,6 +178,378 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         metadata.state_transfer_offer().await.unwrap().snapshot_seq,
         NEWER_SEQ
     );
+}
+
+/// A caught-up single-node primary that checkpoints under `directory`, with a
+/// persisted snapshot of `snapshot_seq` when one is given.
+#[allow(clippy::future_not_send)]
+async fn offering_primary(
+    directory: &Path,
+    snapshot_seq: Option<u64>,
+) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+    std::fs::create_dir_all(directory.join(crate::impls::METADATA_DIR)).unwrap();
+    let mut metadata = metadata_plane();
+    metadata.coordinator = Some(SnapshotCoordinator::new(
+        directory.to_path_buf(),
+        MetadataCapture::create,
+    ));
+    if let Some(snapshot_seq) = snapshot_seq {
+        let path = metadata.coordinator.as_ref().unwrap().snapshot_path();
+        IggySnapshot::create(&TestMux::default(), snapshot_seq, 1)
+            .unwrap()
+            .persist(&path)
+            .await
+            .unwrap();
+        // A boot pairs the coordinator with the root it loaded, and only the
+        // paired root is offered.
+        let (snapshot, checksum) = IggySnapshot::load(&path).unwrap();
+        metadata.seed_checkpoint_ref(&snapshot, checksum);
+    }
+    metadata
+}
+
+#[compio::test]
+async fn given_a_persisted_snapshot_when_offering_should_advertise_every_byte_it_serves() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), Some(1)).await;
+
+    let offer = metadata.state_transfer_offer().await.unwrap();
+
+    assert_eq!(offer.len(), 2, "the snapshot and the client table");
+    assert!(!offer.is_empty());
+    let served: usize = (0..2)
+        .map(|index| offer.payload(index).unwrap().len())
+        .sum();
+    assert_eq!(offer.total_len(), served as u64);
+    let empty = StateTransferOffer {
+        commit_op: 0,
+        snapshot_seq: 0,
+        artifacts: Vec::new(),
+    };
+    assert!(empty.is_empty());
+    assert_eq!(empty.total_len(), 0);
+}
+
+/// The WAL still holds the whole history then, so the requester repairs
+/// from it instead of treating the snapshot as damaged.
+#[compio::test]
+async fn given_no_persisted_snapshot_when_offering_should_refuse_as_no_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), None).await;
+
+    assert!(matches!(
+        metadata.state_transfer_offer().await,
+        Err(StateTransferUnavailable::NoSnapshot)
+    ));
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_refused_offers_when_a_snapshot_is_persisted_should_refuse_as_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), Some(1)).await;
+
+    metadata.refuse_state_transfer_offers();
+
+    assert!(matches!(
+        metadata.state_transfer_offer().await,
+        Err(StateTransferUnavailable::SnapshotReplaced)
+    ));
+}
+
+/// A requester installs the snapshot of the offer it holds and repairs from
+/// the op after it, so a later offer must not hide that the older one is
+/// still held.
+#[compio::test]
+async fn given_a_held_offer_when_a_later_offer_is_dropped_should_still_need_the_wal_above_it() {
+    const SNAPSHOT_SEQ: u64 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), Some(SNAPSHOT_SEQ)).await;
+
+    let held = metadata.state_transfer_offer().await.unwrap();
+    metadata.clear_state_transfer_offer_cache();
+    drop(metadata.state_transfer_offer().await.unwrap());
+    metadata.clear_state_transfer_offer_cache();
+
+    assert!(metadata.offer_needs_wal_above(SNAPSHOT_SEQ));
+    drop(held);
+    assert!(!metadata.offer_needs_wal_above(SNAPSHOT_SEQ));
+}
+
+#[compio::test]
+async fn given_a_persisted_snapshot_when_peeking_its_sequence_number_should_return_it() {
+    const SEQUENCE_NUMBER: u64 = 42;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.bin");
+    IggySnapshot::create(&TestMux::default(), SEQUENCE_NUMBER, 1)
+        .unwrap()
+        .persist(&path)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        IggySnapshot::load_sequence_number(&path).unwrap(),
+        SEQUENCE_NUMBER
+    );
+}
+
+#[test]
+fn given_input_around_the_trailer_length_when_splitting_should_refuse_only_a_shorter_one() {
+    let empty_payload_checksum = checkpoint_checksum(&[]);
+    let sealed = snapshot_trailer(empty_payload_checksum);
+
+    let (payload, checksum) = split_trailer(&sealed).unwrap();
+    assert_eq!(payload, &[] as &[u8]);
+    assert_eq!(checksum, empty_payload_checksum);
+    assert!(matches!(
+        split_trailer(&sealed[1..]),
+        Err(SnapshotError::Truncated { size }) if size == SNAPSHOT_TRAILER_LEN as u64 - 1
+    ));
+}
+
+/// A commit point below the snapshot puts the table frontier below the
+/// snapshot or above the commit point, so no row breaks that order alone.
+#[test]
+fn given_manifest_frontiers_when_verifying_should_refuse_each_incoherent_order() {
+    for (snapshot_seq, commit_op, table_frontier, coherent) in [
+        (2, 5, 3, true),
+        (5, 5, 5, true),
+        (5, 5, 4, false),
+        (5, 5, 6, false),
+    ] {
+        assert_eq!(
+            verify_state_transfer_manifest(snapshot_seq, commit_op, table_frontier).is_ok(),
+            coherent,
+            "snapshot {snapshot_seq}, commit {commit_op}, table {table_frontier}"
+        );
+    }
+}
+
+#[test]
+fn given_each_refusal_when_displayed_should_name_a_distinct_cause() {
+    let submit = [
+        MetadataSubmitError::NotPrimary,
+        MetadataSubmitError::NotCaughtUp,
+        MetadataSubmitError::PipelineFull,
+        MetadataSubmitError::InProgress,
+        MetadataSubmitError::Canceled,
+        MetadataSubmitError::PrimaryUnreachable,
+        MetadataSubmitError::ForwardTimedOut,
+        MetadataSubmitError::ClientIdOwnedByAnotherUser,
+        MetadataSubmitError::Unauthenticated,
+        MetadataSubmitError::RequestTooOld,
+        MetadataSubmitError::OperationMismatch,
+    ]
+    .map(|error| error.to_string());
+    let transfer = [
+        StateTransferUnavailable::NotCaughtUpPrimary,
+        StateTransferUnavailable::NoCoordinator,
+        StateTransferUnavailable::NoSnapshot,
+        StateTransferUnavailable::SnapshotReplaced,
+        StateTransferUnavailable::SnapshotUnreadable(SnapshotError::InvalidTrailer),
+    ]
+    .map(|error| error.to_string());
+
+    for messages in [&submit[..], &transfer[..]] {
+        assert!(messages.iter().all(|message| !message.is_empty()));
+        assert_eq!(
+            messages.iter().collect::<BTreeSet<_>>().len(),
+            messages.len(),
+            "{messages:?}"
+        );
+    }
+    assert!(transfer[4].contains(&SnapshotError::InvalidTrailer.to_string()));
+}
+
+#[test]
+fn given_an_unreadable_snapshot_refusal_when_asking_its_source_should_return_the_snapshot_error() {
+    let unreadable = StateTransferUnavailable::SnapshotUnreadable(SnapshotError::InvalidTrailer);
+
+    let source = std::error::Error::source(&unreadable).expect("the refusal names its cause");
+    assert_eq!(
+        source.to_string(),
+        SnapshotError::InvalidTrailer.to_string()
+    );
+    assert!(std::error::Error::source(&StateTransferUnavailable::NoSnapshot).is_none());
+}
+
+#[test]
+fn given_a_recovered_checkpoint_when_seeding_should_pair_it_and_count_commits_from_it() {
+    const CHECKPOINT_OP: u64 = 9;
+    const CHECKPOINT_CHECKSUM: u128 = 0xfeed;
+    let directory = tempfile::tempdir().unwrap();
+    let mut metadata = metadata_plane();
+    metadata.coordinator = Some(SnapshotCoordinator::new(
+        directory.path().to_path_buf(),
+        MetadataCapture::create,
+    ));
+
+    metadata.seed_checkpoint_ref(&IggySnapshot::new(CHECKPOINT_OP), CHECKPOINT_CHECKSUM);
+
+    let coordinator = metadata.coordinator.as_ref().unwrap();
+    assert_eq!(
+        coordinator.last_checkpoint(),
+        (CHECKPOINT_OP, CHECKPOINT_CHECKSUM)
+    );
+    assert_eq!(coordinator.superblock_checkpoint_op.get(), CHECKPOINT_OP);
+}
+
+#[test]
+fn given_a_live_session_when_installing_a_recovered_table_should_keep_the_live_table() {
+    const LIVE_CLIENT: u128 = 1;
+    const RECOVERED_CLIENT: u128 = 2;
+    const SESSION: u64 = 1;
+    let table_holding = |client: u128| {
+        let mut table = ClientTable::new(CLIENTS_TABLE_MAX);
+        table
+            .commit_register(client, 1, [0x5a; 32], register_reply(client, SESSION))
+            .unwrap();
+        table
+    };
+    let empty = metadata_plane();
+    assert!(empty.install_client_table(table_holding(RECOVERED_CLIENT)));
+    assert_eq!(
+        empty.client_table.borrow().get_epoch(RECOVERED_CLIENT),
+        Some(SESSION)
+    );
+
+    let live = metadata_plane();
+    *live.client_table.borrow_mut() = table_holding(LIVE_CLIENT);
+
+    assert!(!live.install_client_table(table_holding(RECOVERED_CLIENT)));
+    let table = live.client_table.borrow();
+    assert_eq!(table.get_epoch(LIVE_CLIENT), Some(SESSION));
+    assert_eq!(table.get_epoch(RECOVERED_CLIENT), None);
+}
+
+const CAPACITY_WARNING: &str =
+    "metadata retry capacity is fixed by committed state; ignoring local configuration";
+const CONFIGURED_CAPACITY: usize = 4;
+const OTHER_CAPACITY: usize = 6;
+
+/// `(capacity, committed)` of a client table that replaces one sized by
+/// [`CONFIGURED_CAPACITY`], and whether the operator is told that the
+/// configuration is ignored. Only a committed capacity binds the node.
+const CAPACITY_CASES: [(usize, bool, bool); 3] = [
+    (OTHER_CAPACITY, true, true),
+    (CONFIGURED_CAPACITY, true, false),
+    (OTHER_CAPACITY, false, false),
+];
+
+fn client_table_of(capacity: usize, committed: bool) -> ClientTable {
+    let mut table = ClientTable::new(capacity);
+    if committed {
+        table.commit_capacity(capacity).unwrap();
+    }
+    table
+}
+
+/// The capacity warnings among `events`, and the one expected when a table
+/// that committed `committed_capacity` replaces the configured one.
+fn capacity_warnings(
+    events: Vec<LoggedEvent>,
+    committed_capacity: Option<usize>,
+) -> (Vec<LoggedEvent>, Vec<LoggedEvent>) {
+    let logged = events
+        .into_iter()
+        .filter(|event| event.field("message") == Some(CAPACITY_WARNING))
+        .collect();
+    let expected = committed_capacity
+        .map(|capacity| LoggedEvent {
+            target: "metadata::impls::metadata",
+            level: tracing::Level::WARN,
+            fields: vec![
+                ("committed_capacity", capacity.to_string()),
+                ("configured_capacity", CONFIGURED_CAPACITY.to_string()),
+                ("message", CAPACITY_WARNING.to_owned()),
+            ],
+        })
+        .into_iter()
+        .collect();
+    (logged, expected)
+}
+
+#[test]
+fn given_a_recovered_table_when_its_committed_capacity_differs_from_the_configured_one_should_warn()
+{
+    for (capacity, committed, warned) in CAPACITY_CASES {
+        let metadata = metadata_plane();
+        metadata.set_clients_table_max(CONFIGURED_CAPACITY);
+        let mut installed = false;
+
+        let events = logged_events(|| {
+            installed = metadata.install_client_table(client_table_of(capacity, committed));
+        });
+
+        assert!(installed);
+        assert_eq!(metadata.client_table.borrow().capacity(), capacity);
+        let (logged, expected) = capacity_warnings(events, warned.then_some(capacity));
+        assert_eq!(
+            logged, expected,
+            "capacity {capacity}, committed {committed}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_transferred_table_when_its_committed_capacity_differs_from_the_configured_one_should_warn()
+ {
+    const SNAPSHOT_OP: u64 = 1;
+    for (capacity, committed, warned) in CAPACITY_CASES {
+        let metadata = metadata_plane();
+        metadata.set_clients_table_max(CONFIGURED_CAPACITY);
+        let mut snapshot = IggySnapshot::create(&TestMux::default(), SNAPSHOT_OP, 1).unwrap();
+        snapshot.snapshot_mut().client_table =
+            Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+
+        let (installed, events) = logged_events_while(metadata.install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            client_table_of(capacity, committed),
+            SNAPSHOT_OP,
+            SNAPSHOT_OP,
+        ))
+        .await;
+
+        assert_eq!(installed.unwrap().installed_frontier, SNAPSHOT_OP);
+        assert_eq!(metadata.client_table.borrow().capacity(), capacity);
+        let (logged, expected) = capacity_warnings(events, warned.then_some(capacity));
+        assert_eq!(
+            logged, expected,
+            "capacity {capacity}, committed {committed}"
+        );
+    }
+}
+
+#[test]
+fn given_configured_limits_when_reading_them_back_should_return_the_configured_values() {
+    const CLIENTS_MAX: usize = 5;
+    const TOKENS_MAX: u32 = 3;
+    let metadata = metadata_plane();
+
+    metadata.set_clients_table_max(CLIENTS_MAX);
+    metadata.set_max_tokens_per_user(TOKENS_MAX);
+
+    assert_eq!(metadata.client_table_capacity(), CLIENTS_MAX);
+    assert_eq!(metadata.max_tokens_per_user(), TOKENS_MAX);
+}
+
+#[test]
+fn given_each_role_when_asking_for_primaryship_should_tell_caught_up_from_settled() {
+    let primary = metadata_plane();
+    assert!(primary.is_caught_up_primary());
+    assert!(primary.is_settled_primary());
+
+    primary.consensus.as_ref().unwrap().advance_commit_max(1);
+    assert!(
+        !primary.is_caught_up_primary(),
+        "a committed op is still to apply"
+    );
+    assert!(primary.is_settled_primary());
+
+    let backup = backup_plane();
+    assert!(!backup.is_caught_up_primary());
+    assert!(!backup.is_settled_primary());
 }
 
 #[test]
@@ -267,6 +653,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
         metadata
             .install_state_transfer(
                 &incoherent,
+                Vec::new(),
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 TRANSFER_OP,
                 TRANSFER_OP - 1,
@@ -284,6 +671,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
     metadata
         .install_state_transfer(
             &ahead.encode().unwrap(),
+            Vec::new(),
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
@@ -300,6 +688,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
     metadata
         .install_state_transfer(
             &behind.encode().unwrap(),
+            Vec::new(),
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
@@ -334,6 +723,7 @@ async fn given_a_primary_below_its_recovery_barrier_when_a_peer_asks_for_state_s
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.restore_commit_state(COMMITTED, COMMITTED);
     consensus.set_recovery_barrier(COMMITTED + 1);
@@ -373,6 +763,7 @@ async fn given_commits_during_snapshot_io_when_installing_should_preserve_the_ne
         let held = SNAPSHOT_IO.lock().await;
         let mut install = Box::pin(metadata.install_state_transfer(
             &incoming,
+            Vec::new(),
             table,
             table_frontier,
             table_frontier,
@@ -412,6 +803,115 @@ async fn given_commits_during_snapshot_io_when_installing_should_preserve_the_ne
             );
             assert!(metadata.replay_client_table.borrow().is_none());
         }
+    }
+}
+
+/// Commits during snapshot I/O can reach the snapshot's op exactly. The
+/// local state is then as new as the snapshot, so it keeps its change log,
+/// which is node-local and can be deeper than the transferred one.
+#[compio::test]
+async fn given_commits_reaching_the_snapshot_during_io_when_installing_should_keep_the_local_change_log()
+ {
+    const SNAPSHOT_OP: u64 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), None).await;
+    let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+    let held = SNAPSHOT_IO.lock().await;
+    let mut install = Box::pin(metadata.install_state_transfer(
+        &incoming,
+        Vec::new(),
+        table,
+        SNAPSHOT_OP,
+        SNAPSHOT_OP,
+    ));
+    assert!(futures::poll!(&mut install).is_pending());
+    metadata
+        .change_log()
+        .append(
+            &PrepareHeader {
+                op: SNAPSHOT_OP,
+                checksum: 0xaa,
+                timestamp: SNAPSHOT_OP,
+                ..PrepareHeader::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.advance_commit_max(SNAPSHOT_OP);
+    consensus.set_commit_floor(SNAPSHOT_OP);
+    let local = metadata.change_log().snapshot();
+    drop(held);
+
+    assert_eq!(install.await.unwrap().installed_frontier, SNAPSHOT_OP);
+    assert_eq!(metadata.change_log().snapshot(), local);
+}
+
+/// A transfer at the applied frontier changes no local state, so it must
+/// not wait for a running checkpoint or replace the local snapshot file.
+#[compio::test]
+async fn given_a_transfer_at_the_applied_frontier_when_installing_should_neither_wait_nor_touch_the_checkpoint()
+ {
+    const SNAPSHOT_OP: u64 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = offering_primary(directory.path(), Some(SNAPSHOT_OP)).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.advance_commit_max(SNAPSHOT_OP);
+    consensus.set_commit_floor(SNAPSHOT_OP);
+    let path = metadata.coordinator.as_ref().unwrap().snapshot_path();
+    let local = std::fs::read(&path).unwrap();
+    let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+    assert_ne!(incoming, local);
+
+    let installed = metadata
+        .install_state_transfer(&incoming, Vec::new(), table, SNAPSHOT_OP, SNAPSHOT_OP)
+        .await
+        .unwrap();
+    assert_eq!(installed.installed_frontier, SNAPSHOT_OP);
+    assert!(
+        std::fs::read(&path).unwrap() == local,
+        "the install replaced the local snapshot file"
+    );
+
+    let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+    let _running_checkpoint = metadata.checkpoint_lock.acquire().await;
+    let mut install = Box::pin(metadata.install_state_transfer(
+        &incoming,
+        Vec::new(),
+        table,
+        SNAPSHOT_OP,
+        SNAPSHOT_OP,
+    ));
+    assert!(
+        futures::poll!(&mut install).is_ready(),
+        "the install waited for the checkpoint"
+    );
+}
+
+/// Ops up to the transferred table's frontier replay against a table of
+/// their own, so one exists only while that frontier is above the state
+/// machine, whether the snapshot moved the state machine or not.
+#[compio::test]
+async fn given_a_table_frontier_when_installing_should_keep_a_replay_table_only_below_it() {
+    const SNAPSHOT_OP: u64 = 2;
+    for (applied, tail) in [(0, 0), (0, 1), (SNAPSHOT_OP, 0), (SNAPSHOT_OP, 1)] {
+        let metadata = metadata_plane();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.advance_commit_max(applied);
+        consensus.set_commit_floor(applied);
+        let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, tail);
+        let frontier = SNAPSHOT_OP + tail;
+
+        metadata
+            .install_state_transfer(&incoming, Vec::new(), table, frontier, frontier)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            metadata.replay_client_table.borrow().is_some(),
+            tail > 0,
+            "applied {applied}, tail {tail}"
+        );
     }
 }
 
@@ -594,8 +1094,9 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
         snapshot.snapshot.client_table = Some(client_table.clone());
         snapshot.snapshot.change_log = change_log.clone();
         let expected = snapshot.encode().unwrap();
+        let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
         let mut one_step_chunks =
-            MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+            MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
         one_step_chunks.client_table = Some(client_table.clone());
         one_step_chunks.change_log = change_log.clone();
 
@@ -608,36 +1109,79 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 change_log,
             )
             .unwrap();
-        let checksum = coordinator.persist_capture(capture).await.unwrap();
+        let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
 
         let path = coordinator.snapshot_path();
+        let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+        assert_eq!(
+            loaded.encode().unwrap(),
+            expected,
+            "the loaded checkpoint must be the encoded snapshot"
+        );
+        let listed = loaded.segments().to_vec();
+        assert_eq!(
+            listed.len(),
+            usize::from(streams > 0),
+            "the streams of the fixture fit one file, and no stream needs no file"
+        );
+        let expected_root = snapshot.snapshot.encode_root(&listed).unwrap();
         let file = std::fs::read(&path).unwrap();
         let (payload, trailer) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
         assert_eq!(
-            payload, expected,
-            "the streamed payload must be the encoded snapshot"
+            payload, expected_root,
+            "the streamed payload must be the encoded root"
         );
-        assert_eq!(checksum, checkpoint_checksum(&expected));
+        assert_eq!(checksum, checkpoint_checksum(&expected_root));
         assert_eq!(trailer, snapshot_trailer(checksum));
         assert_eq!(coordinator.last_checkpoint(), (SEQUENCE_NUMBER, checksum));
-        let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
         assert_eq!(loaded_checksum, checksum);
         assert_eq!(loaded.sequence_number(), SEQUENCE_NUMBER);
         assert!(!path.with_extension("bin.tmp").exists());
+        let segment_files: Vec<Vec<u8>> = listed
+            .iter()
+            .map(|segment| std::fs::read(path.with_file_name(segment.file_name())).unwrap())
+            .collect();
+        assert_eq!(
+            sizes,
+            CheckpointSizes {
+                changed_streams: streams,
+                segment_bytes: segment_files.iter().map(|file| file.len() as u64).sum(),
+                root_bytes: file.len() as u64,
+                listed_segments: listed.len(),
+            }
+        );
 
         // One byte per chunk cuts after every step. Spawned as the server runs
         // it: a yield whose wake got lost would hang here.
-        let chunked_path = directory.path().join("one-step-chunks.bin");
+        let chunked = directory.path().join("one-step-chunks");
+        std::fs::create_dir(&chunked).unwrap();
+        let chunked_root = chunked.join(crate::impls::SNAPSHOT_FILE_NAME);
+        let chunked_segments: Vec<PathBuf> = listed
+            .iter()
+            .map(|segment| chunked.join(segment.file_name()))
+            .collect();
+        let changes = std::mem::take(&mut one_step_chunks.changes);
+        one_step_chunks.list_segments(listed).unwrap();
         let chunked_checksum = compio::runtime::spawn({
-            let chunked_path = chunked_path.clone();
+            let chunked_root = chunked_root.clone();
+            let chunked_segments = chunked_segments.clone();
             async move {
+                let mut encoder = SegmentEncoder::new(changes, SEGMENT_BYTES_MAX);
+                for path in &chunked_segments {
+                    write_snapshot_file(path, &mut encoder, SnapshotIo::Compio, 1).await?;
+                }
+                if encoder.has_file() {
+                    return Err(SnapshotError::InvalidState("a segment file is left"));
+                }
                 write_snapshot_file(
-                    &chunked_path,
+                    &chunked_root,
                     one_step_chunks.into_encoder(),
                     SnapshotIo::Compio,
                     1,
                 )
                 .await
+                .map(|root| root.checksum)
             }
         })
         .await
@@ -645,10 +1189,17 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
         .unwrap();
         assert_eq!(chunked_checksum, checksum);
         assert_eq!(
-            std::fs::read(&chunked_path).unwrap(),
+            std::fs::read(&chunked_root).unwrap(),
             file,
             "chunk boundaries must not change a byte"
         );
+        for (chunked, file) in chunked_segments.iter().zip(&segment_files) {
+            assert_eq!(
+                &std::fs::read(chunked).unwrap(),
+                file,
+                "chunk boundaries must not change a byte of a segment file"
+            );
+        }
     }
 }
 
@@ -673,65 +1224,163 @@ fn given_one_byte_chunks_when_writing_a_checkpoint_should_yield_after_every_step
         }
     }
 
+    /// The bytes of `payload`, and its chunks when a step that writes a
+    /// byte ends its chunk.
+    fn step_chunks(mut payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+        let mut bytes = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let mut chunk = Vec::new();
+            let more = payload.fill(&mut chunk, 1).unwrap();
+            chunks += usize::from(!chunk.is_empty());
+            bytes.extend(chunk);
+            if !more {
+                return (bytes, chunks);
+            }
+        }
+    }
+
+    /// Writes `payload` with one step a chunk. Returns the payload of the
+    /// file and the yields of the write.
+    fn written_in_steps(payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
+        let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wake_count));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut write = std::pin::pin!(write_snapshot_file(
+            &path,
+            payload,
+            SnapshotIo::Synchronous,
+            1
+        ));
+        let mut pending_polls = 0;
+        let written = loop {
+            match write.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.unwrap(),
+                Poll::Pending => pending_polls += 1,
+            }
+        };
+        assert_eq!(
+            wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
+            pending_polls
+        );
+        let mut file = std::fs::read(&path).unwrap();
+        assert_eq!(written.len, file.len() as u64);
+        file.truncate(file.len() - SNAPSHOT_TRAILER_LEN);
+        assert_eq!(written.checksum, checkpoint_checksum(&file));
+        (file, pending_polls)
+    }
+
     let (mux, client_table, change_log) = populated_checkpoint_state();
     let mut snapshot = IggySnapshot::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
     snapshot.snapshot.client_table = Some(client_table.clone());
     snapshot.snapshot.change_log = change_log.clone();
-    let expected = snapshot.encode().unwrap();
+    let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
     let capture = || {
-        let mut capture = MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+        let mut capture = MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
         capture.client_table = Some(client_table.clone());
         capture.change_log = change_log.clone();
         capture
     };
-    // A step that writes a byte ends its chunk.
-    let mut steps = 0;
-    let mut encoder = capture().into_encoder();
-    let mut written = Vec::new();
-    loop {
-        let before = written.len();
-        let more = encoder.encode_next(&mut written).unwrap();
-        steps += usize::from(written.len() > before);
-        if !more {
-            break;
-        }
-    }
-    let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
+    let segment_encoder = || SegmentEncoder::new(capture().changes, SEGMENT_BYTES_MAX);
+    let (root, root_steps) = step_chunks(capture().into_encoder());
+    assert_eq!(root, snapshot.snapshot.encode_root(&[]).unwrap());
+    let (segment, segment_steps) = step_chunks(&mut segment_encoder());
     assert!(
-        steps > streams,
+        segment_steps > streams,
         "the fixture must hold streams of several steps"
     );
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
 
-    let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
-    let waker = std::task::Waker::from(Arc::clone(&wake_count));
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut write = std::pin::pin!(write_snapshot_file(
-        &path,
-        capture().into_encoder(),
-        SnapshotIo::Synchronous,
-        1
-    ));
-    let mut pending_polls = 0;
-    let checksum = loop {
-        match write.as_mut().poll(&mut context) {
+    let (root_file, root_yields) = written_in_steps(capture().into_encoder());
+    let (segment_file, segment_yields) = written_in_steps(&mut segment_encoder());
+
+    assert!(
+        root_yields >= root_steps,
+        "{root_yields} yields for {root_steps} steps of the root in chunks of their own"
+    );
+    assert!(
+        segment_yields >= segment_steps,
+        "{segment_yields} yields for {segment_steps} steps of a segment file in chunks \
+         of their own"
+    );
+    assert_eq!(root_file, root);
+    assert_eq!(segment_file, segment);
+}
+
+/// Chunks of about a MiB bound each stall of the core, and a yield per
+/// encoding step would only slow the write. The fixture's steps would each
+/// end a chunk of their own, see the test above, yet all fit in one MiB.
+#[cfg(feature = "simulator")]
+#[test]
+fn given_a_catalog_below_a_mib_when_the_coordinator_persists_it_should_yield_once_for_each_file() {
+    const SEQUENCE_NUMBER: u64 = 1_000;
+    const CREATED_AT: u64 = 1_700_000_000_000_000;
+    const MIB: usize = 1 << 20;
+    let (mux, client_table, change_log) = populated_checkpoint_state();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+    let mut coordinator =
+        SnapshotCoordinator::new(directory.path().to_path_buf(), MetadataCapture::create);
+    coordinator.use_synchronous_io();
+    let capture = coordinator
+        .capture(
+            &mux,
+            SEQUENCE_NUMBER,
+            CREATED_AT,
+            Some(client_table),
+            change_log,
+        )
+        .unwrap();
+
+    let mut persist = std::pin::pin!(coordinator.persist_capture(capture, false));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut yields = 0;
+    let (checksum, sizes) = loop {
+        match persist.as_mut().poll(&mut context) {
             Poll::Ready(result) => break result.unwrap(),
-            Poll::Pending => pending_polls += 1,
+            Poll::Pending => yields += 1,
         }
     };
 
+    assert_eq!(sizes.listed_segments, 1);
+    assert_eq!(yields, 2, "one for the segment file and one for the root");
+    assert!(std::fs::read(coordinator.snapshot_path()).unwrap().len() < MIB);
+    assert_eq!(coordinator.last_checkpoint(), (SEQUENCE_NUMBER, checksum));
+}
+
+/// Linux refuses to sync `/dev/null`, so a temporary file linked there
+/// takes every write and fails only its sync. A snapshot whose bytes may
+/// not be durable must never replace the published one.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_a_snapshot_file_that_fails_to_sync_when_writing_should_not_publish_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
+    std::os::unix::fs::symlink("/dev/null", path.with_extension("bin.tmp")).unwrap();
+
+    let written = write_snapshot_file(
+        &path,
+        b"payload".to_vec(),
+        SnapshotIo::Compio,
+        SNAPSHOT_CHUNK_BYTES,
+    )
+    .await;
+
     assert!(
-        pending_polls >= steps,
-        "{pending_polls} yields for {steps} steps in chunks of their own"
+        matches!(
+            written,
+            Err(SnapshotError::Persist {
+                stage: PersistStage::Sync,
+                ..
+            })
+        ),
+        "{written:?}"
     );
-    assert_eq!(
-        wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
-        pending_polls
+    assert!(
+        std::fs::symlink_metadata(&path).is_err(),
+        "nothing may be renamed into place"
     );
-    let file = std::fs::read(&path).unwrap();
-    assert_eq!(file[..file.len() - SNAPSHOT_TRAILER_LEN], expected);
-    assert_eq!(checksum, checkpoint_checksum(&expected));
 }
 
 #[test]

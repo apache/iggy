@@ -1212,6 +1212,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated client fd"
                 );
@@ -1222,6 +1223,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WS client fd (pre-upgrade)"
                 );
@@ -1237,6 +1239,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated TCP-TLS client fd (pre-handshake)"
                 );
@@ -1257,6 +1260,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WSS client fd (pre-handshake)"
                 );
@@ -1733,6 +1737,7 @@ mod tests {
     };
     use iggy_common::{IggyByteSize, IggyError, IggyTimestamp, PartitionStats, variadic};
     use message_bus::IggyMessageBus;
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{
         Partition as TopicPartition, Stream, Streams, StreamsInner, Topic,
     };
@@ -2185,7 +2190,7 @@ mod tests {
         let mut stream = Stream::default();
         stream.topics.insert(topic);
         let mut streams = StreamsInner::default();
-        streams.items.insert(Arc::new(stream));
+        streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let segment_size = IggyByteSize::from(SEGMENT_SIZE_BYTES);
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,

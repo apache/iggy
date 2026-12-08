@@ -31,10 +31,18 @@ pub trait WireEncode {
     fn encoded_size(&self) -> usize;
 
     /// Convenience: allocate a new [`Bytes`] and encode into it.
+    ///
+    /// Debug builds check that `encode` wrote exactly `encoded_size()` bytes.
     #[must_use]
     fn to_bytes(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.encoded_size());
+        let size = self.encoded_size();
+        let mut buf = BytesMut::with_capacity(size);
         self.encode(&mut buf);
+        debug_assert_eq!(
+            buf.len(),
+            size,
+            "encoded_size() must equal the encoded length"
+        );
         buf.freeze()
     }
 }

@@ -48,6 +48,8 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod reports;
+
 type TestStm = MuxStateMachine<()>;
 
 const HEADER_SIZE: usize = size_of::<PrepareHeader>();
@@ -1059,6 +1061,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
             cluster: crate::stm::cluster::ClusterState::default(),
+            segments: Vec::new(),
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,

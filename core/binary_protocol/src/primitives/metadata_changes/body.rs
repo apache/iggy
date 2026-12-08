@@ -1527,6 +1527,21 @@ mod tests {
         assert_eq!(decoded, change);
     }
 
+    /// A key is an id and an 8-byte op or timestamp; a topic key nests its
+    /// stream key.
+    #[test]
+    fn given_each_key_when_encoding_should_take_its_fixed_width() {
+        let encoded = [
+            (stream_key().encoded_size(), stream_key().to_bytes()),
+            (topic_key().encoded_size(), topic_key().to_bytes()),
+            (user_key().encoded_size(), user_key().to_bytes()),
+        ];
+
+        assert_eq!(WireTopicKey::decode(&encoded[1].1), Ok((topic_key(), 24)));
+        let widths = encoded.map(|(size, bytes)| (size, bytes.len()));
+        assert_eq!(widths, [(12, 12), (24, 24), (12, 12)]);
+    }
+
     fn stream_key() -> WireStreamKey {
         WireStreamKey {
             stream_id: 7,
@@ -1627,6 +1642,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn sample_changes() -> Vec<WireMetadataChange> {
         let name = || WireName::new("audit").unwrap();
         vec![
@@ -1689,6 +1705,12 @@ mod tests {
                 group_id: 1,
                 partition_id: 4,
                 member_id: None,
+            }),
+            WireMetadataChange::ConsumerGroupPartitionHandedOver(WirePartitionHandedOverBody {
+                topic: topic_key(),
+                group_id: 1,
+                partition_id: 5,
+                member_id: Some(2),
             }),
             WireMetadataChange::UserCreated(user_body(Some(permissions()))),
             WireMetadataChange::UserUpdated(user_body(None)),

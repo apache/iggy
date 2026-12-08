@@ -482,3 +482,95 @@ pub fn dvc_suffix_decode(
 
     Ok(DvcSuffix::new(headers, nack_bitset, present_bitset))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD_OP: u64 = 200;
+
+    /// Blank slots descending from [`HEAD_OP`]: valid on the wire whatever the count.
+    fn blanks(count: u64) -> Vec<PrepareHeader> {
+        (0..count).map(|index| dvc_blank(HEAD_OP - index)).collect()
+    }
+
+    #[test]
+    fn given_a_bitset_bit_past_the_suffix_when_decoding_should_refuse_the_frame() {
+        // The merge places a nack or an offered body by bit index. A bit with no
+        // entry behind it would vouch for an op the sender never described.
+        let headers = blanks(2);
+        let body: &[u8] = bytemuck::cast_slice(&headers);
+        for (nack_bitset, present_bitset, refused) in [
+            (0b100, 0b000, true),
+            (0b000, 0b100, true),
+            (0b011, 0b011, false),
+        ] {
+            let decoded = dvc_suffix_decode(body, HEAD_OP, nack_bitset, present_bitset);
+            if refused {
+                assert_eq!(
+                    decoded.map(|suffix| suffix.len()),
+                    Err(DvcSuffixError::BitsetBeyondSuffix { count: 2 }),
+                    "nacks {nack_bitset:#b}, bodies {present_bitset:#b}"
+                );
+            } else {
+                let suffix = decoded.expect("bits inside the suffix");
+                assert_eq!(suffix.nack_bitset(), nack_bitset);
+                assert_eq!(suffix.present_bitset(), present_bitset);
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_suffix_of_every_addressable_entry_when_decoding_should_accept_it_and_refuse_one_more()
+     {
+        let full_width = u64::try_from(DVC_HEADERS_MAX).expect("fits");
+        let headers = blanks(full_width);
+        let suffix = dvc_suffix_decode(
+            bytemuck::cast_slice(&headers),
+            HEAD_OP,
+            u128::MAX,
+            u128::MAX,
+        )
+        .expect("128 entries fit the bitsets exactly");
+        assert_eq!(suffix.len(), DVC_HEADERS_MAX);
+        assert_eq!(suffix.nack_bitset(), u128::MAX);
+        let last = DVC_HEADERS_MAX - 1;
+        assert!(suffix.nacks(last) && suffix.offers_body(last));
+        // Past the last entry, even with every bit set.
+        assert!(!suffix.nacks(DVC_HEADERS_MAX));
+        assert!(!suffix.offers_body(DVC_HEADERS_MAX));
+
+        let headers = blanks(full_width + 1);
+        let error = dvc_suffix_decode(bytemuck::cast_slice(&headers), HEAD_OP, 0, 0)
+            .expect_err("a 129th entry has no bit to address it");
+        assert_eq!(error, DvcSuffixError::TooManyEntries { count: 129 });
+        assert!(error.to_string().contains("129"), "{error}");
+    }
+
+    #[test]
+    fn given_a_suffix_when_asked_for_an_op_should_place_only_ops_inside_its_window() {
+        let suffix = DvcSuffix::new(blanks(3), 0b100, 0b100);
+        assert_eq!(suffix.index_of(HEAD_OP, HEAD_OP), Some(0));
+        assert_eq!(suffix.index_of(HEAD_OP, HEAD_OP - 2), Some(2));
+        assert_eq!(suffix.index_of(HEAD_OP, HEAD_OP - 3), None);
+        assert_eq!(suffix.index_of(HEAD_OP, HEAD_OP + 1), None);
+    }
+
+    #[test]
+    fn given_a_log_less_vote_when_its_suffix_holds_entries_should_not_read_it_as_an_empty_vote() {
+        let vote = |suffix| StoredDvc {
+            replica: 1,
+            log_view: 0,
+            op: 0,
+            commit: 0,
+            suffix,
+            untrusted_log: true,
+            log_scanned: false,
+        };
+        assert!(DvcSuffix::empty().is_empty());
+        assert!(vote(DvcSuffix::empty()).is_empty_vote());
+        let described = DvcSuffix::new(blanks(1), 0, 0);
+        assert!(!described.is_empty());
+        assert!(!vote(described).is_empty_vote());
+    }
+}

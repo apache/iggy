@@ -574,7 +574,7 @@ impl StateHandler for CreateConsumerGroupRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
@@ -663,7 +663,7 @@ impl StateHandler for DeleteConsumerGroupRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeleteConsumerGroupResult::TopicNotFound);
@@ -760,7 +760,7 @@ impl StateHandler for JoinConsumerGroupRequest {
 
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(JoinConsumerGroupResult::TopicNotFound);
@@ -898,7 +898,7 @@ impl StateHandler for LeaveConsumerGroupRequest {
         };
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(LeaveConsumerGroupResult::TopicNotFound);
@@ -1010,7 +1010,7 @@ impl StateHandler for RemoveConsumerGroupMembersRequest {
                 visited = Some(group_key);
                 let Some(topic) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                 else {
                     continue;
@@ -1181,7 +1181,7 @@ impl StateHandler for CompleteConsumerGroupRevocationRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::ok(Bytes::new());
@@ -1273,7 +1273,7 @@ impl StateHandler for RefreshConsumerGroupSessionRequest {
                 }
                 let Some(topic) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                 else {
                     continue;
@@ -1417,7 +1417,7 @@ impl ConsumerGroupSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stm::snapshot::Snapshotable;
     use crate::stm::stream::{PartitionChange, Streams};
@@ -2371,6 +2371,37 @@ mod tests {
         assert!(JoinConsumerGroupRequest::decode_from(&invalid).is_err());
     }
 
+    #[test]
+    fn given_member_removals_when_decoding_should_consume_exactly_their_bytes() {
+        const CLIENT_ID: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let leave = LeaveConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(3),
+            topic_id: WireIdentifier::String(WireName::new("events").unwrap()),
+            group_id: WireIdentifier::numeric(5),
+            client_id: CLIENT_ID,
+        };
+        let mut bytes = leave.to_bytes().to_vec();
+        bytes.push(0xFF);
+        // Two numeric ids of 6 bytes, a named id of 8 and the client id of 16.
+        let (decoded, consumed) = LeaveConsumerGroupRequest::decode(&bytes).unwrap();
+        assert_eq!(consumed, 36);
+        assert_eq!(
+            (decoded.stream_id, decoded.topic_id, decoded.group_id),
+            (leave.stream_id, leave.topic_id, leave.group_id)
+        );
+        assert_eq!(decoded.client_id, CLIENT_ID);
+        assert!(LeaveConsumerGroupRequest::decode(&bytes[..35]).is_err());
+
+        let remove = RemoveConsumerGroupMemberRequest {
+            client_id: CLIENT_ID,
+        };
+        let bytes = remove.to_bytes();
+        assert_eq!(remove.encoded_size(), 16);
+        assert_eq!(bytes[..], CLIENT_ID.to_le_bytes());
+        let (decoded, consumed) = RemoveConsumerGroupMemberRequest::decode(&bytes).unwrap();
+        assert_eq!((decoded.client_id, consumed), (CLIENT_ID, 16));
+    }
+
     fn streams_with_topic() -> StreamsInner {
         let mut inner = StreamsInner::new();
         let _ = StateHandler::apply(
@@ -2412,7 +2443,7 @@ mod tests {
         )
     }
 
-    fn join(
+    pub fn join(
         state: &mut StreamsInner,
         stream: u32,
         topic: u32,
@@ -2477,7 +2508,7 @@ mod tests {
     }
 
     /// Installs every pending owner, one op each, and returns the installed owners.
-    fn complete_pending_revocations(state: &mut StreamsInner) -> Vec<ConsumerGroupOwner> {
+    pub fn complete_pending_revocations(state: &mut StreamsInner) -> Vec<ConsumerGroupOwner> {
         let transitions: Vec<_> = state.pending_revocations.values().copied().collect();
         for transition in &transitions {
             state.apply_context.metadata_op += 1;
