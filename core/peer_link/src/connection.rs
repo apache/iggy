@@ -130,13 +130,21 @@ impl Connection {
                 break register(&mut read, &mut write, settings, &session).await?;
             };
             match bind(&mut read, &mut write, &session).await {
-                Ok(bound) => break bound,
+                Ok(bound) => {
+                    session.borrow_mut().note_bound();
+                    break bound;
+                }
                 // The peer no longer knows the session, so the link starts
                 // a new one on this connection.
                 Err(
                     LinkError::Permission(IggyError::Unauthenticated)
                     | LinkError::Transient(IggyError::TransientNotCommitted),
                 ) => session.borrow_mut().reset(identity.session)?,
+                Err(LinkError::Transient(IggyError::TransientNotAccepted))
+                    if session.borrow_mut().note_bind_behind() =>
+                {
+                    session.borrow_mut().reset(identity.session)?;
+                }
                 Err(error) => return Err(error),
             }
         };

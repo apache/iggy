@@ -763,6 +763,31 @@ async fn given_a_refused_fetch_when_fetched_should_fail_every_partition_alike() 
 }
 
 #[compio::test]
+async fn given_a_peer_that_stays_behind_the_session_when_binding_should_start_a_new_session() {
+    let closed = Cell::new(false);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_STREAMS_CODE if !closed.replace(true) => Some(Answer::Close),
+        BIND_SESSION_CODE => Some(Answer::Status(IggyError::TransientNotAccepted)),
+        _ => echo_streams(request),
+    })
+    .await;
+    let link = link_to(&peer);
+
+    link.send(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    assert_eq!(peer.with_code(BIND_SESSION_CODE).len(), 3);
+    let registrations = peer.with_operation(Operation::Register);
+    assert_eq!(registrations.len(), 2);
+    assert_ne!(
+        registrations[0].header.client,
+        registrations[1].header.client
+    );
+    let calls = peer.with_code(GET_STREAMS_CODE);
+    assert_eq!(calls[1].header.session, 101);
+    assert_eq!(calls[1].header.client, registrations[1].header.client);
+}
+
+#[compio::test]
 async fn given_a_fetch_the_caller_left_when_dropped_should_cancel_it_on_the_peer() {
     let peer = FakePeer::start(|request| match request.code {
         GET_PARTITION_ROUTE_CODE => Some(route(1, 0)),

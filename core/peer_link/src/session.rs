@@ -20,6 +20,13 @@ use iggy_binary_protocol::requests::system::bind_session::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use ring::rand::{SecureRandom, SystemRandom};
 
+/// Binds in a row that a node may refuse as behind the session before the
+/// link starts a new one. A node that lags catches up within its read
+/// budget, so a refusal that repeats comes from a cluster whose metadata
+/// went back, such as one restored from older disks: it never reaches the
+/// commits the session saw until it makes as many new ones.
+const BINDS_BEHIND_BEFORE_NEW_SESSION: u32 = 3;
+
 /// The one session a link holds on the peer cluster.
 ///
 /// Every connection of the link binds the same session, so the peer sees one
@@ -33,6 +40,7 @@ pub struct Session {
     bound: Option<Bound>,
     next_request: u64,
     metadata_watermark: u64,
+    binds_behind: u32,
 }
 
 /// The session a link holds on the peer cluster now.
@@ -61,6 +69,7 @@ impl Session {
             bound: None,
             next_request: 1,
             metadata_watermark: 0,
+            binds_behind: 0,
         })
     }
 
@@ -84,6 +93,20 @@ impl Session {
 
     pub(crate) const fn bind(&mut self, bound: Bound) {
         self.bound = Some(bound);
+        self.binds_behind = 0;
+    }
+
+    /// A node took a bind of the session.
+    pub(crate) const fn note_bound(&mut self) {
+        self.binds_behind = 0;
+    }
+
+    /// A node refused a bind because it has not applied the metadata that
+    /// the session saw. `true` once that happened often enough in a row
+    /// that the link should start a new session.
+    pub(crate) const fn note_bind_behind(&mut self) -> bool {
+        self.binds_behind = self.binds_behind.saturating_add(1);
+        self.binds_behind >= BINDS_BEHIND_BEFORE_NEW_SESSION
     }
 
     /// The session as callers of the link tell it apart from the next one.
@@ -120,6 +143,7 @@ impl Session {
         self.register_identifier = random_u128()?;
         self.bound = None;
         self.metadata_watermark = 0;
+        self.binds_behind = 0;
         Ok(())
     }
 
