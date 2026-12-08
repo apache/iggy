@@ -33,7 +33,8 @@ use iggy_gateway_kafka::bridge::{
 };
 use iggy_gateway_kafka::env::parse_bool;
 use iggy_gateway_kafka::listener::{
-    ListenerConfig, SecurityProtocol, apply_advertised_listeners, check_brokers, parse_brokers,
+    BROKERS_BY_CLIENT_CIDR, ListenerConfig, SecurityProtocol, apply_advertised_listeners,
+    check_brokers, check_brokers_by_client_cidr, parse_brokers, parse_brokers_by_client_cidr,
     parse_listeners,
 };
 use iggy_gateway_kafka::observability::{HealthCheck, HttpEndpoint, Observability, check};
@@ -235,6 +236,7 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_INSTANCE_ID",
     "IGGY_KAFKA_NODE_ID",
     "IGGY_KAFKA_BROKERS",
+    BROKERS_BY_CLIENT_CIDR,
     "IGGY_KAFKA_COORDINATOR_LOG",
     "IGGY_KAFKA_OFFSETS_RETENTION_MINUTES",
     "IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS",
@@ -517,8 +519,9 @@ fn load_offsets_retention(raw: &str, log: CoordinatorLog) -> Result<Duration, St
         .ok_or_else(|| format!("IGGY_KAFKA_OFFSETS_RETENTION_MINUTES {minutes} is too large"))
 }
 
-/// This gateway's node id and the list of every gateway, from `IGGY_KAFKA_NODE_ID` and
-/// `IGGY_KAFKA_BROKERS`. The list needs the node id, since it names this gateway too.
+/// This gateway's node id, the list of every gateway, and the endpoints named client networks are
+/// told, from `IGGY_KAFKA_NODE_ID`, `IGGY_KAFKA_BROKERS` and `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`.
+/// The list needs the node id, since it names this gateway too.
 fn load_brokers(config: &mut GatewayConfig) -> Result<(), String> {
     let node_id = env_var("IGGY_KAFKA_NODE_ID");
     if let Some(raw) = &node_id {
@@ -526,17 +529,29 @@ fn load_brokers(config: &mut GatewayConfig) -> Result<(), String> {
             .parse()
             .map_err(|e| format!("invalid IGGY_KAFKA_NODE_ID `{raw}`: {e}"))?;
     }
-    let Some(raw) = env_var("IGGY_KAFKA_BROKERS") else {
-        return Ok(());
-    };
-    if node_id.is_none() {
-        return Err(
-            "IGGY_KAFKA_BROKERS lists every gateway, so IGGY_KAFKA_NODE_ID must name this one"
-                .to_string(),
-        );
+    if let Some(raw) = env_var("IGGY_KAFKA_BROKERS") {
+        if node_id.is_none() {
+            return Err(
+                "IGGY_KAFKA_BROKERS lists every gateway, so IGGY_KAFKA_NODE_ID must name this one"
+                    .to_string(),
+            );
+        }
+        config.brokers = parse_brokers(&raw).map_err(|e| e.to_string())?;
+        check_brokers(&config.brokers, &config.listeners, config.node_id)
+            .map_err(|e| e.to_string())?;
     }
-    config.brokers = parse_brokers(&raw).map_err(|e| e.to_string())?;
-    check_brokers(&config.brokers, &config.listeners, config.node_id).map_err(|e| e.to_string())
+    if let Some(raw) = env_var(BROKERS_BY_CLIENT_CIDR) {
+        config.brokers_by_client_cidr =
+            parse_brokers_by_client_cidr(&raw).map_err(|e| e.to_string())?;
+        check_brokers_by_client_cidr(
+            &config.brokers_by_client_cidr,
+            &config.brokers,
+            &config.listeners,
+            config.node_id,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The listeners, from `IGGY_KAFKA_LISTENERS` or from the single-listener variables.
@@ -833,7 +848,7 @@ mod tests {
     use serial_test::serial;
 
     use iggy_gateway_kafka::CoordinatorLog;
-    use iggy_gateway_kafka::listener::SecurityProtocol;
+    use iggy_gateway_kafka::listener::{SecurityProtocol, parse_brokers_by_client_cidr};
     use iggy_gateway_kafka::tls::ClientAuth;
 
     use super::{
@@ -987,6 +1002,44 @@ mod tests {
             "{without_node_id}"
         );
         assert!(not_listed.contains("node 4"), "{not_listed}");
+    }
+
+    #[test]
+    #[serial]
+    fn given_brokers_by_client_cidr_when_loading_config_should_accept_a_complete_set_and_refuse_a_partial_one()
+     {
+        let brokers = (
+            "IGGY_KAFKA_BROKERS",
+            "0@gw-0.example.com:9092,1@gw-1.example.com:9092",
+        );
+        let complete = load_with(&[
+            ("IGGY_KAFKA_NODE_ID", "1"),
+            brokers,
+            (
+                "IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR",
+                "10.0.0.0/8@0@10.0.1.10:9092,10.0.0.0/8@1@10.0.1.11:9092",
+            ),
+        ])
+        .expect("a complete set must load");
+        let partial = load_with(&[
+            ("IGGY_KAFKA_NODE_ID", "1"),
+            brokers,
+            (
+                "IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR",
+                "10.0.0.0/8@0@10.0.1.10:9092",
+            ),
+        ])
+        .expect_err("a set without node 1 must not load");
+
+        assert_eq!(
+            complete.brokers_by_client_cidr,
+            parse_brokers_by_client_cidr("10.0.0.0/8@0@10.0.1.10:9092,10.0.0.0/8@1@10.0.1.11:9092")
+                .expect("expected endpoints")
+        );
+        assert!(
+            partial.contains("IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR") && partial.contains("node 1"),
+            "{partial}"
+        );
     }
 
     /// A bad instance id must fail startup loudly. Silently defaulting to 0 would let two

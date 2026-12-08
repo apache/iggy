@@ -78,7 +78,7 @@ fn given_a_group_poll_of_many_partitions_when_resolving_once_should_match_one_po
             .collect(),
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
-    let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
     let incarnation = topic.partitions[0].created_revision;
     let owner = |client_id, incarnation| ConsumerGroupAssignment {
         incarnation,
