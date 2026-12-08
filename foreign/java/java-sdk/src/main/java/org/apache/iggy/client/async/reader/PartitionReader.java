@@ -28,7 +28,6 @@ import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
-import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
@@ -75,16 +74,21 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.closedError;
 import static org.apache.iggy.client.async.reader.ReaderSupport.complete;
 import static org.apache.iggy.client.async.reader.ReaderSupport.completeSeek;
 import static org.apache.iggy.client.async.reader.ReaderSupport.due;
+import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
+import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
 import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
+import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probed;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
+import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
+import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -165,6 +169,9 @@ public final class PartitionReader implements AutoCloseable {
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
+    // The partitions that left the assignment under Manual or Auto, until they come back or the membership is lost. The
+    // server takes the stores of the old owner until the handoff, so a message delivered before the leave still counts.
+    private final Map<Long, Partition> left = new HashMap<>();
     private final Map<Long, Long> seekGenerations = new HashMap<>();
     private volatile List<Long> partitionIds = List.of();
     private final Deque<Entry> queue = new ArrayDeque<>();
@@ -253,7 +260,7 @@ public final class PartitionReader implements AutoCloseable {
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
         return call(() -> {
-            Partition partition = partitions.get(checkpoint.partitionId());
+            Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
                 if (partition.firstDelivered == null) {
                     partition.firstDelivered = checkpoint.offset();
@@ -267,7 +274,7 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * Counts a checkpoint that this reader delivered, under {@code CommitPolicy.Auto}. It stores nothing now: the
      * policy stores the latest counted position of the partition. With {@link CommitAfter#MARKED} only marks count,
-     * so batches processed concurrently count once they are done.
+     * so batches processed concurrently count once they are done. After its partition left, a mark is stored at once.
      *
      * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} without {@code Auto}, and for a
      *         checkpoint that this reader did not deliver in the current generation of its partition
@@ -286,10 +293,11 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * Stores the offset of a checkpoint that this reader delivered. A checkpoint that it did not deliver in the current
      * generation of its partition, as one of an older generation, stores nothing, and so does a checkpoint at or below
-     * the last commit of the generation. A store whose outcome stays unknown
-     * fails the commit, and the reader releases it in the client, so a retry can store. After a refusal as not the
-     * owner, the commit reads the owner until its caller cancels the returned future or {@link #closeAsync()} starts.
-     * Then the refusal stands: the commit fails with it and sends no further store.
+     * the last commit of the generation. After its partition left, a checkpoint still stores until the server
+     * hands the partition over. A store whose outcome stays unknown fails the commit, and the reader releases it in the
+     * client, so a retry can store. After a refusal as not the owner, the commit reads the owner until its caller
+     * cancels the returned future or {@link #closeAsync()} starts. Then the refusal stands: the commit fails with it
+     * and sends no further store.
      *
      * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} under {@code OnRead}, and for a
      *         partition that this reader does not read, or with the error of the store
@@ -301,7 +309,7 @@ public final class PartitionReader implements AutoCloseable {
                     if (onRead) {
                         throw invalid("The server stores the offsets of a reader with OnRead");
                     }
-                    Partition partition = partitions.get(checkpoint.partitionId());
+                    Partition partition = assignedOrLeft(checkpoint.partitionId());
                     if (partition == null) {
                         throw invalid("This reader does not read partition " + checkpoint.partitionId());
                     }
@@ -311,7 +319,7 @@ public final class PartitionReader implements AutoCloseable {
                         return CompletableFuture.completedFuture(null);
                     }
                     long generation = partition.generation;
-                    PartitionContext context = writeContext(partition, checkpoint.context());
+                    PartitionContext context = storeContext(partition, checkpoint);
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
@@ -465,7 +473,7 @@ public final class PartitionReader implements AutoCloseable {
     /** Counts {@code messages} up to {@code checkpoint} of a delivered batch, for an {@code IggyConsumer}. */
     CompletableFuture<Void> countDelivered(Checkpoint checkpoint, long messages, boolean endsBatch) {
         return call(() -> {
-            Partition partition = partitions.get(checkpoint.partitionId());
+            Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.delivered(checkpoint)) {
                 count(partition, checkpoint, messages, endsBatch);
             }
@@ -807,6 +815,7 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private void addPartition(long id) {
+        left.remove(id);
         Partition partition = new Partition(id);
         partition.generation = ++lastGeneration;
         takeStart(partition);
@@ -1620,6 +1629,7 @@ public final class PartitionReader implements AutoCloseable {
     private void loseMembership() {
         joinedSinceSync = true;
         retiring.clear();
+        left.clear();
         partitions.values().forEach(partition -> {
             loseOwner(partition);
             partition.lastingRefusals = 0;
@@ -1643,6 +1653,7 @@ public final class PartitionReader implements AutoCloseable {
                 Partition revoked = partitions.remove(id);
                 failSeeks(revoked, invalid("Partition " + id + " left the assignment of this reader"));
                 if (!onRead) {
+                    left.put(id, revoked);
                     queue.removeIf(entry -> entry.partition == id);
                 } else if (revoked.gapFrom != null) {
                     // Another member owns the partition now, so what the lost read stored is gone for this one.
@@ -1745,7 +1756,7 @@ public final class PartitionReader implements AutoCloseable {
         }
         Uncounted batch = uncounted;
         uncounted = null;
-        Partition partition = partitions.get(batch.partition);
+        Partition partition = assignedOrLeft(batch.partition);
         if (partition != null && partition.generation == batch.generation) {
             count(partition, batch.checkpoint, batch.messages, true);
         }
@@ -1755,18 +1766,20 @@ public final class PartitionReader implements AutoCloseable {
         if (autoCommit.isEmpty()) {
             return;
         }
-        if (partition.counted == null || checkpoint.offset().compareTo(partition.counted.offset()) > 0) {
+        boolean advances = partition.counted == null || checkpoint.offset().compareTo(partition.counted.offset()) > 0;
+        if (advances) {
             partition.counted = checkpoint;
         }
+        if (left.get(partition.id) == partition) {
+            // The handoff waits for this store, so it does not wait for the interval or the event of the policy.
+            if (advances) {
+                retiring.add(new Retired(partition, checkpoint));
+                flush();
+            }
+            return;
+        }
         partition.sinceStore += messages;
-        boolean due = autoCommit
-                .get()
-                .every()
-                .map(every -> every instanceof CommitEvery.Message
-                        || (every instanceof CommitEvery.Messages many && partition.sinceStore >= many.count())
-                        || (every instanceof CommitEvery.Batch && endsBatch))
-                .orElse(false);
-        if (due) {
+        if (storeDue(autoCommit.get(), partition.sinceStore, endsBatch)) {
             flush();
         }
     }
@@ -1807,7 +1820,7 @@ public final class PartitionReader implements AutoCloseable {
         List<Throwable> failures = new ArrayList<>();
         for (Retired store : stores) {
             Checkpoint checkpoint = store.checkpoint;
-            PartitionContext context = writeContext(store.partition, checkpoint.context());
+            PartitionContext context = storeContext(store.partition, checkpoint);
             long sinceStore = Optional.ofNullable(partitions.get(store.partition.id))
                     .map(partition -> partition.sinceStore)
                     .orElse(0L);
@@ -1835,6 +1848,19 @@ public final class PartitionReader implements AutoCloseable {
     /** The context of an offset write of {@code partition} from {@code source}, as {@link PartitionOwners#write}. */
     private PartitionContext writeContext(Partition partition, PartitionContext source) {
         return partition.owners.write(source, partition.context, transport.metadataWatermark());
+    }
+
+    private PartitionContext storeContext(Partition partition, Checkpoint checkpoint) {
+        return partitions.get(partition.id) == partition || !partition.owners.lost(partition.context)
+                ? writeContext(partition, checkpoint.context())
+                // Owner generation 0 could bind to a later owner of this member and move its offset back.
+                : checkpoint.context();
+    }
+
+    /** The partition of the assignment, or the one that left it and can still store, or null. */
+    private Partition assignedOrLeft(long id) {
+        Partition partition = partitions.get(id);
+        return partition != null ? partition : left.get(id);
     }
 
     /** {@link ReaderSupport#ownedWrite} of {@code partition}, which reads its owner while {@code retries} holds. */
@@ -1876,7 +1902,7 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private void recordCommit(Checkpoint checkpoint, long generation) {
-        Partition partition = partitions.get(checkpoint.partitionId());
+        Partition partition = assignedOrLeft(checkpoint.partitionId());
         if (partition != null
                 && partition.generation == generation
                 && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
@@ -1885,7 +1911,7 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private Partition delivering(Checkpoint checkpoint) {
-        Partition partition = partitions.get(checkpoint.partitionId());
+        Partition partition = assignedOrLeft(checkpoint.partitionId());
         if (partition == null || !partition.delivered(checkpoint)) {
             throw invalid("This reader did not deliver " + checkpoint + " in the current generation of its partition");
         }
@@ -1943,30 +1969,6 @@ public final class PartitionReader implements AutoCloseable {
             result.completeExceptionally(closedError());
         }
         return result;
-    }
-
-    /** The offset that the next read of the partition starts at, or null before its first read. */
-    private static BigInteger expected(Partition partition) {
-        return partition.received == null ? partition.baseline : partition.received.add(BigInteger.ONE);
-    }
-
-    private static boolean noClosePoint(Partition partition) {
-        return partition.delivered == null && partition.received == null && partition.lost == null;
-    }
-
-    /** Keeps the lowest start of what the server stored without handing it over. */
-    private static void remember(Partition partition, BigInteger from, PartitionContext context) {
-        if (from != null && (partition.lost == null || from.compareTo(partition.lost.from()) < 0)) {
-            partition.lost = new Lost(from, context);
-        }
-    }
-
-    private static void failSeeks(Partition partition, RuntimeException error) {
-        for (Seek seek : partition.seeks) {
-            seek.applied().accept(false);
-            seek.sought().completeExceptionally(error);
-        }
-        partition.seeks.clear();
     }
 
     private record Entry(long partition, long generation, PolledMessages batch, ReadException error) {}

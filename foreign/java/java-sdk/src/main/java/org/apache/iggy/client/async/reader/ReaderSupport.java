@@ -26,6 +26,8 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
+import org.apache.iggy.message.AutoCommit;
+import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
@@ -362,6 +364,39 @@ final class ReaderSupport {
     static boolean sameIncarnationAndOwner(PartitionContext left, PartitionContext right) {
         return left.incarnation().equals(right.incarnation())
                 && left.ownerGeneration().equals(right.ownerGeneration());
+    }
+
+    /** The offset that the next read of the partition starts at, or null before its first read. */
+    static BigInteger expected(Partition partition) {
+        return partition.received == null ? partition.baseline : partition.received.add(BigInteger.ONE);
+    }
+
+    static boolean noClosePoint(Partition partition) {
+        return partition.delivered == null && partition.received == null && partition.lost == null;
+    }
+
+    /** Keeps the lowest start of what the server stored without handing it over. */
+    static void remember(Partition partition, BigInteger from, PartitionContext context) {
+        if (from != null && (partition.lost == null || from.compareTo(partition.lost.from()) < 0)) {
+            partition.lost = new PartitionReader.Lost(from, context);
+        }
+    }
+
+    static void failSeeks(Partition partition, RuntimeException error) {
+        for (PartitionReader.Seek seek : partition.seeks) {
+            seek.applied().accept(false);
+            seek.sought().completeExceptionally(error);
+        }
+        partition.seeks.clear();
+    }
+
+    /** Whether the event of {@code auto} makes a store due after {@code sinceStore} counted messages. */
+    static boolean storeDue(AutoCommit auto, long sinceStore, boolean endsBatch) {
+        return auto.every()
+                .map(every -> every instanceof CommitEvery.Message
+                        || (every instanceof CommitEvery.Messages many && sinceStore >= many.count())
+                        || (every instanceof CommitEvery.Batch && endsBatch))
+                .orElse(false);
     }
 
     /** Whether the time {@code at} passed, where zero is no time. */
