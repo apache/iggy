@@ -221,6 +221,7 @@ internal static partial class BinaryMapper
             2 => ClientTransport.Quic,
             3 => ClientTransport.Http,
             4 => ClientTransport.WebSocket,
+            5 => ClientTransport.Ipc,
             _ => ClientTransport.Unknown
         };
         position += 9;
