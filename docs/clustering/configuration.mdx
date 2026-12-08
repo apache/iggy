@@ -70,7 +70,7 @@ With `replica_connections_per_peer` omitted, Iggy divides the allocated shard co
 
 To select one link, set `replica_connections_per_peer = 1`. The environment variable `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER` overrides the file. Zero is invalid. To restore automatic sizing, comment out or remove the setting and unset the environment variable. Restart the cluster together when changing the effective count.
 
-TCP, WebSocket and their TLS variants delegate new sockets to the eligible shard with the fewest outstanding client sockets. Fewer installed replica links, then fewer hosted partitions, break ties. Equally loaded shards take turns. The `delegated_client_sockets` and `installed_replica_links` gauges report counts by shard. Queued handoffs and handshakes hold a client socket slot.
+TCP, WebSocket and their TLS variants delegate new sockets to the eligible shard with the fewest outstanding client sockets. Fewer hosted partitions, then fewer installed replica links, break ties. Equally loaded shards take turns. The `delegated_client_sockets` and `installed_replica_links` gauges report counts by shard. Queued handoffs and handshakes hold a client socket slot.
 
 ## Node roster
 

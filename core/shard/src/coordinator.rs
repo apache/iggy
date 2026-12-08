@@ -85,11 +85,16 @@ pub struct ShardLoad {
 }
 
 impl ShardLoad {
-    fn client_placement_score(&self) -> (i64, i64, usize) {
+    /// Hosted partitions break ties before replica links. A partition shard
+    /// runs prepares, replication and every poll read of that partition, while
+    /// with several links per peer one link carries the frames of only a few
+    /// partitions. A shard that owns only a link is the lighter home for a
+    /// client socket that may poll every partition.
+    fn client_placement_score(&self) -> (i64, usize, i64) {
         (
             self.delegated_clients.get(),
-            self.installed_replica_links.get(),
             self.hosted_partitions.load(Ordering::Relaxed),
+            self.installed_replica_links.get(),
         )
     }
 }
@@ -622,6 +627,44 @@ mod tests {
                 .all(|sender| sender.load().delegated_clients.get() == 0)
         );
         assert!((17..=24).contains(&coord.next_client_target()));
+    }
+
+    #[test]
+    fn given_link_only_and_partition_shards_when_placing_clients_should_prefer_link_only_shards() {
+        let coord = ShardZeroCoordinator::new(
+            build_senders(8),
+            8,
+            CoordinatorConfig::default(),
+            crate::metrics::ShardMetrics::for_shard(),
+            BOOT_NONCE,
+        )
+        .unwrap();
+        for shard in [0, 3, 4, 5, 6, 7] {
+            coord.senders[shard]
+                .load()
+                .hosted_partitions
+                .store(1, Ordering::Relaxed);
+        }
+        for owner in [1, 2, 3] {
+            coord.senders[owner].load().installed_replica_links.set(1);
+        }
+        let mut permits = Vec::new();
+        let mut targets = Vec::new();
+        for _ in 0..8 {
+            let target = coord.next_client_target();
+            let permit = test_permit()
+                .on_shard(&coord.senders[usize::from(target)].load().delegated_clients);
+            permits.push(permit);
+            targets.push(target);
+        }
+        let mut link_only = targets[..2].to_vec();
+        link_only.sort_unstable();
+        assert_eq!(link_only, [1, 2]);
+        let mut partition_only = targets[2..7].to_vec();
+        partition_only.sort_unstable();
+        assert_eq!(partition_only, [0, 4, 5, 6, 7]);
+        assert_eq!(targets[7], 3);
+        drop(permits);
     }
 
     #[test]
