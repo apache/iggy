@@ -59,12 +59,14 @@ async fn given_a_group_committing_in_the_origin_when_its_datacenter_is_killed_sh
         group_a.commit(&client_a, last).await;
     }
     assert_eq!(read, (0..40).collect::<Vec<_>>());
+    // A store on a geo_link topic is answered at its commit, before any peer
+    // asked for it, so only a position that dc-b took survives the kill.
+    group_b.wait_for_offset(&client_b, Some(39)).await;
     pair.cluster_mut(GeoSide::A)
         .harness_mut()
         .kill_cluster()
-        .expect("dc-a fails right after the last commit");
+        .expect("dc-a fails once dc-b took the last commit");
 
-    group_b.wait_for_offset(&client_b, Some(39)).await;
     let group_b = group_b.joined(&client_b).await;
     assert_eq!(
         group_b.consume(&client_b, 10).await,
@@ -228,13 +230,14 @@ async fn given_a_plain_consumer_storing_in_the_origin_when_it_moves_to_the_peer_
         }
     }
     assert_eq!(read, (0..25).collect::<Vec<_>>());
+    // As for a group: only a store that dc-b took survives the kill.
+    let shadow = Reader::plain(linked.shadow());
+    shadow.wait_for_offset(&client_b, Some(24)).await;
     pair.cluster_mut(GeoSide::A)
         .harness_mut()
         .kill_cluster()
-        .expect("dc-a fails right after an acknowledged store");
+        .expect("dc-a fails once dc-b took the last store");
 
-    let shadow = Reader::plain(linked.shadow());
-    shadow.wait_for_offset(&client_b, Some(24)).await;
     let mut resumed = Vec::new();
     let deadline = Instant::now() + DEADLINE;
     while resumed.len() < 10 {
