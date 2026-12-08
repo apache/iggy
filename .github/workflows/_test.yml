@@ -25,7 +25,7 @@ on:
         description: "Selected component/task entries"
       fail-fast:
         type: boolean
-        default: true
+        default: false
     secrets:
       CODECOV_TOKEN:
         required: false

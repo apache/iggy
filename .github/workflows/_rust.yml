@@ -37,7 +37,7 @@ jobs:
     name: ${{ matrix.task }}
     if: ${{ fromJSON(inputs.plan).checks[0] != null }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include: ${{ fromJSON(inputs.plan).checks }}
     runs-on: ${{

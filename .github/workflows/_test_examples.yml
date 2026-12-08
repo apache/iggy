@@ -32,7 +32,7 @@ jobs:
   run:
     name: ${{ matrix.name || matrix.task }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix: ${{ fromJSON(inputs.matrix) }}
     runs-on: ${{ (matrix.task == 'examples-php' || matrix.task == 'examples-swift') && 'ubuntu-26.04' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 60
