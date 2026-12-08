@@ -59,8 +59,6 @@ use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerCon
 use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -81,17 +79,6 @@ const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 pub struct ShardPlacement {
     pub delegated_clients: Gauge,
     pub installed_replica_links: Gauge,
-    pub hosted_partitions: Arc<AtomicUsize>,
-}
-
-impl ShardPlacement {
-    fn client_placement_score(&self) -> (i64, i64, usize) {
-        (
-            self.delegated_clients.get(),
-            self.installed_replica_links.get(),
-            self.hosted_partitions.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// Coordinator owned by shard 0 only.
@@ -112,7 +99,7 @@ pub struct ShardZeroCoordinator {
     metrics: crate::metrics::ShardMetrics,
     total_shards: u16,
     cfg: CoordinatorConfig,
-    client_scan_start: Cell<u16>,
+    client_rr: Cell<u16>,
     client_seq: Cell<u128>,
     /// Fresh per boot, see [`Self::mint_client_id`].
     boot_nonce: u64,
@@ -146,7 +133,7 @@ impl ShardZeroCoordinator {
             metrics,
             total_shards,
             cfg,
-            client_scan_start: Cell::new(0),
+            client_rr: Cell::new(0),
             client_seq: Cell::new(1),
             boot_nonce,
         })
@@ -158,23 +145,10 @@ impl ShardZeroCoordinator {
     /// true, the selection wraps over `[1, total_shards)`. Default false.
     fn next_client_target(&self) -> u16 {
         let first = u16::from(self.cfg.skip_shard_zero_for_clients && self.total_shards > 1);
-        let start = self.client_scan_start.get().max(first);
-        let target = (start..self.total_shards)
-            .chain(first..start)
-            .min_by_key(|&shard| {
-                let index = usize::from(shard);
-                let sender = &self.senders[index];
-                let (sockets, links, partitions) = sender.placement().client_placement_score();
-                (
-                    sender.is_full() || sender.is_disconnected(),
-                    sockets,
-                    links,
-                    partitions,
-                )
-            })
-            .expect("at least one eligible shard");
-        self.client_scan_start.set((target + 1) % self.total_shards);
-        target
+        let width = self.total_shards - first;
+        let cur = self.client_rr.get();
+        self.client_rr.set(cur.wrapping_add(1));
+        first + cur % width
     }
 
     /// Mint a client id: `target_shard` in the top 16 bits, this boot's nonce
@@ -578,101 +552,6 @@ mod tests {
             result.as_ref().err(),
         );
         drop(result);
-    }
-
-    #[test]
-    fn given_loaded_shards_when_placing_clients_should_reserve_and_reuse_the_least_loaded() {
-        let coord = ShardZeroCoordinator::new(
-            build_senders(32),
-            32,
-            CoordinatorConfig::default(),
-            crate::metrics::ShardMetrics::for_shard(),
-            BOOT_NONCE,
-        )
-        .unwrap();
-        for sender in coord.senders.iter() {
-            if !(17..=24).contains(&sender.shard_id()) {
-                sender
-                    .placement()
-                    .hosted_partitions
-                    .store(1, Ordering::Relaxed);
-            }
-        }
-        for owner in [1, 2] {
-            coord.senders[owner]
-                .placement()
-                .installed_replica_links
-                .set(1);
-        }
-        let mut permits = Vec::new();
-        for accepted in 0..48 {
-            let target = coord.next_client_target();
-            if accepted < 8 || (32..40).contains(&accepted) {
-                assert!((17..=24).contains(&target));
-            }
-            let permit = test_permit().on_shard(
-                &coord.senders[usize::from(target)]
-                    .placement()
-                    .delegated_clients,
-            );
-            permits.push((target, permit));
-            if accepted == 31 {
-                assert!(
-                    coord
-                        .senders
-                        .iter()
-                        .all(|sender| sender.placement().delegated_clients.get() == 1)
-                );
-            }
-        }
-        assert_eq!(coord.senders[1].placement().delegated_clients.get(), 1);
-        assert_eq!(coord.senders[2].placement().delegated_clients.get(), 1);
-        permits.retain(|(target, _)| *target != 1);
-        assert_eq!(coord.next_client_target(), 1);
-        drop(permits);
-        assert!(
-            coord
-                .senders
-                .iter()
-                .all(|sender| sender.placement().delegated_clients.get() == 0)
-        );
-    }
-
-    #[compio::test]
-    async fn given_the_lightest_shard_has_a_full_inbox_when_delegating_should_use_an_available_shard()
-     {
-        let (senders, receivers) = build_senders_with_rx(2);
-        senders[1]
-            .placement()
-            .hosted_partitions
-            .store(1, Ordering::Relaxed);
-        while senders[0]
-            .try_send(ShardFrame::lifecycle(
-                LifecycleFrame::ReplicaInboundHandshakeDone {
-                    slot: 0,
-                    link: LINK,
-                },
-            ))
-            .is_ok()
-        {}
-        let coord = ShardZeroCoordinator::new(
-            senders,
-            2,
-            CoordinatorConfig::default(),
-            crate::metrics::ShardMetrics::for_shard(),
-            BOOT_NONCE,
-        )
-        .unwrap();
-        let (stream, _peer) = tcp_pair().await;
-        let id = coord.delegate_client(stream, test_permit()).unwrap();
-        assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, 1);
-        drop(receivers[1].try_recv().unwrap());
-
-        drop(receivers[0].try_recv().unwrap());
-        let (stream, _peer) = tcp_pair().await;
-        let id = coord.delegate_client(stream, test_permit()).unwrap();
-        assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, 0);
-        drop(receivers[0].try_recv().unwrap());
     }
 
     #[test]

@@ -209,7 +209,6 @@ pub(in crate::boot) async fn build_shard_for_thread(
         },
         owned_partitions_capacity,
     )
-    .with_hosted_count(Arc::clone(&metrics.placement.hosted_partitions))
     .with_repair_memory(partition_memory.repair)
     .with_transfer_slots(partition_memory.transfer_slots)
     .with_checkpoint_delays(partitions::CheckpointDelays::new(

@@ -119,7 +119,6 @@ where
     wake_at: RefCell<Vec<Cell<u64>>>,
     /// Sum of the [`GaugeShare`] of every slot.
     gauge_sums: Cell<GaugeShare>,
-    hosted_count: Arc<AtomicUsize>,
     /// Slot of each namespace. Never iterated, so its per-process hash order
     /// cannot reach the simulator schedule: every walk follows the slots.
     namespace_to_local: RefCell<AHashMap<IggyNamespace, LocalIdx>>,
@@ -393,7 +392,6 @@ where
             free_slots: RefCell::new(Vec::new()),
             wake_at: RefCell::new(Vec::with_capacity(capacity)),
             gauge_sums: Cell::default(),
-            hosted_count: Arc::default(),
             namespace_to_local: RefCell::new(AHashMap::with_capacity(capacity)),
             tombstoned: RefCell::new(AHashMap::new()),
             keyring,
@@ -1258,13 +1256,6 @@ where
         self.shard_id
     }
 
-    #[must_use]
-    pub fn with_hosted_count(mut self, count: Arc<AtomicUsize>) -> Self {
-        count.store(self.len(), Ordering::Relaxed);
-        self.hosted_count = count;
-        self
-    }
-
     /// Live partitions, not slots.
     pub fn len(&self) -> usize {
         self.namespace_to_local.borrow().len()
@@ -1387,7 +1378,6 @@ where
         self.namespace_to_local
             .borrow_mut()
             .insert(namespace, local_idx);
-        self.hosted_count.store(self.len(), Ordering::Relaxed);
         local_idx
     }
 
@@ -1543,7 +1533,6 @@ where
             "IggyPartitions::remove while a with_partition borrow is live"
         );
         let local_idx = self.namespace_to_local.borrow_mut().remove(namespace)?;
-        self.hosted_count.store(self.len(), Ordering::Relaxed);
         // SAFETY: see the `slots` field doc: pump-only, outside any walk, so
         // no other borrow of the array is live. Caller responsibility.
         let slots = unsafe { &mut *self.slots.get() };
