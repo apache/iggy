@@ -426,7 +426,9 @@ The account of the link needs these permissions in the peer:
   with the `[geo] origin` of this cluster: a read or manage grant of the topic, of its stream or
   of all streams or topics. The grant that lists the stream gives it. Without it the link pulls,
   logs that it could not create the group, and holds nothing on the peer, see
-  [How the link pulls](#how-the-link-pulls).
+  [How the link pulls](#how-the-link-pulls). The group also holds nothing while the peer does not
+  name this cluster in its own `[[geo.peers]]`, see
+  [The position of the link and the retention of the origin](#the-position-of-the-link-and-the-retention-of-the-origin).
 - To read consumer positions, with `GetGeoPositions` (code 125): `poll_messages` on each topic of
   the peer whose positions this cluster takes. Those are the peer's `geo_link` topics that this
   cluster shadows, and the shadow topics in the peer of this cluster's own `geo_link` topics. The
