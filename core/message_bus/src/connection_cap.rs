@@ -21,10 +21,10 @@
 //! socket therefore carries a [`ConnectionPermit`] to its owning shard, and
 //! the permit frees its slot on drop.
 //!
-//! The count is a process-wide static, because one node runs per process. A
-//! permit that pointed at its count would add 16 bytes to the client setup
-//! frames, and every slot of every shard inbox pays for the largest frame.
+//! One node runs per process. Its cap uses a single static counter. After
+//! delegation the permit also holds the gauge of the shard serving the socket.
 
+use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,7 +79,7 @@ impl ConnectionCap {
         } else {
             LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         }
-        Some(ConnectionPermit { _private: () })
+        Some(ConnectionPermit { shard: None })
     }
 
     fn log_refusal(&self, live: usize, max: usize) {
@@ -111,11 +111,24 @@ impl ConnectionCap {
 #[derive(Debug)]
 #[must_use = "dropping the permit frees the slot at once"]
 pub struct ConnectionPermit {
-    _private: (),
+    shard: Option<Gauge>,
+}
+
+impl ConnectionPermit {
+    pub fn on_shard(mut self, gauge: &Gauge) -> Self {
+        if let Some(previous) = self.shard.replace(gauge.clone()) {
+            previous.dec();
+        }
+        gauge.inc();
+        self
+    }
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
+        if let Some(shard) = &self.shard {
+            shard.dec();
+        }
         LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
     }
 }

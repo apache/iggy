@@ -26,6 +26,16 @@ impl ShardMetrics {
     /// counters.
     #[allow(clippy::too_many_lines)]
     pub fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "delegated_client_sockets",
+            "client sockets queued for or served by this shard",
+            self.placement.delegated_clients.clone(),
+        );
+        registry.register(
+            "installed_replica_links",
+            "replica links installed on this shard",
+            self.placement.installed_replica_links.clone(),
+        );
         self.register_persistence(registry);
         self.register_journal_budget(registry);
         self.register_checkpoints(registry);

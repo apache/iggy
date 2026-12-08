@@ -104,6 +104,7 @@ pub use compio::runtime::JoinHandle;
 use configs::server::ServerConfig;
 use iggy_binary_protocol::{Command, GenericHeader, ReplyHeader};
 use iggy_common::StorageIncarnation;
+use prometheus_client::metrics::gauge::Gauge;
 use replica::bundle::{Bundle, BundleChange, BundlePhase};
 pub use replica::directory::DirectoryPeer;
 use replica::directory::PeerDirectory;
@@ -891,6 +892,7 @@ pub struct IggyMessageBus {
     /// by the install path on successful registry insert; removed on that
     /// installation's teardown only, so a late teardown spares a reinstall.
     client_meta: RefCell<ahash::AHashMap<u128, (InstanceToken, Rc<ClientConnMeta>)>>,
+    installed_replica_links: Gauge,
     /// Shard-shared atomic owner table. Claimed by the install path
     /// before a registry insert; released by
     /// `Self::notify_connection_lost`. See [`ReplicaOwnerTable`].
@@ -1044,6 +1046,7 @@ impl IggyMessageBus {
             replica_link_close_fn: OnceCell::new(),
             client_connection_lost_fn: RefCell::new(None),
             client_meta: RefCell::new(ahash::AHashMap::new()),
+            installed_replica_links: Gauge::default(),
             owner_table,
             own_link,
             replica_handshake_ctx: OnceCell::new(),
@@ -1057,6 +1060,12 @@ impl IggyMessageBus {
             replica_link_stats: Cell::new(ReplicaLinkMetrics::default()),
             replica_read_stats: Rc::new(ReplicaReadStats::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_installed_replica_links(mut self, gauge: Gauge) -> Self {
+        self.installed_replica_links = gauge;
+        self
     }
 
     /// Clone of the shard-shared owner table Arc.
@@ -1080,13 +1089,21 @@ impl IggyMessageBus {
     /// (peer, link) never both reach a registry.
     #[must_use]
     pub fn mark_replica_owned(&self, link: ReplicaLinkId) -> bool {
-        self.owner_table.try_claim(link, self.shard_id)
+        let claimed = self.owner_table.try_claim(link, self.shard_id);
+        if claimed {
+            self.installed_replica_links.inc();
+        }
+        claimed
     }
 
     /// Release the owner-table slot of `link` if this shard still holds it
     /// in the epoch of `link`.
     pub fn clear_replica_owned(&self, link: ReplicaLinkId) -> bool {
-        self.owner_table.release(link, self.shard_id)
+        let released = self.owner_table.release(link, self.shard_id);
+        if released {
+            self.installed_replica_links.dec();
+        }
+        released
     }
 
     /// Install the identity + auth parameters used by delegated replica
@@ -2222,6 +2239,22 @@ mod tests {
 
     fn dummy_message() -> Message<GenericHeader> {
         command_message(Command::Prepare)
+    }
+
+    #[test]
+    fn given_a_replaced_replica_link_when_a_stale_close_arrives_should_keep_its_gauge() {
+        let bus = bus_with_layout(1, 4, 2);
+        let old = link(2, 0, 1);
+        let new = link(2, 0, 2);
+        assert!(bus.mark_replica_owned(old));
+        assert!(!bus.mark_replica_owned(new));
+        assert_eq!(bus.installed_replica_links.get(), 1);
+        assert!(bus.clear_replica_owned(old));
+        assert!(bus.mark_replica_owned(new));
+        assert!(!bus.clear_replica_owned(old));
+        assert_eq!(bus.installed_replica_links.get(), 1);
+        assert!(bus.clear_replica_owned(new));
+        assert_eq!(bus.installed_replica_links.get(), 0);
     }
 
     const fn link(replica: u8, link: u16, epoch: u32) -> ReplicaLinkId {

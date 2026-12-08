@@ -455,7 +455,11 @@ pub fn bootstrap(
         &config,
         total_shards,
     )?));
-    if partition_frames_cross_shard_zero(&config.cluster, total_shards) {
+    if partition_frames_cross_shard_zero(
+        &config.cluster,
+        total_shards,
+        owner_table.layout().links(),
+    ) {
         warn!(
             "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
              cluster.coordinator.skip_shard_zero_for_replicas is false, so a replica link stays \
@@ -515,8 +519,9 @@ pub fn bootstrap(
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
     // owning shard's bumps).
-    let mut shard_metrics_all: Vec<ShardMetrics> = (0..shards_count)
-        .map(|_| ShardMetrics::for_shard())
+    let mut shard_metrics_all: Vec<ShardMetrics> = senders
+        .iter()
+        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.load())))
         .collect();
     // The object store gauges hold for the whole node. The boot probe and the
     // store identity check of shard 0 set them.
@@ -684,11 +689,15 @@ async fn shard_main(
     if shard_id == 0 {
         warn_listeners_off_roster_ip(&topology, config);
     }
-    let bus = Rc::new(IggyMessageBus::with_config_and_owner_table(
-        shard_id,
-        config,
-        owner_table,
-    ));
+    let bus = Rc::new(
+        IggyMessageBus::with_config_and_owner_table(shard_id, config, owner_table)
+            .with_installed_replica_links(
+                senders[usize::from(shard_id)]
+                    .load()
+                    .installed_replica_links
+                    .clone(),
+            ),
+    );
     // Every shard can own a delegated replica connection, so every
     // shard's bus needs the handshake identity (the handshake itself
     // runs on the owning shard, not on shard 0).
@@ -1469,13 +1478,17 @@ fn check_partition_shards(partition_shards: PartitionShards) -> Result<(), Serve
 /// shards of its range. With one link per shard that range holds only shard
 /// 0, so the replicas flag moves no link and the link carries no partition
 /// frame.
-const fn partition_frames_cross_shard_zero(cluster: &ClusterConfig, total_shards: u16) -> bool {
+const fn partition_frames_cross_shard_zero(
+    cluster: &ClusterConfig,
+    total_shards: u16,
+    links: u16,
+) -> bool {
     let coordinator = &cluster.coordinator;
     cluster.enabled
         && cluster.nodes.len() > 1
         && coordinator.skip_shard_zero_for_partitions
         && !coordinator.skip_shard_zero_for_replicas
-        && coordinator.replica_connections_per_peer < total_shards
+        && links < total_shards
 }
 
 /// Every shard that owns partitions sheds its repair rings against an equal
@@ -1855,7 +1868,7 @@ mod tests {
         let coordinator = ClusterCoordinatorConfig {
             skip_shard_zero_for_partitions: true,
             skip_shard_zero_for_replicas: false,
-            replica_connections_per_peer: 1,
+            replica_connections_per_peer: Some(1),
             ..ClusterCoordinatorConfig::default()
         };
         let cluster = |coordinator: ClusterCoordinatorConfig| ClusterConfig {
@@ -1865,7 +1878,8 @@ mod tests {
         };
         assert!(partition_frames_cross_shard_zero(
             &cluster(coordinator.clone()),
-            SHARDS
+            SHARDS,
+            1
         ));
 
         let standalone = ClusterConfig {
@@ -1883,7 +1897,7 @@ mod tests {
             ..coordinator
         });
         let one_link_per_shard = cluster(ClusterCoordinatorConfig {
-            replica_connections_per_peer: SHARDS,
+            replica_connections_per_peer: Some(SHARDS),
             ..coordinator
         });
         for (case, cluster) in [
@@ -1894,7 +1908,11 @@ mod tests {
             ("one link per shard", one_link_per_shard),
         ] {
             assert!(
-                !partition_frames_cross_shard_zero(&cluster, SHARDS),
+                !partition_frames_cross_shard_zero(
+                    &cluster,
+                    SHARDS,
+                    cluster.coordinator.replica_connections_per_peer.unwrap()
+                ),
                 "{case}"
             );
         }

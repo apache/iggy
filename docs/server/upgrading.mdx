@@ -27,7 +27,7 @@ Compare your configuration with the [0.10 reference](/docs/server/configuration)
 - Remove `consumer_group.session_timeout`. Session expiry derives from `heartbeat.interval` with a factor of 1.2. `consumer_group.heartbeat_interval` controls membership heartbeat pacing.
 - Replace `user_id` with `username` in `http.jwt.trusted_issuers`. The mapped account must exist and cannot be root. HTTP clients and the Web UI must log in again because old self-issued access and refresh tokens are rejected.
 - Supply a valid `logging.level`. An invalid filter stops startup. Log files rotate by size, with retention and total-size cleanup.
-- Keep `cluster.coordinator.replica_connections_per_peer` identical on all nodes. Cluster membership is limited to 32 nodes.
+- Keep the effective replica link count identical on all nodes. An existing `replica_connections_per_peer = 1` still selects one. To enable automatic sizing, remove or comment out the key and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart the cluster together if the effective count changes. For a rolling upgrade, pin the current count on all nodes first. Cluster membership is limited to 32 nodes.
 - Keep node clocks synchronized. Authenticated HTTP forwarding uses short-lived proofs.
 
 New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).

@@ -1174,7 +1174,9 @@ fn given_a_mutably_borrowed_partition_when_inserts_grow_the_slots_should_keep_it
 #[test]
 fn given_a_live_namespace_when_inserting_it_again_should_replace_its_partition() {
     let [replaced, other] = [0, 1].map(|id| IggyNamespace::new(1, 1, id));
-    let partitions = shard_with(&[replaced, other]);
+    let hosted_count = Arc::new(AtomicUsize::new(0));
+    let partitions = shard_with(&[replaced, other]).with_hosted_count(Arc::clone(&hosted_count));
+    assert_eq!(hosted_count.load(Ordering::Relaxed), 2);
     let slot = partitions.local_idx(&replaced);
     let replacement = build_replicated_partition(replaced);
     let incarnation = replacement.incarnation();
@@ -1188,6 +1190,9 @@ fn given_a_live_namespace_when_inserting_it_again_should_replace_its_partition()
             .map(IggyPartition::incarnation),
         Some(incarnation)
     );
+    assert_eq!(hosted_count.load(Ordering::Relaxed), 2);
+    partitions.remove(&replaced);
+    assert_eq!(hosted_count.load(Ordering::Relaxed), 1);
 }
 
 /// The partition ids that a shard tick at `now` visits.
