@@ -548,6 +548,7 @@ impl From<ClusterIdentity> for ClusterIdentityResponse {
             name: identity.name,
             geo_origin: identity.geo_origin.unwrap_or_default(),
             cluster_uid: identity.cluster_uid.map(u128::from),
+            predecessors: Vec::new(),
         }
     }
 }
