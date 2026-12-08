@@ -67,6 +67,10 @@ pub enum ReserveError {
     /// this id.
     #[error("{SHM_DIR} holds no data segment of publisher {0}")]
     SegmentNotFound(u128),
+    /// More than one file in `/dev/shm` matches the data segment of the
+    /// publisher with this id.
+    #[error("{SHM_DIR} holds more than one data segment of publisher {0}")]
+    SegmentNotUnique(u128),
     /// The data segment does not open for writing, or its size cannot be
     /// read.
     #[error("cannot open the data segment {path}: {source}")]
@@ -100,10 +104,13 @@ impl ReserveError {
             // error, for example a file system without `fallocate`, stays.
             Self::Reserve { source, .. } => matches!(source, Errno::ENOSPC | Errno::EINTR),
             // The shared memory directory or the name of the data segment is
-            // not what this build expects, and a later attempt finds the same.
-            Self::FreeSpace(_) | Self::List(_) | Self::SegmentNotFound(_) | Self::Open { .. } => {
-                false
-            }
+            // not what this build expects, or another process put a file with
+            // a matching name there. A later attempt can find the same.
+            Self::FreeSpace(_)
+            | Self::List(_)
+            | Self::SegmentNotFound(_)
+            | Self::SegmentNotUnique(_)
+            | Self::Open { .. } => false,
         }
     }
 }
@@ -136,7 +143,7 @@ pub fn ensure_free_space(needed: u64) -> Result<(), ReserveError> {
 /// starts with the prefix of the configuration, holds a hash of an
 /// internal type name, and ends with the decimal id of the publisher and
 /// the data segment suffix. [`PoolSegment::reserve`] matches the start and
-/// the end.
+/// the end, and refuses a second match.
 #[derive(Debug)]
 pub struct PoolSegment {
     publisher: u128,
@@ -161,20 +168,29 @@ impl PoolSegment {
     ///
     /// # Errors
     ///
-    /// Returns an error if the segment is not found, or if the file system
-    /// has no space for it. The caller must drop the publisher then.
+    /// Returns an error if the segment is not found or not unique, or if the
+    /// file system has no space for it. The caller must drop the publisher
+    /// then.
     pub fn reserve(&self) -> Result<u64, ReserveError> {
-        let path = std::fs::read_dir(SHM_DIR)
+        // The segment of the publisher always matches, and no other user can
+        // remove it from the sticky `/dev/shm`. So a second match is a file
+        // that another process put there, and the real segment is not known.
+        let mut matches = std::fs::read_dir(SHM_DIR)
             .map_err(ReserveError::List)?
             .filter_map(Result::ok)
-            .find(|entry| {
+            .filter(|entry| {
                 entry
                     .file_name()
                     .to_str()
                     .is_some_and(|name| name.starts_with(&self.prefix) && name.ends_with(&self.end))
             })
-            .map(|entry| entry.path())
+            .map(|entry| entry.path());
+        let path = matches
+            .next()
             .ok_or(ReserveError::SegmentNotFound(self.publisher))?;
+        if matches.next().is_some() {
+            return Err(ReserveError::SegmentNotUnique(self.publisher));
+        }
 
         let open = |source| ReserveError::Open {
             path: path.clone(),
@@ -219,6 +235,7 @@ mod tests {
             ReserveError::FreeSpace(Errno::EACCES),
             ReserveError::List(io::Error::from(io::ErrorKind::PermissionDenied)),
             ReserveError::SegmentNotFound(1),
+            ReserveError::SegmentNotUnique(1),
             ReserveError::Open {
                 path: path.clone(),
                 source: io::Error::from(io::ErrorKind::NotFound),
