@@ -223,6 +223,7 @@ ffi::ConsumerOptions ConsumerOptions::ToFfi() const {
     options.has_prefetch_messages = prefetch_messages_.has_value();
     options.prefetch_messages     = prefetch_messages_.value_or(0);
     options.allow_replay          = allow_replay_;
+    options.do_not_create_group   = !create_group_;
     return options;
 }
 

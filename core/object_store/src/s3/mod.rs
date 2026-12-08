@@ -20,6 +20,7 @@
 
 mod copy;
 pub mod credentials;
+mod partition;
 mod sigv4;
 mod xml;
 
@@ -38,6 +39,7 @@ use url::Url;
 
 pub use copy::MAX_COPY_LEN;
 pub use credentials::SharedCredentials;
+pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
 use crate::copy::{CopiedObject, CopySource};
@@ -122,7 +124,7 @@ pub struct S3Store {
     endpoint: String,
     /// The AWS partition of the endpoint when it is the S3 service of AWS,
     /// which copies between the regions of one partition.
-    aws: Option<copy::AwsPartition>,
+    aws: Option<AwsPartition>,
     /// The `host` header, which the signature covers.
     host: String,
     /// The encoded path of the bucket, empty when the host names the bucket.
@@ -189,7 +191,7 @@ impl S3Store {
         let authority = endpoint
             .port()
             .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-        let aws = copy::AwsPartition::of_endpoint(&endpoint);
+        let aws = AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
             UrlStyle::Path => (
@@ -314,6 +316,7 @@ impl S3Store {
                 payload_sha256: request.payload_sha256,
             },
             credentials,
+            sigv4::S3_SERVICE,
             &self.region,
             now,
         );
@@ -426,9 +429,10 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -734,9 +738,10 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
         }
         let request = S3Request {
             method: Method::POST,
@@ -998,6 +1003,12 @@ fn detail(status: StatusCode, error: &xml::ErrorBody) -> String {
         (false, true) => format!("{status} {}", error.code),
         (false, false) => format!("{status} {}: {}", error.code, error.message),
     }
+}
+
+/// The `If-Match` value of `etag`, which every read gives without its
+/// quotes, as the entity tag that the header takes.
+fn if_match(etag: &str) -> String {
+    format!("\"{}\"", xml::unquote_etag(etag))
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1327,6 +1338,63 @@ mod tests {
             PutBody::from_bytes("segment bytes"),
             &options,
         ))
+    }
+
+    #[test]
+    fn given_an_etag_when_putting_should_send_it_as_the_condition() {
+        let fake = Recorder::start(|_| (200, Vec::new(), Vec::new()));
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("\"e1\"".to_owned()),
+            ..PutOptions::default()
+        };
+
+        crate::contract::shard_runtime()
+            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
+            .unwrap();
+
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.headers["if-match"], "\"e1\"");
+        assert!(!request.headers.contains_key("if-none-match"));
+    }
+
+    #[test]
+    fn given_the_etag_of_a_range_read_when_replacing_should_send_it_quoted() {
+        let fake = Recorder::start(|request| {
+            match request.method.as_str() {
+            "GET" => (
+                206,
+                vec![
+                    ("etag", "\"abc\"".to_owned()),
+                    ("content-range", "bytes 0-4/5".to_owned()),
+                ],
+                b"bytes".to_vec(),
+            ),
+            _ => (
+                200,
+                Vec::new(),
+                b"<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag></CompleteMultipartUploadResult>"
+                    .to_vec(),
+            ),
+        }
+        });
+        let store = static_store(&fake.endpoint);
+        let read = run(store.get_range("a/b", 0..5)).unwrap();
+        assert_eq!(read.etag, "abc");
+        let options = PutOptions {
+            mode: PutMode::IfMatch(read.etag),
+            ..PutOptions::default()
+        };
+
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
+        run(store.complete_parts(&upload("a/b"), &parts(), &options, 12)).unwrap();
+
+        let [_, put, complete] = fake.requests().try_into().unwrap();
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.headers["if-match"], "\"abc\"");
+        assert_eq!(complete.method, "POST");
+        assert_eq!(complete.headers["if-match"], "\"abc\"");
     }
 
     /// A refused connection proves that the store never saw the put, so a

@@ -39,6 +39,7 @@ simulator = []
 
 [dependencies]
 ahash = { workspace = true }
+bit-set = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -49,6 +50,7 @@ iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 journal = { workspace = true }
 left-right = { workspace = true }
+libc = { workspace = true }
 message_bus = { workspace = true }
 paste = { workspace = true }
 rmp = { workspace = true }

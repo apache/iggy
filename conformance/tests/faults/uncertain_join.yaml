@@ -16,7 +16,8 @@
 # under the License.
 
 # Ported from given_an_uncertain_join_when_building_again_should_abandon_it_and_join_again
-# in core/sdk/src/clients/reader/cluster_tests.rs, which runs against a scripted fake server.
+# in core/sdk/src/clients/reader/cluster_tests/membership.rs, which runs against a scripted
+# fake server.
 # The first test matches the operation id against the frames, which needs an SDK that names an
 # operation by its request number. The second test runs the same operations without frames. In
 # both, the server never sees the first join. In the third, the first join commits and its reply

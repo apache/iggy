@@ -22,10 +22,21 @@ use assert_cmd::assert::Assert;
 use async_trait::async_trait;
 use bytes::Bytes;
 use iggy::prelude::*;
+use integration::harness::cargo_bin_path;
 use predicates::str::{contains, starts_with};
 use serial_test::parallel;
 use std::collections::BTreeMap;
 use std::str::FromStr;
+
+enum PollInput {
+    Offset(u64),
+    First,
+    Next,
+    Last,
+    UnixMicros,
+    Rfc3339,
+    Since(&'static str),
+}
 
 struct TestMessagePollCmd {
     stream_name: String,
@@ -34,12 +45,13 @@ struct TestMessagePollCmd {
     messages: Vec<String>,
     partition_id: u32,
     message_count: usize,
-    strategy: PollingStrategy,
+    strategy: PollInput,
     show_headers: bool,
     headers: (HeaderKey, HeaderValue),
     // These will be populated after creating the resources
     actual_stream_id: Option<u32>,
     actual_topic_id: Option<u32>,
+    cutoff: Option<IggyTimestamp>,
 }
 
 impl TestMessagePollCmd {
@@ -51,7 +63,7 @@ impl TestMessagePollCmd {
         messages: &[String],
         partition_id: u32,
         message_count: usize,
-        strategy: PollingStrategy,
+        strategy: PollInput,
         show_headers: bool,
         headers: (HeaderKey, HeaderValue),
     ) -> Self {
@@ -69,18 +81,25 @@ impl TestMessagePollCmd {
             headers,
             actual_stream_id: None,
             actual_topic_id: None,
+            cutoff: None,
         }
     }
 
     fn to_args(&self) -> Vec<String> {
-        let mut command = match self.strategy.kind {
-            PollingKind::Offset => vec!["--offset".into(), format!("{}", self.strategy.value)],
-            PollingKind::Timestamp => {
-                todo!("Timestamp based message polling is not supported yet")
-            }
-            PollingKind::First => vec!["--first".into()],
-            PollingKind::Next => vec!["--next".into()],
-            PollingKind::Last => vec!["--last".into()],
+        let mut command = match self.strategy {
+            PollInput::Offset(offset) => vec!["--offset".into(), offset.to_string()],
+            PollInput::UnixMicros => vec![
+                "--timestamp".into(),
+                self.cutoff.unwrap().as_micros().to_string(),
+            ],
+            PollInput::Rfc3339 => vec![
+                "--timestamp".into(),
+                self.cutoff.unwrap().to_rfc3339_string(),
+            ],
+            PollInput::Since(duration) => vec!["--since".into(), duration.into()],
+            PollInput::First => vec!["--first".into()],
+            PollInput::Next => vec!["--next".into()],
+            PollInput::Last => vec!["--last".into()],
         };
 
         command.extend(vec![
@@ -150,15 +169,40 @@ impl IggyCmdTestCase for TestMessagePollCmd {
             })
             .collect::<Vec<_>>();
 
-        let send_status = client
-            .send_messages(
-                &stream.id.try_into().unwrap(),
-                &topic.id.try_into().unwrap(),
-                &Partitioning::partition_id(self.partition_id),
-                &mut messages,
-            )
-            .await;
-        assert!(send_status.is_ok());
+        let stream_id = stream.id.try_into().unwrap();
+        let topic_id = topic.id.try_into().unwrap();
+        let partitioning = Partitioning::partition_id(self.partition_id);
+        let mut batch = messages.as_mut_slice();
+        let use_second_batch_time =
+            matches!(self.strategy, PollInput::UnixMicros | PollInput::Rfc3339);
+        if use_second_batch_time {
+            // Give the first message its own broker timestamp, before the cutoff.
+            let (first, rest) = batch.split_at_mut(1);
+            client
+                .send_messages(&stream_id, &topic_id, &partitioning, first)
+                .await
+                .unwrap();
+            batch = rest;
+        }
+        client
+            .send_messages(&stream_id, &topic_id, &partitioning, batch)
+            .await
+            .unwrap();
+
+        if use_second_batch_time {
+            let at_cutoff = client
+                .poll_messages(
+                    &stream_id,
+                    &topic_id,
+                    self.partition_id,
+                    &Consumer::default(),
+                    &PollingStrategy::offset(1),
+                    PollOptions::default(),
+                )
+                .await
+                .unwrap();
+            self.cutoff = Some(at_cutoff.messages[0].header.timestamp.into());
+        }
     }
 
     fn get_command(&self) -> IggyCmdCommand {
@@ -205,34 +249,33 @@ impl IggyCmdTestCase for TestMessagePollCmd {
         }
 
         // Check if messages are printed based on the strategy
-        match self.strategy.kind {
-            PollingKind::Offset => {
+        match self.strategy {
+            PollInput::Offset(offset) => {
                 self.messages
                     .iter()
-                    .skip(self.strategy.value as usize)
+                    .skip(offset as usize)
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            PollingKind::First => {
-                self.messages
-                    .iter()
-                    .take(self.message_count)
-                    .fold(status, |status, message| status.stdout(contains(message)));
-            }
-            PollingKind::Next => {
+            PollInput::First | PollInput::Next | PollInput::Since(_) => {
                 self.messages
                     .iter()
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            PollingKind::Last => {
+            PollInput::Last => {
                 self.messages
                     .iter()
                     .rev()
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            _ => {}
+            PollInput::UnixMicros | PollInput::Rfc3339 => {
+                self.messages[1..]
+                    .iter()
+                    .take(self.message_count)
+                    .fold(status, |status, message| status.stdout(contains(message)));
+            }
         }
     }
 
@@ -275,13 +318,16 @@ pub async fn should_be_successful() {
         HeaderValue::from_str("value1").unwrap(),
     );
 
-    let test_parameters: Vec<(u32, usize, PollingStrategy, bool)> = vec![
-        (0, 1, PollingStrategy::offset(0), true),
-        (1, 5, PollingStrategy::offset(0), true),
-        (2, 3, PollingStrategy::offset(3), true),
-        (3, 5, PollingStrategy::first(), true),
-        (0, 4, PollingStrategy::last(), true),
-        (1, 3, PollingStrategy::next(), false),
+    let test_parameters = [
+        (0, 1, PollInput::Offset(0), true),
+        (1, 5, PollInput::Offset(0), true),
+        (2, 3, PollInput::Offset(3), true),
+        (3, 5, PollInput::First, true),
+        (0, 4, PollInput::Last, true),
+        (1, 3, PollInput::Next, false),
+        (0, 2, PollInput::UnixMicros, false),
+        (0, 2, PollInput::Rfc3339, false),
+        (0, 2, PollInput::Since("1h"), false),
     ];
 
     iggy_cmd_test.setup().await;
@@ -300,6 +346,15 @@ pub async fn should_be_successful() {
             ))
             .await;
     }
+}
+
+#[test]
+fn given_since_without_a_unit_when_polling_should_report_a_clap_error() {
+    assert_cmd::Command::new(cargo_bin_path("iggy").unwrap())
+        .args(["message", "poll", "--since", "3600", "stream", "topic", "0"])
+        .assert()
+        .code(2)
+        .stderr(contains("invalid value '3600' for '--since <DURATION>'"));
 }
 
 #[tokio::test]
@@ -321,10 +376,13 @@ Examples:
  iggy message poll --offset 0 stream 2 1
  iggy message poll --offset 0 1 topic 1
  iggy message poll --offset 0 stream topic 1
+ iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
+ iggy message poll --timestamp 1791453600000000 stream topic 1
+ iggy message poll --since 15min stream topic 1
  iggy message poll --consumer-group group --next stream topic
- iggy message poll --consumer-group group --follow stream topic
+ iggy message poll --consumer-group group --next --follow stream topic
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>
@@ -371,6 +429,15 @@ Options:
 {CLAP_INDENT}
           Start polling after the last polled message based
           on the stored consumer offset
+
+      --timestamp <TIME>
+          Polling strategy - start at or after the given timestamp
+{CLAP_INDENT}
+          Use an RFC 3339 timestamp, Unix microseconds, or a positive duration such as 15min.
+          Relative durations use the CLI host's clock.
+
+      --since <DURATION>
+          Polling strategy - look back from the CLI host's current time (e.g. 15min)
 
   -c, --consumer <CONSUMER>
           Regular consumer which will poll messages
@@ -434,7 +501,7 @@ pub async fn should_short_help_match() {
             format!(
                 r#"Poll messages from given topic ID and given stream ID
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>     ID of the stream from which message will be polled
@@ -448,6 +515,8 @@ Options:
   -f, --first                            Polling strategy - start polling from the first message in the partition
   -l, --last                             Polling strategy - start polling from the last message in the partition
   -n, --next                             Polling strategy - start polling from the next message
+      --timestamp <TIME>                 Polling strategy - start at or after the given timestamp
+      --since <DURATION>                 Polling strategy - look back from the CLI host's current time (e.g. 15min)
   -c, --consumer <CONSUMER>              Regular consumer which will poll messages [default: 0]
   -g, --consumer-group <CONSUMER_GROUP>  Name of the consumer group which will poll messages
       --follow                           Keep polling until interrupted with Ctrl-C

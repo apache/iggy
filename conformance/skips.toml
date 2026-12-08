@@ -35,3 +35,26 @@
 # answer = { error = { code = 1009 } }
 # issue = "https://github.com/apache/iggy/issues/<number>"
 # reason = "GetStream returns error 1009 for a missing stream"
+
+[[divergence]]
+sdk = "go"
+test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
+operation = 0
+answer = { error = { code = 5000 } }
+issue = "https://github.com/apache/iggy/issues/5135"
+reason = "NewIggyConsumer returns the error 5000 of the join for a missing group, where the Rust consumer checks the group first and returns 5003"
+
+[[divergence]]
+sdk = "go"
+test = "streams/stream_crud.yaml#Delete a stream."
+operation = 2
+answer = { error = { code = 1009 } }
+issue = "https://github.com/apache/iggy/issues/5134"
+reason = "GetStream returns ErrStreamIdNotFound (1009) for a missing stream, where Rust and Java return no stream"
+
+[[skip]]
+sdk = "python"
+test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
+capability = "cluster_metadata"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The Python SDK has no get_cluster_metadata"

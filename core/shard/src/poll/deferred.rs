@@ -2657,5 +2657,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "deferred_tests.rs"]
+#[path = "deferred_tests/mod.rs"]
 mod tests;

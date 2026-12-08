@@ -18,6 +18,7 @@
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
+use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 
 #[test]
@@ -48,7 +49,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             &snapshot[..8],
             geo_positions[0],
         ),
-        (8, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (10, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
     );
 }
 

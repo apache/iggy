@@ -215,6 +215,24 @@ class PartitionReaderCancelTest {
         }
     }
 
+    /** Only a reader with groups pruned the cancelled calls, so a member without partitions kept one per cancel. */
+    @Test
+    void shouldPruneTheCancelledCallsOfAMemberWithoutPartitions() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        try {
+            assignment(transport);
+            for (int call = 0; call < 100; call++) {
+                assertThat(reader.next().cancel(false)).isTrue();
+            }
+
+            assertThat(reader.waitingCalls().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .isLessThanOrEqualTo(1);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
     /**
      * A member under {@code OnRead} with a queued batch, so its close moves the offset back. The server installed
      * another owner since, so it refuses that write as not the owner.

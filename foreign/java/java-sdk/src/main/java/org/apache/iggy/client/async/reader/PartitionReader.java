@@ -173,7 +173,7 @@ public final class PartitionReader implements AutoCloseable {
     private final Map<Long, Long> seekGenerations = new HashMap<>();
     private volatile List<Long> partitionIds = List.of();
     private final Deque<Entry> queue = new ArrayDeque<>();
-    private final Deque<Waiter<?>> waiters = new ArrayDeque<>();
+    private final Deque<Waiter> waiters = new ArrayDeque<>();
     private final Set<CompletableFuture<?>> reads = new HashSet<>();
     // The probes in flight besides the first of each read: a read sends its probes before its own request.
     private int extraProbes;
@@ -269,10 +269,7 @@ public final class PartitionReader implements AutoCloseable {
         });
     }
 
-    /**
-     * The current generation of {@code partitionId}, or {@code -1} if the partition is not assigned to this reader. A
-     * seek and a return to the assignment each start a new one.
-     */
+    /** The generation of {@code partitionId}, or -1 outside the assignment. A seek and a return start a new one. */
     long partitionGeneration(long partitionId) {
         return assignedGenerations.getOrDefault(partitionId, -1L);
     }
@@ -494,6 +491,11 @@ public final class PartitionReader implements AutoCloseable {
         return autoCommit;
     }
 
+    /** The calls that wait for a batch, a cancelled one included until the reader prunes it. For the tests. */
+    CompletableFuture<Integer> waitingCalls() {
+        return call(waiters::size);
+    }
+
     /** A close fails the waiting calls, and a later call fails through {@link #call}, also once the loop stopped. */
     private <T> CompletableFuture<T> waitForBatch(Function<Entry, T> view, boolean delivers) {
         CompletableFuture<T> result = new CompletableFuture<>();
@@ -501,7 +503,9 @@ public final class PartitionReader implements AutoCloseable {
                     if (delivers) {
                         countUncounted();
                     }
-                    waiters.addLast(new Waiter<>(result, view, delivers));
+                    // Only demanded() prunes the cancelled calls otherwise, and a reader without groups never asks it.
+                    waiters.removeIf(waiter -> waiter.future.isDone());
+                    waiters.addLast(new Waiter(result, entry -> result.complete(view.apply(entry)), delivers));
                     handOver();
                     pump();
                     return null;
@@ -1686,7 +1690,7 @@ public final class PartitionReader implements AutoCloseable {
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private void handOver() {
         while (!waiters.isEmpty() && !queue.isEmpty()) {
-            Waiter<?> waiting = waiters.pollFirst();
+            Waiter waiting = waiters.pollFirst();
             CompletableFuture<?> waiter = waiting.future;
             if (waiter.isDone()) {
                 continue;
@@ -1702,7 +1706,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            if (!waiting.complete(entry)) {
+            if (!waiting.taken.test(entry)) {
                 queue.addFirst(entry);
                 continue;
             }
@@ -1984,11 +1988,7 @@ public final class PartitionReader implements AutoCloseable {
     record Seek(PollingStrategy position, Consumer<Boolean> applied, CompletableFuture<Void> sought) {}
 
     /** A waiting call, which records the batch that it takes as delivered unless an {@link IggyConsumer} does. */
-    private record Waiter<T>(CompletableFuture<T> future, Function<Entry, T> view, boolean delivers) {
-        private boolean complete(Entry entry) {
-            return future.complete(view.apply(entry));
-        }
-    }
+    private record Waiter(CompletableFuture<?> future, Predicate<Entry> taken, boolean delivers) {}
 
     private record Uncounted(long partition, long generation, Checkpoint checkpoint, long messages) {}
 

@@ -29,8 +29,11 @@ name: PR Triage Collect
 # Infra bars on workflows that hold a token and disables for ASF repositories
 # from November 2026 (https://infra.apache.org/github-actions-policy.html).
 # Unlike pull_request_target, pull_request does not run while a PR has a
-# merge conflict, so pr-triage-reconcile.yml applies the lifecycle rules on
-# a schedule for the PRs this collector never saw.
+# merge conflict, and on a fork PR by a first-time contributor GitHub holds
+# it, as it holds pull_request_review, until a maintainer approves the run.
+# pr-triage-reconcile.yml applies the lifecycle rules on a schedule for the
+# PRs this collector has not seen. issue_comment runs from the default
+# branch and is never held.
 #
 # SECURITY: no actions/checkout, no exec of PR contents, no token export.
 # The token here is read-only. The artifact is NOT trustworthy: on the
