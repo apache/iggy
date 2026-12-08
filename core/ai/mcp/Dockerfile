@@ -100,14 +100,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
     ./scripts/ci/third-party-licenses.sh --generate --manifest core/ai/mcp/Cargo.toml --output /app/LICENSE-binary
 
 #
-# Final runtime - Debian trixie Slim
+# CA bundle. The bundle is plain PEM, so it is built for the build platform:
+# a RUN in the runtime stage would need emulation to cross-build arm64.
 #
-FROM debian:trixie-slim AS runtime
-WORKDIR /app
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS ca-certificates
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+#
+# Final runtime - Debian trixie Slim
+#
+FROM debian:trixie-slim AS runtime
+WORKDIR /app
+
+COPY --from=ca-certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /app/iggy-mcp /usr/local/bin/iggy-mcp
 COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-mcp/LICENSE-binary
 COPY LICENSE NOTICE /usr/share/doc/iggy-mcp/
