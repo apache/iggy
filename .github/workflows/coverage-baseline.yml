@@ -347,6 +347,9 @@ jobs:
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6.1.0
+        # Self-hosted runners have no sudo to write /usr/share/dotnet.
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
         with:
           dotnet-version: |
             8.0.x
@@ -471,6 +474,14 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.11"
+
+      # CPython from actions/python-versions records /opt/hostedtoolcache as
+      # its library directory, and PyO3 links tests against that path. A
+      # self-hosted runner keeps its tool cache elsewhere.
+      - name: Point the linker at the Python library
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2.90.8

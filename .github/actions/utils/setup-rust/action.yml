@@ -77,12 +77,21 @@ runs:
 
     - name: Setup Rust toolchain
       run: |
-        # Runner images differ in how they ship Rust. Bootstrap rustup only
-        # when the image has none, so the step works on every image.
-        if ! command -v rustup >/dev/null 2>&1; then
+        # Self-hosted runners on one host share HOME. The toolchain cleanup
+        # below and the rust-cache prune would remove files that the jobs
+        # next to this one still use, so each job gets its own homes.
+        if [[ "${{ runner.environment }}" == self-hosted ]]; then
+          export RUSTUP_HOME="${RUNNER_TEMP}/rustup" CARGO_HOME="${RUNNER_TEMP}/cargo"
+          echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=${CARGO_HOME}" >> "$GITHUB_ENV"
+        fi
+        cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        # Runner images differ in how they ship Rust. Bootstrap rustup when
+        # the image has none or the job has fresh homes of its own.
+        if [[ "${{ runner.environment }}" == self-hosted ]] || ! command -v rustup >/dev/null 2>&1; then
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors https://sh.rustup.rs \
             | sh -s -- -y --no-modify-path --default-toolchain none
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="${cargo_bin}:$PATH"
         fi
         rustup show
         # rust-cache hashes every installed toolchain, including unused runner defaults.
@@ -96,8 +105,8 @@ runs:
         done <<< "$installed_toolchains"
         # Later steps unpack cargo tools here, and an image whose rustup lives
         # elsewhere does not create it.
-        mkdir -p "$HOME/.cargo/bin"
-        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        mkdir -p "${cargo_bin}"
+        echo "${cargo_bin}" >> "$GITHUB_PATH"
       shell: bash
 
     - name: Configure Cargo for CI
