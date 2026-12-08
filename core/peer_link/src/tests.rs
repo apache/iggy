@@ -763,6 +763,39 @@ async fn given_a_refused_fetch_when_fetched_should_fail_every_partition_alike() 
 }
 
 #[compio::test]
+async fn given_a_reply_without_a_section_of_a_partition_when_fetched_should_report_it_not_read() {
+    let peer = FakePeer::start(|request| match request.code {
+        GET_PARTITION_ROUTE_CODE => Some(route(1, 0)),
+        FETCH_MESSAGES_CODE => {
+            let records = batch_record(TEST_PARTITION, 0, 0, &["a"]);
+            Some(fetch_reply(vec![section(0, 0, 0, 1, &records)]))
+        }
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let partitions = link.fetch(&fetch_of(&[(0, 0), (1, 4)])).await.unwrap();
+
+    assert_eq!(partitions.len(), 2);
+    assert!(partitions[0].status.is_ok());
+    assert_eq!(partitions[0].batches.len(), 1);
+    assert_eq!(partitions[1].partition_id, 1);
+    assert!(
+        matches!(partitions[1].status, Err(LinkError::NotRead)),
+        "{:?}",
+        partitions[1].status
+    );
+    assert!(partitions[1].batches.is_empty());
+    link.partition_route(&partition(1)).await.unwrap();
+    assert_eq!(
+        peer.with_code(GET_PARTITION_ROUTE_CODE).len(),
+        2,
+        "a partition that was not read keeps its route"
+    );
+}
+
+#[compio::test]
 async fn given_a_peer_that_stays_behind_the_session_when_binding_should_start_a_new_session() {
     let closed = Cell::new(false);
     let peer = FakePeer::start(move |request| match request.code {

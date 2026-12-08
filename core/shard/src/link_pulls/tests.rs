@@ -351,6 +351,78 @@ fn given_an_origin_that_lost_its_tail_when_read_should_pull_nothing_until_it_pas
 }
 
 #[test]
+fn given_a_wait_that_brought_nothing_at_the_shadows_end_when_handled_should_probe_its_last_offset()
+{
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 100, failed(LinkError::NotRead));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips, []);
+    assert_eq!(step.next, NextRead::Probe);
+}
+
+#[test]
+fn given_a_read_that_another_partition_ended_when_handled_should_read_again_without_a_probe() {
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(100);
+
+    let step = follow.on_not_read(100, from, false);
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_an_empty_shadow_when_a_wait_brought_nothing_should_read_again_without_a_probe() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(100, 99, &reply(vec![batch(99, 1)], 99, 100));
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.origin_end(), Some(100));
+}
+
+#[test]
+fn given_a_probe_the_origin_reads_nothing_of_when_handled_should_report_the_lost_tail() {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(100, 99, &failed(LinkError::NotRead));
+
+    assert_eq!(next, NextRead::AfterPause);
+    assert_eq!(follow.state(), PullState::OriginLostTail);
+
+    let step = read(&mut follow, 100, failed(LinkError::NotRead));
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(
+        follow.state(),
+        PullState::OriginLostTail,
+        "a quiet read does not clear the lost tail"
+    );
+}
+
+#[test]
+fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on() {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(102, 99, &failed(LinkError::NotRead));
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
 fn given_a_fenced_partition_when_read_should_stop_for_good() {
     let mut follow = PartitionFollow::new();
 

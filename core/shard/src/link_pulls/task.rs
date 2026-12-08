@@ -145,6 +145,8 @@ struct Pulled {
     pending: Vec<Handover>,
     /// When to read after the pump proposed `pending`.
     then: NextRead,
+    /// The next read is a probe of the last offset the shadow holds.
+    probe: bool,
     commits: usize,
     pacer: PositionPacer,
     last_origin_timestamp: Option<u64>,
@@ -162,6 +164,12 @@ enum Event {
         link: VerifiedLink,
         targets: Vec<(u32, u64)>,
         result: Result<Vec<FetchedPartition>, LinkError>,
+    },
+    /// `None` when the link could not read.
+    Probed {
+        partition_id: u32,
+        offset: u64,
+        read: Option<(VerifiedLink, Result<Vec<FetchedPartition>, LinkError>)>,
     },
     HandedOver {
         partition_id: u32,
@@ -270,6 +278,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 targets,
                 result,
             } => self.on_read(&link, targets, result),
+            Event::Probed {
+                partition_id,
+                offset,
+                read,
+            } => self.on_probed(partition_id, offset, read),
             Event::HandedOver {
                 partition_id,
                 outcome,
@@ -336,6 +349,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                     phase: Phase::Idle,
                     pending: Vec::new(),
                     then: NextRead::Now,
+                    probe: false,
                     commits: 0,
                     pacer: PositionPacer::default(),
                     last_origin_timestamp: None,
@@ -350,6 +364,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             return;
         }
         let mut targets = Vec::new();
+        let mut probes = Vec::new();
         let mut gone = Vec::new();
         for (&partition_id, pulled) in &mut self.partitions {
             if pulled.phase != Phase::Idle {
@@ -361,13 +376,21 @@ impl<L: LinkedLogs> TopicPull<L> {
             {
                 LinkedLogView::Leading { next, .. } => {
                     pulled.phase = Phase::Reading;
-                    targets.push((partition_id, pulled.follow.fetch_from(next)));
+                    match next.checked_sub(1) {
+                        Some(last) if std::mem::take(&mut pulled.probe) => {
+                            probes.push((partition_id, last));
+                        }
+                        _ => targets.push((partition_id, pulled.follow.fetch_from(next))),
+                    }
                 }
                 LinkedLogView::Gone | LinkedLogView::NotLeading => gone.push(partition_id),
             }
         }
         for partition_id in gone {
             self.stop(partition_id);
+        }
+        for (partition_id, offset) in probes {
+            self.probe(partition_id, offset);
         }
         if targets.is_empty() {
             return;
@@ -523,6 +546,8 @@ impl<L: LinkedLogs> TopicPull<L> {
             );
             return self.fail_reads(targets.into_iter());
         }
+        // A partition that brought messages ended the wait of the others.
+        let waited = !fetched.iter().any(|partition| partition.status.is_ok());
         let mut answered: BTreeMap<u32, FetchedPartition> = fetched
             .into_iter()
             .map(|partition| (partition.partition_id, partition))
@@ -531,11 +556,17 @@ impl<L: LinkedLogs> TopicPull<L> {
             let fetched = answered
                 .remove(&partition_id)
                 .unwrap_or_else(|| unanswered(partition_id));
-            self.on_fetched(partition_id, requested, fetched);
+            self.on_fetched(partition_id, requested, fetched, waited);
         }
     }
 
-    fn on_fetched(&mut self, partition_id: u32, requested: u64, fetched: FetchedPartition) {
+    fn on_fetched(
+        &mut self,
+        partition_id: u32,
+        requested: u64,
+        fetched: FetchedPartition,
+        waited: bool,
+    ) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
@@ -548,7 +579,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         else {
             return self.stop(partition_id);
         };
-        let step = pulled.follow.on_fetched(next, requested, fetched);
+        let step = if matches!(fetched.status, Err(LinkError::NotRead)) {
+            pulled.follow.on_not_read(next, requested, waited)
+        } else {
+            pulled.follow.on_fetched(next, requested, fetched)
+        };
         self.note_step(partition_id, &step);
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
@@ -738,6 +773,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 .follow
                 .backoff(self.settings.min_backoff, self.settings.max_backoff),
             NextRead::AfterPause => self.settings.lost_tail_pause,
+            NextRead::Probe => {
+                pulled.phase = Phase::Idle;
+                pulled.probe = true;
+                return;
+            }
             NextRead::Never => {
                 if pulled.follow.state() == PullState::Fenced {
                     self.on_fenced(partition_id);
@@ -750,6 +790,68 @@ impl<L: LinkedLogs> TopicPull<L> {
         };
         pulled.phase = Phase::Waiting { room: false };
         self.push_wake(partition_id, wait);
+    }
+
+    /// Read `offset` of a partition alone and without a wait.
+    fn probe(&self, partition_id: u32, offset: u64) {
+        let mut request = self.read_request(&[(partition_id, offset)]);
+        request.wait = Duration::ZERO;
+        request.count = 1;
+        let links = self.logs.peer_links();
+        let origin = self.key.origin.clone();
+        let cluster_uid = self.cluster_uid;
+        self.events.push(Box::pin(async move {
+            let read = match links.verified(&origin).await {
+                Ok(link) if link.cluster_uid() == cluster_uid => {
+                    let result = link.link().fetch(&request).await;
+                    Some((link, result))
+                }
+                Ok(_) | Err(_) => None,
+            };
+            Event::Probed {
+                partition_id,
+                offset,
+                read,
+            }
+        }));
+    }
+
+    fn on_probed(
+        &mut self,
+        partition_id: u32,
+        offset: u64,
+        read: Option<(VerifiedLink, Result<Vec<FetchedPartition>, LinkError>)>,
+    ) {
+        let Some(pulled) = self.partitions.get(&partition_id) else {
+            return;
+        };
+        if pulled.phase != Phase::Reading {
+            return;
+        }
+        let fetched = match read {
+            Some((link, Ok(fetched))) if link.is_current() => fetched
+                .into_iter()
+                .find(|partition| partition.partition_id == partition_id)
+                .unwrap_or_else(|| unanswered(partition_id)),
+            Some((_, Err(error))) => {
+                self.logs
+                    .peer_links()
+                    .note_failure(&self.key.origin, &error);
+                return self.fail_reads(std::iter::once((partition_id, offset)));
+            }
+            Some(_) | None => return self.fail_reads(std::iter::once((partition_id, offset))),
+        };
+        let LinkedLogView::Leading { next, .. } = self
+            .logs
+            .linked_log(pulled.member.namespace, pulled.member.created_revision)
+        else {
+            return self.stop(partition_id);
+        };
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        let next_read = pulled.follow.on_probed(next, offset, &fetched);
+        self.after(partition_id, next_read);
     }
 
     fn on_fenced(&mut self, partition_id: u32) {

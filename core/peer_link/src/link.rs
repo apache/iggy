@@ -334,7 +334,9 @@ impl PeerLink {
     /// its own targets. The call does not retry: a partition that was not
     /// read carries its error, and the link has already dropped the route of
     /// a primary that moved or did not answer, so the next fetch asks for it
-    /// again.
+    /// again. A partition that the reply carries nothing of has
+    /// [`LinkError::NotRead`], as the peer answers a wait that ended with no
+    /// message for it.
     ///
     /// # Errors
     /// Returns an error when the request names no partition or no node of
@@ -762,11 +764,7 @@ impl PeerLink {
                     self.note_partition_error(key, group.replica, &error);
                     FetchedPartition::failed(key.partition_id, error)
                 }
-                // The reply left before this partition could serve.
-                None => FetchedPartition::failed(
-                    key.partition_id,
-                    LinkError::Transient(IggyError::TransientNotAccepted),
-                ),
+                None => FetchedPartition::failed(key.partition_id, LinkError::NotRead),
             };
             partitions[*index] = Some(partition);
         }

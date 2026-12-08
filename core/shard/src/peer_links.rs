@@ -759,6 +759,7 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
         | LinkError::NotPrimary => Some(LinkState::Unreachable),
         LinkError::Permission(_) => Some(LinkState::Refused),
         LinkError::Fenced
+        | LinkError::NotRead
         | LinkError::Rejected(_)
         | LinkError::Protocol(_)
         | LinkError::InvalidRequest(_)

@@ -87,6 +87,10 @@ pub enum NextRead {
     AfterBackoff,
     /// After the pause of a partition that waits for the origin's log.
     AfterPause,
+    /// At once, a read of the last offset the shadow holds, alone in its
+    /// request and without a wait. The origin answers it only while its log
+    /// still holds that offset.
+    Probe,
     /// Never: the partition is fenced.
     Never,
 }
@@ -232,6 +236,9 @@ impl PartitionFollow {
         fetched: FetchedPartition,
     ) -> Step {
         if let Err(error) = &fetched.status {
+            if matches!(error, LinkError::NotRead) {
+                return self.on_not_read(shadow_next, requested, true);
+            }
             return self.on_failed(error);
         }
         if self.fetch_from(shadow_next) != requested {
@@ -246,9 +253,7 @@ impl PartitionFollow {
         let held_before = self.assembler.held().is_some();
         if fetched.batches.is_empty() && fetched.next_offset <= requested {
             if origin_end < requested {
-                self.assembler.reset();
-                self.state = Some(PullState::OriginLostTail);
-                return Step::without_batches(NextRead::AfterPause);
+                return Step::without_batches(self.lost_tail());
             }
             self.state = Some(PullState::Pulling);
             if fetched.reached_end() && held_before {
@@ -258,6 +263,59 @@ impl PartitionFollow {
         }
         self.state = Some(PullState::Pulling);
         self.hand_over(shadow_next, requested, fetched)
+    }
+
+    /// The read from `requested` brought nothing of the partition. `waited`
+    /// says that the read waited out its wait, rather than returning with
+    /// the messages of another partition before it read this one.
+    pub fn on_not_read(&mut self, shadow_next: u64, requested: u64, waited: bool) -> Step {
+        if self.fetch_from(shadow_next) != requested {
+            self.assembler.reset();
+            return Step::without_batches(NextRead::Now);
+        }
+        self.failures = 0;
+        let at_log_end = requested == shadow_next && self.assembler.held().is_none();
+        if waited && at_log_end && shadow_next > 0 {
+            // The origin answers a read past its end as it answers a read at
+            // its end, with nothing, so a lost tail looks like a quiet
+            // partition until the shadow's last offset is read.
+            return Step::without_batches(NextRead::Probe);
+        }
+        if self.state != Some(PullState::OriginLostTail) {
+            self.state = Some(PullState::Pulling);
+        }
+        Step::without_batches(NextRead::Now)
+    }
+
+    /// What the probe of `probed`, the last offset of a shadow whose next
+    /// offset is now `shadow_next`, found.
+    pub fn on_probed(
+        &mut self,
+        shadow_next: u64,
+        probed: u64,
+        fetched: &FetchedPartition,
+    ) -> NextRead {
+        if probed.checked_add(1) != Some(shadow_next) {
+            // The shadow moved since the probe started.
+            return NextRead::Now;
+        }
+        match &fetched.status {
+            Ok(()) => {
+                self.failures = 0;
+                let origin_end = fetched.current_offset.saturating_add(1);
+                self.origin_end = Some(origin_end);
+                if fetched.batches.is_empty() && origin_end < shadow_next {
+                    return self.lost_tail();
+                }
+                self.state = Some(PullState::Pulling);
+                NextRead::Now
+            }
+            Err(LinkError::NotRead) => {
+                self.failures = 0;
+                self.lost_tail()
+            }
+            Err(error) => self.on_failed(error).next,
+        }
     }
 
     /// The whole fetch failed before any partition was read.
@@ -315,6 +373,12 @@ impl PartitionFollow {
             return Step::without_batches(NextRead::Never);
         }
         Step::without_batches(self.on_link_failed())
+    }
+
+    fn lost_tail(&mut self) -> NextRead {
+        self.assembler.reset();
+        self.state = Some(PullState::OriginLostTail);
+        NextRead::AfterPause
     }
 
     const fn resume_at(&mut self, shadow_next: u64) -> u64 {

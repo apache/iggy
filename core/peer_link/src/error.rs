@@ -50,6 +50,11 @@ pub enum LinkError {
     /// created again, so its offsets start over.
     #[error("the partition history is not the one the request named")]
     Fenced,
+    /// The reply of a fetch carried no section for the partition: the peer
+    /// found no message at its start within the wait, or the messages of
+    /// another partition ended the wait first. Nothing failed.
+    #[error("the peer read nothing of the partition")]
+    NotRead,
     /// The peer refused the credentials, or the user may not do this.
     #[error("the peer refused the credentials or the permission: {0}")]
     Permission(IggyError),
@@ -78,6 +83,7 @@ impl LinkError {
                 | Self::ConnectionLost
                 | Self::Timeout
                 | Self::Unreachable
+                | Self::NotRead
         )
     }
 
