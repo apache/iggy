@@ -106,6 +106,12 @@ pub use fresh_sweep::{
     FreshListRequest, FreshListScope, FreshListedScope, FreshListing, FreshObjectSweeper,
     FreshObjectsInUse, FreshScanFailed, FreshSettled, FreshSweep, ProofFloors, list_fresh_objects,
 };
+mod link_recovery;
+pub use link_recovery::{
+    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_BYTES_MAX, LinkRecoveryPlan,
+    LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, walk_store,
+    walk_stored_segments,
+};
 mod origin_recovery;
 mod placed_read;
 mod proven_batch;

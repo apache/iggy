@@ -46,8 +46,8 @@ use iggy_common::PollingStrategy;
 use iggy_object_store::{MemoryStore, ObjectStore, SegmentKey, SegmentMetadata, SegmentObject};
 use std::collections::BTreeMap;
 
-const REMOTE: SegmentLocation = SegmentLocation::Remote;
-const LOCAL: SegmentLocation = SegmentLocation::Local;
+pub(super) const REMOTE: SegmentLocation = SegmentLocation::Remote;
+pub(super) const LOCAL: SegmentLocation = SegmentLocation::Local;
 
 /// The first op number of the floor advances a test commits, above every
 /// op of the linked batches.
@@ -594,7 +594,7 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
 
 /// A tiered linked log of `100(2) 102(3) | 200(2) | 300(1) | 400(2)` whose
 /// first `remote` segments the store holds and the disk no longer does.
-async fn tiered_origin(
+pub(super) async fn tiered_origin(
     root: &Path,
     store: &Rc<MemoryStore>,
     remote: usize,
@@ -653,14 +653,16 @@ async fn assert_transferred_polls<B: MessageBus>(
     }
 }
 
-fn bounds_and_flags<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<(u64, u64, bool)> {
+pub(super) fn bounds_and_flags<B: MessageBus>(
+    partition: &IggyPartition<B>,
+) -> Vec<(u64, u64, bool)> {
     shape(partition)
         .into_iter()
         .map(|(start, end, _, after_gap)| (start, end, after_gap))
         .collect()
 }
 
-fn locations<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<SegmentLocation> {
+pub(super) fn locations<B: MessageBus>(partition: &IggyPartition<B>) -> Vec<SegmentLocation> {
     shape(partition)
         .into_iter()
         .map(|(_, _, location, _)| location)

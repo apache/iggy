@@ -230,8 +230,8 @@ use metadata::stm::lifecycle::{
 };
 use metadata::stm::stream::{Partition, PartitionChangeKind, StatsRegistry};
 use partitions::{
-    IggyPartition, IggyPartitions, RecoveryPlan, Segment, StoreView, StoreViewOutcome,
-    StoreViewRequest, StreamKeyIdentity, delete_partitions_from_disk, object_prefix,
+    IggyPartition, IggyPartitions, Segment, StoreView, StoreViewOutcome, StoreViewRequest,
+    StoredRecoveryPlan, StreamKeyIdentity, delete_partitions_from_disk, object_prefix,
     read_created_revision,
 };
 use server_common::Message;
@@ -2026,10 +2026,16 @@ async fn reconcile_target(
         Ok(Some(mut partition)) => {
             partition.set_encryptor(encryptor);
             partition.start_at_create_op(partition_metadata.created_op);
-            if let Some(plan) = &plan
-                && let Err(error) =
+            let installed = match &plan {
+                None => Ok(()),
+                Some(StoredRecoveryPlan::Placed(plan)) => {
                     Box::pin(partition.install_recovery_plan(partitions.config(), plan)).await
-            {
+                }
+                Some(StoredRecoveryPlan::Linked(plan)) => {
+                    Box::pin(partition.install_link_recovery_plan(partitions.config(), plan)).await
+                }
+            };
+            if let Err(error) = installed {
                 error!(
                     shard = shard_id,
                     stream_id = ns.stream_id(),
@@ -2314,7 +2320,7 @@ async fn recovery_plan_of(
     ns: IggyNamespace,
     created_revision: u64,
     retired_cluster_uid: u128,
-) -> Result<Option<RecoveryPlan>, String> {
+) -> Result<Option<StoredRecoveryPlan>, String> {
     let Some(objects) = ctx.shard.topic_objects() else {
         return Err("the node does not pass its store identity check yet".to_owned());
     };
