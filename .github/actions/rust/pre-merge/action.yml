@@ -98,7 +98,7 @@ runs:
         curl -fsSL --retry 5 --retry-all-errors -o "$cargo_sort_archive" \
           "https://github.com/DevinR528/cargo-sort/releases/download/v${CARGO_SORT_VERSION}/cargo-sort-x86_64-unknown-linux-gnu.tar.gz"
         echo "${CARGO_SORT_SHA256}  ${cargo_sort_archive}" | sha256sum -c -
-        tar -xzf "$cargo_sort_archive" -C "$HOME/.cargo/bin" cargo-sort
+        tar -xzf "$cargo_sort_archive" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-sort
         cargo sort --version
 
     - name: Install cargo-machete
