@@ -24,11 +24,21 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
+
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::error::{KafkaProtocolError, Result};
-use crate::protocol::api::BrokerAdvertise;
+use crate::protocol::api::{BrokerAdvertise, Brokers};
+
+/// The variable that advertises other broker endpoints to the clients of named networks.
+pub const BROKERS_BY_CLIENT_CIDR: &str = "IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR";
+
+/// The most client networks [`BROKERS_BY_CLIENT_CIDR`] may name, as many as the server allows
+/// advertised address selectors per node.
+pub const MAX_CLIENT_NETWORKS: usize = 16;
 
 /// Kafka's four listener security protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,29 +262,29 @@ impl BrokerEntry {
 pub fn parse_brokers(raw: &str) -> Result<Vec<BrokerEntry>> {
     raw.split(',')
         .map(str::trim)
-        .map(|entry| parse_broker(raw, entry))
+        .map(|entry| parse_broker("IGGY_KAFKA_BROKERS", raw, entry))
         .collect()
 }
 
-fn parse_broker(raw: &str, entry: &str) -> Result<BrokerEntry> {
+/// Parses one `id@host:port` or `id@PROTOCOL://host:port` entry of the variable `var`, whose whole
+/// value is `raw`.
+fn parse_broker(var: &str, raw: &str, entry: &str) -> Result<BrokerEntry> {
     if entry.is_empty() {
-        return Err(invalid(format!(
-            "IGGY_KAFKA_BROKERS has an empty entry in '{raw}'"
-        )));
+        return Err(invalid(format!("{var} has an empty entry in '{raw}'")));
     }
     let malformed = || {
         invalid(format!(
-            "IGGY_KAFKA_BROKERS entry '{entry}' must be id@host:port or id@PROTOCOL://host:port"
+            "{var} entry '{entry}' must be id@host:port or id@PROTOCOL://host:port"
         ))
     };
     let (node_id, address) = entry.split_once('@').ok_or_else(malformed)?;
     let node_id: u16 = node_id.parse().map_err(|error| {
         invalid(format!(
-            "IGGY_KAFKA_BROKERS entry '{entry}' has an invalid node id: {error}"
+            "{var} entry '{entry}' has an invalid node id: {error}"
         ))
     })?;
     let (protocol, address) = if address.contains("://") {
-        let (protocol, address) = split_entry("IGGY_KAFKA_BROKERS", address)?;
+        let (protocol, address) = split_entry(var, address)?;
         (Some(protocol), address)
     } else {
         (None, address)
@@ -282,18 +292,15 @@ fn parse_broker(raw: &str, entry: &str) -> Result<BrokerEntry> {
     let (host, port) = split_host_port(address).ok_or_else(malformed)?;
     let port: u16 = port.parse().map_err(|error| {
         invalid(format!(
-            "IGGY_KAFKA_BROKERS entry '{entry}' has an invalid port: {error}"
+            "{var} entry '{entry}' has an invalid port: {error}"
         ))
     })?;
     if port == 0 {
-        return Err(invalid(format!(
-            "IGGY_KAFKA_BROKERS entry '{entry}' advertises port 0"
-        )));
+        return Err(invalid(format!("{var} entry '{entry}' advertises port 0")));
     }
     if host.len() > i16::MAX as usize {
         return Err(invalid(format!(
-            "IGGY_KAFKA_BROKERS entry for node {node_id} has a host over Kafka's string limit \
-             (32767 bytes)"
+            "{var} entry for node {node_id} has a host over Kafka's string limit (32767 bytes)"
         )));
     }
     Ok(BrokerEntry {
@@ -389,6 +396,232 @@ pub fn peers_of(
     peers
 }
 
+/// One entry of [`BROKERS_BY_CLIENT_CIDR`]: the address a gateway is advertised at to the clients
+/// of one network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNetworkBroker {
+    /// The client network, truncated to its network address, an IPv4-mapped network in its IPv4
+    /// form.
+    network: IpNet,
+    broker: BrokerEntry,
+}
+
+/// The endpoints one listener advertises to the clients of one network: this gateway's own, and
+/// the other gateways as Metadata lists them.
+#[derive(Debug, Clone)]
+pub struct NetworkEndpoints {
+    pub network: IpNet,
+    pub broker: BrokerAdvertise,
+    pub brokers: Arc<Brokers>,
+}
+
+/// Parses [`BROKERS_BY_CLIENT_CIDR`]: `cidr@id@host:port` or `cidr@id@PROTOCOL://host:port`,
+/// comma separated. The part after the network is one `IGGY_KAFKA_BROKERS` entry.
+///
+/// # Errors
+///
+/// Returns `InvalidConfig` naming the variable for an empty entry, an invalid network, a malformed
+/// broker entry, or a broker advertised at the unspecified address.
+pub fn parse_brokers_by_client_cidr(raw: &str) -> Result<Vec<ClientNetworkBroker>> {
+    raw.split(',')
+        .map(str::trim)
+        .map(|entry| parse_client_network_broker(raw, entry))
+        .collect()
+}
+
+fn parse_client_network_broker(raw: &str, entry: &str) -> Result<ClientNetworkBroker> {
+    if entry.is_empty() {
+        return Err(invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} has an empty entry in '{raw}'"
+        )));
+    }
+    let (network, broker) = entry.split_once('@').ok_or_else(|| {
+        invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} entry '{entry}' must be cidr@id@host:port or \
+             cidr@id@PROTOCOL://host:port"
+        ))
+    })?;
+    let network: IpNet = network.parse().map_err(|error| {
+        invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} entry '{entry}' has an invalid client network: {error}"
+        ))
+    })?;
+    let broker = parse_broker(BROKERS_BY_CLIENT_CIDR, raw, broker)?;
+    if broker.host.contains('@') {
+        return Err(invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} entry '{entry}' has an extra @"
+        )));
+    }
+    if broker
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_unspecified())
+    {
+        return Err(invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} entry '{entry}' advertises the unspecified address, which no \
+             client can connect to"
+        )));
+    }
+    Ok(ClientNetworkBroker {
+        network: canonical_network(network.trunc()),
+        broker,
+    })
+}
+
+/// Checks `entries` against the listeners and the gateways of this gateway, whose node id is
+/// `node_id`. The gateways are those of `brokers`, or this one alone when `brokers` is empty.
+///
+/// Each network a listener has entries for needs exactly one entry per gateway, since a client
+/// of that network is pointed only at the addresses its set names.
+///
+/// # Errors
+///
+/// Returns `InvalidConfig` naming the variable when more than [`MAX_CLIENT_NETWORKS`] networks
+/// are named, an entry names a protocol no listener binds, an entry without a protocol meets
+/// several listeners, a set misses a gateway, repeats one or names an unknown one, or two
+/// gateways of one set share an address.
+pub fn check_brokers_by_client_cidr(
+    entries: &[ClientNetworkBroker],
+    brokers: &[BrokerEntry],
+    listeners: &[ListenerConfig],
+    node_id: u16,
+) -> Result<()> {
+    let networks: BTreeSet<IpNet> = entries.iter().map(|entry| entry.network).collect();
+    if networks.len() > MAX_CLIENT_NETWORKS {
+        return Err(invalid(format!(
+            "{BROKERS_BY_CLIENT_CIDR} names {} client networks, more than the {MAX_CLIENT_NETWORKS} \
+             allowed",
+            networks.len()
+        )));
+    }
+    for ClientNetworkBroker { network, broker } in entries {
+        match broker.protocol {
+            None if listeners.len() > 1 => {
+                return Err(invalid(format!(
+                    "{BROKERS_BY_CLIENT_CIDR} entry for node {} in {network} names no protocol, \
+                     but this gateway has {} listeners. Write it as cidr@id@PROTOCOL://host:port",
+                    broker.node_id,
+                    listeners.len()
+                )));
+            }
+            Some(protocol)
+                if !listeners
+                    .iter()
+                    .any(|listener| listener.protocol == protocol) =>
+            {
+                return Err(invalid(format!(
+                    "{BROKERS_BY_CLIENT_CIDR} names {protocol} for node {} in {network}, which no \
+                     listener here binds",
+                    broker.node_id
+                )));
+            }
+            _ => {}
+        }
+    }
+    let node_ids: BTreeSet<u16> = if brokers.is_empty() {
+        BTreeSet::from([node_id])
+    } else {
+        brokers.iter().map(|entry| entry.node_id).collect()
+    };
+    for network in &networks {
+        for listener in listeners {
+            let set: Vec<&BrokerEntry> = entries
+                .iter()
+                .filter(|entry| entry.network == *network && entry.broker.serves(listener.protocol))
+                .map(|entry| &entry.broker)
+                .collect();
+            if set.is_empty() {
+                continue;
+            }
+            if let Some(unknown) = set.iter().find(|entry| !node_ids.contains(&entry.node_id)) {
+                return Err(invalid(format!(
+                    "{BROKERS_BY_CLIENT_CIDR} names node {} in {network}, which is not one of the \
+                     gateways (IGGY_KAFKA_BROKERS, or IGGY_KAFKA_NODE_ID for a gateway alone)",
+                    unknown.node_id
+                )));
+            }
+            for node in &node_ids {
+                let count = set.iter().filter(|entry| entry.node_id == *node).count();
+                if count != 1 {
+                    return Err(invalid(format!(
+                        "{BROKERS_BY_CLIENT_CIDR} has {count} {} entries for node {node} in \
+                         {network}. Each network lists every gateway once, so its clients are \
+                         never pointed at an address they cannot reach",
+                        listener.protocol
+                    )));
+                }
+            }
+            let mut endpoints = BTreeSet::new();
+            if let Some(shared) = set.iter().find(|entry| {
+                let host = entry.host.parse::<IpAddr>().map_or_else(
+                    |_| entry.host.to_ascii_lowercase(),
+                    |ip| ip.to_canonical().to_string(),
+                );
+                !endpoints.insert((host, entry.port))
+            }) {
+                return Err(invalid(format!(
+                    "{BROKERS_BY_CLIENT_CIDR} advertises {}:{} for two gateways in {network}",
+                    shared.host, shared.port
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The endpoints the `protocol` listener advertises to each network of `entries`, for the gateway
+/// whose node id is `node_id`. Expects `entries` to pass [`check_brokers_by_client_cidr`].
+#[must_use]
+pub fn endpoints_by_network(
+    entries: &[ClientNetworkBroker],
+    protocol: SecurityProtocol,
+    node_id: u16,
+) -> Vec<NetworkEndpoints> {
+    let networks: BTreeSet<IpNet> = entries
+        .iter()
+        .filter(|entry| entry.broker.serves(protocol))
+        .map(|entry| entry.network)
+        .collect();
+    networks
+        .into_iter()
+        .filter_map(|network| {
+            let set: Vec<BrokerEntry> = entries
+                .iter()
+                .filter(|entry| entry.network == network)
+                .map(|entry| entry.broker.clone())
+                .collect();
+            let own = set
+                .iter()
+                .find(|entry| entry.node_id == node_id && entry.serves(protocol))?;
+            Some(NetworkEndpoints {
+                network,
+                broker: BrokerAdvertise {
+                    host: own.host.clone(),
+                    port: i32::from(own.port),
+                },
+                brokers: Arc::new(Brokers {
+                    node_id: i32::from(node_id),
+                    peers: peers_of(&set, protocol, node_id),
+                }),
+            })
+        })
+        .collect()
+}
+
+/// The endpoints for a client at `client`: those of the longest network that holds it, or `None`
+/// when no network does. An IPv4 client of a dual-stack listener matches IPv4 networks.
+#[must_use]
+pub fn select_endpoints(
+    networks: &[NetworkEndpoints],
+    client: IpAddr,
+) -> Option<&NetworkEndpoints> {
+    let client = client.to_canonical();
+    networks
+        .iter()
+        .filter(|endpoints| endpoints.network.contains(&client))
+        .max_by_key(|endpoints| endpoints.network.prefix_len())
+}
+
 impl BrokerAdvertise {
     /// Resolves the broker endpoint one listener advertises in Metadata and `FindCoordinator`.
     ///
@@ -434,6 +667,19 @@ impl BrokerAdvertise {
 
         Ok(Self { host, port })
     }
+}
+
+/// An IPv4-mapped IPv6 network (`::ffff:10.0.0.0/104`) in its IPv4 form (`10.0.0.0/8`), since
+/// a client address is matched in its canonical form. Shorter prefixes stay IPv6.
+const fn canonical_network(network: IpNet) -> IpNet {
+    if let IpNet::V6(v6_network) = network
+        && v6_network.prefix_len() >= 96
+        && let IpAddr::V4(v4_address) = v6_network.addr().to_canonical()
+        && let Ok(v4_network) = Ipv4Net::new(v4_address, v6_network.prefix_len() - 96)
+    {
+        return IpNet::V4(v4_network);
+    }
+    network
 }
 
 /// Splits `PROTOCOL://rest` into the protocol and the rest.
@@ -703,6 +949,245 @@ mod tests {
             let brokers = parse_brokers(raw).expect("valid brokers");
             assert!(check_brokers(&brokers, &listeners, 1).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn given_both_entry_forms_when_parsing_brokers_by_client_cidr_should_keep_the_canonical_network_and_broker()
+     {
+        let entries = parse_brokers_by_client_cidr(
+            "10.1.2.3/8@1@gw-1:9092, 2001:db8::/32@2@SASL_SSL://[fd00::2]:9094,\
+             ::ffff:192.0.2.0/120@1@gw-1:9092",
+        )
+        .expect("valid entries");
+        assert_eq!(
+            entries,
+            vec![
+                ClientNetworkBroker {
+                    network: "10.0.0.0/8".parse().expect("network"),
+                    broker: BrokerEntry {
+                        node_id: 1,
+                        protocol: None,
+                        host: "gw-1".to_string(),
+                        port: 9092,
+                    },
+                },
+                ClientNetworkBroker {
+                    network: "2001:db8::/32".parse().expect("network"),
+                    broker: BrokerEntry {
+                        node_id: 2,
+                        protocol: Some(SecurityProtocol::SaslSsl),
+                        host: "fd00::2".to_string(),
+                        port: 9094,
+                    },
+                },
+                ClientNetworkBroker {
+                    network: "192.0.2.0/24".parse().expect("network"),
+                    broker: BrokerEntry {
+                        node_id: 1,
+                        protocol: None,
+                        host: "gw-1".to_string(),
+                        port: 9092,
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn given_malformed_brokers_by_client_cidr_when_parsing_should_name_the_variable() {
+        let long_host = format!("10.0.0.0/8@1@{}:9092", "a".repeat(i16::MAX as usize + 1));
+        for raw in [
+            &long_host,
+            "",
+            "10.0.0.0/8",
+            "10.0.0.0/8@1@2@gw:9092",
+            "10.0.0.0/8@1@[::ffff:0.0.0.0]:9092",
+            "10.0.0.0/33@1@gw-1:9092",
+            "gw@1@gw-1:9092",
+            "10.0.0.0/8@x@gw-1:9092",
+            "10.0.0.0/8@1@gw-1",
+            "10.0.0.0/8@1@gw-1:0",
+            "10.0.0.0/8@1@TLS://gw-1:9092",
+            "10.0.0.0/8@1@0.0.0.0:9092",
+            "10.0.0.0/8@1@[::]:9092",
+            "10.0.0.0/8@1@gw-1:9092,",
+        ] {
+            let error = parse_brokers_by_client_cidr(raw)
+                .expect_err(raw)
+                .to_string();
+            assert!(error.contains(BROKERS_BY_CLIENT_CIDR), "'{raw}': {error}");
+        }
+    }
+
+    #[test]
+    fn given_one_listener_when_checking_brokers_by_client_cidr_should_need_every_gateway_once_per_network()
+     {
+        let listeners = [ListenerConfig::new(
+            SecurityProtocol::SaslSsl,
+            "0.0.0.0:9092",
+        )];
+        let brokers = parse_brokers("1@gw-1:9092,2@gw-2:9092").expect("valid brokers");
+        let check = |raw: &str| {
+            let entries = parse_brokers_by_client_cidr(raw).expect("valid entries");
+            check_brokers_by_client_cidr(&entries, &brokers, &listeners, 1)
+        };
+
+        assert!(check("10.0.0.0/8@1@10.0.0.1:9092,10.0.0.0/8@2@10.0.0.2:9092").is_ok());
+        for (raw, named) in [
+            (
+                "10.0.0.0/8@1@[2001:db8::1]:9092,10.0.0.0/8@2@[2001:db8:0:0::1]:9092",
+                "two gateways",
+            ),
+            (
+                "10.0.0.0/8@1@10.0.0.1:9092,::ffff:10.1.0.0/104@1@10.0.0.2:9092",
+                "2 SASL_SSL entries for node 1",
+            ),
+            ("10.0.0.0/8@1@10.0.0.1:9092", "node 2"),
+            ("10.0.0.0/8@2@10.0.0.2:9092", "node 1"),
+            (
+                "10.0.0.0/8@1@10.0.0.1:9092,10.0.0.0/8@2@10.0.0.2:9092,10.0.0.0/8@3@10.0.0.3:9092",
+                "node 3",
+            ),
+            (
+                "10.0.0.0/8@1@10.0.0.1:9092,10.0.0.0/8@2@10.0.0.2:9092,10.1.0.0/16@1@10.0.0.1:9092,\
+                 10.1.0.0/16@1@10.0.0.9:9092,10.1.0.0/16@2@10.0.0.2:9092",
+                "node 1",
+            ),
+            (
+                "10.0.0.0/8@1@10.0.0.1:9092,10.0.0.0/8@2@10.0.0.1:9092",
+                "10.0.0.1:9092",
+            ),
+        ] {
+            let error = check(raw).expect_err(raw).to_string();
+            assert!(error.contains(BROKERS_BY_CLIENT_CIDR), "'{raw}': {error}");
+            assert!(error.contains(named), "'{raw}' must name {named}: {error}");
+        }
+    }
+
+    #[test]
+    fn given_a_gateway_alone_when_checking_brokers_by_client_cidr_should_need_only_its_own_node() {
+        let listeners = [ListenerConfig::new(
+            SecurityProtocol::Plaintext,
+            "0.0.0.0:9092",
+        )];
+        let own = parse_brokers_by_client_cidr("10.0.0.0/8@1@10.0.0.1:9092").expect("valid");
+        let other = parse_brokers_by_client_cidr("10.0.0.0/8@2@10.0.0.2:9092").expect("valid");
+
+        assert!(check_brokers_by_client_cidr(&own, &[], &listeners, 1).is_ok());
+        assert!(check_brokers_by_client_cidr(&other, &[], &listeners, 1).is_err());
+    }
+
+    #[test]
+    fn given_more_networks_than_allowed_when_checking_brokers_by_client_cidr_should_refuse() {
+        let listeners = [ListenerConfig::new(
+            SecurityProtocol::Plaintext,
+            "0.0.0.0:9092",
+        )];
+        let raw = (0..=MAX_CLIENT_NETWORKS)
+            .map(|network| format!("10.{network}.0.0/16@1@10.0.0.1:9092"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let entries = parse_brokers_by_client_cidr(&raw).expect("valid entries");
+
+        let error = check_brokers_by_client_cidr(&entries, &[], &listeners, 1)
+            .expect_err("17 networks")
+            .to_string();
+        assert!(error.contains("17 client networks"), "{error}");
+        assert!(check_brokers_by_client_cidr(&entries[1..], &[], &listeners, 1).is_ok());
+    }
+
+    #[test]
+    fn given_several_listeners_when_checking_brokers_by_client_cidr_should_need_a_bound_protocol_on_each_entry()
+     {
+        let listeners = [
+            ListenerConfig::new(SecurityProtocol::Plaintext, "0.0.0.0:9092"),
+            ListenerConfig::new(SecurityProtocol::SaslSsl, "0.0.0.0:9094"),
+        ];
+        let check = |raw: &str| {
+            let entries = parse_brokers_by_client_cidr(raw).expect("valid entries");
+            check_brokers_by_client_cidr(&entries, &[], &listeners, 1)
+        };
+
+        assert!(
+            check("10.0.0.0/8@1@SASL_SSL://10.0.0.1:9094").is_ok(),
+            "a network may carry a set for one listener only"
+        );
+        for raw in [
+            "10.0.0.0/8@1@10.0.0.1:9094",
+            "10.0.0.0/8@1@SSL://10.0.0.1:9093",
+        ] {
+            assert!(
+                check(raw)
+                    .expect_err(raw)
+                    .to_string()
+                    .contains(BROKERS_BY_CLIENT_CIDR)
+            );
+        }
+
+        let brokers = parse_brokers(
+            "1@PLAINTEXT://a:9092,2@PLAINTEXT://b:9092,1@SASL_SSL://a:9094,2@SASL_SSL://b:9094",
+        )
+        .expect("brokers");
+        let partial = parse_brokers_by_client_cidr(
+            "10.0.0.0/8@1@SASL_SSL://a:9094,10.0.0.0/8@2@PLAINTEXT://b:9092",
+        )
+        .expect("entries");
+        let error = check_brokers_by_client_cidr(&partial, &brokers, &listeners, 1)
+            .expect_err("neither protocol lists both nodes")
+            .to_string();
+        assert!(error.contains("0 PLAINTEXT entries for node 1"), "{error}");
+    }
+
+    #[test]
+    fn given_client_networks_when_resolving_endpoints_should_pick_the_longest_network_that_holds_the_client()
+     {
+        let entries = parse_brokers_by_client_cidr(
+            "10.1.0.0/16@1@narrow-1:9092,10.1.0.0/16@2@narrow-2:9092,\
+             10.0.0.0/8@1@wide-1:9092,10.0.0.0/8@2@wide-2:9092,\
+             2001:db8::/32@1@[2001:db8::1]:9092,2001:db8::/32@2@[2001:db8::2]:9092",
+        )
+        .expect("valid entries");
+        let networks = endpoints_by_network(&entries, SecurityProtocol::Plaintext, 2);
+        let seen = |client: &str| {
+            select_endpoints(&networks, client.parse().expect("client address")).map(|endpoints| {
+                let peers: Vec<(i32, String, i32)> = endpoints
+                    .brokers
+                    .peers
+                    .iter()
+                    .map(|(node, peer)| (*node, peer.host.clone(), peer.port))
+                    .collect();
+                (endpoints.broker.host.clone(), peers)
+            })
+        };
+
+        assert_eq!(
+            seen("10.1.2.3"),
+            Some((
+                "narrow-2".to_string(),
+                vec![(1, "narrow-1".to_string(), 9092)]
+            ))
+        );
+        assert_eq!(
+            seen("::ffff:10.1.2.3"),
+            Some((
+                "narrow-2".to_string(),
+                vec![(1, "narrow-1".to_string(), 9092)]
+            )),
+            "an IPv4 client of a dual-stack listener matches the IPv4 networks"
+        );
+        assert_eq!(
+            seen("10.200.0.1"),
+            Some(("wide-2".to_string(), vec![(1, "wide-1".to_string(), 9092)]))
+        );
+        assert_eq!(
+            seen("2001:db8::7"),
+            Some((
+                "2001:db8::2".to_string(),
+                vec![(1, "2001:db8::1".to_string(), 9092)]
+            ))
+        );
+        assert_eq!(seen("192.0.2.1"), None);
+        assert_eq!(seen("2001:db9::1"), None);
     }
 
     #[test]
