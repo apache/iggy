@@ -504,7 +504,6 @@ async fn write_iovecs(
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
-    use crate::tracing_capture::{LoggedEvent, logged_events_while};
     use crate::transports::batch_test_support::context_with_queued_frames;
     use async_channel::bounded;
     use compio::driver::SharedFd;
@@ -512,9 +511,9 @@ mod tests {
     use server_common::MESSAGE_ALIGN;
     use server_common::Message;
     use server_common::iobuf::Frozen;
+    use server_common::tracing_capture::{LoggedEvent, logged_events_while};
     use std::io::Read;
     use std::time::Duration;
-    use tracing::Level;
 
     #[allow(clippy::cast_possible_truncation)]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
@@ -886,6 +885,9 @@ mod tests {
         let (socket, events) = fire_watchdog(socket).await;
 
         assert!(watchdog_logs(&events).is_empty(), "{events:?}");
+        // The peer sends nothing, so a read side left open fails with
+        // `WouldBlock` here instead of blocking the test forever.
+        socket.set_nonblocking(true).expect("set_nonblocking");
         let read = std::net::TcpStream::from(socket)
             .read(&mut [0; 1])
             .expect("read after SHUT_RD");
@@ -913,7 +915,8 @@ mod tests {
     }
 
     /// Netlink sockets do not support shutdown(2), so the call fails with
-    /// an error other than `ENOTCONN`.
+    /// an error other than `ENOTCONN`. Only Linux has them.
+    #[cfg(target_os = "linux")]
     #[compio::test]
     #[allow(clippy::future_not_send)]
     async fn given_socket_that_refuses_shutdown_when_watchdog_fires_should_log_the_error() {
@@ -928,7 +931,7 @@ mod tests {
 
         let logs = watchdog_logs(&events);
         assert_eq!(logs.len(), 1, "{events:?}");
-        assert_eq!(logs[0].level, Level::DEBUG);
+        assert_eq!(logs[0].level, tracing::Level::DEBUG);
         assert_eq!(logs[0].field("label"), Some("test"));
         assert_eq!(logs[0].field("peer"), Some("test"));
         assert_eq!(

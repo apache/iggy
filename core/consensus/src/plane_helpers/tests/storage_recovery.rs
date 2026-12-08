@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::test_bus::make_start_view;
-use crate::tracing_capture::LoggedEvent;
+use server_common::tracing_capture::LoggedEvent;
 
 /// The view-change quorums of three replicas.
 const THREE_REPLICA_QUORUMS: MergeQuorums = MergeQuorums {

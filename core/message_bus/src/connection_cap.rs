@@ -122,7 +122,7 @@ impl Drop for ConnectionPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracing_capture::{LoggedEvent, logged_events};
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
     use tracing::Level;
 
     const REFUSAL_MESSAGE: &str =

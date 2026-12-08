@@ -26,7 +26,6 @@
 use super::*;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::{NoopBus, advance_and_tick};
-use crate::tracing_capture::{LoggedEvent, logged_events};
 use crate::view_change_quorum::encode_prepare_headers;
 use crate::{HistoryRecovery, LocalPipeline, RecoveryReply};
 use iggy_binary_protocol::{
@@ -34,6 +33,7 @@ use iggy_binary_protocol::{
     RequestStartViewHeader, StartViewChangeHeader, StartViewHeader,
 };
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+use server_common::tracing_capture::{LoggedEvent, logged_events};
 use tracing::Level;
 
 const REPLICA_COUNT: u8 = 3;

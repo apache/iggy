@@ -1069,8 +1069,8 @@ mod tests {
         namespace_component, status_as_str,
     };
     use crate::Status;
-    use crate::tracing_capture::{LoggedEvent, logged_events};
     use iggy_binary_protocol::Operation;
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
     use tracing::Level;
 
     const SIM_TARGET: &str = "iggy.sim";

@@ -145,9 +145,9 @@ fn close_fd(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracing_capture::logged_events;
     use compio::io::AsyncRead;
     use compio::net::{TcpListener, TcpStream};
+    use server_common::tracing_capture::logged_events;
     use std::os::unix::io::IntoRawFd;
     use std::time::Duration;
     use tracing::Level;

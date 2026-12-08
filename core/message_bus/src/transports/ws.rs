@@ -325,7 +325,6 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
-    use crate::tracing_capture::logged_events_while;
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
@@ -334,6 +333,7 @@ mod tests {
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use server_common::Message;
     use server_common::iobuf::Frozen;
+    use server_common::tracing_capture::logged_events_while;
     use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
 

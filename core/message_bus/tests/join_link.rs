@@ -29,17 +29,17 @@ use common::{
 use compio::io::AsyncReadExt;
 use compio::net::{TcpListener, TcpStream};
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-use iggy_common::StorageIncarnation;
+use iggy_common::{IggyError, StorageIncarnation};
 use message_bus::connector::start as start_connector;
 use message_bus::framing;
 use message_bus::replica::auth::{
-    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, LinkExtension, LinkPlacement,
-    ReplicaAuth, Transcript,
+    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, JoinFrameSender, LinkExtension,
+    LinkPlacement, ReplicaAuth, Transcript,
 };
 use message_bus::replica::handshake::{MAX_COMPATIBLE_RELEASES, ReplicaTlsCtx};
 use message_bus::replica::join::{
     DirectoryMember, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAcceptance, JoinAuthority, JoinDecision,
-    JoinHello, JoinRefusal, JoinRequest,
+    JoinHello, JoinRefusal, JoinRequest, encode_endpoint,
 };
 use message_bus::replica::join_handshake::{JoinRequestError, JoinerCtx, join_seed};
 use message_bus::replica::listener::{MessageHandler, bind, run};
@@ -342,9 +342,9 @@ async fn given_tls_seed_when_joining_should_bind_over_the_same_session() {
 async fn given_join_hello_at_or_past_the_identity_limit_when_read_should_answer_only_the_one_at_the_limit()
  {
     let (seed, addr, authority, _) = spawn_seed(Some(cluster_auth()), None).await;
-    for (listed, answer) in [
-        (MAX_COMPATIBLE_RELEASES, Some(HandshakeStatus::Ok)),
-        (MAX_COMPATIBLE_RELEASES + 1, None),
+    for (listed, answered) in [
+        (MAX_COMPATIBLE_RELEASES, true),
+        (MAX_COMPATIBLE_RELEASES + 1, false),
     ] {
         let mut stream = open_join_link(addr).await;
         let nonce = auth::random_nonce().expect("nonce");
@@ -355,13 +355,26 @@ async fn given_join_hello_at_or_past_the_identity_limit_when_read_should_answer_
             compio::time::timeout(CLOSE_WAIT, framing::read_message(&mut stream, HEADER_SIZE))
                 .await
                 .expect("the seed answers or closes at once");
-        assert_eq!(
-            response
-                .ok()
-                .map(|challenge| auth::read_status(&challenge.header().reserved_command)),
-            answer,
-            "{listed} identities"
-        );
+        if answered {
+            let challenge = response.expect("challenge");
+            let header = challenge.header();
+            assert_eq!(header.command, Command::ReplicaChallenge);
+            assert_eq!(
+                auth::read_status(&header.reserved_command),
+                HandshakeStatus::Ok
+            );
+        } else {
+            // The seed closes with the rest of the hello unread, so the
+            // joiner sees the end of the stream or a reset, never a frame.
+            let closed = response.err();
+            assert!(
+                matches!(
+                    closed,
+                    Some(IggyError::ConnectionClosed | IggyError::TcpError)
+                ),
+                "{closed:?}"
+            );
+        }
     }
     assert_eq!(authority.calls.get(), 0);
     seed.shutdown(Duration::from_secs(2)).await;
@@ -369,8 +382,8 @@ async fn given_join_hello_at_or_past_the_identity_limit_when_read_should_answer_
 
 /// The MAC does not cover the header of the finish, so the seed checks that
 /// header itself. Each refused finish carries a valid MAC and differs from the
-/// admitted one in one field. An admitted finish leaves the link open for the
-/// bind request.
+/// admitted one in one field. Only after a finish it admits does the seed read
+/// the bind request and ask the authority.
 #[compio::test]
 async fn given_join_finish_that_differs_in_one_field_when_read_should_close_the_link() {
     const OTHER_IDENTITY: [u8; auth::IDENTITY_LEN] = [0xa5; auth::IDENTITY_LEN];
@@ -434,11 +447,19 @@ async fn given_join_finish_that_differs_in_one_field_when_read_should_close_the_
         framing::write_message(&mut stream, finish)
             .await
             .expect("finish");
-        let closed = compio::time::timeout(CLOSE_WAIT, stream.read_to_end(Vec::new()))
-            .await
-            .is_ok();
-        assert_eq!(closed, !admitted, "{case}");
-        assert_eq!(authority.calls.get(), 0, "{case}");
+        if admitted {
+            compio::io::AsyncWriteExt::write_all(&mut stream, bind_request_frame(&transcript))
+                .await
+                .0
+                .expect("bind request");
+            wait_until(|| authority.calls.get() == 1).await;
+        } else {
+            let closed = compio::time::timeout(CLOSE_WAIT, stream.read_to_end(Vec::new()))
+                .await
+                .is_ok();
+            assert!(closed, "{case}");
+            assert_eq!(authority.calls.get(), 0, "{case}");
+        }
         drop(stream);
         seed.shutdown(Duration::from_secs(2)).await;
     }
@@ -684,6 +705,23 @@ fn join_transcript(hello: &Message<GenericHeader>, nonce_a: [u8; auth::NONCE_LEN
         binding: ChannelBinding::Plaintext,
         extension: Some(LinkExtension::Join(JOIN_HELLO)),
     }
+}
+
+/// The bind request of [`request`] as a joiner frames it after its finish:
+/// the length, the body and the MAC of the joiner over the body.
+fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
+    let request = request(INCARNATION);
+    let mut body = request.secret.expose_bytes().to_vec();
+    body.push(request.slot);
+    body.extend_from_slice(&encode_endpoint(request.endpoint));
+    let mac = cluster_auth().join_frame_mac(transcript, JoinFrameSender::Joiner, &body);
+    let mut frame = u32::try_from(body.len())
+        .expect("body length")
+        .to_le_bytes()
+        .to_vec();
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&mac);
+    frame
 }
 
 /// Connect to the replica port at `addr` and open a join link on it.

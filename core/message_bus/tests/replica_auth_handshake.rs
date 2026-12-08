@@ -991,16 +991,19 @@ async fn given_challenge_from_another_cluster_or_replica_when_dialing_should_ref
             framing::write_message(&mut stream, challenge)
                 .await
                 .expect("write challenge");
-            compio::time::timeout(
+            let closed = compio::time::timeout(
                 CLOSE_WAIT,
                 framing::read_message(&mut stream, MAX_MESSAGE_SIZE),
             )
             .await
-            .is_ok()
+            .is_ok();
+            (closed, stream)
         });
         let dialer = Rc::new(IggyMessageBus::new(0));
         spawn_dialer(&dialer, None, addr).await;
-        let closed = peer.await.expect("peer task");
+        // The peer end stays open until the registry is read. Closing it
+        // lets the dialer remove an admitted link first.
+        let (closed, _stream) = peer.await.expect("peer task");
         assert_eq!(closed, !linked, "{case}");
         assert_eq!(dialer.replicas().contains(1), linked, "{case}");
         dialer.shutdown(Duration::from_secs(2)).await;

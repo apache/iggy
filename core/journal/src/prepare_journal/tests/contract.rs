@@ -16,8 +16,8 @@
 // under the License.
 
 use super::*;
-use crate::tracing_capture::{LoggedEvent, logged_events_while};
 use nix::errno::Errno;
+use server_common::tracing_capture::{LoggedEvent, logged_events_while};
 use tracing::Level;
 
 /// A medium whose every read fails with `EIO`.
@@ -108,19 +108,10 @@ async fn given_wal_regions_at_the_64_mib_ceiling_when_scanning_should_accept_the
 
 /// A WAL that opens but cannot be read is no proof of a fresh node.
 #[test]
-fn given_a_wal_that_cannot_be_read_when_finding_an_op_should_return_the_error() {
-    let directory = tempdir().unwrap();
-    let wal = directory.path().join("journal.wal");
-    std::fs::create_dir(&wal).unwrap();
-    // Enough entries that any filesystem reports at least one header of size.
-    for index in 0..64 {
-        std::fs::write(wal.join(format!("{index:032}")), []).unwrap();
-    }
-    assert!(std::fs::metadata(&wal).unwrap().len() >= HEADER_SIZE as u64);
+fn given_a_wal_whose_header_read_fails_when_scanning_should_return_the_error() {
+    let error = scan_prepare_headers(FailingMedium, HEADER_SIZE as u64, 1).unwrap_err();
 
-    let error = find_prepare_header(&wal, 1).unwrap_err();
-
-    assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+    assert_eq!(error.raw_os_error(), Some(Errno::EIO as i32));
 }
 
 /// A WAL that shrinks after its length was read ends early, like a torn

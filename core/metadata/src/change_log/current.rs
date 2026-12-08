@@ -650,16 +650,20 @@ mod tests {
         let whole = page(None, 1000);
         let mut items = Vec::new();
         let mut token = None;
-        loop {
+        let mut shape = Vec::new();
+        for _ in 0..3 {
             let answer = page(token.as_ref(), 2);
+            shape.push((answer.items.len(), answer.current_page_token.is_some()));
             items.extend(answer.items);
-            match answer.current_page_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
+            token = answer.current_page_token;
         }
 
         assert_eq!(whole.items.len(), 6);
+        assert_eq!(
+            shape,
+            [(2, true), (2, true), (2, false)],
+            "three full pages, and only the last one ends the listing"
+        );
         assert_eq!(
             items, whole.items,
             "a page that resumes inside the first group lists the second from its first member"

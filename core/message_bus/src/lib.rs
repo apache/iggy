@@ -84,8 +84,6 @@ pub mod installer;
 pub mod lifecycle;
 pub mod replica;
 pub(crate) mod socket_opts;
-#[cfg(test)]
-mod tracing_capture;
 pub mod transports;
 
 pub use config::{IOV_MAX_LIMIT, MessageBusConfig, QuicTuning, WebSocketConfig};
@@ -2173,9 +2171,9 @@ fn reply_request_id(reply: &BusMessage) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracing_capture::{LoggedEvent, logged_events};
     use iggy_binary_protocol::{Command, HEADER_SIZE};
     use replica::preamble::Preamble;
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
     use std::cell::RefCell;
     use tracing::Level;
 

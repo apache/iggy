@@ -94,13 +94,21 @@ const INJECTED_FAULT: io::ErrorKind = io::ErrorKind::PermissionDenied;
 /// Disk storage with injected faults. Its unlinks survive a power loss
 /// only once their directory has been synced, and every open or unlink of
 /// the path it was told to fail returns [`INJECTED_FAULT`]. It records the
-/// directories it syncs.
+/// directories it syncs, and the aligned writes and the syncs of its files
+/// in the order they completed.
 #[derive(Clone, Default)]
 struct FaultyStorage {
     volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
     failing_path: Rc<RefCell<Option<PathBuf>>>,
     synced_directories: Rc<RefCell<Vec<PathBuf>>>,
+    file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileStep {
+    AlignedWrite,
+    Sync,
 }
 
 impl FaultyStorage {
@@ -144,6 +152,7 @@ impl DurableStorage for FaultyStorage {
         Ok(SampledFile {
             file: DiskStorage.open(path, mode).await?,
             path: path.to_path_buf(),
+            file_steps: Rc::clone(&self.file_steps),
             body_writes: self.body_writes.clone(),
         })
     }
@@ -212,10 +221,15 @@ struct BodyWrite {
 struct SampledFile {
     file: File,
     path: PathBuf,
+    file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
 }
 
 impl SampledFile {
+    fn record_step(&self, step: FileStep) {
+        self.file_steps.borrow_mut().push((self.path.clone(), step));
+    }
+
     fn record_body_write(&self, offset: u64) {
         let Some(body_writes) = &self.body_writes else {
             return;
@@ -257,7 +271,9 @@ impl DurableFile for SampledFile {
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<4096>) -> io::Result<()> {
-        self.file.write_aligned(offset, bytes).await
+        self.file.write_aligned(offset, bytes).await?;
+        self.record_step(FileStep::AlignedWrite);
+        Ok(())
     }
 
     async fn read_aligned(&self, offset: u64, length: usize) -> io::Result<Owned<4096>> {
@@ -282,7 +298,9 @@ impl DurableFile for SampledFile {
     }
 
     async fn sync(&self) -> io::Result<()> {
-        self.file.sync().await
+        self.file.sync().await?;
+        self.record_step(FileStep::Sync);
+        Ok(())
     }
 }
 

@@ -739,17 +739,7 @@ where
             // flushing `write_vectored_all` never loses budget to any
             // other entry in the same drain batch.
             let writer = drain_handle(entry.writer_handle.take(), deadline, &key).await;
-            // Reader gets at least half of what is left after the writer
-            // returns, or READER_DRAIN_FLOOR, whichever is larger. This
-            // prevents a slow writer from force-cancelling the reader
-            // even though reader exit is usually immediate on socket
-            // half-close.
-            let reader_deadline = {
-                let now = Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
-                let reader_budget = std::cmp::max(remaining / 2, READER_DRAIN_FLOOR);
-                now + reader_budget
-            };
+            let reader_deadline = reader_deadline(deadline, Instant::now());
             let reader = drain_handle(entry.reader_handle.take(), reader_deadline, &key).await;
             (writer, reader)
         })
@@ -773,6 +763,16 @@ where
         background_clean: 0,
         background_force: 0,
     }
+}
+
+/// The deadline of a reader whose writer returned at `now`. Reader gets at
+/// least half of what is left of the drain `deadline`, or
+/// `READER_DRAIN_FLOOR`, whichever is larger. This prevents a slow writer
+/// from force-cancelling the reader even though reader exit is usually
+/// immediate on socket half-close.
+fn reader_deadline(deadline: Instant, now: Instant) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    now + std::cmp::max(remaining / 2, READER_DRAIN_FLOOR)
 }
 
 #[derive(Debug)]
@@ -1135,12 +1135,8 @@ mod tests {
         assert!(reg.is_empty());
     }
 
-    /// A drain ends within its timeout once half of the timeout is above
-    /// the reader floor.
     #[compio::test]
     async fn drain_force_cancels_reader_that_refuses_to_exit() {
-        const TIMEOUT: Duration = Duration::from_secs(1);
-        assert!(TIMEOUT / 2 > READER_DRAIN_FLOOR);
         let reg: ConnectionRegistry<u8> = ConnectionRegistry::new();
         let (_shutdown, _token) = Shutdown::new();
         let (tx, rx) = async_channel::bounded(8);
@@ -1153,16 +1149,33 @@ mod tests {
         });
         reg.insert(1u8, tx, w, r, dummy_conn_shutdown()).unwrap();
 
-        let started = Instant::now();
-        let outcome = reg.drain(TIMEOUT).await;
+        let outcome = reg.drain(Duration::from_millis(40)).await;
         // Writer exits because the sender is closed by drain. Reader is
         // force-cancelled.
         assert_eq!(outcome.clean, 1);
         assert_eq!(outcome.force, 1);
-        assert!(
-            started.elapsed() < TIMEOUT,
-            "drain took {:?}",
-            started.elapsed()
+    }
+
+    #[test]
+    fn given_time_left_of_a_drain_when_setting_the_reader_deadline_should_give_half_but_at_least_the_floor()
+     {
+        let now = Instant::now();
+        for (left, budget) in [
+            (4 * READER_DRAIN_FLOOR, 2 * READER_DRAIN_FLOOR),
+            (READER_DRAIN_FLOOR, READER_DRAIN_FLOOR),
+            (Duration::ZERO, READER_DRAIN_FLOOR),
+        ] {
+            assert_eq!(
+                reader_deadline(now + left, now),
+                now + budget,
+                "{left:?} left"
+            );
+        }
+        let late = now + READER_DRAIN_FLOOR;
+        assert_eq!(
+            reader_deadline(now, late),
+            late + READER_DRAIN_FLOOR,
+            "a drain deadline that passed"
         );
     }
 

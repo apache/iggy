@@ -2329,9 +2329,13 @@ mod tests {
     #[test]
     fn given_untrusted_senders_when_every_voter_left_reported_should_merge_without_the_retired_ones()
      {
-        // Retiring voters as lost lowers the senders a view waits for, even below
-        // the plain view-change quorum, and a vote seated before a retirement
-        // stays in the array. Waiting for more senders than remain stalls forever.
+        // Retiring a voter as lost lowers the senders a view waits for below
+        // the votes on hand, because a vote seated before a retirement stays in
+        // the array. Waiting for more senders than remain stalls forever. Both
+        // callers hold a view-change quorum of votes before they merge, so the
+        // votes here are a quorum of three replicas.
+        const VOTERS_LEFT: usize = 2;
+        const VOTES: u8 = 3;
         let agreeing = |replica| {
             untrusted(dvc(
                 replica,
@@ -2341,18 +2345,16 @@ mod tests {
                 suffix_all_present(suffix_headers(5, 5, 1)),
             ))
         };
-        for (replica_count, votes) in [(1, 1_u8), (2, 3)] {
-            let quorums = MergeQuorums {
-                replica_count,
-                ..quorums_r3()
-            };
-            let quorum = quorum_of((0..votes).map(agreeing));
+        let quorums = MergeQuorums {
+            replica_count: VOTERS_LEFT,
+            ..quorums_r3()
+        };
+        let quorum = quorum_of((0..VOTES).map(agreeing));
 
-            let outcome = merge_view_change(&quorum, quorums);
-            assert!(
-                matches!(outcome, MergeOutcome::Ready(MergedLog { op_head: 5, .. })),
-                "{replica_count} voters left, {votes} votes: {outcome:?}"
-            );
-        }
+        let outcome = merge_view_change(&quorum, quorums);
+        assert!(
+            matches!(outcome, MergeOutcome::Ready(MergedLog { op_head: 5, .. })),
+            "{outcome:?}"
+        );
     }
 }

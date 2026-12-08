@@ -18,10 +18,10 @@
 use super::*;
 use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick};
-use crate::tracing_capture::{LoggedEvent, logged_events};
 use crate::vsr_timeout::TimeoutKind;
 use iggy_binary_protocol::CommitReplyEntry;
 use server_common::sharding::METADATA_GROUP;
+use server_common::tracing_capture::{LoggedEvent, logged_events};
 
 const WINDOW_TICKS: u64 = 8;
 

@@ -18,7 +18,6 @@
 use super::*;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::advance_and_tick;
-use crate::tracing_capture::logged_events;
 use crate::view_change_quorum::{DvcSuffix, dvc_blank};
 use crate::{
     Consensus, ConsensusClock, CopyHistory, LocalPipeline, MergeOutcome, MergeQuorums,
@@ -31,6 +30,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::calculate_checksum;
 use message_bus::{BusMessage, SendError};
+use server_common::tracing_capture::logged_events;
 use server_common::{MESSAGE_ALIGN, iobuf::Frozen, sharding::METADATA_GROUP};
 use std::cell::Cell;
 use std::collections::BTreeMap;

@@ -1646,36 +1646,56 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
 }
 
 /// A referenced prepare is read back from its segment, so its header
-/// checksum is checked there. Zero means unsealed and skips the check.
+/// checksum is checked there. Zero means unsealed and skips the check. The
+/// stored header changes on disk after a valid append, as damage does.
 #[compio::test]
 async fn given_a_referenced_prepare_when_reading_it_back_should_check_a_nonzero_header_checksum() {
-    for (label, edit, readable) in [
-        ("sealed", None, true),
-        ("unsealed", Some(0), true),
-        ("damaged", Some(1), false),
+    for (label, edit, refusal) in [
+        ("sealed", None, None),
+        ("unsealed", Some(0), None),
+        (
+            "damaged",
+            Some(1),
+            Some("referenced segment prepare checksum mismatch"),
+        ),
     ] {
         let partition = tempdir().unwrap();
-        let mut journal =
-            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
         journal
             .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
             .await
             .unwrap();
         let sealed = segment_prepare(1, 0, 0, BATCH_HEADER_SIZE + 64);
-        let mut bytes = Owned::<4096>::copy_from_slice(sealed.as_slice());
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-            &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-        );
-        match edit {
-            Some(0) => header.checksum = 0,
-            Some(flip) => header.checksum ^= flip,
-            None => {}
+        journal.append(sealed.clone().into_frozen()).await.unwrap();
+        if let Some(edit) = edit {
+            let mut stored = Owned::<4096>::copy_from_slice(sealed.as_slice());
+            let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                &mut stored.as_mut_slice()[..size_of::<PrepareHeader>()],
+            );
+            if edit == 0 {
+                header.checksum = 0;
+            } else {
+                header.checksum ^= edit;
+            }
+            let record = journal.entries[&1];
+            write_record(
+                &directory,
+                journal.state.generation,
+                record.position,
+                stored.as_slice(),
+                record.reference,
+            );
         }
-        journal.append(Frozen::from(bytes)).await.unwrap();
 
-        assert_eq!(journal.prepares().await.is_ok(), readable, "{label}");
+        let refused = journal
+            .prepares()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(refused.as_deref(), refusal, "{label}");
     }
 }
 
@@ -1718,13 +1738,14 @@ async fn given_a_lost_publication_when_reopening_should_repair_only_the_damaged_
 /// publication, so an open adds no barrier. An open that installs or
 /// repairs a slot cannot vouch for that and syncs the data file and the
 /// WAL directory. Installing the second slot syncs the directory once
-/// more.
+/// more. A repaired slot is written only after that data file sync, so a
+/// crash never leaves a frontier that names bytes the disk does not hold.
 #[compio::test]
 async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_sync_the_wal_directory_only_when_it_installs_or_repairs_a_slot()
  {
     #[allow(clippy::type_complexity)]
-    let edits: [(&str, fn(&Path), usize); 3] = [
-        ("an intact frontier", |_| {}, 0),
+    let edits: [(&str, fn(&Path), usize, bool); 3] = [
+        ("an intact frontier", |_| {}, 0, false),
         (
             "a frontier of one slot",
             |directory| {
@@ -1735,6 +1756,7 @@ async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_
                 .unwrap();
             },
             2,
+            false,
         ),
         (
             "a damaged newest slot",
@@ -1750,9 +1772,10 @@ async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_
                 std::fs::write(&path, bytes).unwrap();
             },
             1,
+            true,
         ),
     ];
-    for (label, edit, syncs) in edits {
+    for (label, edit, syncs, repairs) in edits {
         let directory = tempdir().unwrap();
         let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
             .await
@@ -1776,6 +1799,25 @@ async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_
             vec![directory.path().to_path_buf(); syncs],
             "{label}"
         );
+        let steps = storage.file_steps.borrow();
+        let position = |file: &Path, step| {
+            steps
+                .iter()
+                .position(|(done_file, done)| done_file == file && *done == step)
+        };
+        let data_synced = position(&data_path(directory.path(), 0), FileStep::Sync);
+        let slot_written = position(
+            &directory.path().join(FRONTIER_FILE_NAME),
+            FileStep::AlignedWrite,
+        );
+        assert_eq!(data_synced.is_some(), syncs > 0, "{label}: {steps:?}");
+        assert_eq!(slot_written.is_some(), repairs, "{label}: {steps:?}");
+        if let Some(slot_written) = slot_written {
+            assert!(
+                data_synced.is_some_and(|data_synced| data_synced < slot_written),
+                "{label}: {steps:?}"
+            );
+        }
     }
 }
 

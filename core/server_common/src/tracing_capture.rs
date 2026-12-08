@@ -62,8 +62,8 @@ pub fn logged_events(emit: impl FnOnce()) -> Vec<LoggedEvent> {
 
 /// Awaits `emit` and returns its output with the events this thread logged
 /// meanwhile, in order. Unlike a capture of `emit` alone, this also records
-/// the tasks of the thread's runtime that `emit` waits for, such as a spawned
-/// checkpoint job.
+/// the tasks that the thread's runtime runs while `emit` waits, such as a
+/// spawned checkpoint job or a detached shutdown watchdog.
 pub async fn logged_events_while<F: Future>(emit: F) -> (F::Output, Vec<LoggedEvent>) {
     let capture = Capture::start();
     let output = emit.await;

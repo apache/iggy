@@ -215,8 +215,6 @@ mod metadata_helpers;
 pub use metadata_helpers::*;
 mod observability;
 pub use observability::*;
-#[cfg(test)]
-mod tracing_capture;
 
 mod view_change_quorum;
 pub use view_change_quorum::*;

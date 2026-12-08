@@ -19,7 +19,7 @@
 //! the text of its errors and the ops it reports.
 
 use super::*;
-use crate::tracing_capture::{LoggedEvent, logged_events_while};
+use server_common::tracing_capture::{LoggedEvent, logged_events_while};
 
 /// Journals ops 1 to 3 as `recover_journal_only` does, so replay applies
 /// ops 1 and 2 and the WAL proves commit 2. The first `unsealed` ops have

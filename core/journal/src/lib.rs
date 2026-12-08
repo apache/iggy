@@ -31,8 +31,6 @@ pub mod prepare_journal;
 pub mod superblock;
 #[cfg(test)]
 mod test_process;
-#[cfg(test)]
-mod tracing_capture;
 mod write_back;
 
 pub trait Journal {

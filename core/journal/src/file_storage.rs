@@ -194,7 +194,9 @@ mod tests {
     use super::FileStorage;
     use crate::Storage;
     use futures::poll;
+    use nix::errno::Errno;
     use server_common::executor::create_shard_executor;
+    use std::cell::{Cell, RefCell};
     use std::io;
     use std::path::Path;
     use std::pin::pin;
@@ -204,10 +206,22 @@ mod tests {
     /// stops at, dropping every entry appended after it.
     #[compio::test]
     async fn given_a_failed_append_when_no_later_append_reserved_should_release_its_offset() {
-        // Every write to the full device fails with `ENOSPC`.
-        let storage = FileStorage::open(Path::new("/dev/full")).await.unwrap();
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("journal.wal");
+        std::fs::write(&path, []).unwrap();
+        // A descriptor opened for reading refuses every write with `EBADF`.
+        let read_only = compio::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .await
+            .unwrap();
+        let storage = FileStorage {
+            file: RefCell::new(read_only),
+            write_offset: Cell::new(0),
+            path,
+        };
         let error = storage.write_append(vec![0xAB_u8; 64]).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(error.raw_os_error(), Some(Errno::EBADF as i32));
         assert_eq!(storage.file_len(), 0);
     }
 

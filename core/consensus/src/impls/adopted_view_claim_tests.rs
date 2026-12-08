@@ -24,7 +24,9 @@
 
 use super::*;
 use crate::test_bus::{NoopBus, make_start_view};
-use crate::view_change_quorum::{DvcSuffix, StoredDvc, dvc_quorum_array_empty, dvc_record};
+use crate::view_change_quorum::{
+    DvcSuffix, StoredDvc, dvc_iter, dvc_quorum_array_empty, dvc_record,
+};
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
     HistoryRecovery, LocalPipeline, MergeOutcome, RepairEvidence, ViewChangeReason,
@@ -767,14 +769,20 @@ fn given_a_merged_log_when_its_in_flight_ops_fill_the_pipeline_should_lead_only_
 }
 
 /// Once the merge decided the view's log, a later `DoViewChange` is only
-/// recorded: the decided log stays parked, even when the late vote knows a
-/// higher commit point.
+/// recorded: the vote lands, and the decided log stays parked, even when the
+/// late vote knows a higher commit point.
 #[test]
 fn given_a_decided_merge_when_a_late_do_view_change_arrives_should_keep_the_parked_log() {
     const HEADER_LEN: usize = size_of::<DoViewChangeHeader>();
     let history = history();
     let elect = proven_merge_elect(&history);
     let parked = elect.pending_view_log();
+    let recorded_commit = |elect: &VsrConsensus<NoopBus>| {
+        dvc_iter(&elect.dvc_quorum())
+            .find(|dvc| dvc.replica == ADOPTED_VIEW_PRIMARY)
+            .map(|dvc| dvc.commit)
+    };
+    assert_ne!(recorded_commit(&elect), Some(HEAD));
     let suffix = held(&history, HEAD - 1, HEAD);
     let mut late = Message::<DoViewChangeHeader>::new(HEADER_LEN + suffix.encoded_len())
         .transmute_header(|_, header: &mut DoViewChangeHeader| {
@@ -800,6 +808,11 @@ fn given_a_decided_merge_when_a_late_do_view_change_arrives_should_keep_the_park
     );
 
     assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(
+        recorded_commit(&elect),
+        Some(HEAD),
+        "the late vote is recorded"
+    );
     assert!(elect.is_primary_elect());
     assert_eq!(elect.pending_view_log(), parked);
 }

@@ -44,11 +44,11 @@ use crate::stm::snapshot::{RestoreSnapshot, SNAPSHOT_FORMAT_VERSION, peek_format
 use crate::stm::stream::tests::populated_catalog;
 use crate::stm::stream::{Streams, StreamsInner, StreamsSnapshot};
 use crate::stm::user::{DeletePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES, Users, UsersInner};
-use crate::tracing_capture::{LoggedEvent, logged_events, logged_events_while};
 use consensus::{
     Consensus, EXPIRED_SESSION_REQUEST_ID, HistoryRecovery, LocalPipeline, Plane, PlaneKind,
     StateTransferStage, Status, is_caught_up_primary, verify_prepare_integrity,
 };
+use server_common::tracing_capture::{LoggedEvent, logged_events, logged_events_while};
 
 use super::segments::listed_segment_payload;
 use iggy_binary_protocol::codes::CREATE_USER_CODE;

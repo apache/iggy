@@ -200,9 +200,9 @@ pub(crate) mod batch_test_support {
     use super::ActorContext;
     use crate::framing;
     use crate::lifecycle::{BusMessage, FusedShutdown, Shutdown};
-    use crate::tracing_capture::LoggedEvent;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use server_common::Message;
+    use server_common::tracing_capture::LoggedEvent;
     use std::os::fd::RawFd;
 
     pub const MAX_BATCH: usize = 2;

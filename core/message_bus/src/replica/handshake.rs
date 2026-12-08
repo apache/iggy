@@ -889,7 +889,7 @@ fn identity_at(
 mod tests {
     use super::{CompatibleRelease, binary_identity};
     use crate::replica::auth::IDENTITY_LEN;
-    use crate::tracing_capture::logged_events;
+    use server_common::tracing_capture::logged_events;
     use std::io::Write;
     use std::process::Command;
     use std::rc::Rc;
