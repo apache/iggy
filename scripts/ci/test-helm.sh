@@ -355,6 +355,67 @@ EOF
     > "$HELM_RENDER_DIR/persistence-rolling.yaml"
   grep -q '^    type: RollingUpdate$' "$HELM_RENDER_DIR/persistence-rolling.yaml"
 
+  cat > "$HELM_RENDER_DIR/extra-claim-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-claim.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-claim-read-only-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-read-only-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim-read-only.yaml"
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-claim-read-only.yaml"; then
+    echo "Error: a read-only extra PVC mount set an update strategy" >&2
+    exit 1
+  fi
+
+  cat > "$HELM_RENDER_DIR/extra-claim-init-values.yaml" <<'EOF'
+server:
+  initContainers:
+    - name: seed
+      image: alpine:3.23
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-init-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim-init.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-claim-init.yaml"
+
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-volumes.yaml"; then
+    echo "Error: extra volumes without a PVC set an update strategy" >&2
+    exit 1
+  fi
+
   helm template iggy "$CHART_DIR" \
     --set server.encryption.enabled=true \
     --set-string server.encryption.key="$HELM_TEST_ENCRYPTION_KEY" \

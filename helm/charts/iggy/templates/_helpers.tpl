@@ -240,6 +240,34 @@ set for a feature that is switched on and no existing Secret was named for it.
 {{- end }}
 
 {{/*
+True when a PersistentVolumeClaim from server.extraVolumes is mounted writable
+by the server or an init container. IGGY_PATH can move the data directory onto
+such a claim, and a rolling update would then start the replacement server on
+it while the outgoing one still writes there, so it needs Recreate as much as
+the built-in persistence does.
+*/}}
+{{- define "iggy.mountsWritableExtraClaim" -}}
+  {{- $server := .Values.server }}
+  {{- $mounts := $server.extraVolumeMounts | default list }}
+  {{- range $server.initContainers }}
+    {{- $mounts = concat $mounts (.volumeMounts | default list) }}
+  {{- end }}
+  {{- $writable := false }}
+  {{- range $volume := $server.extraVolumes }}
+    {{- with $volume.persistentVolumeClaim }}
+      {{- if not .readOnly }}
+        {{- range $mounts }}
+          {{- if and (eq .name $volume.name) (not .readOnly) }}
+            {{- $writable = true }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- if $writable }}true{{ end }}
+{{- end }}
+
+{{/*
 Validate the secret configuration. The server enforces all of this at boot, so
 catching it during render only saves a scheduling round trip, but a cluster
 whose PSK differs between nodes fails as a handshake rejection rather than as
