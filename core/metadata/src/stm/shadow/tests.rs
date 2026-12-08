@@ -560,6 +560,10 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
         read_cache_of(4, Some(64 * MIB), Some(0)),
         growth(4, 5, 2),
         restore_batch(RETIRED_REVISION, 5, 2),
+        ShadowTopicRequest::FollowSuccessor {
+            source: source(),
+            successor: SUCCESSOR_CLUSTER,
+        },
     ];
     for request in requests {
         let bytes = request.to_bytes();
@@ -1696,4 +1700,103 @@ fn given_a_shadow_topic_when_its_read_cache_is_set_after_a_checkpoint_should_be_
     let set = read_cache_of(stream_id, Some(16 * MIB), Some(0));
 
     assert_next_checkpoint_holds_the_change(inner, &set);
+}
+
+const SUCCESSOR_CLUSTER: u128 = 0x0c0c_0c0c_0c0c_0c0c_0c0c_0c0c_0c0c_0c0c;
+const NEXT_CLUSTER: u128 = 0x0d0d;
+
+fn follow(predecessor: u128, successor: u128) -> ShadowTopicRequest {
+    ShadowTopicRequest::FollowSuccessor {
+        source: ShadowStream {
+            stream_id: 0,
+            cluster_uid: predecessor,
+            ..source()
+        },
+        successor,
+    }
+}
+
+fn shadow_sources(inner: &StreamsInner) -> Vec<(String, u128, u64)> {
+    inner
+        .items
+        .iter()
+        .filter_map(|(_, stream)| stream.shadow.as_ref())
+        .map(|shadow| (shadow.origin.clone(), shadow.cluster_uid, shadow.stream_id))
+        .collect()
+}
+
+#[test]
+fn given_shadow_streams_of_a_recovered_peer_when_following_its_successor_should_move_each_one_and_keep_its_topics()
+ {
+    let (mut inner, stream_id) = shadowed();
+    let other_stream = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            stream_id: PEER_STREAM + 1,
+            ..source()
+        },
+        name: name("__shadow_dc-b_refunds"),
+    };
+    assert_eq!(apply(&mut inner, 4, &other_stream).code, 0);
+    let foreign = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            origin: "dc-c".to_owned(),
+            ..source()
+        },
+        name: name("__shadow_dc-c_orders"),
+    };
+    assert_eq!(apply(&mut inner, 5, &foreign).code, 0);
+
+    assert_eq!(
+        apply(&mut inner, 6, &follow(PEER_CLUSTER, SUCCESSOR_CLUSTER)).code,
+        0
+    );
+
+    assert_eq!(
+        shadow_sources(&inner),
+        [
+            (PEER.to_owned(), SUCCESSOR_CLUSTER, PEER_STREAM),
+            (PEER.to_owned(), SUCCESSOR_CLUSTER, PEER_STREAM + 1),
+            ("dc-c".to_owned(), PEER_CLUSTER, PEER_STREAM),
+        ]
+    );
+    assert_eq!(
+        inner.recorded_cluster_uids(PEER),
+        BTreeSet::from([SUCCESSOR_CLUSTER])
+    );
+    let stream = &inner.items[stream_id as usize];
+    assert!(stream.topics.contains(PEER_TOPIC as usize));
+    assert_eq!(partition_ids(&inner, stream_id).len(), 2);
+
+    // A second recovery moves them on again, and a repeat changes nothing.
+    assert_eq!(
+        apply(&mut inner, 7, &follow(SUCCESSOR_CLUSTER, NEXT_CLUSTER)).code,
+        0
+    );
+    assert_eq!(
+        apply(&mut inner, 8, &follow(SUCCESSOR_CLUSTER, NEXT_CLUSTER)).code,
+        0
+    );
+    assert_eq!(
+        inner.recorded_cluster_uids(PEER),
+        BTreeSet::from([NEXT_CLUSTER])
+    );
+}
+
+#[test]
+fn given_a_shadow_stream_of_the_successor_already_when_following_it_should_change_nothing() {
+    let (mut inner, _) = shadowed();
+    let of_successor = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            cluster_uid: SUCCESSOR_CLUSTER,
+            ..source()
+        },
+        name: name("__shadow_dc-b_orders_2"),
+    };
+    assert_eq!(apply(&mut inner, 4, &of_successor).code, 0);
+    let before = shadow_sources(&inner);
+
+    let refused = apply(&mut inner, 5, &follow(PEER_CLUSTER, SUCCESSOR_CLUSTER));
+
+    assert_ne!(refused.code, 0);
+    assert_eq!(shadow_sources(&inner), before);
 }

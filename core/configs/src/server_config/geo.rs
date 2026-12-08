@@ -98,6 +98,12 @@ pub struct GeoConfig {
     /// offsets their writer expected: at least once instead of at most once.
     #[serde(default = "default_recover_unproven")]
     pub recover_unproven: bool,
+    /// Whether a recovery that no linked peer answers takes the `geo_link`
+    /// topics back without the messages past the sealed segments in the
+    /// store, which only the shadows of the peers hold. False, the default,
+    /// waits for a peer and retries.
+    #[serde(default)]
+    pub recover_accept_link_loss: bool,
     /// How often a node lists the manifests of each peer stream that a
     /// shadow stream serves, so its shadow partitions follow the peer.
     #[serde_as(as = "DisplayFromStrOrNumber")]
@@ -180,6 +186,7 @@ impl Default for GeoConfig {
             tombstone_grace: default_tombstone_grace(),
             recover_cluster_uid: String::new(),
             recover_unproven: default_recover_unproven(),
+            recover_accept_link_loss: false,
             manifest_poll_interval: default_manifest_poll_interval(),
             long_term_rewrite_max_interval: default_long_term_rewrite_max_interval(),
             positions_publish_interval: default_positions_publish_interval(),
@@ -365,7 +372,8 @@ impl Display for GeoConfig {
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
              positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
              link_partition_read_bytes: {}, link_partitions_per_read: {}, \
-             link_position_interval: {}, recover_cluster_uid: {}, recover_unproven: {} }}",
+             link_position_interval: {}, recover_cluster_uid: {}, recover_unproven: {}, \
+             recover_accept_link_loss: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -379,7 +387,8 @@ impl Display for GeoConfig {
             self.link_partitions_per_read,
             self.link_position_interval,
             self.recover_cluster_uid,
-            self.recover_unproven
+            self.recover_unproven,
+            self.recover_accept_link_loss
         )
     }
 }
@@ -1173,6 +1182,7 @@ mod tests {
 
         assert_eq!(config.recovered_cluster_uid(), None);
         assert!(config.recover_unproven);
+        assert!(!config.recover_accept_link_loss);
         assert!(config.validate().is_ok());
     }
 

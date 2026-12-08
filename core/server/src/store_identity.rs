@@ -229,6 +229,34 @@ where
         .flatten()
 }
 
+/// The clusters whose geo topics committed metadata holds restored, each
+/// once, in ascending order: the ones this cluster succeeded in an origin
+/// recovery.
+pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(predecessors_of)
+}
+
+fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {
+    let mut predecessors: Vec<u128> = inner
+        .items
+        .iter()
+        .flat_map(|(_, stream)| stream.topics.iter())
+        .filter_map(|(_, topic)| topic.recovered_from)
+        .collect();
+    predecessors.sort_unstable();
+    predecessors.dedup();
+    predecessors
+}
+
 impl<S: ObjectStore> IdentityChecker<S> {
     pub const fn new(
         store: S,

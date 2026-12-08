@@ -207,6 +207,10 @@ pub enum RecoveryInstallError {
     },
     #[error("the partition does not place its batches")]
     DoesNotPlaceBatches,
+    #[error("the partition places its batches, and the plan is of a local log")]
+    PlacesBatches,
+    #[error("the plan of a geo_link partition cannot be installed: {0}")]
+    LinkPlan(String),
     #[error("the partition holds messages or applied an operation already")]
     NotEmpty,
     #[error("the manifest's segments are no run of offsets a long-term log takes")]

@@ -27,7 +27,7 @@ use crate::namespace::{ensure_topic_exists, resolve_topic, stream_not_found};
 use crate::reply_frame::{build_empty_reply, build_reply_from_bytes};
 use crate::session_manager::SessionManager;
 use crate::shell::{ShellBus, ShellShard};
-use crate::store_identity::own_cluster_uid;
+use crate::store_identity::{own_cluster_uid, recovered_predecessors};
 use crate::sysinfo_probe::probe_system_stats;
 use crate::wire::{transport_kind_to_wire, usize_to_u32};
 use bytes::Bytes;
@@ -391,7 +391,11 @@ where
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
         GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
-            ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard))).to_bytes(),
+            ClusterIdentityResponse {
+                predecessors: recovered_predecessors(shard),
+                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
+            }
+            .to_bytes(),
         )),
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_stats_response(shard, clients_count)?.to_bytes(),

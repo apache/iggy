@@ -50,6 +50,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -285,6 +286,17 @@ impl SharedLinkStatus {
         changed
     }
 
+    /// Record `successor` as the peer's cluster in place of `predecessor`,
+    /// or as the first one. Returns the recorded one, which stays when a
+    /// check recorded another cluster than `predecessor` meanwhile.
+    fn follow_successor(&self, predecessor: u128, successor: u128) -> u128 {
+        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match status.cluster_uid {
+            Some(recorded) if recorded != predecessor => recorded,
+            _ => *status.cluster_uid.insert(successor),
+        }
+    }
+
     /// Record `cluster_uid` as the peer's cluster unless a check recorded
     /// one before. Returns the recorded one.
     fn expect_cluster(&self, cluster_uid: u128) -> u128 {
@@ -303,6 +315,12 @@ impl SharedLinkStatus {
 pub enum IdentityVerdict {
     /// The cluster is the peer.
     Verified { cluster_uid: u128 },
+    /// The cluster is the peer: it took back in an origin recovery the
+    /// store of `predecessor`, the cluster that an earlier check read.
+    Successor {
+        cluster_uid: u128,
+        predecessor: u128,
+    },
     /// The cluster sets no origin, or committed no metadata operation yet,
     /// so it has no `cluster_uid`. A later check can pass.
     NotReady,
@@ -328,6 +346,14 @@ impl IdentityVerdict {
         }
         match (identity.cluster_uid, expected) {
             (None, _) => Self::NotReady,
+            (Some(found), Some(expected))
+                if found != expected && identity.predecessors.contains(&expected) =>
+            {
+                Self::Successor {
+                    cluster_uid: found,
+                    predecessor: expected,
+                }
+            }
             (Some(found), Some(expected)) if found != expected => {
                 Self::WrongCluster { expected, found }
             }
@@ -375,6 +401,7 @@ pub struct VerifiedLink {
     link: PeerLink,
     session: PeerSession,
     cluster_uid: u128,
+    predecessors: Rc<[u128]>,
 }
 
 impl VerifiedLink {
@@ -390,6 +417,13 @@ impl VerifiedLink {
     #[must_use]
     pub const fn cluster_uid(&self) -> u128 {
         self.cluster_uid
+    }
+
+    /// The clusters that the peer took back in an origin recovery, which the
+    /// peer's `cluster_uid` succeeds.
+    #[must_use]
+    pub fn predecessors(&self) -> &[u128] {
+        &self.predecessors
     }
 
     /// Whether the link still holds the session that was checked. A caller
@@ -427,6 +461,8 @@ struct LinkedPeer {
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
     checked: Cell<Option<(PeerSession, u128)>>,
+    /// The predecessors that the last check that passed read.
+    predecessors: RefCell<Rc<[u128]>>,
     /// One check at a time. The others wait for its verdict.
     checking: futures::lock::Mutex<()>,
     /// The version of the addresses that built no link, so the log names
@@ -456,6 +492,7 @@ impl PeerLinks {
                     status: peer.status,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
+                    predecessors: RefCell::new(Rc::from([])),
                     checking: futures::lock::Mutex::new(()),
                     unbuildable: Cell::new(None),
                 })
@@ -580,6 +617,7 @@ impl PeerLinks {
                 link: link.clone(),
                 session,
                 cluster_uid,
+                predecessors: Rc::clone(&peer.predecessors.borrow()),
             },
         )
     }
@@ -593,12 +631,15 @@ impl PeerLinks {
     ) -> Result<VerifiedLink, LinkUnusable> {
         let expected = peer.status.get().cluster_uid;
         let cluster_uid = self.admit_identity(peer, expected, identity)?;
+        let predecessors: Rc<[u128]> = Rc::from(identity.predecessors.as_slice());
+        *peer.predecessors.borrow_mut() = Rc::clone(&predecessors);
         peer.checked.set(Some((session, cluster_uid)));
         self.transition(peer, LinkState::Connected, &identity.name);
         Ok(VerifiedLink {
             link,
             session,
             cluster_uid,
+            predecessors,
         })
     }
 
@@ -617,6 +658,26 @@ impl PeerLinks {
                 // read of `expected` and this one.
                 let cluster_uid = peer.status.expect_cluster(found);
                 if cluster_uid == found {
+                    return Ok(cluster_uid);
+                }
+                LinkUnusable::WrongCluster {
+                    expected: cluster_uid,
+                    found,
+                }
+            }
+            IdentityVerdict::Successor {
+                cluster_uid: found,
+                predecessor,
+            } => {
+                let cluster_uid = peer.status.follow_successor(predecessor, found);
+                if cluster_uid == found {
+                    info!(
+                        origin = peer.origin.as_str(),
+                        predecessor = format!("{predecessor:032x}"),
+                        successor = format!("{found:032x}"),
+                        "a geo peer took back the store of the cluster that the link reached \
+                         before; the link follows it as that cluster's successor"
+                    );
                     return Ok(cluster_uid);
                 }
                 LinkUnusable::WrongCluster {
@@ -780,7 +841,95 @@ mod tests {
             name: "cluster".to_owned(),
             geo_origin: origin.to_owned(),
             cluster_uid,
+            predecessors: Vec::new(),
         }
+    }
+
+    fn successor(cluster_uid: u128, predecessors: &[u128]) -> ClusterIdentityResponse {
+        ClusterIdentityResponse {
+            predecessors: predecessors.to_vec(),
+            ..identity("dc-b", Some(cluster_uid))
+        }
+    }
+
+    const NEXT_UID: u128 = 0x0d0d;
+
+    #[test]
+    fn given_a_cluster_that_names_the_first_one_its_predecessor_when_judged_should_take_it_as_the_successor()
+     {
+        assert_eq!(
+            IdentityVerdict::of("dc-b", Some(PEER_UID), &successor(OTHER_UID, &[PEER_UID])),
+            IdentityVerdict::Successor {
+                cluster_uid: OTHER_UID,
+                predecessor: PEER_UID
+            }
+        );
+        assert_eq!(
+            IdentityVerdict::of("dc-b", Some(PEER_UID), &successor(PEER_UID, &[OTHER_UID])),
+            IdentityVerdict::Verified {
+                cluster_uid: PEER_UID
+            }
+        );
+        assert_eq!(
+            IdentityVerdict::of("dc-b", Some(PEER_UID), &successor(NEXT_UID, &[OTHER_UID])),
+            IdentityVerdict::WrongCluster {
+                expected: PEER_UID,
+                found: NEXT_UID
+            }
+        );
+    }
+
+    #[test]
+    fn given_two_recoveries_in_a_row_when_admitted_should_follow_each_successor_and_refuse_a_skipped_one()
+     {
+        let links = PeerLinks::new(
+            vec![entry("dc-b", Some(dial()), &["127.0.0.1:8090"])],
+            ShardMetrics::for_shard(),
+        );
+        let peer = links.peer("dc-b").expect("the peer");
+        let admit = |answer: &ClusterIdentityResponse| {
+            links.admit_identity(peer, peer.status.get().cluster_uid, answer)
+        };
+
+        assert_eq!(
+            admit(&identity("dc-b", Some(PEER_UID))).ok(),
+            Some(PEER_UID)
+        );
+        assert!(matches!(
+            admit(&successor(NEXT_UID, &[OTHER_UID])),
+            Err(LinkUnusable::WrongCluster {
+                expected: PEER_UID,
+                found: NEXT_UID
+            })
+        ));
+        assert_eq!(
+            admit(&successor(OTHER_UID, &[PEER_UID])).ok(),
+            Some(OTHER_UID)
+        );
+        assert_eq!(peer.status.get().cluster_uid, Some(OTHER_UID));
+        assert!(matches!(
+            admit(&identity("dc-b", Some(PEER_UID))),
+            Err(LinkUnusable::WrongCluster {
+                expected: OTHER_UID,
+                found: PEER_UID
+            })
+        ));
+        assert_eq!(
+            admit(&successor(NEXT_UID, &[OTHER_UID])).ok(),
+            Some(NEXT_UID)
+        );
+        assert_eq!(peer.status.get().cluster_uid, Some(NEXT_UID));
+    }
+
+    #[test]
+    fn given_another_shard_moved_to_another_cluster_when_a_successor_is_followed_should_keep_that_one()
+     {
+        let status = SharedLinkStatus::configured();
+        assert_eq!(status.expect_cluster(PEER_UID), PEER_UID);
+
+        assert_eq!(status.follow_successor(OTHER_UID, NEXT_UID), PEER_UID);
+        assert_eq!(status.follow_successor(PEER_UID, NEXT_UID), NEXT_UID);
+        assert_eq!(status.get().cluster_uid, Some(NEXT_UID));
     }
 
     fn dial() -> LinkDial {

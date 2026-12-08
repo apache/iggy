@@ -45,8 +45,8 @@ use message_bus::MessageBus;
 use tracing::{debug, warn};
 
 use crate::IggyPartition;
+use crate::link_recovery::StoredRecoveryPlan;
 use crate::object_delete::{delete_incarnation, delete_objects};
-use crate::origin_recovery::RecoveryPlan;
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -99,7 +99,7 @@ pub trait TopicObjects {
         retired_cluster_uid: u128,
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>>;
 
     /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
     /// `key`, over any object there.
@@ -208,12 +208,12 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
         retired_cluster_uid: u128,
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>> {
         let layout = self.layout.clone();
         let request = TierJobRequest::new(TierJobClass::DemandFetch, scope);
         self.executor
             .submit(request, move |store| async move {
-                RecoveryPlan::read(&*store, &layout, retired_cluster_uid, &prefix).await
+                StoredRecoveryPlan::read(&*store, &layout, retired_cluster_uid, &prefix).await
             })
             .boxed_local()
     }
