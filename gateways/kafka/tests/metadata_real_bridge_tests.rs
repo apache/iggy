@@ -509,6 +509,7 @@ fn principal_reading(manage_topics: bool, permissions_known: bool) -> Authentica
         },
         topic_reads: Arc::default(),
         permissions_known,
+        cached_login: None,
     }
 }
 

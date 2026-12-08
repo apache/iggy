@@ -53,6 +53,10 @@ pub enum CloseCause {
     Shutdown,
     /// The Iggy user of the connection was deleted, deactivated or renamed.
     UserRevoked,
+    /// The SASL credential cache admitted the connection, and the gateway then missed part of
+    /// Iggy's metadata change log and read the current state. A password change can hide in the
+    /// part it missed, so the client signs in again.
+    ReauthenticationRequired,
     /// A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS`.
     ReadTimeout,
     /// The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS`.
@@ -93,11 +97,12 @@ pub enum CloseCause {
 
 impl CloseCause {
     /// Every cause, in the order of [`Self::index`].
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::ClientClosed,
         Self::IdleTimeout,
         Self::Shutdown,
         Self::UserRevoked,
+        Self::ReauthenticationRequired,
         Self::ReadTimeout,
         Self::WriteTimeout,
         Self::FrameTooLarge,
@@ -124,6 +129,7 @@ impl CloseCause {
             Self::IdleTimeout => "idle_timeout",
             Self::Shutdown => "shutdown",
             Self::UserRevoked => "user_revoked",
+            Self::ReauthenticationRequired => "reauthentication_required",
             Self::ReadTimeout => "read_timeout",
             Self::WriteTimeout => "write_timeout",
             Self::FrameTooLarge => "frame_too_large",
@@ -151,6 +157,11 @@ impl CloseCause {
             Self::Shutdown => "Kafka connection closed by the gateway's shutdown",
             Self::UserRevoked => {
                 "Kafka connection closed: its Iggy user was deleted, deactivated or renamed"
+            }
+            Self::ReauthenticationRequired => {
+                "Kafka connection closed: the credential cache admitted it, and a gap in Iggy's \
+                 metadata change log can hide a password change since, so the client signs in \
+                 again"
             }
             Self::ReadTimeout => {
                 "Kafka connection closed: a request did not arrive in full within \
@@ -201,7 +212,7 @@ impl CloseCause {
     const fn level(self) -> Level {
         match self {
             Self::ClientClosed | Self::IdleTimeout | Self::Shutdown => Level::Debug,
-            Self::UserRevoked => Level::Info,
+            Self::UserRevoked | Self::ReauthenticationRequired => Level::Info,
             Self::InternalError => Level::Error,
             Self::ReadTimeout
             | Self::WriteTimeout
@@ -498,7 +509,9 @@ mod tests {
                     CloseCause::ClientClosed | CloseCause::IdleTimeout | CloseCause::Shutdown => {
                         tracing::Level::DEBUG
                     }
-                    CloseCause::UserRevoked => tracing::Level::INFO,
+                    CloseCause::UserRevoked | CloseCause::ReauthenticationRequired => {
+                        tracing::Level::INFO
+                    }
                     CloseCause::InternalError => tracing::Level::ERROR,
                     _ => tracing::Level::WARN,
                 };

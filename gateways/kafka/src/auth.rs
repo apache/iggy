@@ -228,6 +228,12 @@ pub struct AuthenticatedPrincipal {
     /// This matters more once Produce and Fetch consume the snapshot: nothing may authorize off a
     /// value that was never read.
     pub permissions_known: bool,
+    /// Set when the SASL credential cache admitted the connection: the board's revision from
+    /// before the Iggy login whose password the cache matched. The connection closes once the
+    /// board reads the current state after a gap in the change log, since the gap can hide a
+    /// password change. Its client then signs in again. `None` when Iggy checked the credentials
+    /// of this connection itself.
+    pub cached_login: Option<u64>,
 }
 
 impl AuthenticatedPrincipal {
@@ -245,6 +251,7 @@ impl AuthenticatedPrincipal {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         }
     }
 
@@ -439,8 +446,8 @@ impl IggyAuthenticator {
 
     /// Signs in to the configured node first, then the others, with `credentials`. A node that
     /// answers ends the dial, whatever it says about the credentials, since every node would say
-    /// the same. `None` when no node was tried.
-    async fn dial(&self, credentials: &PlainCredentials) -> Result<Option<Attempt>, AuthError> {
+    /// the same. [`AuthError::Unavailable`] when no node was tried.
+    async fn dial(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
         let mut attempt = None;
         for address in self.nodes.dial_order(&self.address) {
             let client = self
@@ -459,7 +466,7 @@ impl IggyAuthenticator {
                 break;
             }
         }
-        Ok(attempt)
+        attempt.ok_or(AuthError::Unavailable)
     }
 }
 
@@ -480,9 +487,7 @@ impl SaslAuthenticator for IggyAuthenticator {
         credentials: &PlainCredentials,
         slot: SemaphorePermit<'_>,
     ) -> Result<AuthenticatedPrincipal, AuthError> {
-        let Some((client, connected)) = self.sign_ins.run(self.dial(credentials)).await? else {
-            return Err(AuthError::Unavailable);
-        };
+        let (client, connected) = self.sign_ins.run(self.dial(credentials)).await?;
         // The password verify the slot bounds is done. Holding it across the permission read and
         // teardown would keep a slot busy for two more round trips per login.
         drop(slot);
@@ -529,6 +534,7 @@ impl SaslAuthenticator for IggyAuthenticator {
             permissions: grants.permissions,
             topic_reads: grants.topic_reads,
             permissions_known: user.is_some(),
+            cached_login: None,
         })
     }
 }
@@ -590,6 +596,7 @@ pub(crate) async fn resolve_principal(
         permissions: grants.permissions,
         topic_reads: grants.topic_reads,
         permissions_known: true,
+        cached_login: None,
     })
 }
 

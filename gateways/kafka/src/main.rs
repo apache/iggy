@@ -106,6 +106,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let listeners = bind_listeners(&config).map_err(|e| e.to_string())?;
+    let credential_checks = config.max_concurrent_authentications;
     let mut server = KafkaGateway::new(config)
         .with_bridge(bridge.clone())
         .with_observability(observability);
@@ -146,6 +147,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 checker,
                 Arc::clone(bridge.permission_board()),
                 lifetime,
+                credential_checks,
             ));
         }
         server = server.with_authenticator(checker);

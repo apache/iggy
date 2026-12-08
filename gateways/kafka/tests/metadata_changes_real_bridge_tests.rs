@@ -356,6 +356,7 @@ async fn given_a_cached_sasl_login_when_the_password_changes_should_refuse_the_o
         Arc::clone(&iggy) as Arc<dyn SaslAuthenticator>,
         Arc::clone(&board),
         DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+        4,
     );
 
     let first = sasl_login(&cache, "alice", PASSWORD).await;
@@ -424,6 +425,7 @@ async fn given_a_bridge_that_cannot_read_the_change_log_should_send_each_sasl_lo
         Arc::clone(&iggy) as Arc<dyn SaslAuthenticator>,
         Arc::clone(&board),
         DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+        4,
     );
 
     let first = sasl_login(&cache, "alice", PASSWORD).await;

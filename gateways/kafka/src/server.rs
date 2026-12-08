@@ -1665,7 +1665,9 @@ impl<'a> PermissionFollow<'a> {
 
     /// Applies to `principal` what the change log said of its Iggy user since the last call. The
     /// board's revision from before that. `Err` when the user was deleted or is no longer
-    /// active: the connection then closes, as Iggy ends the sessions of such a user.
+    /// active: the connection then closes, as Iggy ends the sessions of such a user. `Err` too
+    /// when the credential cache admitted the connection and the board read the current state
+    /// since.
     fn apply(
         &mut self,
         principal: Option<&mut AuthenticatedPrincipal>,
@@ -1677,6 +1679,19 @@ impl<'a> PermissionFollow<'a> {
         let Some(principal) = principal.filter(|_| self.follows) else {
             return Ok(revision);
         };
+        // The cache matched the password against an earlier login. A read of the current state
+        // since then follows a gap in the log, which can hide a password change, so the client
+        // signs in again. The read moves the revision.
+        if revision != self.seen
+            && principal
+                .cached_login
+                .is_some_and(|login| board.rebuilt_since(login))
+        {
+            return Err(Disconnect::with_detail(
+                CloseCause::ReauthenticationRequired,
+                format!("user {}", principal.username),
+            ));
+        }
         match board.changed_since(principal.user, &principal.username, &mut self.seen) {
             Some(UserAccess::Active(grants)) => {
                 principal.permissions = grants.permissions;
@@ -2324,7 +2339,64 @@ pub fn init_tracing() -> WorkerGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseCause, Closing, Disconnect, Unchecked, sdk_quieted_filter};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{
+        AuthenticatedPrincipal, CloseCause, Closing, Disconnect, PermissionBoard, PermissionFollow,
+        Unchecked, UserAccess, sdk_quieted_filter,
+    };
+    use crate::auth::{Grants, UserKey};
+    use crate::protocol::acl::PrincipalPermissions;
+
+    const ALICE: UserKey = UserKey {
+        user_id: 7,
+        created_at: 1_000,
+    };
+
+    fn alice(cached_login: Option<u64>) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            username: "alice".to_owned(),
+            user: Some(ALICE),
+            permissions: PrincipalPermissions::default(),
+            topic_reads: Arc::default(),
+            permissions_known: true,
+            cached_login,
+        }
+    }
+
+    /// A gap in the change log can hide a password change. A connection that the credential cache
+    /// admitted signs in again. One whose password Iggy checked stays, as before.
+    #[test]
+    fn given_a_gap_in_the_log_should_close_only_the_connections_that_the_cache_admitted() {
+        let board = PermissionBoard::default();
+        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        let login = board.revision();
+        let follow = || PermissionFollow {
+            board: Some(&board),
+            seen: login,
+            follows: true,
+        };
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) = (follow(), follow());
+        let before_the_gap = cached_follow.apply(Some(&mut cached));
+
+        board.show_current_state(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), UserAccess::Active(Grants::default())),
+        )]));
+        let after_the_gap = cached_follow.apply(Some(&mut cached));
+
+        assert!(before_the_gap.is_ok());
+        assert_eq!(
+            after_the_gap.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
 
     /// The log line of an unchecked login says why. A shutdown is not a fault, so it counts and
     /// logs as one.

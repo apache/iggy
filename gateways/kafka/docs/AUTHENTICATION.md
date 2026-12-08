@@ -110,13 +110,19 @@ principal of that login, while all of these hold:
 - The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`, 300 s by default. `0` turns the
   cache off.
 
-Otherwise the connection logs in to Iggy. While the board follows the log, connections of one user that
-find no login wait for one Iggy login instead of starting one each. Without the log, each connection logs
-in to Iggy at once, as without the cache, and the cache keeps nothing.
+The cache checks these conditions again after the Argon2 verify, since the board can change while the
+verify runs. Otherwise the connection logs in to Iggy. While the board follows the log, connections of one
+user that find no login wait for one Iggy login instead of starting one each. Without the log, each
+connection logs in to Iggy at once, as without the cache, and the cache keeps no new login.
+
+A connection that the cache admitted closes once the bridge reads the current state after a gap, with the
+cause `reauthentication_required`. Its client then signs in again. The cache answers no login from before
+that read, so the first sign-in of each user goes to Iggy. A connection whose password Iggy checked stays
+open.
 
 The cache holds at most 4096 users. It drops each user whose last login is older than the lifetime: at the
-first SASL login after each lifetime, and at a login that finds the cache full. So the hash of a deleted
-user goes at the first login after two lifetimes at the latest.
+first SASL login after each lifetime, with or without the log, and at a login that finds the cache full.
+So the hash of a deleted user goes at the first login after two lifetimes at the latest.
 
 An earlier revision of this document rejected two caches, and this one is neither:
 
@@ -128,15 +134,21 @@ An earlier revision of this document rejected two caches, and this one is neithe
   disk. Nothing in it logs in to Iggy, and guessing a password from it costs what guessing one from Iggy's
   own state costs.
 
-A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. A
-connection that the cache answers follows the change log from the revision before the first login. So a
-change of the user during that login still reaches it.
+A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. At
+most `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` Argon2 jobs of the cache run at once, the hashes of new
+logins included. A job keeps its place until it ends, also after its check timed out. A connection that
+the cache answers follows the change log from the revision before the first login. So a change of the
+user during that login still reaches it.
 
 The Iggy sign-ins of a gateway also wait at one gate: the credential check, the clients of the bridge and
-the Produce sessions. At most 4 sign-ins run at once, and at most 80 start in a second. The bridge's
-clients sign in at their first call. At the start of the traffic, those calls come together. Two sign-ins
-skip the gate:
+the Produce sessions. The gate counts dials. A dial signs in to the first node that answers. On each
+gateway, at most 4 dials run at once. Each dial keeps its place for 50 ms at least, also after its caller
+stops waiting. So at most 80 dials start in a second. The bridge's clients sign in at their first call. At
+the start of the traffic, those calls come together. Iggy can see more sign-ins than the gate starts:
 
+- One dial can try several nodes, one after the other, until one answers.
+- The SDK sends a sign-in that Iggy refused again every 50 ms to 1 s, inside its dial. Each attempt costs
+  another Argon2 verify on Iggy.
 - The SDK signs a client in again by itself once Iggy ended its session, for example after the gateway
   lost every node for longer than the session timeout, 36 s by default. The gateway does not see that
   sign-in.
@@ -145,7 +157,7 @@ skip the gate:
 
 `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` bounds the credential checks that run at once. A check that
 the cache answers costs one Argon2 verify on the gateway, with about 19 MiB of memory. A check that goes
-to Iggy also waits at the gate, so a value above 4 adds no Iggy logins.
+to Iggy also waits at the gate, so a value above 4 adds no Iggy dials.
 
 One consequence remains:
 
