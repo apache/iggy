@@ -33,7 +33,7 @@ fn given_topic_that_places_batches_when_checking_should_report_store_data() {
     create_topic_with_partitions(&mut inner, 1);
     assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
 
-    let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
     topic.resolved.runtime.places_batches = true;
 
     assert!(!inner.items[0].topics[0].resolved.tiered_storage);

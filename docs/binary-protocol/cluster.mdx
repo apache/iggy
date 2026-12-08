@@ -402,14 +402,16 @@ RequestPrepares asks for a retained operation range. RepairPrepare sends the ori
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 uses revision 8 and the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9, 10 and 11. The revision 11 build uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 22, readers accept 21 and 22 |
+| 0 | Metadata snapshot | MessagePack version 23, readers accept 21, 22 and 23 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
 | 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |
+| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
+| 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
 The offset artifact also retains partition history, retry state and producer state. These internal readability windows do not provide migration from a 0.9 data directory. Use the [upgrade procedure](/docs/server/upgrading).
 

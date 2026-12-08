@@ -27,6 +27,7 @@ use iggy_common::{GeoMode, IggyError, LINK_GROUP_PREFIX};
 use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 use metadata::stm::consumer_group::ConsumerGroup;
 use metadata::stm::shadow::{RetiredOrigin, ShadowTopic};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 
 const ORIGIN: &str = "dc-a";
 const STORE_PEER: &str = "dc-s";
@@ -123,7 +124,7 @@ fn shadow_metadata(
     }
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     if shadow.origin_retired {
         inner.retired_origins.insert(
             ORIGIN.to_owned(),

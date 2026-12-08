@@ -51,6 +51,8 @@ ublish = "ublish"
 mis = "mis"
 # CVE Numbering Authority; the ASF Security Team is the CNA for Apache projects
 CNA = "CNA"
+# Yann Collet, author of xxHash
+Collet = "Collet"
 
 # Exclude auto-generated/non-editable files from typos check
 [files]

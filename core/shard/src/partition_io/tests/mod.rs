@@ -64,6 +64,7 @@ use metadata::stm::StateMachine;
 use metadata::stm::shadow::{
     ShadowReadCache, ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget,
 };
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, Streams, StreamsInner, Topic};
 use metadata::stm::user::{Users, UsersInner};
 use metadata::{IggyMetadata, MuxStateMachine};
@@ -489,7 +490,7 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
         ));
     }
     stream.topics.insert(topic);
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);

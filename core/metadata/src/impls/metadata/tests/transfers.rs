@@ -299,7 +299,13 @@ async fn given_newer_local_state_when_installing_stale_transfer_should_preserve_
         .unwrap();
 
     let outcome = metadata
-        .install_state_transfer(&snapshot, transferred_table, transfer_op, transfer_op)
+        .install_state_transfer(
+            &snapshot,
+            Vec::new(),
+            transferred_table,
+            transfer_op,
+            transfer_op,
+        )
         .await
         .unwrap();
 
@@ -426,12 +432,13 @@ async fn given_ahead_client_table_when_installing_older_transfer_should_preserve
     let snapshot = snapshot.encode().unwrap();
     let expected_table = table.encode();
     metadata
-        .install_state_transfer(&snapshot, table, TABLE_FRONTIER, TABLE_FRONTIER)
+        .install_state_transfer(&snapshot, Vec::new(), table, TABLE_FRONTIER, TABLE_FRONTIER)
         .await
         .unwrap();
     metadata
         .install_state_transfer(
             &snapshot,
+            Vec::new(),
             older_table.unwrap(),
             OLDER_FRONTIER,
             OLDER_FRONTIER,
@@ -639,7 +646,7 @@ async fn given_state_recovery_would_refuse_when_persisting_a_checkpoint_should_w
             metadata.change_log.snapshot(),
         )
         .unwrap();
-    let persisted = coordinator.persist_capture(capture).await;
+    let persisted = coordinator.persist_capture(capture, false).await;
 
     assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
     assert!(!coordinator.snapshot_path().exists());
@@ -712,6 +719,7 @@ async fn transferred_client_table_waits_for_applied_frontier_before_checkpoint()
     metadata
         .install_state_transfer(
             &snapshot.encode().unwrap(),
+            Vec::new(),
             transferred_table,
             TABLE_FRONTIER,
             TABLE_FRONTIER,
@@ -849,7 +857,7 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     // One op per slot is the largest tail that fits.
     let (snapshot, table) = transfer_with_tail(SNAPSHOT_OP, SLOTS as u64);
     metadata
-        .install_state_transfer(&snapshot, table, FRONTIER, FRONTIER)
+        .install_state_transfer(&snapshot, Vec::new(), table, FRONTIER, FRONTIER)
         .await
         .unwrap();
     for request in 1..=SLOTS as u64 {
@@ -899,7 +907,7 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     let frontier = NEXT_SNAPSHOT_OP + tail;
     let (snapshot, table) = transfer_with_tail(NEXT_SNAPSHOT_OP, tail);
     let error = metadata
-        .install_state_transfer(&snapshot, table, frontier, frontier)
+        .install_state_transfer(&snapshot, Vec::new(), table, frontier, frontier)
         .await
         .unwrap_err();
     assert!(
@@ -927,14 +935,14 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
     let (snapshot, table) = transfer_with_tail(FRONTIER, fitting + 1 - FRONTIER);
     assert!(matches!(
         metadata
-            .install_state_transfer(&snapshot, table, fitting + 1, fitting + 1)
+            .install_state_transfer(&snapshot, Vec::new(), table, fitting + 1, fitting + 1)
             .await,
         Err(SnapshotError::TransferTailExceedsJournal { .. })
     ));
     assert_eq!(durable_state(), before);
     let (snapshot, table) = transfer_with_tail(FRONTIER, fitting - FRONTIER);
     metadata
-        .install_state_transfer(&snapshot, table, fitting, fitting)
+        .install_state_transfer(&snapshot, Vec::new(), table, fitting, fitting)
         .await
         .unwrap();
     assert_eq!(metadata.client_table_frontier.get(), fitting);
@@ -1034,6 +1042,7 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
                 assert!(matches!(
                     md.install_state_transfer(
                         &invalid_snapshot.encode().unwrap(),
+                        Vec::new(),
                         ClientTable::new(CLIENTS_TABLE_MAX),
                         frontier,
                         frontier
@@ -1088,9 +1097,15 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
             );
             assert!(consensus.view_log_is_pending());
         }
-        md.install_state_transfer(&snapshot_bytes, table, SNAPSHOT_SEQ, SNAPSHOT_SEQ)
-            .await
-            .expect("install succeeds");
+        md.install_state_transfer(
+            &snapshot_bytes,
+            Vec::new(),
+            table,
+            SNAPSHOT_SEQ,
+            SNAPSHOT_SEQ,
+        )
+        .await
+        .expect("install succeeds");
 
         assert_eq!(
             journal_handle.last_op(),
@@ -1119,112 +1134,8 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
     }
 }
 
-/// The replica [`transfer_receiver`] builds: replica 0 of a 3-node cluster.
-const TRANSFER_RECEIVER: ReplicaIdentity = ReplicaIdentity {
-    cluster: 1,
-    replica_id: 0,
-    replica_count: 3,
-};
-
-/// The receiver's WAL head, which its certificate is bound to.
-const TRANSFER_RECEIVER_HEAD: u64 = 4;
-
-/// Recorded but never proven, so a restart proves the WAL through the
-/// certificate rather than through the recorded view.
-const ADOPTED_VIEW: u32 = 1;
-
 /// Polls before a stepped install counts as hung. Each one waits a millisecond.
 const INSTALL_POLL_BUDGET: usize = 10_000;
-
-/// A state transfer receiver whose superblock records [`ADOPTED_VIEW`] and a
-/// certificate for [`CERTIFIED_VIEW`] bound to op [`TRANSFER_RECEIVER_HEAD`].
-/// `coordinated` gives it a snapshot coordinator. A simulator replica has none,
-/// so its superblock pairs no checkpoint.
-#[allow(clippy::future_not_send)]
-async fn transfer_receiver(
-    data_dir: &Path,
-    coordinated: bool,
-) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
-    const CLIENT: u128 = 1;
-    const SESSION: u64 = 1;
-    const ACTING_USER: u32 = 7;
-    let metadata_dir = data_dir.join(crate::impls::METADATA_DIR);
-    std::fs::create_dir_all(&metadata_dir).unwrap();
-    let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-        .await
-        .unwrap();
-    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-    let consensus = VsrConsensus::new(
-        TRANSFER_RECEIVER.cluster,
-        TRANSFER_RECEIVER.replica_id,
-        TRANSFER_RECEIVER.replica_count,
-        server_common::sharding::METADATA_GROUP,
-        NoopBus,
-        LocalPipeline::new(),
-    );
-    consensus.init();
-    let mut md = IggyMetadata::new(
-        Some(consensus),
-        Some(journal),
-        None,
-        Some(Rc::new(superblock)),
-        TestMux::default(),
-        coordinated.then(|| data_dir.to_path_buf()),
-    );
-    md.client_table
-        .borrow_mut()
-        .commit_register(
-            CLIENT,
-            ACTING_USER,
-            [0x5a; 32],
-            register_reply(CLIENT, SESSION),
-        )
-        .unwrap();
-    {
-        let consensus = md.consensus.as_ref().unwrap();
-        for request in 1..=TRANSFER_RECEIVER_HEAD {
-            let prepare = md
-                .prepare_request(create_stream_request(
-                    CLIENT,
-                    request,
-                    &format!("s{request}"),
-                ))
-                .expect("CreateStream is client-allowed");
-            consensus.pipeline_message(PlaneKind::Metadata, &prepare);
-            let (op, checksum) = (prepare.header().op, prepare.header().checksum);
-            md.journal
-                .as_ref()
-                .unwrap()
-                .handle()
-                .append(prepare)
-                .await
-                .unwrap();
-            consensus.extend_history_certificate(op, checksum);
-        }
-    }
-    let consensus = md.consensus.as_mut().unwrap();
-    consensus.set_view(ADOPTED_VIEW);
-    consensus.set_log_view(ADOPTED_VIEW);
-    assert!(
-        md.persist_superblock_if_needed(md.consensus.as_ref().unwrap())
-            .await
-    );
-    md
-}
-
-/// The metadata directory as a crash at this instant leaves it.
-fn crash_image(data_dir: &Path) -> tempfile::TempDir {
-    let image = tempfile::tempdir().unwrap();
-    let image_dir = image.path().join(crate::impls::METADATA_DIR);
-    std::fs::create_dir_all(&image_dir).unwrap();
-    for entry in std::fs::read_dir(data_dir.join(crate::impls::METADATA_DIR)).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_type().unwrap().is_file() {
-            std::fs::copy(entry.path(), image_dir.join(entry.file_name())).unwrap();
-        }
-    }
-    image
-}
 
 /// What a restart from `image` decides about its WAL, and the WAL head left
 /// after that decision.
@@ -1402,6 +1313,7 @@ async fn given_a_crash_after_the_transfer_truncate_when_restarting_should_stay_c
         let journal = md.journal.as_ref().unwrap().handle();
         let mut install = Box::pin(md.install_state_transfer(
             &snapshot_bytes,
+            Vec::new(),
             table,
             TRANSFER_FLOOR,
             TRANSFER_FLOOR,
@@ -1521,6 +1433,7 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
             snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
             md.install_state_transfer(
                 &snapshot.encode().unwrap(),
+                Vec::new(),
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
@@ -1598,8 +1511,13 @@ async fn given_a_proven_log_with_a_gap_below_the_snapshot_when_installing_should
     let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
     let bytes = snapshot.encode().unwrap();
-    let mut install =
-        Box::pin(md.install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR));
+    let mut install = Box::pin(md.install_state_transfer(
+        &bytes,
+        Vec::new(),
+        table,
+        TRANSFER_FLOOR,
+        TRANSFER_FLOOR,
+    ));
     let mut image = None;
     let mut outcome = None;
     for _ in 0..INSTALL_POLL_BUDGET {
@@ -1664,6 +1582,7 @@ async fn given_an_install_error_after_the_binding_moved_when_restarting_should_s
         let installed = md
             .install_state_transfer(
                 &snapshot.encode().unwrap(),
+                Vec::new(),
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
@@ -1710,7 +1629,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     std::fs::rename(&wal_path, &saved_wal).unwrap();
     std::fs::create_dir(&wal_path).unwrap();
     let failed = md
-        .install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+        .install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
         .await;
     std::fs::remove_dir(&wal_path).unwrap();
     std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -1727,7 +1646,13 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     let mut older = IggySnapshot::create(&TestMux::default(), OLDER, 1).unwrap();
     older.snapshot_mut().client_table = Some(older_table.to_snapshot());
     let refused = md
-        .install_state_transfer(&older.encode().unwrap(), older_table, OLDER, OLDER)
+        .install_state_transfer(
+            &older.encode().unwrap(),
+            Vec::new(),
+            older_table,
+            OLDER,
+            OLDER,
+        )
         .await;
     assert!(
         matches!(refused, Err(SnapshotError::InvalidState(_))),
@@ -1761,7 +1686,13 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
         let expected_state = retry.encode().unwrap();
         retry.snapshot_mut().client_table = Some(table.to_snapshot());
         let retried = md
-            .install_state_transfer(&retry.encode().unwrap(), table, retry_floor, retry_floor)
+            .install_state_transfer(
+                &retry.encode().unwrap(),
+                Vec::new(),
+                table,
+                retry_floor,
+                retry_floor,
+            )
             .await
             .unwrap();
         assert_eq!(retried.installed_frontier, retry_floor);
@@ -1811,7 +1742,7 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     std::fs::rename(&wal_path, &saved_wal).unwrap();
     std::fs::create_dir(&wal_path).unwrap();
     let failed = md
-        .install_state_transfer(&first, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+        .install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
         .await;
     std::fs::remove_dir(&wal_path).unwrap();
     std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -1824,7 +1755,7 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     // A crash once a rewritten snapshot is durable, before its superblock write.
     STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::DirectorySynced));
     let installed = md
-        .install_state_transfer(&second, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+        .install_state_transfer(&second, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
         .await;
     let image = crash_image(directory.path());
     let boundary = STOP_CHECKPOINT_AFTER.take();
@@ -1885,7 +1816,13 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
     std::fs::rename(&wal_path, &saved_wal).unwrap();
     std::fs::create_dir(&wal_path).unwrap();
     let failed = md
-        .install_state_transfer(&snapshot.encode().unwrap(), table, INSTALLED, INSTALLED)
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            INSTALLED,
+            INSTALLED,
+        )
         .await;
     std::fs::remove_dir(&wal_path).unwrap();
     std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -1921,9 +1858,15 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
     assert_eq!(recovered.snapshot_checkpoint.0, INSTALLED);
 
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
-    md.install_state_transfer(&snapshot.encode().unwrap(), table, INSTALLED, INSTALLED)
-        .await
-        .unwrap();
+    md.install_state_transfer(
+        &snapshot.encode().unwrap(),
+        Vec::new(),
+        table,
+        INSTALLED,
+        INSTALLED,
+    )
+    .await
+    .unwrap();
     md.checkpoint_if_needed(consensus, journal).await;
     assert_eq!(consensus.commit_min(), INSTALLED);
     assert!(!coordinator.checkpoint_pending.get());
@@ -1950,8 +1893,13 @@ async fn given_a_vouched_suffix_when_commits_walk_during_snapshot_io_should_pres
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
     let bytes = snapshot.encode().unwrap();
     let held = SNAPSHOT_IO.lock().await;
-    let mut install =
-        Box::pin(md.install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR));
+    let mut install = Box::pin(md.install_state_transfer(
+        &bytes,
+        Vec::new(),
+        table,
+        TRANSFER_FLOOR,
+        TRANSFER_FLOOR,
+    ));
     assert!(futures::poll!(&mut install).is_pending());
     consensus.advance_commit_max(TRANSFER_RECEIVER_HEAD);
     md.commit_journal().await;

@@ -48,9 +48,15 @@ Command-line arguments include `--replica-id`, `--fresh` (`-f`), `--with-default
 
 Deploy compatible server and SDK releases together. A rolling server upgrade requires a pair of stable releases listed in the [release compatibility table](#upgrade-recovery). For example, builds that require partition incarnation numbers reject control frames from older builds that send incarnation zero. Those builds cannot complete partition view changes together.
 
-The `IGGY-REVISION-CHECKSUMS-1` storage gate keeps data directories marked
-`IGGY-TIERED-SEGMENT-CHAIN-2`. Every older marker requires fresh storage, and the
-gate rejects those directories without modifying them.
+The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
+`IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` and re-marks them.
+Every older marker requires fresh storage, and the gate rejects those directories
+without modifying them.
+The metadata snapshot keeps its streams in segment files, and snapshot format 23
+lists them. This build still reads formats 21 and 22, so a restart of all nodes on
+it keeps the data of such a directory. A build from before that change reads no
+format 23 snapshot. So boot replaces the marker ahead of every other write, and
+such a build then refuses the directory.
 A partition of a tiered topic keeps a chain file, and its older segments live
 only in the object store. A build from before tiered storage would read such a
 partition as one that lost data, so `IGGY-METADATA-CHANGE-LOG-2` data directories
@@ -79,7 +85,7 @@ wire change that SDKs from before this release cannot decode.
 
 The preceding storage format, `IGGY-METADATA-CHANGE-LOG-2`, used replica wire revision 3. It introduced batched session finalization (op 70) and refused directories marked `IGGY-METADATA-CHANGE-LOG-1` before writing to them.
 
-Server 0.10.1-edge.2 records the account revision and source personal access token used to establish a session. Replica wire revision 4 introduced its replicated registration and password-change requests. State transfer uses client table format `ICT6` and metadata snapshot format 21.
+Server 0.10.1-edge.2 records the account revision and source personal access token used to establish a session. Replica wire revision 4 introduced its replicated registration and password-change requests. State transfer in revision 4 uses client table format `ICT6` and metadata snapshot format 21.
 
 When moving from a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, start each replica with fresh storage. Boot refuses a directory marked `IGGY-METADATA-CHANGE-LOG-2`, `IGGY-METADATA-CHANGE-LOG-3` or `IGGY-TIERED-SEGMENT-CHAIN-1` before changing it. After upgrading from a build that predates the credential change, sign in again over HTTP or in the web UI.
 
@@ -93,11 +99,13 @@ Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admissio
 
 Replica wire revision 9 lets a geo topic add partitions: a shadow topic adds them through a new shadow operation, and the partitions added to a geo or shadow topic take the topic's created revision.
 
-Replica wire revision 10 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. To move from revision 8 or 9 to 10, stop every node, keep its data directory and restart all nodes on the new build.
-
 Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
+Replica wire revision 10 raises the metadata snapshot to format 23, whose streams section lists segment files, and introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. It still reads formats 21 and 22. To move to it from revision 4, 5, 6, 7, 8 or 9 on `IGGY-TIERED-SEGMENT-CHAIN-2` or `IGGY-REVISION-CHECKSUMS-1`, stop every node, keep its data directory and restart all nodes on the new build.
+
 The first start replaces the marker, and an older build then refuses the directory. If you may need to roll back, take the backup in [Upgrade recovery](#upgrade-recovery) before that start.
+
+Replica wire revision 11 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. To move from revision 8, 9 or 10 to 11, stop every node, keep its data directory and restart all nodes on the new build.
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -125,7 +133,7 @@ The server no longer generates a root password when `IGGY_ROOT_USERNAME` and `IG
 
 Releases up to 0.9 printed a generated password to stdout, and 0.9 also wrote it to the log file. Change any root password that was generated, and delete log files and container logs that still hold it. Snapshots redact that legacy log line.
 
-Data directories with a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2` must be wiped before upgrading. The storage-format check rejects them before metadata replay. There is no in-place upgrade or automatic migration for them.
+The restart described above takes over a data directory marked `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2`. The storage-format check rejects a data directory with an older marker before metadata replay. There is no in-place upgrade or automatic migration for such a directory. Keep it unchanged and use the offline cutover above with a separate, empty storage path.
 
 After storage-format admission, a checkpoint above op 0 preserves initialized metadata. An empty checkpoint at op 0 does not prove that root exists. Without an initialized checkpoint, startup searches the current-format journal for root creation at op 1 because repair can write operations out of order. A journal with complete entries but no validated root creation is rejected before replay.
 
@@ -1585,11 +1593,15 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocol 0.12.3 at login. Replica wire revision 10 is checked separately when servers connect.
+This checkout accepts client protocol 0.12.3 at login. Replica wire revision 11 is checked separately when servers connect.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot formats 21 and 22 are readable, and this build writes 22. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4, 5, 6 or 7 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` and a readable snapshot format can reuse its directories in a coordinated restart to revision 9.
+Metadata snapshot formats 21, 22 and 23 are readable, and this build writes 23. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
+
+A revision 4, 5, 6, 7, 8, 9 or 10 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 11. An older build then refuses them. See [Upgrading](#upgrading).
+
+Each node keeps its format 21 or 22 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 23 snapshot. Until then a state transfer can ship the older snapshot.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The
@@ -1603,7 +1615,7 @@ Replacing the binary does not migrate old data. Use the offline re-ingestion
 procedure above for an upgrade. A recovery from a backup must use a separately
 verified, compatible backup; copying a format marker is not a migration.
 
-Within compatible `IGGY-REVISION-CHECKSUMS-1` storage, this release reads superblock
+Within compatible `IGGY-METADATA-SEGMENTS-1` storage, this release reads superblock
 envelope versions 1 and 2 and writes version 2. Legacy 66- and 74-byte consensus
 records remain readable. New records atomically retain an adopted view, its
 advertised head and exact prepare headers alongside the existing consensus state.

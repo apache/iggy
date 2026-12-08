@@ -1736,6 +1736,7 @@ mod tests {
     };
     use iggy_common::{IggyByteSize, IggyError, IggyTimestamp, PartitionStats, variadic};
     use message_bus::IggyMessageBus;
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{
         Partition as TopicPartition, Stream, Streams, StreamsInner, Topic,
     };
@@ -2188,7 +2189,7 @@ mod tests {
         let mut stream = Stream::default();
         stream.topics.insert(topic);
         let mut streams = StreamsInner::default();
-        streams.items.insert(Arc::new(stream));
+        streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let segment_size = IggyByteSize::from(SEGMENT_SIZE_BYTES);
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,

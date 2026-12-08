@@ -164,18 +164,21 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// topic take new partitions under its policy `grow_only`, and gives the
 /// partitions added to a geo or shadow topic the topic's created revision.
 /// An earlier build cannot decode the new kind, refuses the growth of a geo
-/// topic and stamps those partitions with another revision. Revision 10 adds
-/// the `geo_link` mode of a geo topic: the adoption of a shadow topic carries
-/// mode code 2, the metadata snapshot and the options of a topic name
-/// `geo_link`, and a `geo_link` topic and its shadow store `tiered_storage`
-/// and persisted durability as derived options. A `SendMessages` prepare of a
-/// linked shadow partition carries a node-internal batch flag: its batch keeps
-/// the offsets and timestamps of the cluster it was pulled from. The
-/// partitions added to a `geo_link` topic or its shadow take the topic's
-/// created revision. An earlier build cannot decode the mode, refuses the
-/// flag, stamps such a batch with offsets of its own, and gives those
-/// partitions another revision.
-pub const REPLICA_WIRE_REVISION: u32 = 10;
+/// topic and stamps those partitions with another revision. Revision 10 raises
+/// the metadata snapshot to format 23, whose streams section can list segment
+/// files, and a state transfer ships each listed file as an artifact of kind 5.
+/// An earlier build reads no such snapshot and no such artifact. Revision 10
+/// still reads a snapshot of format 21 or 22. Revision 11 adds the `geo_link`
+/// mode of a geo topic: the adoption of a shadow topic carries mode code 2,
+/// the metadata snapshot and the options of a topic name `geo_link`, and a
+/// `geo_link` topic and its shadow store `tiered_storage` and persisted
+/// durability as derived options. A `SendMessages` prepare of a linked shadow
+/// partition carries a node-internal batch flag: its batch keeps the offsets
+/// and timestamps of the cluster it was pulled from. The partitions added to a
+/// `geo_link` topic or its shadow take the topic's created revision. An
+/// earlier build cannot decode the mode, refuses the flag, stamps such a batch
+/// with offsets of its own, and gives those partitions another revision.
+pub const REPLICA_WIRE_REVISION: u32 = 11;
 
 /// Oldest protocol version this build accepts at login.
 ///

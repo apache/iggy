@@ -23,7 +23,9 @@ use crate::stm::result::{
     DeleteStreamResult, DeleteTopicResult, TruncatePartitionResult, UpdateStreamResult,
     UpdateTopicResult,
 };
+use crate::stm::segment::tests::{encode_files, every_stream, folded, snapshot_items};
 use crate::stm::snapshot::Snapshotable;
+use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
 use crate::stm::stream::{Streams, Topic, TruncatePartitionRequest};
 use iggy_binary_protocol::WireOptions;
@@ -1054,7 +1056,7 @@ fn given_shadow_streams_and_a_retirement_when_asking_for_an_origins_clusters_sho
         .push(RETIRED_CLUSTER);
     let removed = inner.items.iter().map(|(id, _)| id).collect::<Vec<_>>();
     for id in removed {
-        inner.items.make_mut(id).unwrap().shadow = None;
+        inner.items.make_mut(id, WITHOUT_OP).unwrap().shadow = None;
     }
 
     assert_eq!(
@@ -1643,4 +1645,55 @@ fn given_a_restored_topic_when_restored_from_a_snapshot_should_keep_its_recovery
     });
     assert_eq!(recovered_from, Some(RETIRED_CLUSTER));
     assert_eq!(revisions, [RETIRED_REVISION, RETIRED_REVISION]);
+}
+
+const FILE_BYTES_MAX: u64 = 1_024;
+const DETACHED_AT: u64 = 500;
+
+/// Takes a checkpoint of every stream of `inner` and runs `request` at
+/// the next op. Then takes a checkpoint of the streams written after the
+/// first one. Fails unless `request` changed a stream and the two
+/// checkpoints restore the state.
+fn assert_next_checkpoint_holds_the_change(mut inner: StreamsInner, request: &ShadowTopicRequest) {
+    let base = encode_files(every_stream(&inner), FILE_BYTES_MAX, usize::MAX);
+    let floor = inner.apply_context.metadata_op;
+
+    assert_eq!(apply(&mut inner, floor + 1, request).code, 0);
+
+    let state = snapshot_items(&inner);
+    assert_ne!(folded(&base), state, "the request changed no stream");
+    let delta = encode_files(inner.written_after(floor), FILE_BYTES_MAX, usize::MAX);
+    assert_eq!(folded(delta.iter().chain(&base)), state);
+}
+
+#[test]
+fn given_a_shadow_stream_when_renamed_after_a_checkpoint_should_be_in_the_next_checkpoint() {
+    let (inner, stream_id) = shadowed();
+    let rename = ShadowTopicRequest::RenameStream {
+        stream_id,
+        source: source(),
+        name: name("__shadow_dc-b_billing"),
+    };
+
+    assert_next_checkpoint_holds_the_change(inner, &rename);
+}
+
+#[test]
+fn given_a_shadow_topic_when_detached_after_a_checkpoint_should_be_in_the_next_checkpoint() {
+    let (inner, stream_id) = shadowed();
+    let detach = ShadowTopicRequest::DetachTopic {
+        target: target(stream_id),
+        deleted_at: DETACHED_AT,
+    };
+
+    assert_next_checkpoint_holds_the_change(inner, &detach);
+}
+
+#[test]
+fn given_a_shadow_topic_when_its_read_cache_is_set_after_a_checkpoint_should_be_in_the_next_checkpoint()
+ {
+    let (inner, stream_id) = shadowed();
+    let set = read_cache_of(stream_id, Some(16 * MIB), Some(0));
+
+    assert_next_checkpoint_holds_the_change(inner, &set);
 }

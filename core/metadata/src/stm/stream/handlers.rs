@@ -110,7 +110,9 @@ impl StateHandler for CreateStreamRequest {
             topic_index: AHashMap::default(),
             topics_by_creation: BTreeSet::new(),
         };
-        let inserted = state.items.insert(Arc::new(stream));
+        let inserted = state
+            .items
+            .insert(Arc::new(stream), state.apply_context.metadata_op);
         debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
         state.index.insert(name_arc, id);
         state.created_index.insert((timestamp.as_micros(), id));
@@ -201,7 +203,10 @@ impl StateHandler for UpdateStreamResolvedRequest {
         }
         let before = stream_body(stream);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateStreamResult::StreamNotFound);
         };
         if let Some(name) = new_name {
@@ -259,7 +264,9 @@ impl StateHandler for DeleteStreamRequest {
         // reused slab id starts with fresh stats. Before the removal: the
         // committed tree is what names the entries.
         state.stats_registry.remove_stream(stream_id, stream);
-        let removed = state.items.remove(stream_id);
+        let removed = state
+            .items
+            .remove(stream_id, state.apply_context.metadata_op);
         state.index.remove(&name);
         state
             .created_index
@@ -480,7 +487,10 @@ pub fn create_topic(
         .stats_registry
         .topic(stream_id, topic_id, parent_stats);
 
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
 
@@ -735,7 +745,10 @@ impl StateHandler for UpdateTopicResolvedRequest {
         }
         let before = topic_body(stream, topic);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
         };
         let Some(topic) = stream.topics.get_mut(topic_id) else {
@@ -820,7 +833,10 @@ impl StateHandler for RewrapStreamKeysRequest {
             before
                 .entry(stream_id)
                 .or_insert_with(|| stream_body(stream));
-            let Some(stream) = state.items.make_mut(stream_id) else {
+            let Some(stream) = state
+                .items
+                .make_mut(stream_id, state.apply_context.metadata_op)
+            else {
                 continue;
             };
             stream.options.insert(
@@ -943,7 +959,10 @@ impl StateHandler for DeleteTopicRequest {
             return reply;
         }
         let (requested_op, actor) = state.deletion_origin();
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(DeleteTopicResult::StreamNotFound);
         };
 
@@ -1110,7 +1129,10 @@ pub fn add_partitions(
     state.namespace_revision = state.revision;
     let created_revision = incarnation.unwrap_or(new_revision);
 
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
     };
     let Some(topic) = stream.topics.get_mut(topic_id) else {
@@ -1209,7 +1231,7 @@ impl StateHandler for DeletePartitionsRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);

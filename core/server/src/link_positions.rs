@@ -690,6 +690,7 @@ mod tests {
     use iggy_object_store::PositionValue;
     use metadata::permissioner::Permissioner;
     use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Partition, Stream, Topic};
 
     use super::*;
@@ -751,8 +752,8 @@ mod tests {
         });
         shadow_stream.topics.insert(shadow_topic);
         let mut inner = StreamsInner::default();
-        inner.items.insert(Arc::new(own));
-        inner.items.insert(Arc::new(shadow_stream));
+        inner.items.insert(Arc::new(own), WITHOUT_OP);
+        inner.items.insert(Arc::new(shadow_stream), WITHOUT_OP);
         inner
     }
 

@@ -33,6 +33,7 @@ use super::{
     invalid, segment_path,
 };
 use crate::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use crate::write_back::WriteBackCursor;
 
 pub(super) const SEGMENT_STATE_FLAG: usize = 99;
 pub(super) const SEGMENT_STATE_OFFSET: usize = 128;
@@ -92,6 +93,17 @@ pub(super) struct SegmentState {
 pub(super) struct SegmentFile<F> {
     file: F,
     reserved_end: u64,
+    write_back: WriteBackCursor,
+}
+
+impl<F> SegmentFile<F> {
+    fn new(file: F, reserved_end: u64) -> Self {
+        Self {
+            file,
+            reserved_end,
+            write_back: WriteBackCursor::default(),
+        }
+    }
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
@@ -592,6 +604,30 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok((charge, &mut segment.file))
     }
 
+    /// Returns whether a write-back started.
+    pub(super) fn start_segment_write_back(&mut self) -> bool {
+        let Some(tail) = self.state.segment_storage.map(|segments| segments.tail) else {
+            return false;
+        };
+        self.segment_files
+            .get_mut(&tail.key())
+            .is_some_and(|segment| {
+                segment
+                    .write_back
+                    .advance(&segment.file, tail.position.length)
+                    .is_some()
+            })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn segment_write_back(&self) -> u64 {
+        self.state.segment_storage.map_or(0, |segments| {
+            self.segment_files[&segments.tail.key()]
+                .write_back
+                .started_through()
+        })
+    }
+
     /// Barrier over every body and link this journal wrote, leaving the dirty
     /// flags alone. Split out of [`Self::sync_segment_files`] so that
     /// `PartitionPrepareJournal::sync` can overlap it with the WAL file's own
@@ -883,13 +919,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let path = cursor.path(&self.directory);
             match self.storage.open(&path, OpenMode::ReadWrite).await {
                 Ok(file) => {
-                    self.segment_files.insert(
-                        key,
-                        SegmentFile {
-                            file,
-                            reserved_end: 0,
-                        },
-                    );
+                    self.segment_files.insert(key, SegmentFile::new(file, 0));
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && cursor.position.length == 0 =>
@@ -908,6 +938,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment lost durably published bytes"));
         }
         segment.file.truncate(cursor.position.length).await?;
+        segment.write_back.truncate(cursor.position.length);
         // Truncating frees the reservation past the new length, reserved
         // blocks included, so what it covered no longer holds.
         if self.preallocate_segments {
@@ -941,7 +972,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 None => 0,
             };
             self.segment_files
-                .insert(key, SegmentFile { file, reserved_end });
+                .insert(key, SegmentFile::new(file, reserved_end));
             return Ok(());
         }
         let parent = self.segment_directory()?.to_path_buf();
@@ -978,7 +1009,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.segment_files_dirty = true;
         self.segment_links_dirty = true;
         self.segment_files
-            .insert(key, SegmentFile { file, reserved_end });
+            .insert(key, SegmentFile::new(file, reserved_end));
         // Establish the inode and links before buffered appends can be acknowledged.
         // A later shutdown barrier must not need a new directory descriptor.
         self.sync_segment_files().await?;

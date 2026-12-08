@@ -5920,6 +5920,7 @@ dependencies = [
  "iggy_binary_protocol",
  "iggy_common",
  "iggy_kafka_wire",
+ "ipnet",
  "kafka-protocol",
  "libc",
  "prometheus-client",
@@ -7210,6 +7211,7 @@ name = "metadata"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "bit-set 0.11.1",
  "blake3",
  "bytemuck",
  "bytes",
@@ -7220,6 +7222,7 @@ dependencies = [
  "iggy_common",
  "journal",
  "left-right",
+ "libc",
  "message_bus",
  "paste",
  "rmp",
@@ -10189,6 +10192,7 @@ dependencies = [
  "human-repr",
  "iggy_binary_protocol",
  "iggy_common",
+ "io-uring",
  "nix",
  "opentelemetry",
  "opentelemetry-appender-tracing",

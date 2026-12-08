@@ -28,6 +28,7 @@ use crate::stm::lifecycle::{
 };
 use crate::stm::partition_directory::PartitionDirectory;
 use crate::stm::result::{ApplyReply, CreateTopicResult, TruncatePartitionResult};
+use crate::stm::segment::StreamSegmentRef;
 use crate::stm::shadow::{
     RetiredOrigin, ShadowStream, ShadowTopic, ShadowTopicRequest, is_shadow_stream_name,
 };
@@ -35,6 +36,7 @@ use crate::stm::snapshot::{
     FillSnapshot, MetadataCapture, SnapshotError, Snapshotable, encode_array_len, encode_map_len,
     encode_value,
 };
+use crate::stm::stamped_slab::StampedSlab;
 use crate::stm::walk::{Directed, range_after, slice_after};
 use crate::stm::{ApplyContext, StateHandler};
 use crate::{collect_handlers, define_state, impl_fill_restore};
@@ -72,7 +74,7 @@ use iggy_common::{
     TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType, fix_options_by_mode,
 };
 use serde::{Deserialize, Serialize};
-use server_common::sharding::{IggyNamespace, MAX_PARTITIONS};
+use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
@@ -1242,9 +1244,10 @@ define_state! {
     Streams {
         pub(crate) index: AHashMap<Arc<str>, usize>,
         // Each stream sits behind an `Arc`, so a checkpoint capture copies
-        // pointers. Change a stream only through `IdSlab::make_mut`, which
-        // copies it while a capture still shares it.
-        pub items: IdSlab<Arc<Stream>>,
+        // pointers. Change a stream only through `StampedSlab::make_mut`,
+        // which copies it while a capture still shares it and records the op
+        // that a checkpoint finds the change by.
+        pub items: StampedSlab<Stream>,
         // Monotonic counter bumped by every commit that creates, removes or
         // truncates partitions, by the final consumer group delete, and by a
         // few ownership and lifecycle commits. Each new partition takes it as
@@ -1546,7 +1549,7 @@ impl StateHandler for TruncatePartitionRequest {
             if self.up_to_offset > partition.deleted_up_to_offset
                 && let Some(partition) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
@@ -1632,7 +1635,7 @@ impl StateHandler for RecordRetirementDebtRequest {
             }
             let Some(partition) = state
                 .items
-                .make_mut(namespace.stream_id())
+                .make_mut(namespace.stream_id(), state.apply_context.metadata_op)
                 .and_then(|stream| stream.topics.get_mut(namespace.topic_id()))
                 .and_then(|topic| {
                     find_partition_mut(&mut topic.partitions, namespace.partition_id())
@@ -1991,6 +1994,31 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` so a version 21 snapshot restores with no admission.
     #[serde(default)]
     pub cluster: ClusterState,
+    /// The segment files that hold the streams, oldest first. The streams
+    /// are in `items` or in these files, never in both.
+    ///
+    /// `#[serde(default)]` because a section of format 21 or 22 ends ahead of
+    /// this list. Its streams are in `items`, which is what an empty list says.
+    #[serde(default)]
+    pub segments: Vec<StreamSegmentRef>,
+}
+
+#[cfg(any(test, feature = "simulator"))]
+impl StreamsSnapshot {
+    /// This section with the totals of each stream and topic at zero. A
+    /// checkpoint reads the totals while it encodes, so two snapshots of one
+    /// commit can differ in them.
+    #[must_use]
+    pub(crate) fn without_stats(mut self) -> Self {
+        const NO_STATS: (u64, u64, u32) = (0, 0, 0);
+        for (_, stream) in &mut self.items {
+            stream.stats = NO_STATS.into();
+            for (_, topic) in &mut stream.topics {
+                topic.stats = NO_STATS.into();
+            }
+        }
+        self
+    }
 }
 
 /// The Streams section of one commit, holding each stream by pointer.
@@ -2009,6 +2037,7 @@ pub struct StreamsCapture {
     lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
+    pub(crate) segments: Vec<StreamSegmentRef>,
 }
 
 impl StreamsInner {
@@ -2020,12 +2049,46 @@ impl StreamsInner {
                 .iter()
                 .map(|(stream_id, stream)| (stream_id, Arc::clone(stream)))
                 .collect(),
+            ..self.capture_root()
+        }
+    }
+
+    /// The section without its streams, as a root holds it. The streams of
+    /// that root are in segment files, see [`Self::changes`].
+    fn capture_root(&self) -> StreamsCapture {
+        StreamsCapture {
+            items: Vec::new(),
             revision: self.revision,
             namespace_revision: self.namespace_revision,
             lifecycle_intents: self.lifecycle_intents.clone(),
             retired_origins: self.retired_origins.clone(),
             cluster: self.cluster.clone(),
+            segments: Vec::new(),
         }
+    }
+
+    /// The streams that a checkpoint writes to its segment files, ascending
+    /// by id. With a `floor` they are the streams of [`Self::written_after`].
+    /// Without one they are every stream, and no entry is `None`.
+    pub(crate) fn changes(&self, floor: Option<u64>) -> Vec<(usize, Option<Arc<Stream>>)> {
+        floor.map_or_else(
+            || {
+                self.items
+                    .iter()
+                    .map(|(stream_id, stream)| (stream_id, Some(Arc::clone(stream))))
+                    .collect()
+            },
+            |floor| self.written_after(floor),
+        )
+    }
+
+    /// The streams that a commit above `floor` wrote, ascending by id, with
+    /// `None` for a stream that is gone.
+    pub(crate) fn written_after(&self, floor: u64) -> Vec<(usize, Option<Arc<Stream>>)> {
+        self.items
+            .written_after(floor)
+            .map(|(stream_id, stream)| (stream_id, stream.cloned()))
+            .collect()
     }
 }
 
@@ -2037,7 +2100,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 6;
+const STREAMS_SNAPSHOT_FIELDS: usize = 7;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -2048,8 +2111,8 @@ const KEYED_FIELDS: usize = 2;
 /// Writes what the derived `Serialize` of [`StreamsSnapshot`] writes for a
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
-/// [`LifecycleIntentsEncoder`], then the retired origins and the cluster
-/// membership.
+/// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
+/// membership and the segment list.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2065,6 +2128,8 @@ pub(crate) struct StreamsEncoder {
     /// writes them whole.
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
+    /// One entry for each segment file, so the last step writes them whole.
+    segments: Vec<StreamSegmentRef>,
     headers_written: bool,
 }
 
@@ -2077,6 +2142,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             lifecycle_intents: capture.lifecycle_intents.into(),
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
+            segments: capture.segments,
             headers_written: false,
         }
     }
@@ -2098,12 +2164,7 @@ impl StreamsEncoder {
             return Ok(true);
         }
         if let Some((stream_id, stream)) = self.streams.next() {
-            encode_array_len(out, KEYED_FIELDS)?;
-            encode_value(out, &stream_id)?;
-            self.stream = Some(StreamSteps {
-                stream,
-                next: StreamStep::Head,
-            });
+            self.stream = Some(StreamSteps::begin(out, stream_id, stream)?);
             return Ok(true);
         }
         if let Some((revision, namespace_revision)) = self.revisions.take() {
@@ -2115,6 +2176,7 @@ impl StreamsEncoder {
         }
         encode_value(out, &self.retired_origins)?;
         encode_value(out, &self.cluster)?;
+        encode_value(out, &self.segments)?;
         Ok(false)
     }
 }
@@ -2153,15 +2215,30 @@ enum StreamStep {
 /// Writes what the derived `Serialize` of [`StreamSnapshot`] writes for a
 /// [`Stream`], one [`StreamStep`] at a time.
 #[derive(Debug)]
-struct StreamSteps {
+pub(crate) struct StreamSteps {
     stream: Arc<Stream>,
     next: StreamStep,
 }
 
 impl StreamSteps {
+    /// Start the entry of `stream` in [`StreamsSnapshot::items`]: its key, then
+    /// the steps of the stream.
+    pub(crate) fn begin(
+        out: &mut Vec<u8>,
+        stream_id: usize,
+        stream: Arc<Stream>,
+    ) -> Result<Self, SnapshotError> {
+        encode_array_len(out, KEYED_FIELDS)?;
+        encode_value(out, &stream_id)?;
+        Ok(Self {
+            stream,
+            next: StreamStep::Head,
+        })
+    }
+
     /// Append the next step to `out` and return whether steps remain.
     #[allow(clippy::too_many_lines)]
-    fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
+    pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
         let stream = self.stream.as_ref();
         self.next = match self.next {
             StreamStep::Head => {
@@ -2369,6 +2446,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             lifecycle_intents: capture.lifecycle_intents,
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
+            segments: capture.segments,
         }
     }
 }
@@ -2425,6 +2503,8 @@ impl Snapshotable for Streams {
     fn from_snapshot(
         snapshot: Self::Snapshot,
     ) -> Result<Self, crate::stm::snapshot::SnapshotError> {
+        snapshot.validate_segments_folded()?;
+        snapshot.validate_stream_keys()?;
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
@@ -2444,6 +2524,34 @@ impl Snapshotable for Streams {
 const PARTITION_IDS_DO_NOT_ASCEND: &str = "partition ids of a topic do not ascend";
 
 impl StreamsSnapshot {
+    /// A restore takes its streams from `items` and never opens a listed
+    /// file, so the files must be folded into `items` first.
+    pub(crate) const fn validate_segments_folded(&self) -> Result<(), SnapshotError> {
+        if self.segments.is_empty() {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "the root needs its segment files",
+            ))
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key, so a key that no
+    /// stream can hold must not reach it.
+    pub(crate) fn validate_stream_keys(&self) -> Result<(), SnapshotError> {
+        let admitted = self
+            .items
+            .iter()
+            .all(|(stream_key, _)| admits_slab_key(*stream_key, MAX_STREAMS));
+        if admitted {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "a stream key is past the stream limit",
+            ))
+        }
+    }
+
     pub(crate) fn validate_partition_members(&self) -> Result<(), SnapshotError> {
         let valid = self
             .items
@@ -2612,7 +2720,7 @@ impl StreamsInner {
             stream_entries.push((slab_key, Arc::new(stream)));
         }
 
-        let items: IdSlab<Arc<Stream>> = stream_entries.into_iter().collect();
+        let items: StampedSlab<Stream> = stream_entries.into_iter().collect();
         let mut lifecycle_intents = snapshot.lifecycle_intents;
         for intent in lifecycle_intents.values_mut() {
             intent.rebuild_partition_index();
@@ -2668,7 +2776,18 @@ impl_fill_restore!(Streams, streams);
 
 impl FillSnapshot<MetadataCapture> for Streams {
     fn fill_snapshot(&self, capture: &mut MetadataCapture) -> Result<(), SnapshotError> {
-        capture.streams = Some(self.capture());
+        // One read, so the root, the changes and the count belong to the same
+        // commit.
+        let (root, changes, stream_count) = self.inner.read(|inner| {
+            (
+                inner.capture_root(),
+                inner.changes(capture.floor),
+                inner.items.len(),
+            )
+        });
+        capture.streams = Some(root);
+        capture.changes = changes;
+        capture.stream_count = stream_count;
         Ok(())
     }
 }

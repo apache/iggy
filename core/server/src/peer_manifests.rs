@@ -666,6 +666,7 @@ pub mod selection_fixtures {
 mod tests {
     use super::*;
     use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
 
     /// The origin and the peer's topic id of each copy target.
     fn targeted(dc_b_topics: &[&str]) -> Vec<(String, usize)> {
@@ -738,7 +739,7 @@ mod tests {
         let linked_topic_id = 2;
         inner
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, WITHOUT_OP)
             .and_then(|stream| stream.topics.get_mut(linked_topic_id))
             .and_then(|topic| topic.shadow.as_mut())
             .expect("the shadow topic us")
