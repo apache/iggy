@@ -25,8 +25,7 @@
 //! `NotConnected`.
 
 use super::connect::{
-    ConnectCoordinator, accepts_state, is_same_address, is_same_spelling, node_address,
-    transport_port,
+    ConnectCoordinator, accepts_state, is_same_spelling, node_address, replica_at, transport_port,
 };
 use super::{
     Dialer, Link, OPERATION_TIMEOUT, backoff, event_channel, exchange, lost_link,
@@ -1085,23 +1084,23 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The replica that the bootstrap link reaches. With one replica in the
-    /// roster, that replica, because no other one serves this transport.
+    /// The replica that the bootstrap link reaches, told by the address of
+    /// its socket. With one replica in the roster, that replica, because no
+    /// other one serves this transport.
     async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
-        let (link, endpoint) = {
-            let table = self.table();
-            let bootstrap = table.bootstrap.as_ref()?;
-            (Arc::clone(&bootstrap.link.link), bootstrap.endpoint.clone())
-        };
+        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
         if wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
-        for (id, replica) in wanted {
-            if is_same_address(&endpoint, replica).await {
-                return Some((link, *id));
-            }
-        }
-        None
+        let peer = link.peer();
+        let Some(id) = replica_at(peer, wanted).await else {
+            info!(
+                "The bootstrap link reached {peer}, which no single replica of the roster names."
+            );
+            return None;
+        };
+        info!("The bootstrap link reached replica {id} at {peer}.");
+        Some((link, id))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -1507,6 +1506,8 @@ mod tests {
 
     /// A load balancer in front of the cluster, outside its roster.
     const BALANCER: &str = "10.0.9.9:8090";
+    /// A name with an address for each replica.
+    const CLUSTER_NAME: &str = "cluster.invalid:8090";
 
     fn slot_endpoints(links: &ReplicaLinks) -> Vec<(u8, String)> {
         links
@@ -1648,6 +1649,30 @@ mod tests {
             cluster.open_connections(BALANCER) == 0
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_name_of_every_replica_when_it_reaches_a_follower_should_adopt_the_link_for_that_follower()
+     {
+        let cluster = FakeCluster::new(3);
+        cluster
+            .aliases
+            .lock()
+            .unwrap()
+            .insert(CLUSTER_NAME.to_owned(), endpoint(1));
+        let links = links(&cluster, CLUSTER_NAME, policy());
+
+        links.connect().await.unwrap();
+        eventually("every slot is ready", || {
+            links.ready_replicas() == [0, 1, 2]
+        })
+        .await;
+
+        assert!(cluster.dials_to(&endpoint(1)).is_empty(), "slot 1 adopted");
+        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
+        assert_eq!(cluster.codes(&endpoint(0)), [BIND_SESSION_CODE]);
+        let primary = links.link(Target::MetadataPrimary).unwrap();
+        assert_eq!(primary.peer().to_string(), endpoint(0));
     }
 
     #[tokio::test(start_paused = true)]

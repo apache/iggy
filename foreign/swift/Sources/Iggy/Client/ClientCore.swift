@@ -915,7 +915,7 @@ actor ClientCore {
         defer { routingLock.unlock() }
         if !walk.checkedLeader {
             walk.checkedLeader = true
-            walk.visited.insert(currentAddress)
+            walk.visited.insert(reachedAddress)
             if try await handleLeaderRedirection() {
                 try await connect()
                 return (true, walk)
@@ -1873,6 +1873,11 @@ actor ClientCore {
         var endpoints: [String]?
     }
 
+    /// The node that the connection reached, else the address it dialed. A
+    /// name with an address for each node reaches any of them, and it
+    /// resolves to the address of every node of the roster.
+    private var reachedAddress: String { connection?.remoteAddress ?? currentAddress }
+
     private func checkLeader() async -> LeaderCheck {
         let clock = ContinuousClock()
         let deadline = clock.now + Self.leaderlessWaitBudget
@@ -1899,10 +1904,11 @@ actor ClientCore {
                 continue
             }
             let leaderAddress = leader.tcpAddress
-            if isSameSpelling(currentAddress, leaderAddress) {
+            let reached = reachedAddress
+            if isSameSpelling(reached, leaderAddress) {
                 return LeaderCheck(redirect: nil, endpoints: endpoints)
             }
-            if await isSameAddress(currentAddress, leaderAddress) {
+            if await isSameAddress(reached, leaderAddress) {
                 return LeaderCheck(redirect: nil, endpoints: endpoints)
             }
             return LeaderCheck(redirect: leaderAddress, endpoints: endpoints)

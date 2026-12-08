@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -179,6 +180,23 @@ final class LeaderAwareness {
         return metadata.nodes().size() == 1 && configured != null
                 ? configured
                 : new ConnectionInfo(node.ip(), node.endpoints().tcp());
+    }
+
+    /**
+     * The node that {@code connection} reached, as an address. A name with an
+     * address for each node reaches any of them and resolves to every node of
+     * the roster, so {@code dialed} stands in only before a channel connects.
+     */
+    static ConnectionInfo reachedNode(AsyncTcpConnection connection, ConnectionInfo dialed) {
+        return Optional.ofNullable(connection)
+                .flatMap(AsyncTcpConnection::reachedAddress)
+                .filter(address -> address.getAddress() != null)
+                .map(LeaderAwareness::target)
+                .orElse(dialed);
+    }
+
+    private static ConnectionInfo target(InetSocketAddress address) {
+        return new ConnectionInfo(address.getAddress().getHostAddress(), address.getPort());
     }
 
     /**

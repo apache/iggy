@@ -16,6 +16,7 @@
 // under the License.
 
 use iggy_common::{ClientState, ClusterNode, IggyError, TransportProtocol};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use tokio::sync::Notify;
 
-/// Bound on one name lookup made to compare two addresses.
+/// Bound on one name lookup of a roster entry.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One node's `host:port`, bracketing a literal IPv6 address. Appending a
@@ -51,8 +52,8 @@ pub(crate) fn transport_port(node: &ClusterNode, transport: TransportProtocol) -
 /// (`localhost` and `[::]` spellings, and a literal address compared as an
 /// address rather than as text).
 ///
-/// Cheap and non-blocking, which is the whole point: the resolving comparison
-/// below is a `getaddrinfo`, and every caller reaches this first.
+/// Cheap and non-blocking: a sweep compares spellings to skip an endpoint it
+/// already has, and a name lookup there could stall it.
 pub(crate) fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
     match (parse_address(addr1), parse_address(addr2)) {
         (Some(sock1), Some(sock2)) => sock1.ip() == sock2.ip() && sock1.port() == sock2.port(),
@@ -60,57 +61,62 @@ pub(crate) fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
     }
 }
 
-/// Check if two addresses refer to the same endpoint
-/// Handles various formats like 127.0.0.1:8090 vs localhost:8090
+/// The replica of `roster` that a link reached, given `peer`, the address of
+/// its socket. The configured endpoint cannot tell: a name with an address
+/// for each node reaches any of them, and it resolves to the address of every
+/// replica.
 ///
-/// A host name and the address it resolves to are one endpoint too: a client
-/// configured as `iggy-server:8090` whose roster advertises `10.0.0.5:8090`
-/// would otherwise dial that node twice per failover sweep, and a single-node
-/// deployment would be treated as a cluster.
-///
-/// Resolution is the last resort, only when the spellings differ and at least
-/// one side is not a literal address. It runs through the runtime's resolver
-/// rather than `ToSocketAddrs`: name lookup is a blocking `getaddrinfo`, and
-/// this is called from the connect and redirect paths, where stalling a
-/// runtime worker on a slow resolver would stall every task sharing it.
-pub(crate) async fn is_same_address(addr1: &str, addr2: &str) -> bool {
-    is_same_address_with(addr1, addr2, resolve_all).await
+/// A literal entry compares as an address, and an entry that is a name
+/// matches when one of its addresses is `peer`. `None` when no entry or more
+/// than one matches, and the replica then dials a link of its own.
+pub(crate) async fn replica_at(peer: SocketAddr, roster: &BTreeMap<u8, String>) -> Option<u8> {
+    replica_at_with(peer, roster, resolve_all).await
 }
 
-/// [`is_same_address`] against a caller-provided resolver, so the fallback can
-/// be exercised without depending on what the machine's resolver answers.
-async fn is_same_address_with<R, F>(addr1: &str, addr2: &str, resolve: R) -> bool
+/// [`replica_at`] against a caller-provided resolver, so names can be matched
+/// without depending on what the machine's resolver answers.
+async fn replica_at_with<R, F>(
+    peer: SocketAddr,
+    roster: &BTreeMap<u8, String>,
+    resolve: R,
+) -> Option<u8>
 where
     R: Fn(String) -> F,
     F: Future<Output = Option<Vec<SocketAddr>>>,
 {
-    if is_same_spelling(addr1, addr2) {
-        return true;
+    let mut found = None;
+    for (id, entry) in roster {
+        let reached = match parse_address(entry) {
+            Some(address) => is_same_socket(address, peer),
+            None => resolve(entry.clone()).await.is_some_and(|addresses| {
+                addresses
+                    .iter()
+                    .any(|&address| is_same_socket(address, peer))
+            }),
+        };
+        if reached {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(*id);
+        }
     }
+    found
+}
 
-    // Two literal addresses that did not compare equal are different
-    // endpoints; resolving them would only hand back what they already say.
-    if parse_address(addr1).is_some() && parse_address(addr2).is_some() {
-        return false;
-    }
-
-    let (Some(first), Some(second)) = (
-        resolve(addr1.to_owned()).await,
-        resolve(addr2.to_owned()).await,
-    ) else {
-        return false;
-    };
-    first.iter().any(|resolved| second.contains(resolved))
+/// A dual-stack socket reports an IPv4 peer as an IPv4-mapped IPv6 address.
+fn is_same_socket(first: SocketAddr, second: SocketAddr) -> bool {
+    first.ip().to_canonical() == second.ip().to_canonical() && first.port() == second.port()
 }
 
 /// Every socket address a host:port spelling resolves to, `None` when the
 /// resolver does not know the name or does not answer in time (which then
-/// compares unequal, at worst costing one extra dial).
+/// matches no peer, at worst costing one extra dial).
 async fn resolve_all(addr: String) -> Option<Vec<SocketAddr>> {
-    // A resolver that never answers must not own the request budget: this
-    // comparison runs on the connect and redirect paths, the redirect one
-    // inside the caller's request deadline, and `lookup_host` has no deadline
-    // of its own.
+    // A resolver that never answers must not hold up the roster, and
+    // `lookup_host` has no deadline of its own. It runs on the runtime's
+    // resolver, because a blocking `getaddrinfo` would stall every task that
+    // shares the worker.
     let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(addr))
         .await
         .ok()?;
@@ -284,57 +290,101 @@ impl Drop for ConnectOwner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    #[tokio::test]
-    async fn test_is_same_address() {
-        assert!(is_same_address("127.0.0.1:8090", "127.0.0.1:8090").await);
-        assert!(is_same_address("localhost:8090", "127.0.0.1:8090").await);
-        assert!(!is_same_address("127.0.0.1:8090", "127.0.0.1:8091").await);
-        assert!(!is_same_address("192.168.1.1:8090", "127.0.0.1:8090").await);
+    const PORT: u16 = 8090;
+
+    fn replica(id: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, id + 1], PORT))
     }
 
-    /// A stand-in resolver: the BDD cluster's spelling of one node, which no
-    /// canonicalization rewrites, so only the resolving comparison can equate
-    /// the two. `None` for anything else, like a name the resolver does not
+    fn literal_roster() -> BTreeMap<u8, String> {
+        (0..3).map(|id| (id, replica(id).to_string())).collect()
+    }
+
+    /// A stand-in resolver: each `node-<id>` name resolves to its replica,
+    /// and `cluster` to every replica, as a name with an A record per node
+    /// does. `None` for anything else, like a name the resolver does not
     /// know.
-    async fn resolve_bdd_leader(addr: String) -> Option<Vec<SocketAddr>> {
-        match addr.as_str() {
-            "iggy-leader:8091" | "172.28.0.101:8091" => {
-                Some(vec![SocketAddr::from(([172, 28, 0, 101], 8091))])
-            }
-            _ => None,
+    async fn resolve_cluster(addr: String) -> Option<Vec<SocketAddr>> {
+        let host = addr.strip_suffix(&format!(":{PORT}"))?;
+        if host == "cluster" {
+            return Some((0..3).map(replica).collect());
         }
+        let id = host.strip_prefix("node-")?.parse().ok()?;
+        Some(vec![replica(id)])
     }
 
-    // A host name and the address it resolves to name one endpoint. Exactly
-    // the case the BDD cluster hits: the client dials `iggy-leader:8091` and
-    // the roster advertises `172.28.0.101:8091`.
+    #[test]
+    fn test_is_same_spelling() {
+        assert!(is_same_spelling("127.0.0.1:8090", "127.0.0.1:8090"));
+        assert!(is_same_spelling("localhost:8090", "127.0.0.1:8090"));
+        assert!(is_same_spelling("Iggy-Leader:8091", "iggy-leader:8091"));
+        assert!(!is_same_spelling("127.0.0.1:8090", "127.0.0.1:8091"));
+        assert!(!is_same_spelling("192.168.1.1:8090", "127.0.0.1:8090"));
+        assert!(!is_same_spelling("iggy-leader:8091", "172.28.0.101:8091"));
+    }
+
     #[tokio::test]
-    async fn a_host_name_matches_the_address_it_resolves_to() {
-        assert!(
-            is_same_address_with("iggy-leader:8091", "172.28.0.101:8091", resolve_bdd_leader).await
+    async fn given_a_roster_of_addresses_when_matching_a_peer_should_pick_its_replica() {
+        let roster = literal_roster();
+
+        assert_eq!(
+            replica_at_with(replica(1), &roster, resolve_cluster).await,
+            Some(1)
+        );
+        let mapped = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3).to_ipv6_mapped(), PORT));
+        assert_eq!(
+            replica_at_with(mapped, &roster, resolve_cluster).await,
+            Some(2)
         );
     }
 
-    // A name the resolver does not know compares unequal rather than
-    // erroring, and a resolvable name never matches another port.
     #[tokio::test]
-    async fn an_unresolvable_name_or_another_port_is_a_different_endpoint() {
-        assert!(
-            !is_same_address_with(
-                "iggy-follower:8092",
-                "172.28.0.101:8091",
-                resolve_bdd_leader
-            )
-            .await
+    async fn given_a_peer_outside_the_roster_when_matching_should_pick_no_replica() {
+        let roster = literal_roster();
+        let balancer = SocketAddr::from(([10, 0, 9, 9], PORT));
+        let other_port = SocketAddr::from(([10, 0, 0, 1], PORT + 1));
+
+        assert_eq!(
+            replica_at_with(balancer, &roster, resolve_cluster).await,
+            None
         );
-        assert!(
-            !is_same_address_with("iggy-leader:8091", "172.28.0.101:8092", resolve_bdd_leader)
-                .await
+        assert_eq!(
+            replica_at_with(other_port, &roster, resolve_cluster).await,
+            None
         );
-        assert!(!is_same_address("no-such-host.invalid:8090", "127.0.0.1:8090").await);
+    }
+
+    #[tokio::test]
+    async fn given_a_roster_of_names_when_matching_a_peer_should_pick_the_name_that_resolves_to_it()
+    {
+        let mut roster: BTreeMap<u8, String> =
+            (0..3).map(|id| (id, format!("node-{id}:{PORT}"))).collect();
+
+        assert_eq!(
+            replica_at_with(replica(2), &roster, resolve_cluster).await,
+            Some(2)
+        );
+        roster.insert(2, format!("unknown:{PORT}"));
+        assert_eq!(
+            replica_at_with(replica(2), &roster, resolve_cluster).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_name_of_every_replica_in_the_roster_when_matching_a_peer_should_pick_no_replica()
+     {
+        let roster: BTreeMap<u8, String> =
+            (0..3).map(|id| (id, format!("cluster:{PORT}"))).collect();
+
+        assert_eq!(
+            replica_at_with(replica(1), &roster, resolve_cluster).await,
+            None
+        );
     }
 
     #[tokio::test]

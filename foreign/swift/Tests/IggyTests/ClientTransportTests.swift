@@ -82,6 +82,7 @@ private struct GatedCloseConnector: IggyConnector {
         let closed: Locked<Bool>
         let released: Locked<Bool>
         var localAddress: String? { underlying.localAddress }
+        var remoteAddress: String? { underlying.remoteAddress }
         var isOpen: Bool { underlying.isOpen }
 
         init(_ underlying: any IggyConnection, closed: Locked<Bool>, released: Locked<Bool>) {
@@ -103,6 +104,18 @@ private struct GatedCloseConnector: IggyConnector {
             closed.withLock { $0 = true }
             while !released.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(2)) }
         }
+    }
+}
+
+/// Dials `name` the way DNS would: it reaches the server at `target`. Any
+/// other endpoint is dialed as it is.
+private struct ResolvingConnector: IggyConnector {
+    let name: String
+    let target: String
+
+    func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> any IggyConnection {
+        let reached = endpoint.host == name ? try Endpoint(parsing: target) : endpoint
+        return try await NIOConnector().connect(to: reached, tls: tls, timeout: timeout, noDelay: noDelay)
     }
 }
 
@@ -2749,6 +2762,41 @@ struct ClientTransportTests {
         try await client.connect()
         let raw = try await client.sendRawRequest(code: CommandCode.getStats.rawValue, payload: [])
         #expect(raw == body)
+        await client.shutdown()
+    }
+
+    /// A name with an address for each node reaches any of them, so the leader
+    /// check goes by the node that the connection reached, not by the name.
+    @Test(arguments: [true, false])
+    func aClientDialedByNameMovesOnlyFromAFollower(reachesLeader: Bool) async throws {
+        let leader = try await FakeVSRServer.started()
+        let follower = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await leader.stop()
+                await follower.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([follower.address, leader.address], leaderIndex: 1)
+        for server in [leader, follower] {
+            await server.respond { request in
+                if let reply = FakeVSRServer.sessionReply(request) { return reply }
+                if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+                return .ok([])
+            }
+        }
+        let name = "cluster.invalid"
+        let connector = ResolvingConnector(name: name, target: reachesLeader ? leader.address : follower.address)
+        var configuration = ClientConfiguration(address: "\(name):8090", autoLogin: rootLogin)
+        configuration.connectTimeout = .seconds(2)
+        let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
+
+        try await client.connect()
+
+        #expect(await client.state == .authenticated)
+        #expect(await leader.connectionCount == 1)
+        #expect(await follower.connectionCount == (reachesLeader ? 0 : 1))
+        #expect(await client.serverAddress == (reachesLeader ? "\(name):8090" : leader.address))
         await client.shutdown()
     }
 

@@ -30,6 +30,8 @@ import org.apache.iggy.exception.IggyConnectionException;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -62,6 +64,62 @@ class LeaderAwarenessTest {
         return cluster(
                 node("leader-node", "iggy-leader", 8091, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy),
                 node("follower-node", "iggy-follower", 8092, ClusterNodeRole.Follower, ClusterNodeStatus.Healthy));
+    }
+
+    @Nested
+    class ReachedNode {
+
+        @Test
+        void shouldNameTheNodeByTheAddressItsChannelReachedAfterTheChannelCloses() throws Exception {
+            InetAddress loopback = InetAddress.getLoopbackAddress();
+            try (ServerSocket node = new ServerSocket(0, 4, loopback)) {
+                var dialed = new ConnectionInfo("localhost", node.getLocalPort());
+                var reached = new ConnectionInfo(loopback.getHostAddress(), node.getLocalPort());
+                var connection = new AsyncTcpConnection(
+                        dialed.host(),
+                        dialed.port(),
+                        false,
+                        Optional.empty(),
+                        new AsyncTcpConnection.TcpConnectionPoolConfig(1000, 50),
+                        Optional.empty(),
+                        1,
+                        Optional.of(Duration.ofSeconds(1)),
+                        Optional.of(Duration.ofSeconds(2)),
+                        Duration.ofHours(1),
+                        1024 * 1024,
+                        null,
+                        errorCode -> {},
+                        (source, cause) -> {});
+                try {
+                    assertThat(LeaderAwareness.reachedNode(null, dialed)).isEqualTo(dialed);
+                    assertThat(LeaderAwareness.reachedNode(connection, dialed)).isEqualTo(dialed);
+
+                    connection.connect().get(5, TimeUnit.SECONDS);
+                    node.accept().close();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (connection.hasOpenChannel() && System.nanoTime() < deadline) {
+                        Thread.sleep(10);
+                    }
+
+                    assertThat(connection.hasOpenChannel()).isFalse();
+                    assertThat(LeaderAwareness.reachedNode(connection, dialed)).isEqualTo(reached);
+                } finally {
+                    connection.close().get(5, TimeUnit.SECONDS);
+                }
+            }
+        }
+
+        @Test
+        void shouldRedirectFromTheFollowerThatANameOfEveryNodeReached() {
+            var reachedFollower = new ConnectionInfo("10.0.0.2", 8090);
+            var metadata = cluster(
+                    node("node-0", "10.0.0.1", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy),
+                    node("node-1", "10.0.0.2", 8090, ClusterNodeRole.Follower, ClusterNodeStatus.Healthy),
+                    node("node-2", "10.0.0.3", 8090, ClusterNodeRole.Follower, ClusterNodeStatus.Healthy));
+
+            assertThat(LeaderAwareness.checkLeader(metadata, reachedFollower))
+                    .isEqualTo(new LeaderCheck.Redirect(new ConnectionInfo("10.0.0.1", 8090)));
+        }
     }
 
     @Nested
