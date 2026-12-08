@@ -523,5 +523,10 @@ mod tests {
 
         let seen: Vec<(usize, char)> = slab.iter().map(|(key, value)| (key, *value)).collect();
         assert_eq!(seen, vec![(1, 'b'), (3, 'd')]);
+        assert_eq!(
+            slab.into_iter().collect::<Vec<_>>(),
+            [(1, 'b'), (3, 'd')],
+            "an owned walk must yield the same entries"
+        );
     }
 }

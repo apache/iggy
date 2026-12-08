@@ -40,6 +40,8 @@ tracing = { workspace = true }
 twox-hash = { workspace = true }
 
 [dev-dependencies]
+nix = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
 [lints.clippy]

@@ -368,4 +368,40 @@ mod tests {
             Err(StateManifestError::EntryTooShort { .. })
         ));
     }
+
+    #[test]
+    fn given_bytes_fed_in_chunks_when_hashing_should_match_the_one_shot_stamp() {
+        // XXH3-64 with seed 0 of b"snapshot-bytes", computed outside this crate.
+        const STAMP: u64 = 0x298e_ac84_0308_9f0b;
+        let mut hasher = StateArtifactHasher::new();
+        hasher.update(b"snap");
+        hasher.update(b"");
+        hasher.update(b"shot-bytes");
+        assert_eq!(hasher.finish(), STAMP);
+        assert_eq!(state_artifact_checksum(b"snapshot-bytes"), STAMP);
+    }
+
+    #[test]
+    fn given_an_entry_count_at_and_past_the_ceiling_when_decoding_should_refuse_only_past_it() {
+        let sealed_header = |count: u32| {
+            let mut out = STATE_MANIFEST_MAGIC.to_vec();
+            out.extend_from_slice(&count.to_le_bytes());
+            out.push(STATE_MANIFEST_ENTRY_LEN);
+            let trailer = state_artifact_checksum(&out);
+            out.extend_from_slice(&trailer.to_le_bytes());
+            out
+        };
+        // At the ceiling the count passes, and the missing entries are what fails.
+        assert!(matches!(
+            decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX)),
+            Err(StateManifestError::Truncated)
+        ));
+        let error = decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX + 1))
+            .expect_err("a count past the ceiling is corruption");
+        assert!(matches!(
+            error,
+            StateManifestError::TooManyEntries { count: 65_537 }
+        ));
+        assert!(error.to_string().contains("65537"), "{error}");
+    }
 }

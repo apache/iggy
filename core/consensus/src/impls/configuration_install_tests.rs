@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
-use crate::{GroupConfiguration, GroupRole, Learner, LearnerSet, LocalPipeline};
+use crate::{
+    ConfigurationEpoch, GroupConfiguration, GroupRole, Learner, LearnerSet, LocalPipeline,
+};
 use iggy_common::StorageIncarnation;
 use server_common::sharding::METADATA_GROUP;
 
@@ -151,4 +153,90 @@ fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_lear
         Err(ConfigurationInstallError::NotInGroup { node: LEARNER_NODE })
     );
     assert!(learner.learners().learner(LEARNER_NODE).is_some());
+}
+
+/// A voter keeps its role, so the learners it registers need not name it.
+#[test]
+fn given_a_static_voter_when_registering_learners_should_hold_them_beside_its_role() {
+    let consensus = voter(1, &[0, 1, 2]);
+
+    assert_eq!(
+        consensus.register_learners(learners(consensus.members())),
+        Ok(())
+    );
+
+    assert_eq!(
+        consensus.role_of(LEARNER_NODE),
+        Some(GroupRole::Learner {
+            incarnation: StorageIncarnation::from(103)
+        })
+    );
+    assert_eq!(consensus.role_of(1), Some(GroupRole::Voter { member: 1 }));
+    assert_eq!(consensus.installed_at(), 0, "the voters did not change");
+}
+
+/// Each install takes the next value of the process-wide counter, so a
+/// router can tell work queued before an install from work queued after.
+#[test]
+fn given_two_installs_when_stamping_should_take_increasing_install_counts() {
+    let before = configuration_installs();
+    let first = learner();
+    let second = learner();
+    let after = configuration_installs();
+
+    assert!(
+        before < first.installed_at(),
+        "{before} < {}",
+        first.installed_at()
+    );
+    assert!(first.installed_at() < second.installed_at());
+    assert!(
+        second.installed_at() <= after,
+        "{} <= {after}",
+        second.installed_at()
+    );
+}
+
+#[test]
+fn given_each_install_error_when_displayed_should_name_the_node_and_the_conflict() {
+    assert_eq!(
+        ConfigurationInstallError::NotInGroup { node: 3 }.to_string(),
+        "node 3 holds no role in the configuration"
+    );
+    assert_eq!(
+        ConfigurationInstallError::LearnerIsVoter { node: 2 }.to_string(),
+        "node 2 is a voter and cannot also be a learner"
+    );
+}
+
+/// A configuration a transition installed, epoch above the static one, is
+/// recorded in the superblock so a restart comes back with the same roles.
+#[test]
+fn given_a_transitioned_configuration_when_snapshotting_should_record_it() {
+    let members = ReplicaSet::all(3);
+    let configuration = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        members,
+        &[11, 12, 13].map(StorageIncarnation::from),
+    )
+    .expect("a bound epoch-1 configuration");
+    let consensus = VsrConsensus::learner(
+        1,
+        LEARNER_NODE,
+        configuration,
+        learners(&members),
+        METADATA_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .expect("a learner of the group");
+
+    assert_eq!(
+        consensus
+            .vsr_state(0, 0)
+            .configuration
+            .map(|recorded| recorded.configuration),
+        Some(configuration)
+    );
 }
