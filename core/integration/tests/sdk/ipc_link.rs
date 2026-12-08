@@ -38,6 +38,7 @@ const MESSAGES_COUNT: u32 = 100;
 /// The messages of one send, and the reply of one poll, fill more than one
 /// chunk of the link, which is 64 KiB by default.
 const PAYLOAD_SIZE: usize = 1024;
+const IPC_TRANSPORT: &str = "IPC";
 
 #[iggy_harness(serial, cluster_nodes = [1, 3], server(ipc.enabled = true))]
 async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_and_poll_over_it(
@@ -69,6 +70,30 @@ async fn given_a_server_without_the_link_when_the_client_asks_for_it_should_stay
     );
     send_and_poll(&client).await;
 
+    client.shutdown().await.unwrap();
+}
+
+#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+async fn given_a_client_on_the_link_when_reading_client_details_should_report_the_ipc_transport(
+    harness: &TestHarness,
+) {
+    let client = link_client(harness).await;
+
+    assert!(
+        moves_to_the_link(tcp_client(&client)).await,
+        "the client did not move to the link within {MOVE_TIMEOUT:?}"
+    );
+    let me = client.get_me().await.unwrap();
+    let listed = client
+        .get_clients()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|listed| listed.client_id == me.client_id)
+        .expect("the client list holds the client of the caller");
+
+    assert_eq!(me.transport, IPC_TRANSPORT);
+    assert_eq!(listed.transport, IPC_TRANSPORT);
     client.shutdown().await.unwrap();
 }
 

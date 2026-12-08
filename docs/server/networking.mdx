@@ -153,6 +153,15 @@ iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never rem
 - `PrivateTmp`: a unit with `PrivateTmp=yes` gets its own `/tmp`, so a process outside the unit does not see the `/tmp/iceoryx2` of the unit. Leave `PrivateTmp` off for the server unit when a client runs outside it.
 - `systemd-tmpfiles`: a server with the link holds a shared BSD lock (`flock`) on `/tmp/iceoryx2` while it runs. A client holds one from its first attempt that finds such a server until it exits. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A process that cannot take the lock logs a warning and uses the link without it.
 
+### Client details
+
+The client details show a connection on the link with the transport `IPC`, over the binary protocol and over HTTP. The binary protocol sends it as the transport code `5`. The move gives the connection a new client id. Its address is the client address of the TCP connection from which it moved.
+
+An SDK that does not know this transport cannot show it:
+
+- Over the binary protocol, most SDKs show `Unknown`. The Node.js SDK shows `unknown_transport_5`, and the Java SDK shows `Tcp`.
+- Over HTTP, such a .NET SDK fails with a `JsonException` on the client list while a connection on the link exists. It fails the same way on the details of that connection.
+
 ### Downgrade
 
 Server releases from 0.9.0 on that do not have the link refuse a configuration file with an `[ipc]` section. Remove the section before you start such a server.
