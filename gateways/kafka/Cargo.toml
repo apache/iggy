@@ -47,6 +47,7 @@ iggy = { workspace = true }
 # export it.
 iggy_common = { workspace = true }
 iggy_kafka_wire = { workspace = true }
+ipnet = { workspace = true }
 # The codec features stay on for the encoder, which the batch tests use to build fixtures. The
 # client half decodes the gateway's own responses, so the metrics count the error codes they carry.
 kafka-protocol = { workspace = true, features = ["client", "gzip", "lz4", "snappy", "zstd"] }

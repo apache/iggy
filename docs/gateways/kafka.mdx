@@ -114,6 +114,8 @@ The [gateway configuration reference](https://github.com/apache/iggy/blob/server
 
 Give every gateway the same `IGGY_KAFKA_BROKERS` list and a unique `IGGY_KAFKA_NODE_ID`. Put each gateway beside an Iggy node and point its bridge at that node. Clients list multiple gateways in `bootstrap.servers`. Each gateway can route requests to any Iggy partition primary.
 
+On gateway builds that support `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`, one listener can advertise different broker addresses to different client networks. For each network and protocol you configure, list every broker once. Clients outside all matching networks keep the listener's default addresses. Older gateway builds reject unknown variables at startup. See the [client network configuration example](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#client-networks).
+
 With the bridge and broker list configured, the shared coordinator log is enabled by default. It stores group generations, offset commits and deletions in Iggy. The bridge account needs `manage_servers` for metadata changes. Explicitly enabling the log with insufficient permissions stops startup. An implicitly enabled log can fall back with a warning, so inspect startup logs.
 
 The coordinator log uses 16 partitions. The owner of partition zero is the controller for topic management. Other gateways return `NOT_CONTROLLER`, and the Kafka admin client follows it. After a gateway fails, another gateway takes over its assigned groups once the Iggy session expires and ownership moves.

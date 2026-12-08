@@ -49,7 +49,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             &snapshot[..8],
             geo_positions[0],
         ),
-        (9, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (10, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
     );
 }
 

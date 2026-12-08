@@ -53,9 +53,12 @@ use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
 use metadata::impls::METADATA_DIR;
-use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
+use metadata::impls::metadata::{IggySnapshot, StreamsFrontend, checkpoint_checksum};
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember, JoinConsumerGroupRequest};
+use metadata::stm::segment::StreamSegmentRef;
+use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
