@@ -62,6 +62,7 @@ use std::task::Poll;
 use std::time::Instant;
 
 mod budgets;
+mod chains;
 mod deferred;
 mod multi_target;
 mod serving;
@@ -208,7 +209,7 @@ impl Fixture {
             &self.sessions,
             &request,
             (wire, None),
-            (CLIENT, &self.attachment, DEFAULT_ROOT_USER_ID),
+            (TRANSPORT, CLIENT, &self.attachment, DEFAULT_ROOT_USER_ID),
         )
         .await
     }

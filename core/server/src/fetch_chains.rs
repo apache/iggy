@@ -1,0 +1,287 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The chains of `FetchMessages` reads that one connection keeps for one
+//! partition. A target that starts with `chain_from` reads from its offset,
+//! and one that starts with `chain_after` reads from where the read before
+//! it in the chain ended, once that one answered. A client can so keep
+//! several reads of a partition waiting at once and still read each message
+//! once: the read after an answer already waits at the end of that answer.
+//!
+//! The chain follows the order in which the fetches reach this shard. A
+//! client checks each answer against the start it expects, because nothing
+//! here proves that order to it.
+
+use ahash::AHashMap;
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::Shared;
+use server_common::sharding::IggyNamespace;
+use std::fmt;
+
+/// The partitions past which a connection forgets the chains that no read
+/// waits on. A read after a forgotten chain reads from its own offset.
+const MAX_CHAINS_PER_CONNECTION: usize = 4096;
+
+/// Where a read of a chain ends, which is where the read after it starts.
+#[derive(Clone)]
+pub struct ChainEnd(Shared<oneshot::Receiver<Settled>>);
+
+#[derive(Clone)]
+enum Settled {
+    At(u64),
+    /// The read took nothing of the partition: it ends where the read
+    /// before it ended, and not below `floor`.
+    After {
+        floor: u64,
+        previous: ChainEnd,
+    },
+}
+
+impl ChainEnd {
+    /// The offset the chain continues at, not below `floor`.
+    pub async fn resolve(self, floor: u64) -> u64 {
+        let mut floor = floor;
+        let mut link = self;
+        loop {
+            match link.0.await {
+                Ok(Settled::At(end)) => return end.max(floor),
+                Ok(Settled::After {
+                    floor: earlier,
+                    previous,
+                }) => {
+                    floor = floor.max(earlier);
+                    link = previous;
+                }
+                // Every ticket settles when it drops, so this is a read that
+                // never registered: nothing is known past `floor`.
+                Err(_) => return floor,
+            }
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        self.0.peek().is_some()
+    }
+}
+
+/// Settle a read that took nothing after `previous`, without a link to a
+/// read that already settled, so that a run of reads that took nothing
+/// holds no list of links.
+fn settled_after(floor: u64, previous: ChainEnd) -> Settled {
+    let mut floor = floor;
+    let mut previous = previous;
+    loop {
+        let next = match previous.0.peek() {
+            None => return Settled::After { floor, previous },
+            Some(Err(_)) => return Settled::At(floor),
+            Some(Ok(Settled::At(end))) => return Settled::At((*end).max(floor)),
+            Some(Ok(Settled::After {
+                floor: earlier,
+                previous,
+            })) => {
+                floor = floor.max(*earlier);
+                previous.clone()
+            }
+        };
+        previous = next;
+    }
+}
+
+/// The last read of each chain of one connection.
+#[derive(Default, Clone)]
+pub struct FetchChains {
+    tails: AHashMap<IggyNamespace, ChainEnd>,
+}
+
+impl fmt::Debug for FetchChains {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchChains")
+            .field("chains", &self.tails.len())
+            .finish()
+    }
+}
+
+impl FetchChains {
+    /// Make a read of `namespace` the last of its chain. With `after`, it
+    /// continues the chain and gets the end of the read before it, if any.
+    pub fn link(&mut self, namespace: IggyNamespace, after: bool) -> ChainLink {
+        if self.tails.len() >= MAX_CHAINS_PER_CONNECTION && !self.tails.contains_key(&namespace) {
+            self.tails.retain(|_, tail| !tail.is_settled());
+        }
+        let (sender, receiver) = oneshot::channel();
+        let tail = ChainEnd(receiver.shared());
+        let previous = self.tails.insert(namespace, tail);
+        ChainLink {
+            previous: previous.filter(|_| after),
+            sender: Some(sender),
+        }
+    }
+}
+
+/// One read's place in its chain. It settles where the read ended when it
+/// drops, also when the fetch failed or was cancelled.
+pub struct ChainLink {
+    previous: Option<ChainEnd>,
+    sender: Option<oneshot::Sender<Settled>>,
+}
+
+/// A chained target of one fetch.
+pub struct ChainTicket {
+    pub partition_id: u32,
+    /// The offset of the target: where it starts without a read before it,
+    /// and the least it starts at.
+    pub floor: u64,
+    /// Where the read starts, once known.
+    pub start: Option<u64>,
+    link: ChainLink,
+}
+
+impl ChainTicket {
+    pub const fn new(partition_id: u32, floor: u64, link: ChainLink) -> Self {
+        Self {
+            partition_id,
+            floor,
+            start: None,
+            link,
+        }
+    }
+
+    /// The end of the read before this one, `None` when it starts at its
+    /// own offset.
+    pub fn previous(&self) -> Option<ChainEnd> {
+        self.link.previous.clone()
+    }
+
+    /// The read answered for its partition with a section that read up to
+    /// `next_offset`, or with none (`None`): the next read of the chain
+    /// starts there, or where this one started.
+    pub fn settle(&mut self, next_offset: Option<u64>) {
+        let settled = match (next_offset, self.start) {
+            (Some(next_offset), Some(start)) => Settled::At(next_offset.max(start)),
+            _ => self.unread(),
+        };
+        if let Some(sender) = self.link.sender.take() {
+            let _ = sender.send(settled);
+        }
+    }
+
+    fn unread(&self) -> Settled {
+        match (self.start, &self.link.previous) {
+            (Some(start), _) => Settled::At(start),
+            (None, Some(previous)) => settled_after(self.floor, previous.clone()),
+            (None, None) => Settled::At(self.floor),
+        }
+    }
+}
+
+impl Drop for ChainTicket {
+    fn drop(&mut self) {
+        if let Some(sender) = self.link.sender.take() {
+            let _ = sender.send(self.unread());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    const NAMESPACE: u64 = 7;
+
+    fn namespace() -> IggyNamespace {
+        IggyNamespace::from_raw(NAMESPACE)
+    }
+
+    fn ticket(chains: &mut FetchChains, after: bool, floor: u64) -> ChainTicket {
+        ChainTicket::new(1, floor, chains.link(namespace(), after))
+    }
+
+    fn started(chains: &mut FetchChains, after: bool, floor: u64) -> ChainTicket {
+        let mut ticket = ticket(chains, after, floor);
+        let start = ticket
+            .previous()
+            .map_or(floor, |previous| block_on(previous.resolve(floor)));
+        ticket.start = Some(start);
+        ticket
+    }
+
+    #[test]
+    fn given_a_read_after_one_that_answered_when_resolved_should_start_at_its_end() {
+        let mut chains = FetchChains::default();
+        let mut first = started(&mut chains, false, 10);
+        let second = ticket(&mut chains, true, 10);
+        first.settle(Some(14));
+        let previous = second
+            .previous()
+            .expect("the second read follows the first");
+        assert_eq!(block_on(previous.resolve(10)), 14);
+    }
+
+    #[test]
+    fn given_a_chain_from_read_when_linked_should_not_wait_for_the_reads_before_it() {
+        let mut chains = FetchChains::default();
+        let _first = ticket(&mut chains, false, 10);
+        let restart = ticket(&mut chains, false, 3);
+        assert!(restart.previous().is_none());
+    }
+
+    #[test]
+    fn given_reads_that_took_nothing_when_resolved_should_continue_at_the_last_end() {
+        let mut chains = FetchChains::default();
+        let mut first = started(&mut chains, false, 10);
+        let second = ticket(&mut chains, true, 10);
+        // The second read gave up waiting for the first and read nothing.
+        drop(second);
+        let mut third = ticket(&mut chains, true, 10);
+        first.settle(Some(12));
+        let previous = third.previous().expect("the third read follows the second");
+        assert_eq!(block_on(previous.resolve(10)), 12);
+        third.start = Some(12);
+        third.settle(None);
+        let fourth = ticket(&mut chains, true, 11);
+        let previous = fourth
+            .previous()
+            .expect("the fourth read follows the third");
+        assert_eq!(block_on(previous.resolve(11)), 12);
+    }
+
+    #[test]
+    fn given_a_read_that_failed_when_dropped_should_hand_its_start_on() {
+        let mut chains = FetchChains::default();
+        let first = started(&mut chains, false, 10);
+        let second = ticket(&mut chains, true, 8);
+        drop(first);
+        let previous = second
+            .previous()
+            .expect("the second read follows the first");
+        assert_eq!(block_on(previous.resolve(8)), 10);
+    }
+
+    #[test]
+    fn given_an_end_below_the_floor_when_resolved_should_start_at_the_floor() {
+        let mut chains = FetchChains::default();
+        let mut first = started(&mut chains, false, 10);
+        let second = ticket(&mut chains, true, 20);
+        first.settle(Some(12));
+        let previous = second
+            .previous()
+            .expect("the second read follows the first");
+        assert_eq!(block_on(previous.resolve(20)), 20);
+    }
+}

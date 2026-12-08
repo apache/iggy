@@ -26,12 +26,14 @@
 //! transport connection and the consensus-level `(client_id, session)` pair.
 
 use crate::cluster_meta::ClusterRoster;
+use crate::fetch_chains::{ChainTicket, FetchChains};
 use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
 use futures::future::{AbortHandle, AbortRegistration};
 use iggy_binary_protocol::ConsumerSession;
 use iggy_common::IggyError;
 use message_bus::installer::conn_info::ClientTransportKind;
+use server_common::sharding::IggyNamespace;
 use shard::config::DeferredPollConfig;
 use shard::{CommitGate, ConnectedClientInfo};
 use std::cell::RefCell;
@@ -121,6 +123,7 @@ pub struct Connection {
     frontier_wait_expired_at: Option<u64>,
     consumer_session: Option<(u128, SessionAttachment)>,
     deferred_requests: AHashMap<u64, DeferredRequestEntry>,
+    fetch_chains: FetchChains,
 }
 
 /// Bridges transport connections to consensus sessions.
@@ -188,6 +191,7 @@ impl SessionManager {
                 frontier_wait_expired_at: None,
                 consumer_session: None,
                 deferred_requests: AHashMap::new(),
+                fetch_chains: FetchChains::default(),
             });
     }
 
@@ -379,6 +383,27 @@ impl SessionManager {
     /// parked waits and the reads that other shards send for the session, so
     /// it can still refuse a reserved read.
     #[must_use]
+    /// Put the chained targets of a fetch on `connection_id` at the end of
+    /// their chains, each as `(namespace, partition_id, offset, after)`.
+    /// A connection that is gone keeps no chain, and each target reads from
+    /// its own offset.
+    pub(crate) fn link_fetch_chains(
+        &mut self,
+        connection_id: u128,
+        targets: impl Iterator<Item = (IggyNamespace, u32, u64, bool)>,
+    ) -> Vec<ChainTicket> {
+        let mut unlinked = FetchChains::default();
+        let chains = self
+            .connections
+            .get_mut(&connection_id)
+            .map_or(&mut unlinked, |connection| &mut connection.fetch_chains);
+        targets
+            .map(|(namespace, partition_id, offset, after)| {
+                ChainTicket::new(partition_id, offset, chains.link(namespace, after))
+            })
+            .collect()
+    }
+
     pub fn reserve_fetch_read(
         sessions: &Rc<RefCell<Self>>,
         (client_id, owner): (u128, u16),

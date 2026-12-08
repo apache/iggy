@@ -80,6 +80,14 @@ pub enum FetchStart {
     Offset(u64),
     /// The message after the stored offset of the consumer.
     Next,
+    /// From the offset, as the first read of a chain of this session's
+    /// reads of the partition on the node that leads it.
+    ChainFrom(u64),
+    /// The next read of the chain: the node starts it where the read before
+    /// it in the chain ended, once that one answered, and not below the
+    /// offset. Without a read before it, from the offset. A node that does
+    /// not know chains refuses the request.
+    ChainAfter(u64),
 }
 
 /// What one partition answered. The partitions of a reply come in the order
@@ -309,6 +317,8 @@ impl FetchTarget {
             strategy: match self.start {
                 FetchStart::Offset(offset) => WirePollingStrategy::offset(offset),
                 FetchStart::Next => WirePollingStrategy::next(),
+                FetchStart::ChainFrom(offset) => WirePollingStrategy::chain_from(offset),
+                FetchStart::ChainAfter(offset) => WirePollingStrategy::chain_after(offset),
             },
             max_bytes: self.max_bytes,
             incarnation,

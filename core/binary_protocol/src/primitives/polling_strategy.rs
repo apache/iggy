@@ -24,6 +24,8 @@ const KIND_TIMESTAMP: u8 = 2;
 const KIND_FIRST: u8 = 3;
 const KIND_LAST: u8 = 4;
 const KIND_NEXT: u8 = 5;
+const KIND_CHAIN_FROM: u8 = 6;
+const KIND_CHAIN_AFTER: u8 = 7;
 
 /// Polling strategy for consuming messages.
 ///
@@ -33,6 +35,8 @@ const KIND_NEXT: u8 = 5;
 /// - First(3):     start from the beginning
 /// - Last(4):      start from the end
 /// - Next(5):      continue from last stored offset
+/// - ChainFrom(6):  `FetchMessages` only, see [`Self::chain_from`]
+/// - ChainAfter(7): `FetchMessages` only, see [`Self::chain_after`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePollingStrategy {
     pub kind: u8,
@@ -79,6 +83,36 @@ impl WirePollingStrategy {
             value: 0,
         }
     }
+
+    /// A fetch target that reads from offset `value` and starts a chain of
+    /// the session's reads of the partition: the chain's next read starts
+    /// where this one ends.
+    #[must_use]
+    pub const fn chain_from(value: u64) -> Self {
+        Self {
+            kind: KIND_CHAIN_FROM,
+            value,
+        }
+    }
+
+    /// A fetch target that continues the session's chain of reads of the
+    /// partition on the node: it waits until the read before it in the
+    /// chain answered, then reads from where that one ended, and from
+    /// `value` at least. Without a read before it, it reads from `value`.
+    #[must_use]
+    pub const fn chain_after(value: u64) -> Self {
+        Self {
+            kind: KIND_CHAIN_AFTER,
+            value,
+        }
+    }
+
+    /// Whether this is a [`Self::chain_from`] or [`Self::chain_after`]
+    /// start.
+    #[must_use]
+    pub const fn is_chained(&self) -> bool {
+        self.kind == KIND_CHAIN_FROM || self.kind == KIND_CHAIN_AFTER
+    }
 }
 
 impl WireEncode for WirePollingStrategy {
@@ -96,7 +130,8 @@ impl WireDecode for WirePollingStrategy {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let kind = read_u8(buf, 0)?;
         match kind {
-            KIND_OFFSET | KIND_TIMESTAMP | KIND_FIRST | KIND_LAST | KIND_NEXT => {}
+            KIND_OFFSET | KIND_TIMESTAMP | KIND_FIRST | KIND_LAST | KIND_NEXT | KIND_CHAIN_FROM
+            | KIND_CHAIN_AFTER => {}
             _ => {
                 return Err(WireError::UnknownDiscriminant {
                     type_name: "WirePollingStrategy",
@@ -156,6 +191,20 @@ mod tests {
         let bytes = s.to_bytes();
         let (decoded, _) = WirePollingStrategy::decode(&bytes).unwrap();
         assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn roundtrip_chained() {
+        for s in [
+            WirePollingStrategy::chain_from(7),
+            WirePollingStrategy::chain_after(9),
+        ] {
+            let (decoded, consumed) = WirePollingStrategy::decode(&s.to_bytes()).unwrap();
+            assert_eq!(consumed, 9);
+            assert_eq!(decoded, s);
+            assert!(decoded.is_chained());
+        }
+        assert!(!WirePollingStrategy::offset(7).is_chained());
     }
 
     #[test]

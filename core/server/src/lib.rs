@@ -56,6 +56,7 @@ pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
+pub(crate) mod fetch_chains;
 pub(crate) mod namespace;
 pub(crate) mod pat;
 pub(crate) mod reply_frame;
