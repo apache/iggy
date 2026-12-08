@@ -133,6 +133,15 @@ pub fn is_link_group_name(name: &str) -> bool {
     name.starts_with(LINK_GROUP_PREFIX)
 }
 
+/// The origin of the peer that keeps the link group `name`, as
+/// [`link_group_name`] named it. `None` for a name that is not a link
+/// group's, and for the bare prefix, which names no peer.
+#[must_use]
+pub fn link_group_origin(name: &str) -> Option<&str> {
+    name.strip_prefix(LINK_GROUP_PREFIX)
+        .filter(|origin| !origin.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +189,15 @@ mod tests {
         assert!(is_link_group_name(LINK_GROUP_PREFIX));
         for name in ["billing", "_link_dc-b", "__linkdc-b", "x__link_dc-b", ""] {
             assert!(!is_link_group_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn given_group_names_when_asked_for_the_peer_of_a_link_group_should_name_only_that_origin() {
+        assert_eq!(link_group_origin(&link_group_name("dc-b")), Some("dc-b"));
+        assert_eq!(link_group_origin("__link___link_x"), Some("__link_x"));
+        for name in [LINK_GROUP_PREFIX, "billing", "_link_dc-b", "x__link_dc-b", ""] {
+            assert_eq!(link_group_origin(name), None, "{name}");
         }
     }
 
