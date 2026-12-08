@@ -164,8 +164,14 @@ jobs:
           node --version
           npm --version
 
+      # The ASF Infra runner has no sudo, so the global npm prefix moves
+      # out of the read-only system directory.
       - name: Install markdownlint-cli
-        run: npm install -g markdownlint-cli
+        env:
+          NPM_CONFIG_PREFIX: ${{ runner.temp }}/npm
+        run: |
+          npm install -g markdownlint-cli
+          echo "${NPM_CONFIG_PREFIX}/bin" >> "$GITHUB_PATH"
 
       - name: Run markdownlint
         run: ./scripts/ci/markdownlint.sh --check
