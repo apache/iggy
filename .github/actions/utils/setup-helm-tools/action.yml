@@ -16,7 +16,7 @@
 # under the License.
 
 name: setup-helm-tools
-description: Install pinned Helm and optionally kind, helm-docs, and yamllint for Helm chart CI jobs
+description: Install pinned Helm and optionally kind with kubectl, helm-docs, and yamllint for Helm chart CI jobs
 inputs:
   install-kind:
     description: "Whether to install kind in addition to Helm"
