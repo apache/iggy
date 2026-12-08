@@ -101,7 +101,7 @@ fn seed_geo_topic_with(
 
 /// Make the change log name `cluster_uid`, as the first committed operation
 /// of a cluster does.
-fn seed_cluster_uid(shard: &TestShard, cluster_uid: u128) {
+pub(super) fn seed_cluster_uid(shard: &TestShard, cluster_uid: u128) {
     let header = PrepareHeader {
         op: 1,
         checksum: cluster_uid,
@@ -154,9 +154,9 @@ fn stored_object(objects: &MemoryTopicObjects, key: TopicKey) -> TopicObject {
 
 /// Run the pass of the geo topics as of `now` and let its task finish.
 async fn geo_topics_pass(ctx: &ReconcilerCtx, now: IggyTimestamp) {
-    ctx.geo_topics.pass(&ctx.shard, now);
+    ctx.geo.geo_topics.pass(&ctx.shard, now);
     for _ in 0..256 {
-        if !ctx.geo_topics.running() {
+        if !ctx.geo.geo_topics.running() {
             return;
         }
         super::super::yield_now().await;
@@ -232,6 +232,8 @@ async fn given_a_committed_geo_topic_when_the_metadata_primary_reconciles_should
             published_at: now.as_micros(),
             state: TopicState::Live,
             tombstone_grace: 0,
+            read_cache_size: None,
+            read_ahead: None,
         }
     );
     // The normal topic has no object.
@@ -421,20 +423,100 @@ async fn given_a_renamed_stream_when_the_metadata_primary_reconciles_should_stor
     assert_eq!(stored_object(&objects, key).stream_name, "orders-eu");
 }
 
-/// Partitions added to a geo topic come at another revision, so the node
-/// can no longer describe the topic in one object. The sweep must not take
-/// that for a delete.
+/// Commit an update of the geo topic's read cache settings that sets each
+/// key of `entries` to its bytes.
+fn update_read_cache(shard: &TestShard, op: u64, entries: &[(OptionKey, u64)]) {
+    let options: ResourceOptions = entries
+        .iter()
+        .map(|(key, bytes)| {
+            (
+                HeaderKey::from(*key),
+                OptionValue::explicit(HeaderValue::from(*bytes)),
+            )
+        })
+        .collect();
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&options, OptionsProvenance::All).unwrap(),
+        derived_options: WireOptions::empty(),
+    };
+    let reply = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(op, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopicResolved apply succeeds");
+    assert_eq!(reply.code, 0);
+}
+
+/// The shadow topics in other datacenters take a geo topic's read cache
+/// settings from its object, so an update of either one stores the object
+/// again.
 #[compio::test]
-async fn given_a_geo_topic_the_node_cannot_describe_when_the_sweep_runs_should_leave_its_object() {
+async fn given_an_update_of_the_read_cache_of_a_geo_topic_when_the_metadata_primary_reconciles_should_store_its_object_again()
+ {
+    const MIB: u64 = 1024 * 1024;
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
-    let stored = stored_object(&objects, key);
+    let first = stored_object(&objects, key);
+    assert_eq!((first.read_cache_size, first.read_ahead), (None, None));
 
-    shard
+    update_read_cache(&shard, 4, &[(OptionKey::ReadCacheSize, 16 * MIB)]);
+    let sized = after(start, Duration::from_secs(2));
+    geo_topics_pass(&ctx, sized).await;
+    assert_eq!(
+        stored_object(&objects, key),
+        TopicObject {
+            published_at: sized.as_micros(),
+            read_cache_size: Some(16 * MIB),
+            ..first.clone()
+        }
+    );
+
+    update_read_cache(&shard, 5, &[(OptionKey::ReadAhead, 0)]);
+    let ahead = after(start, Duration::from_secs(4));
+    geo_topics_pass(&ctx, ahead).await;
+    let stored = stored_object(&objects, key);
+    assert_eq!(
+        stored,
+        TopicObject {
+            published_at: ahead.as_micros(),
+            read_cache_size: Some(16 * MIB),
+            read_ahead: Some(0),
+            ..first
+        }
+    );
+
+    geo_topics_pass(&ctx, after(start, Duration::from_secs(6))).await;
+    assert_eq!(
+        stored_object(&objects, key),
+        stored,
+        "a pass without a change stores nothing"
+    );
+}
+
+/// A peer grows its shadow topic from the topic's object, so the object
+/// takes the new count once the partitions commit, under the same key that
+/// every partition of the topic reads back before it takes messages.
+#[compio::test]
+async fn given_partitions_added_to_a_geo_topic_when_the_metadata_primary_reconciles_should_store_its_object_with_the_new_count()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let (shard, objects, key) = geo_primary(&config);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let start = IggyTimestamp::now();
+    geo_topics_pass(&ctx, start).await;
+    let first = stored_object(&objects, key);
+    assert_eq!(first.partition_count, 2);
+
+    let reply = shard
         .plane
         .metadata()
         .mux_stm
@@ -445,13 +527,29 @@ async fn given_a_geo_topic_the_node_cannot_describe_when_the_sweep_runs_should_l
                 request: CreatePartitionsRequest {
                     stream_id: WireIdentifier::numeric(0),
                     topic_id: WireIdentifier::numeric(0),
-                    partitions_count: 1,
+                    partitions_count: 2,
                 },
-                partitions: vec![assignment(0, 4)],
+                partitions: vec![assignment(0, 4), assignment(1, 5)],
             },
         ))
         .expect("CreatePartitions apply succeeds");
-    geo_topics_pass(&ctx, after(start, SWEEP_INTERVAL)).await;
+    assert_eq!(reply.code, 0);
+    let grown = after(start, Duration::from_secs(2));
+    geo_topics_pass(&ctx, grown).await;
 
-    assert_eq!(stored_object(&objects, key), stored);
+    assert_eq!(
+        stored_object(&objects, key),
+        TopicObject {
+            partition_count: 4,
+            published_at: grown.as_micros(),
+            ..first
+        }
+    );
+    for partition_id in 2..4 {
+        assert_eq!(
+            topic_key(&shard, IggyNamespace::new(0, 0, partition_id)),
+            key,
+            "partition {partition_id} reads back the topic's object"
+        );
+    }
 }

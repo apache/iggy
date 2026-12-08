@@ -33,7 +33,8 @@ use server_common::Message;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// A `Commit` entry and the member index of its target in the group.
+/// A `Commit` entry and the member index of its target in the group,
+/// `u8::MAX` for a learner.
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedCommit {
     pub entry: CommitEntry,
@@ -138,6 +139,21 @@ pub fn queue_commits<B, P>(
                 );
             }
         }
+        // A learner follows the commit point from the heartbeat. It holds no
+        // member index, so its send records no member reachability.
+        if target.is_none() {
+            for learner in consensus.learners().learners() {
+                outbox.push(
+                    consensus.cluster(),
+                    consensus.node_id(),
+                    learner.node,
+                    QueuedCommit {
+                        entry,
+                        member: u8::MAX,
+                    },
+                );
+            }
+        }
         false
     });
 }
@@ -147,25 +163,56 @@ pub fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
     commit: &CommitEntry,
+    leaving: bool,
 ) where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
+    if consensus.is_learner() {
+        return;
+    }
     let Some(peer) = consensus.members().node(commit.replica) else {
         return;
     };
-    outbox.push(
-        consensus.cluster(),
-        consensus.node_id(),
-        peer,
-        CommitReplyEntry::new(
-            commit.group,
-            consensus.partition_incarnation(),
-            commit.view,
-            commit.timestamp_monotonic,
-            consensus.replica(),
-        ),
+    let mut reply = commit_reply_entry(
+        consensus,
+        commit.group,
+        commit.view,
+        commit.timestamp_monotonic,
     );
+    if leaving {
+        reply.flags |= CommitReplyEntry::LEAVING;
+    }
+    outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
+}
+
+/// The reply `consensus` sends for a commit of `group` in `view`, flagged
+/// with the fences a primary needs to count its acknowledgers.
+#[must_use]
+pub const fn commit_reply_entry<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    group: u64,
+    view: u32,
+    timestamp_monotonic: u64,
+) -> CommitReplyEntry
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let mut reply = CommitReplyEntry::new(
+        group,
+        consensus.partition_incarnation(),
+        view,
+        timestamp_monotonic,
+        consensus.replica(),
+    );
+    if consensus.is_storage_recovering() {
+        reply.flags |= CommitReplyEntry::STORAGE_RECOVERING;
+    }
+    if consensus.acks_fenced() {
+        reply.flags |= CommitReplyEntry::ACKS_FENCED;
+    }
+    reply
 }
 
 /// Most entries of type `E` in one frame under a bus frame cap of
@@ -238,6 +285,22 @@ where
     Some(batch_entries(body).collect())
 }
 
+pub(crate) fn retain_entries<H: ConsensusHeader, E: Pod>(
+    message: Message<H>,
+    checksum_body: u128,
+    keep: impl FnMut(&E) -> bool,
+    encode: impl FnOnce(&[E]) -> Option<Message<H>>,
+) -> Option<Message<H>> {
+    let mut entries = verified_entries(&message, checksum_body)?;
+    let original_len = entries.len();
+    entries.retain(keep);
+    if entries.len() == original_len {
+        Some(message)
+    } else {
+        encode(&entries)
+    }
+}
+
 fn encode_body<H, E>(entries: &[E]) -> Option<(Message<H>, u32, u128, u32)>
 where
     H: ConsensusHeader,
@@ -263,7 +326,9 @@ fn body_checksum(body: &[u8]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus::LocalPipeline;
     use iggy_binary_protocol::{COMMIT_BATCH_ENTRIES_MAX, HeartbeatState};
+    use message_bus::IggyMessageBus;
     use server_common::MessageBag;
 
     fn entry(group: u64) -> CommitEntry {
@@ -283,6 +348,36 @@ mod tests {
         let checksum_body = message.header().checksum_body;
         let decoded: Vec<CommitEntry> = verified_entries(&message, checksum_body).unwrap();
         assert_eq!(decoded, entries);
+    }
+
+    #[test]
+    fn given_a_replica_in_storage_recovery_when_queuing_a_reply_should_flag_it() {
+        for (recovering, leaving) in [(false, false), (true, false), (false, true), (true, true)] {
+            let consensus =
+                VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+            if recovering {
+                consensus.begin_storage_recovery();
+            }
+            let outbox = ReplyOutbox::default();
+            queue_commit_reply(&outbox, &consensus, &entry(7), leaving);
+
+            let queued = outbox.take().expect("the reply is queued");
+            let replies: Vec<_> = queued.peers.into_values().flatten().collect();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].storage_recovering(), recovering);
+            assert_eq!(replies[0].flags & CommitReplyEntry::LEAVING != 0, leaving);
+        }
+    }
+
+    #[test]
+    fn given_a_recovering_replica_when_building_a_direct_reply_should_flag_it() {
+        let consensus = VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+        consensus.begin_storage_recovery();
+
+        let reply = commit_reply_entry(&consensus, 7, 0, 5);
+
+        assert!(reply.storage_recovering());
+        assert_eq!(reply.flags & CommitReplyEntry::ACKS_FENCED, 0);
     }
 
     #[test]

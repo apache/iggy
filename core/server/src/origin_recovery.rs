@@ -27,12 +27,14 @@
 //! 1. Reads the retired cluster's live geo topic objects, its manifests and
 //!    the indexes of its self-describing fresh objects, and plans each
 //!    partition, see [`partitions::plan_partition`]. Nothing is written
-//!    before every partition is planned.
+//!    before every partition is planned, and a topic object under the root
+//!    that does not decode stops the recovery.
 //! 2. Stores each plan, the report of what it took and dropped, and the
 //!    [`RecoveryRecord`] that retires the cluster with a cutover per
 //!    partition.
 //! 3. Restores the streams and geo topics into metadata, at their ids and
-//!    revision, through the `ShadowTopic` operation.
+//!    revision, through the `ShadowTopic` operation. A topic of more
+//!    partitions than one create takes gets the rest in batches.
 //! 4. Replaces the store identity object with this cluster's, the fence:
 //!    the nodes of the retired cluster, should one come back, stop their
 //!    uploads at their next check, and every node of this one passes its
@@ -50,21 +52,28 @@ use std::collections::BTreeMap;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+};
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
-use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
+use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireIdentifier, WireName, WireOptions};
 use iggy_common::{
     CompressionAlgorithm, GeoMode, GeoTopicDurations, IggyByteSize, IggyDuration, IggyExpiry,
-    IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicType,
+    IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
 };
 use iggy_object_store::{
     KeyLayout, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest,
     PutBody, PutMode, PutOptions, RecoveredCutover, RecoveryRead, RecoveryRecord, StoreIdentity,
-    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState, UserMetadata,
+    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicObjectError, TopicRead, TopicState,
+    UserMetadata,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
-use metadata::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
+use metadata::stm::shadow::{
+    ShadowStream, ShadowTopicRequest, ShadowTopicTarget, restored_partitions,
+};
+use metadata::stm::stream::StreamsInner;
 use partitions::{
     DropReason, FreshScan, PartitionRecovery, RecoveryPlanError, SkipReason, list_topic_keys,
     plan_partition, scan_fresh_objects,
@@ -99,6 +108,16 @@ pub enum OriginRecoveryError {
     },
     #[error("the geo topic object {0:?} writes in a mode this build does not recover")]
     GeoMode(TopicKey),
+    #[error(
+        "the geo topic object {key:?}, whose format marker is \"{marker}\", does not decode: \
+         {error}. The recovery takes the root only once it reads every topic object under it"
+    )]
+    UndecodableTopic {
+        key: TopicKey,
+        /// The first bytes of the object, escaped, empty when unread.
+        marker: String,
+        error: TopicObjectError,
+    },
     #[error("the manifest of {prefix:?} does not decode: {error}")]
     Manifest {
         prefix: ObjectPrefix,
@@ -416,25 +435,38 @@ pub struct RetiredTopic {
     pub described_at: u64,
     /// The topic's own `tombstone_grace` in microseconds, zero for none.
     pub tombstone_grace: u64,
+    /// The topic's own `read_cache_size` and `read_ahead` in bytes, `None`
+    /// for one that it does not set.
+    pub read_cache_size: Option<u64>,
+    pub read_ahead: Option<u64>,
 }
 
 /// Every geo topic that the retired cluster `retired_cluster_uid` described
 /// in the store under `layout`, deleted ones too. The one place that knows
 /// where the descriptions are: the object of each topic under
-/// [`KeyLayout::topics_prefix`]. Objects of another cluster and objects that
-/// do not decode describe nothing.
+/// [`KeyLayout::topics_prefix`]. Objects of another cluster describe nothing.
 ///
 /// # Errors
-/// The store's error for a listing or a read that failed.
+/// [`OriginRecoveryError::UndecodableTopic`] for a listed object that does
+/// not decode, which can be one of the retired cluster's topics, and the
+/// store's error for a listing or a read that failed.
 pub async fn read_retired_topics<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     retired_cluster_uid: u128,
-) -> Result<Vec<RetiredTopic>, ObjectStoreError> {
+) -> Result<Vec<RetiredTopic>, OriginRecoveryError> {
     let mut topics = Vec::new();
     for key in list_topic_keys(store, layout).await? {
-        let TopicRead::Found(object) = TopicObject::read(store, layout, &key).await? else {
-            continue;
+        let object = match TopicObject::read(store, layout, &key).await? {
+            TopicRead::Found(object) => object,
+            TopicRead::Missing => continue,
+            TopicRead::Invalid(error) => {
+                return Err(OriginRecoveryError::UndecodableTopic {
+                    key,
+                    marker: format_marker(store, layout, &key).await,
+                    error,
+                });
+            }
         };
         if object.cluster_uid == retired_cluster_uid {
             topics.push(RetiredTopic::from(object));
@@ -461,8 +493,22 @@ impl From<TopicObject> for RetiredTopic {
             },
             described_at: object.published_at,
             tombstone_grace: object.tombstone_grace,
+            read_cache_size: object.read_cache_size,
+            read_ahead: object.read_ahead,
         }
     }
+}
+
+/// The length of the magic that starts a topic object and names its format.
+const FORMAT_MARKER_LEN: u64 = 8;
+
+/// The format marker of the topic object under `key`, escaped as text,
+/// empty when the read fails.
+async fn format_marker<S: ObjectStore>(store: &S, layout: &KeyLayout, key: &TopicKey) -> String {
+    store
+        .get_range(&layout.topic_key(key), 0..FORMAT_MARKER_LEN)
+        .await
+        .map_or_default(|range| range.bytes.escape_ascii().to_string())
 }
 
 /// Whether replica 0 recovers now: only when the operator named the retired
@@ -553,6 +599,7 @@ async fn store_report<S: ObjectStore>(
         mode: PutMode::Overwrite,
         metadata: UserMetadata::default(),
         crc32c: None,
+        ..PutOptions::default()
     };
     store
         .put(
@@ -572,11 +619,6 @@ async fn restore_metadata(
     streams: &BTreeMap<u64, String>,
     topics: &[RetiredTopic],
 ) -> Result<(), OriginRecoveryError> {
-    let source = |stream_id: u64| ShadowStream {
-        origin: origin.to_owned(),
-        cluster_uid: retired_cluster_uid,
-        stream_id,
-    };
     for (stream_id, name) in streams {
         let name = WireName::new(name).map_err(|_| {
             OriginRecoveryError::Unrestorable(TopicKey {
@@ -588,32 +630,105 @@ async fn restore_metadata(
         submit(
             shard,
             ShadowTopicRequest::RestoreStream {
-                source: source(*stream_id),
+                source: restored_source(origin, retired_cluster_uid, *stream_id),
                 name,
             },
         )
         .await?;
     }
+    // Read back each time, so an attempt after a restart or a refused
+    // operation goes on from what committed.
+    while let Some(request) = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| next_restoration(inner, retired_cluster_uid, origin, topics))?
+    {
+        submit(shard, request).await?;
+    }
+    Ok(())
+}
+
+fn restored_source(origin: &str, retired_cluster_uid: u128, stream_id: u64) -> ShadowStream {
+    ShadowStream {
+        origin: origin.to_owned(),
+        cluster_uid: retired_cluster_uid,
+        stream_id,
+    }
+}
+
+/// The next operation that restores `topics`, sorted by revision, from
+/// committed metadata, `None` once each topic holds its partitions. The first
+/// batch of every topic comes before any batch that adds the rest: a first
+/// batch creates its topic at the topic's revision, which must be above every
+/// committed revision, and a batch that adds partitions raises that revision,
+/// which could take the revision of the next topic. A topic that a restore
+/// created already gets no first batch again, so its partitions are not
+/// reserved twice.
+fn next_restoration(
+    inner: &StreamsInner,
+    retired_cluster_uid: u128,
+    origin: &str,
+    topics: &[RetiredTopic],
+) -> Result<Option<ShadowTopicRequest>, OriginRecoveryError> {
+    let mut growth = None;
     for topic in topics {
         let unrestorable = || OriginRecoveryError::Unrestorable(topic.key);
         let stream_id = u32::try_from(topic.key.stream_id).map_err(|_| unrestorable())?;
         let topic_id = u32::try_from(topic.key.topic_id).map_err(|_| unrestorable())?;
-        let create = restored_topic(stream_id, topic).ok_or_else(unrestorable)?;
-        submit(
-            shard,
-            ShadowTopicRequest::RestoreTopic {
-                target: ShadowTopicTarget {
-                    stream_id,
-                    source: source(topic.key.stream_id),
-                    topic_id,
-                    created_revision: topic.key.created_revision,
-                },
+        let target = ShadowTopicTarget {
+            stream_id,
+            source: restored_source(origin, retired_cluster_uid, topic.key.stream_id),
+            topic_id,
+            created_revision: topic.key.created_revision,
+        };
+        let Some(held) = restored_partitions(inner, &target) else {
+            let create = restored_topic(stream_id, topic).ok_or_else(unrestorable)?;
+            return Ok(Some(ShadowTopicRequest::RestoreTopic {
+                target,
                 create: Box::new(create),
-            },
-        )
-        .await?;
+            }));
+        };
+        if growth.is_some() {
+            continue;
+        }
+        let held = u32::try_from(held).map_err(|_| unrestorable())?;
+        if let Some((added, partition_count)) = next_restore_batch(held, topic.partition_count) {
+            growth = Some(ShadowTopicRequest::RestorePartitions {
+                create: Box::new(CreatePartitionsWithAssignmentsRequest {
+                    request: CreatePartitionsRequest {
+                        stream_id: WireIdentifier::numeric(stream_id),
+                        topic_id: WireIdentifier::numeric(topic_id),
+                        partitions_count: added,
+                    },
+                    partitions: Vec::new(),
+                }),
+                target,
+                partition_count,
+            });
+        }
     }
-    Ok(())
+    Ok(growth)
+}
+
+/// The next batch of a restored topic that holds `held` of its
+/// `partition_count` partitions: how many it adds and the count it brings
+/// the topic to, `None` once it holds them all. A batch adds at most
+/// [`MAX_PARTITIONS_PER_REQUEST`], as the restore of the topic holds, and
+/// the metadata primary adds fewer when their assignments would not fit a
+/// prepare.
+///
+/// No node serves a restored partition before the recovery replaces the
+/// store identity, after every batch, and the stored topic object keeps the
+/// whole count, so a topic that holds only some of its partitions is never
+/// taken for complete.
+fn next_restore_batch(held: u32, partition_count: u32) -> Option<(u32, u32)> {
+    let added = partition_count
+        .checked_sub(held)
+        .filter(|missing| *missing > 0)?
+        .min(MAX_PARTITIONS_PER_REQUEST);
+    Some((added, held + added))
 }
 
 async fn submit(
@@ -624,7 +739,7 @@ async fn submit(
     match shard
         .plane
         .metadata()
-        .submit_shadow_topic_in_process(request)
+        .submit_shadow_topic_in_process(request, shard.bus_max_message_size())
         .await
     {
         Ok(0) => Ok(()),
@@ -635,7 +750,8 @@ async fn submit(
 
 /// The create of the geo topic that `object` describes, in the restored
 /// stream `stream_id`, without the partition assignments that the metadata
-/// primary fills in.
+/// primary fills in. It holds at most [`MAX_PARTITIONS_PER_REQUEST`]
+/// partitions, and the batches of [`next_restore_batch`] add the rest.
 fn restored_topic(
     stream_id: u32,
     object: &RetiredTopic,
@@ -661,12 +777,16 @@ fn restored_topic(
                 .then(|| IggyDuration::from(object.tombstone_grace)),
             ..GeoTopicDurations::default()
         },
+        read_cache: TopicReadCache {
+            size: object.read_cache_size.map(IggyByteSize::from),
+            read_ahead: object.read_ahead.map(IggyByteSize::from),
+        },
         ..TopicCreateOptions::default()
     };
     Some(CreateTopicWithAssignmentsRequest {
         request: CreateTopicRequest {
             stream_id: WireIdentifier::numeric(stream_id),
-            partitions_count: object.partition_count,
+            partitions_count: object.partition_count.min(MAX_PARTITIONS_PER_REQUEST),
             name: WireName::new(&object.topic_name).ok()?,
             options: options.to_wire().ok()?,
         },
@@ -715,7 +835,9 @@ fn log_report(report: &RecoveryReport, key: &str) {
 mod tests {
     use super::*;
     use futures::executor::block_on;
+    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_object_store::MemoryStore;
+    use metadata::stm::StateHandler;
 
     const RETIRED: u128 = 0x0a0a;
 
@@ -800,15 +922,15 @@ mod tests {
             deleted_at: None,
             described_at,
             tombstone_grace: 0,
+            read_cache_size: None,
+            read_ahead: None,
         }
     }
 
-    #[test]
-    fn given_topic_objects_of_two_clusters_when_reading_the_retired_topics_should_describe_the_retired_ones_deleted_too()
-     {
-        let store = MemoryStore::new();
-        let layout = KeyLayout::new("iggy").unwrap();
-        let described = |stream_id: u64, cluster_uid: u128| TopicObject {
+    /// The object of topic 1 of stream `stream_id`, which `cluster_uid`
+    /// describes.
+    fn described(stream_id: u64, cluster_uid: u128) -> TopicObject {
+        TopicObject {
             key: TopicKey {
                 stream_id,
                 topic_id: 1,
@@ -828,7 +950,16 @@ mod tests {
             published_at: 2,
             state: TopicState::Live,
             tombstone_grace: 0,
-        };
+            read_cache_size: Some(4 * 1024 * 1024),
+            read_ahead: None,
+        }
+    }
+
+    #[test]
+    fn given_topic_objects_of_two_clusters_when_reading_the_retired_topics_should_describe_the_retired_ones_deleted_too()
+     {
+        let store = MemoryStore::new();
+        let layout = KeyLayout::new("iggy").unwrap();
         for object in [
             described(1, RETIRED),
             described(2, RETIRED).into_tombstone(77),
@@ -845,6 +976,48 @@ mod tests {
             .collect();
         assert_eq!(found, [(1, None, 4096), (2, Some(77), 4096)]);
         assert_eq!(topics[0], RetiredTopic::from(described(1, RETIRED)));
+    }
+
+    #[test]
+    fn given_a_topic_object_that_does_not_decode_when_reading_the_retired_topics_should_refuse_naming_it_and_its_format_marker()
+     {
+        let layout = KeyLayout::new("iggy").unwrap();
+        let broken = described(2, 7);
+        let encoded = broken.encode().unwrap();
+        let mut older = encoded.clone();
+        older[..8].copy_from_slice(b"IGGYTOP2");
+        let mut damaged = encoded;
+        *damaged.last_mut().unwrap() ^= 1;
+        for (row, bytes, marker) in [
+            ("an older format", older, "IGGYTOP2"),
+            ("damaged bytes", damaged, "IGGYTOP3"),
+            ("no topic object", b"garbage".to_vec(), "garbage"),
+        ] {
+            let store = MemoryStore::new();
+            block_on(described(1, RETIRED).put(&store, &layout)).unwrap();
+            let expected = TopicObject::decode(&bytes).unwrap_err();
+            block_on(store.put(
+                &layout.topic_key(&broken.key),
+                PutBody::from_bytes(bytes),
+                &PutOptions::default(),
+            ))
+            .unwrap();
+
+            let Err(OriginRecoveryError::UndecodableTopic {
+                key,
+                marker: found,
+                error,
+            }) = block_on(read_retired_topics(&store, &layout, RETIRED))
+            else {
+                panic!("{row}: the read described the topics without the broken one");
+            };
+
+            assert_eq!(
+                (key, found.as_str(), error),
+                (broken.key, marker, expected),
+                "{row}"
+            );
+        }
     }
 
     #[test]
@@ -879,5 +1052,128 @@ mod tests {
             Some(IggyExpiry::ExpireDuration(IggyDuration::from(60_000_000)))
         );
         assert_eq!(options.max_topic_size, Some(MaxTopicSize::Unlimited));
+        assert_eq!(options.read_cache, TopicReadCache::default());
+    }
+
+    #[test]
+    fn given_a_topic_of_more_partitions_than_one_create_takes_when_restoring_should_add_the_rest_in_batches()
+     {
+        let topic = RetiredTopic {
+            partition_count: MAX_PARTITIONS_PER_REQUEST * 2 + 5,
+            ..object(3, "orders", 10)
+        };
+
+        let create = restored_topic(3, &topic).unwrap();
+        let mut held = create.request.partitions_count;
+        assert_eq!(held, MAX_PARTITIONS_PER_REQUEST);
+        let mut batches = Vec::new();
+        while let Some((added, partition_count)) = next_restore_batch(held, topic.partition_count) {
+            batches.push((added, partition_count));
+            held = partition_count;
+        }
+
+        assert_eq!(held, topic.partition_count);
+        assert_eq!(
+            batches,
+            [
+                (MAX_PARTITIONS_PER_REQUEST, MAX_PARTITIONS_PER_REQUEST * 2),
+                (5, topic.partition_count),
+            ]
+        );
+        assert_eq!(
+            next_restore_batch(MAX_PARTITIONS_PER_REQUEST * 2, topic.partition_count),
+            Some((5, topic.partition_count)),
+            "an attempt after a restart goes on from what committed"
+        );
+        assert_eq!(
+            next_restore_batch(3, 2),
+            None,
+            "a topic that holds them all"
+        );
+    }
+
+    #[test]
+    fn given_topics_of_consecutive_revisions_when_restoring_should_create_each_before_adding_the_rest()
+     {
+        const RETIRED: u128 = 0x0a0a;
+        let mut inner = StreamsInner::new();
+        let stream = ShadowTopicRequest::RestoreStream {
+            source: restored_source("dc-a", RETIRED, 3),
+            name: WireName::new("orders").unwrap(),
+        };
+        assert_eq!(stream.apply(&mut inner, IggyTimestamp::from(1)).code, 0);
+        let first = RetiredTopic {
+            partition_count: MAX_PARTITIONS_PER_REQUEST + 5,
+            ..object(3, "orders", 10)
+        };
+        let second = RetiredTopic {
+            key: TopicKey {
+                topic_id: 2,
+                created_revision: 11,
+                ..first.key
+            },
+            topic_name: "refunds".to_owned(),
+            ..object(3, "orders", 11)
+        };
+        let topics = [first, second];
+
+        let mut steps = Vec::new();
+        let mut next_group = 100;
+        while let Some(mut request) = next_restoration(&inner, RETIRED, "dc-a", &topics).unwrap() {
+            let assign = |count: u32, next_group: &mut u64| {
+                (0..count)
+                    .map(|partition_id| {
+                        *next_group += 1;
+                        CreatedPartitionAssignment {
+                            partition_id,
+                            consensus_group_id: *next_group,
+                            initial_view: 0,
+                            members: Vec::new(),
+                        }
+                    })
+                    .collect()
+            };
+            match &mut request {
+                ShadowTopicRequest::RestoreTopic { target, create } => {
+                    steps.push(("topic", target.topic_id));
+                    create.partitions = assign(create.request.partitions_count, &mut next_group);
+                }
+                ShadowTopicRequest::RestorePartitions { target, create, .. } => {
+                    steps.push(("partitions", target.topic_id));
+                    create.partitions = assign(create.request.partitions_count, &mut next_group);
+                }
+                other => panic!("a restore of a topic: {other:?}"),
+            }
+            let reply = request.apply(&mut inner, IggyTimestamp::from(2));
+            assert_eq!(reply.code, 0, "{request:?}");
+        }
+
+        assert_eq!(
+            steps,
+            [("topic", 1), ("topic", 2), ("partitions", 1)],
+            "every topic is created before any adds the rest, and once"
+        );
+        let held = |topic_id| inner.items[3].topics[topic_id].partitions.len();
+        assert_eq!(held(1), MAX_PARTITIONS_PER_REQUEST as usize + 5);
+        assert_eq!(held(2), 2);
+    }
+
+    #[test]
+    fn given_a_topic_object_with_a_read_cache_when_restoring_should_keep_what_the_topic_set() {
+        let object = RetiredTopic {
+            read_cache_size: Some(16 * 1024 * 1024),
+            read_ahead: Some(0),
+            ..object(3, "orders", 10)
+        };
+
+        let create = restored_topic(3, &object).unwrap();
+
+        assert_eq!(
+            TopicCreateOptions::parse_committed(&create.request.options).read_cache,
+            TopicReadCache {
+                size: Some(IggyByteSize::from(16 * 1024 * 1024)),
+                read_ahead: Some(IggyByteSize::from(0)),
+            }
+        );
     }
 }

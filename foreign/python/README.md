@@ -207,9 +207,26 @@ async def main():
 asyncio.run(main())
 ```
 
+### Deprecated connection-string keys
+
+`IggyClient.from_connection_string()` uses the Rust SDK connection-string format.
+Use the canonical keys in new connection strings. Existing strings can still
+use these aliases.
+
+| Transport | Deprecated key | Canonical key |
+| --- | --- | --- |
+| TCP and WebSocket | `reconnection_retries` | `reconnection_max_retries` |
+| QUIC | `reconnection_reestablish_after` | `reestablish_after` |
+| QUIC | `validate_certificate` | `tls_validate_certificate` |
+
+When a key or its alias appears more than once, the last occurrence wins.
+A malformed value fails even if a later occurrence would override it.
+
 ## Stream, Topic and User Options
 
 `create_stream`, `create_topic` and `create_user` take typed options: `StreamOptions`, `TopicOptions` and `UserOptions`. Updates are patches: `update_stream`, `update_topic` and `update_user` change only the fields you pass, and `reset` returns keys to their server defaults.
+
+`create_stream`, `create_topic`, `create_consumer_group` and `create_user` resolve to the created `StreamDetails`, `TopicDetails`, `ConsumerGroupDetails` and `UserInfoDetails`. The created id and name are ready to use; live counters, such as a topic partition's `segments_count`, are zero in the create reply, so read them with `get_*`.
 
 A topic's `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` are the only resettable keys. `tiered_storage` can only be turned on by an update, never off. Settings such as the compression algorithm are fixed at creation and have no update field. `describe_options("stream" | "topic" | "user")` reports which keys are updatable, resettable, secret or read-only.
 
@@ -217,9 +234,16 @@ A geo topic (`topic_type=TopicType.Geo`) also takes six durations as `datetime.t
 `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`,
 `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`. Each overrides
 the server setting of the same name on every node. Zero is a value, and a topic that does not set
-one reads it as `None`. `update_topic` can change them, they are the only options it changes on a
-geo topic, and none of them can be reset. A normal topic refuses them with an `OptionError` of kind
-`"invalid_option_value"`.
+one reads it as `None`. `update_topic` can change them, and none of them can be reset. A normal
+topic refuses them with an `OptionError` of kind `"invalid_option_value"`.
+
+Any topic takes two byte sizes as `int`. `read_cache_size` is the memory each node keeps for what
+the topic's reads fetch from the object store, divided between its partitions, and zero keeps
+nothing they fetch. `read_ahead` is the most bytes readahead fetches in front of a sequential
+reader of the topic, and zero turns readahead off. A topic that does not set one reads it as
+`None`, and each node applies its `[tiered_storage]` setting of the same name. `update_topic` can
+change both on any topic, a geo topic included, but cannot reset them. On a geo topic, these and
+the six durations are the only options an update changes.
 
 The update methods also take `options` and `raw_reset`, which send keys and reset names verbatim, so a key newer than this build can be set or reset. The server decides those. A refused option raises `OptionError`, a `RuntimeError` whose `code` and `kind` name the refusal, for example `4103` and `"option_not_updatable"`, the same on every transport.
 
@@ -249,7 +273,7 @@ async def main():
     assert stream.encryption_key_source == "stream"
     assert stream.encryption_key_fingerprint == encryption_key_fingerprint(key)
 
-    await client.create_topic(
+    topic = await client.create_topic(
         "orders",
         "created",
         TopicOptions(
@@ -258,6 +282,7 @@ async def main():
             message_expiry=IggyExpiry.ExpireDuration(timedelta(days=7)),
         ),
     )
+    assert topic.partitions_count == 3
     await client.update_topic(
         "orders",
         "created",
@@ -478,6 +503,8 @@ Every error that the Rust SDK reports reaches Python as `IggyError`, a `RuntimeE
 - 58 (`TransientNotAccepted`): the server did not admit the request, so a retry is safe.
 - 57 (`TransientNotCommitted`): the outcome is unknown, and the server possibly applied the write. Read the state before you write it again.
 - 40 (`Unauthenticated`): the request needs a session. Sign in, then retry.
+
+An empty payload is valid, so `Message("")` no longer raises `ValueError`. A poll reply that does not decode raises code 4021 (`CannotReadMessagePayload`) instead of 4025, and no call raises 4024 or 4025.
 
 `OptionError`, `PendingOperationError`, `ProducerSendError` and `ReadError` are `IggyError` subclasses. An error that the binding raises itself, such as a `ValueError`, a `TypeError`, or a plain `RuntimeError` for an invalid argument or a shut-down producer, is not an `IggyError` and carries no code.
 

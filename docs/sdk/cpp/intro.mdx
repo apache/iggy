@@ -58,8 +58,8 @@ rust::Vec<std::uint8_t> payload(const std::string &text) {
 
 int main() {
     iggy::ffi::Client *client = iggy::ffi::new_connection({});
-    client->connect();
     iggy::ffi::ErrorInfo error_info{};
+    client->connect(error_info);
     client->login_user("iggy", "iggy", error_info);
 
     client->create_stream("my-stream", {}, error_info);
@@ -130,4 +130,4 @@ The typed `IggyBlockingClient` also provides resource management, readers, consu
 
 `IggyException::OperationId()` identifies retained uncertain operations. `ResolveOperation` retries a mutation with its retained identity, without returning the original payload. `AbandonOperation` frees local state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition progress until abandonment.
 
-The generated bridge passes `ErrorInfo` by reference to mutations, login, polls and recovery calls. Use a separate value for each concurrent call. `GetMetadataChanges` follows the metadata log, and `send_binary_request_to_replica` targets a node for supported non-replicated commands.
+The generated bridge passes `ErrorInfo` by reference to each `Client` call that sends a request, `connect` included. `start_poll_messages` takes none, because `PendingPoll::wait` reports the error of its poll. Use a separate value for each concurrent call. `GetMetadataChanges` follows the metadata log, and `send_binary_request_to_replica` targets a node for supported non-replicated commands.

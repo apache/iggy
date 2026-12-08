@@ -19,6 +19,7 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { SingleClient } from '../client/client.js';
 import { Consumer, PollingStrategy, Partitioning } from '../wire/index.js';
+import { ResponseError } from '../wire/error.utils.js';
 import { generateMessages } from '../tcp.sm.utils.js';
 import { getIggyAddress } from '../tcp.sm.utils.js';
 
@@ -58,7 +59,7 @@ describe('e2e -> consumer-group', async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { id, ...rest } = g;
     assert.deepEqual(
-      rest, { name: groupName, partitionsCount: 3, membersCount: 0 }
+      rest, { name: groupName, partitionsCount: 3, membersCount: 0, members: [] }
     );
   });
 
@@ -70,7 +71,7 @@ describe('e2e -> consumer-group', async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { id, ...rest } = gg;
     assert.deepEqual(
-      rest, { name: groupName, partitionsCount: 3, membersCount: 0 }
+      rest, { name: groupName, partitionsCount: 3, membersCount: 0, members: [] }
     );
   });
 
@@ -127,6 +128,18 @@ describe('e2e -> consumer-group', async () => {
     assert.equal(count, 0);
   });
 
+  // The server assigns the partitions after the join, and the polls above need them.
+  it('e2e -> consumer-group::get with the joined member', async () => {
+    const joined = await c.group.get({
+      streamId: streamName, topicId: topicName, groupId: groupName
+    });
+    assert.equal(joined?.membersCount, 1);
+    assert.deepEqual(
+      joined.members.map(({ partitionsCount, partitions }) => ({ partitionsCount, partitions })),
+      [{ partitionsCount: 3, partitions: [0, 1, 2] }]
+    );
+  });
+
   it('e2e -> consumer-group::leave', async () => {
     assert.ok(await c.group.leave({
       streamId: streamName, topicId: topicName, groupId: groupName
@@ -137,6 +150,13 @@ describe('e2e -> consumer-group', async () => {
     assert.ok(await c.group.delete({
       streamId: streamName, topicId: topicName, groupId: groupName
     }));
+  });
+
+  it('e2e -> consumerGroup without auto-creation fails for a missing group and creates none', async () => {
+    await assert.rejects(
+      c.consumerGroup({ name: 'e2e-cg-missing', streamId: streamName, topicId: topicName, createGroup: false }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 5003);
+    assert.equal(await c.group.get({ streamId: streamName, topicId: topicName, groupId: 'e2e-cg-missing' }), null);
   });
 
   after(async () => {

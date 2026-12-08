@@ -683,6 +683,47 @@ mod tests {
         assert_eq!(reader.read(ChangeLog::last_record_op), Some(1));
     }
 
+    #[test]
+    fn given_writer_and_reader_views_when_debugging_should_show_the_writer_and_its_capacities() {
+        let writer = MetadataChangeLog::new(ChangeLogCapacities {
+            resource: 7,
+            activity: 3,
+        });
+        let reader = MetadataChangeLog::from_factory(writer.factory());
+
+        assert_eq!(
+            format!("{writer:?}"),
+            "MetadataChangeLog { writer: true, capacities: Some(ChangeLogCapacities { resource: 7, activity: 3 }), .. }"
+        );
+        assert_eq!(
+            format!("{reader:?}"),
+            "MetadataChangeLog { writer: false, capacities: None, .. }"
+        );
+    }
+
+    #[test]
+    fn given_each_change_log_error_when_displayed_should_name_the_cause() {
+        for (error, message) in [
+            (
+                ChangeLogError::ReaderOnly,
+                "change log write on a read-only view",
+            ),
+            (
+                ChangeLogError::NotMonotone {
+                    op: 4,
+                    last_record_op: 9,
+                },
+                "change log append at op 4 is not above the newest record op 9",
+            ),
+            (
+                ChangeLogError::TooManyRecords { op: 12 },
+                "op 12 produced more change records than fit an ordinal",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
     fn header(op: u64, checksum: u128, timestamp: u64) -> PrepareHeader {
         PrepareHeader {
             op,

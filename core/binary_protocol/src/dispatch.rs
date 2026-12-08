@@ -201,6 +201,14 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
         "geo.retire_origin",
         Operation::RetireGeoOrigin,
     ),
+    // Cluster membership
+    CommandMeta::non_replicated(GET_CLUSTER_MEMBERS_CODE, "cluster.members"),
+    CommandMeta::non_replicated(GET_CLUSTER_OPERATION_CODE, "cluster.operation"),
+    CommandMeta::replicated(
+        MANAGE_CLUSTER_CODE,
+        "cluster.manage",
+        Operation::ManageCluster,
+    ),
 ];
 
 /// Lookup command metadata by command code.
@@ -276,6 +284,9 @@ pub const fn command_index(code: u32) -> Option<usize> {
         FETCH_MESSAGES_CODE => 51,
         GET_PARTITIONS_CODE => 52,
         RETIRE_GEO_ORIGIN_CODE => 53,
+        GET_CLUSTER_MEMBERS_CODE => 54,
+        GET_CLUSTER_OPERATION_CODE => 55,
+        MANAGE_CLUSTER_CODE => 56,
         _ => return None,
     };
     Some(idx)
@@ -311,12 +322,15 @@ pub const fn lookup_by_operation(op: Operation) -> Option<&'static CommandMeta> 
         Operation::LeaveConsumerGroup => 41,
         Operation::UpdateResource => 47,
         Operation::RetireGeoOrigin => 53,
+        Operation::ManageCluster => 56,
         Operation::CreateTopicWithAssignments
         | Operation::UpdateStreamResolved
         | Operation::UpdateTopicResolved
         | Operation::UpdateUserResolved
         | Operation::RewrapStreamKeys
         | Operation::ShadowTopic
+        | Operation::ManageClusterResolved
+        | Operation::BindClusterNode
         | Operation::CreatePartitionsWithAssignments
         | Operation::RemoveConsumerGroupMember
         | Operation::CompleteConsumerGroupRevocation
@@ -331,7 +345,8 @@ pub const fn lookup_by_operation(op: Operation) -> Option<&'static CommandMeta> 
         | Operation::TransitionPartitionHistory
         | Operation::InstallConsumerGroupOwner
         | Operation::RetireConsumerGroupOwners
-        | Operation::StateMachineCommand => return None,
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => return None,
     };
     Some(&COMMAND_TABLE[idx])
 }
@@ -368,6 +383,19 @@ mod tests {
     #[test]
     fn reserved_operation_returns_none() {
         assert!(lookup_by_operation(Operation::Reserved).is_none());
+    }
+
+    #[test]
+    fn given_a_write_and_a_read_command_when_classifying_should_replicate_only_the_write() {
+        for (code, replicated) in [
+            (CREATE_STREAM_CODE, true),
+            (SEND_MESSAGES_CODE, true),
+            (PING_CODE, false),
+            (POLL_MESSAGES_CODE, false),
+        ] {
+            let meta = lookup_command(code).unwrap();
+            assert_eq!(meta.is_replicated(), replicated, "{}", meta.name);
+        }
     }
 
     #[test]

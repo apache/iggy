@@ -17,12 +17,12 @@ Foundation layer for [apache/iggy#3421](https://github.com/apache/iggy/issues/34
 > `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED=true` and no listener that names principals, any client
 > that reaches this port can also create topics just by naming them in a `Metadata` request. When
 > the connection has a principal (SASL, or a client certificate mapped to an Iggy user),
-> `DeleteTopics`, `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs` and `Metadata`
+> `CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs` and `Metadata`
 > auto-creation additionally require it to hold a global `manage_topics` or `manage_streams`;
-> without it every resource of a `DeleteTopics`, `CreatePartitions`, `AlterConfigs` or
+> without it every resource of a `CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs` or
 > `IncrementalAlterConfigs` request, and every missing topic a `Metadata` request would create,
 > fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing is written, created or deleted.
-> `CreateTopics` has no such gate yet - SASL on does not protect it. Every client reads and writes
+> Produce and Fetch read and write
 > as the bridge's Iggy user. DeleteGroups and OffsetDelete also run as that user. When no listener
 > names a principal, any client can delete committed offsets. When one does (SASL, or client
 > certificates), they also require a global `manage_topics` or `manage_streams`, and without it
@@ -120,6 +120,7 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_INSTANCE_ID` | `IGGY_KAFKA_NODE_ID`, else `0` | This gateway's number among the gateways fronting one Iggy cluster. Without the bridge, it is the high half of every producer id `InitProducerId` hands out, so give every gateway its own value. With the bridge, Iggy builds the ids, and this value does not change them. Unset, it follows `IGGY_KAFKA_NODE_ID`. A single gateway can leave both unset. |
 | `IGGY_KAFKA_NODE_ID` | `1` | This gateway's broker id in Metadata, 0 to 65535. Beside each Iggy node, use that node's replica id. Required with `IGGY_KAFKA_BROKERS` |
 | `IGGY_KAFKA_BROKERS` | unset | Every gateway in front of the Iggy cluster, this one included, as `id@host:port` entries separated by commas. With several listeners, one `id@PROTOCOL://host:port` entry per gateway and listener. Give every gateway the same list. See [Several gateways](#several-gateways-4515) |
+| `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR` | unset | Broker endpoints by client network. For each listener, the gateway selects the longest matching prefix or uses the listener's default endpoints. See [Client networks](#client-networks) |
 | `IGGY_KAFKA_COORDINATOR_LOG` | Unset: on with `IGGY_KAFKA_BROKERS` and the bridge, else off | Share the consumer groups through the coordinator log in Iggy (`true` or `false`). Needs the bridge, and `manage_servers` on the bridge's Iggy user. With `true`, a gateway whose bridge user lacks `manage_servers` does not start. Unset, it runs without the log and warns. Only the log keeps commit times, so a gateway without it never expires offsets. Setup tries again for up to 60 s while Iggy does not answer. See [Several gateways](#several-gateways-4515) |
 | `IGGY_KAFKA_OFFSETS_RETENTION_MINUTES` | `10080` (7 days) | The Kafka setting `offsets.retention.minutes`: how long the offsets of a group without members stay after its last commit, or after its last member left when that is later. The gateway then deletes them in Iggy and in the coordinator log. Give every gateway the same value. Without the coordinator log, also when the gateway falls back to running without it, the gateway refuses the variable, because only the log keeps commit times. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md#limits) |
 | `IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `3000` | Kafka's `group.initial.rebalance.delay.ms`: how long a brand-new group waits for more members before its first generation completes, so consumers that start together land in one generation. A group is dropped once it empties, so a consumer that restarts alone pays the delay again on every restart. `0` completes the first join at once, as Kafka allows. See [docs/CONSUMER_GROUPS.md](docs/CONSUMER_GROUPS.md#capacity-caps) |
@@ -511,6 +512,24 @@ cargo run -p iggy-gateway-kafka
 - With TLS to Iggy, the SDK dials each node at the address the roster advertises, so each
   node's certificate must name that address, or set `IGGY_KAFKA_IGGY_TLS_DOMAIN`.
 
+## Client networks
+
+After bootstrap, Kafka clients connect to the broker addresses returned by Metadata, DescribeCluster and FindCoordinator. If clients reach one listener over different networks, give them reachable broker addresses with `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`.
+
+For example, on gateway 1 with a configured `SASL_SSL` listener on port 9093, these settings advertise DNS names by default and private addresses to clients in `10.0.0.0/8`.
+
+```bash
+IGGY_KAFKA_NODE_ID=1
+IGGY_KAFKA_ADVERTISED_LISTENERS=SASL_SSL://gateway-1.example.com:9093
+IGGY_KAFKA_BROKERS=0@gateway-0.example.com:9093,1@gateway-1.example.com:9093
+IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR=10.0.0.0/8@0@10.0.1.10:9093,10.0.0.0/8@1@10.0.1.11:9093
+```
+
+- Separate entries with commas. Use `cidr@id@host:port` or `cidr@id@PROTOCOL://host:port`. With several listeners, every entry needs a protocol. Enclose IPv6 hosts in brackets.
+- Give every gateway the same mapping. For each network and protocol you configure, list every node ID in `IGGY_KAFKA_BROKERS` exactly once. With no broker list, include only this gateway's node ID. An incomplete set fails startup. Broker IDs, partition leaders, replicas, the controller and group coordinators stay the same.
+- The gateway selects endpoints once per connection from the networks configured for that listener. The longest matching prefix wins. If none matches, the client gets the listener's default endpoints. A configuration can name up to 16 distinct networks.
+- The gateway matches the socket peer address. IPv4-mapped IPv6 peers match IPv4 networks. Clients behind a proxy or NAT that presents one source address receive the same endpoints.
+
 ## Listeners and TLS ([#4510](https://github.com/apache/iggy/issues/4510))
 
 The gateway binds one listener per Kafka security protocol, named the way Kafka's own `listeners`
@@ -540,15 +559,9 @@ written in place can be read half written, and if what was read still parses and
 the truncated chain serves until the next interval. There is no self-signed mode; mint a
 certificate (`docs/MANUAL_TESTING.md` has an `openssl` recipe) and give the Kafka client the CA.
 
-The certificate's subject alternative names must cover every host in
-`IGGY_KAFKA_ADVERTISED_LISTENERS`: a client verifies the name of each broker address Metadata
-hands it, so a host missing from the certificate fails the client's next connection, not the
-first. Client certificates are checked against the CA only; there is no CRL or OCSP revocation
-checking, so revoke access by deleting or deactivating the Iggy user a certificate maps to. An open
-connection of that user closes within about a second, once the bridge reads the change in Iggy's
-metadata change log. Without `manage_servers` on the bridge's Iggy user, that applies to new
-connections only: an open connection keeps the principal its handshake resolved, and the
-permissions that came with it, until it closes.
+Each gateway's TLS certificate must cover the DNS names and IP addresses clients use to reach its TLS listeners. Include the bootstrap name and any default or network-specific names advertised for that gateway. For example, if gateway 1 serves the TLS listener above, its certificate needs both `gateway-1.example.com` and the IP address `10.0.1.11`.
+
+Client certificates are checked against the CA only. There is no CRL or OCSP revocation checking, so revoke access by deleting or deactivating the Iggy user a certificate maps to. An open connection of that user closes within about a second, once the bridge reads the change in Iggy's metadata change log. Without `manage_servers` on the bridge's Iggy user, that applies to new connections only. An open connection keeps the principal its handshake resolved and the permissions that came with it.
 
 ```bash
 kcat -b kafka.example.com:9094 -X security.protocol=SSL -X ssl.ca.location=ca.pem -L
@@ -573,7 +586,8 @@ With `requested`, a client that presents no certificate is Kafka's `ANONYMOUS` p
 holds no permissions. Once any listener names principals (a SASL listener, or an `SSL` listener
 with client authentication), every connection that proved no identity is `ANONYMOUS`, on a
 `PLAINTEXT` listener beside it too. The requests the gateway checks against a principal are
-`DeleteTopics`, `AlterConfigs`, `DeleteGroups`, `OffsetDelete` and the auto-creation a `Metadata`
+`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs`,
+`DeleteGroups`, `OffsetDelete` and the auto-creation a `Metadata`
 request asks for. Each needs a global `manage_topics` or `manage_streams`, so the gateway refuses
 them for `ANONYMOUS`. Everything else is served as the bridge's user. A gateway whose listeners
 name nobody serves every request as the bridge's user.
@@ -837,6 +851,7 @@ Limits:
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
 | `IGGY_KAFKA_TOPIC_RETENTION_MS` | `-1` | Kafka's `log.retention.ms`: the `retention.ms` of each topic the gateway creates without one. `-1` never expires. Kafka's default is 7 days, `604800000`. While the variable is unset, the gateway warns at startup. Give every gateway the same value. See [docs/CONFIGS.md](docs/CONFIGS.md) |
 | `IGGY_KAFKA_TOPIC_RETENTION_BYTES` | `-1` | Kafka's `log.retention.bytes`: the `retention.bytes` of each partition of a topic the gateway creates without one. `-1` caps nothing. Otherwise at least `1073741824`, the largest Iggy segment. Give every gateway the same value |
+| `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve the internal topic `__consumer_offsets`, read only, for Burrow and kminion's `offsetsTopic` mode (`true` or `false`). After each commit, offset deletion or group deletion, the gateway appends Kafka's own records to Iggy topic `consumer_offsets` in stream `<IGGY_KAFKA_IGGY_STREAM>.meta`. It creates the topic at startup with 1 partition, a 7-day expiry and a 4 GiB cap, past which Iggy drops the oldest records. Each gateway batches its appends into one Iggy send at a time. Needs `manage_topics` on that stream, or an operator who creates the topic and grants the bridge user `read_topics`, `poll_messages` and `send_messages` on it. Give every gateway the same value. See [`OFFSET_STORAGE.md`](docs/OFFSET_STORAGE.md#the-__consumer_offsets-topic) |
 | `IGGY_KAFKA_TOPIC_DURABILITY` | `replicated` | Iggy durability of the messages and consumer offsets of each topic the gateway creates: `replicated` or `persisted`. `flush.messages=1` or `flush.ms=0` on a create makes the messages `persisted`. Give every gateway the same value |
 
 The initial connect retries a fixed, bounded number of times (`RECONNECTION_RETRIES = 3`, not the
@@ -893,6 +908,25 @@ so an override-only file with no `default_stream` key fails to load rather than 
 `default_stream` always wins and the env var is ignored entirely: a TOML file is a complete mapping
 document, not an overlay on top of the env var.
 
+### Geo topics
+
+A geo topic keeps one log for each datacenter. The other datacenters read that log from a
+read-only shadow. The operator guide tells how to use them with Kafka clients
+([`GEO_TOPICS.md`](../../core/server/docs/GEO_TOPICS.md#kafka-clients)).
+
+- `CreateTopics` with the topic configuration `iggy.topic.type=geo` creates a geo topic. A geo
+  topic keeps its configuration. `CreatePartitions` adds partitions to it, and none can be
+  deleted. Its name is at most 216 bytes.
+- The gateway lists the shadow of the geo topic `orders` of datacenter `dc-a` as `dc-a.orders`,
+  as MirrorMaker 2 names remote topics. The shadow of an override's topic goes by
+  `dc-a.<override key>`. An override that targets a shadow lists it under its own key.
+- A stream is a shadow only when Iggy reports its `shadow_origin`.
+- A shadow is read-only. A produce, a delete or a `CreatePartitions` of it answers
+  `INVALID_TOPIC_EXCEPTION` (17).
+- A shadow takes its name from a local topic or an override. Other local topics stay listed.
+- A write resolves a name that may name a shadow by asking Iggy first. Other requests use the
+  shadows the change log shows, and answer `NOT_LEADER_OR_FOLLOWER` (6) until it was read once.
+
 ### Provisioning and idempotency
 
 `ensure_stream_and_topic(kafka_topic, partition_count)` creates the mapped Iggy stream and topic
@@ -948,7 +982,8 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 - A `Metadata` request for all topics never creates anything, and neither does Produce or Fetch.
 - An invalid topic name is answered `INVALID_TOPIC_EXCEPTION` (17). Kafka's internal topics,
   `__consumer_offsets`, `__transaction_state` and `__share_group_state`, are answered
-  `UNKNOWN_TOPIC_OR_PARTITION` and never created. Any other name starting with `__`, such as a
+  `UNKNOWN_TOPIC_OR_PARTITION` and never created, except `__consumer_offsets` with
+  `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, which the gateway serves itself. Any other name starting with `__`, such as a
   Debezium heartbeat topic, is created like any other.
 - When the connection has a principal (a SASL login, a client certificate mapped to an Iggy user,
   or `ANONYMOUS` beside either), it needs a global `manage_topics` or `manage_streams`. Only global
@@ -959,8 +994,8 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
   `allow.auto.create.topics=false`, which keeps its lookups of a missing topic answered
   `UNKNOWN_TOPIC_OR_PARTITION` (3). A principal whose permissions could not be read is answered 3
   and nothing is created, since 29 is fatal to Java producers, consumers and Streams while Produce
-  and Fetch still work for it. An explicit `CreateTopics` is not checked against `manage_topics`
-  today, so a principal refused auto-creation can still create the same topic with `CreateTopics`.
+  and Fetch still work for it. An explicit `CreateTopics` also requires `manage_topics`,
+  answering `TOPIC_AUTHORIZATION_FAILED` (29) when the principal lacks it.
 - A topic already being created is not started twice. At most 100 creations run at once; a name
   past that is started by a later refresh. A creation Iggy refuses, for example at
   `metadata.partitions_max`, is not retried for 1 second. One Iggy refuses for the bridge user's
@@ -1114,7 +1149,7 @@ returns `PartitionsLimitReached` (2022), which reaches the client as `POLICY_VIO
 cap counts committed partitions only, so creates that run at the same time can go past it. A
 `CreatePartitions` on a topic created with a fixed partition count (`PartitionResizeDisabled`,
 2023) reaches the client as `POLICY_VIOLATION` too, `validate_only` included. Topics the gateway
-creates are resizable.
+creates are resizable, and geo topics can add partitions.
 
 The other three decide when a Kafka record goes into the envelope instead of being stored
 natively. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md) and

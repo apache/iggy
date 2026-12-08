@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod clients;
+pub mod cluster;
 pub mod consumer_groups;
 pub mod consumer_offsets;
 pub mod messages;
@@ -47,5 +48,17 @@ impl WireEncode for EmptyResponse {
 impl WireDecode for EmptyResponse {
     fn decode(_buf: &[u8]) -> Result<(Self, usize), WireError> {
         Ok((Self, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_an_empty_response_when_encoding_or_decoding_should_take_no_bytes() {
+        assert_eq!(EmptyResponse.encoded_size(), 0);
+        assert!(EmptyResponse.to_bytes().is_empty());
+        assert_eq!(EmptyResponse::decode(&[]), Ok((EmptyResponse, 0)));
     }
 }

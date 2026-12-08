@@ -463,6 +463,7 @@ mod tests {
     use super::*;
     use crate::change_log::{ChangeLogCapacities, MetadataChangeLog};
     use crate::stm::StateHandler;
+    use crate::stm::consumer_group::JoinConsumerGroupRequest;
     use crate::stm::stream::StreamsInner;
     use crate::stm::user::UsersInner;
     use iggy_binary_protocol::primitives::metadata_changes::{WireStreamKey, WireTopicKey};
@@ -475,54 +476,29 @@ mod tests {
     use iggy_binary_protocol::{PrepareHeader, WireIdentifier, WireOptions};
     use iggy_common::IggyTimestamp;
 
+    const HEAD_OP: u64 = 9;
+    /// The encoded size of a member item with no partition: group 1, body
+    /// length 4, topic key 24, group id 4, member id 4, client id 16 and
+    /// partition count 4. Each partition id adds 4.
+    const EMPTY_MEMBER_ITEM_SIZE: usize = 57;
+    const ONE_MIB: usize = 1_048_576;
+
     #[test]
     fn given_sparse_catalog_when_paging_with_small_scan_budget_should_return_every_item_once() {
         let mut streams = StreamsInner::new();
-        let now = IggyTimestamp::now();
         for name in ["empty", "orders", "audit"] {
-            let request = CreateStreamRequest {
-                name: WireName::new(name).expect("name"),
-                options: WireOptions::empty(),
-            };
-            assert_eq!(StateHandler::apply(&request, &mut streams, now).code, 0);
+            create_stream(&mut streams, name);
         }
-        for (partition_group, name) in [(1, "events"), (2, "alerts")] {
-            let request = CreateTopicWithAssignmentsRequest {
-                request: CreateTopicRequest {
-                    stream_id: WireIdentifier::numeric(1),
-                    partitions_count: 1,
-                    name: WireName::new(name).expect("name"),
-                    options: WireOptions::empty(),
-                },
-                derived_options: WireOptions::empty(),
-                partitions: vec![CreatedPartitionAssignment {
-                    partition_id: 0,
-                    consensus_group_id: partition_group,
-                    initial_view: 0,
-                    members: Vec::new(),
-                }],
-            };
-            assert_eq!(StateHandler::apply(&request, &mut streams, now).code, 0);
-        }
-        let group = CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(1),
-            name: WireName::new("shipping").expect("name"),
-        };
-        assert_eq!(StateHandler::apply(&group, &mut streams, now).code, 0);
+        create_topic(&mut streams, 1, "events", 1);
+        create_topic(&mut streams, 1, "alerts", 2);
+        create_group(&mut streams, 1, 1, "shipping");
         let users = UsersInner::new();
         let state = CurrentState {
             streams: &streams,
             users: &users,
             sessions: None,
         };
-        let log = MetadataChangeLog::new(ChangeLogCapacities::default());
-        let first_op = PrepareHeader {
-            op: 1,
-            checksum: 7,
-            ..PrepareHeader::default()
-        };
-        log.append(&first_op, Vec::new()).expect("append");
+        let log = log_from_first_op();
         let groups = MetadataChangeGroups::requested(&[
             MetadataChangeGroup::Streams,
             MetadataChangeGroup::Topics,
@@ -557,6 +533,144 @@ mod tests {
     }
 
     #[test]
+    fn given_a_full_current_page_when_continuing_should_need_its_head_and_its_log() {
+        let mut streams = StreamsInner::new();
+        for name in ["first", "second", "third"] {
+            create_stream(&mut streams, name);
+        }
+        let users = UsersInner::new();
+        let state = CurrentState {
+            streams: &streams,
+            users: &users,
+            sessions: None,
+        };
+        let log = log_from_first_op();
+        let groups = MetadataChangeGroups::requested(&[MetadataChangeGroup::Streams]);
+        let page = |head_op, token: Option<&WireMetadataCurrentPageToken>| {
+            log.read(|log| current_page(log, head_op, groups, token, 2, &state))
+                .expect("readable")
+                .expect("page")
+        };
+
+        let first = page(HEAD_OP, None);
+        assert_eq!(first.status, WireMetadataChangeStatus::Ok);
+        assert_eq!(first.phase, WireMetadataChangePhase::Current);
+        assert_eq!(first.items.len(), 2);
+        assert!(first.has_more);
+        let token = first.current_page_token.expect("a full page continues");
+        assert_eq!(token.required_head, HEAD_OP);
+
+        let behind = page(HEAD_OP - 1, Some(&token));
+        assert_eq!(behind.status, WireMetadataChangeStatus::Behind);
+        assert_eq!(behind.phase, WireMetadataChangePhase::Current);
+        assert_eq!(behind.current_page_token.as_ref(), Some(&token));
+
+        let last = page(HEAD_OP, Some(&token));
+        assert_eq!(last.status, WireMetadataChangeStatus::Ok);
+        assert_eq!(last.items.len(), 1);
+        assert!(!last.has_more);
+        assert_eq!(last.current_page_token, None);
+
+        let mut foreign = token;
+        foreign.anchor.log_id += 1;
+        foreign.required_head = HEAD_OP + 1;
+        let reset = page(HEAD_OP, Some(&foreign));
+        assert_eq!(
+            reset.status,
+            WireMetadataChangeStatus::Reset,
+            "a token of another log resets before its head is checked"
+        );
+        assert_eq!(reset.phase, WireMetadataChangePhase::Current);
+    }
+
+    #[test]
+    fn given_a_scan_budget_when_projecting_should_stop_after_exactly_that_many_walks() {
+        let mut streams = StreamsInner::new();
+        for name in ["first", "second", "third"] {
+            create_stream(&mut streams, name);
+        }
+        let users = UsersInner::new();
+        let state = CurrentState {
+            streams: &streams,
+            users: &users,
+            sessions: None,
+        };
+        let log = log_from_first_op();
+        let topics = MetadataChangeGroups::requested(&[MetadataChangeGroup::Topics]);
+
+        let page = log
+            .read(|log| current_page_within(log, HEAD_OP, topics, None, 1000, &state, 2))
+            .expect("readable")
+            .expect("page");
+
+        assert_eq!(page.items, []);
+        let token = page.current_page_token.expect("the budget ends the page");
+        assert_eq!(
+            &token.last_key[..],
+            [1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+            "the second walk was stream 1, so the next page starts past its topics"
+        );
+    }
+
+    #[test]
+    fn given_members_of_two_groups_when_paging_two_at_a_time_should_list_each_member_once() {
+        let mut streams = StreamsInner::new();
+        create_stream(&mut streams, "orders");
+        create_topic(&mut streams, 0, "events", 1);
+        for (group_id, name) in [(0, "billing"), (1, "shipping")] {
+            create_group(&mut streams, 0, 0, name);
+            for client_id in 1..=3 {
+                let join = JoinConsumerGroupRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(0),
+                    group_id: WireIdentifier::numeric(group_id),
+                    client_id,
+                    session: 1,
+                };
+                assert_eq!(
+                    StateHandler::apply(&join, &mut streams, IggyTimestamp::now()).code,
+                    0
+                );
+            }
+        }
+        let users = UsersInner::new();
+        let state = CurrentState {
+            streams: &streams,
+            users: &users,
+            sessions: None,
+        };
+        let log = log_from_first_op();
+        let members = MetadataChangeGroups::requested(&[MetadataChangeGroup::ConsumerGroupMembers]);
+        let page = |token: Option<&WireMetadataCurrentPageToken>, limit| {
+            log.read(|log| current_page(log, HEAD_OP, members, token, limit, &state))
+                .expect("readable")
+                .expect("page")
+        };
+
+        let whole = page(None, 1000);
+        let mut items = Vec::new();
+        let mut token = None;
+        let mut shape = Vec::new();
+        for _ in 0..3 {
+            let answer = page(token.as_ref(), 2);
+            shape.push((answer.items.len(), answer.current_page_token.is_some()));
+            items.extend(answer.items);
+            token = answer.current_page_token;
+        }
+
+        assert_eq!(whole.items.len(), 6);
+        assert_eq!(
+            shape,
+            [(2, true), (2, true), (2, false)],
+            "three full pages, and only the last one ends the listing"
+        );
+        assert_eq!(
+            items, whole.items,
+            "a page that resumes inside the first group lists the second from its first member"
+        );
+    }
+
+    #[test]
     fn given_items_past_the_byte_budget_when_projecting_should_stop_before_the_overflow() {
         let streams = StreamsInner::new();
         let users = UsersInner::new();
@@ -565,32 +679,7 @@ mod tests {
             users: &users,
             sessions: None,
         };
-        let mut projection = Projection {
-            state: &state,
-            limit: 1000,
-            items: Vec::new(),
-            bytes: 0,
-            examined: 0,
-            scan_budget: MAX_SCANNED_ENTRIES,
-            last: None,
-            more: false,
-        };
-        let member = |member_id: u32, partitions: usize| {
-            WireMetadataCurrentItem::ConsumerGroupMember(WireMemberItemBody {
-                topic: WireTopicKey {
-                    stream: WireStreamKey {
-                        stream_id: 0,
-                        stream_created_op: 1,
-                    },
-                    topic_id: 0,
-                    topic_created_op: 2,
-                },
-                group_id: 0,
-                member_id,
-                client_id: 7,
-                partition_ids: vec![0; partitions],
-            })
-        };
+        let mut projection = projection(&state);
         let group = MetadataChangeGroup::ConsumerGroupMembers;
 
         assert!(
@@ -608,5 +697,128 @@ mod tests {
                 Bytes::from_static(&[0; 16])
             ))
         );
+    }
+
+    #[test]
+    fn given_items_filling_the_byte_budget_exactly_when_projecting_should_keep_the_last_one() {
+        let streams = StreamsInner::new();
+        let users = UsersInner::new();
+        let state = CurrentState {
+            streams: &streams,
+            users: &users,
+            sessions: None,
+        };
+        let group = MetadataChangeGroup::ConsumerGroupMembers;
+        // Four items of 57 bytes plus 4 per partition fill one MiB exactly
+        // with 262_087 partitions between them.
+        let partitions = [65_522, 65_522, 65_522, 65_521];
+        assert_eq!(
+            partitions.len() * EMPTY_MEMBER_ITEM_SIZE + partitions.iter().sum::<usize>() * 4,
+            ONE_MIB
+        );
+        for (last_partitions, fits) in [(65_521, true), (65_522, false)] {
+            let mut projection = projection(&state);
+            for (member_id, count) in (0u32..).zip(&partitions[..3]) {
+                assert!(projection.push(
+                    group,
+                    &[0, 0, 0, member_id as usize],
+                    &member(member_id, *count)
+                ));
+            }
+            assert_eq!(
+                projection.push(group, &[0, 0, 0, 3], &member(3, last_partitions)),
+                fits,
+                "{last_partitions} partitions in the last item"
+            );
+            assert_eq!(projection.items.len(), if fits { 4 } else { 3 });
+            assert_eq!(projection.more, !fits);
+        }
+    }
+
+    fn create_stream(streams: &mut StreamsInner, name: &str) {
+        let request = CreateStreamRequest {
+            name: WireName::new(name).expect("name"),
+            options: WireOptions::empty(),
+        };
+        assert_eq!(
+            StateHandler::apply(&request, streams, IggyTimestamp::now()).code,
+            0
+        );
+    }
+
+    fn create_topic(streams: &mut StreamsInner, stream_id: u32, name: &str, partition_group: u64) {
+        let request = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                partitions_count: 1,
+                name: WireName::new(name).expect("name"),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![CreatedPartitionAssignment {
+                partition_id: 0,
+                consensus_group_id: partition_group,
+                initial_view: 0,
+                members: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            StateHandler::apply(&request, streams, IggyTimestamp::now()).code,
+            0
+        );
+    }
+
+    fn create_group(streams: &mut StreamsInner, stream_id: u32, topic_id: u32, name: &str) {
+        let request = CreateConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(stream_id),
+            topic_id: WireIdentifier::numeric(topic_id),
+            name: WireName::new(name).expect("name"),
+        };
+        assert_eq!(
+            StateHandler::apply(&request, streams, IggyTimestamp::now()).code,
+            0
+        );
+    }
+
+    /// A log whose identity is set by op 1.
+    fn log_from_first_op() -> MetadataChangeLog {
+        let log = MetadataChangeLog::new(ChangeLogCapacities::default());
+        let first_op = PrepareHeader {
+            op: 1,
+            checksum: 7,
+            ..PrepareHeader::default()
+        };
+        log.append(&first_op, Vec::new()).expect("append");
+        log
+    }
+
+    fn projection<'a>(state: &'a CurrentState<'a>) -> Projection<'a> {
+        Projection {
+            state,
+            limit: 1000,
+            items: Vec::new(),
+            bytes: 0,
+            examined: 0,
+            scan_budget: MAX_SCANNED_ENTRIES,
+            last: None,
+            more: false,
+        }
+    }
+
+    fn member(member_id: u32, partitions: usize) -> WireMetadataCurrentItem {
+        WireMetadataCurrentItem::ConsumerGroupMember(WireMemberItemBody {
+            topic: WireTopicKey {
+                stream: WireStreamKey {
+                    stream_id: 0,
+                    stream_created_op: 1,
+                },
+                topic_id: 0,
+                topic_created_op: 2,
+            },
+            group_id: 0,
+            member_id,
+            client_id: 7,
+            partition_ids: vec![0; partitions],
+        })
     }
 }

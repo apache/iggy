@@ -32,14 +32,18 @@ use bytes::{Bytes, BytesMut};
 use chrono::Local;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
-    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
-    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
-    GET_USERS_CODE, POLL_MESSAGES_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
+    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+use iggy_binary_protocol::requests::cluster::{
+    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+};
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
     GetConsumerGroupsRequest,
@@ -71,6 +75,7 @@ use iggy_binary_protocol::responses::PageResponse;
 use iggy_binary_protocol::responses::clients::client_response::ConsumerGroupInfoResponse;
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
+use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
 use iggy_binary_protocol::responses::consumer_groups::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupDetailsResponse;
 use iggy_binary_protocol::responses::personal_access_tokens::GetPersonalAccessTokensResponse;
@@ -103,14 +108,16 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    ClientInfo, ClientInfoDetails, ClusterMetadata, Consumer, ConsumerGroup, ConsumerGroupDetails,
-    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError,
-    MetadataChanges, MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope,
-    Page, PageQuery, Partition, Partitioning, PersonalAccessTokenInfo, PollMessages,
-    PolledMessages, PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats,
-    Stream, StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
-    descriptors_for, erase_buffer,
+    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector, ClusterRequestId,
+    Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE,
+    Identifier, IdentityInfo, IggyError, MetadataChanges, MetadataChangesQuery, NamedPageQuery,
+    OptionSpec, OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning,
+    PersonalAccessTokenInfo, PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
+    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
+    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
 };
+use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::stm::stream::StreamsInner;
@@ -123,6 +130,9 @@ use shard::{
     DeferredPollContext, DeferredPollRequest, PartitionRead, PartitionReadReply, PollQuotaIdentity,
 };
 
+use crate::dispatch::cluster::{
+    ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
+};
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
 use crate::dispatch::partition::{
@@ -271,6 +281,9 @@ pub(in crate::http) async fn refresh_token(
     // fetch), so bridge it like every other shard-0 path (see [`logout_user`]).
     let (user_id, credential, cluster_uid) =
         SendWrapper::new(state.jwt.decode_for_refresh(&command.token)).await?;
+    SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?;
     if state.lags_behind(user_id, &credential, cluster_uid)? {
         return Err(IggyError::TransientNotAccepted.into());
     }
@@ -2405,6 +2418,137 @@ pub(in crate::http) async fn retire_geo_origin(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /cluster/members`: one page of the cluster's nodes in node id order.
+/// Only the metadata primary holds fresh evidence, so a caller that needs it
+/// asks with `consistency=linearizable`.
+pub(in crate::http) async fn get_cluster_members(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterMembers>, ReadError> {
+    let rule = Permissioner::get_cluster_members;
+    let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
+    let (page, evidence) = SendWrapper::new(read).await?;
+    let request = GetClusterMembersRequest { page };
+    let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
+        .map_err(ReadError::Rejected)?;
+    ClusterMembers::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
+/// `GET /cluster/operations/active`: the operation in progress, with one
+/// page of the group progress this node observed. A 404 without one.
+pub(in crate::http) async fn get_active_cluster_operation(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let selector = ClusterOperationSelector::Active;
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+/// `GET /cluster/operations/{operation_id}`: one cluster operation.
+pub(in crate::http) async fn get_cluster_operation(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Path(operation_id): Path<u64>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let selector = ClusterOperationSelector::Operation(operation_id);
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+/// `GET /cluster/operations/requests/{request_id}`: the operation a request
+/// started, so a caller that lost the reply finds it from any login.
+pub(in crate::http) async fn get_cluster_operation_of_request(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Path(request_id): Path<String>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let request_id = ClusterRequestId::from_str(&request_id).map_err(ReadError::Rejected)?;
+    let selector = ClusterOperationSelector::Request(request_id);
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+async fn cluster_operation(
+    state: &HttpInner,
+    identity: &Identity,
+    pairs: &[(String, String)],
+    selector: ClusterOperationSelector,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let rule = Permissioner::get_cluster_operation;
+    let read = cluster_read_evidence(state, identity, pairs, GET_CLUSTER_OPERATION_CODE, rule);
+    let (page, evidence) = read.await?;
+    let request = GetClusterOperationRequest {
+        selector: selector.into(),
+        page,
+    };
+    let response =
+        operation_from_shard(&state.shard, &evidence, &request).map_err(ReadError::Rejected)?;
+    ClusterOperation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
+/// The page of a membership read, the read gate, then the evidence of shard 0.
+async fn cluster_read_evidence(
+    state: &HttpInner,
+    identity: &Identity,
+    pairs: &[(String, String)],
+    code: u32,
+    rule: ClusterReadRule,
+) -> Result<(WirePageQuery, ClusterEvidence), ReadError> {
+    let (consistency, page_pairs) = split_list_query(pairs).map_err(ReadError::Rejected)?;
+    let query = PageQuery::from_http_query(page_pairs).map_err(ReadError::Rejected)?;
+    let page = WirePageQuery::try_from(&query).map_err(ReadError::Rejected)?;
+    gate_local_read(state, identity, consistency, code, rule).await?;
+    let evidence = evidence_on_shard_zero(&state.shard, identity.user_id, rule)
+        .map_err(ReadError::Rejected)?;
+    Ok((page, evidence))
+}
+
+/// `POST /cluster/members`: admit a node absent from the static roster as a
+/// nonvoting learner. The same request sent again returns its operation.
+pub(in crate::http) async fn admit_cluster_node(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Json(admission): Json<AdmitClusterNode>,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let request = ManageClusterRequest::try_from(&admission).map_err(WriteError::Rejected)?;
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+/// `POST /cluster/operations/{operation_id}/cancel`: cancel a pending
+/// admission and revoke its grant.
+pub(in crate::http) async fn cancel_cluster_admission(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Path(operation_id): Path<u64>,
+    Json(cancellation): Json<CancelClusterAdmission>,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let request = ManageClusterRequest::from(&CancelClusterAdmission {
+        operation_id,
+        ..cancellation
+    });
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+async fn manage_cluster(
+    state: &HttpInner,
+    identity: &Authenticated,
+    request: &ManageClusterRequest,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let body = request.to_bytes();
+    let payload = submit_write(state, &identity.session, Operation::ManageCluster, body).await?;
+    let response = ManageClusterResponse::decode_from(&payload)
+        .map_err(|_| WriteError::Rejected(IggyError::InvalidCommand))?;
+    ClusterMutation::try_from(response)
+        .map(Json)
+        .map_err(WriteError::Rejected)
+}
+
 /// Mint a token only while what login verified, or what the refresh token
 /// proves, still holds for its account. A refreshed token keeps the revision
 /// and the source token of the one it replaces, and never outlives that source.
@@ -2500,6 +2644,7 @@ mod tests {
         SendMessagesConfirmationResponse, SendMessagesResponse,
     };
     use iggy_common::{OptionInputMap, OptionInputValue, OptionKey, SendMessages};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Stream, Topic};
     use serde_json::Value;
     use server_common::sharding::IggyNamespace;
@@ -2518,7 +2663,7 @@ mod tests {
             name: Arc::from("eu"),
             ..Topic::default()
         });
-        let stream_id = streams.items.insert(Arc::new(stream));
+        let stream_id = streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let lag = |stream_id, topic_id, partition_id, bytes| LongTermLag {
             namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
             messages: 7,

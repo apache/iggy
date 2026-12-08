@@ -37,6 +37,7 @@ __all__ = [
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
+    "ConnectionInfo",
     "Consumer",
     "ConsumerGroup",
     "ConsumerGroupDetails",
@@ -511,6 +512,23 @@ class CommitPolicy:
         def __new__(cls, _0: AutoCommit) -> CommitPolicy.Auto: ...
         def __len__(self) -> builtins.int: ...
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+@typing.final
+class ConnectionInfo:
+    r"""
+    The transport and server address reported by the client at the time of the call.
+    """
+    @property
+    def protocol(self) -> builtins.str:
+        r"""
+        One of `tcp`, `quic`, `http`, or `ws`.
+        """
+    @property
+    def server_address(self) -> builtins.str:
+        r"""
+        For binary transports, the metadata leader's address if known, otherwise
+        the bootstrap or configured address. For HTTP, the API URL.
+        """
 
 class Consumer:
     r"""
@@ -1268,6 +1286,14 @@ class IggyClient:
         Sends a ping request to the server to check connectivity.
         Raises `RuntimeError` if the connection fails.
         """
+    def get_connection_info(self) -> collections.abc.Awaitable[ConnectionInfo]:
+        r"""
+        Get the client's current transport and server address.
+
+        For example, after connecting through a follower, read
+        `(await client.get_connection_info()).server_address` to see which
+        endpoint the client selected.
+        """
     def get_stats(self) -> collections.abc.Awaitable[Stats]:
         r"""
         Get the statistics and details of the server and its running process.
@@ -1815,7 +1841,7 @@ class IggyClient:
         stream: builtins.str | builtins.int,
         name: builtins.str,
         options: TopicOptions | None = None,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[TopicDetails]:
         r"""
         Creates a new topic.
 
@@ -1827,7 +1853,7 @@ class IggyClient:
                 server default at admission.
 
         Returns:
-            An awaitable that resolves to `None` when the topic is created.
+            An awaitable that resolves to the created `TopicDetails`.
 
         Raises:
             RuntimeError: If an argument is invalid or the request fails.
@@ -1916,6 +1942,8 @@ class IggyClient:
         tombstone_grace: datetime.timedelta | None = None,
         positions_resume_timeout: datetime.timedelta | None = None,
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
+        read_cache_size: builtins.int | None = None,
+        read_ahead: builtins.int | None = None,
     ) -> collections.abc.Awaitable[None]:
         r"""
         Update an existing topic.
@@ -1961,13 +1989,19 @@ class IggyClient:
                 `datetime.timedelta | None`, unchanged when `None`. This and
                 the five durations below have the meaning and bounds
                 `TopicOptions` gives them, zero is a value, and none of them
-                can be reset. They are the only options an update changes on a
-                geo topic, and the server refuses them on a normal topic.
+                can be reset. With `read_cache_size` and `read_ahead` they are
+                the only options an update changes on a geo topic, and the
+                server refuses them on a normal topic.
             consumer_offset_upload_interval: As `fresh_upload_interval`.
             positions_publish_interval: As `fresh_upload_interval`.
             tombstone_grace: As `fresh_upload_interval`.
             positions_resume_timeout: As `fresh_upload_interval`.
             long_term_rewrite_max_interval: As `fresh_upload_interval`.
+            read_cache_size: Read cache bytes of the topic as `int | None`,
+                unchanged when `None`. This and `read_ahead` have the meaning
+                and bounds `TopicOptions` gives them, zero is a value, and
+                neither can be reset. An update can change them on any topic.
+            read_ahead: As `read_cache_size`.
 
         Returns:
             An awaitable that resolves to `None` when the topic is updated.
@@ -2133,7 +2167,7 @@ class IggyClient:
         stream_id: builtins.str | builtins.int,
         topic_id: builtins.str | builtins.int,
         name: builtins.str,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[ConsumerGroupDetails]:
         r"""
         Create a consumer group for a stream and topic.
 
@@ -2143,7 +2177,7 @@ class IggyClient:
             name: Consumer group name as `str`.
 
         Returns:
-            An awaitable that resolves to `None` when the consumer group is created.
+            An awaitable that resolves to the created `ConsumerGroupDetails`.
 
         Raises:
             ValueError: If an identifier is invalid.
@@ -2498,8 +2532,8 @@ class IggyClient:
     def consumer_group(
         self,
         name: builtins.str,
-        stream: builtins.str,
-        topic: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
         *,
         polling_strategy: PollingStrategy | None = None,
         poll_options: PollOptions | None = None,
@@ -2514,7 +2548,8 @@ class IggyClient:
     ) -> collections.abc.Awaitable[IggyConsumer]:
         r"""
         Creates a new consumer group consumer, which joins the group before it returns.
-        The member reads the partitions the server assigns to it.
+        The member reads the partitions the server assigns to it. `stream` and `topic` are an
+        `int` id or a `str` name. A `str` of digits only is a name too, unlike in `reader()`.
 
         `polling_strategy` is where a partition without a stored offset starts,
         `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2531,7 +2566,8 @@ class IggyClient:
         `offset_drain_timeout` controls how long shutdown waits for pending automatic offset
         stores before closing the reader. It defaults to five seconds; zero skips that wait.
         Call `shutdown()` before dropping the consumer.
-        Returns the consumer or raises `IggyError` on failure. Raises `ValueError` if
+        Returns the consumer or raises `IggyError` on failure, with `InvalidIdentifier` (6) for a
+        name that is empty or longer than 255 bytes. Raises `ValueError` if
         `polling_retry_interval` or `init_retry_interval` is negative or zero, or if
         `offset_drain_timeout` is negative.
 
@@ -2541,8 +2577,8 @@ class IggyClient:
     def consumer(
         self,
         name: builtins.str,
-        stream: builtins.str,
-        topic: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
         *,
         partitions: typing.Sequence[builtins.int],
         polling_strategy: PollingStrategy | None = None,
@@ -2559,9 +2595,9 @@ class IggyClient:
         stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
         stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
 
-        The other arguments are those of `consumer_group()`. Call `shutdown()` before dropping
-        the consumer. Raises `IggyError` with `InvalidCommand` (3) without partitions, and the
-        errors of `poll_options`.
+        The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
+        Call `shutdown()` before dropping the consumer. Raises `IggyError` with
+        `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
         """
     def send_binary_request(
         self, code: builtins.int, payload: builtins.bytes
@@ -4096,6 +4132,16 @@ class OptionKey:
     ShadowOrigin: typing.ClassVar[OptionKey]
     r"""
     The geo origin a shadow stream serves, computed by the server.
+    """
+    ReadCacheSize: typing.ClassVar[OptionKey]
+    r"""
+    Memory each node keeps for what a topic's reads fetch from the object
+    store. An update can set it, not reset it.
+    """
+    ReadAhead: typing.ClassVar[OptionKey]
+    r"""
+    Most bytes readahead fetches in front of a sequential reader of a
+    topic. An update can set it, not reset it.
     """
     def __str__(self) -> builtins.str: ...
 
@@ -5812,6 +5858,20 @@ class Topic:
         setting.
         """
     @property
+    def read_cache_size(self) -> builtins.int | None:
+        r"""
+        Memory in bytes each node keeps for what the topic's reads fetch from
+        the object store, or `None` when the topic leaves it to each node's
+        server setting. Zero keeps nothing they fetch.
+        """
+    @property
+    def read_ahead(self) -> builtins.int | None:
+        r"""
+        Most bytes readahead fetches in front of a sequential reader of the
+        topic, or `None` when the topic leaves it to each node's server
+        setting. Zero turns readahead off.
+        """
+    @property
     def options(self) -> UserHeaders:
         r"""
         Options the creating client set explicitly.
@@ -5929,6 +5989,20 @@ class TopicDetails:
         setting.
         """
     @property
+    def read_cache_size(self) -> builtins.int | None:
+        r"""
+        Memory in bytes each node keeps for what the topic's reads fetch from
+        the object store, or `None` when the topic leaves it to each node's
+        server setting. Zero keeps nothing they fetch.
+        """
+    @property
+    def read_ahead(self) -> builtins.int | None:
+        r"""
+        Most bytes readahead fetches in front of a sequential reader of the
+        topic, or `None` when the topic leaves it to each node's server
+        setting. Zero turns readahead off.
+        """
+    @property
     def options(self) -> UserHeaders:
         r"""
         Options the creating client set explicitly.
@@ -5986,6 +6060,8 @@ class TopicOptions:
         tombstone_grace: datetime.timedelta | None = None,
         positions_resume_timeout: datetime.timedelta | None = None,
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
+        read_cache_size: builtins.int | None = None,
+        read_ahead: builtins.int | None = None,
         raw: builtins.dict[builtins.str, builtins.str] | None = None,
     ) -> TopicOptions:
         r"""
@@ -5994,8 +6070,8 @@ class TopicOptions:
         Every setting left as `None` resolves against the server default at
         admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
         `local_retention_age`, `local_retention_size`, the six durations of a
-        geo topic and the name can change after creation, through
-        `update_topic`.
+        geo topic, `read_cache_size`, `read_ahead` and the name can change
+        after creation, through `update_topic`.
 
         The six durations, `fresh_upload_interval` to
         `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -6056,7 +6132,8 @@ class TopicOptions:
                 store on every node of the cluster: while one is not ready,
                 the server refuses `TopicType.Geo` with `FeatureUnavailable`.
                 A geo topic refuses tiered storage and an encrypted stream,
-                and keeps its name, options and partition count.
+                keeps its name and options, and can add partitions but never
+                delete one.
             geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
                 `None` resolves to `GeoMode.Geo` on a geo topic. The server
                 refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,
@@ -6077,6 +6154,19 @@ class TopicOptions:
                 geo peers. Zero does not wait.
             long_term_rewrite_max_interval: Longest wait between two long-term
                 rewrites of a partition, at least 1 second.
+            read_cache_size: Memory in bytes as `int | None` that each node
+                keeps for what the topic's reads fetch from the object store,
+                divided between its partitions. A partition's share is a limit
+                within the read cache of its shard, not a reservation. Zero
+                keeps nothing they fetch, otherwise at least 512 KiB. `None`
+                leaves it unset, so each node applies its `[tiered_storage]`
+                setting of the same name. Any topic type takes it.
+            read_ahead: Most bytes as `int | None` that readahead fetches in
+                front of a sequential reader of the topic. Zero turns readahead
+                off, otherwise at least 128 KiB, and at most an eighth of a
+                `read_cache_size` above zero. `None` leaves it unset, so each
+                node applies its `[tiered_storage]` setting of the same name.
+                Any topic type takes it.
             raw: Additional option keys as `dict[str, str]`, sent as string
                 values so a key newer than this build can be set. A typed field
                 wins on collision.

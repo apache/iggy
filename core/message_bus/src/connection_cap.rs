@@ -73,7 +73,7 @@ impl ConnectionCap {
                     (live < max).then_some(live + 1)
                 });
             if let Err(live) = admitted {
-                self.log_refusal(live, max);
+                self.log_refusal(live, max, Instant::now());
                 return None;
             }
         } else {
@@ -82,9 +82,8 @@ impl ConnectionCap {
         Some(ConnectionPermit { _private: () })
     }
 
-    fn log_refusal(&self, live: usize, max: usize) {
+    fn log_refusal(&self, live: usize, max: usize, now: Instant) {
         let refused = self.refused_since_log.get() + 1;
-        let now = Instant::now();
         if self
             .last_refusal_log
             .get()
@@ -123,6 +122,60 @@ impl Drop for ConnectionPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
+    use tracing::Level;
+
+    const REFUSAL_MESSAGE: &str =
+        "message_bus.connections_max reached, closing new client connections";
+
+    fn refusal_warnings(events: &[LoggedEvent]) -> Vec<(Level, [Option<&str>; 3])> {
+        events
+            .iter()
+            .filter(|event| event.field("message") == Some(REFUSAL_MESSAGE))
+            .map(|event| {
+                (
+                    event.level,
+                    [
+                        event.field("live"),
+                        event.field("connections_max"),
+                        event.field("refused"),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn given_refusals_when_logging_should_warn_at_most_once_per_interval() {
+        let cap = ConnectionCap::new(NonZeroUsize::new(2));
+        let first = Instant::now();
+        let just_before = first
+            + REFUSAL_LOG_INTERVAL
+                .checked_sub(Duration::from_nanos(1))
+                .expect("the interval is longer than 1 ns");
+        let at_interval = first + REFUSAL_LOG_INTERVAL;
+
+        let events = logged_events(|| cap.log_refusal(2, 2, first));
+        assert_eq!(
+            refusal_warnings(&events),
+            [(Level::WARN, [Some("2"), Some("2"), Some("1")])],
+            "the first refusal warns"
+        );
+
+        let events = logged_events(|| cap.log_refusal(2, 2, just_before));
+        assert_eq!(
+            refusal_warnings(&events),
+            [],
+            "a refusal 1 ns before the interval ends is only counted"
+        );
+
+        let events = logged_events(|| cap.log_refusal(3, 2, at_interval));
+        assert_eq!(
+            refusal_warnings(&events),
+            [(Level::WARN, [Some("3"), Some("2"), Some("2")])],
+            "a refusal at the end of the interval warns with both refusals since the last warning"
+        );
+    }
 
     // One test, because every cap shares the process-wide count and the test
     // harness runs tests in parallel.

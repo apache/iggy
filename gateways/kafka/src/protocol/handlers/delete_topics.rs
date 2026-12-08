@@ -362,6 +362,12 @@ fn bridge_error_result(
                     "not authorized to delete this topic".to_string(),
                 )))
         }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(kafka_topic, "DeleteTopics refused: the topic is internal");
+            result
+                .with_error_code(error_code)
+                .with_error_message(Some(StrBytes::from(err.to_string())))
+        }
         other => {
             tracing::error!(kafka_topic, %other, "DeleteTopics failed against the Iggy bridge");
             result

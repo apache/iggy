@@ -20,6 +20,7 @@
 //! A frame carries `cluster`, the sending node and the entry count once in its
 //! header. Its body is `entry_count` fixed-size entries, one per group.
 
+use super::ConsensusError;
 use super::header::HEADER_SIZE;
 use bytemuck::{Pod, Zeroable};
 
@@ -121,11 +122,27 @@ pub struct CommitReplyEntry {
     pub view: u32,
     /// Member index of the sender in this group.
     pub replica: u8,
-    pub reserved: [u8; 3],
+    /// Bit 0, [`Self::STORAGE_RECOVERING`]: the sender may hold less than it
+    /// acknowledged and takes no primaryship handoff. Bit 1,
+    /// [`Self::ACKS_FENCED`]: the sender voted in a higher view and
+    /// acknowledges nothing in this one, so it keeps no write quorum alive.
+    /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
+    pub flags: u8,
+    pub reserved: [u8; 2],
 }
-const _: () = assert!(size_of::<CommitReplyEntry>() == 32);
+const _: () = {
+    assert!(size_of::<CommitReplyEntry>() == 32);
+    assert!(std::mem::offset_of!(CommitReplyEntry, flags) == 29);
+};
 
 impl CommitReplyEntry {
+    /// See [`Self::flags`].
+    pub const STORAGE_RECOVERING: u8 = 1;
+    /// See [`Self::flags`].
+    pub const ACKS_FENCED: u8 = 1 << 1;
+    /// The sender is leaving and cannot accept a handoff.
+    pub const LEAVING: u8 = 1 << 2;
+
     #[must_use]
     pub const fn new(
         group: u64,
@@ -140,8 +157,45 @@ impl CommitReplyEntry {
             timestamp_monotonic,
             view,
             replica,
-            reserved: [0; 3],
+            flags: 0,
+            reserved: [0; 2],
         }
+    }
+
+    /// Every flag bit this build understands.
+    pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
+
+    #[must_use]
+    pub const fn leaving(&self) -> bool {
+        self.flags & Self::LEAVING != 0
+    }
+
+    /// Whether the sender is in storage recovery. See [`Self::flags`].
+    #[must_use]
+    pub const fn storage_recovering(&self) -> bool {
+        self.flags & Self::STORAGE_RECOVERING != 0
+    }
+
+    /// Whether the sender acknowledges nothing in this view. See [`Self::flags`].
+    #[must_use]
+    pub const fn acks_fenced(&self) -> bool {
+        self.flags & Self::ACKS_FENCED != 0
+    }
+
+    /// Refuse a flag bit this build cannot read and nonzero reserved bytes, as
+    /// a later field there may carry a claim that must not be read past.
+    ///
+    /// # Errors
+    /// [`ConsensusError::InvalidField`] naming the offending bits.
+    pub fn validate(&self) -> Result<(), ConsensusError> {
+        if self.flags & !Self::FLAGS_KNOWN != 0 || self.reserved != [0; 2] {
+            return Err(ConsensusError::InvalidField(format!(
+                "commit_reply: unknown flag bits {:#04x} or reserved bytes {:?}",
+                self.flags & !Self::FLAGS_KNOWN,
+                self.reserved
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -170,6 +224,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn given_a_commit_reply_entry_when_validating_should_refuse_unknown_flags_and_reserved_bytes() {
+        let valid = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        assert_eq!(valid.validate(), Ok(()));
+        let flagged = CommitReplyEntry {
+            flags: CommitReplyEntry::FLAGS_KNOWN,
+            ..valid
+        };
+        assert_eq!(flagged.validate(), Ok(()));
+        for bit in 3..u8::BITS {
+            let unknown = CommitReplyEntry {
+                flags: 1 << bit,
+                ..valid
+            };
+            assert!(unknown.validate().is_err(), "flag bit {bit}");
+        }
+        for reserved in [[1, 0], [0, 1]] {
+            assert!(CommitReplyEntry { reserved, ..valid }.validate().is_err());
+        }
+    }
+
+    /// The flags byte is on the wire: bit 0 storage recovering, bit 1 acks
+    /// fenced, bit 2 leaving.
+    #[test]
+    fn given_one_flag_bit_when_reading_a_commit_reply_entry_should_report_only_that_flag() {
+        let entry = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        for (flags, expected) in [
+            (0b001, (true, false, false)),
+            (0b010, (false, true, false)),
+            (0b100, (false, false, true)),
+        ] {
+            let flagged = CommitReplyEntry { flags, ..entry };
+            assert_eq!(
+                (
+                    flagged.storage_recovering(),
+                    flagged.acks_fenced(),
+                    flagged.leaving()
+                ),
+                expected,
+                "flags {flags:#05b}"
+            );
+            assert_eq!(flagged.validate(), Ok(()), "flags {flags:#05b}");
+        }
+    }
+
+    #[test]
     fn given_every_state_byte_when_decoding_should_accept_only_the_three_states() {
         for byte in 0..=u8::MAX {
             let state = HeartbeatState::try_from(byte);
@@ -196,5 +295,17 @@ mod tests {
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX).is_some());
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX + 1).is_none());
         assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_677_715);
+    }
+
+    /// 2,097,144 replies of 32 bytes and the 256-byte header fill 64 MiB
+    /// exactly, so the largest reply batch sits on the frame limit.
+    #[test]
+    fn given_a_reply_batch_that_fills_the_frame_exactly_when_sizing_should_accept_it() {
+        assert_eq!(COMMIT_REPLY_BATCH_ENTRIES_MAX, 2_097_144);
+        assert_eq!(
+            batch_frame_size::<CommitReplyEntry>(2_097_144),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(batch_frame_size::<CommitReplyEntry>(2_097_145), None);
     }
 }

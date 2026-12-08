@@ -31,7 +31,7 @@ Resolution requires a matching final committed-result proof. A successful status
 
 `resolve_operation` and its language equivalents retry a retained mutation. `abandon_operation` frees local state without undoing or determining the server result. `OperationNotRetained` does not prove that nothing committed. Keep the same client for recovery and handle the error before retrying application work.
 
-Once the original session ends, the client cannot recover its receipt through a new login. Bounded client retention can also prevent recovery. The [SDK guides](/docs/sdk/introduction) describe each language's error types and limits. Swift does not expose retained mutation resolution.
+Once the original session ends, the client cannot recover its receipt through a new login. Bounded client retention can also prevent recovery. The [SDK guides](/docs/sdk/introduction) describe each language's error types and limits. Swift does not retain an uncertain offset store or delete.
 
 ## Consumer progress
 

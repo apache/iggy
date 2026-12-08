@@ -160,9 +160,9 @@ under the License.
       />
 
       <div class="flex justify-end gap-3 mt-auto">
-        <Button type="button" variant="text" class="w-2/5" onclick={() => closeModal()}
-          >Cancel</Button
-        >
+        <Button type="button" variant="text" class="w-2/5" onclick={() => closeModal()}>
+          Cancel
+        </Button>
         <Button
           type="button"
           variant="containedRed"
@@ -170,8 +170,10 @@ under the License.
           onclick={async () => {
             const result = await validateForm();
             if (result.valid) confirmationOpen = true;
-          }}>Delete</Button
+          }}
         >
+          Delete
+        </Button>
       </div>
     </form>
   </div>

@@ -60,6 +60,7 @@ jobs:
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
       task: runtime
+      conformance: ${{ needs.detect.outputs.conformance == 'true' }}
       timeout-minutes: 60
 
   rust-test-build:

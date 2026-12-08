@@ -43,7 +43,7 @@ mod topic_admission_vsr;
 // Stats aggregates the cross-shard connected-client count, not a hardcoded 0.
 mod stats_vsr;
 // A geo topic on the `fs` object store: its sends reach the store before they
-// commit, and it keeps its partitions and options.
+// commit, it takes new partitions and keeps its options.
 mod geo_topic_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
@@ -66,12 +66,24 @@ mod geo_shadow_follow_fs;
 // A consumer group that moves between two clusters on fs resumes from about
 // where it stopped, exactly after a drain, and keeps a move backwards.
 mod geo_positions_fs;
+// One group reads a geo topic with its shadow topics through the SDK's geo
+// consumer: every message once with its origin, a shadow topic that appears
+// later, and a move to the other cluster that resumes each log.
+mod geo_consumer_fs;
+// A geo topic grows from 2 to 4 partitions under traffic: the origin serves
+// the new partitions and the shadow topic in the other cluster takes them.
+mod geo_grow_partitions_fs;
+// A geo peer whose region goes down: with keep_copy, a shadow serves what the
+// peer published from the copy in this cluster's bucket; without it, nothing.
+mod geo_peer_copy_fs;
 // A geo topic whose object store goes down: its sends are refused as
 // retryable, a normal topic keeps serving, and nothing refused is stored.
 mod geo_mode_faults_fs;
 // The geo topic scenarios on the `s3` backend, against Floci.
 mod geo_mode_faults_s3;
 pub(crate) mod tiered_storage_fs;
+// The sweep of the store root for the objects of deleted partitions.
+mod tiered_storage_orphans_fs;
 // A server on the `gcs` backend, against fake-gcs-server: the claim, a geo
 // topic read back from its long-term segments, and both token sources.
 mod tiered_storage_gcs;
