@@ -57,7 +57,12 @@ notify = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["http2", "json"] }
-rmcp = { workspace = true, features = ["client", "reqwest", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
+rmcp = { workspace = true, features = [
+    "client",
+    "reqwest",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+] }
 serde_json = { workspace = true }
 # Starts Floci, the S3 store of the tests that run tiered storage on s3.
 testcontainers = { workspace = true }

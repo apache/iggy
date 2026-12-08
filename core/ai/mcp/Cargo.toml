@@ -46,7 +46,11 @@ opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
-rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { workspace = true, features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
 sd-notify = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
