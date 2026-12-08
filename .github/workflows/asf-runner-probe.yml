@@ -48,7 +48,7 @@ jobs:
           if [ -f /.dockerenv ]; then echo "in a container: yes"; else echo "in a container: no"; fi
           cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max 2>/dev/null || true
           echo "io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo n/a)"
-          for tool in docker git curl wget jq yq zstd xz tar zip unzip gpg gcc g++ cc clang clang-format-18 cmake make pkg-config rustup cargo python3 pip3 node npm java go dotnet gh nc shellcheck apt-get; do
+          for tool in docker git curl wget jq yq zstd xz tar zip unzip gpg gcc g++ cc clang clang-format-18 cmake make pkg-config rustup cargo python3 pip3 pipx node npm java go dotnet gh nc shellcheck apt-get kubectl helm kind musl-gcc xvfb-run sqlite3; do
             printf '%-12s %s\n' "$tool" "$(command -v "$tool" || echo missing)"
           done
 
@@ -75,3 +75,34 @@ jobs:
           timeout 120 docker run --rm hello-world || echo "docker run failed"
           docker compose version || echo "docker compose missing"
           docker buildx version || echo "docker buildx missing"
+
+      - name: Shared host
+        run: |
+          echo "HOME=$HOME RUNNER_TOOL_CACHE=$RUNNER_TOOL_CACHE RUNNER_TEMP=$RUNNER_TEMP"
+          ls -d /opt/hostedtoolcache 2>/dev/null || echo "/opt/hostedtoolcache: missing"
+          ls /usr/lib/python3*/EXTERNALLY-MANAGED 2>/dev/null && echo "PEP 668: system Python is externally managed" || echo "PEP 668: no marker"
+          grep -i 'locked' /proc/self/limits
+          dockerd_pid=$(pgrep -u "$(id -u)" -x dockerd | head -1 || true)
+          if [ -n "$dockerd_pid" ]; then echo "rootless dockerd $dockerd_pid:"; grep -i 'locked' "/proc/$dockerd_pid/limits"; fi
+          uid=$(id -u)
+          echo "delegated controllers: $(cat /sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers 2>/dev/null || echo n/a)"
+          echo "loaded modules:"; grep -E '^(ip_tables|ip6_tables|iptable_nat|ip6table_nat|br_netfilter|overlay|nf_nat) ' /proc/modules | cut -d' ' -f1 | tr '\n' ' '; echo
+          echo "TCP listeners on the host (other runners' jobs show here too):"
+          ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u | head -40
+
+      - name: Docker limits and kind
+        run: |
+          docker info --format 'cgroup={{.CgroupDriver}} v{{.CgroupVersion}} rootless={{json .SecurityOptions}}' || true
+          timeout 120 docker run --rm --ulimit memlock=-1:-1 alpine:3.22 sh -c 'echo "memlock in container: $(ulimit -l)"' || echo "docker run --ulimit memlock=-1:-1 failed"
+          bin="${RUNNER_TEMP}/probe-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 5 -o "$bin/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
+          echo "eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa  $bin/kind" | sha256sum -c -
+          chmod +x "$bin/kind"
+          cluster="probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if timeout 300 "$bin/kind" create cluster --name "$cluster" --wait 120s; then
+            echo "kind create cluster: ok"
+          else
+            echo "kind create cluster: failed"
+          fi
+          "$bin/kind" delete cluster --name "$cluster" || true
