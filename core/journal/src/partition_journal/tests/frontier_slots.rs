@@ -63,6 +63,42 @@ async fn the_two_slot_frontier_shares_no_magic_with_the_single_block_layout() {
     );
 }
 
+/// The published frontier names the last op and its checksum. Recovery
+/// must refuse a frontier that gets either one wrong while the other holds.
+#[compio::test]
+async fn given_a_frontier_head_that_disagrees_with_the_data_when_reopening_should_refuse() {
+    #[allow(clippy::type_complexity)]
+    let edits: [(&str, fn(&mut JournalState)); 2] = [
+        ("head op", |state| state.head += 1),
+        ("head checksum", |state| state.head_checksum ^= 1),
+    ];
+    for (label, edit) in edits {
+        let directory = tempdir().unwrap();
+        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap();
+        let first = prepare(1, 0);
+        let second = prepare(2, first.header().checksum);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.into_frozen()).await.unwrap();
+        let newest = usize::try_from(frontier_offset(journal.frontier_sequence)).unwrap();
+        drop(journal);
+        let path = directory.path().join(FRONTIER_FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let slot = &mut bytes[newest..newest + PARTITION_WAL_BLOCK_SIZE];
+        let (mut state, sequence) = JournalState::decode(slot).unwrap();
+        edit(&mut state);
+        slot.copy_from_slice(state.encode(sequence).as_slice());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            PartitionPrepareJournal::open(directory.path(), 42, 7)
+                .await
+                .is_err(),
+            "{label}"
+        );
+    }
+}
+
 /// A slot left damaged keeps every later open on the tail-walking path,
 /// where an ordinary unacknowledged tail reads as damage. Reopening has to
 /// repair it even when recovery itself adopted nothing.

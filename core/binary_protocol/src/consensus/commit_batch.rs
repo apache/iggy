@@ -244,6 +244,30 @@ mod tests {
         }
     }
 
+    /// The flags byte is on the wire: bit 0 storage recovering, bit 1 acks
+    /// fenced, bit 2 leaving.
+    #[test]
+    fn given_one_flag_bit_when_reading_a_commit_reply_entry_should_report_only_that_flag() {
+        let entry = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        for (flags, expected) in [
+            (0b001, (true, false, false)),
+            (0b010, (false, true, false)),
+            (0b100, (false, false, true)),
+        ] {
+            let flagged = CommitReplyEntry { flags, ..entry };
+            assert_eq!(
+                (
+                    flagged.storage_recovering(),
+                    flagged.acks_fenced(),
+                    flagged.leaving()
+                ),
+                expected,
+                "flags {flags:#05b}"
+            );
+            assert_eq!(flagged.validate(), Ok(()), "flags {flags:#05b}");
+        }
+    }
+
     #[test]
     fn given_every_state_byte_when_decoding_should_accept_only_the_three_states() {
         for byte in 0..=u8::MAX {
@@ -271,5 +295,17 @@ mod tests {
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX).is_some());
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX + 1).is_none());
         assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_677_715);
+    }
+
+    /// 2,097,144 replies of 32 bytes and the 256-byte header fill 64 MiB
+    /// exactly, so the largest reply batch sits on the frame limit.
+    #[test]
+    fn given_a_reply_batch_that_fills_the_frame_exactly_when_sizing_should_accept_it() {
+        assert_eq!(COMMIT_REPLY_BATCH_ENTRIES_MAX, 2_097_144);
+        assert_eq!(
+            batch_frame_size::<CommitReplyEntry>(2_097_144),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(batch_frame_size::<CommitReplyEntry>(2_097_145), None);
     }
 }

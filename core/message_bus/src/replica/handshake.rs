@@ -888,8 +888,70 @@ fn identity_at(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{CompatibleRelease, binary_identity};
+    use crate::replica::auth::IDENTITY_LEN;
+    use server_common::tracing_capture::logged_events;
     use std::io::Write;
     use std::process::Command;
+    use std::rc::Rc;
+    use tracing::Level;
+
+    const OWN: [u8; IDENTITY_LEN] = [1; IDENTITY_LEN];
+    const FIRST_LISTED: [u8; IDENTITY_LEN] = [2; IDENTITY_LEN];
+    const SECOND_LISTED: [u8; IDENTITY_LEN] = [3; IDENTITY_LEN];
+    const UNLISTED: [u8; IDENTITY_LEN] = [4; IDENTITY_LEN];
+
+    /// Each row names the release that the operator must see for one pair
+    /// of link and hello identities, `None` when the peer runs this one.
+    #[test]
+    fn given_link_and_hello_identities_when_logging_other_release_should_name_the_listing_side() {
+        const PEER: u8 = 3;
+        const THIS_LISTS: &str = "replica runs a release that this one lists as compatible";
+        const PEER_LISTS: &str = "replica runs a release that lists this one as compatible";
+        let mut ctx = crate::tests::handshake_ctx(0, 3);
+        ctx.binary_identity = OWN;
+        ctx.compatible_releases = Rc::from([
+            CompatibleRelease {
+                release: "0.9.0".to_owned(),
+                identity: FIRST_LISTED,
+            },
+            CompatibleRelease {
+                release: "0.10.0".to_owned(),
+                identity: SECOND_LISTED,
+            },
+        ]);
+        let rows = [
+            (
+                SECOND_LISTED,
+                SECOND_LISTED,
+                Some((THIS_LISTS, Some("0.10.0"))),
+            ),
+            (OWN, UNLISTED, Some((PEER_LISTS, None))),
+            (OWN, OWN, None),
+        ];
+
+        for (link_identity, hello_identity, expected) in rows {
+            let events =
+                logged_events(|| ctx.log_other_release(PEER, &link_identity, &hello_identity));
+            let logged: Vec<_> = events
+                .iter()
+                .map(|event| {
+                    assert_eq!(event.level, Level::INFO);
+                    assert_eq!(event.field("replica"), Some("3"));
+                    (
+                        event.field("message").unwrap_or_default(),
+                        event.field("release"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                logged,
+                Vec::from_iter(expected),
+                "link {:?}, hello {:?}",
+                link_identity[0],
+                hello_identity[0]
+            );
+        }
+    }
 
     #[test]
     fn given_identical_release_when_executable_bytes_differ_should_keep_peer_identity() {

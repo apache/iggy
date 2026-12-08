@@ -28,7 +28,9 @@ use common::{
 };
 use iggy_common::IggyError;
 use message_bus::client_listener::RequestHandler;
-use message_bus::replica::io::{QuicServerCredentials, start_on_shard_zero};
+use message_bus::replica::io::{
+    QuicServerCredentials, start_on_shard_zero, start_on_shard_zero_default,
+};
 use message_bus::replica::listener::{MessageHandler, bind, run};
 use message_bus::transports::tls::self_signed_for_loopback;
 use message_bus::{IggyMessageBus, TlsServerCredentials};
@@ -171,6 +173,81 @@ async fn non_zero_shard_skips_io() {
         drained.background_force, 0,
         "helper must not register any background tasks on non-zero shards"
     );
+}
+
+#[compio::test]
+async fn given_shard_zero_when_started_with_defaults_should_bind_only_the_tcp_planes() {
+    let bus_zero = Rc::new(IggyMessageBus::new(0));
+    set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
+    let on_message: MessageHandler = Rc::new(|_, _| {});
+    let on_request: RequestHandler = Rc::new(|_, _| {});
+
+    let bound = start_on_shard_zero_default(
+        &bus_zero,
+        loopback(),
+        loopback(),
+        0,
+        vec![],
+        install_replicas_locally(bus_zero.clone(), on_message.clone()),
+        install_dialed_replicas_locally(bus_zero.clone(), on_message),
+        install_clients_locally(bus_zero.clone(), on_request),
+    )
+    .await
+    .expect("start_on_shard_zero_default must succeed on shard 0")
+    .expect("shard 0 must return bound listeners");
+
+    assert_ne!(bound.replica.port(), 0, "replica must bind a port");
+    assert_ne!(bound.client.port(), 0, "client must bind a port");
+    assert_eq!(
+        (bound.ws, bound.quic, bound.tcp_tls, bound.wss),
+        (None, None, None, None)
+    );
+    bus_zero.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The QUIC plane builds its rustls config with the process-wide provider
+/// and, unlike the TLS planes, does not install one. The test installs no
+/// provider, so run alone, as nextest runs it, it fails if the start does
+/// not install one.
+#[compio::test]
+async fn given_only_quic_configured_when_starting_shard_zero_should_install_the_crypto_provider() {
+    let bus_zero = Rc::new(IggyMessageBus::new(0));
+    set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
+    let on_message: MessageHandler = Rc::new(|_, _| {});
+    let on_request: RequestHandler = Rc::new(|_, _| {});
+    let (cert, key) = self_signed();
+
+    let bound = start_on_shard_zero(
+        &bus_zero,
+        loopback(),
+        loopback(),
+        None,
+        Some(loopback()),
+        Some(QuicServerCredentials {
+            cert_chain: vec![cert],
+            key_der: key,
+        }),
+        None,
+        None,
+        None,
+        None,
+        0,
+        vec![],
+        install_replicas_locally(bus_zero.clone(), on_message.clone()),
+        install_dialed_replicas_locally(bus_zero.clone(), on_message),
+        install_clients_locally(bus_zero.clone(), on_request.clone()),
+        None,
+        Some(install_quic_clients_locally(bus_zero.clone(), on_request)),
+        None,
+        None,
+        bus_zero.config().reconnect_period,
+    )
+    .await
+    .expect("start_on_shard_zero must succeed")
+    .expect("shard 0 must return bound listeners");
+
+    assert_ne!(bound.quic.expect("quic plane must be bound").port(), 0);
+    bus_zero.shutdown(Duration::from_secs(2)).await;
 }
 
 fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {

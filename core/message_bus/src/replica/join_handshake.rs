@@ -458,3 +458,28 @@ fn build_join_hello(
     }
     with_timings(with_identity(hello, &ctx.binary_identity), ctx.heartbeat)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replica::join::JoinAcceptance;
+
+    /// The decision field of the answered join log line, which operators
+    /// filter on.
+    #[test]
+    fn given_join_decisions_when_labelled_should_name_each_decision() {
+        let accepted = JoinDecision::Accepted(JoinAcceptance {
+            slot: 4,
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9004)),
+            directory_revision: 1,
+            members: Vec::new(),
+        });
+
+        assert_eq!(decision_label(&JoinDecision::Pending), "pending");
+        assert_eq!(decision_label(&accepted), "accepted");
+        assert_eq!(
+            decision_label(&JoinDecision::Refused(JoinRefusal::Expired)),
+            "expired"
+        );
+    }
+}

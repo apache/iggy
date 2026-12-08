@@ -80,8 +80,8 @@ mod tests {
             let bytes = request.to_bytes();
             assert_eq!(bytes.len(), request.encoded_size());
             assert_eq!(
-                GetPartitionRouteRequest::decode_from(&bytes).unwrap(),
-                request
+                GetPartitionRouteRequest::decode(&bytes),
+                Ok((request, bytes.len()))
             );
             for length in 0..bytes.len() {
                 assert!(
