@@ -517,14 +517,15 @@ impl MuxShared {
     }
 
     /// Cuts every whole frame off the front of the buffer of `spanning` and
-    /// dispatches it. A frame whose request left drops its buffered bytes.
+    /// dispatches it. A frame whose request left drops its buffered bytes
+    /// and their allocation.
     fn deliver_buffered(&self, spanning: &mut Spanning) -> Result<(), IggyError> {
         while let Some(&header) = spanning.buffer.first_chunk::<HEADER_SIZE>() {
             let (size, read) = self.frame_size(&header)?;
             if spanning.buffer.len() < size {
                 if !read {
                     spanning.skip = size - spanning.buffer.len();
-                    spanning.buffer.clear();
+                    spanning.buffer = BytesMut::new();
                     return self.dispatch(Reply {
                         header,
                         body: Bytes::new(),
@@ -1590,6 +1591,7 @@ mod tests {
             )
             .unwrap();
         assert!(spanning.buffer.is_empty(), "nothing waits now");
+        assert_eq!(spanning.buffer.capacity(), 0, "the buffer keeps no memory");
         assert_eq!(spanning.skip, late.len() - tail_cut);
         let mut rest = late[tail_cut..].to_vec();
         rest.extend_from_slice(&reply(2, &2u64.to_le_bytes()));
