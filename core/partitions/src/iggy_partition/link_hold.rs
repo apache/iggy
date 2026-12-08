@@ -53,8 +53,10 @@ impl LinkHoldCap {
     }
 }
 
-/// What retention removes from a partition whose topic the peers hold, see
-/// [`held_retention`].
+/// What retention removes from a partition whose topic the peers hold, as
+/// [`IggyPartition::total_retention_end_held`] judges it.
+///
+/// [`IggyPartition::total_retention_end_held`]: crate::IggyPartition::total_retention_end_held
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldRetention {
     /// The offset that retention removes through, `None` for nothing.
