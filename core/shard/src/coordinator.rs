@@ -113,7 +113,6 @@ pub struct ShardZeroCoordinator {
     total_shards: u16,
     cfg: CoordinatorConfig,
     client_scan_start: Cell<u16>,
-    selected_in_round: Box<[Cell<bool>]>,
     client_seq: Cell<u128>,
     /// Fresh per boot, see [`Self::mint_client_id`].
     boot_nonce: u64,
@@ -148,7 +147,6 @@ impl ShardZeroCoordinator {
             total_shards,
             cfg,
             client_scan_start: Cell::new(0),
-            selected_in_round: vec![Cell::new(false); usize::from(total_shards)].into_boxed_slice(),
             client_seq: Cell::new(1),
             boot_nonce,
         })
@@ -170,20 +168,11 @@ impl ShardZeroCoordinator {
                 (
                     sender.is_full() || sender.is_disconnected(),
                     sockets,
-                    self.selected_in_round[index].get(),
                     links,
                     partitions,
                 )
             })
             .expect("at least one eligible shard");
-        let selected = &self.selected_in_round[usize::from(target)];
-        // All available shards tied for the fewest sockets have had a turn.
-        if selected.get() {
-            for entry in &self.selected_in_round {
-                entry.set(false);
-            }
-        }
-        selected.set(true);
         self.client_scan_start.set((target + 1) % self.total_shards);
         target
     }
@@ -647,31 +636,6 @@ mod tests {
                 .iter()
                 .all(|sender| sender.placement().delegated_clients.get() == 0)
         );
-    }
-
-    #[compio::test]
-    async fn given_short_lived_clients_when_load_differs_should_rotate_among_equal_socket_counts() {
-        let (senders, receivers) = build_senders_with_rx(3);
-        senders[0]
-            .placement()
-            .hosted_partitions
-            .store(1, Ordering::Relaxed);
-        senders[1].placement().installed_replica_links.set(1);
-        let coord = ShardZeroCoordinator::new(
-            senders,
-            3,
-            CoordinatorConfig::default(),
-            crate::metrics::ShardMetrics::for_shard(),
-            BOOT_NONCE,
-        )
-        .unwrap();
-
-        for expected in [2, 0, 1, 2, 0, 1] {
-            let (stream, _peer) = tcp_pair().await;
-            let id = coord.delegate_client(stream, test_permit()).unwrap();
-            assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, expected as u128);
-            drop(receivers[expected].try_recv().unwrap());
-        }
     }
 
     #[compio::test]
