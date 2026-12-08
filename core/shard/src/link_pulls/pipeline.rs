@@ -64,8 +64,9 @@ struct Pipelined {
 pub struct ReadPipeline {
     depth: usize,
     reads: VecDeque<Pipelined>,
-    /// Where the origin started the read after the last answer taken, as
-    /// long as reads of the same chain are out.
+    /// Where the read after the last answer taken starts: the origin starts
+    /// the next read of the chain there, and the shadow goes on there once
+    /// the pump proposed that answer.
     last_end: Option<u64>,
     /// No read joins until the pipeline is empty again.
     draining: bool,
@@ -96,6 +97,17 @@ impl ReadPipeline {
         self.reads.is_empty()
     }
 
+    /// Where [`Self::extend`] starts a read while none is out: the end of
+    /// the answer taken last.
+    #[must_use]
+    pub fn resumes_at(&self) -> Option<u64> {
+        if self.reads.is_empty() {
+            self.last_end
+        } else {
+            None
+        }
+    }
+
     /// Whether another read may go out now.
     #[must_use]
     pub fn wants_read(&self) -> bool {
@@ -108,30 +120,28 @@ impl ReadPipeline {
         debug_assert!(self.reads.is_empty(), "a chain starts in an empty pipeline");
         self.last_end = None;
         self.draining = false;
-        self.reads.push_back(Pipelined {
-            seq,
-            from,
-            after: false,
-            answer: None,
-        });
-        if self.depth == 1 {
-            FetchStart::Offset(from)
-        } else {
-            FetchStart::ChainFrom(from)
-        }
+        self.push_first(seq, from)
     }
 
-    /// One more read behind the ones out. `None` while the pipeline is
-    /// empty or full, the first read needs the shadow's offset, and before
-    /// the first answer since the pipeline was made or reset.
+    /// One more read while the partition hands over the answer taken last:
+    /// behind the reads out, or, with none out, from where that answer
+    /// ended. A large answer of small batches takes the pump several commits
+    /// of the shadow's pipeline to propose, and one read at a time would
+    /// otherwise wait for all of them. `None` while the pipeline is full or
+    /// drains, before the first answer since it was made or reset, and
+    /// while no answer was taken since.
     pub fn extend(&mut self, seq: u64) -> Option<FetchStart> {
         if !self.wants_read() {
             return None;
         }
+        let Some(read) = self.reads.back() else {
+            let end = self.last_end?;
+            return Some(self.push_first(seq, end));
+        };
         // Any offset up to the end of the read before it would do, since
         // the origin starts the read there. This one costs a duplicate at
         // most when the origin has no read before it.
-        let from = self.reads.back()?.from;
+        let from = read.from;
         self.reads.push_back(Pipelined {
             seq,
             from,
@@ -190,6 +200,22 @@ impl ReadPipeline {
     /// Send no more reads until the ones out came back.
     pub const fn drain(&mut self) {
         self.draining = true;
+    }
+
+    /// A read from `from` that starts a chain, a plain offset read for one
+    /// read at a time.
+    fn push_first(&mut self, seq: u64, from: u64) -> FetchStart {
+        self.reads.push_back(Pipelined {
+            seq,
+            from,
+            after: false,
+            answer: None,
+        });
+        if self.depth == 1 {
+            FetchStart::Offset(from)
+        } else {
+            FetchStart::ChainFrom(from)
+        }
     }
 }
 

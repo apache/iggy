@@ -26,12 +26,14 @@
 //!
 //! Each partition keeps up to [`LinkPullSettings::reads_in_flight`] reads at
 //! the origin, as a chain that the origin answers in turn (see
-//! [`super::pipeline`]): a read joins as soon as one came back, so the next
-//! message that commits finds a read already waiting at the origin. The
-//! answers of a partition are taken in the order its reads went out, and the
-//! next one as soon as the pump proposed what the last one brought, without
-//! waiting for the commit, so a partition whose appends are slow holds back
-//! no other partition.
+//! [`super::pipeline`]): a read joins as soon as one came back, also while
+//! the pump still proposes what that one brought, so the next message that
+//! commits finds a read already waiting at the origin. The answers of a
+//! partition are taken in the order its reads went out, and the next one as
+//! soon as the pump proposed what the last one brought, without waiting for
+//! the commit, so a partition whose appends are slow holds back no other
+//! partition, and holds at most that many answers beside the one the pump
+//! proposes.
 //!
 //! On a node that reads the origin's bucket, a partition that `catch_up`
 //! sends there reads one piece of a sealed segment at a time on its own, and
@@ -180,6 +182,68 @@ struct Pulled {
     reported: Option<PullState>,
 }
 
+impl Pulled {
+    /// Whether the scheduler decides where the partition reads next: it is
+    /// idle, or reads on behind the answer it hands over.
+    fn decides_read(&self) -> bool {
+        match self.phase {
+            Phase::Idle => true,
+            Phase::HandingOver | Phase::Waiting { room: true } => {
+                self.then == NextRead::Now && self.pipeline.resumes_at().is_some()
+            }
+            Phase::Reading | Phase::Waiting { room: false } => false,
+        }
+    }
+
+    /// The read `seq` of a partition that hands over an answer, if one goes
+    /// out now. The shadow's offset moves with the handover, so a read goes
+    /// out only where the pipeline knows its start: behind the reads out, or
+    /// at the end of the answer handed over, and only where an idle
+    /// partition would read the link too. None goes out when the answer
+    /// wants a pause after its batches.
+    fn read_on(
+        &mut self,
+        seq: u64,
+        bucket: bool,
+        now: Instant,
+        manifest_interval: Duration,
+    ) -> Option<FetchStart> {
+        if self.then != NextRead::Now {
+            return None;
+        }
+        if let Some(next) = self.pipeline.resumes_at()
+            && !matches!(
+                self.catch_up_read(next, bucket, now, manifest_interval),
+                CatchUpRead::Link
+            )
+        {
+            return None;
+        }
+        self.pipeline.extend(seq)
+    }
+
+    /// What a partition whose shadow ends at `next` reads next: the link,
+    /// unless a readable bucket of the origin catches it up faster.
+    fn catch_up_read(
+        &self,
+        next: u64,
+        bucket: bool,
+        now: Instant,
+        manifest_interval: Duration,
+    ) -> CatchUpRead {
+        if !bucket {
+            return CatchUpRead::Link;
+        }
+        self.catch_up.next_read(
+            next,
+            self.follow.origin_end(),
+            self.follow.state(),
+            now,
+            manifest_interval,
+        )
+    }
+}
+
 /// What a pass of the scheduler starts beside the reads of the link.
 #[derive(Default)]
 struct Planned {
@@ -210,6 +274,9 @@ impl Planned {
             (_, CatchUpRead::Segment(read)) => {
                 // The reads of the link out end first.
                 if idle {
+                    // The link reads again from the shadow's end, which the
+                    // segment moves past the last answer of the link.
+                    pulled.pipeline.reset();
                     pulled.phase = Phase::Reading;
                     self.segments.push((partition_id, read));
                 } else {
@@ -500,28 +567,24 @@ impl<L: LinkedLogs> TopicPull<L> {
         let mut next_seq = self.next_seq;
         for (&partition_id, pulled) in &mut self.partitions {
             let start = match pulled.phase {
-                // The shadow's offset moves with the handover, so only a read
-                // behind the ones out, which needs none, goes out now.
-                Phase::HandingOver | Phase::Waiting { room: true } => {
-                    pulled.pipeline.extend(next_seq)
-                }
+                Phase::HandingOver | Phase::Waiting { room: true } => pulled.read_on(
+                    next_seq,
+                    bucket.is_some(),
+                    now,
+                    self.settings.manifest_interval,
+                ),
                 Phase::Reading | Phase::Waiting { room: false } => None,
                 Phase::Idle => match self
                     .logs
                     .linked_log(pulled.member.namespace, pulled.member.created_revision)
                 {
                     LinkedLogView::Leading { next, .. } => {
-                        let read = if bucket.is_some() {
-                            pulled.catch_up.next_read(
-                                next,
-                                pulled.follow.origin_end(),
-                                pulled.follow.state(),
-                                now,
-                                self.settings.manifest_interval,
-                            )
-                        } else {
-                            CatchUpRead::Link
-                        };
+                        let read = pulled.catch_up_read(
+                            next,
+                            bucket.is_some(),
+                            now,
+                            self.settings.manifest_interval,
+                        );
                         planned.idle(partition_id, pulled, next, read, next_seq)
                     }
                     LinkedLogView::Gone | LinkedLogView::NotLeading => {
@@ -660,13 +723,10 @@ impl<L: LinkedLogs> TopicPull<L> {
     }
 
     /// The origin's bucket, while this node reads it as the cluster that the
-    /// shadow topic was adopted from and a partition waits for a read.
+    /// shadow topic was adopted from and a partition decides where it reads
+    /// next.
     fn readable_bucket(&self) -> Option<PeerBucket> {
-        if !self
-            .partitions
-            .values()
-            .any(|pulled| pulled.phase == Phase::Idle)
-        {
+        if !self.partitions.values().any(Pulled::decides_read) {
             return None;
         }
         self.logs

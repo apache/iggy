@@ -98,12 +98,55 @@ fn given_a_chain_when_answers_come_back_should_take_each_from_where_the_one_befo
         starts(&pipeline.take().expect("the third is back")),
         (15, true)
     );
-    assert_eq!(
-        pipeline.extend(4),
-        None,
-        "an empty pipeline starts a chain from the shadow's offset"
-    );
     assert_eq!(pipeline.start(4, 15), FetchStart::ChainFrom(15));
+}
+
+#[test]
+fn given_one_read_at_a_time_when_its_answer_is_handed_over_should_read_on_from_its_end() {
+    let mut pipeline = ReadPipeline::new(1);
+    assert_eq!(pipeline.start(0, 10), FetchStart::Offset(10));
+    assert!(pipeline.answer(0, answered(fetched(&[(10, 40)], 50))));
+    assert_eq!(
+        starts(&pipeline.take().expect("the answer is back")),
+        (10, false)
+    );
+
+    // The pump proposes the 40 batches over several commits meanwhile.
+    assert_eq!(pipeline.resumes_at(), Some(50));
+    assert_eq!(pipeline.extend(1), Some(FetchStart::Offset(50)));
+    assert_eq!(pipeline.resumes_at(), None, "a read is out");
+    assert_eq!(pipeline.extend(2), None, "one read at a time");
+    assert!(pipeline.answer(1, answered(fetched(&[(50, 3)], 53))));
+    assert_eq!(
+        starts(&pipeline.take().expect("the next answer")),
+        (50, false)
+    );
+}
+
+#[test]
+fn given_a_chain_whose_last_answer_is_handed_over_when_none_is_out_should_start_a_chain_at_its_end()
+{
+    let mut pipeline = grown(3);
+    pipeline.start(0, 10);
+    assert!(pipeline.answer(0, answered(fetched(&[(10, 5)], 15))));
+    assert!(pipeline.take().is_some());
+    assert_eq!(pipeline.extend(1), Some(FetchStart::ChainFrom(15)));
+    assert_eq!(pipeline.extend(2), Some(FetchStart::ChainAfter(15)));
+}
+
+#[test]
+fn given_a_reset_or_new_pipeline_when_nothing_was_taken_should_send_no_read_behind() {
+    let mut pipeline = ReadPipeline::new(1);
+    assert_eq!(pipeline.extend(0), None, "no answer was taken");
+    pipeline.start(1, 10);
+    assert!(pipeline.answer(1, answered(fetched(&[(10, 2)], 12))));
+    assert!(pipeline.take().is_some());
+    pipeline.reset();
+    assert_eq!(
+        pipeline.extend(2),
+        None,
+        "a reset pipeline reads again from the shadow's offset"
+    );
 }
 
 #[test]

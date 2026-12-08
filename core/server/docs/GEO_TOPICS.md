@@ -909,8 +909,12 @@ new primary starts to pull within that time after a view change.
    batch that a read cut is joined with its rest from the next read. The partition appends a batch
    only at its next offset, and refuses one that repeats or skips offsets, so a primary that has
    not yet seen its demotion appends nothing twice. Clients cannot send to the shadow topic.
-3. A partition goes into the next read as soon as its batches are proposed, without waiting for
-   their commit. Once they commit, the shadow topic serves them, and tiers them into this
+3. A partition goes into the next read as soon as an answer came back, while the shadow partition
+   still proposes the batches of that answer, and without waiting for their commit. The shadow
+   partition proposes as many batches at a time as its pipeline holds, so a large answer of small
+   batches takes several commits to propose. The answers that came back wait until the batches
+   before them are proposed, so a partition holds at most `link_reads_in_flight` answers beside the
+   one it proposes. Once the batches commit, the shadow topic serves them, and tiers them into this
    cluster's bucket like any tiered topic.
 
 The link reads only while it reaches the cluster that the shadow stream came from: it compares
