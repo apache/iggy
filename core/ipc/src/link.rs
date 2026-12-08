@@ -181,6 +181,19 @@ pub fn join<S: Service>(
     shard_wake: &str,
     slot: usize,
 ) -> Result<(LinkSender<S>, LinkReceiver<S>), LinkSetupError> {
+    join_with(node, names, down, shard_wake, slot, PoolSegment::reserve)
+}
+
+/// [`join`] with the reservation as a parameter, so a test can fail it after
+/// the server saw the publisher.
+fn join_with<S: Service>(
+    node: &Node<S>,
+    names: &ConnectionNames,
+    down: StreamLimits,
+    shard_wake: &str,
+    slot: usize,
+    reserve: impl FnOnce(&PoolSegment) -> Result<u64, ReserveError>,
+) -> Result<(LinkSender<S>, LinkReceiver<S>), LinkSetupError> {
     let up = up_limits(down)?;
     ensure_free_space(up.pool_bytes() + IPC_SHM_HEADROOM)?;
     let inbound = down.open(node, &names.down())?;
@@ -191,10 +204,14 @@ pub fn join<S: Service>(
     if inbound.dynamic_config().number_of_publishers() == 0 {
         return Err(LinkSetupError::ServerLeft);
     }
-    let publisher = up.publisher(&up.open(node, &names.up())?)?;
-    PoolSegment::of(&publisher, node.config()).reserve()?;
+    // The server sees the publisher at once and then waits only for a wake.
+    // So the close guard of the sender exists before any later step can
+    // fail, as in `serve`.
     let notifier = wake::notifier(&WakeLimits::SHARD.open(node, shard_wake)?, slot)?;
+    let publisher = up.publisher(&up.open(node, &names.up())?)?;
+    let pool = PoolSegment::of(&publisher, node.config());
     let (sender, mut receiver) = halves(down.window(), publisher, notifier, inbound, subscriber);
+    reserve(&pool)?;
     receiver.peer_seen = true;
     Ok((sender, receiver))
 }
@@ -378,5 +395,55 @@ impl<S: Service> LinkReceiver<S> {
     #[must_use]
     pub const fn peer_seen(&self) -> bool {
         self.peer_seen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ClientService, ServerService, config, node};
+    use crate::nodes::remove_prefix_files;
+    use crate::wake::WakeListener;
+    use iceoryx2::prelude::{FileName, SemanticString};
+
+    const SHARD_WAKE_NAME: &str = "link/shard-wake";
+    const SLOT: usize = 17;
+
+    #[test]
+    fn given_a_join_that_fails_after_the_server_saw_its_publisher_should_wake_the_server() {
+        let prefix = format!("iggyt_{}_link_", std::process::id());
+        let mut config = config();
+        config.global.prefix = FileName::new(prefix.as_bytes()).unwrap();
+        let down = StreamLimits::new(4096, 4, 4).unwrap();
+        let names = ConnectionNames::new(7);
+        {
+            let server = node::<ServerService>(&config).unwrap();
+            let client = node::<ClientService>(&config).unwrap();
+            let shard_wake = WakeLimits::SHARD.create(&server, SHARD_WAKE_NAME).unwrap();
+            let shard_listener = WakeListener::new(&shard_wake).unwrap();
+            let client_wake = WakeLimits::CLIENT.create(&client, &names.wake()).unwrap();
+            let _client_listener = WakeListener::new(&client_wake).unwrap();
+            let (_server_tx, mut server_rx, pool) = serve(&server, &names, down).unwrap();
+            pool.reserve().unwrap();
+
+            let joined = join_with(&client, &names, down, SHARD_WAKE_NAME, SLOT, |_| {
+                assert!(matches!(server_rx.take(), Ok(Taken::Empty)));
+                assert!(
+                    server_rx.peer_seen(),
+                    "the server did not see the publisher"
+                );
+                Err(ReserveError::NoSpace { free: 0, needed: 1 })
+            });
+
+            assert!(matches!(
+                joined,
+                Err(LinkSetupError::Reserve(ReserveError::NoSpace { .. }))
+            ));
+            let mut woken = Vec::new();
+            shard_listener.drain(|id| woken.push(id)).unwrap();
+            assert_eq!(woken, [SLOT], "the failed join did not wake the server");
+            assert!(matches!(server_rx.take(), Ok(Taken::Closed)));
+        }
+        remove_prefix_files(&prefix).unwrap();
     }
 }
