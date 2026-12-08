@@ -318,6 +318,25 @@ fn reserve_reports_a_publisher_without_a_segment() {
     ));
 }
 
+/// Another local user can put a file with a matching name into the world
+/// writable `/dev/shm`. The real segment is then not known.
+#[test]
+fn reserve_refuses_a_second_file_that_matches_the_segment() {
+    let link = Link::new();
+    let planted = Path::new(SHM_DIR).join(format!(
+        "{}planted_{}{}",
+        link.config.global.prefix,
+        link.publisher().id().value(),
+        link.config.global.service.data_segment_suffix
+    ));
+    std::fs::File::create(&planted).unwrap().set_len(1).unwrap();
+
+    assert!(matches!(
+        PoolSegment::of(link.publisher(), &link.config).reserve(),
+        Err(ReserveError::SegmentNotUnique(_))
+    ));
+}
+
 #[test]
 fn free_space_test_refuses_more_than_the_file_system_holds() {
     assert!(ensure_free_space(1).is_ok());
