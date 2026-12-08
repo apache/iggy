@@ -459,9 +459,9 @@ where
             ))
         }
         GET_CONSUMER_GROUP_CODE => build_consumer_group_response(shard, body),
-        GET_GEO_POSITIONS_CODE => {
-            crate::link_positions::build_geo_positions_response(shard, body, user_id)
-        }
+        GET_GEO_POSITIONS_CODE => Ok(NonReplicatedResponse::Bytes(
+            crate::link_positions::build_geo_positions_response(shard, body, user_id)?.to_bytes(),
+        )),
         GET_CONSUMER_GROUPS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_consumer_groups_response(shard, body)?.to_bytes(),
         )),
