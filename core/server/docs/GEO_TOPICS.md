@@ -860,12 +860,14 @@ to its own bucket afterwards. A poll reads committed messages from the local log
 uploaded segments. Retention, `local_retention_age` and `local_retention_size` work as on any
 tiered topic.
 
-The other datacenters do not read a `geo_link` topic from the bucket. Each of them pulls its
+The other datacenters do not serve a `geo_link` topic from the bucket. Each of them pulls its
 committed messages over a link to this cluster, with the settings of
 [Link to a peer](#link-to-a-peer), into a shadow topic that is a replicated topic of its own and
 tiers into its own bucket. The link adopts the topic as a shadow topic in each peer, pulls its
 messages into it at the origin's offsets and timestamps, and removes the shadow topic after a
-delete, see [How the link pulls](#how-the-link-pulls).
+delete, see [How the link pulls](#how-the-link-pulls). A peer that also reads this cluster's
+bucket takes the sealed segments that its shadow topic lacks from there, and the link pulls the
+rest, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).
 
 The server fixes three options of a `geo_link` topic and reports them as derived:
 
@@ -916,6 +918,8 @@ shadow topics it already has.
 The gauge `geo_link_pull_state` shows each partition in one state:
 
 - `pulling`: the origin answers the reads.
+- `catching_up`: the shadow partition takes the origin's sealed segments from the origin's bucket,
+  see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).
 - `waiting_for_link`: the link, or the origin's partition, does not answer. The shadow keeps
   serving what it holds, and the link reads again after the wait above.
 - `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost
@@ -938,6 +942,42 @@ a topic whose retention already removed its first messages starts above zero. Wh
 removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
 first offset that the origin holds, logs the range, and counts the offsets in
 `geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow.
+
+##### Catch up from the origin's bucket
+
+A node that has both a link and the store of a peer, with a `backend` other than `none`, reads
+the sealed segments of the peer's `geo_link` topics from the peer's bucket when a shadow partition
+falls far behind, so that the origin does not serve the whole backlog over the link. A node with a
+link and no store pulls everything over the link.
+
+1. A read of the link that stops at `link_partition_read_bytes` before the origin's end says that
+   the shadow partition is more than one read behind. Only then does the shard read the manifest
+   of the origin's partition from the peer's bucket, at most once per `[geo] manifest_poll_interval`.
+2. While the shadow's next offset is below the first offset of the newest segment that the
+   manifest names, at least one whole sealed segment lies ahead of the shadow in the bucket. The
+   shard reads the segment that holds the shadow's next offset, 4 MiB at a time, a batch longer
+   than that whole, and appends its batches through the same linked requests as the link: the
+   same bytes, offsets and timestamps, each checked against its checksums, each only at the
+   shadow's next offset.
+3. It takes no batch that ends past the origin's end at the last answer of the link, so the
+   bucket never gives the shadow a tail that the origin lost after it uploaded it. Before the
+   link answered once, it takes nothing from the bucket, and while the link is down, it takes no
+   more than that end.
+4. From the newest segment of the manifest on, the link pulls the rest: that segment and what the
+   origin did not seal yet.
+
+A segment that starts above the end of the segment before it, and whose object says that it starts
+after a gap, starts the shadow's log after a gap as well. A hole that nothing marks, offsets below
+the first segment of the manifest, and a partition whose origin lost its tail are left to the
+link. A read of the bucket that fails, or that holds batches that do not continue the shadow's
+log, leaves the partition to the link for 5 s. The shard reads the peer's bucket through the
+peer's own tier service, in its housekeeping class, and only while the node reads the peer's root
+as the cluster that the shadow stream came from.
+
+The link stores the position of the shadow partition on the origin the same way, whichever way it
+took the batches, so the origin's retention moves while the shadow catches up. The batches taken
+from the bucket count in `geo_link_bucket_batches_total` and `geo_link_bucket_bytes_total`, and
+not in the `geo_link_pulled_*` counters.
 
 ##### The position of the link and the retention of the origin
 
@@ -1969,14 +2009,16 @@ Each shard exports these for the linked shadow partitions it pulls, with the lab
 `stream_id`, `topic_id` and `partition_id` of the shadow partition in this cluster.
 `geo_link_pull_state` also has a `state` label.
 
-| Metric                           | Kind    | Meaning                                                                                                                                                      |
-| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `geo_link_offset_lag`            | gauge   | Offsets that the origin committed, at its last answer, and the shadow partition does not hold yet.                                                           |
-| `geo_link_time_lag_milliseconds` | gauge   | How long ago the origin stored the last batch that the shadow partition appended. 0 while it holds everything the origin committed.                          |
-| `geo_link_pulled_bytes_total`    | counter | Bytes of the batches that the link appended.                                                                                                                 |
-| `geo_link_pulled_batches_total`  | counter | Batches that the link appended.                                                                                                                              |
-| `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                      |
-| `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
+| Metric                           | Kind    | Meaning                                                                                                                                                                     |
+| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `geo_link_offset_lag`            | gauge   | Offsets that the origin committed, at its last answer, and the shadow partition does not hold yet.                                                                          |
+| `geo_link_time_lag_milliseconds` | gauge   | How long ago the origin stored the last batch that the shadow partition appended. 0 while it holds everything the origin committed.                                         |
+| `geo_link_pulled_bytes_total`    | counter | Bytes of the batches that the link pulled and appended.                                                                                                                     |
+| `geo_link_pulled_batches_total`  | counter | Batches that the link pulled and appended.                                                                                                                                  |
+| `geo_link_bucket_bytes_total`    | counter | Bytes of the batches that the shadow partition took from the origin's bucket, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).                   |
+| `geo_link_bucket_batches_total`  | counter | Batches that the shadow partition took from the origin's bucket.                                                                                                            |
+| `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                     |
+| `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
 
 A partition's series go when this node stops leading its log, except a `fenced` state, which stays.
 
@@ -1994,9 +2036,10 @@ Alert on these first:
   `geo_link_identity_mismatches_total` that grows: the link does not reach the peer, or reaches
   another cluster.
 - `geo_shadow_topics_unlinked` above 0: a peer has `geo_link` topics and no link to pull them.
-- `geo_link_pull_state` other than `pulling`, or `geo_link_time_lag_milliseconds` that keeps
-  growing: a linked shadow topic falls behind its origin, and the origin holds more of its bucket
-  for it. `origin_lost_tail` and `fenced` need an operator.
+- `geo_link_pull_state` other than `pulling` or `catching_up`, or
+  `geo_link_time_lag_milliseconds` that keeps growing: a linked shadow topic falls behind its
+  origin, and the origin holds more of its bucket for it. `origin_lost_tail` and `fenced` need an
+  operator.
 - `geo_link_skipped_offsets_total` that grows: a linked shadow topic lost messages that its
   origin removed before the link pulled them.
 - `geo_peer_manifests_refused_total` that grows: a peer published a manifest that this cluster
@@ -2023,7 +2066,7 @@ Alert on these first:
 | `[geo] consumer_offset_upload_interval`          | `50 ms`  | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
 | `[geo] positions_poll_interval`                  | `1 s`    | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |
 | `[geo] positions_resume_timeout`                 | `10 s`   | How long, after a node starts, the group polls of geo and shadow topics wait for the positions of every peer that did not retire. A peer that does not answer delays them this long. A geo topic can set its own.                                                                                                                                                                                                                         |
-| `[geo] manifest_poll_interval`                   | `5 s`    | How often shard 0 of each node lists the manifests of each peer stream for which the node leads a shadow partition. A shorter interval brings published messages to shadow topics sooner, and lists the peer's bucket more often.                                                                                                                                                                                                         |
+| `[geo] manifest_poll_interval`                   | `5 s`    | How often shard 0 of each node lists the manifests of each peer stream for which the node leads a shadow partition. A shorter interval brings published messages to shadow topics sooner, and lists the peer's bucket more often. It is also how often, at most, a linked shadow partition that is behind reads the manifest of its origin's partition, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).       |
 | `[geo] long_term_rewrite_max_interval`           | `10 s`   | The longest wait between two rewrites of a geo partition into long-term segments, which a partition with little load waits. Its shadow topics are about this plus `manifest_poll_interval` behind. A lower value publishes sooner, and leaves more and smaller segments on quiet partitions: more merges and manifest stores, still at most one a second. At least `1 s`, which rewrites every second. A geo topic can set its own.       |
 | `[geo] link_read_wait`                           | `5 s`    | How long the origin holds a read of the link that finds no new message. A read returns as soon as a message is there, so this does not delay messages. A longer wait sends fewer reads to an idle origin. The origin shortens it to its `[sharding] deferred_poll_max_wait`. At most `10 min`.                                                                                                                                            |
 | `[geo] link_read_bytes`                          | `16 MiB` | The most bytes of messages that one read of the link returns. The origin also cuts a read at its `[sharding] deferred_poll_max_read_bytes`.                                                                                                                                                                                                                                                                                               |
