@@ -607,31 +607,30 @@ fn watch_servers() {
 /// A list reads the files of every node of the host, so it must not run
 /// once for each watched node. A node that the list does not show is dead.
 fn read_states(config: &Config, nodes: &[UniqueNodeId]) -> Vec<(UniqueNodeId, Liveness)> {
-    let mut read: Vec<(UniqueNodeId, Liveness)> =
+    let mut read: BTreeMap<UniqueNodeId, Liveness> =
         nodes.iter().map(|&node| (node, Liveness::Dead)).collect();
     let listed = Node::<ClientService>::list(config, |state| {
-        if let Some((_, liveness)) = read.iter_mut().find(|(node, _)| node == state.node_id()) {
+        if let Some(liveness) = read.get_mut(state.node_id()) {
             *liveness = Liveness::from(state);
         }
         CallbackProgression::Continue
     });
     if let Err(failure) = listed {
-        for (_, liveness) in &mut read {
+        for liveness in read.values_mut() {
             *liveness = Liveness::Unclear(Unclear::List(failure));
         }
     }
-    read
+    read.into_iter().collect()
 }
 
 /// Closes the links of each dead server, and then removes what the dead
 /// nodes left, so the objects of a crashed server do not wait for its
 /// next boot.
-fn close_dead(dead: Vec<WatchedServer>) {
+fn close_dead(dead: Vec<(UniqueNodeId, WatchedServer)>) {
     let mut configs: Vec<Config> = Vec::new();
-    for server in dead {
+    for (node, server) in dead {
         warn!(
-            "Server node {} is dead or gone, so its {} shared memory links close.",
-            server.node,
+            "Server node {node} is dead or gone, so its {} shared memory links close.",
             server.links.len()
         );
         for link in &server.links {
@@ -655,13 +654,12 @@ fn close_dead(dead: Vec<WatchedServer>) {
 /// The links that the timer watches, by the server node at their other
 /// end. It keeps no link alive.
 struct Watch {
-    servers: Vec<WatchedServer>,
+    servers: BTreeMap<UniqueNodeId, WatchedServer>,
     /// A timer that panicked counts as finished.
     timer: Option<thread::JoinHandle<()>>,
 }
 
 struct WatchedServer {
-    node: UniqueNodeId,
     /// The configuration of the node of this process, which names where
     /// iceoryx2 keeps the state of the server node.
     config: Config,
@@ -673,7 +671,7 @@ struct WatchedServer {
 /// What the timer does after one read.
 #[derive(Default)]
 struct Tick {
-    dead: Vec<WatchedServer>,
+    dead: Vec<(UniqueNodeId, WatchedServer)>,
     /// Unclear reads that the log does not have yet.
     unclear: Vec<(UniqueNodeId, Unclear)>,
 }
@@ -681,21 +679,21 @@ struct Tick {
 impl Watch {
     const fn new() -> Self {
         Self {
-            servers: Vec::new(),
+            servers: BTreeMap::new(),
             timer: None,
         }
     }
 
     fn add(&mut self, node: UniqueNodeId, config: Config, link: CloseHandle) {
-        match self.servers.iter_mut().find(|server| server.node == node) {
-            Some(server) => server.links.push(link),
-            None => self.servers.push(WatchedServer {
-                node,
+        self.servers
+            .entry(node)
+            .or_insert_with(|| WatchedServer {
                 config,
-                links: vec![link],
+                links: Vec::new(),
                 logged: Vec::new(),
-            }),
-        }
+            })
+            .links
+            .push(link);
     }
 
     /// Forgets the links that closed or went away, and returns the server
@@ -703,22 +701,22 @@ impl Watch {
     /// `None` means that no link is left. The timer ends then, under the
     /// same lock as this check, so the next link starts a new timer.
     fn nodes_to_read(&mut self) -> Option<Vec<(Config, Vec<UniqueNodeId>)>> {
-        for server in &mut self.servers {
+        for server in self.servers.values_mut() {
             server.links.retain(CloseHandle::is_open);
         }
-        self.servers.retain(|server| !server.links.is_empty());
+        self.servers.retain(|_, server| !server.links.is_empty());
         if self.servers.is_empty() {
             self.timer = None;
             return None;
         }
         let mut groups: Vec<(Config, Vec<UniqueNodeId>)> = Vec::new();
-        for server in &self.servers {
+        for (&node, server) in &self.servers {
             match groups
                 .iter_mut()
                 .find(|(config, _)| *config == server.config)
             {
-                Some((_, nodes)) => nodes.push(server.node),
-                None => groups.push((server.config.clone(), vec![server.node])),
+                Some((_, nodes)) => nodes.push(node),
+                None => groups.push((server.config.clone(), vec![node])),
             }
         }
         Some(groups)
@@ -728,16 +726,15 @@ impl Watch {
     fn apply(&mut self, read: &[(UniqueNodeId, Liveness)]) -> Tick {
         let mut tick = Tick::default();
         for &(node, liveness) in read {
-            let Some(index) = self.servers.iter().position(|server| server.node == node) else {
-                continue;
-            };
             match liveness {
                 Liveness::Alive => {}
-                Liveness::Dead => tick.dead.push(self.servers.swap_remove(index)),
+                Liveness::Dead => tick.dead.extend(self.servers.remove_entry(&node)),
                 Liveness::Unclear(unclear) => {
-                    let logged = &mut self.servers[index].logged;
-                    if !logged.contains(&unclear) {
-                        logged.push(unclear);
+                    let Some(server) = self.servers.get_mut(&node) else {
+                        continue;
+                    };
+                    if !server.logged.contains(&unclear) {
+                        server.logged.push(unclear);
                         tick.unclear.push((node, unclear));
                     }
                 }
