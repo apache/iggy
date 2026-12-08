@@ -543,6 +543,7 @@ impl DeferredPollMetrics {
 /// resolved at scrape time via the per-shard registry, not as a label.
 #[derive(Clone)]
 pub struct ShardMetrics {
+    pub placement: Arc<crate::coordinator::ShardPlacement>,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -837,9 +838,13 @@ impl ShardMetrics {
     /// virtue of being constructed once per shard; the shard id does not
     /// appear in the label set (see [`FrameDropLabel`] doc).
     #[must_use]
-    // One line per metric, and nothing else.
-    #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        Self::with_placement(Arc::default())
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn with_placement(placement: Arc<crate::coordinator::ShardPlacement>) -> Self {
         let partitions_awaiting_load = Gauge::default();
         partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
@@ -876,6 +881,7 @@ impl ShardMetrics {
                 .clone()
         });
         Self {
+            placement,
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),

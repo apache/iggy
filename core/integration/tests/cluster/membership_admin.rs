@@ -237,7 +237,8 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
 #[iggy_harness(
     cluster_nodes = 3,
     server(
-        sharding.cpu_allocation = "0..1",
+        sharding.cpu_allocation = "2",
+        cluster.coordinator.replica_connections_per_peer = "2",
         cluster.auth.enabled = true,
         cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
     )

@@ -1216,6 +1216,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated client fd"
                 );
@@ -1226,6 +1227,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WS client fd (pre-upgrade)"
                 );
@@ -1241,6 +1243,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated TCP-TLS client fd (pre-handshake)"
                 );
@@ -1261,6 +1264,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WSS client fd (pre-handshake)"
                 );

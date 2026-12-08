@@ -3,7 +3,7 @@ title: Server-to-server
 description: "Replica links, consensus commands, history fences and the header layouts used by Apache Iggy, including the replica wire revision 5 handshake."
 ---
 
-Replicas use dedicated TCP listeners and 256-byte headers. Client listeners reject replica control commands. Replicas on different server versions link only when the [release compatibility table](#build-identity-and-release-compatibility) lists them, and it lists none yet. Run the same server build and `replica_connections_per_peer` on every node.
+Replicas use dedicated TCP listeners and 256-byte headers. Client listeners reject replica control commands. Replicas on different server versions link only when the [release compatibility table](#build-identity-and-release-compatibility) lists them, and it lists none yet. Run compatible server builds and use the same effective number of replica links per peer on every node.
 
 ## Transport
 

@@ -388,6 +388,12 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     }
     let announced = LinkPlacement::read(&header.reserved_command);
     let placement_status = if announced.links != placement.links {
+        warn!(
+            replica = peer_id,
+            local_links = placement.links,
+            peer_links = announced.links,
+            "cluster.coordinator.replica_connections_per_peer must resolve to the same count on both nodes"
+        );
         HandshakeStatus::LinkCountMismatch
     } else if peer_id != expected_peer || announced.link != placement.link {
         HandshakeStatus::PlacementMismatch
@@ -638,6 +644,15 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
         )
     {
         tracing::error!(replica = peer_id, "replica link refused: {mismatch}");
+        return Err(());
+    }
+    if status == HandshakeStatus::LinkCountMismatch {
+        warn!(
+            replica = peer_id,
+            reason = status.as_str(),
+            local_links = placement.links,
+            "peer requires a different link count: set cluster.coordinator.replica_connections_per_peer to the same value on both nodes"
+        );
         return Err(());
     }
     if status != HandshakeStatus::Ok {

@@ -1038,6 +1038,7 @@ pub type ShardMesh = (
 /// `Deref` targets the main lane; [`Self::reply_sender`] exposes the reply
 /// lane (cross-shard client `Reply` forwards, terminal on drop).
 pub struct TaggedSender {
+    placement: Arc<coordinator::ShardPlacement>,
     shard_id: u16,
     inner: Sender<ShardFrame>,
     reply: Sender<ShardFrame>,
@@ -1049,12 +1050,18 @@ impl TaggedSender {
     /// senders are being re-tagged (e.g., tests that build senders manually
     /// and know the ordering is correct).
     #[must_use]
-    pub const fn new(shard_id: u16, inner: Sender<ShardFrame>, reply: Sender<ShardFrame>) -> Self {
+    pub fn new(shard_id: u16, inner: Sender<ShardFrame>, reply: Sender<ShardFrame>) -> Self {
         Self {
+            placement: Arc::default(),
             shard_id,
             inner,
             reply,
         }
+    }
+
+    #[must_use]
+    pub const fn placement(&self) -> &Arc<coordinator::ShardPlacement> {
+        &self.placement
     }
 
     #[must_use]
@@ -1074,6 +1081,7 @@ impl TaggedSender {
 impl Clone for TaggedSender {
     fn clone(&self) -> Self {
         Self {
+            placement: Arc::clone(&self.placement),
             shard_id: self.shard_id,
             inner: self.inner.clone(),
             reply: self.reply.clone(),
@@ -2484,7 +2492,7 @@ where
     #[cfg_attr(not(any(test, feature = "simulator")), allow(dead_code))]
     partition_consensus: PartitionConsensusConfig<B>,
 
-    /// Shard 0 coordinator, supplied at construction. Holds round-robin
+    /// Shard 0 coordinator, supplied at construction. Holds client placement
     /// state for replica and client delegation. `None` on non-zero shards
     /// and in single-shard tests that bypass the coordinator.
     coordinator: Option<Rc<crate::coordinator::ShardZeroCoordinator>>,
