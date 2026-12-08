@@ -27,12 +27,12 @@ impl ShardMetrics {
     #[allow(clippy::too_many_lines)]
     pub fn register(&self, registry: &mut Registry) {
         registry.register(
-            "delegated_client_sockets",
-            "client sockets queued for or served by this shard",
+            "client_sockets_delegated",
+            "TCP and WebSocket sockets queued for or served by this shard, including TLS and excluding QUIC and HTTP",
             self.placement.delegated_clients.clone(),
         );
         registry.register(
-            "installed_replica_links",
+            "replica_links_installed",
             "replica links installed on this shard",
             self.placement.installed_replica_links.clone(),
         );

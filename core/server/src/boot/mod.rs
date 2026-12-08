@@ -521,7 +521,7 @@ pub fn bootstrap(
     // owning shard's bumps).
     let mut shard_metrics_all: Vec<ShardMetrics> = senders
         .iter()
-        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.load())))
+        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.placement())))
         .collect();
     // The object store gauges hold for the whole node. The boot probe and the
     // store identity check of shard 0 set them.
@@ -693,7 +693,7 @@ async fn shard_main(
         IggyMessageBus::with_config_and_owner_table(shard_id, config, owner_table)
             .with_installed_replica_links(
                 senders[usize::from(shard_id)]
-                    .load()
+                    .placement()
                     .installed_replica_links
                     .clone(),
             ),

@@ -68,9 +68,9 @@ These settings live under `[cluster.coordinator]`.
 
 With `replica_connections_per_peer` omitted, Iggy divides the allocated shard count by the larger of four and the configured roster size, rounds down, and uses one to eight links per peer within the handshake limit. Three nodes with 32 shards each use eight links per peer. Five nodes with 32 shards each use six. If nodes derive different counts, configure a common value that fits the smallest node.
 
-To select one link, set `replica_connections_per_peer = 1`. The environment variable `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER` overrides the file. Zero is invalid. To restore automatic sizing, comment out or remove the setting and unset the environment variable. Restart the cluster together when changing the effective count.
+To select one link, set `replica_connections_per_peer = 1`. The environment variable `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER` overrides the file. The count must be at least one and at most the allocated shard count. The count multiplied by the number of configured peers must be at most 256. To restore automatic sizing, comment out or remove the setting and unset the environment variable. Restart the cluster together when changing the effective count.
 
-TCP, WebSocket and their TLS variants delegate new sockets to the eligible shard with the fewest outstanding client sockets. Fewer hosted partitions, then fewer installed replica links, break ties. Equally loaded shards take turns. The `delegated_client_sockets` and `installed_replica_links` gauges report counts by shard. Queued handoffs and handshakes hold a client socket slot.
+TCP, WebSocket and their TLS variants delegate new sockets to the eligible shard with the fewest outstanding client sockets. Among shards tied for the fewest sockets, each gets a turn before any gets another. Fewer installed replica links, then fewer hosted partitions, break ties. It skips full or closed inboxes when another eligible shard can accept the socket. The `client_sockets_delegated` gauge counts delegated TCP and WebSocket sockets per shard, including queued handoffs and TLS handshakes. HTTP and QUIC connections stay on shard 0 and are excluded from this gauge. The `replica_links_installed` gauge counts installed replica links per shard.
 
 ## Node roster
 

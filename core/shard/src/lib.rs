@@ -953,7 +953,7 @@ pub type ShardMesh = (
 /// `Deref` targets the main lane; [`Self::reply_sender`] exposes the reply
 /// lane (cross-shard client `Reply` forwards, terminal on drop).
 pub struct TaggedSender {
-    load: Arc<coordinator::ShardLoad>,
+    placement: Arc<coordinator::ShardPlacement>,
     shard_id: u16,
     inner: Sender<ShardFrame>,
     reply: Sender<ShardFrame>,
@@ -967,7 +967,7 @@ impl TaggedSender {
     #[must_use]
     pub fn new(shard_id: u16, inner: Sender<ShardFrame>, reply: Sender<ShardFrame>) -> Self {
         Self {
-            load: Arc::default(),
+            placement: Arc::default(),
             shard_id,
             inner,
             reply,
@@ -975,8 +975,8 @@ impl TaggedSender {
     }
 
     #[must_use]
-    pub const fn load(&self) -> &Arc<coordinator::ShardLoad> {
-        &self.load
+    pub const fn placement(&self) -> &Arc<coordinator::ShardPlacement> {
+        &self.placement
     }
 
     #[must_use]
@@ -996,7 +996,7 @@ impl TaggedSender {
 impl Clone for TaggedSender {
     fn clone(&self) -> Self {
         Self {
-            load: Arc::clone(&self.load),
+            placement: Arc::clone(&self.placement),
             shard_id: self.shard_id,
             inner: self.inner.clone(),
             reply: self.reply.clone(),

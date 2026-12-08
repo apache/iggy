@@ -25,13 +25,16 @@ use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
 use crate::server_error::ServerError;
 use configs::server::ServerConfig;
 use consensus::quorum_view_change;
+use message_bus::LinkLayout;
 use message_bus::replica::auth;
-use message_bus::{LinkLayout, MAX_INFLIGHT_REPLICA_HANDSHAKES};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tracing::{info, warn};
+
+const MIN_SHARDS_PER_LINK: usize = 4;
+const MAX_AUTOMATIC_LINKS: usize = 8;
 
 /// Placement of this node's replica links. A node outside a cluster has no
 /// peer, so it ignores the link count.
@@ -46,9 +49,9 @@ pub(in crate::boot) fn replica_link_layout(
     let roster = config.cluster.nodes.len();
     let peers = roster.saturating_sub(1);
     let links = coordinator.replica_connections_per_peer.unwrap_or_else(|| {
-        let per_range = usize::from(total_shards) / roster.max(4);
-        let capacity = MAX_INFLIGHT_REPLICA_HANDSHAKES / peers.max(1);
-        u16::try_from(per_range.clamp(1, 8).min(capacity)).expect("at most eight links")
+        let per_range = usize::from(total_shards) / roster.max(MIN_SHARDS_PER_LINK);
+        u16::try_from(per_range.clamp(1, MAX_AUTOMATIC_LINKS))
+            .expect("bounded automatic link count")
     });
     let layout = LinkLayout::new(
         total_shards,

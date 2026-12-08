@@ -115,10 +115,12 @@ pub struct ConnectionPermit {
 }
 
 impl ConnectionPermit {
+    /// # Panics
+    ///
+    /// Panics if the socket already has an assigned shard.
     pub fn on_shard(mut self, gauge: &Gauge) -> Self {
-        if let Some(previous) = self.shard.replace(gauge.clone()) {
-            previous.dec();
-        }
+        assert!(self.shard.is_none(), "socket already assigned to a shard");
+        self.shard = Some(gauge.clone());
         gauge.inc();
         self
     }

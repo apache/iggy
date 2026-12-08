@@ -336,7 +336,7 @@ async fn wait_for_empty_client_shards(harness: &TestHarness, shard_count: usize)
             let response = http.get("/metrics").await.error_for_status().unwrap();
             let metrics = response.text().await.unwrap();
             if (0..shard_count).all(|shard| {
-                let empty = format!("delegated_client_sockets{{shard=\"{shard}\"}} 0");
+                let empty = format!("client_sockets_delegated{{shard=\"{shard}\"}} 0");
                 metrics.lines().any(|line| line == empty)
             }) {
                 break;

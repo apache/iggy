@@ -78,23 +78,18 @@ const CLIENT_ID_NONCE_SHIFT: u32 = 48;
 const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 
 #[derive(Debug, Default)]
-pub struct ShardLoad {
+pub struct ShardPlacement {
     pub delegated_clients: Gauge,
     pub installed_replica_links: Gauge,
     pub hosted_partitions: Arc<AtomicUsize>,
 }
 
-impl ShardLoad {
-    /// Hosted partitions break ties before replica links. A partition shard
-    /// runs prepares, replication and every poll read of that partition, while
-    /// with several links per peer one link carries the frames of only a few
-    /// partitions. A shard that owns only a link is the lighter home for a
-    /// client socket that may poll every partition.
-    fn client_placement_score(&self) -> (i64, usize, i64) {
+impl ShardPlacement {
+    fn client_placement_score(&self) -> (i64, i64, usize) {
         (
             self.delegated_clients.get(),
-            self.hosted_partitions.load(Ordering::Relaxed),
             self.installed_replica_links.get(),
+            self.hosted_partitions.load(Ordering::Relaxed),
         )
     }
 }
@@ -118,6 +113,7 @@ pub struct ShardZeroCoordinator {
     total_shards: u16,
     cfg: CoordinatorConfig,
     client_scan_start: Cell<u16>,
+    selected_in_round: Box<[Cell<bool>]>,
     client_seq: Cell<u128>,
     /// Fresh per boot, see [`Self::mint_client_id`].
     boot_nonce: u64,
@@ -152,6 +148,7 @@ impl ShardZeroCoordinator {
             total_shards,
             cfg,
             client_scan_start: Cell::new(0),
+            selected_in_round: vec![Cell::new(false); usize::from(total_shards)].into_boxed_slice(),
             client_seq: Cell::new(1),
             boot_nonce,
         })
@@ -167,17 +164,27 @@ impl ShardZeroCoordinator {
         let target = (start..self.total_shards)
             .chain(first..start)
             .min_by_key(|&shard| {
-                self.senders[usize::from(shard)]
-                    .load()
-                    .client_placement_score()
+                let index = usize::from(shard);
+                let sender = &self.senders[index];
+                let (sockets, links, partitions) = sender.placement().client_placement_score();
+                (
+                    sender.is_full() || sender.is_disconnected(),
+                    sockets,
+                    self.selected_in_round[index].get(),
+                    links,
+                    partitions,
+                )
             })
             .expect("at least one eligible shard");
-        self.client_scan_start
-            .set(if target + 1 == self.total_shards {
-                first
-            } else {
-                target + 1
-            });
+        let selected = &self.selected_in_round[usize::from(target)];
+        // All available shards tied for the fewest sockets have had a turn.
+        if selected.get() {
+            for entry in &self.selected_in_round {
+                entry.set(false);
+            }
+        }
+        selected.set(true);
+        self.client_scan_start.set((target + 1) % self.total_shards);
         target
     }
 
@@ -464,14 +471,19 @@ impl ShardZeroCoordinator {
 
         let fd = fd_transfer::dup_fd(&stream).map_err(SendError::DupFailed)?;
         let meta = ClientConnMeta::new(client_id, peer_addr, transport);
-        let permit = permit.on_shard(&self.senders[usize::from(target)].load().delegated_clients);
+        let permit = permit.on_shard(
+            &self.senders[usize::from(target)]
+                .placement()
+                .delegated_clients,
+        );
         let setup = build_frame(fd, meta, permit);
         if let Err(e) = self.senders[target as usize].try_send(ShardFrame::lifecycle(setup)) {
             self.metrics
                 .record_frame_drop(frame_drop_variant::FD_TRANSFER, classify_try_send_err(&e));
             warn!(
                 client_id,
-                target,
+                shard = target,
+                %peer_addr,
                 ?transport,
                 "client delegation try_send failed: {e:?}"
             );
@@ -591,11 +603,17 @@ mod tests {
         .unwrap();
         for sender in coord.senders.iter() {
             if !(17..=24).contains(&sender.shard_id()) {
-                sender.load().hosted_partitions.store(1, Ordering::Relaxed);
+                sender
+                    .placement()
+                    .hosted_partitions
+                    .store(1, Ordering::Relaxed);
             }
         }
         for owner in [1, 2] {
-            coord.senders[owner].load().installed_replica_links.set(1);
+            coord.senders[owner]
+                .placement()
+                .installed_replica_links
+                .set(1);
         }
         let mut permits = Vec::new();
         for accepted in 0..48 {
@@ -603,20 +621,23 @@ mod tests {
             if accepted < 8 || (32..40).contains(&accepted) {
                 assert!((17..=24).contains(&target));
             }
-            let permit = test_permit()
-                .on_shard(&coord.senders[usize::from(target)].load().delegated_clients);
+            let permit = test_permit().on_shard(
+                &coord.senders[usize::from(target)]
+                    .placement()
+                    .delegated_clients,
+            );
             permits.push((target, permit));
             if accepted == 31 {
                 assert!(
                     coord
                         .senders
                         .iter()
-                        .all(|sender| sender.load().delegated_clients.get() == 1)
+                        .all(|sender| sender.placement().delegated_clients.get() == 1)
                 );
             }
         }
-        assert_eq!(coord.senders[1].load().delegated_clients.get(), 1);
-        assert_eq!(coord.senders[2].load().delegated_clients.get(), 1);
+        assert_eq!(coord.senders[1].placement().delegated_clients.get(), 1);
+        assert_eq!(coord.senders[2].placement().delegated_clients.get(), 1);
         permits.retain(|(target, _)| *target != 1);
         assert_eq!(coord.next_client_target(), 1);
         drop(permits);
@@ -624,47 +645,70 @@ mod tests {
             coord
                 .senders
                 .iter()
-                .all(|sender| sender.load().delegated_clients.get() == 0)
+                .all(|sender| sender.placement().delegated_clients.get() == 0)
         );
-        assert!((17..=24).contains(&coord.next_client_target()));
     }
 
-    #[test]
-    fn given_link_only_and_partition_shards_when_placing_clients_should_prefer_link_only_shards() {
+    #[compio::test]
+    async fn given_short_lived_clients_when_load_differs_should_rotate_among_equal_socket_counts() {
+        let (senders, receivers) = build_senders_with_rx(3);
+        senders[0]
+            .placement()
+            .hosted_partitions
+            .store(1, Ordering::Relaxed);
+        senders[1].placement().installed_replica_links.set(1);
         let coord = ShardZeroCoordinator::new(
-            build_senders(8),
-            8,
+            senders,
+            3,
             CoordinatorConfig::default(),
             crate::metrics::ShardMetrics::for_shard(),
             BOOT_NONCE,
         )
         .unwrap();
-        for shard in [0, 3, 4, 5, 6, 7] {
-            coord.senders[shard]
-                .load()
-                .hosted_partitions
-                .store(1, Ordering::Relaxed);
+
+        for expected in [2, 0, 1, 2, 0, 1] {
+            let (stream, _peer) = tcp_pair().await;
+            let id = coord.delegate_client(stream, test_permit()).unwrap();
+            assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, expected as u128);
+            drop(receivers[expected].try_recv().unwrap());
         }
-        for owner in [1, 2, 3] {
-            coord.senders[owner].load().installed_replica_links.set(1);
-        }
-        let mut permits = Vec::new();
-        let mut targets = Vec::new();
-        for _ in 0..8 {
-            let target = coord.next_client_target();
-            let permit = test_permit()
-                .on_shard(&coord.senders[usize::from(target)].load().delegated_clients);
-            permits.push(permit);
-            targets.push(target);
-        }
-        let mut link_only = targets[..2].to_vec();
-        link_only.sort_unstable();
-        assert_eq!(link_only, [1, 2]);
-        let mut partition_only = targets[2..7].to_vec();
-        partition_only.sort_unstable();
-        assert_eq!(partition_only, [0, 4, 5, 6, 7]);
-        assert_eq!(targets[7], 3);
-        drop(permits);
+    }
+
+    #[compio::test]
+    async fn given_the_lightest_shard_has_a_full_inbox_when_delegating_should_use_an_available_shard()
+     {
+        let (senders, receivers) = build_senders_with_rx(2);
+        senders[1]
+            .placement()
+            .hosted_partitions
+            .store(1, Ordering::Relaxed);
+        while senders[0]
+            .try_send(ShardFrame::lifecycle(
+                LifecycleFrame::ReplicaInboundHandshakeDone {
+                    slot: 0,
+                    link: LINK,
+                },
+            ))
+            .is_ok()
+        {}
+        let coord = ShardZeroCoordinator::new(
+            senders,
+            2,
+            CoordinatorConfig::default(),
+            crate::metrics::ShardMetrics::for_shard(),
+            BOOT_NONCE,
+        )
+        .unwrap();
+        let (stream, _peer) = tcp_pair().await;
+        let id = coord.delegate_client(stream, test_permit()).unwrap();
+        assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, 1);
+        drop(receivers[1].try_recv().unwrap());
+
+        drop(receivers[0].try_recv().unwrap());
+        let (stream, _peer) = tcp_pair().await;
+        let id = coord.delegate_client(stream, test_permit()).unwrap();
+        assert_eq!(id >> CLIENT_ID_SHARD_SHIFT, 0);
+        drop(receivers[0].try_recv().unwrap());
     }
 
     #[test]
@@ -1159,7 +1203,7 @@ mod tests {
                         sequences.insert(coord.mint_shard_zero_client_id() & CLIENT_SEQUENCE_MASK)
                     );
 
-                    let load = coord.senders[usize::from(target)].load();
+                    let load = coord.senders[usize::from(target)].placement();
                     assert_eq!(load.delegated_clients.get(), 1);
                     let frame = receivers[usize::from(target)].try_recv().unwrap();
                     let (fd, meta) = client_setup(frame, transport, config);
@@ -1220,7 +1264,7 @@ mod tests {
                     matches!(result, Err(SendError::RoutingFailed(1))),
                     "{transport:?}, disconnected={disconnected}: {result:?}"
                 );
-                assert_eq!(coord.senders[1].load().delegated_clients.get(), 0);
+                assert_eq!(coord.senders[1].placement().delegated_clients.get(), 0);
                 assert_eq!(Arc::strong_count(&config), 1);
                 assert_socket_closed(&mut peer).await;
             }
