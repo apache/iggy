@@ -339,32 +339,29 @@ impl IggyCmdTestCase for TestConsumerGroupGetLagCmd {
 
     fn verify_command(&self, command_state: Assert) {
         let current_offset = self.messages_count - 1;
-        let assertion = match self.stored_offset {
-            Some(_) => command_state.success(),
-            None => command_state.success().stdout(contains("Stored offset")),
-        };
+        let assertion = command_state.success();
         let stdout = std::str::from_utf8(&assertion.get_output().stdout)
             .expect("CLI output should be UTF-8");
         let rows = stdout
             .lines()
             .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>();
+        let partition_row = rows
+            .iter()
+            .find(|line| line.starts_with("0 |"))
+            .unwrap_or_else(|| panic!("partition 0 row missing\n{stdout}"));
+        let cells: Vec<&str> = partition_row.split(" | ").collect();
+        assert_eq!(cells.len(), 5, "{stdout}");
+        assert_eq!(cells[0], "0", "{stdout}");
         match self.stored_offset {
             Some(stored_offset) => {
                 let lag = current_offset as u64 - stored_offset;
-                assert!(
-                    rows.iter().any(|line| {
-                        line.contains(&format!("| {current_offset} | {stored_offset} | {lag}"))
-                    }),
-                    "{stdout}"
-                );
+                assert!(cells[1].parse::<u32>().is_ok(), "{stdout}");
+                assert_eq!(cells[2], current_offset.to_string(), "{stdout}");
+                assert_eq!(cells[3], stored_offset.to_string(), "{stdout}");
+                assert_eq!(cells[4], lag.to_string(), "{stdout}");
             }
-            None => {
-                assert!(
-                    rows.iter().any(|line| line.contains("| - | - | -")),
-                    "{stdout}"
-                );
-            }
+            None => assert_eq!(cells[1..], ["-", "-", "-", "-"], "{stdout}"),
         }
     }
 
@@ -402,7 +399,7 @@ impl IggyCmdTestCase for TestConsumerGroupGetLagCmd {
 
 #[tokio::test]
 #[parallel]
-pub async fn should_show_lag_without_stored_offset() {
+pub async fn should_print_dashes_without_stored_offset() {
     let mut iggy_cmd_test = IggyCmdTest::default();
     iggy_cmd_test.setup().await;
     iggy_cmd_test
@@ -498,7 +495,8 @@ pub async fn should_help_match() {
 
 Prints each partition, its current offset, its stored offset, and its lag.
 A stored offset sets lag to the current offset minus the stored offset.
-No stored offset prints "-" for the current offset and the lag.
+No stored offset prints "-" for the current offset, the stored offset, and the lag.
+The topic reply's message count stays 0 until a report, so it is not the lag.
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID

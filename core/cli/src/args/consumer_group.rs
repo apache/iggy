@@ -54,7 +54,8 @@ pub enum ConsumerGroupAction {
     ///
     /// Prints each partition, its current offset, its stored offset, and its lag.
     /// A stored offset sets lag to the current offset minus the stored offset.
-    /// No stored offset prints "-" for the current offset and the lag.
+    /// No stored offset prints "-" for the current offset, the stored offset, and the lag.
+    /// The topic reply's message count stays 0 until a report, so it is not the lag.
     ///
     /// Stream ID can be specified as a stream name or ID
     /// Topic ID can be specified as a topic name or ID
