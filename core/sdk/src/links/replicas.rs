@@ -204,7 +204,7 @@ struct Table {
     cluster_name: String,
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
-    retired: Vec<Weak<Link>>,
+    retired: Vec<RetiredLink>,
     /// The shared memory links that closed while they served a slot.
     ipc_link_closes: u64,
 }
@@ -237,6 +237,20 @@ struct Bootstrap {
     link: ReadyLink,
     /// `None` while the sweep still uses the link.
     watcher: Option<AbortHandle>,
+}
+
+/// A link that left the table, with the timer that closes it after
+/// [`RETIRED_LINK_LIFETIME`]. The drop of the entry ends the timer.
+#[derive(Debug)]
+struct RetiredLink {
+    link: Weak<Link>,
+    timer: AbortHandle,
+}
+
+impl Drop for RetiredLink {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
 }
 
 #[derive(Debug)]
@@ -1739,11 +1753,12 @@ impl Table {
     /// forgets the retired links that nothing holds now. Each of `links`
     /// closes after [`RETIRED_LINK_LIFETIME`].
     fn remember_retired<'a>(&mut self, links: impl IntoIterator<Item = &'a ReadyLink>) {
-        self.retired.retain(|weak| weak.strong_count() > 0);
+        self.retired
+            .retain(|retired| retired.link.strong_count() > 0);
         for ready in links {
-            let retired = Arc::downgrade(&ready.link);
-            tokio::spawn(close_when_expired(Weak::clone(&retired)));
-            self.retired.push(retired);
+            let link = Arc::downgrade(&ready.link);
+            let timer = tokio::spawn(close_when_expired(Weak::clone(&link))).abort_handle();
+            self.retired.push(RetiredLink { link, timer });
         }
     }
 
@@ -1763,7 +1778,11 @@ impl Table {
         slots
             .chain(self.retire_bootstrap())
             .map(|ready| ready.link)
-            .chain(self.retired.drain(..).filter_map(|weak| weak.upgrade()))
+            .chain(
+                self.retired
+                    .drain(..)
+                    .filter_map(|retired| retired.link.upgrade()),
+            )
             .collect()
     }
 

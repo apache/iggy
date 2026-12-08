@@ -142,6 +142,24 @@ async fn ping(links: &ReplicaLinks, link: &Link) -> Result<Bytes, IggyError> {
 /// poll waits on its TCP link, and whose poll caller leaves after the move.
 /// Returns the driver and the operation of the poll once its cancel reached
 /// replica 1.
+/// Slot 1 moves to shared memory while the test holds its TCP link.
+async fn held_tcp_link_after_the_move(cluster: &Arc<FakeCluster>) -> (ReplicaLinks, Arc<Link>) {
+    let links = upgrading(cluster, 1, [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    links.connect().await.unwrap();
+    eventually("both slots are ready", || links.ready_replicas() == [0, 1]).await;
+    let tcp = links.link(Target::Replica(1)).unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+    assert_eq!(
+        Arc::weak_count(&tcp),
+        2,
+        "the table and the close timer of the retired link"
+    );
+    (links, tcp)
+}
+
 async fn poll_left_after_the_move(cluster: &Arc<FakeCluster>) -> (OperationDriver, u64) {
     *cluster.route.lock().unwrap() = Some(ROUTE);
     let driver = OperationDriver::new(upgrading(
@@ -406,6 +424,32 @@ async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_the_cli
 
     eventually("the TCP link to replica 1 closes", || {
         cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_held_tcp_link_that_moved_when_disconnecting_should_end_its_close_timer() {
+    let cluster = FakeCluster::new(2);
+    let (links, tcp) = held_tcp_link_after_the_move(&cluster).await;
+
+    links.disconnect();
+
+    eventually("the close timer of the retired link ends", || {
+        Arc::weak_count(&tcp) == 0
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_held_tcp_link_that_moved_when_the_client_drops_should_end_its_close_timer() {
+    let cluster = FakeCluster::new(2);
+    let (links, tcp) = held_tcp_link_after_the_move(&cluster).await;
+
+    drop(links);
+
+    eventually("the close timer of the retired link ends", || {
+        Arc::weak_count(&tcp) == 0
     })
     .await;
 }
