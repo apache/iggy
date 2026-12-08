@@ -123,9 +123,10 @@ Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope
 
 ```text
 [name_len: u32][name: N][geo_origin_len: u32][geo_origin: N][has_cluster_uid: u8][cluster_uid: u128]
+[predecessor_count: u32][predecessor: u128]*
 ```
 
-`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed.
+`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed. Each `predecessor` is the `cluster_uid` of a cluster that lost every disk and whose geo topics this cluster took back in an origin recovery, at most 1024. A geo link that expects one of them follows this cluster as its successor. A reply that ends after `cluster_uid` names none.
 
 **Get me. Code: 20.** Empty payload.
 
