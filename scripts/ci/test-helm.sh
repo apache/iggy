@@ -292,7 +292,7 @@ validate() {
 server:
   initContainers:
     - name: ca-bundle
-      image: debian:trixie-slim
+      image: alpine:3.23
       command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /private-ca/ca.crt > /ca-bundle/ca.crt"]
       volumeMounts:
         - name: private-ca
