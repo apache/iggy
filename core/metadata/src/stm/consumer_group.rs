@@ -574,7 +574,7 @@ impl StateHandler for CreateConsumerGroupRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(CreateConsumerGroupResult::TopicNotFound);
@@ -663,7 +663,7 @@ impl StateHandler for DeleteConsumerGroupRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeleteConsumerGroupResult::TopicNotFound);
@@ -760,7 +760,7 @@ impl StateHandler for JoinConsumerGroupRequest {
 
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(JoinConsumerGroupResult::TopicNotFound);
@@ -898,7 +898,7 @@ impl StateHandler for LeaveConsumerGroupRequest {
         };
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(LeaveConsumerGroupResult::TopicNotFound);
@@ -1010,7 +1010,7 @@ impl StateHandler for RemoveConsumerGroupMembersRequest {
                 visited = Some(group_key);
                 let Some(topic) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                 else {
                     continue;
@@ -1181,7 +1181,7 @@ impl StateHandler for CompleteConsumerGroupRevocationRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::ok(Bytes::new());
@@ -1273,7 +1273,7 @@ impl StateHandler for RefreshConsumerGroupSessionRequest {
                 }
                 let Some(topic) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                 else {
                     continue;

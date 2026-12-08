@@ -782,7 +782,13 @@ async fn given_user_revocation_when_committed_should_release_group_memberships()
                 metadata.journal = journal;
             }
             metadata
-                .install_state_transfer(&snapshot.encode().unwrap(), table, frontier, frontier)
+                .install_state_transfer(
+                    &snapshot.encode().unwrap(),
+                    Vec::new(),
+                    table,
+                    frontier,
+                    frontier,
+                )
                 .await
                 .unwrap();
         }
@@ -981,6 +987,7 @@ async fn given_request_pipelined_behind_user_revocation_when_checkpointed_should
         receiver
             .install_state_transfer(
                 &checkpoint.encode().unwrap(),
+                Vec::new(),
                 transferred,
                 pipelined_op,
                 pipelined_op,

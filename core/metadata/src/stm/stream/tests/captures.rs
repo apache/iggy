@@ -217,7 +217,7 @@ fn given_an_empty_or_populated_catalog_when_encoding_its_capture_should_write_th
 fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_write_the_snapshot_bytes()
  {
     let mut inner = populated_catalog();
-    let stream = inner.items.make_mut(0).unwrap();
+    let stream = inner.items.make_mut(0, WITHOUT_OP).unwrap();
     stream.shadow = Some(ShadowStream {
         origin: "eu".to_owned(),
         cluster_uid: u128::MAX - 1,
@@ -255,6 +255,53 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
         encode_capture(streams.capture()),
         rmp_serde::to_vec(&snapshot).unwrap()
     );
+}
+
+/// No commit lists a segment file, so the list is set directly.
+#[test]
+fn given_a_capture_that_lists_segments_when_encoding_should_write_the_snapshot_bytes() {
+    const SEQUENCE_NUMBER: u64 = 7;
+    const CREATED_AT: u64 = 1_700_000_000_000_000;
+    const CLUSTER_REVISION: u64 = 5;
+    let listed = [
+        StreamSegmentRef {
+            id: 3,
+            run: 3,
+            len: 1 << 40,
+            checksum: u128::MAX,
+        },
+        StreamSegmentRef {
+            id: u64::MAX,
+            run: 9,
+            len: 28,
+            checksum: 1,
+        },
+    ];
+    let streams = || {
+        let mut capture = Streams::default().capture();
+        // Not the default: an encoder that wrote a default section in
+        // place of the captured one would pass.
+        capture.cluster.revision = CLUSTER_REVISION;
+        capture.segments = listed.to_vec();
+        capture
+    };
+    let mut expected = MetadataSnapshot::new(SEQUENCE_NUMBER);
+    expected.created_at = CREATED_AT;
+    expected.streams = Some(streams().into());
+    let mut capture = MetadataCapture::create(&(), SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
+    capture.streams = Some(streams());
+    let mut encoder = capture.into_encoder();
+
+    let mut bytes = Vec::new();
+    while encoder.encode_next(&mut bytes).unwrap() {}
+
+    assert_eq!(bytes, expected.encode().unwrap());
+    let root = MetadataSnapshot::decode_root(&bytes)
+        .unwrap()
+        .streams
+        .unwrap();
+    assert_eq!(root.cluster.revision, CLUSTER_REVISION);
+    assert_eq!(root.segments, listed);
 }
 
 /// Applies `request` over a capture of `inner`, then checks the reply code
@@ -537,6 +584,12 @@ const RANDOM_OP_KINDS: [&str; 19] = [
     "CompleteConsumerGroupRevocation",
     "RefreshConsumerGroupSession",
     "CompleteLifecycle",
+];
+
+/// The kinds a random run draws from. Creates and joins repeat so the
+/// catalog keeps something to change.
+const RANDOM_OP_SCHEDULE: [usize; 24] = [
+    0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18,
 ];
 
 fn next_random(seed: &mut u64) -> u64 {
@@ -961,10 +1014,6 @@ fn apply_random_op(
 fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_same_bytes() {
     const STEPS: u64 = 1_500;
     const CAPTURE_EVERY: u64 = 100;
-    // Creates and joins repeat so the catalog keeps something to change.
-    const SCHEDULE: [usize; 24] = [
-        0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18,
-    ];
     let old_key = key_context(OLD_CONFIG_KEY, &[]);
     let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
     let mut inner = StreamsInner::new();
@@ -974,7 +1023,7 @@ fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_sam
     let mut encoded = encode_capture(inner.capture());
     for step in 1..=STEPS {
         let random = next_random(&mut seed);
-        let kind = *pick(&SCHEDULE, random).unwrap();
+        let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
         apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
         // Member removals find their groups through this index alone.
         let mut rebuilt = inner.clone();
@@ -1002,4 +1051,209 @@ fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_sam
         assert_eq!(again, bytes, "capture of step {step}");
         assert_ne!(again, encoded, "the catalog changed after step {step}");
     }
+}
+
+/// A checkpoint writes only the streams stamped after the checkpoint
+/// before it. A handler that changed a stream without a stamp would leave
+/// the old record of that stream in the fold.
+#[test]
+fn given_random_ops_between_checkpoints_when_folding_the_segments_should_restore_every_stream() {
+    const STEPS: u64 = 1_500;
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    // A step takes a checkpoint when its draw is a multiple of this.
+    const CHECKPOINT_ODDS: u64 = 40;
+    const FILE_BYTES_MAX: u64 = 1_024;
+    const CHUNK_BYTES: usize = 256;
+    let old_key = key_context(OLD_CONFIG_KEY, &[]);
+    let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
+    let mut inner = StreamsInner::new();
+    let mut seed = SEED;
+    let mut changed = [0usize; RANDOM_OP_KINDS.len()];
+    let mut encoded = encode_capture(inner.capture());
+    let mut oldest_first: Vec<Vec<u8>> = Vec::new();
+    let mut floor = None;
+    let mut removed = AHashSet::new();
+    let (mut deltas, mut removals, mut reused_ids, mut rolled) = (0, 0, 0, 0);
+    for step in 1..=STEPS {
+        let random = next_random(&mut seed);
+        let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
+        // An op that takes no op of its own would write at the floor of
+        // the checkpoint before it.
+        inner.apply_context.metadata_op += 1;
+        apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
+        let after = encode_capture(inner.capture());
+        if after != encoded {
+            changed[kind] += 1;
+        }
+        encoded = after;
+        if !next_random(&mut seed).is_multiple_of(CHECKPOINT_ODDS) {
+            continue;
+        }
+
+        let written = floor.map_or_else(
+            || every_stream(&inner),
+            |floor| {
+                let written = inner.written_after(floor);
+                deltas += usize::from(written.len() < inner.items.len());
+                written
+            },
+        );
+        for (stream_id, stream) in &written {
+            if stream.is_none() {
+                removals += usize::from(removed.insert(*stream_id));
+            } else {
+                reused_ids += usize::from(removed.remove(stream_id));
+            }
+        }
+        floor = Some(inner.apply_context.metadata_op);
+        let files = encode_files(written, FILE_BYTES_MAX, CHUNK_BYTES);
+        rolled += usize::from(files.len() > 1);
+        oldest_first.extend(files);
+
+        assert_eq!(
+            folded(oldest_first.iter().rev()),
+            snapshot_items(&inner),
+            "checkpoint at step {step} of seed {SEED:#x}"
+        );
+    }
+
+    for (kind, count) in RANDOM_OP_KINDS.iter().zip(changed) {
+        assert!(count > 0, "no {kind} changed the catalog");
+    }
+    assert!(deltas > 0, "every checkpoint wrote the whole catalog");
+    assert!(removals > 0, "no checkpoint wrote a removed stream");
+    assert!(
+        reused_ids > 0,
+        "no checkpoint wrote a stream under a removed id"
+    );
+    assert!(rolled > 0, "no checkpoint wrote two files");
+}
+
+/// After each checkpoint, every suffix that starts at the first file of a
+/// run is merged in each mode that its place allows. It must fold as
+/// before over the files under it. This runs on the list of every
+/// checkpoint and on a list where the merge that the rule picks replaces
+/// its inputs, so merged runs are inputs too.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_restore_every_stream() {
+    const STEPS: u64 = 1_500;
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    // A step takes a checkpoint when its draw is a multiple of this.
+    const CHECKPOINT_ODDS: u64 = 40;
+    const FILE_BYTES_MAX: u64 = 1_024;
+    const CHUNK_BYTES: usize = 256;
+    const CHECKPOINT_RUNS_MIN: usize = 20;
+    let old_key = key_context(OLD_CONFIG_KEY, &[]);
+    let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
+    let mut inner = StreamsInner::new();
+    let mut seed = SEED;
+    // Each file, oldest first, with its run.
+    let mut checkpoints: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut compacted: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut next_run = 0;
+    let mut floor = None;
+    let (mut hid, mut removed_over_base, mut removed_dropped, mut split) = (0, 0, 0, 0);
+    let (mut rule_merges, mut rule_merges_of_all, mut longest) = (0, 0, 0);
+    for step in 1..=STEPS {
+        let random = next_random(&mut seed);
+        let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
+        inner.apply_context.metadata_op += 1;
+        apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
+        if !next_random(&mut seed).is_multiple_of(CHECKPOINT_ODDS) {
+            continue;
+        }
+
+        let written =
+            floor.map_or_else(|| every_stream(&inner), |floor| inner.written_after(floor));
+        floor = Some(inner.apply_context.metadata_op);
+        let files = encode_files(written, FILE_BYTES_MAX, CHUNK_BYTES);
+        for list in [&mut checkpoints, &mut compacted] {
+            list.extend(files.iter().map(|file| (next_run, file.clone())));
+        }
+        next_run += 1;
+        let state = snapshot_items(&inner);
+        for list in [&checkpoints, &compacted] {
+            let payloads: Vec<Vec<u8>> = list.iter().map(|(_, payload)| payload.clone()).collect();
+            assert_eq!(
+                folded(payloads.iter().rev()),
+                state,
+                "checkpoint at step {step} of seed {SEED:#x}"
+            );
+            let run_starts = (0..list.len())
+                .filter(|&position| position == 0 || list[position - 1].0 != list[position].0);
+            for start in run_starts {
+                let (outputs, counts) = merged(&payloads, start, FILE_BYTES_MAX, KEEPS_REMOVED);
+                hid += usize::from(counts.dropped > 0);
+                split += usize::from(outputs.len() > 1);
+                if start > 0 {
+                    removed_over_base += usize::from(outputs.iter().any(|output| {
+                        segment_entries(output)
+                            .unwrap()
+                            .iter()
+                            .any(|entry| entry.record.is_empty())
+                    }));
+                } else {
+                    let (_, without_removed) =
+                        merged(&payloads, start, FILE_BYTES_MAX, DROPS_REMOVED);
+                    removed_dropped += usize::from(without_removed.kept < counts.kept);
+                }
+            }
+        }
+
+        let segments: Vec<StreamSegmentRef> = compacted
+            .iter()
+            .map(|(run, payload)| StreamSegmentRef {
+                id: 0,
+                run: *run,
+                len: payload.len() as u64,
+                checksum: 0,
+            })
+            .collect();
+        if let Some(start) = first_merge_input(&segments) {
+            let payloads: Vec<Vec<u8>> = compacted
+                .iter()
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            let (outputs, _) = merged(&payloads, start, FILE_BYTES_MAX, start > 0);
+            compacted.truncate(start);
+            compacted.extend(outputs.into_iter().map(|output| (next_run, output)));
+            next_run += 1;
+            rule_merges += 1;
+            rule_merges_of_all += usize::from(start == 0);
+        }
+        let runs = compacted
+            .chunk_by(|older, newer| older.0 == newer.0)
+            .count();
+        let bytes: usize = compacted.iter().map(|(_, payload)| payload.len()).sum();
+        assert!(
+            bytes == 0 || runs <= bytes.ilog2() as usize + 1,
+            "{runs} runs hold {bytes} bytes after step {step}"
+        );
+        longest = longest.max(runs);
+    }
+
+    let checkpoint_runs = checkpoints
+        .chunk_by(|older, newer| older.0 == newer.0)
+        .count();
+    assert!(
+        checkpoint_runs >= CHECKPOINT_RUNS_MIN,
+        "{checkpoint_runs} checkpoints wrote files"
+    );
+    assert!(hid > 0, "no merge dropped an older entry");
+    assert!(
+        removed_over_base > 0,
+        "no merge kept a removed entry over a base"
+    );
+    assert!(
+        removed_dropped > 0,
+        "no merge of the oldest file dropped a removed entry"
+    );
+    assert!(split > 0, "no merge wrote two outputs");
+    assert!(rule_merges_of_all > 0, "the rule never merged every run");
+    assert!(
+        rule_merges > rule_merges_of_all,
+        "the rule never merged over a base"
+    );
+    assert!(longest > 2, "the compacted list never held three runs");
 }
