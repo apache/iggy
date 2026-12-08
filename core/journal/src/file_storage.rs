@@ -192,10 +192,69 @@ impl Storage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::FileStorage;
+    use crate::Storage;
     use futures::poll;
+    use nix::errno::Errno;
     use server_common::executor::create_shard_executor;
+    use std::cell::{Cell, RefCell};
+    use std::io;
+    use std::path::Path;
     use std::pin::pin;
     use tempfile::tempdir;
+
+    /// A failed append left in place would leave a hole that the recovery scan
+    /// stops at, dropping every entry appended after it.
+    #[compio::test]
+    async fn given_a_failed_append_when_no_later_append_reserved_should_release_its_offset() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("journal.wal");
+        std::fs::write(&path, []).unwrap();
+        // A descriptor opened for reading refuses every write with `EBADF`.
+        let read_only = compio::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .await
+            .unwrap();
+        let storage = FileStorage {
+            file: RefCell::new(read_only),
+            write_offset: Cell::new(0),
+            path,
+        };
+        let error = storage.write_append(vec![0xAB_u8; 64]).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::EBADF as i32));
+        assert_eq!(storage.file_len(), 0);
+    }
+
+    #[compio::test]
+    async fn given_a_file_that_cannot_sync_when_syncing_should_return_the_error() {
+        // The null device has no sync.
+        let storage = FileStorage::open(Path::new("/dev/null")).await.unwrap();
+        assert_eq!(
+            storage.fsync().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[compio::test]
+    async fn given_positional_storage_io_when_writing_and_reading_should_return_the_bytes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let storage = FileStorage::open(&path).await.unwrap();
+
+        let written = Storage::write_at(&storage, 4, vec![0xCD_u8; 16])
+            .await
+            .unwrap();
+
+        assert_eq!(written, 16);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [[0_u8; 4].as_slice(), &[0xCD_u8; 16]].concat()
+        );
+        assert_eq!(
+            Storage::read_at(&storage, 2, vec![0_u8; 8]).await.unwrap(),
+            [[0_u8; 2].as_slice(), &[0xCD_u8; 6]].concat()
+        );
+    }
 
     #[test]
     fn given_a_shard_executor_with_no_blocking_pool_when_truncating_should_repair_the_file() {

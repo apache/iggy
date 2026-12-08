@@ -633,6 +633,85 @@ mod tests {
         assert_eq!(frontier.waiting(), 0, "a dropped wait deregisters");
     }
 
+    /// Each wait is listed under its own id, so cancelling one read must not
+    /// take the registration of another read with it.
+    #[test]
+    fn given_two_parked_waits_when_one_is_dropped_should_still_wake_the_other() {
+        let frontier = AppliedFrontier::default();
+        let flag_waker = || {
+            let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waker = futures::task::waker(Arc::new(FlagWaker {
+                woken: Arc::clone(&woken),
+            }));
+            (woken, waker)
+        };
+        let (_, cancelled_waker) = flag_waker();
+        let (woken, kept_waker) = flag_waker();
+        let mut kept = pin!(frontier.reached(6));
+        {
+            let mut cancelled = pin!(frontier.reached(5));
+            assert_eq!(
+                cancelled
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&cancelled_waker)),
+                Poll::Pending
+            );
+            assert_eq!(
+                kept.as_mut().poll(&mut Context::from_waker(&kept_waker)),
+                Poll::Pending
+            );
+            assert_eq!(frontier.waiting(), 2);
+        }
+        assert_eq!(frontier.waiting(), 1, "only the dropped wait deregisters");
+
+        frontier.advance(6);
+        assert!(woken.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            kept.as_mut().poll(&mut Context::from_waker(&kept_waker)),
+            Poll::Ready(())
+        );
+    }
+
+    #[test]
+    fn given_a_store_claim_when_recorded_should_read_back_the_last_value() {
+        let frontier = AppliedFrontier::default();
+        assert!(!frontier.store_claimed_by_another());
+        frontier.set_store_claimed_by_another(true);
+        assert!(frontier.store_claimed_by_another());
+        frontier.set_store_claimed_by_another(false);
+        assert!(!frontier.store_claimed_by_another());
+    }
+
+    #[test]
+    fn given_recovered_revisions_when_recorded_should_keep_the_highest() {
+        let frontier = AppliedFrontier::default();
+        assert_eq!(frontier.recovered_revision(), 0);
+        frontier.record_recovery_revision(7);
+        assert_eq!(frontier.recovered_revision(), 7);
+        frontier.record_recovery_revision(3);
+        assert_eq!(frontier.recovered_revision(), 7);
+    }
+
+    #[test]
+    fn given_quorum_credit_when_cleared_should_close_admission_until_credited_again() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        let now = epoch + Duration::from_secs(2);
+        assert!(
+            frontier.credit_partition_freshness(epoch + Duration::from_secs(1), Duration::ZERO)
+        );
+        assert!(frontier.partition_requests_allowed(now));
+
+        frontier.clear_partition_freshness();
+        assert!(!frontier.partition_requests_allowed(now));
+        assert!(
+            frontier.credit_partition_freshness(now, Duration::ZERO),
+            "the next credit opens the closed admission again"
+        );
+        assert!(frontier.partition_requests_allowed(now));
+    }
+
     /// Stands in for a woken reader: waking takes the frontier's waiter lock,
     /// exactly as the woken task's `deregister` does.
     struct ReentrantWaker {

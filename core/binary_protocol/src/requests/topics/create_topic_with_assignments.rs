@@ -236,6 +236,15 @@ mod tests {
                 .to_le_bytes(),
         );
         assert!(CreateTopicWithAssignmentsRequest::decode_from(&embedded_trailing).is_err());
+        assert_eq!(
+            CreateTopicWithAssignmentsRequest::decode_from(&bytes[..request_end]),
+            Err(WireError::UnexpectedEof {
+                offset: request_end,
+                need: 4,
+                have: 0
+            }),
+            "a body cut after the request lacks the derived options length"
+        );
         assert!(matches!(
             CreateTopicWithAssignmentsRequest::decode_from(&u32::MAX.to_le_bytes()),
             Err(WireError::UnexpectedEof { .. })

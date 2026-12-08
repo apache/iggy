@@ -437,8 +437,22 @@ mod tests {
         };
         let bytes = original.to_bytes();
         assert_eq!(
-            GetMetadataChangesResponse::decode(&bytes).unwrap().0,
-            original
+            GetMetadataChangesResponse::decode(&bytes),
+            Ok((original, bytes.len()))
+        );
+    }
+
+    #[test]
+    fn given_a_record_whose_group_and_kind_differ_when_round_tripping_should_keep_both() {
+        let original = WireMetadataChangeRecord {
+            group: 1,
+            kind: 2,
+            ..record(Some(4))
+        };
+        let bytes = original.to_bytes();
+        assert_eq!(
+            WireMetadataChangeRecord::decode(&bytes),
+            Ok((original, bytes.len()))
         );
     }
 
@@ -447,6 +461,29 @@ mod tests {
         let mut page = current_page();
         page.phase = WireMetadataChangePhase::Changes;
         assert!(GetMetadataChangesResponse::decode(&page.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn given_a_changes_page_with_only_items_or_only_a_page_token_when_decoding_should_refuse() {
+        for page in [
+            GetMetadataChangesResponse {
+                phase: WireMetadataChangePhase::Changes,
+                current_page_token: None,
+                ..current_page()
+            },
+            GetMetadataChangesResponse {
+                phase: WireMetadataChangePhase::Changes,
+                items: vec![],
+                ..current_page()
+            },
+        ] {
+            assert_eq!(
+                GetMetadataChangesResponse::decode(&page.to_bytes()),
+                Err(WireError::Validation(Cow::Borrowed(
+                    "a changes page carries only records and a current page only items"
+                )))
+            );
+        }
     }
 
     #[test]

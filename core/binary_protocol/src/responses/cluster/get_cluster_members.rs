@@ -235,6 +235,19 @@ mod tests {
     }
 
     #[test]
+    fn given_an_active_operation_when_round_tripping_should_keep_it() {
+        let response = ClusterMembersResponse {
+            active_operation: 0x0a0b_0c0d,
+            ..response()
+        };
+        let bytes = response.to_bytes();
+        assert_eq!(
+            ClusterMembersResponse::decode(&bytes),
+            Ok((response, bytes.len()))
+        );
+    }
+
+    #[test]
     fn given_a_truncated_padded_or_out_of_range_page_when_decoding_should_refuse() {
         let mut bytes = response().to_bytes().to_vec();
         for length in 0..bytes.len() {
