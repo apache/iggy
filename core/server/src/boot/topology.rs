@@ -25,16 +25,19 @@ use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
 use crate::server_error::ServerError;
 use configs::server::ServerConfig;
 use consensus::quorum_view_change;
-use message_bus::LinkLayout;
 use message_bus::replica::auth;
+use message_bus::{LinkLayout, MAX_INFLIGHT_REPLICA_HANDSHAKES};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tracing::{info, warn};
 
-const MIN_SHARDS_PER_LINK: usize = 4;
-const MAX_AUTOMATIC_LINKS: usize = 8;
+/// Shards per link range when the link count is automatic. A link owner
+/// carries the replication traffic of every shard in its range, so two
+/// shards per range keep that relay load from piling onto the cores that
+/// also lead partitions.
+const SHARDS_PER_AUTOMATIC_LINK: usize = 2;
 
 /// Placement of this node's replica links. A node outside a cluster has no
 /// peer, so it ignores the link count.
@@ -49,9 +52,9 @@ pub(in crate::boot) fn replica_link_layout(
     let roster = config.cluster.nodes.len();
     let peers = roster.saturating_sub(1);
     let links = coordinator.replica_connections_per_peer.unwrap_or_else(|| {
-        let per_range = usize::from(total_shards) / roster.max(MIN_SHARDS_PER_LINK);
-        u16::try_from(per_range.clamp(1, MAX_AUTOMATIC_LINKS))
-            .expect("bounded automatic link count")
+        let handshake_cap = MAX_INFLIGHT_REPLICA_HANDSHAKES / peers.max(1);
+        let per_range = usize::from(total_shards) / SHARDS_PER_AUTOMATIC_LINK;
+        u16::try_from(per_range.clamp(1, handshake_cap)).expect("bounded automatic link count")
     });
     let layout = LinkLayout::new(
         total_shards,
@@ -556,12 +559,15 @@ mod tests {
         config.cluster.enabled = true;
         for (nodes, shards, expected) in [
             (3, 1, 1),
-            (3, 7, 1),
-            (3, 8, 2),
-            (3, 16, 4),
-            (3, 32, 8),
-            (5, 32, 6),
-            (5, 64, 8),
+            (3, 7, 3),
+            (3, 8, 4),
+            (3, 16, 8),
+            (3, 32, 16),
+            (3, 128, 64),
+            (3, 512, 128),
+            (5, 32, 16),
+            (5, 64, 32),
+            (32, 32, 8),
         ] {
             config
                 .cluster
