@@ -117,6 +117,7 @@ class MessagesHttpClient implements MessagesClient {
             PollingStrategy strategy,
             Long count,
             boolean autoCommit) {
+        consumer.requirePollable();
         if (autoCommit) {
             // The server refuses a GET that stores its offset, which a proxy could resend.
             return pollMessagesDeferred(
@@ -155,6 +156,7 @@ class MessagesHttpClient implements MessagesClient {
             boolean autoCommit,
             DeferredPollOptions options) {
         options.validate(count);
+        consumer.requirePollable();
         if (consumer.kind() == Consumer.Kind.ConsumerGroup) {
             // The server refuses consumer_group on HTTP: without a persistent
             // connection the client cannot follow the group's partition assignment.

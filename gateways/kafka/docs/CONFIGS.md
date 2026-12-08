@@ -13,11 +13,11 @@ With the bridge off, these APIs answer `NOT_CONTROLLER` (41) and do not read or 
 
 ## Authorization
 
-When SASL is on, `AlterConfigs` and `IncrementalAlterConfigs` require the `manage_topics` (or
-`manage_streams`) Iggy permission on the authenticated principal. A principal without it gets
-`TOPIC_AUTHORIZATION_FAILED` (29) for every resource in the request, and `update_topic` is never
-called. With SASL off, the request has no principal, and nothing is gated here.
-`DescribeConfigs` tests no permission of its own. `CreateTopics` has no gate yet.
+When SASL is on, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` require the
+`manage_topics` (or `manage_streams`) Iggy permission on the authenticated principal. A principal
+without it gets `TOPIC_AUTHORIZATION_FAILED` (29) for every topic or resource in the request, and
+Iggy is never called. With SASL off, the request has no principal, and nothing is gated here.
+`DescribeConfigs` tests no permission of its own.
 
 ## The keys
 
@@ -93,6 +93,11 @@ writes a size cap takes the same lock.
 The lock covers one gateway. Another gateway or an Iggy client can change the cap or the
 partition count at the same time. A partition can then keep a smaller share. Set
 `retention.bytes` again then.
+
+A geo topic is the exception. Iggy keeps the `max_topic_size` it was created with, so
+`CreatePartitions` adds its partitions without a raise, and each partition keeps a smaller share.
+A describe then reports the cap divided by the new partition count: a geo topic that doubles its
+partitions reports half its earlier `retention.bytes`.
 
 ### `segment.bytes`
 

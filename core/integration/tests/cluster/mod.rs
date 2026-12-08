@@ -45,6 +45,7 @@ mod multi_shard_partition_convergence;
 mod parked_frame_redispatch;
 mod partition_dedup;
 mod partition_primary_routing;
+mod partition_shard_ownership;
 mod partition_state_transfer;
 mod register_forwarding;
 mod replica_links;

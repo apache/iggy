@@ -33,6 +33,8 @@ dependencies {
     // Flink runtime (provided by cluster in production)
     compileOnly(libs.flink.streaming.java)
     compileOnly(libs.flink.clients)
+    // The table modules and formats come from the lib/ directory of the Flink cluster.
+    compileOnly(libs.flink.table.api.java.bridge)
 
     // For local development/testing, include Flink at runtime
     runtimeOnly(libs.flink.streaming.java)
