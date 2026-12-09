@@ -31,8 +31,18 @@
 //!
 //! A send that waits here leaves in the order the sends came. No send joins
 //! the way it waits for, so the set it waits behind only shrinks and the
-//! wait ends.
+//! wait ends. When the store gives up a send of the partition, every send
+//! that waits here behind it is answered as not accepted too, so none
+//! commits ahead of the one its producer sends again.
+//!
+//! A send that goes to the partition with its messages also waits here when
+//! the partition's long-term backlog passed its limit, as long as
+//! [`backlog_delay`] says, and is answered as not accepted once the backlog
+//! passes twice the limit: nothing but the rewrite takes those messages off
+//! the local disk, and it stops while the store does not answer.
 
+use crate::fresh_writes::micros;
+use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, RestorableMetadataStm, Sender};
 use consensus::PartitionsHandle;
@@ -44,7 +54,7 @@ use message_bus::MessageBus;
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -62,10 +72,27 @@ pub enum SendRoute {
     Direct,
 }
 
+/// How the long-term backlog of its partition lets a send go on.
+enum BacklogPace {
+    Now,
+    /// Not before this time on the bus's monotonic clock.
+    Until(u64),
+    Refused,
+}
+
+/// A send that waits here.
+struct HeldSend {
+    request: Message<RoutedRequestHeader>,
+    reply: SubmitReply,
+    /// The bus's monotonic clock before which it does not leave, for the
+    /// backlog of its partition.
+    due_at: Option<u64>,
+}
+
 /// The sends of one partition that wait here.
 #[derive(Default)]
 struct HeldSends {
-    sends: VecDeque<(Message<RoutedRequestHeader>, SubmitReply)>,
+    sends: VecDeque<HeldSend>,
     /// Bytes of their requests.
     bytes: u64,
 }
@@ -74,6 +101,10 @@ struct HeldSends {
 #[derive(Default)]
 pub struct SendRoutes {
     held: RefCell<BTreeMap<IggyNamespace, HeldSends>>,
+    /// Bytes of the requests of every send that waits here, which count
+    /// against the shard's cap of pending bytes with the sends that wait
+    /// for the store.
+    held_bytes: Cell<u64>,
     /// The sends of each partition that keeps the long-term log that went
     /// to the partition and are not answered yet.
     direct: Rc<RefCell<BTreeMap<IggyNamespace, usize>>>,
@@ -82,6 +113,21 @@ pub struct SendRoutes {
 impl SendRoutes {
     fn direct_sends_of(&self, namespace: IggyNamespace) -> usize {
         self.direct.borrow().get(&namespace).copied().unwrap_or(0)
+    }
+
+    /// Bytes of the requests of every send that waits here.
+    pub(crate) const fn held_bytes(&self) -> u64 {
+        self.held_bytes.get()
+    }
+
+    /// When the first send of a partition that waits here for its backlog
+    /// may leave, on the bus's monotonic clock.
+    pub(crate) fn next_due(&self) -> Option<u64> {
+        self.held
+            .borrow()
+            .values()
+            .filter_map(|held| held.sends.front().and_then(|send| send.due_at))
+            .min()
     }
 }
 
@@ -155,28 +201,25 @@ where
         }
     }
 
-    /// Keep `request` until the sends of its partition on the other way
-    /// are done. One past the partition's share of the shard's pending
-    /// bytes is answered as not accepted, unless none of its partition's
-    /// waits.
-    pub(crate) fn hold_send(&self, request: Message<RoutedRequestHeader>, reply: SubmitReply) {
-        let namespace = IggyNamespace::from_raw(request.header().group);
-        let bytes = u64::from(request.header().size);
-        let share = self.fresh_partition_pending_bytes_max();
-        let mut held = self.fresh_writes.routes.held.borrow_mut();
-        let sends = held.entry(namespace).or_default();
-        if !sends.sends.is_empty() && sends.bytes.saturating_add(bytes) > share {
-            drop(held);
-            self.metrics.record_fresh_send_over_partition_share();
-            Self::answer_partition_submit_deny(
-                request.header(),
-                Some(reply),
-                &IggyError::TransientNotAccepted,
-            );
-            return;
+    /// Hand `request` to its partition with its messages, once the backlog
+    /// of its partition lets it go on.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn submit_paced_direct_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+    ) {
+        match self.backlog_pace(request.header()) {
+            BacklogPace::Now => self.submit_direct_send(request, reply).await,
+            BacklogPace::Until(due_at) => self.hold_send_until(request, reply, Some(due_at)),
+            BacklogPace::Refused => {
+                Self::answer_partition_submit_deny(
+                    request.header(),
+                    Some(reply),
+                    &IggyError::TransientNotAccepted,
+                );
+            }
         }
-        sends.bytes = sends.bytes.saturating_add(bytes);
-        sends.sends.push_back((request, reply));
     }
 
     /// Count a send that goes to its partition, if the partition keeps the
@@ -221,25 +264,43 @@ where
             .collect();
         for namespace in waiting {
             loop {
+                let now = self.bus.monotonic_micros();
+                let waits_for_backlog = self
+                    .fresh_writes
+                    .routes
+                    .held
+                    .borrow()
+                    .get(&namespace)
+                    .and_then(|held| held.sends.front())
+                    .and_then(|send| send.due_at)
+                    .is_some_and(|due_at| due_at > now);
+                if waits_for_backlog {
+                    break;
+                }
                 let route = self.route_of(namespace);
                 if route == SendRoute::Hold {
                     break;
                 }
                 let next = {
-                    let mut held = self.fresh_writes.routes.held.borrow_mut();
+                    let routes = &self.fresh_writes.routes;
+                    let mut held = routes.held.borrow_mut();
                     let Some(sends) = held.get_mut(&namespace) else {
                         break;
                     };
                     let next = sends.sends.pop_front();
-                    if let Some((request, _)) = &next {
-                        sends.bytes = sends.bytes.saturating_sub(u64::from(request.header().size));
+                    if let Some(send) = &next {
+                        let bytes = u64::from(send.request.header().size);
+                        sends.bytes = sends.bytes.saturating_sub(bytes);
+                        routes
+                            .held_bytes
+                            .set(routes.held_bytes.get().saturating_sub(bytes));
                     }
                     if sends.sends.is_empty() {
                         held.remove(&namespace);
                     }
                     next
                 };
-                let Some((request, reply)) = next else {
+                let Some(HeldSend { request, reply, .. }) = next else {
                     break;
                 };
                 if route == SendRoute::Place {
@@ -248,6 +309,128 @@ where
                     self.submit_direct_send(request, reply).await;
                 }
             }
+        }
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// Keep `request` until the sends of its partition on the other way
+    /// are done, and the backlog of its partition lets it go on.
+    pub(crate) fn hold_send(&self, request: Message<RoutedRequestHeader>, reply: SubmitReply) {
+        let due_at = match self.backlog_pace(request.header()) {
+            BacklogPace::Refused => {
+                Self::answer_partition_submit_deny(
+                    request.header(),
+                    Some(reply),
+                    &IggyError::TransientNotAccepted,
+                );
+                return;
+            }
+            BacklogPace::Until(due_at) => Some(due_at),
+            BacklogPace::Now => None,
+        };
+        self.hold_send_until(request, reply, due_at);
+    }
+
+    /// How the long-term backlog of the partition of `request` lets it go
+    /// on. Only a send that goes to a partition this replica leads with its
+    /// messages waits for the backlog here: a placed send waits in the fresh
+    /// writes, and a backup answers with where the primary is.
+    fn backlog_pace(&self, request: &RoutedRequestHeader) -> BacklogPace {
+        if request.operation != Operation::SendMessages {
+            return BacklogPace::Now;
+        }
+        let namespace = IggyNamespace::from_raw(request.group);
+        let backlog = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .filter(|partition| {
+                partition.consensus().is_primary()
+                    && partition.keeps_long_term_log()
+                    && !partition.places_batches()
+            })
+            .and_then(IggyPartition::long_term_backlog)
+            .unwrap_or(0);
+        let limit = self.rewrite_pacing.borrow().backlog_limit();
+        if backlog_refuses(backlog, limit) {
+            return BacklogPace::Refused;
+        }
+        backlog_delay(backlog, limit).map_or(BacklogPace::Now, |delay| {
+            self.metrics.record_long_term_delayed_send();
+            BacklogPace::Until(self.bus.monotonic_micros().saturating_add(micros(delay)))
+        })
+    }
+
+    /// Keep `request` here, not before `due_at`. One past the partition's
+    /// share of the shard's pending bytes, or past the shard's cap with the
+    /// sends that wait for the store, is answered as not accepted, unless
+    /// nothing that counts against that bound waits.
+    fn hold_send_until(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+        due_at: Option<u64>,
+    ) {
+        let namespace = IggyNamespace::from_raw(request.header().group);
+        let bytes = u64::from(request.header().size);
+        let routes = &self.fresh_writes.routes;
+        let (share, cap) = self.fresh_pending_bytes_max();
+        let pending = self.fresh_pending_bytes_total();
+        let mut held = routes.held.borrow_mut();
+        let sends = held.entry(namespace).or_default();
+        let over_share = !sends.sends.is_empty() && sends.bytes.saturating_add(bytes) > share;
+        let over_cap = pending > 0 && pending.saturating_add(bytes) > cap;
+        if over_share || over_cap {
+            if sends.sends.is_empty() {
+                held.remove(&namespace);
+            }
+            drop(held);
+            if over_share {
+                self.metrics.record_fresh_send_over_partition_share();
+            } else {
+                self.metrics.record_fresh_send_over_shard_cap();
+            }
+            Self::answer_partition_submit_deny(
+                request.header(),
+                Some(reply),
+                &IggyError::TransientNotAccepted,
+            );
+            return;
+        }
+        sends.bytes = sends.bytes.saturating_add(bytes);
+        sends.sends.push_back(HeldSend {
+            request,
+            reply,
+            due_at,
+        });
+        routes
+            .held_bytes
+            .set(routes.held_bytes.get().saturating_add(bytes));
+    }
+
+    /// Answer every send of `namespace` that waits here as not accepted: an
+    /// earlier send of the partition was, and its producer sends it again.
+    pub(crate) fn deny_held_sends(&self, namespace: IggyNamespace) {
+        let routes = &self.fresh_writes.routes;
+        let Some(denied) = routes.held.borrow_mut().remove(&namespace) else {
+            return;
+        };
+        routes
+            .held_bytes
+            .set(routes.held_bytes.get().saturating_sub(denied.bytes));
+        for HeldSend { request, reply, .. } in denied.sends {
+            self.metrics.record_fresh_send_denied();
+            Self::answer_partition_submit_deny(
+                request.header(),
+                Some(reply),
+                &IggyError::TransientNotAccepted,
+            );
         }
     }
 }

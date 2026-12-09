@@ -571,8 +571,9 @@ impl FreshWrites {
 
     /// When the pump must look at the uploads again without an event: the
     /// open window comes due, an object is tried again, an attempt runs out
-    /// of time, a delayed send is due, or proof rows waited long enough. On
-    /// the bus's monotonic clock.
+    /// of time, a delayed send is due, proof rows waited long enough, or a
+    /// send that waits for its partition's backlog may leave. On the bus's
+    /// monotonic clock.
     fn next_deadline(&self) -> Option<u64> {
         let window_due = self
             .window
@@ -599,6 +600,7 @@ impl FreshWrites {
             .chain(window_due)
             .chain(delayed)
             .chain(self.confirmation_due())
+            .chain(self.routes.next_due())
             .min()
     }
 }
@@ -706,9 +708,23 @@ where
     }
 
     /// The share of the shard's pending bytes that the waiting sends of one
-    /// partition hold.
-    pub(crate) const fn fresh_partition_pending_bytes_max(&self) -> u64 {
-        self.fresh_writes.partition_pending_bytes_max.get()
+    /// partition hold, and the cap of the shard's.
+    pub(crate) const fn fresh_pending_bytes_max(&self) -> (u64, u64) {
+        let fresh = &self.fresh_writes;
+        (
+            fresh.partition_pending_bytes_max.get(),
+            fresh.pending_bytes_max.get(),
+        )
+    }
+
+    /// Bytes of every send that waits on this shard for the store or for
+    /// its partition, held after a switch or for a backlog included.
+    pub(crate) const fn fresh_pending_bytes_total(&self) -> u64 {
+        let fresh = &self.fresh_writes;
+        fresh
+            .pending_bytes
+            .get()
+            .saturating_add(fresh.routes.held_bytes())
     }
 
     /// A send of `namespace` went to its partition with its messages, so
@@ -1273,7 +1289,7 @@ where
             self.metrics.record_fresh_send_over_partition_share();
             return true;
         }
-        let pending = fresh.pending_bytes.get();
+        let pending = self.fresh_pending_bytes_total();
         if pending > 0 && pending.saturating_add(size) > fresh.pending_bytes_max.get() {
             self.metrics.record_fresh_send_over_shard_cap();
             return true;
@@ -1792,6 +1808,9 @@ where
             .set(fresh.staged_sends.get().saturating_sub(1));
     }
 
+    /// Answer `send` as not accepted, and with it every send of its
+    /// partition that waits behind it for a switch of the mode or for the
+    /// backlog.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
         self.fresh_writes.forget_claim(namespace);
@@ -1807,6 +1826,7 @@ where
             Some(send.reply),
             &IggyError::TransientNotAccepted,
         );
+        self.deny_held_sends(namespace);
     }
 
     /// Bytes of the messages of the waiting sends of `namespace`, and of
@@ -1848,6 +1868,6 @@ fn settle_awaited(awaited: &RefCell<BTreeMap<u128, usize>>, object: u128) -> boo
     true
 }
 
-fn micros(duration: Duration) -> u64 {
+pub fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }

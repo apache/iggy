@@ -814,7 +814,7 @@ where
                 match self.route_send(request.header()) {
                     SendRoute::Place => self.offer_routed_fresh_send(request, reply),
                     SendRoute::Hold => self.hold_send(request, reply),
-                    SendRoute::Direct => self.submit_direct_send(request, reply).await,
+                    SendRoute::Direct => self.submit_paced_direct_send(request, reply).await,
                 }
             }
             ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
