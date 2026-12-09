@@ -174,18 +174,19 @@ fn refused(client_id: u128, error: &IpcAcceptError) -> ConnectStatus {
 }
 
 impl From<&IpcAcceptError> for ConnectStatus {
-    /// A full shard and a pool that does not fit pass with time, so the
-    /// client can try again. Every other failure needs an operator.
+    /// A full shard and a pool that does not fit pass with time. A stopped
+    /// wake pump stays for this shard, but another shard can take a later
+    /// request. So the client can try again after these. Every other
+    /// failure needs an operator.
     fn from(error: &IpcAcceptError) -> Self {
         match error {
-            IpcAcceptError::Full => Self::Busy,
+            IpcAcceptError::Full | IpcAcceptError::PumpStopped => Self::Busy,
             IpcAcceptError::Setup(LinkSetupError::Reserve(reserve)) if reserve.is_transient() => {
                 Self::Busy
             }
-            IpcAcceptError::PumpStopped
-            | IpcAcceptError::Setup(_)
-            | IpcAcceptError::Worker(_)
-            | IpcAcceptError::Closed => Self::Failed,
+            IpcAcceptError::Setup(_) | IpcAcceptError::Worker(_) | IpcAcceptError::Closed => {
+                Self::Failed
+            }
         }
     }
 }
@@ -197,14 +198,14 @@ mod tests {
     use std::io;
 
     #[test]
-    fn only_a_full_shard_and_a_lack_of_space_answer_busy() {
+    fn only_a_full_shard_a_stopped_pump_and_a_lack_of_space_answer_busy() {
         let reserve = |error| IpcAcceptError::Setup(LinkSetupError::Reserve(error));
         let busy = [
             IpcAcceptError::Full,
+            IpcAcceptError::PumpStopped,
             reserve(ReserveError::NoSpace { free: 0, needed: 1 }),
         ];
         let failed = [
-            IpcAcceptError::PumpStopped,
             reserve(ReserveError::SegmentNotFound(1)),
             IpcAcceptError::Setup(LinkSetupError::ServerLeft),
             IpcAcceptError::Worker(io::Error::from(io::ErrorKind::WouldBlock)),
