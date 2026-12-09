@@ -537,7 +537,8 @@ async fn given_a_send_held_behind_unpublished_whole_batches_when_the_shard_is_at
 
 /// Two sends wait behind unpublished whole batches. The first is asked
 /// again every step and stays ahead of the second, so it cannot be
-/// overtaken once the batches are published.
+/// overtaken once the batches are published. Each counts once as a delayed
+/// send, however often it is asked.
 #[compio::test]
 async fn given_sends_held_behind_unpublished_whole_batches_when_the_first_is_asked_again_should_keep_it_ahead()
  {
@@ -559,20 +560,97 @@ async fn given_sends_held_behind_unpublished_whole_batches_when_the_first_is_ask
         .await;
         let order = owner.delayed_fresh_send_sizes(namespace());
         assert!(order[0] < order[1], "{order:?}");
-        let asked = owner.metrics().long_term_backlog_value().1;
+        assert_eq!(owner.metrics().long_term_backlog_value().1, 2);
 
         let watch_until = std::time::Instant::now() + Duration::from_millis(400);
         while std::time::Instant::now() < watch_until {
             assert_eq!(owner.delayed_fresh_send_sizes(namespace()), order);
             compio::time::sleep(TASK_POLL_INTERVAL).await;
         }
-        assert!(
-            owner.metrics().long_term_backlog_value().1 >= asked + 4,
-            "both were asked again"
-        );
+        assert_eq!(owner.metrics().long_term_backlog_value().1, 2);
         assert_eq!(committed_end(&owner), 1);
     })
     .await;
+}
+
+/// Two sends wait behind unpublished whole batches, and the first waits out
+/// its bound. The second is refused in the same step, so it cannot commit
+/// ahead of the first once its producer sends that again.
+#[compio::test]
+async fn given_sends_held_behind_unpublished_whole_batches_when_the_first_times_out_should_refuse_the_second_with_it()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(unpublished_owner(directory.path())).await;
+    owner.set_whole_tail_hold_max(Duration::from_millis(400));
+
+    let (first, second) = pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let first = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+        compio::time::sleep(Duration::from_millis(200)).await;
+        let second = submit_send(&owner, 3, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 2
+        })
+        .await;
+
+        until(&owner, |_| !first.is_empty()).await;
+        assert!(!second.is_empty(), "refused in the same step");
+        assert_eq!(
+            owner.delayed_fresh_send_sizes(namespace()),
+            Vec::<u32>::new()
+        );
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(committed_end(&owner), 1);
+        (first, second)
+    })
+    .await;
+
+    assert!(not_accepted(&first));
+    assert!(not_accepted(&second));
+}
+
+/// A send waits behind unpublished whole batches, and the topic switches
+/// back to `geo_tiered`. The rewrite no longer hurries to publish them, so
+/// the send is refused at once instead of after its bound, and a later
+/// send goes to the partition with its messages.
+#[compio::test]
+async fn given_a_send_held_behind_unpublished_whole_batches_when_the_partition_stops_placing_should_refuse_it_at_once()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(unpublished_owner(directory.path())).await;
+
+    let (held, later, waited) = pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let held = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+
+        let switched = std::time::Instant::now();
+        switch(&owner, false);
+        until(&owner, |_| !held.is_empty()).await;
+        let waited = switched.elapsed();
+        assert_eq!(
+            owner.delayed_fresh_send_sizes(namespace()),
+            Vec::<u32>::new()
+        );
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+
+        let later = submit_send(&owner, 3, 100);
+        until(&owner, |owner| committed_end(owner) == 2).await;
+        (held, later, waited)
+    })
+    .await;
+
+    assert!(not_accepted(&held));
+    assert_eq!(status(&later), 0);
+    assert!(!placed_at(&owner, 1));
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
 }
 
 /// A send waits for its upload, and a later send of its partition is held

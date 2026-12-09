@@ -304,7 +304,12 @@ where
                     break;
                 };
                 if route == SendRoute::Place {
-                    self.offer_routed_fresh_send(request, reply);
+                    // The sends behind a refused one would commit ahead of
+                    // its resend.
+                    if self.offer_routed_fresh_send(request, reply) {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
                 } else {
                     self.submit_direct_send(request, reply).await;
                 }
