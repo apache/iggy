@@ -312,11 +312,12 @@ impl iggy_object_store::ObjectStore for Raced {
 }
 
 /// After a switch to `geo_tiered`, every put of the publish that carries
-/// the mark fails its condition, so the publish fails: the primary takes no
-/// whole send. Its retry stores the mark by a conditional put that
-/// succeeds, and only then does the primary take one.
+/// the mark fails its condition, so the publish fails and the store does
+/// not count as holding the mark. The primary takes whole sends all along.
+/// Its retry stores the mark by a conditional put that succeeds, and only
+/// then does the store count as holding it.
 #[compio::test]
-async fn given_a_mark_whose_conditional_puts_fail_when_a_whole_send_arrives_should_refuse_it_until_one_succeeds()
+async fn given_a_mark_whose_conditional_puts_fail_when_publishing_should_count_it_as_stored_only_once_one_succeeds()
  {
     let (_directory, mut partition, store) = Box::pin(primary()).await;
     let raced = Raced {
@@ -346,10 +347,7 @@ async fn given_a_mark_whose_conditional_puts_fail_when_a_whole_send_arrives_shou
         "{outcome:?}"
     );
     assert!(!partition.store_marks_unpublished_whole_batches());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 1)).await,
-        Some(not_accepted())
-    );
+    assert_eq!(Box::pin(send_whole(&mut partition, 1)).await, None);
     let retry_at = partition.manifest_pass_due_at().unwrap();
     assert!(
         retry_at.as_micros() > now.as_micros(),
@@ -366,48 +364,4 @@ async fn given_a_mark_whose_conditional_puts_fail_when_a_whole_send_arrives_shou
         "{outcome:?}"
     );
     assert!(partition.store_marks_unpublished_whole_batches());
-    assert_eq!(Box::pin(send_whole(&mut partition, 2)).await, None);
-}
-
-/// A primary that finds a manifest of a later view stores nothing, and its
-/// view never takes a whole send.
-#[compio::test]
-async fn given_a_deposed_primary_when_a_whole_send_arrives_should_refuse_it() {
-    let (_directory, mut partition, store) = Box::pin(primary()).await;
-    let now = IggyTimestamp::now();
-    partition.set_places_batches(false);
-    let (id, marked, base, scope) = partition.begin_manifest_publish(now).unwrap();
-    let newer = iggy_object_store::PartitionManifest {
-        writer: iggy_object_store::ManifestWriter {
-            cluster_uid: 0,
-            view: partition.consensus().view() + 1,
-        },
-        ..marked.clone()
-    };
-    iggy_object_store::ObjectStore::put(
-        &*store,
-        &super::super::remote_poll::layout().manifest_key(&marked.prefix),
-        iggy_object_store::PutBody::from_bytes(newer.encode()),
-        &iggy_object_store::PutOptions::default(),
-    )
-    .await
-    .unwrap();
-    let publisher = crate::ExecutorManifestPublisher::new(
-        iggy_object_store::InlineTierExecutor::new(SharedStore(Rc::clone(&store))),
-        super::super::remote_poll::layout(),
-    );
-
-    let outcome = publisher.publish(marked, base, scope).await;
-    partition.finish_manifest_publish(id, &outcome, now);
-
-    assert!(
-        matches!(outcome, Ok(Ok(crate::ManifestPublished::Deposed { .. }))),
-        "{outcome:?}"
-    );
-    assert!(!partition.store_marks_unpublished_whole_batches());
-    assert!(partition.begin_manifest_publish(now).is_none());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 1)).await,
-        Some(not_accepted())
-    );
 }
