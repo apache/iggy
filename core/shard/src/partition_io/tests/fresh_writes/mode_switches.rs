@@ -623,7 +623,10 @@ async fn given_a_send_held_for_the_backlog_behind_an_upload_when_the_upload_fail
 
         uploader.settle(3, false);
         until(&owner, |_| !failed.is_empty() && !held.is_empty()).await;
-        assert!(owner.delayed_fresh_send_sizes(namespace()).is_empty());
+        assert_eq!(
+            owner.delayed_fresh_send_sizes(namespace()),
+            Vec::<u32>::new()
+        );
         assert_eq!(owner.fresh_pending_bytes_total(), 0);
         assert_eq!(committed_end(&owner), 1);
         [failed, held]
