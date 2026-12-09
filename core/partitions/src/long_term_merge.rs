@@ -915,7 +915,7 @@ where
     /// long-term segments: the settled primary of a partition that places
     /// its batches.
     fn merges_long_term_segments(&self) -> bool {
-        self.places_batches() && self.state_machines_current()
+        self.keeps_long_term_log() && self.state_machines_current()
     }
 
     fn long_term_log_near_limit(&self) -> bool {

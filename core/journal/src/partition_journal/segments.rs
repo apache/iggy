@@ -20,7 +20,7 @@ use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -52,6 +52,18 @@ pub(super) const SEGMENTS_BY_SIZE_AND_AGE: u8 = 2;
 /// placement as messages.
 pub(super) const PLACED_SEGMENTS_BY_SIZE: u8 = 3;
 pub(super) const PLACED_SEGMENTS_BY_SIZE_AND_AGE: u8 = 4;
+/// The two layouts whose segments each hold one shape, whole or placed, with
+/// the shape of the tail's and the checkpoint's segment in
+/// [`SEGMENT_SHAPE_BYTES`]. A build that knows only one shape per partition
+/// refuses both values, so it cannot open such a WAL and take a segment of
+/// the other shape for its own.
+pub(super) const EITHER_SEGMENTS_BY_SIZE: u8 = 5;
+pub(super) const EITHER_SEGMENTS_BY_SIZE_AND_AGE: u8 = 6;
+/// The shapes of the tail's and the checkpoint's segment, which only a layout
+/// of [`SegmentBodies::Either`] keeps.
+pub(super) const SEGMENT_SHAPE_BYTES: usize = 1;
+const TAIL_PLACED: u8 = 1;
+const CHECKPOINT_PLACED: u8 = 2;
 
 const SEGMENT_RECOVERY_EXTENSION: &str = "log.tmp";
 
@@ -66,19 +78,37 @@ pub struct SegmentPosition {
     pub first_timestamp: u64,
 }
 
+/// What the batches in a partition's segments are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentBodies {
+    /// Every segment holds whole batches.
+    Whole,
+    /// Every segment holds placed batches: a batch header and a placement,
+    /// with the messages in the object store.
+    Placed,
+    /// Each segment holds one of the two, and a batch of the other shape
+    /// than the tail's starts the next segment. The shape is in the
+    /// replicated batch, so every replica rolls at the same batch.
+    Either,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SegmentCursor {
     pub generation: u64,
     pub position: SegmentPosition,
+    /// Whether the segment holds placed batches. Meaningless while
+    /// `position.length` is zero: the first batch decides.
+    pub placed: bool,
 }
 
 /// Recovery materialization ends at `checkpoint`; live polls use the partition's
 /// committed segment size, which can advance beyond it within the durable tail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SegmentState {
-    /// Whether the segments hold placed batches. Fixed when segment storage
-    /// is enabled: a segment never mixes placed batches with whole ones.
-    pub placed: bool,
+    /// What the segments hold. Fixed when segment storage is enabled, except
+    /// that a layout of one shape may widen to [`SegmentBodies::Either`]. A
+    /// segment never mixes placed batches with whole ones.
+    pub bodies: SegmentBodies,
     pub max_size: u64,
     /// Microseconds a batch's base timestamp may run past the active segment's
     /// first one before that batch starts the next segment.
@@ -122,7 +152,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_size: u64,
         max_age: Option<u64>,
     ) -> io::Result<()> {
-        self.enable_segment_storage_of(initial, max_size, max_age, false)
+        self.enable_segment_storage_of(initial, max_size, max_age, SegmentBodies::Whole)
             .await
     }
 
@@ -139,36 +169,43 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_size: u64,
         max_age: Option<u64>,
     ) -> io::Result<()> {
-        self.enable_segment_storage_of(initial, max_size, max_age, true)
+        self.enable_segment_storage_of(initial, max_size, max_age, SegmentBodies::Placed)
             .await
     }
 
     /// Whether the segments hold placed batches, `None` without segment
-    /// storage.
+    /// storage. False for a layout of [`SegmentBodies::Either`].
     #[must_use]
     pub fn segments_placed(&self) -> Option<bool> {
-        self.state.segment_storage.map(|segments| segments.placed)
+        self.segment_bodies()
+            .map(|bodies| bodies == SegmentBodies::Placed)
     }
 
-    /// [`Self::enable_segment_storage`] or
-    /// [`Self::enable_placed_segment_storage`], by what `placed` says the
-    /// segments hold.
+    /// What the segments hold, `None` without segment storage.
+    #[must_use]
+    pub fn segment_bodies(&self) -> Option<SegmentBodies> {
+        self.state.segment_storage.map(|segments| segments.bodies)
+    }
+
+    /// [`Self::enable_segment_storage`] for segments that each hold one
+    /// shape, by what `bodies` says. With [`SegmentBodies::Either`] the shape
+    /// of a non-empty initial segment is read from its first batch.
+    ///
+    /// A layout of one shape that is already enabled widens to
+    /// [`SegmentBodies::Either`], since each of its segments holds one shape.
     ///
     /// # Errors
-    /// As [`Self::enable_segment_storage`], and for a layout that already
-    /// holds the other kind of batch.
+    /// As [`Self::enable_segment_storage`], and for a layout that holds
+    /// another kind of batch than `bodies` allows.
     pub async fn enable_segment_storage_of(
         &mut self,
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
-        placed: bool,
+        bodies: SegmentBodies,
     ) -> io::Result<()> {
         self.ensure_healthy()?;
         if let Some(segments) = self.state.segment_storage {
-            if segments.placed != placed {
-                return Err(invalid("segment bodies differ from the durable WAL layout"));
-            }
             if segments.max_size != max_size {
                 return Err(invalid("segment size differs from the durable WAL layout"));
             }
@@ -177,7 +214,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     "segment age bound differs from the durable WAL layout",
                 ));
             }
-            return Ok(());
+            if segments.bodies == bodies {
+                return Ok(());
+            }
+            if bodies != SegmentBodies::Either {
+                return Err(invalid("segment bodies differ from the durable WAL layout"));
+            }
+            return self.widen_segment_bodies().await;
         }
         if !valid_segment_size(max_size) || !valid_segment_age(max_age) || !initial.valid() {
             return Err(invalid("invalid initial segment boundary"));
@@ -191,12 +234,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .max()
             .map_or(Some(0), |generation| generation.checked_add(1))
             .ok_or_else(|| invalid("segment generation exhausted"))?;
+        let placed = match bodies {
+            SegmentBodies::Whole => false,
+            SegmentBodies::Placed => true,
+            SegmentBodies::Either => {
+                initial.length > 0 && self.public_segment_placed(initial.start_offset).await?
+            }
+        };
         let cursor = SegmentCursor {
             generation,
             position: initial,
+            placed,
         };
         let segments = SegmentState {
-            placed,
+            bodies,
             max_size,
             max_age,
             next_generation: generation
@@ -240,6 +291,45 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
+    /// Widen a layout of one shape to [`SegmentBodies::Either`]. Its cursors
+    /// keep the shape every segment of it holds.
+    async fn widen_segment_bodies(&mut self) -> io::Result<()> {
+        let Some(segments) = self.state.segment_storage else {
+            return Err(invalid("segment storage is not enabled"));
+        };
+        let state = JournalState {
+            segment_storage: Some(SegmentState {
+                bodies: SegmentBodies::Either,
+                ..segments
+            }),
+            ..self.state
+        };
+        self.poisoned = true;
+        // The frontier names the records, so they go to disk first.
+        self.sync_segment_files().await?;
+        self.file.sync().await?;
+        self.publish(state).await?;
+        self.state = state;
+        self.durable_head = state.head;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Whether the first batch of the segment named `start_offset` is
+    /// placed. The flag sits in the batch header, which both shapes open
+    /// with.
+    async fn public_segment_placed(&self, start_offset: u64) -> io::Result<bool> {
+        let path = self
+            .segment_directory()?
+            .join(format!("{start_offset:020}.log"));
+        let file = self.storage.open(&path, OpenMode::Read).await?;
+        let header = file.read(0, BATCH_HEADER_SIZE).await?;
+        if header.len() != BATCH_HEADER_SIZE {
+            return Err(invalid("segment is shorter than its first batch header"));
+        }
+        Ok(placement::is_placed(&header))
+    }
+
     pub const fn segment_checkpoint(&self) -> Option<SegmentPosition> {
         match self.state.segment_storage {
             Some(segments) => Some(segments.checkpoint.position),
@@ -269,12 +359,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if next_offset == segments.tail.position.next_offset {
             return Ok(());
         }
-        segments.reset_position(SegmentPosition {
-            start_offset: next_offset,
-            length: 0,
-            next_offset,
-            first_timestamp: 0,
-        })?;
+        segments.reset_position(
+            SegmentPosition {
+                start_offset: next_offset,
+                length: 0,
+                next_offset,
+                first_timestamp: 0,
+            },
+            segments.tail.placed,
+        )?;
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
@@ -328,17 +421,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
-        placed: bool,
+        bodies: SegmentBodies,
     ) -> io::Result<()> {
         self.ensure_healthy()?;
         if !initial.valid() || !valid_segment_size(max_size) || !valid_segment_age(max_age) {
             return Err(invalid("invalid installed segment boundary"));
         }
-        // What a partition's segments hold never changes, an install included.
+        // What a partition's segments hold changes only by widening to either
+        // shape, an install included.
         if self
             .state
             .segment_storage
-            .is_some_and(|segments| segments.placed != placed)
+            .is_some_and(|segments| segments.bodies != bodies && bodies != SegmentBodies::Either)
         {
             return Err(invalid("segment bodies differ from the durable WAL layout"));
         }
@@ -353,12 +447,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .state
             .segment_storage
             .map_or(0, |segments| segments.next_generation);
+        let placed = match bodies {
+            SegmentBodies::Whole => false,
+            SegmentBodies::Placed => true,
+            SegmentBodies::Either => {
+                initial.length > 0 && self.public_segment_placed(initial.start_offset).await?
+            }
+        };
         let cursor = SegmentCursor {
             generation,
             position: initial,
+            placed,
         };
         let mut segments = SegmentState {
-            placed,
+            bodies,
             max_size,
             max_age,
             next_generation: generation
@@ -438,12 +540,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 {
                     Some(reference)
                 } else {
-                    let retained = segments.allocate(SegmentPosition {
-                        start_offset: batch.base_offset,
-                        length: body_length,
-                        next_offset: batch_next_offset(prepare.as_slice())?,
-                        first_timestamp: 0,
-                    })?;
+                    let retained = segments.allocate(
+                        SegmentPosition {
+                            start_offset: batch.base_offset,
+                            length: body_length,
+                            next_offset: batch_next_offset(prepare.as_slice())?,
+                            first_timestamp: 0,
+                        },
+                        is_placed(prepare.as_slice()),
+                    )?;
                     let reference = SegmentReference {
                         generation: retained.generation,
                         start_offset: batch.base_offset,
@@ -751,6 +856,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                             next_offset,
                             first_timestamp: entry.segment_first_timestamp,
                         },
+                        placed: entry.placed,
                     });
                 }
                 if entry.reference.is_none()
@@ -773,6 +879,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                                 next_offset,
                                 first_timestamp: 0,
                             },
+                            placed: segments.bodies == SegmentBodies::Placed,
                         });
                     }
                     if segments.tail.position.start_offset == next_offset {
@@ -784,6 +891,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                                 next_offset,
                                 first_timestamp: 0,
                             },
+                            placed: segments.bodies == SegmentBodies::Placed,
                         });
                     }
                 }
@@ -1063,11 +1171,13 @@ impl SegmentCursor {
 impl SegmentState {
     /// The value of [`SEGMENT_STATE_FLAG`] that names this layout.
     pub(super) const fn flag(&self) -> u8 {
-        match (self.placed, self.max_age.is_some()) {
-            (false, false) => SEGMENTS_BY_SIZE,
-            (false, true) => SEGMENTS_BY_SIZE_AND_AGE,
-            (true, false) => PLACED_SEGMENTS_BY_SIZE,
-            (true, true) => PLACED_SEGMENTS_BY_SIZE_AND_AGE,
+        match (self.bodies, self.max_age.is_some()) {
+            (SegmentBodies::Whole, false) => SEGMENTS_BY_SIZE,
+            (SegmentBodies::Whole, true) => SEGMENTS_BY_SIZE_AND_AGE,
+            (SegmentBodies::Placed, false) => PLACED_SEGMENTS_BY_SIZE,
+            (SegmentBodies::Placed, true) => PLACED_SEGMENTS_BY_SIZE_AND_AGE,
+            (SegmentBodies::Either, false) => EITHER_SEGMENTS_BY_SIZE,
+            (SegmentBodies::Either, true) => EITHER_SEGMENTS_BY_SIZE_AND_AGE,
         }
     }
 
@@ -1082,18 +1192,20 @@ impl SegmentState {
     }
 
     /// Whether `batch` starts a new segment instead of extending the tail. A
-    /// full tail rolls, and so does one whose first batch is stamped `max_age`
-    /// or more before this one. The stamps come from the primary and every
+    /// full tail rolls, so does one of the other shape than `placed`, and so
+    /// does one whose first batch is stamped `max_age` or more before this
+    /// one. The stamps come from the primary and every
     /// replica stores them unchanged, so every replica rolls at the same batch.
     /// A stamp below the first one, which a restarted primary with a clock
     /// behind its last stamp can assign, counts as no age at all.
-    fn rolls_before(&self, batch: &BatchHeader) -> bool {
+    fn rolls_before(&self, batch: &BatchHeader, placed: bool) -> bool {
         let tail = self.tail.position;
         tail.length >= self.max_size
             || (tail.length > 0
-                && self.max_age.is_some_and(|max_age| {
-                    batch.base_timestamp.saturating_sub(tail.first_timestamp) >= max_age
-                }))
+                && (placed != self.tail.placed
+                    || self.max_age.is_some_and(|max_age| {
+                        batch.base_timestamp.saturating_sub(tail.first_timestamp) >= max_age
+                    })))
     }
 
     /// The first batch timestamp of the segment a recovered body lives in: its
@@ -1161,7 +1273,8 @@ impl SegmentState {
             return Ok((None, None));
         }
         let batch = decode_batch(prepare)?;
-        if is_placed(prepare) != self.placed {
+        let placed = is_placed(prepare);
+        if !self.holds(placed) {
             return Err(invalid(
                 "message prepare does not match what the segments hold",
             ));
@@ -1176,16 +1289,22 @@ impl SegmentState {
                 "message offsets do not extend the physical segment tail",
             ));
         }
-        if after_gap || self.rolls_before(&batch) {
-            self.tail = self.allocate(SegmentPosition {
-                start_offset: batch.base_offset,
-                length: 0,
-                next_offset: batch.base_offset,
-                first_timestamp: 0,
-            })?;
+        if after_gap || self.rolls_before(&batch, placed) {
+            self.tail = self.allocate(
+                SegmentPosition {
+                    start_offset: batch.base_offset,
+                    length: 0,
+                    next_offset: batch.base_offset,
+                    first_timestamp: 0,
+                },
+                placed,
+            )?;
         }
-        if self.tail.position.length == 0 && self.max_age.is_some() {
-            self.tail.position.first_timestamp = batch.base_timestamp;
+        if self.tail.position.length == 0 {
+            self.tail.placed = placed;
+            if self.max_age.is_some() {
+                self.tail.position.first_timestamp = batch.base_timestamp;
+            }
         }
         let reference = SegmentReference {
             generation: self.tail.generation,
@@ -1219,12 +1338,15 @@ impl SegmentState {
             return Err(invalid("segment roll does not extend the physical tail"));
         }
         if self.tail.position.length > 0 {
-            self.tail = self.allocate(SegmentPosition {
-                start_offset: next_offset,
-                length: 0,
-                next_offset,
-                first_timestamp: 0,
-            })?;
+            self.tail = self.allocate(
+                SegmentPosition {
+                    start_offset: next_offset,
+                    length: 0,
+                    next_offset,
+                    first_timestamp: 0,
+                },
+                self.tail.placed,
+            )?;
         }
         Ok(())
     }
@@ -1235,12 +1357,14 @@ impl SegmentState {
     ///
     /// `after_gap` is whether the prepare's batch is marked to continue the
     /// log above a gap. Only such a batch may open a segment above the tail.
+    /// `placed` is the shape of the prepare's batch, and so of its segment.
     pub(super) fn replay_reference(
         &mut self,
         reference: SegmentReference,
         next_offset: u64,
         first_timestamp: u64,
         after_gap: bool,
+        placed: bool,
     ) -> io::Result<()> {
         let expected_position = reference.position;
         if reference.start_offset == self.tail.position.start_offset {
@@ -1263,6 +1387,7 @@ impl SegmentState {
                     next_offset: reference.start_offset,
                     first_timestamp,
                 },
+                placed,
             };
         }
         self.tail.generation = reference.generation;
@@ -1273,20 +1398,35 @@ impl SegmentState {
         self.tail.position.next_offset = next_offset;
         if self.tail.position.length == reference.length {
             self.tail.position.first_timestamp = first_timestamp;
+            self.tail.placed = placed;
         }
         Ok(())
     }
 
-    pub(super) fn reset_position(&mut self, position: SegmentPosition) -> io::Result<()> {
+    pub(super) fn reset_position(
+        &mut self,
+        position: SegmentPosition,
+        placed: bool,
+    ) -> io::Result<()> {
         if !position.valid() {
             return Err(invalid("invalid replacement segment boundary"));
         }
-        self.tail = self.allocate(position)?;
+        self.tail = self.allocate(position, placed)?;
         self.checkpoint = self.tail;
         Ok(())
     }
 
-    fn allocate(&mut self, position: SegmentPosition) -> io::Result<SegmentCursor> {
+    /// Whether a segment of this layout may hold a batch of the shape
+    /// `placed`.
+    const fn holds(&self, placed: bool) -> bool {
+        match self.bodies {
+            SegmentBodies::Whole => !placed,
+            SegmentBodies::Placed => placed,
+            SegmentBodies::Either => true,
+        }
+    }
+
+    fn allocate(&mut self, position: SegmentPosition, placed: bool) -> io::Result<SegmentCursor> {
         let generation = self.next_generation;
         self.next_generation = generation
             .checked_add(1)
@@ -1294,7 +1434,21 @@ impl SegmentState {
         Ok(SegmentCursor {
             generation,
             position,
+            placed,
         })
+    }
+
+    /// Encode the shapes of the tail's and the checkpoint's segment, which
+    /// only a layout of [`SegmentBodies::Either`] keeps.
+    pub(super) const fn encode_shapes(self, bytes: &mut [u8]) {
+        let mut shapes = 0;
+        if self.tail.placed {
+            shapes |= TAIL_PLACED;
+        }
+        if self.checkpoint.placed {
+            shapes |= CHECKPOINT_PLACED;
+        }
+        bytes[0] = shapes;
     }
 
     pub(super) fn encode(self, bytes: &mut [u8]) {
@@ -1338,8 +1492,15 @@ impl SegmentState {
     }
 
     /// Decode a layout, with `age` holding the age roll's state when the
-    /// layout rolls by age, and `placed` saying what its segments hold.
-    pub(super) fn decode(bytes: &[u8], age: Option<&[u8]>, placed: bool) -> io::Result<Self> {
+    /// layout rolls by age, `bodies` saying what its segments hold, and
+    /// `shapes` the shapes of its cursors, read only for
+    /// [`SegmentBodies::Either`].
+    pub(super) fn decode(
+        bytes: &[u8],
+        age: Option<&[u8]>,
+        bodies: SegmentBodies,
+        shapes: &[u8],
+    ) -> io::Result<Self> {
         let mut values = [0; SEGMENT_STATE_BYTES / size_of::<u64>()];
         for (value, field) in values
             .iter_mut()
@@ -1370,8 +1531,22 @@ impl SegmentState {
             let [max_age, tail_first, checkpoint_first] = values;
             (Some(max_age), tail_first, checkpoint_first)
         });
+        let (tail_placed, checkpoint_placed) = match bodies {
+            SegmentBodies::Whole => (false, false),
+            SegmentBodies::Placed => (true, true),
+            SegmentBodies::Either => {
+                let shapes = shapes
+                    .first()
+                    .copied()
+                    .ok_or_else(|| invalid("missing segment shapes"))?;
+                if shapes & !(TAIL_PLACED | CHECKPOINT_PLACED) != 0 {
+                    return Err(invalid("invalid segment shapes"));
+                }
+                (shapes & TAIL_PLACED != 0, shapes & CHECKPOINT_PLACED != 0)
+            }
+        };
         let state = Self {
-            placed,
+            bodies,
             max_size,
             max_age,
             next_generation,
@@ -1383,6 +1558,7 @@ impl SegmentState {
                     next_offset: tail_next,
                     first_timestamp: tail_first,
                 },
+                placed: tail_placed,
             },
             checkpoint: SegmentCursor {
                 generation: checkpoint_generation,
@@ -1392,6 +1568,7 @@ impl SegmentState {
                     next_offset: checkpoint_next,
                     first_timestamp: checkpoint_first,
                 },
+                placed: checkpoint_placed,
             },
         };
         if !state.valid() {

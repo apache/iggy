@@ -175,21 +175,26 @@ where
     }
 
     /// Whether a send may go to the object store for this partition now: the
-    /// partition places its batches, and this replica would not refuse the
-    /// request that commits where they sit, which it does while its geo
+    /// partition keeps the long-term log, and this replica would not refuse
+    /// the request that commits where they sit, which it does while its geo
     /// topic's object is unread. The node's upload path asks before it
     /// stores a send's messages, and again before it hands the request over.
+    ///
+    /// It does not ask whether the partition places its next send: a send
+    /// that was uploading when the partition stopped placing still commits
+    /// as placed.
     #[must_use]
     pub fn takes_placed_sends(&self) -> bool {
-        self.places_batches() && !self.refuses_requests() && self.takes_messages_of_its_topic()
+        self.keeps_long_term_log() && !self.refuses_requests() && self.takes_messages_of_its_topic()
     }
 
     /// Whether this replica proves the placed batches its partition
-    /// committed: it places them, and it is a primary in normal status that
-    /// is not on its way out.
+    /// committed: it keeps the long-term log, which may hold placed batches
+    /// in any mode, and it is a primary in normal status that is not on its
+    /// way out.
     #[must_use]
     pub fn proves_placed_batches(&self) -> bool {
-        self.places_batches() && !self.refuses_requests()
+        self.keeps_long_term_log() && !self.refuses_requests()
     }
 
     /// The proof rows of the placed batches this replica committed, `None`
@@ -341,15 +346,16 @@ where
                 .await;
                 return;
             }
-            // A partition takes what its segments hold. One that places its
-            // batches gets them from the node's upload path, and a send that
-            // reached it any other way was stored nowhere. One that follows
-            // another cluster's log holds what the origin's manifests list
-            // and nothing else. One that a link feeds takes the batches of
-            // the link, and no other partition takes those.
+            // A partition takes what its segments may hold. Placed batches
+            // come from the node's upload path only, and only a partition
+            // that keeps the long-term log holds them, in any mode: a send
+            // uploaded before the partition stopped placing still commits.
+            // One that follows another cluster's log holds what the origin's
+            // manifests list and nothing else. One that a link feeds takes
+            // the batches of the link, and no other partition takes those.
             let sends = message.header().operation == Operation::SendMessages;
-            let refusal = if placed != (self.places_batches() && sends)
-                || (placed && !self.is_placed_request(&message))
+            let refusal = if placed
+                && !(sends && self.keeps_long_term_log() && self.is_placed_request(&message))
             {
                 Some("send does not carry what the partition's segments hold")
             } else if self.peer_log.is_some() && sends {

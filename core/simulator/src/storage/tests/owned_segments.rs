@@ -657,7 +657,7 @@ async fn mutate_owned_segments(
                     SegmentPosition::default(),
                     (2 * OWNED_BATCH_BYTES) as u64,
                     None,
-                    false,
+                    journal::partition_journal::SegmentBodies::Whole,
                 )
                 .await
         }

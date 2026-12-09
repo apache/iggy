@@ -248,10 +248,10 @@ fn stage_retired_peer(shard: &ServerShard, namespace: IggyNamespace, now: IggyTi
 }
 
 /// The incarnation of the partition of `namespace` when it is on this shard
-/// and places its batches, which is what its long-term passes are staged
-/// for.
+/// and keeps the long-term log, which is what its long-term passes are
+/// staged for.
 fn placing_incarnation(shard: &ServerShard, namespace: IggyNamespace) -> Option<u64> {
-    if !shard.plane.partitions().places_batches(&namespace) {
+    if !shard.plane.partitions().keeps_long_term_log(&namespace) {
         return None;
     }
     shard

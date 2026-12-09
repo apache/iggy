@@ -244,7 +244,7 @@ where
     /// proof rows it does not hold, and no walk for them is in flight.
     #[must_use]
     pub fn needs_proof_walk(&self) -> bool {
-        if !self.places_batches() || !self.holds_committed_messages() {
+        if !self.keeps_long_term_log() || !self.holds_committed_messages() {
             return false;
         }
         let committed_end = self.offset.load(Ordering::Acquire).saturating_add(1);

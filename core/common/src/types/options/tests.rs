@@ -797,12 +797,14 @@ fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_pla
         PartitionResizePolicy::Mutable
     );
     assert!(!normal.runtime.places_batches);
+    assert!(!normal.runtime.long_term_log);
     let geo = stored(&[
         (OptionKey::TopicType, "geo"),
         (OptionKey::PartitionResizePolicy, "mutable"),
     ]);
     assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::GrowOnly);
     assert!(geo.runtime.places_batches);
+    assert!(geo.runtime.long_term_log);
     assert!(!geo.runtime.tiered_storage);
     let geo_tiered = stored(&[
         (OptionKey::TopicType, "geo"),
@@ -813,6 +815,7 @@ fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_pla
         PartitionResizePolicy::GrowOnly
     );
     assert!(!geo_tiered.runtime.places_batches);
+    assert!(geo_tiered.runtime.long_term_log);
 }
 
 #[test]
@@ -845,6 +848,7 @@ fn given_a_stored_geo_link_topic_when_resolving_should_keep_a_tiered_local_log()
         assert!(runtime.geo_link_origin);
         assert!(!runtime.geo_link_shadow);
         assert!(!runtime.places_batches);
+        assert!(!runtime.long_term_log);
         assert!(!runtime.awaits_topic_object());
     }
 

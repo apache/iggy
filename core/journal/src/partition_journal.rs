@@ -36,7 +36,7 @@ use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode}
 use crate::write_back::WalWriteBack;
 
 mod segments;
-pub use segments::SegmentPosition;
+pub use segments::{SegmentBodies, SegmentPosition};
 use segments::{SegmentFile, SegmentState};
 
 pub const PARTITION_WAL_BLOCK_SIZE: usize = 4096;
@@ -67,6 +67,12 @@ const _: () = assert!(FRONTIER_SEQUENCE_OFFSET + size_of::<u64>() <= PARTITION_W
 /// frontier that does not roll by age.
 const SEGMENT_AGE_OFFSET: usize = FRONTIER_SEQUENCE_OFFSET + size_of::<u64>();
 const _: () = assert!(SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES <= PARTITION_WAL_BLOCK_SIZE);
+/// The shapes of the tail's and the checkpoint's segment, after the age roll's
+/// state, so every layout of one shape stays byte-identical. Zero in every
+/// frontier whose segments do not hold either shape.
+const SEGMENT_SHAPE_OFFSET: usize = SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES;
+const _: () =
+    assert!(SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES <= PARTITION_WAL_BLOCK_SIZE);
 pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
 /// `IGGYWAL3` kept a purge marker in bytes 104..120, which are reserved now,
@@ -217,6 +223,9 @@ struct StoredPrepare {
     /// body may open a segment above the end of the one before it. A record
     /// rewritten with a reference no longer holds the batch that says so.
     after_gap: bool,
+    /// The prepare's batch is placed, and so is every batch of the segment
+    /// its body lives in. Kept for the same reason as `after_gap`.
+    placed: bool,
 }
 
 impl PartitionPrepareJournal {
@@ -1035,6 +1044,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     segment_first_timestamp: state.tail_first_timestamp(reference),
                     retained_bytes: body_bytes,
                     after_gap: segments::starts_after_gap(prepare.as_slice()),
+                    placed: segments::is_placed(prepare.as_slice()),
                 },
                 index,
             ));
@@ -1222,6 +1232,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     (None, 0)
                 };
             let after_gap = segments::starts_after_gap(prepare.as_slice());
+            let placed = segments::is_placed(prepare.as_slice());
             self.recovered_prepares.push(prepare);
             if checkpoint_prepare {
                 if header.op != state.checkpoint || header.checksum != state.checkpoint_checksum {
@@ -1249,6 +1260,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     segment_first_timestamp,
                     retained_bytes: record_length(header.size as usize)? as u64,
                     after_gap,
+                    placed,
                 },
             );
             previous = header.op;
@@ -1409,6 +1421,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             segment_first_timestamp: state.tail_first_timestamp(reference),
             retained_bytes,
             after_gap: segments::starts_after_gap(prepare.as_slice()),
+            placed: segments::is_placed(prepare.as_slice()),
         };
         Ok((prepare, entry, state))
     }
@@ -1783,6 +1796,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         .unwrap_or(0),
                     retained_bytes: record_length(prepare.len())? as u64,
                     after_gap: segments::starts_after_gap(prepare.as_slice()),
+                    placed: segments::is_placed(prepare.as_slice()),
                 },
             );
             state.length = length as u64;
@@ -1832,6 +1846,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                                 next_offset,
                                 entry.segment_first_timestamp,
                                 entry.after_gap,
+                                entry.placed,
                             )?;
                         }
                     } else if segments::decode_batch(payload)?.base_offset
@@ -1889,6 +1904,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     },
                     retained_bytes: entry.retained_bytes,
                     after_gap: entry.after_gap,
+                    placed: entry.placed,
                 },
             );
             state.length += length as u64;
@@ -1999,6 +2015,12 @@ impl JournalState {
                         [SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES],
                 );
             }
+            if segments.bodies == SegmentBodies::Either {
+                segments.encode_shapes(
+                    &mut bytes[SEGMENT_SHAPE_OFFSET
+                        ..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES],
+                );
+            }
         }
         // Repeat the format tag inside the existing checksum range.
         bytes.copy_within(..8, SEALED_STATE_MAGIC_OFFSET);
@@ -2035,22 +2057,33 @@ impl JournalState {
             ..segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES];
         let segment_age =
             &bytes[SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES];
+        let shapes =
+            &bytes[SEGMENT_SHAPE_OFFSET..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES];
+        let decode_segments = |age: Option<&[u8]>, bodies: SegmentBodies| {
+            SegmentState::decode(segment_state, age, bodies, shapes)
+        };
         let state = Self {
             segment_references,
             segment_storage: match bytes[segments::SEGMENT_STATE_FLAG] {
                 segments::SEGMENTS_ABSENT => None,
                 segments::SEGMENTS_BY_SIZE if segment_references => {
-                    Some(SegmentState::decode(segment_state, None, false)?)
+                    Some(decode_segments(None, SegmentBodies::Whole)?)
                 }
-                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
-                    SegmentState::decode(segment_state, Some(segment_age), false)?,
-                ),
+                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
+                    Some(decode_segments(Some(segment_age), SegmentBodies::Whole)?)
+                }
                 segments::PLACED_SEGMENTS_BY_SIZE if segment_references => {
-                    Some(SegmentState::decode(segment_state, None, true)?)
+                    Some(decode_segments(None, SegmentBodies::Placed)?)
                 }
-                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
-                    SegmentState::decode(segment_state, Some(segment_age), true)?,
-                ),
+                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
+                    Some(decode_segments(Some(segment_age), SegmentBodies::Placed)?)
+                }
+                segments::EITHER_SEGMENTS_BY_SIZE if segment_references => {
+                    Some(decode_segments(None, SegmentBodies::Either)?)
+                }
+                segments::EITHER_SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
+                    Some(decode_segments(Some(segment_age), SegmentBodies::Either)?)
+                }
                 _ => return Err(invalid("invalid segment storage flag")),
             },
             group: read_u64(16)?,

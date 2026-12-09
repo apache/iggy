@@ -78,7 +78,7 @@ where
             memo.adopted.remove(&entry.frontier);
         }
         Ok(SegmentSpillJob {
-            placed: self.places_batches(),
+            placed: self.keeps_long_term_log(),
             partition_dir,
             entry: *entry,
             bytes,
@@ -171,7 +171,7 @@ where
             .map(|(entry, index)| (index, *entry, self.held_segment(entry)))
             .collect();
         Some(ReuseScanJob {
-            placed: self.places_batches(),
+            placed: self.keeps_long_term_log(),
             partition_dir,
             namespace_raw: self.consensus().group(),
             memoized,
@@ -300,7 +300,7 @@ where
                 else {
                     return false;
                 };
-                let placed = self.places_batches();
+                let placed = self.keeps_long_term_log();
                 let read =
                     self.spawn_local_work(prefix_read_stopped, move |cancelled| async move {
                         read_segment_prefix(&log_path, entry, len, placed, &cancelled).await

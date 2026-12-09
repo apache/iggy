@@ -42,7 +42,7 @@ use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 use compio::fs;
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use iggy_binary_protocol::linked::LinkedStart;
-use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
+use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::truncate_file;
@@ -860,13 +860,9 @@ pub async fn holds_neither_chain_nor_log(
     }))
 }
 
-/// [`load_persisted_segments_with_checkpoint`] for a partition that places
-/// its batches, whose segments hold placed batches: a batch header and where
-/// the messages sit in the object store.
-///
-/// Every segment is walked from its first byte, whatever its index says: a
-/// placed batch carries its own checksum, and the walk reads no message. The
-/// index of each segment is rebuilt from the walk.
+/// [`load_long_term_segments`] for a partition whose segments hold only
+/// placed batches, so no index is evidence and nothing depends on how
+/// durable one is.
 ///
 /// # Errors
 ///
@@ -878,15 +874,38 @@ pub async fn load_placed_segments(
     stats: &PartitionStats,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
-    // No index is evidence here, so nothing depends on how durable it is.
+    load_long_term_segments(config, namespace, segment_size, false, stats, checkpoint).await
+}
+
+/// [`load_persisted_segments_with_checkpoint`] for a partition that keeps the
+/// long-term log, whose segments each hold whole batches or placed ones.
+///
+/// A placed batch is a batch header and where the messages sit in the object
+/// store. The first batch header of each segment says which shape it holds.
+///
+/// A placed segment is walked from its first byte, whatever its index says:
+/// a placed batch carries its own checksum, and the walk reads no message.
+/// Its index is rebuilt from the walk. A whole segment loads as any other.
+///
+/// # Errors
+///
+/// As [`load_persisted_segments_with_checkpoint`].
+pub async fn load_long_term_segments(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    segment_size: IggyByteSize,
+    durable_segments: bool,
+    stats: &PartitionStats,
+    checkpoint: Option<journal::partition_journal::SegmentPosition>,
+) -> Result<RecoveredLog, PartitionRecoveryError> {
     load_segments(
         config,
         namespace,
         segment_size,
-        false,
+        durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::PlacedBatches,
+        SegmentFiles::EitherShape,
     )
     .await
 }
@@ -900,8 +919,8 @@ enum SegmentFiles {
     /// Messages of a partition whose evicted segments leave their `.index`
     /// and `.anchor` behind.
     TieredLogs,
-    /// Placed batches.
-    PlacedBatches,
+    /// Whole batches or placed ones, one shape per segment.
+    EitherShape,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -914,7 +933,7 @@ async fn load_segments(
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
     files: SegmentFiles,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
-    let placed = files == SegmentFiles::PlacedBatches;
+    let either_shape = files == SegmentFiles::EitherShape;
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -980,6 +999,8 @@ async fn load_segments(
                 }),
             );
         }
+        let placed = either_shape
+            && first_batch_placed(identity, &messages_path, messages_size, &mut scratch).await?;
         let bounds = if placed {
             let messages = open_messages_file(identity, &messages_path).await?;
             let mut scanner = FileScanner::new(&messages, messages_size, &mut scratch);
@@ -1077,6 +1098,7 @@ async fn load_segments(
         segment.end_offset = bounds.end_offset;
         segment.size = IggyByteSize::from(bounds.messages_size);
         segment.current_position = bounds.messages_size;
+        segment.holds_placed = placed;
         // Only a segment that does not follow the one before it can start
         // after a gap, so a contiguous chain reads no batch here.
         let follows_previous = planned.last().is_some_and(|previous| {
@@ -1726,6 +1748,27 @@ pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Resul
 /// when its first batch is a linked batch marked to continue the log above a
 /// gap, at that offset, and passes its checksum, which covers the mark.
 /// `size` is the length of the file that recovery keeps.
+/// Whether the first batch of the segment at `messages_path`, which holds
+/// `size` bytes, is placed. Both shapes open with a batch header, which
+/// carries the flag. A segment too short to hold one holds no batch.
+async fn first_batch_placed(
+    identity: PartitionIdentity<'_>,
+    messages_path: &str,
+    size: u64,
+    scratch: &mut ScanScratch,
+) -> Result<bool, PartitionRecoveryError> {
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(false);
+    }
+    let messages = open_messages_file(identity, messages_path).await?;
+    let mut scanner = FileScanner::new(&messages, size, scratch);
+    Ok(scanner
+        .slice_at(0, COMMAND_HEADER_SIZE)
+        .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?
+        .is_some_and(placement::is_placed))
+}
+
 async fn first_batch_gap_start(
     identity: PartitionIdentity<'_>,
     messages_path: &str,

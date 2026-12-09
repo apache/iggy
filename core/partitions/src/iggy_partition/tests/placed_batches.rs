@@ -23,6 +23,7 @@ use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
 
 mod backlog;
+mod both_shapes;
 mod bucket_reads;
 mod long_term;
 mod placement;

@@ -695,7 +695,7 @@ where
     /// A replica that is not the primary cancels the rewrite it started, so
     /// a pass over a demoted replica is what stops it.
     pub fn begin_segment_rewrite(&mut self) -> Option<RewriteStart> {
-        if !self.places_batches() || !self.state_machines_current() {
+        if !self.keeps_long_term_log() || !self.state_machines_current() {
             *self.long_term_rewrites = LongTermRewrites::default();
             return None;
         }
@@ -891,7 +891,7 @@ where
     /// its batches: the primary is the one that rewrites them.
     #[must_use]
     pub fn long_term_lag(&self) -> u64 {
-        if !self.places_batches()
+        if !self.keeps_long_term_log()
             || !self.consensus().is_primary()
             || !self.holds_committed_messages()
         {
@@ -918,7 +918,7 @@ where
     /// and floor advances change meanwhile is added to the walk's count.
     pub fn begin_backlog_walk(&mut self) -> Option<(u64, BacklogWalk)> {
         let backlog = &self.long_term_backlog;
-        if !self.places_batches() || backlog.bytes.is_some() || backlog.walk.is_some() {
+        if !self.keeps_long_term_log() || backlog.bytes.is_some() || backlog.walk.is_some() {
             return None;
         }
         let from = self

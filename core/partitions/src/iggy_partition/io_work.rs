@@ -74,7 +74,7 @@ where
         // the persisted `base_timestamp` (and the `batch_checksum` derived from
         // it) byte-identical across replicas. A local `now()` diverges per node.
         let batch_timestamp = header.timestamp;
-        if prepare_is_placed(&message) != self.places_batches() {
+        if !self.holds_batches_of(prepare_is_placed(&message)) {
             return Err(IggyError::CannotAppendMessage);
         }
         let (message, batch, batch_messages_count) =

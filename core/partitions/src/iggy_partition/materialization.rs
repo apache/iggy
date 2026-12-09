@@ -300,7 +300,7 @@ where
             return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
-            || self.next_batch_rolls_by_age(pending.next_entry, pending.prefix_len)?
+            || self.next_batch_rolls(pending.next_entry, pending.prefix_len)?
         {
             let next_offset = segment
                 .end_offset
@@ -465,17 +465,14 @@ where
         })
     }
 
-    /// Whether the next batch the prefix still has to materialize is stamped
-    /// `segment_max_age` or more past the non-empty active segment's first
-    /// batch, so it starts the next segment, as the WAL decides at prepare.
-    fn next_batch_rolls_by_age(
-        &self,
-        first_entry: usize,
-        prefix_len: usize,
-    ) -> Result<bool, IggyError> {
+    /// Whether the next batch the prefix still has to materialize starts the
+    /// next segment instead of extending the non-empty active one, as the WAL
+    /// decides at prepare: it is stamped `segment_max_age` or more past the
+    /// segment's first batch, or it has the other shape.
+    fn next_batch_rolls(&self, first_entry: usize, prefix_len: usize) -> Result<bool, IggyError> {
         let max_age = self.effective_segment_max_age();
         let segment = self.log.active_segment();
-        if max_age.is_none() || segment.size.as_bytes_u64() == 0 {
+        if segment.size.as_bytes_u64() == 0 {
             return Ok(false);
         }
         let persisted_end = self.materialization_persisted_end();
@@ -485,17 +482,15 @@ where
                 .ok_or(IggyError::CannotWriteToFile)?;
             for entry in entries {
                 if let Some(meta) = materialization_batch_meta(entry, persisted_end)? {
-                    return Ok(rolls_by_age(
-                        max_age,
-                        segment.start_timestamp,
-                        meta.base_timestamp,
-                    ));
+                    return Ok(meta.placed != segment.holds_placed
+                        || rolls_by_age(max_age, segment.start_timestamp, meta.base_timestamp));
                 }
             }
             Ok(false)
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn plan_materialization_chunk(
         &self,
         first_entry: usize,
@@ -516,6 +511,7 @@ where
             allocation_charge: 0,
             index: None,
             info: JournalInfo::default(),
+            placed: segment.holds_placed,
         };
         // Reference-WAL bodies can run ahead while an index job waits. Bound
         // each index's span without writing those bodies a second time.
@@ -546,18 +542,22 @@ where
                     continue;
                 };
                 // The batch that ages the segment out starts the next one, and so
-                // does one above a gap. The drive opens it before planning them.
+                // does one above a gap and one of the other shape. The drive
+                // opens it before planning them.
                 let segment_first_timestamp = if position > 0 {
                     Some(segment.start_timestamp)
                 } else {
                     chunk.index.as_ref().map(|index| index.timestamp)
                 };
+                let segment_holds_batches = position > 0 || chunk.buffers > 0;
                 if segment_first_timestamp
                     .is_some_and(|first| rolls_by_age(max_age, first, meta.base_timestamp))
                     || (chunk.buffers > 0 && meta.continues_after(chunk.info.current_offset))
+                    || (segment_holds_batches && meta.placed != chunk.placed)
                 {
                     break;
                 }
+                chunk.placed = meta.placed;
                 let next_backing = backing
                     .checked_add(
                         Frozen::<4096>::allocation_size(entry.backing_capacity())
@@ -783,6 +783,9 @@ where
         let segment = self.log.active_segment_mut();
         if segment.start_timestamp == 0 && chunk.info.first_timestamp != 0 {
             segment.start_timestamp = chunk.info.first_timestamp;
+        }
+        if index.position == 0 {
+            segment.holds_placed = chunk.placed;
         }
         segment.end_timestamp = chunk.info.end_timestamp;
         segment.max_timestamp = segment.max_timestamp.max(chunk.info.max_timestamp);

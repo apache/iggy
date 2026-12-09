@@ -215,10 +215,14 @@ async fn given_a_backup_when_deciding_should_name_nothing() {
 }
 
 #[compio::test]
-async fn given_a_partition_of_whole_batches_when_deciding_should_name_nothing() {
+async fn given_a_partition_without_a_long_term_log_when_deciding_should_name_nothing() {
     let (_directory, mut partition) = Box::pin(leader_with_log_of(&A_SECOND_APART)).await;
 
-    partition.set_places_batches(false);
+    partition.set_runtime_options(iggy_common::TopicRuntimeOptions {
+        places_batches: false,
+        long_term_log: false,
+        ..partition.runtime_options()
+    });
 
     assert_eq!(
         partition.long_term_retention_end(at(10 * ONE_SECOND_MICROS), one_second(), Some(0)),

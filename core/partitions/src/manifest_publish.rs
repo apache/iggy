@@ -311,7 +311,7 @@ where
     /// that goes back.
     #[must_use]
     pub fn manifest(&self, now: IggyTimestamp) -> Option<PartitionManifest> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return Some(self.long_term_manifest(now));
         }
         let chain = self.segment_chain.as_ref()?;
@@ -363,7 +363,7 @@ where
     /// delete of a topic deletes the manifests of the partitions its object
     /// counts, and would leave the manifest of one added after it behind.
     fn publishes_manifest(&self) -> bool {
-        (self.deletes_objects() || (self.places_batches() && self.state_machines_current()))
+        (self.deletes_objects() || (self.keeps_long_term_log() && self.state_machines_current()))
             && self.takes_messages_of_its_topic()
     }
 
@@ -373,7 +373,7 @@ where
     /// fewer segments than are committed.
     #[must_use]
     pub fn manifest_awaits_first_pass(&self) -> bool {
-        self.places_batches()
+        self.keeps_long_term_log()
             && self.publishes_manifest()
             && self.manifest_publishes.view != Some(self.consensus().view())
     }
@@ -390,7 +390,7 @@ where
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
         let publishes = &self.manifest_publishes;
         let owes = publishes.running.is_none()
-            && self.places_batches()
+            && self.keeps_long_term_log()
             && publishes.view == Some(self.consensus().view())
             && self.publishes_manifest();
         if !owes {
@@ -407,7 +407,7 @@ where
     pub fn manifest_store_held(&self, now: IggyTimestamp) -> bool {
         let publishes = &self.manifest_publishes;
         publishes.running.is_none()
-            && self.places_batches()
+            && self.keeps_long_term_log()
             && publishes.view == Some(self.consensus().view())
             && publishes
                 .next_store_at()
@@ -436,7 +436,7 @@ where
         }
         let manifest = self.manifest(now)?;
         let progress = ManifestProgress::from(&manifest);
-        let paced = self.places_batches();
+        let paced = self.keeps_long_term_log();
         let publishes = self.manifest_publishes_of_this_view();
         if publishes.running.is_some()
             || (publishes.published == Some(progress) && !publishes.repeat_due(now))
@@ -486,7 +486,9 @@ where
         }
         let namespace_raw = self.namespace().inner();
         let view = self.consensus().view();
-        let long_term = self.places_batches().then(|| self.long_term_progress());
+        let long_term = self
+            .keeps_long_term_log()
+            .then(|| self.long_term_progress());
         let publishes = &mut self.manifest_publishes;
         let Some((_, progress, _scope)) = publishes.running.take() else {
             return false;

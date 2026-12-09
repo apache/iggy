@@ -1072,6 +1072,9 @@ struct MaterializationChunk {
     allocation_charge: usize,
     index: Option<crate::iggy_index::IggyIndex>,
     info: JournalInfo,
+    /// Whether the chunk's batches are placed. A chunk holds one shape, as
+    /// the segment it extends does.
+    placed: bool,
 }
 
 enum MaterializationStep {
@@ -1366,6 +1369,7 @@ pub fn materialization_batch_meta(
         total_size: batch.body_length,
         message_count,
         starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
+        placed: batch.placement.is_some(),
     }))
 }
 

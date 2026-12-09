@@ -505,7 +505,7 @@ where
         // Its segments hold placed batches, whose size and age say nothing
         // of the messages they name. Those are in the long-term segments,
         // so what was trimmed there is all that goes here.
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.remove_trimmed_segments().await;
         }
         let expired = leading_expired_end(self.log.segments(), now, message_expiry);
@@ -603,7 +603,7 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
     ) -> Option<u64> {
-        if !self.places_batches() || !self.state_machines_current() {
+        if !self.keeps_long_term_log() || !self.state_machines_current() {
             return None;
         }
         retention_end(
@@ -623,7 +623,7 @@ where
     /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
     pub async fn remove_trimmed_segments(&mut self) -> SegmentRemoval {
         match self.long_term_trim_point() {
-            Some(trim_point) if self.places_batches() => {
+            Some(trim_point) if self.keeps_long_term_log() => {
                 self.remove_sealed_segments_up_to(trim_point).await
             }
             _ => SegmentRemoval::default(),
@@ -698,7 +698,7 @@ where
         // where its messages sit in the object store. Removing it would lose
         // them for the rewrite, and so for every other cluster, whoever
         // asked: retention, or a client that deletes segments.
-        let up_to_offset = if self.places_batches() {
+        let up_to_offset = if self.keeps_long_term_log() {
             match self.long_term_floor() {
                 Some(floor) => up_to_offset.min(floor),
                 None => return SegmentRemoval::default(),

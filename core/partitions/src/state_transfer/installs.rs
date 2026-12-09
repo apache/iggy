@@ -297,7 +297,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
-                            self.places_batches(),
+                            self.segment_bodies(),
                         )),
                     );
                     self.start_persistence();

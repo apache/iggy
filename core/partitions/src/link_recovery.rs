@@ -928,7 +928,7 @@ where
                 partition: own,
             });
         }
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return Err(RecoveryInstallError::PlacesBatches);
         }
         if self.offset_space.append_live

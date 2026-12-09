@@ -66,6 +66,9 @@ pub struct RetainedBatchMeta {
     /// The batch continues the log above the offset before it, so it opens a
     /// segment of its own.
     pub starts_after_gap: bool,
+    /// The batch is placed. A segment holds one shape, so a batch of the
+    /// other shape than its segment's opens the next one.
+    pub placed: bool,
 }
 
 impl RetainedBatchMeta {
@@ -95,6 +98,7 @@ impl RetainedBatchMeta {
             total_size: batch.body_length,
             message_count,
             starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
+            placed: batch.placement.is_some(),
         })
     }
 }

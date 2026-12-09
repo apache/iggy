@@ -1566,8 +1566,15 @@ pub struct TopicRuntimeOptions {
     pub tiered_storage: bool,
     /// Whether each partition of the topic places its batches: it replicates
     /// and keeps where the messages of a batch sit in the object store, not
-    /// the messages. A geo topic in the `geo` mode does.
+    /// the messages. A geo topic in the `geo` mode does. A partition reads
+    /// it for its next send only, so it may change on a live partition.
     pub places_batches: bool,
+    /// Whether each partition of the topic keeps the long-term log: it
+    /// rewrites its sealed segments into long-term segments in this
+    /// cluster's own store and publishes the manifest that peers follow. A
+    /// geo topic in the `geo` or the `geo_tiered` mode does, whichever shape
+    /// its batches have.
+    pub long_term_log: bool,
     /// Whether the topic is a geo topic of this cluster, in any mode. The
     /// metadata primary publishes its object in the cluster's own store,
     /// which is what a peer that reads the store adopts the topic from. See
@@ -1599,6 +1606,15 @@ impl TopicRuntimeOptions {
     #[must_use]
     pub const fn awaits_topic_object(self) -> bool {
         self.geo_topic && !self.geo_link_origin
+    }
+
+    /// Whether each partition keeps the long-term log. A topic that places
+    /// its batches does, whatever `long_term_log` says, since only the
+    /// long-term log holds what its placed batches name once the fresh
+    /// objects go.
+    #[must_use]
+    pub const fn keeps_long_term_log(self) -> bool {
+        self.long_term_log || self.places_batches
     }
 
     #[must_use]
@@ -1643,6 +1659,10 @@ impl From<&TopicCreateOptions> for TopicRuntimeOptions {
             places_batches: parsed
                 .resolved_geo_mode()
                 .is_some_and(GeoMode::places_batches),
+            long_term_log: matches!(
+                parsed.resolved_geo_mode(),
+                Some(GeoMode::Geo | GeoMode::GeoTiered)
+            ),
             geo_topic: parsed.is_geo(),
             geo_link_origin: parsed.resolved_geo_mode().is_some_and(GeoMode::is_link),
             geo_link_shadow: false,

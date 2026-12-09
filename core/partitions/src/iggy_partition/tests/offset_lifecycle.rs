@@ -466,6 +466,7 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
         checksum: 0,
         linked: false,
         gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),
@@ -692,6 +693,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         checksum: 0,
         linked: false,
         gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),
