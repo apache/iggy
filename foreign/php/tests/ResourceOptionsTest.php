@@ -462,6 +462,15 @@ final class ResourceOptionsTest extends TestCase
                 'option_not_resettable',
             );
         }
+        // A normal topic has no mode to switch, and no topic can reset its mode.
+        self::assertRefused(
+            static fn () => $client->updateTopic($stream->id, 'events', geo_mode: 'geo_tiered'),
+            'invalid_option_value',
+        );
+        self::assertRefused(
+            static fn () => $client->updateTopic($stream->id, 'events', reset: [TopicOptionKey::GeoMode]),
+            'option_not_resettable',
+        );
 
         $after = $client->getTopic($stream->id, 'events');
         assert_not_null($after);
