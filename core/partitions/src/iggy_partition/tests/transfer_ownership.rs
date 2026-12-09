@@ -31,8 +31,9 @@ use iggy_common::{ConsumerKind, IggyError};
 use server_common::{Message, send_messages::COMMAND_HEADER_SIZE};
 
 use crate::{
-    PollingConsumer, iggy_partition::PendingPartitionTransition,
-    state_transfer::PartitionTransferUnavailable,
+    PollingConsumer,
+    iggy_partition::PendingPartitionTransition,
+    state_transfer::{PartitionTransferUnavailable, TransferPeer},
 };
 
 #[compio::test]
@@ -223,25 +224,29 @@ async fn given_snapshot_transfer_when_writes_evict_its_tail_should_release_only_
     partition.proof_walk_memory = Some(budget.reservation());
     let journal = &partition.log.journal().inner;
     journal.set_ring_caps(1, u64::MAX);
-    assert!(partition.retain_transfer_tail(PEER, NONCE, 0));
-    assert!(partition.transfer_tail_available(PEER, NONCE, 1));
+    assert!(partition.retain_transfer_tail(TransferPeer::Member(PEER), NONCE, 0));
+    assert!(partition.transfer_tail_available(TransferPeer::Member(PEER), NONCE, 1));
     for op in 1..=8 {
         let prepare = checksummed_segment_prepare(op, 0, op - 1, b"tail");
         journal.append(prepare.into_frozen()).await.unwrap();
         journal.evict_prefix(1);
     }
     assert_eq!(journal.repair_retained_from(), Some(2));
-    partition.advance_transfer_tail(PEER, consensus::ReplicationProgress::Busy, 9);
+    partition.advance_transfer_tail(
+        TransferPeer::Member(PEER),
+        consensus::ReplicationProgress::Busy,
+        9,
+    );
     assert_eq!(journal.repair_retained_from(), Some(2));
     partition.advance_transfer_tail(
-        PEER,
+        TransferPeer::Member(PEER),
         consensus::ReplicationProgress::Ready { received_op: 4 },
         10,
     );
     assert_eq!(journal.repair_retained_from(), Some(5));
     partition.expire_transfer_tails(19, 10);
-    assert!(partition.touch_transfer_tail(PEER, NONCE, 19));
-    partition.renew_transfer_tail_for_repair(PEER, 28);
+    assert!(partition.touch_transfer_tail(TransferPeer::Member(PEER), NONCE, 19));
+    partition.renew_transfer_tail_for_repair(TransferPeer::Member(PEER), 28);
     partition.expire_transfer_tails(29, 10);
     assert_eq!(
         journal.repair_retained_from(),
@@ -250,17 +255,17 @@ async fn given_snapshot_transfer_when_writes_evict_its_tail_should_release_only_
     );
     partition.expire_transfer_tails(38, 10);
     assert_eq!(journal.repair_retained_from(), Some(8));
-    assert!(!partition.touch_transfer_tail(PEER, NONCE, 29));
+    assert!(!partition.touch_transfer_tail(TransferPeer::Member(PEER), NONCE, 29));
     assert!(
-        !partition.retain_transfer_tail(PEER, NONCE, 29),
+        !partition.retain_transfer_tail(TransferPeer::Member(PEER), NONCE, 29),
         "an expired nonce must not rebuild a different manifest"
     );
-    assert!(partition.retain_transfer_tail(PEER, NONCE + 1, 29));
+    assert!(partition.retain_transfer_tail(TransferPeer::Member(PEER), NONCE + 1, 29));
     assert!(
-        !partition.transfer_tail_available(PEER, NONCE + 1, 1),
+        !partition.transfer_tail_available(TransferPeer::Member(PEER), NONCE + 1, 1),
         "an old snapshot cannot promise already-missing operations"
     );
-    assert!(partition.transfer_tail_available(PEER, NONCE + 1, 8));
+    assert!(partition.transfer_tail_available(TransferPeer::Member(PEER), NONCE + 1, 8));
     assert!(budget.reservation().try_add(BYTES));
 }
 
@@ -1041,19 +1046,28 @@ async fn given_busy_wal_when_primary_transfer_drains_should_fence_admission_and_
         let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
         let writer = hold_wal_writer(&persistence);
         let request = primary_transfer_grant(&partition);
-        for (created_revision, expected_view, expires_at) in [
+        for (created_revision, configuration_epoch, expected_view, expires_at) in [
             (
                 request.created_revision + 1,
+                request.configuration_epoch,
                 request.expected_view,
                 request.expires_at,
             ),
             (
                 request.created_revision,
+                request.configuration_epoch + 1,
+                request.expected_view,
+                request.expires_at,
+            ),
+            (
+                request.created_revision,
+                request.configuration_epoch,
                 request.expected_view + 1,
                 request.expires_at,
             ),
             (
                 request.created_revision,
+                request.configuration_epoch,
                 request.expected_view,
                 std::time::Instant::now(),
             ),
@@ -1061,6 +1075,7 @@ async fn given_busy_wal_when_primary_transfer_drains_should_fence_admission_and_
             assert!(
                 !partition.defer_primary_transfer(crate::PreparedPrimaryTransfer {
                     created_revision,
+                    configuration_epoch,
                     expected_view,
                     target: request.target,
                     expires_at,

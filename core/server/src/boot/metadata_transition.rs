@@ -1,0 +1,787 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::shell::ServerShard;
+use crate::{metadata_bootstrap, retired_nodes};
+use configs::cluster::ClusterNodeConfig;
+use consensus::{
+    BootstrapEndpoint, BootstrapPhase, GroupConfiguration, MetadataBootstrap, MetadataHandle,
+    Sequencer as _,
+};
+use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_common::StorageIncarnation;
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::{IggyMessageBus, MessageBus};
+use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
+use metadata::stm::cluster::{ClusterState, MetadataTransitionRecord};
+use server_common::Message;
+use shard::shards_table::ShardsTable;
+use shard::{IggyShard, MetadataSubmit, RestorableMetadataStm};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// How often shard 0 moves a transition of the metadata group a step on.
+const DRIVE_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a report waits before this node sends it again.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the source primary waits for the promoted nodes to hold the cut.
+const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
+
+/// Drives the local steps of a committed metadata voter transition.
+pub struct MetadataTransitionDriver {
+    data_dir: PathBuf,
+    cluster: u128,
+    node: u8,
+    storage: StorageIncarnation,
+    /// The replica endpoint of each static roster node, this one included.
+    static_endpoints: Vec<BootstrapEndpoint>,
+    recorded: RefCell<Option<MetadataBootstrap>>,
+    last_report: Cell<Option<(ReportKey, Instant)>>,
+    /// Where `retired.nodes` lives.
+    system_path: PathBuf,
+    /// The disk at each slot when the retired voters were last enforced.
+    occupants: RefCell<Option<Vec<(u8, StorageIncarnation)>>>,
+    /// The transition whose cut the source primary waits on, and until when.
+    cut_wait: Cell<Option<(u64, Instant)>>,
+}
+
+/// What this node does next for a transition, decided from committed state
+/// and its own consensus alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetadataStep {
+    Idle,
+    Record(Box<MetadataBootstrap>),
+    Report(ReportClusterTransitionRequest),
+    Cut(ReportClusterTransitionRequest),
+    Enter {
+        configuration: Box<GroupConfiguration>,
+        view: u32,
+    },
+}
+
+/// This node's metadata consensus, as the driver reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalGroup {
+    primary: bool,
+    storage_verified: bool,
+    view: u32,
+    epoch: u64,
+    commit_min: u64,
+    idle_head: Option<u64>,
+    /// Every promoted node was served the committed cut, or the wait ran out.
+    learners_hold_cut: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReportKey {
+    operation_id: u64,
+    kind: u8,
+}
+
+impl MetadataTransitionDriver {
+    #[must_use]
+    pub const fn new(
+        data_dir: PathBuf,
+        cluster: u128,
+        node: u8,
+        storage: StorageIncarnation,
+        static_endpoints: Vec<BootstrapEndpoint>,
+        recorded: Option<MetadataBootstrap>,
+        system_path: PathBuf,
+    ) -> Self {
+        Self {
+            data_dir,
+            cluster,
+            node,
+            storage,
+            static_endpoints,
+            recorded: RefCell::new(recorded),
+            last_report: Cell::new(None),
+            system_path,
+            occupants: RefCell::new(None),
+            cut_wait: Cell::new(None),
+        }
+    }
+
+    async fn drive(&self, shard: &ServerShard, formation: &[ClusterNodeConfig]) {
+        let cluster = shard.plane.metadata().mux_stm.streams().cluster_state();
+        self.enforce_retirements(shard, &cluster);
+        self.advance(shard, &cluster, async |path, record| {
+            if self.recorded.borrow().is_none() {
+                metadata_bootstrap::record_formation(
+                    path,
+                    self.cluster,
+                    self.node,
+                    self.storage,
+                    formation,
+                )
+                .await?;
+            }
+            metadata_bootstrap::record(path, record).await
+        })
+        .await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn advance<B, J, S, M, T, SB>(
+        &self,
+        shard: &IggyShard<B, J, S, M, T, SB>,
+        cluster: &ClusterState,
+        persist: impl AsyncFnOnce(
+            &Path,
+            &MetadataBootstrap,
+        ) -> Result<(), metadata_bootstrap::MetadataBootstrapFileError>,
+    ) where
+        B: MessageBus + Clone + 'static,
+        J: JournalHandle,
+        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        T: ShardsTable,
+        SB: SuperblockStore,
+    {
+        let metadata = shard.plane.metadata();
+        let Some(consensus) = metadata.consensus.as_ref() else {
+            return;
+        };
+        let now = consensus.message_bus().monotonic_now();
+        let Some(record) = cluster.metadata_transitions.values().next_back() else {
+            return;
+        };
+        let local = LocalGroup {
+            primary: consensus.is_primary(),
+            storage_verified: metadata.applied_frontier().storage_verified(),
+            view: consensus.view(),
+            epoch: consensus.configuration_epoch(),
+            commit_min: consensus.commit_min(),
+            idle_head: consensus
+                .pipeline_is_empty()
+                .then(|| consensus.sequencer().current_sequence()),
+            learners_hold_cut: match record.phase {
+                BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self
+                    .learners_hold_cut(record, now, |node| metadata.learner_staged(node, cut_op)),
+                _ => true,
+            },
+        };
+        let operation_id = record.operation_id;
+        match self.next_step(cluster, record, &local) {
+            MetadataStep::Idle => {}
+            MetadataStep::Record(bootstrap) => match persist(&self.data_dir, &bootstrap).await {
+                Ok(()) => {
+                    info!(
+                        operation_id,
+                        "Node {} stored the bootstrap record of metadata transition {operation_id} at {:?}.",
+                        self.node,
+                        bootstrap.phase
+                    );
+                    *self.recorded.borrow_mut() = Some(*bootstrap);
+                }
+                Err(error) => warn!(
+                    operation_id,
+                    "Node {} cannot store the bootstrap record of metadata transition {operation_id}: {error}",
+                    self.node
+                ),
+            },
+            MetadataStep::Report(report) => {
+                if self.report_due(operation_id, &report, now) {
+                    shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
+                }
+            }
+            MetadataStep::Cut(report) => {
+                if !self.report_due(operation_id, &report, now) {
+                    return;
+                }
+                match metadata
+                    .submit_report_cluster_transition_in_process(&report)
+                    .await
+                {
+                    Ok(true) => info!(
+                        operation_id,
+                        "The metadata group cut its configuration for transition {operation_id}."
+                    ),
+                    Ok(false) => warn!(
+                        operation_id,
+                        "The metadata group refused the cut of transition {operation_id}."
+                    ),
+                    Err(error) => warn!(
+                        operation_id,
+                        ?error,
+                        "The cut of metadata transition {operation_id} did not commit, the next pass cuts again."
+                    ),
+                }
+            }
+            MetadataStep::Enter {
+                configuration,
+                view,
+            } => {
+                if matches!(record.phase, BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op)
+                {
+                    consensus.begin_storage_recovery();
+                }
+                match consensus.enter_configuration_in_place(*configuration, view) {
+                    Ok(()) => {
+                        // The entered view's log is the WAL through the cut, so it is
+                        // proven here and no view change certifies it.
+                        if !consensus.awaits_recovery_view()
+                            && let Some(journal) = metadata.journal.as_ref()
+                        {
+                            let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
+                            consensus.certify_view_log(op, checksum);
+                        }
+                        metadata.persist_superblock_if_needed(consensus).await;
+                        info!(
+                            operation_id,
+                            view,
+                            "Node {} entered metadata configuration epoch {} with voters {:?} at view {view}.",
+                            self.node,
+                            configuration.epoch(),
+                            configuration.members().nodes()
+                        );
+                    }
+                    Err(error) => warn!(
+                        operation_id,
+                        view,
+                        "Node {} cannot enter metadata configuration epoch {} yet: {error:?}",
+                        self.node,
+                        configuration.epoch()
+                    ),
+                }
+            }
+        }
+    }
+
+    fn next_step(
+        &self,
+        cluster: &ClusterState,
+        record: &MetadataTransitionRecord,
+        local: &LocalGroup,
+    ) -> MetadataStep {
+        let Some(wanted) = self.wanted_record(cluster, record) else {
+            return MetadataStep::Idle;
+        };
+        if self.recorded.borrow().as_ref() != Some(&wanted) {
+            return MetadataStep::Record(Box::new(wanted));
+        }
+        match record.phase {
+            BootstrapPhase::Authorized => self.staging_step(record, local),
+            BootstrapPhase::Cut {
+                cut_op,
+                target_view,
+                ..
+            }
+            | BootstrapPhase::Confirmed {
+                cut_op,
+                target_view,
+                ..
+            } => self.cut_step(record, &wanted.target, local, cut_op, target_view),
+        }
+    }
+
+    /// The bootstrap record this node keeps for `record`, `None` when the
+    /// transition does not involve it.
+    fn wanted_record(
+        &self,
+        cluster: &ClusterState,
+        record: &MetadataTransitionRecord,
+    ) -> Option<MetadataBootstrap> {
+        if !record.source.members.contains(&self.node)
+            && !record.target.members.contains(&self.node)
+        {
+            return None;
+        }
+        let source = GroupConfiguration::try_from(&record.source).ok()?;
+        let target = GroupConfiguration::try_from(&record.target).ok()?;
+        Some(MetadataBootstrap {
+            cluster: self.cluster,
+            node: self.node,
+            operation_id: record.operation_id,
+            source,
+            target,
+            primary: record.primary_node,
+            phase: record.phase,
+            directory_revision: record.operation_id,
+            endpoints: self.endpoints(cluster, record),
+        })
+    }
+
+    /// A promoted node reports that it staged, and the source primary cuts
+    /// once every promoted node did.
+    fn staging_step(&self, record: &MetadataTransitionRecord, local: &LocalGroup) -> MetadataStep {
+        let bit = 1u32.checked_shl(u32::from(self.node)).unwrap_or(0);
+        let promoted = record.promoted_nodes();
+        if local.storage_verified && promoted & bit != 0 && record.staged_nodes & bit == 0 {
+            return MetadataStep::Report(ReportClusterTransitionRequest::MetadataStaged {
+                operation_id: record.operation_id,
+                node: self.node,
+                incarnation: self.storage.into(),
+            });
+        }
+        if !local.primary
+            || local.epoch != record.source.epoch
+            || record.staged_nodes & promoted != promoted
+        {
+            return MetadataStep::Idle;
+        }
+        MetadataStep::Cut(ReportClusterTransitionRequest::MetadataCut {
+            operation_id: record.operation_id,
+            source_epoch: record.source.epoch,
+            target_digest: record.target_digest(),
+            cut_view: local.view,
+        })
+    }
+
+    /// A target member enters once it holds the cut, the source primary once
+    /// every promoted node holds it too, and the target primary confirms.
+    fn cut_step(
+        &self,
+        record: &MetadataTransitionRecord,
+        target: &GroupConfiguration,
+        local: &LocalGroup,
+        cut_op: u64,
+        target_view: u32,
+    ) -> MetadataStep {
+        if !record.target.members.contains(&self.node) {
+            return MetadataStep::Idle;
+        }
+        let target_epoch = record.target.epoch;
+        if local.epoch < target_epoch {
+            if local.commit_min < cut_op
+                || local.idle_head != Some(local.commit_min)
+                || (local.primary && !local.learners_hold_cut)
+            {
+                return MetadataStep::Idle;
+            }
+            return MetadataStep::Enter {
+                configuration: Box::new(*target),
+                view: target_view,
+            };
+        }
+        if record.is_confirmed() || local.epoch != target_epoch || !local.primary {
+            return MetadataStep::Idle;
+        }
+        MetadataStep::Report(ReportClusterTransitionRequest::MetadataConfirmed {
+            operation_id: record.operation_id,
+            target_epoch,
+            cut_op,
+        })
+    }
+
+    /// Whether the source primary may leave for the target: every promoted
+    /// node was served the cut, or the wait for them ran out. A promoted node
+    /// pulls from the source primary until it holds the cut.
+    fn learners_hold_cut(
+        &self,
+        record: &MetadataTransitionRecord,
+        now: Instant,
+        staged: impl Fn(u8) -> bool,
+    ) -> bool {
+        let held = record
+            .target
+            .members
+            .iter()
+            .filter(|node| !record.source.members.contains(node))
+            .all(|node| staged(*node));
+        if held {
+            return true;
+        }
+        let deadline = match self.cut_wait.get() {
+            Some((operation_id, deadline)) if operation_id == record.operation_id => deadline,
+            _ => {
+                let deadline = now + LEARNER_CUT_WAIT;
+                self.cut_wait.set(Some((record.operation_id, deadline)));
+                deadline
+            }
+        };
+        if now < deadline {
+            return false;
+        }
+        warn!(
+            operation_id = record.operation_id,
+            "The metadata primary enters the target of transition {} before every promoted node holds the cut.",
+            record.operation_id
+        );
+        true
+    }
+
+    /// Refuse a retired disk only while the cluster names it at its slot, so a
+    /// disk that took the slot over is let in without a restart. Reads the file
+    /// without an await: the reconciler publishes the bus mask after each write,
+    /// so a read that raced a write is overwritten by it.
+    fn enforce_retirements(&self, shard: &ServerShard, cluster: &ClusterState) {
+        let occupants = retired_nodes::disk_occupants(cluster);
+        if self.occupants.borrow().as_ref() == Some(&occupants) {
+            return;
+        }
+        match retired_nodes::load_blocking(&self.system_path) {
+            Ok(retired) => {
+                shard.bus.set_retired_nodes(retired.enforced(&occupants));
+                *self.occupants.borrow_mut() = Some(occupants);
+            }
+            Err(error) => warn!("Cannot enforce the retired voters of this node: {error}"),
+        }
+    }
+
+    /// How to reach each target voter: a node admitted later at the endpoint
+    /// its admission bound, a static node at its roster endpoint.
+    fn endpoints(
+        &self,
+        cluster: &ClusterState,
+        record: &MetadataTransitionRecord,
+    ) -> Vec<BootstrapEndpoint> {
+        let mut endpoints: Vec<BootstrapEndpoint> = record
+            .target
+            .members
+            .iter()
+            .zip(&record.target.incarnations)
+            .filter_map(|(slot, incarnation)| {
+                let (endpoint, certificate) = cluster
+                    .bound_nodes()
+                    .find(|admission| admission.slot.get() == *slot)
+                    .and_then(|admission| {
+                        Some((
+                            admission.endpoint.replica_endpoint()?,
+                            admission.certificate,
+                        ))
+                    })
+                    .or_else(|| {
+                        self.static_endpoints
+                            .iter()
+                            .find(|peer| peer.slot == *slot)
+                            .map(|peer| (peer.endpoint, peer.certificate))
+                    })?;
+                Some(BootstrapEndpoint {
+                    slot: *slot,
+                    endpoint,
+                    certificate,
+                    storage_incarnation: *incarnation,
+                })
+            })
+            .collect();
+        endpoints.sort_by_key(|endpoint| endpoint.slot);
+        endpoints
+    }
+
+    fn report_due(
+        &self,
+        operation_id: u64,
+        report: &ReportClusterTransitionRequest,
+        now: Instant,
+    ) -> bool {
+        let key = ReportKey {
+            operation_id,
+            kind: report.kind() as u8,
+        };
+        if self
+            .last_report
+            .get()
+            .is_some_and(|(last, at)| last == key && now.duration_since(at) < REPORT_INTERVAL)
+        {
+            return false;
+        }
+        self.last_report.set(Some((key, now)));
+        true
+    }
+}
+
+/// Drive `shard` every [`DRIVE_INTERVAL`] until `shutdown` is set. The bus
+/// awaits the task on its own shutdown.
+pub(in crate::boot) fn spawn_metadata_transition_driver(
+    shard: &Rc<ServerShard>,
+    bus: &Rc<IggyMessageBus>,
+    driver: MetadataTransitionDriver,
+    formation: Vec<ClusterNodeConfig>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let shard = Rc::clone(shard);
+    let task = compio::runtime::spawn(async move {
+        loop {
+            compio::time::sleep(DRIVE_INTERVAL).await;
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            driver.drive(&shard, &formation).await;
+        }
+    });
+    bus.track_background(task);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metadata::stm::cluster::StoredConfiguration;
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    const CLUSTER: u128 = 0x00C0_FFEE;
+
+    #[test]
+    fn given_a_staging_transition_when_driving_should_record_before_staging_or_cutting() {
+        let state = cluster(BootstrapPhase::Authorized, 0);
+        let record = &state.metadata_transitions[&20];
+        let step = driver(31, None).next_step(&state, record, &backup(1));
+        let MetadataStep::Record(bootstrap) = step else {
+            panic!("a promoted node records first, got {step:?}");
+        };
+        assert_eq!(bootstrap.phase, BootstrapPhase::Authorized);
+        assert_eq!(
+            bootstrap
+                .endpoints
+                .iter()
+                .map(|endpoint| (endpoint.slot, endpoint.endpoint))
+                .collect::<Vec<_>>(),
+            vec![(0, address(0)), (7, address(7)), (31, address(31))]
+        );
+        let verifying = LocalGroup {
+            storage_verified: false,
+            ..backup(1)
+        };
+        assert_eq!(
+            driver(31, Some((*bootstrap).clone())).next_step(&state, record, &verifying),
+            MetadataStep::Idle
+        );
+        assert_eq!(
+            driver(31, Some(*bootstrap)).next_step(&state, record, &backup(1)),
+            MetadataStep::Report(ReportClusterTransitionRequest::MetadataStaged {
+                operation_id: 20,
+                node: 31,
+                incarnation: 0x2F,
+            })
+        );
+
+        assert!(matches!(
+            driver(0, None).next_step(&state, record, &primary(1)),
+            MetadataStep::Record(_)
+        ));
+        assert_eq!(
+            driver(0, Some(recorded(&state, 0))).next_step(&state, record, &primary(1)),
+            MetadataStep::Idle,
+            "no cut before every promoted node staged"
+        );
+        let staged = cluster(BootstrapPhase::Authorized, 1 << 31);
+        let staged_record = &staged.metadata_transitions[&20];
+        assert_eq!(
+            driver(0, Some(recorded(&staged, 0))).next_step(&staged, staged_record, &primary(1)),
+            MetadataStep::Cut(ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 20,
+                source_epoch: 1,
+                target_digest: staged_record.target_digest(),
+                cut_view: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn given_a_committed_cut_when_driving_should_enter_once_caught_up_and_confirm_on_the_target_primary()
+     {
+        let state = cluster(
+            BootstrapPhase::Cut {
+                cut_op: 40,
+                cut_view: 4,
+                target_view: 5,
+            },
+            1 << 31,
+        );
+        let record = &state.metadata_transitions[&20];
+        let node = driver(31, Some(recorded(&state, 31)));
+        let target = GroupConfiguration::try_from(&record.target).expect("target");
+        let behind = LocalGroup {
+            commit_min: 39,
+            ..backup(1)
+        };
+        assert_eq!(node.next_step(&state, record, &behind), MetadataStep::Idle);
+        assert_eq!(
+            node.next_step(&state, record, &backup(1)),
+            MetadataStep::Enter {
+                configuration: Box::new(target),
+                view: 5
+            }
+        );
+        let repaired_past_the_cut = LocalGroup {
+            commit_min: 42,
+            idle_head: Some(42),
+            ..backup(1)
+        };
+        assert_eq!(
+            node.next_step(&state, record, &repaired_past_the_cut),
+            MetadataStep::Enter {
+                configuration: Box::new(target),
+                view: 5
+            },
+            "ops past the cut that the target committed do not hold the entry back"
+        );
+        let uncommitted = LocalGroup {
+            idle_head: Some(41),
+            ..backup(1)
+        };
+        assert_eq!(
+            node.next_step(&state, record, &uncommitted),
+            MetadataStep::Idle
+        );
+        let past = LocalGroup {
+            view: 6,
+            ..backup(1)
+        };
+        assert_eq!(
+            node.next_step(&state, record, &past),
+            MetadataStep::Enter {
+                configuration: Box::new(target),
+                view: 5
+            },
+            "a late entrant probes from the committed target view"
+        );
+        assert_eq!(
+            node.next_step(&state, record, &primary(2)),
+            MetadataStep::Report(ReportClusterTransitionRequest::MetadataConfirmed {
+                operation_id: 20,
+                target_epoch: 2,
+                cut_op: 40,
+            })
+        );
+        assert_eq!(
+            driver(9, None).next_step(&state, record, &backup(1)),
+            MetadataStep::Idle,
+            "a node neither configuration lists does nothing"
+        );
+    }
+
+    #[test]
+    fn given_a_committed_cut_when_a_promoted_node_lacks_it_should_hold_the_source_primary_until_the_wait_runs_out()
+     {
+        let state = cluster(
+            BootstrapPhase::Cut {
+                cut_op: 40,
+                cut_view: 4,
+                target_view: 5,
+            },
+            1 << 31,
+        );
+        let record = &state.metadata_transitions[&20];
+        let node = driver(0, Some(recorded(&state, 0)));
+        let waiting = LocalGroup {
+            learners_hold_cut: false,
+            ..primary(1)
+        };
+        assert_eq!(node.next_step(&state, record, &waiting), MetadataStep::Idle);
+        assert!(matches!(
+            node.next_step(&state, record, &primary(1)),
+            MetadataStep::Enter { view: 5, .. }
+        ));
+
+        assert!(!node.learners_hold_cut(record, Instant::now(), |_| false));
+        assert!(node.learners_hold_cut(record, Instant::now(), |staged| staged == 31));
+        node.cut_wait.set(Some((20, Instant::now())));
+        assert!(
+            node.learners_hold_cut(record, Instant::now(), |_| false),
+            "a promoted node that never pulls the cut is left behind"
+        );
+    }
+
+    fn driver(node: u8, recorded: Option<MetadataBootstrap>) -> MetadataTransitionDriver {
+        MetadataTransitionDriver::new(
+            PathBuf::from("unused"),
+            CLUSTER,
+            node,
+            StorageIncarnation::from(0x10 + u128::from(node)),
+            [0, 7, 31]
+                .into_iter()
+                .map(|slot| BootstrapEndpoint {
+                    slot,
+                    endpoint: address(slot),
+                    storage_incarnation: StorageIncarnation::UNBOUND,
+                    certificate: None,
+                })
+                .collect(),
+            recorded,
+            PathBuf::from("unused"),
+        )
+    }
+
+    fn recorded(state: &ClusterState, node: u8) -> MetadataBootstrap {
+        let record = state
+            .metadata_transitions
+            .values()
+            .next_back()
+            .expect("record");
+        match driver(node, None).next_step(state, record, &backup(1)) {
+            MetadataStep::Record(bootstrap) => *bootstrap,
+            other => panic!("expected a record, got {other:?}"),
+        }
+    }
+
+    fn cluster(phase: BootstrapPhase, staged_nodes: u32) -> ClusterState {
+        let incarnations = |nodes: &[u8]| -> Vec<StorageIncarnation> {
+            nodes
+                .iter()
+                .map(|node| StorageIncarnation::from(0x10 + u128::from(*node)))
+                .collect()
+        };
+        ClusterState {
+            metadata_transitions: BTreeMap::from([(
+                20,
+                MetadataTransitionRecord {
+                    operation_id: 20,
+                    request_id: 1,
+                    source: StoredConfiguration {
+                        epoch: 1,
+                        members: vec![0, 7],
+                        incarnations: incarnations(&[0, 7]),
+                    },
+                    target: StoredConfiguration {
+                        epoch: 2,
+                        members: vec![0, 7, 31],
+                        incarnations: incarnations(&[0, 7, 31]),
+                    },
+                    primary_node: 31,
+                    staged_nodes,
+                    phase,
+                    created_at_us: 0,
+                    updated_op: 20,
+                },
+            )]),
+            ..ClusterState::default()
+        }
+    }
+
+    const fn backup(epoch: u64) -> LocalGroup {
+        LocalGroup {
+            primary: false,
+            storage_verified: true,
+            view: 4,
+            epoch,
+            commit_min: 40,
+            idle_head: Some(40),
+            learners_hold_cut: true,
+        }
+    }
+
+    const fn primary(epoch: u64) -> LocalGroup {
+        LocalGroup {
+            primary: true,
+            ..backup(epoch)
+        }
+    }
+
+    fn address(node: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, node], 8090))
+    }
+}

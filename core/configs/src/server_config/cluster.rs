@@ -1471,7 +1471,7 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
 
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() && !self.join.enabled {
             eprintln!(
                 "Invalid cluster configuration: cluster.nodes must contain at least one entry when cluster is enabled"
             );
@@ -1722,12 +1722,14 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             let mut seen = std::collections::HashSet::new();
             if !self.tls.enabled
                 || self.tls.self_signed
-                || pins.len() != slots
+                || (slots != 0 && pins.len() != slots)
+                || pins.len() > MAX_CLUSTER_REPLICAS
                 || pins.iter().enumerate().any(|(slot, pin)| {
-                    if self
-                        .nodes
-                        .iter()
-                        .any(|node| usize::from(node.replica_id) == slot)
+                    if (slots == 0 && self.join.enabled && !pin.is_empty())
+                        || self
+                            .nodes
+                            .iter()
+                            .any(|node| usize::from(node.replica_id) == slot)
                     {
                         pin.len() != 64
                             || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())

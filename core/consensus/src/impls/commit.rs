@@ -128,8 +128,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             || entry.group != self.group
             || entry.partition_incarnation != self.partition_incarnation.get()
             || entry.view != self.view.get()
-            || entry.replica >= self.replica_count
-            || entry.replica == self.replica
+            || entry.replica >= self.replica_count.get()
+            || entry.replica == self.replica.get()
         {
             return;
         }
@@ -169,7 +169,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .quorum_window_ticks(self.group_idle.get());
         let quorum = self.quorum_replication();
         let mut evidence = self.quorum_evidence.borrow().clone();
-        evidence[usize::from(self.replica)] = (!self.acks_fenced()).then_some(now);
+        evidence[usize::from(self.replica.get())] = (!self.acks_fenced()).then_some(now);
         evidence.sort_unstable_by(|left, right| right.cmp(left));
         // The quorum holds since the oldest tick among its newest members.
         let expires =
@@ -182,7 +182,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 .count();
             tracing::warn!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 namespace_raw = self.group,
                 view = self.view.get(),
                 responding,
@@ -236,7 +236,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             MergeOutcome::AwaitingRepair { undecided_op } => {
                 tracing::debug!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     view = self.view.get(),
                     undecided_op,
                     "view change waiting on more DoViewChange messages to decide an op"
@@ -246,7 +246,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             MergeOutcome::Deadlocked { undecided_op } => {
                 tracing::error!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     namespace_raw = self.group,
                     view = self.view.get(),
                     undecided_op,
@@ -267,7 +267,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head.saturating_sub(merged.commit_max) > self.prepare_queue_max as u64 {
             tracing::error!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 namespace_raw = self.group,
                 view = self.view.get(),
                 commit_max = merged.commit_max,
@@ -292,7 +292,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head < self.commit_max() {
             tracing::error!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 namespace_raw = self.group,
                 view = self.view.get(),
                 op_head = merged.op_head,
@@ -338,7 +338,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             view = self.view.get(),
             op_head = new_op,
             commit_max = max_commit,
@@ -370,7 +370,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             view_change: self.quorum_view_change(),
             nack_prepare: self.quorum_nack_prepare(),
             // A retired voter never reports, and its copies are declared lost.
-            replica_count: usize::from(self.replica_count)
+            replica_count: usize::from(self.replica_count.get())
                 - self.members_of_nodes(self.retired_nodes.get()).count_ones() as usize,
             // The cluster-wide ceiling, not `self.prepare_queue_max`: this node's
             // config says nothing about how deep a peer's pipeline is.
@@ -387,7 +387,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     gone_placeholders,
                 )
             } else {
-                self.replica_count as usize
+                self.replica_count.get() as usize
             },
             unservable_discards: false,
         }

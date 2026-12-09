@@ -52,6 +52,7 @@ export const COMMAND_CODE = {
   PollMessagesDeferred: 106,
   CancelDeferredRequest: 108,
   FetchMessages: 109,
+  GetPartitionEpochRoute: 110,
   GetOffset: 120,
   StoreOffset: 121,
   DeleteConsumerOffset: 122,

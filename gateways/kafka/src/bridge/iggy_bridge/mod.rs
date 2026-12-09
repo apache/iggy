@@ -35,6 +35,7 @@ use crate::auth::{AuthError, AuthenticatedPrincipal, PrincipalResolver, resolve_
 use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS};
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::validate_kafka_topic_name;
 use crate::bridge::topic_settings::TopicDefaults;
 
@@ -338,9 +339,9 @@ impl IggyBridge {
     }
 
     /// What the change log last said of each Iggy user. A connection applies it to the
-    /// permissions its principal authenticated with.
+    /// permissions its principal authenticated with, and the SASL credential cache keeps a clone.
     #[must_use]
-    pub fn permission_board(&self) -> &PermissionBoard {
+    pub const fn permission_board(&self) -> &Arc<PermissionBoard> {
         &self.permissions
     }
 
@@ -466,6 +467,13 @@ impl IggyBridge {
     #[must_use]
     pub fn known_nodes(&self) -> KnownNodes {
         self.config.nodes.clone()
+    }
+
+    /// The gate of the bridge's sign-ins. A SASL login passes it too, so the gateway's sign-ins
+    /// take turns.
+    #[must_use]
+    pub fn sign_ins(&self) -> SignIns {
+        self.config.sign_ins.clone()
     }
 
     /// Settings of the topics the gateway creates, where the request names none.
@@ -710,6 +718,7 @@ impl IggyBridge {
             tls: crate::bridge::IggyTls::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         };
         let client = Arc::new(client);
@@ -743,14 +752,20 @@ impl IggyBridge {
 
 /// A client for `config`, connected and signed in. See [`IggyBridge::connect`].
 ///
-/// Dials `config.address` first, then each node of the last roster, until one answers. A node
-/// that answers and refuses the sign-in ends the dial, since every node would refuse it.
+/// Waits for a slot of the sign-in gate, `config.sign_ins`. Then it dials `config.address`, then
+/// each node of the last roster, until one answers. A node that answers and refuses the sign-in
+/// ends the dial, since every node would refuse it.
 async fn connect_client(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     if config.address.trim().is_empty() {
         return Err(BridgeError::InvalidConfig(
             "Iggy address must not be empty".to_string(),
         ));
     }
+    config.sign_ins.run(dial(config)).await
+}
+
+/// [`connect_client`] once its sign-in may start.
+async fn dial(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     let mut failure = BridgeError::Iggy(IggyError::CannotEstablishConnection);
     for address in config.nodes.dial_order(&config.address) {
         match connect_client_to(config, &address).await {

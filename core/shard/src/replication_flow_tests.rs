@@ -109,7 +109,7 @@ async fn given_a_full_transfer_admission_when_another_group_requests_should_not_
         .insert(busy.inner(), 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     assert!(partition.serves_state_transfer());
-    assert!(!partition.touch_transfer_tail(1, NONCE, 0));
+    assert!(!partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0));
     let request =
         Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
             .transmute_header(|_, header: &mut RequestStateTransferHeader| {
@@ -124,11 +124,11 @@ async fn given_a_full_transfer_admission_when_another_group_requests_should_not_
             });
 
     shard
-        .serve_partition_transfer_request(*request.header(), None)
+        .serve_partition_transfer_request(*request.header(), TransferPeer::Member(1), None)
         .await;
 
     assert!(
-        !partition.touch_transfer_tail(1, NONCE, 0),
+        !partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0),
         "a refused transfer must not retain a live repair-tail lease"
     );
     assert_eq!(

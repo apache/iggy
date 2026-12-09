@@ -57,6 +57,7 @@
 
 use super::{Command, ConsensusError, Operation};
 use crate::WireIdentifier;
+use crate::requests::cluster::ReportClusterTransitionRequest;
 use crate::requests::partitions::InstallConsumerGroupOwnerRequest;
 use bytemuck::{CheckedBitPattern, NoUninit};
 use std::mem::offset_of;
@@ -76,6 +77,10 @@ pub const RESERVED_COMMAND_LEN: usize = 128;
 /// offset matches this constant, so layout drift trips the build
 /// before any caller reads the wrong bytes.
 pub const SIZE_FIELD_OFFSET: usize = 48;
+
+/// Byte offset of `configuration_epoch` in every replica header that carries
+/// one. Client headers keep these bytes reserved and zero.
+pub const CONFIGURATION_EPOCH_OFFSET: usize = 120;
 
 /// Read the four-byte little-endian size field at
 /// [`SIZE_FIELD_OFFSET`] from a wire header buffer.
@@ -237,7 +242,9 @@ pub struct GenericHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
     pub reserved_command: [u8; RESERVED_COMMAND_LEN],
 }
 const _: () = {
@@ -246,9 +253,10 @@ const _: () = {
         offset_of!(GenericHeader, size) == SIZE_FIELD_OFFSET,
         "GenericHeader.size offset drifted; transports decode wrong bytes",
     );
+    assert!(offset_of!(GenericHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
     assert!(
         offset_of!(GenericHeader, reserved_command)
-            == offset_of!(GenericHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(GenericHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(GenericHeader, reserved_command) + size_of::<[u8; RESERVED_COMMAND_LEN]>()
@@ -1082,7 +1090,9 @@ pub struct PrepareHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub client: u128,
     pub parent: u128,
@@ -1115,7 +1125,7 @@ const _: () = {
     assert!(size_of::<PrepareHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(PrepareHeader, client)
-            == offset_of!(PrepareHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(PrepareHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(PrepareHeader, user_id) == offset_of!(PrepareHeader, group) + size_of::<u64>()
@@ -1138,7 +1148,8 @@ impl Default for PrepareHeader {
             release: 0,
             command: Command::Reserved,
             replica: 0,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             client: 0,
             parent: 0,
             request_checksum: 0,
@@ -1241,6 +1252,8 @@ pub fn prepare_identity_checksum_bytes(header: &[u8; HEADER_SIZE]) -> u128 {
     covered[checksum_at..checksum_at + size_of::<u128>()].fill(0);
     let view_at = core::mem::offset_of!(PrepareHeader, view);
     covered[view_at..view_at + size_of::<u32>()].fill(0);
+    let epoch_at = core::mem::offset_of!(PrepareHeader, configuration_epoch);
+    covered[epoch_at..epoch_at + size_of::<u64>()].fill(0);
     u128::from(twox_hash::XxHash3_64::oneshot(&covered))
 }
 
@@ -1248,7 +1261,8 @@ impl PrepareHeader {
     /// Which prepare this is, independent of which view re-sent it.
     ///
     /// Covers the whole 256-byte header except `checksum` (a field cannot hash
-    /// itself) and `view`, so a retransmission that re-stamps `view` stays valid.
+    /// itself), `view` and `configuration_epoch`, so a retransmission that
+    /// re-stamps either, including after the group moves, stays valid.
     /// The body reaches the value through the covered `checksum_body`.
     ///
     /// Lives here, not in the consensus crate, because the WAL scan verifies it too
@@ -1258,6 +1272,7 @@ impl PrepareHeader {
         let mut covered = *self;
         covered.checksum = 0;
         covered.view = 0;
+        covered.configuration_epoch = 0;
         u128::from(twox_hash::XxHash3_64::oneshot(bytemuck::bytes_of(&covered)))
     }
 
@@ -1350,7 +1365,9 @@ pub struct PrepareOkHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub parent: u128,
     pub prepare_checksum: u128,
@@ -1367,7 +1384,7 @@ const _: () = {
     assert!(size_of::<PrepareOkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(PrepareOkHeader, parent)
-            == offset_of!(PrepareOkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(PrepareOkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(PrepareOkHeader, reserved) + size_of::<[u8; 48]>() == HEADER_SIZE);
 };
@@ -1383,7 +1400,8 @@ impl Default for PrepareOkHeader {
             release: 0,
             command: Command::Reserved,
             replica: 0,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             parent: 0,
             prepare_checksum: 0,
             op: 0,
@@ -1597,7 +1615,9 @@ pub struct PrepareProgressHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
     pub nonce: u64,
     pub group: u64,
     pub partition_incarnation: u64,
@@ -1740,7 +1760,9 @@ pub struct StartViewChangeHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub group: u64,
     pub partition_incarnation: u64,
@@ -1750,7 +1772,7 @@ const _: () = {
     assert!(size_of::<StartViewChangeHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StartViewChangeHeader, group)
-            == offset_of!(StartViewChangeHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StartViewChangeHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(StartViewChangeHeader, reserved) + size_of::<[u8; 112]>() == HEADER_SIZE);
     assert!(offset_of!(StartViewChangeHeader, partition_incarnation) == 136);
@@ -1806,7 +1828,9 @@ pub struct DoViewChangeHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     /// Highest op-number in this replica's log.
     pub op: u64,
@@ -1876,7 +1900,7 @@ const _: () = {
     assert!(size_of::<DoViewChangeHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(DoViewChangeHeader, op)
-            == offset_of!(DoViewChangeHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(DoViewChangeHeader, configuration_epoch) + size_of::<u64>()
     );
     // op/commit/group/log_view keep their pre-bitset offsets.
     assert!(offset_of!(DoViewChangeHeader, op) == 128);
@@ -2070,7 +2094,9 @@ pub struct StartViewHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     /// Highest op in the new primary's log.
     pub op: u64,
@@ -2096,7 +2122,7 @@ const _: () = {
     // op/commit/group keep their pre-incarnation offsets.
     assert!(
         offset_of!(StartViewHeader, op)
-            == offset_of!(StartViewHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StartViewHeader, configuration_epoch) + size_of::<u64>()
     );
     // `incarnation` is last and 16-aligned, so the struct has no padding.
     assert!(offset_of!(StartViewHeader, incarnation) + size_of::<u128>() == HEADER_SIZE);
@@ -2188,7 +2214,9 @@ pub struct RequestStartViewHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub group: u64,
     pub partition_incarnation: u64,
@@ -2207,7 +2235,7 @@ const _: () = {
     // group keeps its pre-incarnation offset.
     assert!(
         offset_of!(RequestStartViewHeader, group)
-            == offset_of!(RequestStartViewHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStartViewHeader, configuration_epoch) + size_of::<u64>()
     );
     // `incarnation` is last and 16-aligned, so the struct has no padding.
     assert!(offset_of!(RequestStartViewHeader, incarnation) + size_of::<u128>() == HEADER_SIZE);
@@ -2276,7 +2304,9 @@ pub struct RequestPreparesHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     pub from_op: u64,
@@ -2289,7 +2319,7 @@ const _: () = {
     assert!(size_of::<RequestPreparesHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestPreparesHeader, nonce)
-            == offset_of!(RequestPreparesHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestPreparesHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RequestPreparesHeader, reserved) + size_of::<[u8; 80]>() == HEADER_SIZE);
     assert!(offset_of!(RequestPreparesHeader, partition_incarnation) == 168);
@@ -2351,7 +2381,9 @@ pub struct RepairRangeReplyHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     /// `RepairDone`: last op served. `RangeEvicted`: oldest retained op.
@@ -2364,7 +2396,7 @@ const _: () = {
     assert!(size_of::<RepairRangeReplyHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RepairRangeReplyHeader, nonce)
-            == offset_of!(RepairRangeReplyHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RepairRangeReplyHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RepairRangeReplyHeader, reserved) + size_of::<[u8; 88]>() == HEADER_SIZE);
     assert!(offset_of!(RepairRangeReplyHeader, partition_incarnation) == 160);
@@ -2435,7 +2467,9 @@ pub struct RequestStateTransferHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     pub group: u64,
@@ -2446,7 +2480,7 @@ const _: () = {
     assert!(size_of::<RequestStateTransferHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestStateTransferHeader, nonce)
-            == offset_of!(RequestStateTransferHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStateTransferHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(RequestStateTransferHeader, reserved) + size_of::<[u8; 96]>() == HEADER_SIZE
@@ -2519,7 +2553,9 @@ pub struct StateTransferTargetHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     /// Serving primary's applied frontier (`commit_min`) when the descriptor
@@ -2564,7 +2600,7 @@ const _: () = {
     assert!(size_of::<StateTransferTargetHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StateTransferTargetHeader, nonce)
-            == offset_of!(StateTransferTargetHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StateTransferTargetHeader, configuration_epoch) + size_of::<u64>()
     );
     // The pre-existing published offsets. New fields grow into the reserved
     // tail only; a change that moves one of these is a wire break.
@@ -2658,7 +2694,9 @@ pub struct RequestStateChunkHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     pub offset: u64,
@@ -2674,7 +2712,7 @@ const _: () = {
     assert!(size_of::<RequestStateChunkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestStateChunkHeader, nonce)
-            == offset_of!(RequestStateChunkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStateChunkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RequestStateChunkHeader, reserved) + size_of::<[u8; 80]>() == HEADER_SIZE);
     assert!(offset_of!(RequestStateChunkHeader, partition_incarnation) == 168);
@@ -2745,7 +2783,9 @@ pub struct StateChunkHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     pub nonce: u128,
     pub offset: u64,
@@ -2760,7 +2800,7 @@ const _: () = {
     assert!(size_of::<StateChunkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StateChunkHeader, nonce)
-            == offset_of!(StateChunkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StateChunkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(StateChunkHeader, reserved) + size_of::<[u8; 84]>()
@@ -3382,10 +3422,13 @@ impl ConsensusHeader for ForwardCompletionHeader {
                 }),
             Operation::CompleteConsumerGroupRevocation => body_size == Self::REVOCATION_BODY_SIZE,
             Operation::TruncatePartition => body_size == Self::RETENTION_TRUNCATION_BODY_SIZE,
+            Operation::ReportClusterTransition => {
+                ReportClusterTransitionRequest::is_encoded_size(body_size)
+            }
             _ => {
                 return Err(ConsensusError::InvalidField(
-                    "forward completion operation must be a partition completion or a \
-                     retention truncation"
+                    "forward completion operation must be a partition completion, a \
+                     retention truncation or a cluster transition report"
                         .to_string(),
                 ));
             }

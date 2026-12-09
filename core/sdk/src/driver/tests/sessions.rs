@@ -104,7 +104,7 @@ async fn given_no_session_when_a_raw_deferred_call_needs_a_route_should_end_with
             .expect("the call must not wait for its deadline");
         assert_eq!(result, Err(IggyError::Unauthenticated), "{code}");
     }
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -620,7 +620,7 @@ async fn given_a_detached_replica_when_looking_up_a_route_should_try_another_rea
     let binds = fixture.cluster.count(BIND_SESSION_CODE);
     fixture.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [Answer::Refuse(IggyError::Unauthenticated)],
     );
 
@@ -635,7 +635,7 @@ async fn given_a_detached_replica_when_looking_up_a_route_should_try_another_rea
     })
     .await;
     assert_eq!(fixture.cluster.count(POLL_MESSAGES_CODE), 1);
-    assert!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE) > 1);
+    assert!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > 1);
     assert_eq!(fixture.driver.session.fence(), fence);
     assert_eq!(fixture.cluster.count(LOGIN_REGISTER_CODE), 1);
 }
@@ -831,7 +831,7 @@ async fn given_a_first_attempt_when_a_reply_rejects_it_with_stale_client_should_
         (
             SEND_MESSAGES_CODE,
             0,
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             refused.clone(),
         ),
         (GET_STREAMS_CODE, 0, GET_STREAMS_CODE, refused),

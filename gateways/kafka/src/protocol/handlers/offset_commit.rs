@@ -708,6 +708,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 
@@ -767,6 +768,7 @@ mod tests {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: false,
+            cached_login: None,
         };
         assert_eq!(
             access(Some(&unread_anonymous)),

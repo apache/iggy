@@ -36,13 +36,18 @@ pub(in crate::boot) struct LearnerSync {
     /// This node's own learner entry when it runs outside the roster. Its own
     /// admission may not have reached its metadata yet.
     own: Option<Learner>,
+    join_peers: Option<(u64, Vec<DirectoryPeer>)>,
     attempted: Cell<Option<(u64, u64)>>,
 }
 
 impl LearnerSync {
-    pub(in crate::boot) const fn new(own: Option<Learner>) -> Self {
+    pub(in crate::boot) const fn new(
+        own: Option<Learner>,
+        join_peers: Option<(u64, Vec<DirectoryPeer>)>,
+    ) -> Self {
         Self {
             own,
+            join_peers,
             attempted: Cell::new(None),
         }
     }
@@ -64,22 +69,38 @@ impl LearnerSync {
             return;
         }
         let self_node = consensus.node_id();
-        let members = *consensus.members();
-        let bound: Vec<_> = streams
-            .bound_nodes()
-            .into_iter()
-            .filter(|admission| {
-                admission.slot.get() != self_node && members.member(admission.slot.get()).is_none()
-            })
-            .collect();
-        let mut learners: Vec<Learner> = bound
-            .iter()
-            .map(|admission| Learner {
-                node: admission.slot.get(),
-                incarnation: admission.bound_incarnation,
-            })
-            .chain(self.own)
-            .collect();
+        let members = consensus.members();
+        // An admitted node that entered the voters keeps its directory entry.
+        let (peers, mut learners, released) = streams.read(|inner| {
+            let mut peers = Vec::new();
+            let mut learners = Vec::new();
+            for admission in inner.cluster.bound_nodes() {
+                let slot = admission.slot.get();
+                if slot != self_node
+                    && let Some(endpoint) = admission.endpoint.replica_endpoint()
+                {
+                    peers.push(DirectoryPeer {
+                        slot,
+                        endpoint,
+                        certificate: admission.certificate,
+                        storage_incarnation: admission.bound_incarnation,
+                    });
+                    if members.member(slot).is_none()
+                        && inner.cluster.removed_metadata_voter(slot).is_none()
+                    {
+                        learners.push(Learner {
+                            node: slot,
+                            incarnation: admission.bound_incarnation,
+                        });
+                    }
+                }
+            }
+            learners.extend(self.own.filter(|own| {
+                members.member(own.node).is_none()
+                    && inner.cluster.removed_metadata_voter(own.node).is_none()
+            }));
+            (peers, learners, inner.cluster.released_slots())
+        });
         learners.sort_by_key(|learner| learner.node);
         match LearnerSet::new(&members, &learners).map(|set| consensus.register_learners(set)) {
             Ok(Ok(())) => info!(
@@ -103,18 +124,13 @@ impl LearnerSync {
                 return;
             }
         }
-        bus.set_directory_peers(
-            bound
-                .iter()
-                .filter_map(|admission| {
-                    Some(DirectoryPeer {
-                        slot: admission.slot.get(),
-                        endpoint: admission.endpoint.replica_endpoint()?,
-                        storage_incarnation: admission.bound_incarnation,
-                    })
-                })
-                .collect(),
-        );
+        if let Some((admission, peers)) = &self.join_peers
+            && revision < *admission
+        {
+            bus.set_directory_peers(peers.clone());
+            return;
+        }
+        bus.set_placement_directory(peers, released);
     }
 }
 
@@ -147,7 +163,7 @@ mod tests {
 
     #[test]
     fn given_a_refused_learner_sync_when_polling_should_retry_only_after_its_inputs_change() {
-        let sync = LearnerSync::new(None);
+        let sync = LearnerSync::new(None, None);
         assert!(sync.begin_sync(3, 1));
         assert!(!sync.begin_sync(3, 1));
         assert!(sync.begin_sync(3, 2));
