@@ -358,6 +358,78 @@ async fn given_segments_of_either_shape_when_truncated_across_a_shape_change_sho
 }
 
 #[compio::test]
+async fn given_a_shape_roll_truncated_when_the_replacement_extends_the_kept_segment_should_unlink_the_dropped_name_across_a_reboot()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let dropped_name = partition.path().join("00000000000000000002.log");
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares[..3] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    assert!(dropped_name.exists());
+
+    journal.truncate_from(3).await.unwrap();
+    let replacement = placed_prepare(3, prepares[1].header().checksum, 2, 1);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(segment_starts(&journal), [0]);
+    assert!(!dropped_name.exists());
+    drop(journal);
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert!(!dropped_name.exists());
+    assert_eq!(segment_starts(&journal), [0]);
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[2].as_slice(), replacement.as_slice());
+}
+
+#[compio::test]
+async fn given_a_shape_roll_truncated_when_a_crash_loses_the_unlink_before_the_frontier_should_unlink_the_dropped_name_on_reopen()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let dropped_name = partition.path().join("00000000000000000002.log");
+    let mut journal = either_journal(partition.path()).await;
+    let prepares = mixed_prepares();
+    for prepare in &prepares[..3] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    journal.truncate_from(3).await.unwrap();
+    // The new view's certificate, so an open keeps a record past the frontier.
+    journal
+        .certify_log_view(prepares[1].header().view, 2, prepares[1].header().checksum)
+        .await
+        .unwrap();
+    let replacement = placed_prepare(3, prepares[1].header().checksum, 2, 1);
+    journal
+        .append_buffered(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(!dropped_name.exists());
+    drop(journal);
+    // The record reached the disk, the frontier and the unlink did not.
+    std::fs::write(&dropped_name, prepares[2].as_slice()).unwrap();
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert!(!dropped_name.exists());
+    assert_eq!(segment_starts(&journal), [0]);
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[2].as_slice(), replacement.as_slice());
+}
+
+#[compio::test]
 async fn given_placed_segments_when_enabling_either_shape_should_widen_the_layout_and_take_whole_batches()
  {
     let partition = tempdir().unwrap();
