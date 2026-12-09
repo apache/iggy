@@ -539,11 +539,12 @@ actor ClientCore {
 
     var bindSecret: [UInt8] { session.bindSecret }
 
-    /// The connection that stands now, by the epoch it was installed at and
-    /// the address it was dialed at; nil while none stands. Requests made
-    /// between two reads that agree all ran on that connection.
-    var standingConnection: (epoch: UInt64, address: String)? {
-        connection == nil ? nil : (connectionEpoch, connectionAddress)
+    /// The connection that stands now, by the epoch it was installed at, the
+    /// address it was dialed at and the address it reached; nil while none
+    /// stands. Requests made between two reads that agree all ran on that
+    /// connection.
+    var standingConnection: (epoch: UInt64, address: String, reached: String?)? {
+        connection.map { (connectionEpoch, connectionAddress, $0.remoteAddress) }
     }
 
     /// The bound session as a data connection binds to it, at the metadata
@@ -900,10 +901,21 @@ actor ClientCore {
         answer.code == .unauthenticated && ![.nonReplicated, .register, .logout].contains(operation)
     }
 
-    /// The cluster endpoints one request has already been refused on.
-    private struct RosterWalk: Sendable {
-        var visited = Set<String>()
+    /// The cluster nodes one request has already been refused on.
+    struct RosterWalk: Sendable {
+        /// Each node by the spelling it was dialed at and the address its
+        /// connection reached, nil while that is not known.
+        private var visited: [(dialed: String, reached: String?)] = []
         var checkedLeader = false
+
+        mutating func visit(dialed: String, reached: String?) {
+            visited.append((dialed, reached))
+        }
+
+        /// The first entry of `roster` that names none of the visited nodes.
+        func next(in roster: [String]) -> String? {
+            roster.first { entry in !visited.contains { stands(at: entry, dialed: $0.dialed, reached: $0.reached) } }
+        }
     }
 
     /// Moves the connection for a request the current node keeps refusing to
@@ -915,20 +927,20 @@ actor ClientCore {
         defer { routingLock.unlock() }
         if !walk.checkedLeader {
             walk.checkedLeader = true
-            walk.visited.insert(reachedAddress)
+            walk.visit(dialed: currentAddress, reached: connection?.remoteAddress)
             if try await handleLeaderRedirection() {
                 try await connect()
                 return (true, walk)
             }
         }
-        guard let next = nextRosterEndpoint(excluding: walk.visited) else {
+        guard let next = walk.next(in: rosterEndpoints) else {
             return (false, walk)
         }
         // The roster names this node as the metadata leader, yet it keeps
         // refusing: its replica of the target partition group is not that
         // group's primary. Walk the roster instead of replaying into the same
         // refusal.
-        walk.visited.insert(next)
+        walk.visit(dialed: next, reached: nil)
         try await settle(on: next)
         try await connect(settleOffLeader: true)
         return (true, walk)
@@ -1427,10 +1439,6 @@ actor ClientCore {
         return candidates
     }
 
-    private func nextRosterEndpoint(excluding visited: Set<String>) -> String? {
-        rosterEndpoints.first { candidate in !visited.contains { isSameSpelling($0, candidate) } }
-    }
-
     private func establishBounded(_ address: String, candidates: [String]) async throws -> any IggyConnection {
         let endpoint = try Endpoint(parsing: address)
         let timeout = candidates.count > 1 ? min(Self.failoverDialTimeout, configuration.connectTimeout) : configuration.connectTimeout
@@ -1873,11 +1881,6 @@ actor ClientCore {
         var endpoints: [String]?
     }
 
-    /// The node that the connection reached, else the address it dialed. A
-    /// name with an address for each node reaches any of them, and it
-    /// resolves to the address of every node of the roster.
-    private var reachedAddress: String { connection?.remoteAddress ?? currentAddress }
-
     private func checkLeader() async -> LeaderCheck {
         let clock = ContinuousClock()
         let deadline = clock.now + Self.leaderlessWaitBudget
@@ -1904,14 +1907,13 @@ actor ClientCore {
                 continue
             }
             let leaderAddress = leader.tcpAddress
-            let reached = reachedAddress
-            if isSameSpelling(reached, leaderAddress) {
-                return LeaderCheck(redirect: nil, endpoints: endpoints)
+            let onLeader: Bool
+            if let peer = connection?.remoteAddress {
+                onLeader = await isPeer(peer, of: leaderAddress)
+            } else {
+                onLeader = await isSameAddress(currentAddress, leaderAddress)
             }
-            if await isSameAddress(reached, leaderAddress) {
-                return LeaderCheck(redirect: nil, endpoints: endpoints)
-            }
-            return LeaderCheck(redirect: leaderAddress, endpoints: endpoints)
+            return LeaderCheck(redirect: onLeader ? nil : leaderAddress, endpoints: endpoints)
         }
     }
 

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use futures::future::join_all;
 use iggy_common::{ClientState, ClusterNode, IggyError, TransportProtocol};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use tokio::sync::Notify;
 
-/// Bound on one name lookup of a roster entry.
+/// Bound on all the name lookups that match one link to a replica.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One node's `host:port`, bracketing a literal IPv6 address. Appending a
@@ -67,8 +68,10 @@ pub(crate) fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
 /// replica.
 ///
 /// A literal entry compares as an address, and an entry that is a name
-/// matches when one of its addresses is `peer`. `None` when no entry or more
-/// than one matches, and the replica then dials a link of its own.
+/// matches when one of its addresses is `peer`. The names are looked up
+/// together, within one [`RESOLVE_TIMEOUT`]. `None` when no entry or more
+/// than one matches, or when a lookup has not answered by then, and every
+/// replica then dials a link of its own.
 pub(crate) async fn replica_at(peer: SocketAddr, roster: &BTreeMap<u8, String>) -> Option<u8> {
     replica_at_with(peer, roster, resolve_all).await
 }
@@ -84,43 +87,51 @@ where
     R: Fn(String) -> F,
     F: Future<Output = Option<Vec<SocketAddr>>>,
 {
-    let mut found = None;
+    let mut reached = Vec::new();
+    let mut lookups = Vec::new();
     for (id, entry) in roster {
-        let reached = match parse_address(entry) {
-            Some(address) => is_same_socket(address, peer),
-            None => resolve(entry.clone()).await.is_some_and(|addresses| {
-                addresses
-                    .iter()
-                    .any(|&address| is_same_socket(address, peer))
-            }),
-        };
-        if reached {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(*id);
+        // Not `parse_address`: it rewrites `localhost` to `127.0.0.1`, and
+        // only the resolver knows whether that name also reaches `::1`.
+        match SocketAddr::from_str(entry) {
+            Ok(address) if is_same_socket(address, peer) => reached.push(*id),
+            Ok(_) => {}
+            Err(_) => lookups.push((*id, resolve(entry.clone()))),
         }
     }
-    found
+    let lookups = join_all(
+        lookups
+            .into_iter()
+            .map(|(id, lookup)| async move { (id, lookup.await) }),
+    );
+    // A name server can stall, and `lookup_host` has no deadline of its own.
+    // A name still unresolved at the deadline may also reach `peer`, so even
+    // a single match so far does not prove which replica the link reached.
+    let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, lookups).await.ok()?;
+    reached.extend(resolved.into_iter().filter_map(|(id, addresses)| {
+        addresses?
+            .iter()
+            .any(|&address| is_same_socket(address, peer))
+            .then_some(id)
+    }));
+    match reached[..] {
+        [id] => Some(id),
+        _ => None,
+    }
 }
 
 /// A dual-stack socket reports an IPv4 peer as an IPv4-mapped IPv6 address.
-fn is_same_socket(first: SocketAddr, second: SocketAddr) -> bool {
+pub(crate) fn is_same_socket(first: SocketAddr, second: SocketAddr) -> bool {
     first.ip().to_canonical() == second.ip().to_canonical() && first.port() == second.port()
 }
 
 /// Every socket address a host:port spelling resolves to, `None` when the
-/// resolver does not know the name or does not answer in time (which then
-/// matches no peer, at worst costing one extra dial).
+/// resolver does not know the name (which then matches no peer, at worst
+/// costing one extra dial). No deadline: [`replica_at`] bounds all its
+/// lookups with one.
 async fn resolve_all(addr: String) -> Option<Vec<SocketAddr>> {
-    // A resolver that never answers must not hold up the roster, and
-    // `lookup_host` has no deadline of its own. It runs on the runtime's
-    // resolver, because a blocking `getaddrinfo` would stall every task that
-    // shares the worker.
-    let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(addr))
-        .await
-        .ok()?;
-    let resolved: Vec<SocketAddr> = lookup.ok()?.collect();
+    // The runtime's resolver, because a blocking `getaddrinfo` would stall
+    // every task that shares the worker.
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr).await.ok()?.collect();
     (!resolved.is_empty()).then_some(resolved)
 }
 
@@ -290,9 +301,11 @@ impl Drop for ConnectOwner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     const PORT: u16 = 8090;
 
@@ -315,6 +328,29 @@ mod tests {
         }
         let id = host.strip_prefix("node-")?.parse().ok()?;
         Some(vec![replica(id)])
+    }
+
+    /// [`resolve_cluster`], answering after half the lookup deadline.
+    async fn resolve_cluster_slowly(addr: String) -> Option<Vec<SocketAddr>> {
+        tokio::time::sleep(RESOLVE_TIMEOUT / 2).await;
+        resolve_cluster(addr).await
+    }
+
+    /// A resolver that answers only after the lookup deadline, as one stuck
+    /// on an unreachable name server does.
+    async fn resolve_too_late(_addr: String) -> Option<Vec<SocketAddr>> {
+        tokio::time::sleep(RESOLVE_TIMEOUT * 2).await;
+        None
+    }
+
+    /// Each `localhost:<port>` resolves to both loopback addresses, as most
+    /// hosts files list them.
+    async fn resolve_loopback(addr: String) -> Option<Vec<SocketAddr>> {
+        let port = addr.strip_prefix("localhost:")?.parse().ok()?;
+        Some(vec![
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        ])
     }
 
     #[test]
@@ -384,6 +420,57 @@ mod tests {
         assert_eq!(
             replica_at_with(replica(1), &roster, resolve_cluster).await,
             None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_names_that_resolve_slowly_when_matching_a_peer_should_pick_its_replica_within_one_lookup_deadline()
+     {
+        let roster: BTreeMap<u8, String> =
+            (0..3).map(|id| (id, format!("node-{id}:{PORT}"))).collect();
+        let started = Instant::now();
+
+        let found = replica_at_with(replica(2), &roster, resolve_cluster_slowly).await;
+
+        let elapsed = started.elapsed();
+        assert!(elapsed < RESOLVE_TIMEOUT, "matched after {elapsed:?}");
+        assert_eq!(found, Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_literal_match_and_names_that_resolve_too_late_when_matching_should_pick_no_replica_after_one_lookup_deadline()
+     {
+        let mut roster: BTreeMap<u8, String> =
+            (1..4).map(|id| (id, format!("slow-{id}:{PORT}"))).collect();
+        roster.insert(0, replica(0).to_string());
+        let started = Instant::now();
+
+        let found = replica_at_with(replica(0), &roster, resolve_too_late).await;
+
+        let elapsed = started.elapsed();
+        assert!(
+            (RESOLVE_TIMEOUT..=RESOLVE_TIMEOUT + Duration::from_millis(5)).contains(&elapsed),
+            "gave up after {elapsed:?}"
+        );
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn given_a_roster_of_localhost_names_when_a_link_reaches_the_ipv6_loopback_should_pick_its_replica()
+     {
+        let roster: BTreeMap<u8, String> = (0..3)
+            .map(|id| (id, format!("localhost:{}", PORT + u16::from(id))))
+            .collect();
+        let ipv6_peer = SocketAddr::from((Ipv6Addr::LOCALHOST, PORT + 1));
+        let ipv4_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT + 2));
+
+        assert_eq!(
+            replica_at_with(ipv6_peer, &roster, resolve_loopback).await,
+            Some(1)
+        );
+        assert_eq!(
+            replica_at_with(ipv4_peer, &roster, resolve_loopback).await,
+            Some(2)
         );
     }
 
