@@ -57,7 +57,7 @@ Mixed versions and rolling upgrades are unsupported. Binary clients share one lo
 cargo add iggy
 ```
 
-All four transports are included. The crate declares one optional Cargo feature, `ipc`:
+All four transports are included. The shared memory link needs the optional Cargo feature `ipc`:
 
 ```bash
 cargo add iggy --features ipc
