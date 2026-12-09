@@ -144,6 +144,50 @@ async fn given_a_recovery_plan_when_an_empty_partition_installs_it_should_hold_i
     assert_eq!(partition.long_term_floor(), Some(FLOOR));
 }
 
+/// A `geo_tiered` topic recovers into a partition that writes whole batches
+/// next: it holds the recovered placed batches in their own segment, and the
+/// next send goes on after the cutover in its own shape.
+#[compio::test]
+async fn given_a_partition_that_writes_whole_batches_when_installing_a_plan_should_go_on_after_the_cutover()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(empty_partition(root.path())).await;
+    partition.set_places_batches(false);
+    let plan = plan_of(&partition);
+
+    Box::pin(partition.install_recovery_plan(&config, &plan))
+        .await
+        .unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+    Box::pin(partition.on_replicate(checksummed_segment_prepare(1, 0, FLOOR + 4, b"after"))).await;
+    writer.await;
+    Box::pin(commit_on_heartbeat(&mut partition, &config, 1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.consensus().commit_min(), 1);
+    assert_eq!(partition.offset.load(Ordering::Acquire), FLOOR + 4);
+    assert_eq!(partition.long_term_floor(), Some(FLOOR));
+    let shapes: Vec<_> = partition
+        .log
+        .segments()
+        .iter()
+        .map(|segment| {
+            (
+                segment.start_offset,
+                segment.end_offset,
+                segment.holds_placed,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [(FLOOR + 1, FLOOR + 3, true), (FLOOR + 4, FLOOR + 4, false)]
+    );
+}
+
 #[compio::test]
 async fn given_a_plan_of_only_a_manifest_when_installing_should_start_the_offsets_after_its_floor()
 {
