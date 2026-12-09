@@ -68,7 +68,8 @@ const IPC_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A slot stays on TCP after this many of its shared memory links in a row
 /// closed within `reestablish_after` of their move, or within the backoff
-/// base if that is longer. The slot task keeps the
+/// base if that is longer. A link that closes because the session changed
+/// does not count. The slot task keeps the
 /// count across its own TCP redials. Each new task starts it at zero: in a
 /// new client, after a connect that follows a disconnect, for a new or moved
 /// roster entry, and when a connect or a keepalive restarts a slot without a
@@ -217,6 +218,14 @@ struct Slot {
     /// `None` after the task stopped. Only the task of this handle changes
     /// the slot.
     task: Option<AbortHandle>,
+}
+
+/// Why a hold on a link ended.
+enum HoldEnd {
+    LinkClosed,
+    /// The hold closed the link, because a sign-in bound a new session and
+    /// the link carried the old one.
+    SessionChanged,
 }
 
 /// How the task of a slot gets its first link.
@@ -1351,7 +1360,7 @@ impl LinksShared {
                     continue;
                 }
             };
-            let (link, served) = self
+            let (link, served, ended) = self
                 .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES)
                 .await;
             let runs = self.slot_down(id, &link);
@@ -1362,11 +1371,13 @@ impl LinksShared {
                 // of zero every link is stable, and a server that closes each
                 // link right after the move gets a dial and a move at once,
                 // with no end. So a link is stable only after the backoff
-                // base too.
+                // base too. A new session closes the links of the other
+                // replicas with no fault of theirs, so that close does not
+                // count.
                 if served >= self.policy.reestablish_after.max(self.policy.interval) {
                     retry = 0;
                     ipc_failures = 0;
-                } else {
+                } else if matches!(ended, HoldEnd::LinkClosed) {
                     ipc_failures = ipc_failures.saturating_add(1);
                 }
                 if ipc_failures == IPC_MAX_LINK_FAILURES {
@@ -1548,24 +1559,26 @@ impl LinksShared {
 
     /// Holds `link` until it closes, and on the way, if `upgrade`, moves the
     /// slot from a TCP link to a shared memory link. Returns the link that
-    /// closed and how long it served.
-    async fn serve(&self, id: u8, link: Arc<Link>, upgrade: bool) -> (Arc<Link>, Duration) {
+    /// closed, how long it served and why its hold ended.
+    async fn serve(
+        &self,
+        id: u8,
+        link: Arc<Link>,
+        upgrade: bool,
+    ) -> (Arc<Link>, Duration, HoldEnd) {
         let up_since = Instant::now();
         let upgraded = tokio::select! {
             biased;
-            () = self.hold(&link) => None,
-            Some(upgraded) = self.upgrade(id, &link), if upgrade => Some(upgraded),
-        };
-        let Some(upgraded) = upgraded else {
-            return (link, up_since.elapsed());
+            ended = self.hold(&link) => return (link, up_since.elapsed(), ended),
+            Some(upgraded) = self.upgrade(id, &link), if upgrade => upgraded,
         };
         // The requests in flight on the TCP link still get their replies, and
         // the link closes when the last of them drops it. A hold must not see
         // it again: the table no longer has it, so a hold would close it.
         drop(link);
         let up_since = Instant::now();
-        self.hold(&upgraded).await;
-        (upgraded, up_since.elapsed())
+        let ended = self.hold(&upgraded).await;
+        (upgraded, up_since.elapsed(), ended)
     }
 
     /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
@@ -1632,20 +1645,20 @@ impl LinksShared {
 
     /// Waits until `link` closes. When a sign-in binds a new session, a link
     /// that carries an older one closes here: the server keeps that link
-    /// bound to the old session.
-    async fn hold(&self, link: &Arc<Link>) {
+    /// bound to the old session. Returns why the wait ended.
+    async fn hold(&self, link: &Arc<Link>) -> HoldEnd {
         let mut epochs = self.session.subscribe_epoch();
         loop {
             let epoch = *epochs.borrow_and_update();
             if epoch.bound && self.bound_fence(link) != Some(epoch.fence) {
                 link.close();
-                return;
+                return HoldEnd::SessionChanged;
             }
             tokio::select! {
-                () = link.closed() => return,
+                () = link.closed() => return HoldEnd::LinkClosed,
                 changed = epochs.changed() => {
                     if changed.is_err() {
-                        return;
+                        return HoldEnd::LinkClosed;
                     }
                 }
             }
