@@ -147,7 +147,7 @@ impl TcpClientFactory {
             tls_domain: self.tls_domain.clone(),
             tls_ca_file: self.tls_ca_file.clone(),
             tls_validate_certificate: self.tls_validate_certificate,
-            ipc: self.ipc,
+            ipc_enabled: self.ipc,
             ipc_name: self.ipc_name.clone(),
             ..TcpClientConfig::default()
         }
@@ -350,7 +350,7 @@ mod tests {
     fn given_ipc_flags_when_configuring_clients_should_ask_for_the_link() {
         let config = tcp_factory(&["--ipc", "--ipc-name", IPC_NAME]).config();
 
-        assert!(config.ipc);
+        assert!(config.ipc_enabled);
         assert_eq!(config.ipc_name, IPC_NAME);
     }
 
@@ -358,7 +358,7 @@ mod tests {
     fn given_default_tcp_flags_when_configuring_clients_should_keep_every_client_on_tcp() {
         let config = tcp_factory(&[]).config();
 
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
         assert_eq!(config.ipc_name, "");
     }
 

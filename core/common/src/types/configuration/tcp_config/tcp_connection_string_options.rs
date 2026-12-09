@@ -34,7 +34,7 @@ pub struct TcpConnectionStringOptions {
     reconnection: TcpClientReconnectionConfig,
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
-    ipc: bool,
+    ipc_enabled: bool,
     ipc_name: String,
 }
 
@@ -84,8 +84,8 @@ impl TcpConnectionStringOptions {
     }
 
     /// Whether the string asks for the shared memory link, with `ipc=true`.
-    pub fn ipc(&self) -> bool {
-        self.ipc
+    pub fn ipc_enabled(&self) -> bool {
+        self.ipc_enabled
     }
 
     /// The `ipc_name` option, empty when the string has none.
@@ -137,7 +137,7 @@ impl TcpConnectionStringOptions {
             reconnection,
             heartbeat_interval,
             nodelay,
-            ipc: false,
+            ipc_enabled: false,
             ipc_name: String::new(),
         }
     }
@@ -212,7 +212,7 @@ impl TcpConnectionStringOptions {
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
             "ipc" => {
-                self.ipc = value
+                self.ipc_enabled = value
                     .parse::<bool>()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
@@ -242,7 +242,7 @@ impl Default for TcpConnectionStringOptions {
             reconnection: TcpClientReconnectionConfig::default(),
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
-            ipc: false,
+            ipc_enabled: false,
             ipc_name: String::new(),
         }
     }
@@ -504,14 +504,14 @@ mod tests {
     #[test]
     fn should_leave_ipc_off_and_unnamed_by_default() {
         let options = TcpConnectionStringOptions::default();
-        assert!(!options.ipc());
+        assert!(!options.ipc_enabled());
         assert_eq!(options.ipc_name(), "");
         let config = TcpClientConfig::default();
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
         assert_eq!(config.ipc_name, "");
         for options in ["", "nodelay=true"] {
             let config = client_config(options).unwrap();
-            assert!(!config.ipc, "{options}");
+            assert!(!config.ipc_enabled, "{options}");
             assert!(config.ipc_name.is_empty(), "{options}");
         }
     }
@@ -519,19 +519,19 @@ mod tests {
     #[test]
     fn should_propagate_ipc_and_ipc_name_to_tcp_client_config() {
         let config = client_config("ipc=true&ipc_name=replica_1-A").unwrap();
-        assert!(config.ipc);
+        assert!(config.ipc_enabled);
         assert_eq!(config.ipc_name, "replica_1-A");
 
         let config = client_config("ipc_name=replica_1-A").unwrap();
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
         assert_eq!(config.ipc_name, "replica_1-A");
 
         let config = client_config("ipc=true").unwrap();
-        assert!(config.ipc);
+        assert!(config.ipc_enabled);
         assert_eq!(config.ipc_name, "");
 
         let config = client_config("ipc=true&ipc_name=first&ipc=false&ipc_name=second").unwrap();
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
         assert_eq!(config.ipc_name, "second");
 
         let config = client_config("ipc=true&ipc_name=first&ipc_name=").unwrap();

@@ -47,8 +47,8 @@ pub struct TcpClientConfig {
     pub nodelay: bool,
     /// Whether the client tries to move each connection to a server on the same
     /// host to the shared memory link. For the requirements, see
-    /// [`crate::TcpClientConfigBuilder::with_ipc`].
-    pub ipc: bool,
+    /// [`crate::TcpClientConfigBuilder::with_ipc_enabled`].
+    pub ipc_enabled: bool,
     /// Replaces the TCP port in the name of the shared memory link. It must
     /// equal `ipc.name` of the server and pass [`is_valid_ipc_name`].
     /// If empty, the name uses the TCP port that the client dials.
@@ -69,7 +69,7 @@ impl Default for TcpClientConfig {
             pending_operations: PendingOperationsConfig::default(),
             reconnection: TcpClientReconnectionConfig::default(),
             nodelay: false,
-            ipc: false,
+            ipc_enabled: false,
             ipc_name: String::new(),
         }
     }
@@ -88,7 +88,7 @@ impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
             reconnection: connection_string.options().reconnection().to_owned(),
             heartbeat_interval: connection_string.options().heartbeat_interval(),
             nodelay: connection_string.options().nodelay(),
-            ipc: connection_string.options().ipc(),
+            ipc_enabled: connection_string.options().ipc_enabled(),
             ipc_name: connection_string.options().ipc_name().into(),
         }
     }
