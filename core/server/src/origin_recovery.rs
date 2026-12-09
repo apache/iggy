@@ -269,11 +269,13 @@ pub struct PartitionReport {
     pub dropped: Vec<DroppedReport>,
     /// `geo` or `geo_tiered`, as the topic object last named it.
     pub geo_mode: &'static str,
-    /// The topic wrote its messages to the retired cluster's disks before
-    /// the store, so that cluster may have committed messages past the
-    /// cutover that never reached the store. Nothing in the store counts
-    /// them, and the recovery gives the next message the offset after the
-    /// cutover.
+    /// The retired cluster may have committed messages past the cutover
+    /// that never reached the store: whole batches it wrote in the
+    /// `geo_tiered` mode and had not rewritten yet. Nothing in the store
+    /// counts them, and the recovery gives the next message the offset
+    /// after the cutover. A `geo` topic may have been `geo_tiered` for a
+    /// while, and the store keeps no record of that, so every partition
+    /// says so.
     pub unuploaded_tail_lost: bool,
 }
 
@@ -754,7 +756,7 @@ impl PartitionReport {
                 TopicGeoMode::GeoTiered => "geo_tiered",
                 TopicGeoMode::GeoLink => "geo_link",
             },
-            unuploaded_tail_lost: geo_mode == TopicGeoMode::GeoTiered,
+            unuploaded_tail_lost: true,
         }
     }
 }
@@ -1189,9 +1191,10 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 topic_id = partition.topic_id,
                 partition_id = partition.partition_id,
                 cutover_through = ?partition.cutover_through,
-                "the retired cluster wrote this geo_tiered partition to its disks before the \
-                 store; what it committed past the cutover and had not yet written to the store \
-                 is lost, and the store does not record how much"
+                "the retired cluster may have written whole batches of this partition to its \
+                 disks before the store, in the geo_tiered mode or before a switch to geo; what \
+                 it committed past the cutover and had not yet written to the store is lost, \
+                 and the store does not record how much"
             );
         }
         if let Some(conflict_at) = partition.conflict_at {
@@ -1498,9 +1501,11 @@ mod tests {
 
     /// Nothing in the store counts what a `geo_tiered` topic committed past
     /// its last rewrite, so the report says the tail may be lost instead of
-    /// naming offsets it cannot know. A `geo` topic's tail is in its proofs.
+    /// naming offsets it cannot know. A topic now in the `geo` mode may have
+    /// committed whole batches before its switch from `geo_tiered`, and lost
+    /// them with the disks before the rewrite, so its tail is flagged too.
     #[test]
-    fn given_partitions_of_both_modes_when_reporting_should_flag_only_the_geo_tiered_tail() {
+    fn given_partitions_of_both_modes_when_reporting_should_flag_the_tail_of_each() {
         let recovery = OriginRecovery {
             retired_cluster_uid: RETIRED,
             adopt_unproven: false,
@@ -1539,7 +1544,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(flags, [(3, "geo", false), (4, "geo_tiered", true)]);
+        assert_eq!(flags, [(3, "geo", true), (4, "geo_tiered", true)]);
     }
 
     #[test]

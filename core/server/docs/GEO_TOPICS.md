@@ -1828,7 +1828,9 @@ mode past the last long-term rewrite lived only on the lost disks, and nothing i
 says how much of it there was. The recovery takes the long-term segments and any proven batches
 that follow them without a gap, gives the next message the offset after the cutover, and flags
 the partition with `unuploaded_tail_lost` in its report. It logs a warning for each such
-partition.
+partition. A topic in the `geo` mode may have been `geo_tiered` for a while, and a switch to
+`geo` does not wait for the rewrite of what it committed before, so the store cannot rule out
+such a tail there either. The report flags every partition of a `geo` or `geo_tiered` topic.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
