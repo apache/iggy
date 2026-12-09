@@ -21,6 +21,10 @@
 //! socket therefore carries a [`ConnectionPermit`] to its owning shard, and
 //! the permit frees its slot on drop.
 //!
+//! One slot stands for one file descriptor. A shared memory link has no
+//! client socket and holds many descriptors, so its permit takes one slot
+//! for each of them.
+//!
 //! One node runs per process. Its cap uses a single static counter. After
 //! delegation the permit also holds the gauge of the shard serving the socket.
 
@@ -58,7 +62,8 @@ impl ConnectionCap {
         }
     }
 
-    /// Sockets of this process that hold a permit now.
+    /// Slots that the permits of this process hold now. A socket holds one
+    /// slot, and a shared memory link holds one for each of its descriptors.
     #[must_use]
     pub fn live(&self) -> usize {
         LIVE_CONNECTIONS.load(Ordering::Relaxed)
@@ -67,19 +72,26 @@ impl ConnectionCap {
     /// Take a slot for a socket that was just accepted, or `None` at the
     /// cap. The caller closes a refused socket by dropping it.
     pub fn try_acquire(&self) -> Option<ConnectionPermit> {
+        self.try_acquire_slots(NonZeroUsize::MIN)
+    }
+
+    /// Take `slots` slots for one connection that holds that many file
+    /// descriptors, or `None` if the cap has fewer free. It takes all of
+    /// them or none.
+    pub fn try_acquire_slots(&self, slots: NonZeroUsize) -> Option<ConnectionPermit> {
         if let Some(max) = self.max.map(NonZeroUsize::get) {
             let admitted =
                 LIVE_CONNECTIONS.try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-                    (live < max).then_some(live + 1)
+                    live.checked_add(slots.get()).filter(|&taken| taken <= max)
                 });
             if let Err(live) = admitted {
                 self.log_refusal(live, max, Instant::now());
                 return None;
             }
         } else {
-            let _: usize = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+            let _: usize = LIVE_CONNECTIONS.fetch_add(slots.get(), Ordering::Relaxed);
         }
-        Some(ConnectionPermit { shard: None })
+        Some(ConnectionPermit { slots, shard: None })
     }
 
     fn log_refusal(&self, live: usize, max: usize, now: Instant) {
@@ -103,13 +115,15 @@ impl ConnectionCap {
     }
 }
 
-/// The slot of one open client socket in the [`ConnectionCap`].
+/// The slot of one open client socket in the [`ConnectionCap`], or the
+/// slots of one shared memory link.
 ///
 /// It travels with the socket to the owning shard and must drop only after
 /// the socket closes: dropping it frees the slot.
 #[derive(Debug)]
 #[must_use = "dropping the permit frees the slot at once"]
 pub struct ConnectionPermit {
+    slots: NonZeroUsize,
     shard: Option<Gauge>,
 }
 
@@ -130,7 +144,7 @@ impl Drop for ConnectionPermit {
         if let Some(shard) = &self.shard {
             let _: i64 = shard.dec();
         }
-        let _: usize = LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        let _: usize = LIVE_CONNECTIONS.fetch_sub(self.slots.get(), Ordering::Relaxed);
     }
 }
 
@@ -142,6 +156,7 @@ mod tests {
 
     const REFUSAL_MESSAGE: &str =
         "message_bus.connections_max reached, closing new client connections";
+    const LINK_SLOTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
     fn refusal_warnings(events: &[LoggedEvent]) -> Vec<(Level, [Option<&str>; 3])> {
         events
@@ -219,11 +234,40 @@ mod tests {
         );
         drop(third);
 
+        let cap = ConnectionCap::new(LINK_SLOTS.checked_add(1));
+        let socket = cap.try_acquire().expect("the first slot is free");
+        let link = cap
+            .try_acquire_slots(LINK_SLOTS)
+            .expect("a link that fills the cap exactly is admitted");
+        assert_eq!(
+            cap.live(),
+            1 + LINK_SLOTS.get(),
+            "a link takes all of its slots"
+        );
+        drop(link);
+        assert_eq!(cap.live(), 1, "a dropped link frees all of its slots");
+
+        let other_socket = cap.try_acquire().expect("the second slot is free");
+        assert!(
+            cap.try_acquire_slots(LINK_SLOTS).is_none(),
+            "the cap refuses a link that is one slot too large"
+        );
+        assert_eq!(cap.live(), 2, "a refused link takes no slot");
+        drop((socket, other_socket));
+
         let uncapped = ConnectionCap::new(None);
         let permits: Vec<_> = (0..1000).map(|_| uncapped.try_acquire()).collect();
         assert!(permits.iter().all(Option::is_some));
         assert_eq!(uncapped.live(), 1000, "no cap still counts");
         drop(permits);
+        let link = uncapped.try_acquire_slots(LINK_SLOTS);
+        assert!(link.is_some());
+        assert_eq!(
+            uncapped.live(),
+            LINK_SLOTS.get(),
+            "no cap still counts every slot of a link"
+        );
+        drop(link);
         assert_eq!(uncapped.live(), 0);
         assert_eq!(cap.live(), 0);
     }

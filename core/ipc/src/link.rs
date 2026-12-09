@@ -36,6 +36,7 @@ use iceoryx2::port::notifier::{Notifier, NotifierNotifyError};
 use iceoryx2::port::update_connections::{ConnectionFailure, UpdateConnections};
 use iceoryx2::prelude::PortFactory;
 use iceoryx2::service::Service;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
@@ -49,6 +50,14 @@ pub const IPC_BORROW_CHUNKS: u32 = 4;
 /// Deadline of a handshake on both sides. The server also removes a
 /// connection whose client did not join inside this time.
 pub const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// File descriptors that the server side of one link holds while its client
+/// is attached.
+///
+/// iceoryx2 keeps the descriptor of each segment, file and socket of the
+/// link open. The server weights the link by this number in its cap on
+/// client connections. The test in `tests/link_fds.rs` measures it.
+pub const IPC_SERVER_FDS_PER_LINK: NonZeroUsize = NonZeroUsize::new(15).unwrap();
 
 /// Samples of `up` that the server holds at one time. Its reader copies
 /// each chunk into a message buffer and then drops the sample.

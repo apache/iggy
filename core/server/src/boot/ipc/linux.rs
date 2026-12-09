@@ -27,7 +27,7 @@ use futures::FutureExt;
 use iggy_ipc::config::{ServerService, server_config};
 use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus, IPC_VERSION};
 use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
-use iggy_ipc::link::{IPC_BORROW_CHUNKS, IPC_WINDOW_CHUNKS};
+use iggy_ipc::link::{IPC_BORROW_CHUNKS, IPC_SERVER_FDS_PER_LINK, IPC_WINDOW_CHUNKS};
 use iggy_ipc::name::{Instance, ServerKey};
 use iggy_ipc::nodes::{IPC_DEAD_CLIENT_SWEEP_INTERVAL, other_release_files, sweep_dead_nodes};
 use iggy_ipc::stream::StreamLimits;
@@ -264,7 +264,7 @@ impl Handshake {
             Ok(address) => address,
             Err(status) => return self.refuse(status),
         };
-        let Some(permit) = self.connections.try_acquire() else {
+        let Some(permit) = self.connections.try_acquire_slots(IPC_SERVER_FDS_PER_LINK) else {
             return self.refuse(ConnectStatus::Busy);
         };
         let client_node = request.node_id;
