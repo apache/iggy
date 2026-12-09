@@ -411,8 +411,60 @@ EOF
     > "$HELM_RENDER_DIR/extra-claim-init.yaml"
   grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-claim-init.yaml"
 
+  cat > "$HELM_RENDER_DIR/extra-nfs-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      nfs:
+        server: nfs.example.com
+        path: /iggy
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-nfs-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-nfs.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-nfs.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-nfs-read-only-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      nfs:
+        server: nfs.example.com
+        path: /iggy
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-nfs-read-only-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-nfs-read-only.yaml"
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-nfs-read-only.yaml"; then
+    echo "Error: a read-only extra NFS mount set an update strategy" >&2
+    exit 1
+  fi
+
+  cat > "$HELM_RENDER_DIR/extra-host-path-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      hostPath:
+        path: /var/lib/iggy
+        type: DirectoryOrCreate
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-host-path-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-host-path.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-host-path.yaml"
+
   if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-volumes.yaml"; then
-    echo "Error: extra volumes without a PVC set an update strategy" >&2
+    echo "Error: the configMap and emptyDir CA bundle volumes set an update strategy" >&2
     exit 1
   fi
 

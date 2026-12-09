@@ -220,9 +220,13 @@ server:
   # replacement pod that cannot bind host ports the outgoing pod still holds;
   # `Recreate` when persistence is enabled, because a rolling update starts the
   # replacement server while the outgoing one is still running on the volume;
-  # `Recreate` when a PersistentVolumeClaim from `extraVolumes` is mounted
-  # writable, for the same reason, since `IGGY_PATH` can put the data
-  # directory there; and the Kubernetes default otherwise.
+  # `Recreate` when a volume from `extraVolumes` is mounted writable by the
+  # server or an init container, for the same reason, since `IGGY_PATH` can
+  # put the data directory there. Every volume source counts except
+  # `configMap`, `secret`, `downwardAPI`, `projected`, `image`, `emptyDir`,
+  # `ephemeral` and `gitRepo`, which cannot carry data from one pod to the next,
+  # and a source or mount with `readOnly: true` does not count. The Kubernetes
+  # default applies otherwise.
   strategy: {}
 
   # -- Extra command-line arguments appended to the server entrypoint, e.g.
