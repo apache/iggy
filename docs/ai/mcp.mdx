@@ -176,6 +176,20 @@ An uncertain result is not proof that the operation failed. Keep the same MCP pr
 | `create_personal_access_token` | Create a PAT |
 | `delete_personal_access_token` | Delete a PAT |
 
+### Tool annotations
+
+Each tool carries MCP tool annotations, so a client can tell what a call does before it runs it. This server sets the open-world hint to false on every tool, because each call goes only to the configured Iggy server. That hint does not mean that the returned data is trusted. Message payloads come from any producer, so treat the output of `poll_messages` as untrusted input.
+
+- The `get_*` tools, `ping` and `snapshot` are read-only.
+- The create tools other than `create_partitions`, and `send_messages`, are additive. On a topic with a max size, retention can still delete the oldest messages after a send. That is the retention limit the topic already has, and a send does not change it. All other write tools are destructive, so a client can ask for confirmation first.
+- `create_partitions` is destructive because it lowers the retention limit of each existing partition. The max size of a topic is split between its partitions, so each existing partition then keeps less, and retention can delete its oldest messages.
+- `poll_messages` is destructive because a committing poll moves the stored consumer offset. A client that blocks or confirms destructive tools does the same for a poll without commit.
+- `resolve_operation` is destructive because it can replay a retained delete.
+- `abandon_operation` is destructive because it drops the retained operation. After that, the MCP process can no longer resolve the operation or learn its outcome.
+- `send_messages` and `create_partitions` are not idempotent, because each call adds more messages or partitions. `delete_partitions` and `delete_segments` are not idempotent, because each call deletes more partitions or segments. `poll_messages` is not idempotent, because a committing poll moves the stored offset.
+- The other delete tools, the update and store tools, `change_password`, `create_topic` and `create_consumer_group` are not idempotent, because a repeat can change a resource that another client created between the two calls. After a delete, another client can create a new resource with the same name, or with the same numeric id, because the server reuses the ids of deleted streams, topics and users. A repeated call then deletes or changes the new resource. For example, a repeated `update_permissions` replaces the permissions of the new user, and a repeated `create_topic` adds a topic to the new stream. A repeated `store_consumer_offset` also moves the offset of the shared MCP consumer back if a committing poll ran in between.
+- `create_stream`, `create_user`, `create_personal_access_token`, `resolve_operation` and `abandon_operation` are idempotent. Here, idempotent means that a repeat has no effect beyond the first call, and cannot change a resource that another client created in between. A second create returns "already exists", and a second resolve or abandon of the same operation changes nothing. If another client deletes the stream or user in between, a repeated create makes it again under the same name. An `operation_id` is valid only in the `iggy-mcp` process that returned it. After a restart, the process numbers its operations from 1 again, so an old `operation_id` can name a different operation.
+
 ## Resource options
 
 Create and update tools use the current resource option contract. Updates change only supplied fields and reset keys. Stream keys are create-only and never returned. Topic compression and storage policies cannot change after creation. Tool schemas describe the accepted fields.

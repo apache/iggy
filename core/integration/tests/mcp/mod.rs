@@ -179,8 +179,67 @@ async fn should_list_tools(harness: &TestHarness) {
         .await
         .expect("Failed to list tools");
 
-    assert!(!tools.tools.is_empty());
-    assert_eq!(tools.tools.len(), 42);
+    let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "abandon_operation",
+            "change_password",
+            "create_consumer_group",
+            "create_partitions",
+            "create_personal_access_token",
+            "create_stream",
+            "create_topic",
+            "create_user",
+            "delete_consumer_group",
+            "delete_consumer_offset",
+            "delete_partitions",
+            "delete_personal_access_token",
+            "delete_segments",
+            "delete_stream",
+            "delete_topic",
+            "delete_user",
+            "get_client",
+            "get_clients",
+            "get_cluster_metadata",
+            "get_consumer_group",
+            "get_consumer_groups",
+            "get_consumer_offset",
+            "get_me",
+            "get_partitions",
+            "get_personal_access_tokens",
+            "get_stats",
+            "get_stream",
+            "get_streams",
+            "get_topic",
+            "get_topics",
+            "get_user",
+            "get_users",
+            "ping",
+            "poll_messages",
+            "resolve_operation",
+            "send_messages",
+            "snapshot",
+            "store_consumer_offset",
+            "update_permissions",
+            "update_stream",
+            "update_topic",
+            "update_user",
+        ]
+    );
+    let annotations = |name: &str| {
+        tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .and_then(|tool| tool.annotations.as_ref())
+            .unwrap_or_else(|| panic!("{name} has no annotations"))
+    };
+    assert_eq!(annotations("get_stream").read_only_hint, Some(true));
+    assert_eq!(annotations("delete_stream").destructive_hint, Some(true));
+    assert_eq!(annotations("delete_stream").idempotent_hint, Some(false));
+    assert_eq!(annotations("send_messages").destructive_hint, Some(false));
 }
 
 #[iggy_harness(server(mcp))]
