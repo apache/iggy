@@ -847,11 +847,17 @@ fn store_geo_topic(inner: &mut StreamsInner, mode: &str, durability: &str) {
     inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0].set_options(options);
 }
 
+/// The patch as the metadata primary builds it, with the marker of the
+/// critical key it sets.
 fn geo_mode_patch(mode: &str) -> UpdateTopicResolvedRequest {
     let mut explicit = ResourceOptions::new();
     explicit.insert(
         HeaderKey::from(OptionKey::GeoMode),
         OptionValue::explicit(HeaderValue::try_from(mode).unwrap()),
+    );
+    explicit.insert(
+        HeaderKey::from(OptionKey::CriticalKeys),
+        OptionValue::explicit(iggy_common::critical_keys_marker(&[OptionKey::GeoMode]).unwrap()),
     );
     UpdateTopicResolvedRequest {
         stream_id: WireIdentifier::numeric(0),

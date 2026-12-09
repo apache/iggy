@@ -888,11 +888,14 @@ pub enum PatchError {
 
 /// Whether every key that `explicit` sets names one that an update can change
 /// on a geo topic. The names alone decide, so every build gives the same
-/// verdict for them.
+/// verdict for them. The primary adds the `critical_keys` marker to a patch
+/// that sets `geo_mode`, a critical key, so the marker passes too.
 fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .all(|entry| names_a(entry.key, OptionKey::is_geo_updatable))
+    explicit.into_iter().all(|entry| {
+        names_a(entry.key, |key| {
+            key == OptionKey::CriticalKeys || key.is_geo_updatable()
+        })
+    })
 }
 
 /// Whether a key that `explicit` sets names a duration of a geo topic.

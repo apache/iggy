@@ -904,6 +904,8 @@ impl TryFrom<UpdateTopic> for TopicUpdateOptions {
             local_retention_age: None,
             local_retention_size: None,
             geo_durations: GeoTopicDurations::default(),
+            // `options` carries it, as every other geo topic option.
+            geo_mode: None,
             read_cache: TopicReadCache::default(),
             reset,
             raw_reset,
