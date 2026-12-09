@@ -16,6 +16,7 @@
 // under the License.
 
 using System.Text.Json.Serialization;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Headers;
 using Apache.Iggy.IggyClient;
 using Apache.Iggy.JsonConverters;
@@ -75,8 +76,9 @@ public sealed class TopicUpdate
     ///     changes nothing.
     /// </summary>
     /// <remarks>
-    ///     This and the five durations below are the only settings an update changes on a geo topic, besides
-    ///     <see cref="ReadCacheSize" /> and <see cref="ReadAhead" />, and the server refuses them on a normal topic.
+    ///     On a geo topic an update changes only this and the five durations below, <see cref="GeoMode" />, the two
+    ///     local retention limits, <see cref="ReadCacheSize" /> and <see cref="ReadAhead" />. The server refuses the
+    ///     six durations on a normal topic.
     ///     Zero is a value for them and is sent, and a negative span is refused before anything is sent. They have no
     ///     default, so the server refuses a reset of them.
     /// </remarks>
@@ -102,6 +104,15 @@ public sealed class TopicUpdate
 
     /// <summary>The longest wait between two long-term rewrites of a partition, at least one second.</summary>
     public TimeSpan? LongTermRewriteMaxInterval { get; init; }
+
+    /// <summary>The mode to switch a geo topic to. Null keeps its mode.</summary>
+    /// <remarks>
+    ///     The server switches only between <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />,
+    ///     into <see cref="Enums.GeoMode.Geo" /> only when both durabilities of the topic are persisted. It refuses
+    ///     every other change of mode, and a mode on a normal topic, with error code 4042,
+    ///     <c>invalid_option_value</c>. A mode has no default, so a reset of it is refused.
+    /// </remarks>
+    public GeoMode? GeoMode { get; init; }
 
     /// <summary>
     ///     The new memory in bytes that each node keeps for what the topic's reads fetch from the object store. Zero
@@ -184,6 +195,11 @@ public sealed class TopicUpdate
             nameof(PositionsResumeTimeout));
         SetGeoDuration(set, TopicOptionKey.LongTermRewriteMaxInterval, LongTermRewriteMaxInterval,
             nameof(LongTermRewriteMaxInterval));
+
+        if (GeoMode is { } geoMode)
+        {
+            set[OptionKeys.Describe(TopicOptionKey.GeoMode).Name] = OptionKeys.GeoModeValue(geoMode, nameof(GeoMode));
+        }
 
         if (ReadCacheSize is { } readCacheSize)
         {
