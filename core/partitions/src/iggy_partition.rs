@@ -217,7 +217,7 @@ where
     pub(crate) long_term_deletes: Box<crate::long_term_delete::LongTermDeletes>,
     /// What this replica publishes of the partition's manifest while it is
     /// the primary.
-    pub(crate) manifest_publishes: crate::manifest_publish::ManifestPublishes,
+    pub(crate) manifest_publishes: Option<Box<crate::manifest_publish::ManifestPublishes>>,
     /// The rewrite of this partition's placed batches into long-term
     /// segments, while this replica is the primary. Behind a pointer, as the
     /// merges are.

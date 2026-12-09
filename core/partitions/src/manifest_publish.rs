@@ -453,6 +453,7 @@ where
     #[must_use]
     pub fn manifest_receipt(&mut self) -> ManifestReceipt {
         self.manifest_publishes
+            .get_or_insert_default()
             .receipt
             .get_or_insert_default()
             .clone()
@@ -466,7 +467,7 @@ where
     pub fn manifest_awaits_first_pass(&self) -> bool {
         self.places_batches()
             && self.publishes_manifest()
-            && self.manifest_publishes.view != Some(self.consensus().view())
+            && self.manifest_publishes_in_current_view().is_none()
     }
 
     /// When this replica, the primary of a partition that places its
@@ -479,11 +480,9 @@ where
     /// not publish.
     #[must_use]
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
-        let publishes = &self.manifest_publishes;
-        let owes = publishes.running.is_none()
-            && self.places_batches()
-            && publishes.view == Some(self.consensus().view())
-            && self.publishes_manifest();
+        let publishes = self.manifest_publishes_in_current_view()?;
+        let owes =
+            publishes.running.is_none() && self.places_batches() && self.publishes_manifest();
         if !owes {
             return None;
         }
@@ -496,10 +495,11 @@ where
     /// passed by `now` since the last store started.
     #[must_use]
     pub fn manifest_store_held(&self, now: IggyTimestamp) -> bool {
-        let publishes = &self.manifest_publishes;
+        let Some(publishes) = self.manifest_publishes_in_current_view() else {
+            return false;
+        };
         publishes.running.is_none()
             && self.places_batches()
-            && publishes.view == Some(self.consensus().view())
             && publishes
                 .next_store_at()
                 .is_some_and(|next| now.as_micros() < next)
@@ -522,13 +522,20 @@ where
         now: IggyTimestamp,
     ) -> Option<(u64, PartitionManifest, TierScopeToken)> {
         if !self.publishes_manifest() {
-            self.manifest_publishes = ManifestPublishes::default();
+            self.manifest_publishes = None;
             return None;
         }
         let manifest = self.manifest(now)?;
         let progress = ManifestProgress::from(&manifest);
         let paced = self.places_batches();
-        let publishes = self.manifest_publishes_of_this_view();
+        let view = self.consensus().view();
+        let publishes = self.manifest_publishes.get_or_insert_default();
+        if publishes.view != Some(view) {
+            **publishes = ManifestPublishes {
+                view: Some(view),
+                ..ManifestPublishes::default()
+            };
+        }
         if publishes.running.is_some()
             || (publishes.published == Some(progress) && !publishes.repeat_due(now))
             || (paced
@@ -542,8 +549,8 @@ where
         let token = scope.token();
         self.manifest_publish_jobs += 1;
         let id = self.manifest_publish_jobs;
-        self.manifest_publishes.running = Some((id, progress, scope));
-        self.manifest_publishes.started_at = Some(now);
+        publishes.running = Some((id, progress, scope));
+        publishes.started_at = Some(now);
         Some((id, manifest, token))
     }
 
@@ -561,24 +568,26 @@ where
         outcome: &ManifestPublishOutcome,
         now: IggyTimestamp,
     ) -> bool {
-        let awaited = self
-            .manifest_publishes
+        let Some(publishes) = &self.manifest_publishes else {
+            return false;
+        };
+        let awaited = publishes
             .running
             .as_ref()
             .is_some_and(|(running, _, _)| *running == id);
         if !awaited {
             return false;
         }
-        if !self.publishes_manifest()
-            || self.manifest_publishes.view != Some(self.consensus().view())
-        {
-            self.manifest_publishes = ManifestPublishes::default();
+        if !self.publishes_manifest() || publishes.view != Some(self.consensus().view()) {
+            self.manifest_publishes = None;
             return false;
         }
         let namespace_raw = self.namespace().inner();
         let view = self.consensus().view();
         let long_term = self.places_batches().then(|| self.long_term_progress());
-        let publishes = &mut self.manifest_publishes;
+        let Some(publishes) = &mut self.manifest_publishes else {
+            return false;
+        };
         let Some((_, progress, _scope)) = publishes.running.take() else {
             return false;
         };
@@ -627,7 +636,8 @@ where
         let now = now.as_micros();
         IggyTimestamp::from(
             self.manifest_publishes
-                .next_store_at()
+                .as_deref()
+                .and_then(ManifestPublishes::next_store_at)
                 .map_or(now, |next| next.max(now)),
         )
     }
@@ -635,9 +645,7 @@ where
     /// What the manifest this view last stored holds, `None` before its
     /// first one.
     pub(crate) fn stored_manifest_progress(&self) -> Option<ManifestProgress> {
-        self.manifest_publishes
-            .published
-            .filter(|_| self.manifest_publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes_in_current_view()?.published
     }
 
     /// Whether the manifest this view last stored already leaves out every
@@ -647,11 +655,8 @@ where
         let Some(trim_point) = self.chain_trim_point() else {
             return true;
         };
-        self.manifest_publishes.view == Some(self.consensus().view())
-            && self
-                .manifest_publishes
-                .published
-                .is_some_and(|published| published.trim_point >= Some(trim_point))
+        self.stored_manifest_progress()
+            .is_some_and(|published| published.trim_point >= Some(trim_point))
     }
 
     /// Whether this replica is the one that deletes the partition's objects
@@ -662,17 +667,10 @@ where
         self.deletes_objects() && !self.manifest_covers_trim_point()
     }
 
-    /// The publish state of the current view. What an earlier view left is
-    /// dropped, and its job cancelled.
-    fn manifest_publishes_of_this_view(&mut self) -> &mut ManifestPublishes {
-        let view = self.consensus().view();
-        if self.manifest_publishes.view != Some(view) {
-            self.manifest_publishes = ManifestPublishes {
-                view: Some(view),
-                ..ManifestPublishes::default()
-            };
-        }
-        &mut self.manifest_publishes
+    fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
+        self.manifest_publishes
+            .as_deref()
+            .filter(|publishes| publishes.view == Some(self.consensus().view()))
     }
 }
 

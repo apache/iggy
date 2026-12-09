@@ -99,7 +99,7 @@ where
             object_deletes: ObjectDeletes::default(),
             long_term_deletes: Box::default(),
             object_delete_jobs: 0,
-            manifest_publishes: crate::manifest_publish::ManifestPublishes::default(),
+            manifest_publishes: None,
             long_term_rewrites: Box::default(),
             topic_object_check: Box::default(),
             long_term_merges: Box::default(),
