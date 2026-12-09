@@ -367,8 +367,9 @@ impl<S: Service> LinkReceiver<S> {
     /// and it loses the chunks of a publisher that left before that. See
     /// [`serve`] and [`join`] for what that means for each side.
     ///
-    /// After a pass, wake the writer of this side: it can have new credit
-    /// or a report to send.
+    /// After each take, wake the writer of this side. A data chunk can make
+    /// a report due, and a report, which this call does not return, can
+    /// give the writer credit.
     ///
     /// # Errors
     ///
