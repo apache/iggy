@@ -23,7 +23,8 @@ use crate::error::ObjectStoreError;
 use crate::memory::{Objects, checked_crc32c, read_body};
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
-    PutOptions, validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PutOptions, PutOutcome, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 
 /// An [`ObjectStore`] in the memory of the process that answers each call
@@ -120,7 +121,7 @@ impl ObjectStore for MockS3Store {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;

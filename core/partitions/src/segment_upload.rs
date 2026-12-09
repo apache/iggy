@@ -354,7 +354,7 @@ async fn put_if_absent<S: ObjectStore>(
     body: impl Future<Output = Result<PutBody, ObjectStoreError>>,
     options: &PutOptions,
 ) -> Result<(), ObjectStoreError> {
-    store.put(key, body.await?, options).await
+    store.put(key, body.await?, options).await.map(drop)
 }
 
 /// The first `len` bytes of the file at `path` as a put body.

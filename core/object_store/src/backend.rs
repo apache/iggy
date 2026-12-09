@@ -29,7 +29,7 @@ use crate::mock_s3::MockS3Store;
 use crate::s3::S3Store;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PartsLimits,
-    PartsUpload, PutBody, PutOptions, StoredPart, SweptUploads, copies_unsupported,
+    PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads, copies_unsupported,
 };
 
 /// One of the providers, chosen at boot.
@@ -50,7 +50,7 @@ impl ObjectStore for Backend {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         match self {
             Self::Fs(store) => store.put(key, body, options).await,
             Self::S3(store) => store.put(key, body, options).await,

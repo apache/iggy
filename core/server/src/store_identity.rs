@@ -664,7 +664,7 @@ mod tests {
     use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName, WireOptions};
     use iggy_object_store::{
         DeleteOutcome, FsStore, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta,
-        ObjectRange, PutBody, PutMode, PutOptions, RecordingStore, StoreCall,
+        ObjectRange, PutBody, PutMode, PutOptions, PutOutcome, RecordingStore, StoreCall,
     };
     use metadata::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
     use metadata::stm::{StateHandler, StateMachine as _};
@@ -747,7 +747,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             ready(Err((self.0)()))
         }
 
@@ -787,7 +787,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             pending()
         }
 
@@ -1336,7 +1336,7 @@ pub mod test_stores {
 
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
-        ObjectStoreError, PutBody, PutMode, PutOptions,
+        ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
     };
 
     /// A store that takes every put as an overwrite, as a store does that
@@ -1349,7 +1349,7 @@ pub mod test_stores {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             let overwrite = PutOptions {
                 mode: PutMode::Overwrite,
                 ..options.clone()

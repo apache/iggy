@@ -558,7 +558,7 @@ mod tests {
 
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PositionValue,
-        PositionsKey, PutBody, PutOptions, ReadOnlyStore, RecordingStore, StoreCalls,
+        PositionsKey, PutBody, PutOptions, PutOutcome, ReadOnlyStore, RecordingStore, StoreCalls,
     };
     use shard::peers::{PeerIdentity, PeerStatus, PeerStore};
     use shard::tier_service::TierServiceConfig;
@@ -595,7 +595,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.inner.put(key, body, options).await
         }
 

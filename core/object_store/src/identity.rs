@@ -87,7 +87,7 @@ impl StoreIdentity {
             .put(&layout.identity_key(), PutBody::from_bytes(body), &options)
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(ObjectStoreError::PreconditionFailed { .. }) => Ok(false),
             Err(error) => Err(error),
         }
@@ -147,6 +147,7 @@ impl StoreIdentity {
         store
             .put(&layout.identity_key(), PutBody::from_bytes(body), &options)
             .await
+            .map(drop)
     }
 
     /// Read the identity object under the identity key of `layout`.
@@ -230,7 +231,7 @@ mod tests {
     use crate::fs::FsStore;
     use crate::memory::MemoryStore;
     use crate::mock_s3::{MockS3Latency, MockS3Store};
-    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
+    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, PutOutcome};
 
     /// A store that takes every put as an overwrite, as a store does that
     /// ignores `If-None-Match`.
@@ -242,7 +243,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             let overwrite = PutOptions {
                 mode: PutMode::Overwrite,
                 ..options.clone()

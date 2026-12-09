@@ -30,7 +30,8 @@ use futures::future::LocalBoxFuture;
 use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
-    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutOptions,
+    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
+    PutOptions, PutOutcome,
 };
 
 /// An [`ObjectStore`] that passes reads to its provider and refuses every
@@ -59,7 +60,7 @@ impl ObjectStore for ReadOnlyStore {
         key: &str,
         _body: PutBody,
         _options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         Err(ObjectStoreError::ReadOnly {
             operation: "PUT",
             key: key.to_owned(),

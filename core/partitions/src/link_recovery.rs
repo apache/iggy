@@ -775,6 +775,7 @@ async fn put_overwrite<S: ObjectStore>(
     store
         .put(key, PutBody::from_bytes(Bytes::from(bytes)), &options)
         .await
+        .map(drop)
 }
 
 /// The header of the batch that `bytes` start with, which must be a batch

@@ -25,7 +25,7 @@ use std::ops::Range;
 
 use iggy_object_store::{
     DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, PutBody, PutMode, PutOptions,
+    ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
 };
 
 /// A provider whose store cannot decide a conditional create atomically, so
@@ -39,7 +39,7 @@ impl ObjectStore for WithoutConditionalCreate {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         match options.mode {
             PutMode::Overwrite => self.0.put(key, body, options).await,
             _ => Err(ObjectStoreError::Unsupported(format!(

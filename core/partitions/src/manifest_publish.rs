@@ -143,7 +143,10 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
                     crc32c: Some(crc32c::crc32c(&body)),
                     ..PutOptions::default()
                 };
-                store.put(&key, PutBody::from_bytes(body), &options).await
+                store
+                    .put(&key, PutBody::from_bytes(body), &options)
+                    .await
+                    .map(drop)
             })
             .boxed_local()
     }

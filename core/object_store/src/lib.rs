@@ -104,7 +104,7 @@ pub use store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, MAX_KEY_LEN,
     MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST, MAX_METADATA_LEN, ObjectMeta,
     ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutParts, StoredPart, SweptUploads, UserMetadata, copies_unsupported,
+    PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata, copies_unsupported,
     validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
 };
 pub use tier::{

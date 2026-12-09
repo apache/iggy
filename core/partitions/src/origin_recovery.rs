@@ -936,6 +936,7 @@ impl RecoveryPlan {
                 &options,
             )
             .await
+            .map(drop)
     }
 
     /// The plan of `prefix` that the recovery of `retired_cluster_uid`

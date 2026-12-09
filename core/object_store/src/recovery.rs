@@ -262,7 +262,7 @@ impl RecoveryRecord {
             )
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(ObjectStoreError::PreconditionFailed { .. }) => Ok(false),
             Err(error) => Err(error),
         }

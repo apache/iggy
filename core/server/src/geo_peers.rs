@@ -1087,8 +1087,8 @@ mod tests {
     use iggy_object_store::s3::Credentials;
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PutBody,
-        PutOptions, RecordingStore, StoreCalls, TierExecutor, TierJobClass, TierJobRequest,
-        TierScope,
+        PutOptions, PutOutcome, RecordingStore, StoreCalls, TierExecutor, TierJobClass,
+        TierJobRequest, TierScope,
     };
     use message_bus::transports::tls::install_default_crypto_provider;
 
@@ -1156,7 +1156,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             pending()
         }
 
@@ -1584,7 +1584,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             ObjectStore::put(&*self.store, key, body, options)
         }
 

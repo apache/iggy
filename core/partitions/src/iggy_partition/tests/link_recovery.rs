@@ -33,7 +33,7 @@ use bytes::Bytes;
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     DeleteOutcome, KeyLayout, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, SegmentKey, SegmentObject,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SegmentKey, SegmentObject,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -347,7 +347,7 @@ impl ObjectStore for ThrottledHeads {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&*self.store, key, body, options).await
     }
 

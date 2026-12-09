@@ -404,7 +404,7 @@ impl iggy_object_store::ObjectStore for SharedStore {
         key: &str,
         body: iggy_object_store::PutBody,
         options: &iggy_object_store::PutOptions,
-    ) -> Result<(), iggy_object_store::ObjectStoreError> {
+    ) -> Result<iggy_object_store::PutOutcome, iggy_object_store::ObjectStoreError> {
         self.0.put(key, body, options).await
     }
 

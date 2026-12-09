@@ -48,7 +48,7 @@ use bytes::Bytes;
 use clock::Clock;
 use iggy_object_store::{
     DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, StoreCall, StoreIdentity,
+    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, PutOutcome, StoreCall, StoreIdentity,
     checked_crc32c, read_body, validate_delete, validate_key, validate_metadata, validate_prefix,
     validate_range,
 };
@@ -357,7 +357,7 @@ impl ObjectStore for BucketHandle {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
@@ -556,7 +556,7 @@ mod tests {
         executor.advance_time(Duration::from_millis(30));
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 
@@ -634,7 +634,7 @@ mod tests {
         bucket.heal();
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 

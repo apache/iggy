@@ -35,7 +35,7 @@ use futures::{Stream, StreamExt};
 use iggy_object_store::{
     CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
     ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
-    PutOptions, SweptUploads, validate_metadata,
+    PutOptions, PutOutcome, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use tracing::debug;
@@ -444,7 +444,7 @@ where
         options: &PutOptions,
         stall: Duration,
         answer: Duration,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.watched(key, body, stall, answer, |watched| {
             self.provider.put(key, watched, options)
         })
@@ -459,7 +459,7 @@ where
         key: &str,
         body: &PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let Some(copy) = body.try_clone() else {
             return Err(ObjectStoreError::InvalidRequest(format!(
                 "the body of the put of {key:?} cannot be sent again"
@@ -485,7 +485,7 @@ where
         key: &str,
         body: &PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let budget = self.policy.max_attempts.max(1);
         let mut delay = self.policy.retry_delay;
         let mut reached = false;
@@ -493,7 +493,7 @@ where
         loop {
             let round = self.round(key, body, options, &mut reached, budget, &mut sent);
             let error = match round.await {
-                Ok(()) => return Ok(()),
+                Ok(stored) => return Ok(stored),
                 Err(error) => error,
             };
             if !worth_sending_again(&error, options) || sent >= budget {
@@ -527,7 +527,7 @@ where
         reached: &mut bool,
         budget: u32,
         sent: &mut u32,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let if_absent = options.mode == PutMode::IfAbsent;
         *sent += 1;
         let threshold = if if_absent && *sent < budget {
@@ -556,11 +556,11 @@ where
             *sent += 1;
         }
         match raced.result {
-            Ok(()) => {
+            Ok(stored) => {
                 if raced.by_second {
                     self.counters.record_second_attempt_win();
                 }
-                Ok(())
+                Ok(stored)
             }
             // The object under the key decides, and the other attempt is
             // dropped already, which cancels it.
@@ -570,10 +570,10 @@ where
                     None => parts::crc32c_in_strides(body).await,
                 };
                 match self.holder(key, body.len(), options, crc32c).await {
-                    Ok(Holder::Ours) => {
+                    Ok(Holder::Ours { etag }) => {
                         debug!(key, "tier store put found the object it stored");
                         self.counters.record_own_object_found();
-                        Ok(())
+                        Ok(PutOutcome::with_etag(etag))
                     }
                     Ok(Holder::Another | Holder::Nothing) => Err(refused),
                     Err(error) => Err(error),
@@ -698,7 +698,7 @@ where
             },
         };
         Ok(if stored == Some(crc32c) {
-            Holder::Ours
+            Holder::Ours { etag: held.etag }
         } else {
             Holder::Another
         })
@@ -710,7 +710,7 @@ where
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let timeout = self.policy.progress_timeout;
         self.attempt(key, body, options, timeout, timeout).await
     }
@@ -726,14 +726,16 @@ where
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let Some(tagged) = self.tagged(&body, options) else {
             return self.put_once(key, body, options).await;
         };
         if let Some(ranges) = self.parts_plan(&body, &tagged)
             && let Some(stored) = self.put_in_parts(key, &body, &tagged, &ranges).await
         {
-            return stored;
+            // A completion names no etag that every provider gives in the
+            // form of a read.
+            return stored.map(|()| PutOutcome::default());
         }
         self.put_repeatable(key, &body, &tagged).await
     }
@@ -838,8 +840,9 @@ struct Raced<T> {
 /// Who stored the object under a key, as a put that the store refused finds
 /// it.
 enum Holder {
-    /// An earlier attempt of the same put.
-    Ours,
+    /// An earlier attempt of the same put, which stored the object of this
+    /// etag.
+    Ours { etag: String },
     /// Another writer, or one that the put cannot tell from another.
     Another,
     /// Nobody: the key holds no object.

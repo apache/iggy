@@ -39,8 +39,8 @@ use futures::{Stream, StreamExt};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN, ObjectMeta,
-    ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, validate_delete, validate_key,
-    validate_metadata, validate_prefix, validate_range,
+    ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, validate_delete,
+    validate_key, validate_metadata, validate_prefix, validate_range,
 };
 
 use header::{Etag, Header, HeaderError, MAX_HEADER_LEN, PendingHeader};
@@ -401,7 +401,7 @@ impl ObjectStore for FsStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         self.clean_up();
@@ -431,7 +431,8 @@ impl ObjectStore for FsStore {
         // here on is permanent.
         sync_dir(self.directory_of(&target))
             .await
-            .map_err(|error| unavailable(key, "syncing the directory of", &error))
+            .map_err(|error| unavailable(key, "syncing the directory of", &error))?;
+        Ok(PutOutcome::with_etag(etag.to_string()))
     }
 
     async fn get_range(

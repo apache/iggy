@@ -177,6 +177,7 @@ macro_rules! if_match_contract_cases {
         $callback! {
             given_a_stale_etag_when_putting_if_match_should_refuse_and_keep_object,
             given_racing_puts_when_putting_if_match_should_let_one_win,
+            given_the_etag_a_put_returned_when_putting_if_match_should_replace_the_object,
         }
     };
 }
@@ -1101,8 +1102,8 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
     let results = future::join(first, second).await;
 
     let winner: &[u8] = match &results {
-        (Ok(()), Err(ObjectStoreError::PreconditionFailed { .. })) => b"first writer",
-        (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(())) => b"second writer",
+        (Ok(_), Err(ObjectStoreError::PreconditionFailed { .. })) => b"first writer",
+        (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(_)) => b"second writer",
         _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
     };
     assert_eq!(read_all(store, &key).await, winner);
@@ -1159,6 +1160,56 @@ pub async fn given_a_stale_etag_when_putting_if_match_should_refuse_and_keep_obj
     assert_eq!(read_all(store, &key).await, Bytes::from_static(b"third"));
 }
 
+/// The etag that a put returns is the one a read reports, so a writer
+/// replaces its own object with `IfMatch` without a read in between, and the
+/// etag goes stale once that replace lands.
+pub async fn given_the_etag_a_put_returned_when_putting_if_match_should_replace_the_object(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/chained");
+    let if_match = |etag: String| PutOptions {
+        mode: PutMode::IfMatch(etag),
+        ..PutOptions::default()
+    };
+    let first = store
+        .put(
+            &key,
+            PutBody::from_bytes(Bytes::from_static(b"first")),
+            &PutOptions::default(),
+        )
+        .await
+        .expect("put")
+        .etag
+        .expect("the put names the etag of its object");
+    assert_eq!(store.get_range(&key, 0..5).await.expect("read").etag, first);
+
+    let second = store
+        .put(
+            &key,
+            PutBody::from_bytes(Bytes::from_static(b"second")),
+            &if_match(first.clone()),
+        )
+        .await
+        .expect("a put over the etag the last put returned")
+        .etag
+        .expect("the put names the etag of its object");
+    let stale = store
+        .put(
+            &key,
+            PutBody::from_bytes(Bytes::from_static(b"stale")),
+            &if_match(first),
+        )
+        .await;
+
+    assert_eq!(store.head(&key).await.expect("head").etag, second);
+    assert!(
+        matches!(&stale, Err(ObjectStoreError::PreconditionFailed { .. })),
+        "{stale:?}"
+    );
+    assert_eq!(read_all(store, &key).await, Bytes::from_static(b"second"));
+}
+
 /// Of two `IfMatch` puts of the etag that both read, whose bodies are both
 /// in flight, exactly one replaces the object. A store that compares the
 /// etag before it writes lets both succeed.
@@ -1190,8 +1241,8 @@ pub async fn given_racing_puts_when_putting_if_match_should_let_one_win(
     let results = future::join(first, second).await;
 
     let winner: &[u8] = match &results {
-        (Ok(()), Err(ObjectStoreError::PreconditionFailed { .. })) => b"first writer",
-        (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(())) => b"second writer",
+        (Ok(_), Err(ObjectStoreError::PreconditionFailed { .. })) => b"first writer",
+        (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(_)) => b"second writer",
         _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
     };
     assert_eq!(read_all(store, &key).await, winner);

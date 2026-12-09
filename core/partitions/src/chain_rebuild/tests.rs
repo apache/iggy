@@ -21,7 +21,8 @@ use std::ops::Range;
 
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ManifestSegment, MemoryStore,
-    ObjectMeta, ObjectRange, PutBody, PutOptions, SEGMENT_HASH_LEN, TierScope, UserMetadata,
+    ObjectMeta, ObjectRange, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, TierScope,
+    UserMetadata,
 };
 use server_common::yield_to_reactor;
 use std::future::Future;
@@ -1536,7 +1537,7 @@ impl ObjectStore for SlowHeads {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 
@@ -1598,7 +1599,7 @@ impl ObjectStore for HeadBeforeReplace {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 
