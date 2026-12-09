@@ -158,6 +158,10 @@ where
     // `SEALED_READ_STATE_CAP`. Keyed by offset (stable), not slot index (which
     // shifts on retire). See `touch_sealed_read_state`.
     sealed_lru: VecDeque<u64>,
+    /// One past the last offset of the newest placed batch a segment held
+    /// when it joined the log, zero when none did. A segment that fills
+    /// later takes its batches through the journal, which keeps its own.
+    newest_placed_end: u64,
 }
 
 impl<J> Default for SegmentedLog<J>
@@ -174,6 +178,7 @@ where
             index_writers: Vec::new(),
             sealed_read_state: Vec::new(),
             sealed_lru: VecDeque::with_capacity(SEALED_READ_STATE_CAP + 1),
+            newest_placed_end: 0,
         }
     }
 }
@@ -188,6 +193,21 @@ where
 
     pub const fn segments(&self) -> &Vec<Segment> {
         &self.segments
+    }
+
+    /// The last offset of the newest placed batch a segment held when it
+    /// joined the log, `None` when none held one. It never falls when a
+    /// segment leaves.
+    pub const fn newest_placed_offset(&self) -> Option<u64> {
+        self.newest_placed_end.checked_sub(1)
+    }
+
+    fn note_placed(&mut self, segment: &Segment) {
+        if segment.holds_placed && segment.size.as_bytes_u64() > 0 {
+            self.newest_placed_end = self
+                .newest_placed_end
+                .max(segment.end_offset.saturating_add(1));
+        }
     }
 
     /// Mutable segment views. Length mutation lives in
@@ -347,6 +367,7 @@ where
         storage: SegmentStorage,
     ) -> Vec<Segment> {
         self.debug_assert_lockstep();
+        self.note_placed(&segment);
         let replaced: Vec<Segment> = self.segments.splice(slots.clone(), [segment]).collect();
         self.storage.splice(slots.clone(), [storage]);
         self.indexes.splice(slots.clone(), [None]);
@@ -487,6 +508,7 @@ where
         messages_writer: Option<Rc<MessagesWriter>>,
         index_writer: Option<Rc<IggyIndexWriter>>,
     ) {
+        self.note_placed(&segment);
         self.segments.push(segment);
         self.storage.push(storage);
         self.indexes.push(None);

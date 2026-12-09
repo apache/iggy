@@ -500,3 +500,260 @@ async fn given_local_retention_when_removing_should_remove_only_the_segments_at_
         expected
     );
 }
+
+/// What a poll of `strategy` for up to ten messages returns: how many, and
+/// the offset of the last one.
+async fn polled_span(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) -> (u32, Option<u64>) {
+    let args = PollingArgs::new(strategy, 10, false);
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute()
+        .await;
+    assert_eq!(result.read_error, None);
+    (result.message_count, result.last_matching_offset)
+}
+
+/// A trim of the long-term log deletes its offsets even where the local
+/// segment that holds them reaches past the trim point and stays on disk.
+#[compio::test]
+async fn given_a_local_segment_that_straddles_the_trim_point_when_polling_from_the_start_should_skip_the_trimmed_offsets()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&[false; 5])).await;
+    for (request, up_to) in (1..).zip([1, 3]) {
+        let segment = Box::pin(store_segment_up_to(&mut partition, &store, up_to)).await;
+        let command = partition
+            .publish_segment_request(&segment, request)
+            .unwrap();
+        Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+    }
+    let trim = partition.trim_segments_request(1, 10).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    evict_journal(&mut partition);
+
+    assert_eq!(partition.long_term_trim_point(), Some(1));
+    assert_eq!(segment_shapes(partition.log.segments()), [(0, 4, false)]);
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(0)));
+    for strategy in [PollingStrategy::offset(0), PollingStrategy::first()] {
+        assert_eq!(
+            Box::pin(polled_span(&mut partition, strategy)).await,
+            (3, Some(4))
+        );
+    }
+    assert_eq!(
+        Box::pin(polled_span(&mut partition, PollingStrategy::offset(3))).await,
+        (2, Some(4))
+    );
+}
+
+/// `(offset, timestamp, position)` of each batch the segment file `bytes`
+/// holds, as the entries of a full index of it.
+fn index_entries_of(bytes: &[u8]) -> Vec<[u64; 3]> {
+    let mut entries = Vec::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let header = BatchHeader::decode(&bytes[position..]).unwrap();
+        entries.push([header.base_offset, header.base_timestamp, position as u64]);
+        position += header.total_size();
+    }
+    entries
+}
+
+fn write_index(path: &Path, entries: &[[u64; 3]]) {
+    let bytes: Vec<u8> = entries
+        .iter()
+        .flatten()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A whole segment before a placed one is read by the placed walk, which
+/// takes its start from the segment's index. An entry damaged to point at a
+/// later batch fails the poll, so it neither skips the message it asked for
+/// nor hands an auto-commit an offset past it.
+#[compio::test]
+async fn given_a_damaged_index_entry_that_points_at_a_later_batch_when_polling_through_both_shapes_should_fail_without_skipping()
+ {
+    let (directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[false, false, false, false, true])).await;
+    evict_journal(&mut partition);
+    assert_eq!(
+        segment_shapes(partition.log.segments()),
+        [(0, 3, false), (4, 4, true)]
+    );
+    let index = directory.path().join(format!("{:0>20}.index", 0));
+    let entries = index_entries_of(&segment_file_bytes(directory.path())[0]);
+    assert!(is_placed_tier(&mut partition, PollingStrategy::offset(2)));
+
+    write_index(&index, &[entries[0], entries[2]]);
+    assert_eq!(
+        Box::pin(polled_span(&mut partition, PollingStrategy::offset(2))).await,
+        (3, Some(4))
+    );
+
+    let [offset, timestamp, _] = entries[2];
+    let [_, _, later] = entries[3];
+    write_index(&index, &[entries[0], [offset, timestamp, later]]);
+    let args = PollingArgs::new(PollingStrategy::offset(2), 10, true);
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute()
+        .await;
+    assert!(result.read_error.is_some());
+    assert_eq!(
+        (result.message_count, result.last_matching_offset),
+        (0, None)
+    );
+}
+
+/// `(messages, bytes, segments)` the partition counts.
+fn counts(partition: &IggyPartition<IggyMessageBus>) -> (u64, u64, u32) {
+    (
+        partition.stats.messages_count_inconsistent(),
+        partition.stats.size_bytes_inconsistent(),
+        partition.stats.segments_count_inconsistent(),
+    )
+}
+
+/// A primary of the batches of [`MIXED_SHAPES`] whose long-term log holds
+/// offsets `0..=1` and `2..=3` as two segments, and whose consumer stopped
+/// at offset 0.
+async fn long_term_primary_with_a_stalled_consumer() -> (
+    tempfile::TempDir,
+    IggyPartition<IggyMessageBus>,
+    Vec<Vec<u8>>,
+) {
+    let (directory, mut partition, store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+    for (request, up_to) in (1..).zip([1, 3]) {
+        let segment = Box::pin(store_segment_up_to(&mut partition, &store, up_to)).await;
+        let command = partition
+            .publish_segment_request(&segment, request)
+            .unwrap();
+        Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+    }
+    partition.consumer_offsets.borrow_mut().insert(
+        1,
+        ConsumerOffset::new(ConsumerKind::Consumer, 1, 0, String::new()),
+    );
+    (directory, partition, whole)
+}
+
+const KEEP_NOTHING: crate::LocalEnvelope = crate::LocalEnvelope {
+    age: IggyExpiry::NeverExpire,
+    size: Some(0),
+};
+
+/// Local retention removes only copies: a consumer that stopped below them
+/// reads them from the long-term log, so it holds none of them, and the
+/// partition keeps counting their messages and bytes until a trim of the
+/// long-term log deletes them.
+#[compio::test]
+async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_remove_them_and_keep_their_counts_until_a_trim()
+ {
+    let (_directory, mut partition, whole) =
+        Box::pin(long_term_primary_with_a_stalled_consumer()).await;
+    let expected = Box::pin(polls_of_whole_batches(&whole)).await;
+    let config = repair_config();
+    let (messages, bytes, segments) = counts(&partition);
+    let first_bytes = partition.log.segments()[0].size.as_bytes_u64();
+
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(
+        segment_shapes(partition.log.segments()),
+        [MIXED_SEGMENTS[2]]
+    );
+    assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
+
+    let trim = partition.trim_segments_request(1, 10).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+
+    assert_eq!(
+        counts(&partition),
+        (messages - 2, bytes - first_bytes, segments - 2)
+    );
+}
+
+/// After a boot or an install the counts start from the segments on disk,
+/// so the offsets whose local copies left before are counted again, from
+/// the long-term segments that hold them.
+#[compio::test]
+async fn given_copies_removed_before_a_restart_when_retention_runs_should_count_their_messages_again()
+ {
+    let (_directory, mut partition, _whole) =
+        Box::pin(long_term_primary_with_a_stalled_consumer()).await;
+    let config = repair_config();
+    let (messages, _, _) = counts(&partition);
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let local = &partition.log.segments()[0];
+    let local_bytes = local.size.as_bytes_u64();
+    let long_term_bytes: u64 = partition
+        .long_term_segments()
+        .iter()
+        .map(|segment| segment.size)
+        .sum();
+    partition.stats.zero_out_all();
+    partition.forget_evicted_copies();
+    partition.stats.increment_messages_count(1);
+    partition.stats.increment_size_bytes(local_bytes);
+    partition.stats.increment_segments_count(1);
+
+    Box::pin(partition.remove_trimmed_segments()).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+
+    assert_eq!(
+        counts(&partition),
+        (messages, local_bytes + long_term_bytes, 1)
+    );
+}
+
+/// A tail poll checks the newest placed batch the partition took rather than
+/// walk its segments and journal. The journal keeps it when its entries
+/// leave for the segments, and a boot finds it in the segments it recovers.
+#[compio::test]
+async fn given_placed_batches_before_whole_ones_when_they_leave_the_journal_or_the_node_boots_should_keep_the_newest_placed_offset()
+ {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[true, true, false, false, false])).await;
+    assert_eq!(partition.newest_placed_offset(), Some(1));
+    evict_journal(&mut partition);
+
+    assert_eq!(partition.newest_placed_offset(), Some(1));
+    assert!(is_placed_tier(&mut partition, PollingStrategy::offset(1)));
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(2)));
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, on_disk) = Box::pin(long_term_partition_on_disk(root.path())).await;
+    drop(on_disk);
+    let recovered = Box::pin(crate::load_long_term_segments(
+        &config,
+        IggyNamespace::new(1, 1, 0),
+        IggyByteSize::from(1024 * 1024u64),
+        false,
+        &PartitionStats::default(),
+        None,
+    ))
+    .await
+    .unwrap();
+    let mut booted = test_partition_with_replicas(3);
+    booted.log.retire_front().unwrap();
+    for recovered in recovered.segments {
+        booted
+            .log
+            .add_persisted_segment(recovered.segment, recovered.storage, None, None);
+    }
+
+    assert_eq!(booted.newest_placed_offset(), Some(4));
+}

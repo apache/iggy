@@ -106,6 +106,7 @@ where
             long_term_merges: Box::default(),
             long_term_rewrite_jobs: 0,
             long_term_backlog: Box::default(),
+            evicted_copies: None,
             fresh_proofs: None,
             whole_end: Cell::default(),
             manifest_publish_jobs: 0,
