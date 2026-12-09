@@ -81,8 +81,8 @@ pub struct LinkDial {
 pub struct LinkAddresses {
     /// Where a link first connects.
     pub seeds: Vec<SocketAddr>,
-    /// The address of each host name that a seed or the peer's list of its
-    /// nodes names.
+    /// Every address of each host name that a seed or the peer's list of its
+    /// nodes names, the address a listed node is dialled at first.
     pub hosts: Vec<(String, IpAddr)>,
 }
 

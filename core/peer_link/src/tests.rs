@@ -1072,6 +1072,12 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     by_host.host_addresses = vec![("localhost".to_string(), peer.address.ip())];
     let mut by_wrong_host = by_host.clone();
     by_wrong_host.host_addresses = vec![("another.example".to_string(), peer.address.ip())];
+    // A seed reached at another address of its name than the first.
+    let mut by_second_address = by_host.clone();
+    by_second_address.host_addresses = vec![
+        ("localhost".to_string(), "127.0.0.2".parse().unwrap()),
+        ("localhost".to_string(), peer.address.ip()),
+    ];
 
     let trusted = PeerLink::new(trusted).unwrap();
     assert!(trusted.session().is_none());
@@ -1083,8 +1089,10 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     let refused = PeerLink::new(wrong_name).unwrap().connect().await;
     let named = PeerLink::new(by_host).unwrap().connect().await;
     let misnamed = PeerLink::new(by_wrong_host).unwrap().connect().await;
+    let named_second = PeerLink::new(by_second_address).unwrap().connect().await;
 
     assert!(matches!(refused, Err(LinkError::Unreachable)));
     assert!(named.is_ok());
+    assert!(named_second.is_ok(), "{named_second:?}");
     assert!(matches!(misnamed, Err(LinkError::Unreachable)));
 }
