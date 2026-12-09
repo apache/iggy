@@ -1277,8 +1277,8 @@ struct Growths {
     resume_after: Option<(u32, u32)>,
 }
 
-/// The partition growth or read cache change of a shadow topic that the
-/// retirement scan found, which the plan proposes only after the adoptions:
+/// The partition growth, read cache change or mode switch of a shadow topic
+/// that the retirement scan found, which the plan proposes only after the adoptions:
 /// the change of the lowest topic after the one that the growths resume
 /// after, or else the first change.
 struct TopicChange<'a> {
@@ -1305,7 +1305,7 @@ impl<'a> TopicChange<'a> {
     /// Keep the change of `topic` to what `object`, the live object of its
     /// incarnation read as `read_as`, publishes, unless another topic's
     /// change comes first. Its partitions grow before its read cache
-    /// changes.
+    /// changes, and that before its mode follows the peer's.
     fn note(
         &mut self,
         origin: &str,
@@ -1333,7 +1333,11 @@ impl<'a> TopicChange<'a> {
         };
         let grows = published_count > held;
         let caches = self.keys.stored(&topic.options) != published;
-        if !grows && !caches {
+        let published_mode = geo_mode_of(object.geo_mode);
+        let switches = topic.shadow.is_some_and(|shadow| {
+            shadow.geo_mode != published_mode && !shadow.is_linked() && !published_mode.is_link()
+        });
+        if !grows && !caches && !switches {
             return;
         }
         let target = target();
@@ -1352,6 +1356,11 @@ impl<'a> TopicChange<'a> {
             ShadowTopicRequest::SetReadCache {
                 target,
                 read_cache: published,
+            }
+        } else if switches {
+            ShadowTopicRequest::SetGeoMode {
+                target,
+                geo_mode: published_mode,
             }
         } else {
             return;
@@ -1840,15 +1849,20 @@ fn adopt(
                 },
                 create: Box::new(adoption(stream_id, object)?),
                 retention: retention_of(object),
-                geo_mode: match object.geo_mode {
-                    TopicGeoMode::Geo => GeoMode::Geo,
-                    TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
-                    TopicGeoMode::GeoLink => GeoMode::GeoLink,
-                },
+                geo_mode: geo_mode_of(object.geo_mode),
             });
         }
     }
     None
+}
+
+/// The mode of a shadow topic whose peer publishes `geo_mode`.
+const fn geo_mode_of(geo_mode: TopicGeoMode) -> GeoMode {
+    match geo_mode {
+        TopicGeoMode::Geo => GeoMode::Geo,
+        TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
+        TopicGeoMode::GeoLink => GeoMode::GeoLink,
+    }
 }
 
 /// The create of the shadow topic of `object`, without the partition
@@ -1938,6 +1952,10 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
         ShadowTopicRequest::SetReadCache { target, read_cache } => format!(
             "set read_cache_size {:?} and read_ahead {:?} of topic {} of stream {}",
             read_cache.size, read_cache.read_ahead, target.topic_id, target.stream_id
+        ),
+        ShadowTopicRequest::SetGeoMode { target, geo_mode } => format!(
+            "set geo_mode {geo_mode} of topic {} of stream {}",
+            target.topic_id, target.stream_id
         ),
         ShadowTopicRequest::FollowSuccessor { source, successor } => format!(
             "follow cluster {successor:032x}, the successor of cluster {:032x}, in the shadow \

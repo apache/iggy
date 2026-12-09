@@ -408,7 +408,8 @@ that it is gone or created again. The shadow topic is then removed after this cl
 new shadow topic once the old one is removed. A listing that fails changes nothing. A topic that
 the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
 it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic, and
-so do the partitions that the peer adds to the topic, see
+so does a switch of the topic between `geo` and `geo_tiered` once the peer publishes the topic's
+object again, and so do the partitions that the peer adds to the topic, see
 [Add partitions to a `geo_link` topic](#add-partitions-to-a-geo_link-topic). A shadow topic keeps
 the retention and other options that it was adopted with.
 

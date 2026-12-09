@@ -1473,3 +1473,49 @@ fn given_a_shadow_partition_when_naming_its_peer_log_should_use_the_peers_incarn
         ))
     );
 }
+
+/// The peer switches its topic between `geo` and `geo_tiered`. The pass
+/// proposes the switch, after which GetTopic on the shadow topic reports
+/// the peer's mode, and a link mode in the object proposes nothing.
+#[test]
+fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topic_follow() {
+    let (mut inner, stream_id) = adopted();
+    let planned = |inner: &StreamsInner, peers: &BTreeMap<String, PeerView>| {
+        plan(
+            inner,
+            peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal
+    };
+
+    for (published, geo_mode) in [
+        (TopicGeoMode::GeoTiered, GeoMode::GeoTiered),
+        (TopicGeoMode::Geo, GeoMode::Geo),
+    ] {
+        let peers = view([TopicObject {
+            geo_mode: published,
+            ..object(key(), "orders", 10)
+        }]);
+        assert_eq!(
+            planned(&inner, &peers),
+            Some(ShadowTopicRequest::SetGeoMode {
+                target: target(stream_id),
+                geo_mode,
+            }),
+            "{published:?}"
+        );
+        apply_plan(&mut inner, &peers);
+        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT];
+        assert_eq!(topic.shadow.map(|shadow| shadow.geo_mode), Some(geo_mode));
+        assert_eq!(planned(&inner, &peers), None, "applied {published:?}");
+    }
+    let linked = view([TopicObject {
+        geo_mode: TopicGeoMode::GeoLink,
+        ..object(key(), "orders", 10)
+    }]);
+    assert_eq!(planned(&inner, &linked), None);
+}
