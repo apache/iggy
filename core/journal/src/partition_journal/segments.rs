@@ -373,6 +373,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             ..self.state
         };
         self.poisoned = true;
+        self.unlink_passed_tail_name(next_offset, false).await?;
         self.open_segment_file(
             segments.tail.generation,
             next_offset,
@@ -1006,21 +1007,31 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.poisoned = true;
         let cursor = segments.tail;
         // A partition may already have rotated into the segment at `next_offset`,
-        // and the next batch rolls there again, replacing the name. A name above
-        // it holds only the dropped suffix. Left in place, a replacement that
-        // rolls elsewhere would cover it, and recovery refuses that overlap.
-        // Recovery unlinks every name above the tail, so a crash that loses
-        // these unlinks is harmless only until a replacement moves the tail
-        // past them. The frontier publishing that replacement must sync the
-        // directory first.
+        // and the next batch may roll there again, replacing the name. A name
+        // above it holds only the dropped suffix. Left in place, a replacement
+        // that rolls elsewhere would cover it, and recovery refuses that
+        // overlap. The kept name is tracked instead: a replacement that extends
+        // the tail past it, as a shape, age or gap decided by the new primary
+        // can make it, unlinks it before its frontier. Recovery unlinks every
+        // name above the tail, so a crash that loses these unlinks is harmless
+        // only until a replacement moves the tail past them. The frontier
+        // publishing that replacement must sync the directory first.
         let parent = self.segment_directory()?.to_path_buf();
-        for start_offset in dropped_segments.range((
-            Bound::Excluded(cursor.position.next_offset),
-            Bound::Unbounded,
-        )) {
+        let kept_name = cursor.position.next_offset;
+        let earlier_name = self.truncated_tail_name.take();
+        for start_offset in dropped_segments
+            .range((Bound::Excluded(kept_name), Bound::Unbounded))
+            .copied()
+            .chain(earlier_name.filter(|name| *name > kept_name))
+        {
             self.segment_links_dirty = true;
             self.remove_segment_name(&parent.join(format!("{start_offset:020}.log")))
                 .await?;
+        }
+        if cursor.position.length > 0
+            && (dropped_segments.contains(&kept_name) || earlier_name == Some(kept_name))
+        {
+            self.truncated_tail_name = Some(kept_name);
         }
         let key = (cursor.generation, cursor.position.start_offset);
         if !self.segment_files.contains_key(&key) {
@@ -1122,6 +1133,58 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // A later shutdown barrier must not need a new directory descriptor.
         self.sync_segment_files().await?;
         Ok(())
+    }
+
+    /// The unlink [`Self::unlink_passed_tail_name`] made for records a crash
+    /// left past the `published` frontier may be lost with the crash. Only a
+    /// truncation leaves a name at the end of a published tail, so the kept
+    /// records unlink it again unless they reopened a segment there.
+    pub(super) async fn unlink_name_kept_tail_passed(
+        &mut self,
+        published: JournalState,
+    ) -> io::Result<()> {
+        let (Some(published), Some(kept)) = (published.segment_storage, self.state.segment_storage)
+        else {
+            return Ok(());
+        };
+        if published.tail.position.length == 0 {
+            return Ok(());
+        }
+        let name = published.tail.position.next_offset;
+        let reopened = self.entries.values().any(|entry| {
+            entry
+                .reference
+                .is_some_and(|reference| reference.start_offset == name)
+        });
+        self.truncated_tail_name = Some(name);
+        self.unlink_passed_tail_name(kept.tail.position.next_offset, reopened)
+            .await
+    }
+
+    /// Forget the name [`Self::truncate_segment_tail`] kept once the log's
+    /// `next_offset` passes it, and unlink it unless the log `reopened` a
+    /// segment there, which replaced its bytes. Left in place it would sit
+    /// inside the tail or above a gap with the dropped batches, which boot
+    /// refuses as a hole, or serves once retention removes the segment below.
+    pub(super) async fn unlink_passed_tail_name(
+        &mut self,
+        next_offset: u64,
+        reopened: bool,
+    ) -> io::Result<()> {
+        let Some(start_offset) = self
+            .truncated_tail_name
+            .filter(|start_offset| next_offset > *start_offset)
+        else {
+            return Ok(());
+        };
+        self.truncated_tail_name = None;
+        if reopened {
+            return Ok(());
+        }
+        self.segment_links_dirty = true;
+        let parent = self.segment_directory()?.to_path_buf();
+        self.remove_segment_name(&parent.join(format!("{start_offset:020}.log")))
+            .await
     }
 
     fn segment_directory(&self) -> io::Result<&Path> {

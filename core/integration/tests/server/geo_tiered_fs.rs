@@ -20,6 +20,8 @@
 //! reads the topic from the long-term segments of `dc-a` in both modes.
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iggy::prelude::*;
@@ -35,6 +37,7 @@ const PARTITIONS: u32 = 2;
 const MESSAGES: u32 = 50;
 const BATCH: u32 = 10;
 const SWITCHES: u32 = 4;
+const PRODUCERS: u32 = 4;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -102,6 +105,72 @@ async fn given_a_geo_topic_when_it_switches_mode_back_and_forth_under_load_shoul
 
     assert_reads_own(&client_a, pair.a().origin(), total).await;
     assert_peer_consumes(&mut pair, topic, 0..total).await;
+}
+
+/// Producers on connections of their own send while the topic switches
+/// back and forth, so the sends of each switch race across them and the
+/// held sends of a partition come from several producers. Each producer's
+/// messages come back once and in its order, in the origin and in the peer,
+/// and the peer serves the log the origin holds.
+#[tokio::test]
+async fn given_concurrent_producers_when_the_topic_switches_mode_back_and_forth_should_keep_each_producers_messages_once_and_in_order()
+ {
+    let mut pair = started_pair(GeoMode::Geo).await;
+    let topic = create_topic(pair.a()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let origin = pair.a().origin().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut producers = Vec::new();
+    for producer in 0..PRODUCERS {
+        let client = pair.a().root_client().await.expect("a client of dc-a");
+        let label = format!("{origin}-{producer}");
+        let stop = Arc::clone(&stop);
+        producers.push(tokio::spawn(async move {
+            let mut sent = 0;
+            while sent < BATCH || !stop.load(Ordering::Relaxed) {
+                produce(&client, &label, sent..sent + BATCH).await;
+                sent += BATCH;
+            }
+            (label, sent)
+        }));
+    }
+
+    for switch in 0..SWITCHES {
+        sleep(Duration::from_millis(300)).await;
+        let mode = if switch % 2 == 0 {
+            GeoMode::GeoTiered
+        } else {
+            GeoMode::Geo
+        };
+        switch_mode(&client_a, mode).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut sent = Vec::new();
+    for producer in producers {
+        sent.push(producer.await.expect("the producer finishes"));
+    }
+
+    let mut logs = Vec::new();
+    for partition in 0..PARTITIONS {
+        let log = read_own(&client_a, &origin, partition).await;
+        for (label, count) in &sent {
+            let prefix = format!("geo-msg:{label}:");
+            let theirs: Vec<String> = log
+                .iter()
+                .filter(|payload| payload.starts_with(&prefix))
+                .cloned()
+                .collect();
+            assert_eq!(
+                theirs,
+                payloads_of(label, partition, 0..*count),
+                "the messages of {label} in partition {partition}"
+            );
+        }
+        let total: u32 = sent.iter().map(|(_, count)| count).sum();
+        assert_eq!(log.len(), total as usize, "partition {partition}");
+        logs.push(log);
+    }
+    assert_peer_reads(&mut pair, topic, logs).await;
 }
 
 /// The switch commits and every node of `dc-a` stops before its partitions
@@ -255,35 +324,40 @@ async fn produce(client: &IggyClient, origin: &str, indexes: Range<u32>) {
 /// at offsets 0 to `count - 1`, in the order they were sent.
 async fn assert_reads_own(client: &IggyClient, origin: &str, count: u32) {
     for partition in 0..PARTITIONS {
-        let mut payloads = Vec::new();
-        loop {
-            let polled = client
-                .poll_messages(
-                    &named(STREAM),
-                    &named(TOPIC),
-                    partition,
-                    &Consumer::default(),
-                    &PollingStrategy::offset(payloads.len() as u64),
-                    PollOptions {
-                        count: 100,
-                        ..PollOptions::default()
-                    },
-                )
-                .await
-                .unwrap_or_else(|error| panic!("a poll of {origin}: {error}"));
-            if polled.messages.is_empty() {
-                break;
-            }
-            for message in &polled.messages {
-                assert_eq!(message.header.offset, payloads.len() as u64);
-                payloads.push(String::from_utf8_lossy(&message.payload).into_owned());
-            }
-        }
         assert_eq!(
-            payloads,
+            read_own(client, origin, partition).await,
             payloads_of(origin, partition, 0..count),
             "partition {partition} of {origin}"
         );
+    }
+}
+
+/// The payloads `partition` of the topic of `origin` holds, from offset 0
+/// on, checking that each sits at the next offset.
+async fn read_own(client: &IggyClient, origin: &str, partition: u32) -> Vec<String> {
+    let mut payloads = Vec::new();
+    loop {
+        let polled = client
+            .poll_messages(
+                &named(STREAM),
+                &named(TOPIC),
+                partition,
+                &Consumer::default(),
+                &PollingStrategy::offset(payloads.len() as u64),
+                PollOptions {
+                    count: 100,
+                    ..PollOptions::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("a poll of {origin}: {error}"));
+        if polled.messages.is_empty() {
+            return payloads;
+        }
+        for message in &polled.messages {
+            assert_eq!(message.header.offset, payloads.len() as u64);
+            payloads.push(String::from_utf8_lossy(&message.payload).into_owned());
+        }
     }
 }
 
@@ -291,7 +365,20 @@ async fn assert_reads_own(client: &IggyClient, origin: &str, count: u32) {
 /// then reads them from the shadow topic of `dc-b`, each once and in order,
 /// and nothing after them.
 async fn assert_peer_consumes(pair: &mut GeoClusterPair, topic: GeoTopic, indexes: Range<u32>) {
-    wait_for_published(pair.a(), topic, indexes.end).await;
+    let origin = pair.a().origin().to_owned();
+    let expected = (0..PARTITIONS)
+        .map(|partition| payloads_of(&origin, partition, indexes.clone()))
+        .collect();
+    assert_peer_reads(pair, topic, expected).await;
+}
+
+/// Waits until `dc-a` publishes the payloads `expected` holds for each
+/// partition, as many in each, then reads them from the shadow topic of
+/// `dc-b`, in that order, and nothing after them.
+async fn assert_peer_reads(pair: &mut GeoClusterPair, topic: GeoTopic, expected: Vec<Vec<String>>) {
+    let count = expected[0].len();
+    assert!(expected.iter().all(|payloads| payloads.len() == count));
+    wait_for_published(pair.a(), topic, u32::try_from(count).expect("a count")).await;
     let client_b = pair.b().root_client().await.expect("a client of dc-b");
     let shadow = pair
         .b()
@@ -306,8 +393,7 @@ async fn assert_peer_consumes(pair: &mut GeoClusterPair, topic: GeoTopic, indexe
         ..PollOptions::default()
     };
     let (stream, topic_id) = (numeric(shadow.id), numeric(topic.topic_id));
-    for partition in 0..PARTITIONS {
-        let expected = payloads_of(&origin, partition, indexes.clone());
+    for (partition, expected) in (0..PARTITIONS).zip(expected) {
         let mut received = Vec::with_capacity(expected.len());
         let deadline = Instant::now() + FOLLOW_TIMEOUT;
         while received.len() < expected.len() {

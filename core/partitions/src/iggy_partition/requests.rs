@@ -177,8 +177,10 @@ where
     /// Whether a send may go to the object store for this partition now: the
     /// partition keeps the long-term log, and this replica would not refuse
     /// the request that commits where they sit, which it does while its geo
-    /// topic's object is unread or while it holds a whole batch the
-    /// long-term log does not hold yet. The node's upload path asks before
+    /// topic's object is unread or while it holds a whole batch above the
+    /// floor of the manifest it last stored, see
+    /// [`Self::holds_whole_batches_above_the_stored_floor`]. The node's
+    /// upload path asks before
     /// it stores a send's messages, and again before it hands the request
     /// over.
     ///
@@ -190,7 +192,19 @@ where
         self.keeps_long_term_log()
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
-            && !self.holds_unpublished_whole_batches()
+            && !self.holds_whole_batches_above_the_stored_floor()
+    }
+
+    /// Whether a send would go to the object store for this partition but
+    /// for the whole batches it holds above the floor of its stored
+    /// manifest, which the rewrite and the next store publish. The node's
+    /// upload path holds such a send instead of refusing it.
+    #[must_use]
+    pub fn waits_for_whole_tail_publish(&self) -> bool {
+        self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && self.holds_whole_batches_above_the_stored_floor()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -381,10 +395,10 @@ where
                 .await;
                 return;
             }
-            // Behind a whole batch the store does not hold yet, a placed one
+            // Behind a whole batch no stored manifest lists yet, a placed one
             // would be lost with it in an origin recovery. The rewrite
             // publishes the whole batch, and the producer sends again.
-            if placed && self.holds_unpublished_whole_batches() {
+            if placed && self.holds_whole_batches_above_the_stored_floor() {
                 Self::send_partition_deny_or_log(
                     consensus,
                     message.header(),
@@ -933,28 +947,6 @@ where
                 .await;
                 return;
             }
-            // An origin recovery cannot bring back a whole batch that only
-            // the disks hold, so the store must say the partition may hold
-            // one before this primary takes it. The next manifest store sets
-            // the mark, and the producer sends again. Below the dedup lookup
-            // for the reason the reserve is.
-            if message.header().operation == Operation::SendMessages
-                && !placed
-                && self.keeps_long_term_log()
-                && !self.store_marks_unpublished_whole_batches()
-            {
-                Self::send_partition_deny_or_log(
-                    consensus,
-                    message.header(),
-                    IggyError::TransientNotAccepted.as_code(),
-                    "the store does not say yet that the partition may hold unpublished whole \
-                     batches",
-                    reply.take(),
-                )
-                .await;
-                return;
-            }
-
             // A group's offsets wait for its installation, or they would land
             // behind the install under the old owner token. The latch names only
             // the last install, so after a view change every group waits for the

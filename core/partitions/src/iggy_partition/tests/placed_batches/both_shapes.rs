@@ -61,6 +61,13 @@ async fn long_term_primary_of(
     (directory, partition, store, whole)
 }
 
+/// A moment past the store interval from now, when a store of the manifest
+/// is never held back by an earlier one.
+fn later_than_the_store_interval() -> IggyTimestamp {
+    let interval = u64::try_from(crate::MANIFEST_STORE_INTERVAL.as_micros()).unwrap();
+    IggyTimestamp::from(IggyTimestamp::now().as_micros() + interval)
+}
+
 /// Drop every committed entry of the journal, so reads go to the segments.
 fn evict_journal(partition: &mut IggyPartition<IggyMessageBus>) {
     let resident = partition.log.journal().inner.resident_entries().len();
@@ -252,6 +259,7 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
     Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
         .await
         .unwrap();
+    store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
     assert!(partition.takes_placed_sends());
     let head = partition.consensus().sequencer().current_sequence();
     let placed = placed_client_request(&partition, 2, 2);
@@ -273,11 +281,13 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
 /// A placed batch at 0 and a whole one at 1 committed, and the partition
 /// places again. A placed batch at 2 would follow a whole batch that only
 /// the local disks hold, and an origin recovery after their loss would
-/// drop it although its messages and its proof survive. So the primary
-/// refuses placed sends until the long-term log holds the whole batch, and
-/// the next one commits at 2 above a floor of 1.
+/// drop it although its messages and its proof survive. The recovery walks
+/// from the floor of the stored manifest, so the primary refuses placed
+/// sends until a stored manifest lists the whole batch, also after the
+/// rewrite committed it to the long-term log, and the next one commits at 2
+/// above a floor of 1.
 #[compio::test]
-async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refuse_it_until_the_long_term_log_holds_the_whole_batch()
+async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refuse_it_until_a_stored_manifest_lists_the_whole_batch()
  {
     let (_directory, mut partition, store, _whole) =
         Box::pin(long_term_primary_of(&[true, false])).await;
@@ -301,6 +311,12 @@ async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refu
         .unwrap();
     assert_eq!((segment.start_offset, segment.end_offset), (0, 1));
     assert!(!partition.holds_unpublished_whole_batches());
+    assert!(
+        !partition.takes_placed_sends(),
+        "no stored manifest lists it"
+    );
+    let stored = store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
+    assert_eq!(stored.floor, Some(1));
     assert!(partition.takes_placed_sends());
     let head = partition.consensus().sequencer().current_sequence();
     let placed = placed_client_request(&partition, 3, 1);
@@ -450,6 +466,17 @@ async fn given_segments_of_both_shapes_when_the_sweep_asks_should_name_the_objec
         .unwrap();
     let in_use = partition.fresh_objects_in_use().unwrap().read().await;
     assert_eq!(in_use, Ok(BTreeSet::new()));
+}
+
+/// A partition that never placed a batch above its long-term floor has
+/// nothing to prove, so it never reads its records for proof rows.
+#[compio::test]
+async fn given_only_whole_batches_above_the_floor_when_asked_for_a_proof_walk_should_need_none() {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[false, false, false])).await;
+
+    assert!(!partition.needs_proof_walk());
+    assert!(partition.begin_proof_walk().is_none());
 }
 
 /// A whole batch needs no proof row, and the rows of the placed batches on
@@ -766,4 +793,30 @@ async fn given_placed_batches_before_whole_ones_when_they_leave_the_journal_or_t
     }
 
     assert_eq!(booted.newest_placed_offset(), Some(4));
+}
+
+/// A timestamp poll stamped after the newest placed batch reads the whole
+/// tail through the disk and journal tier, as an offset poll above it does.
+/// The partition keeps the stamp when the batch leaves the journal.
+#[compio::test]
+async fn given_whole_batches_after_the_last_placed_one_when_polling_them_by_timestamp_should_read_them_as_any_partition()
+ {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[true, false, false, false, false])).await;
+    let newest = partition.newest_placed_timestamp().unwrap();
+
+    for evicted in [false, true] {
+        if evicted {
+            evict_journal(&mut partition);
+            assert_eq!(partition.newest_placed_timestamp(), Some(newest));
+        }
+        assert!(is_placed_tier(
+            &mut partition,
+            PollingStrategy::timestamp(IggyTimestamp::from(newest))
+        ));
+        assert!(!is_placed_tier(
+            &mut partition,
+            PollingStrategy::timestamp(IggyTimestamp::from(newest + 1))
+        ));
+    }
 }

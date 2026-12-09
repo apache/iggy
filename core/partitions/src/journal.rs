@@ -793,6 +793,9 @@ where
     /// only be past what the partition holds, which costs a poll the faster
     /// tier and never its messages.
     newest_placed_end: Cell<u64>,
+    /// The newest `base_timestamp` of a placed batch this journal took, kept
+    /// as [`Self::newest_placed_end`] is.
+    newest_placed_timestamp: Cell<u64>,
     inner: UnsafeCell<JournalInner<S>>,
     /// Ring of recently evicted committed entries, keyed by op, retained so
     /// this replica can serve journal repair for rejoin windows after the
@@ -1169,6 +1172,16 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// `None` before the first one.
     pub const fn newest_placed_offset(&self) -> Option<u64> {
         self.newest_placed_end.get().checked_sub(1)
+    }
+
+    /// The broker timestamp of the newest placed batch this journal ever
+    /// took, `None` before the first one.
+    pub const fn newest_placed_timestamp(&self) -> Option<u64> {
+        if self.newest_placed_end.get() == 0 {
+            None
+        } else {
+            Some(self.newest_placed_timestamp.get())
+        }
     }
 
     /// Restore the materialized commit point for elections and body repair.
@@ -2131,6 +2144,8 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 let end = meta.base_offset + u64::from(meta.message_count);
                 self.newest_placed_end
                     .set(self.newest_placed_end.get().max(end));
+                self.newest_placed_timestamp
+                    .set(self.newest_placed_timestamp.get().max(meta.base_timestamp));
             }
         }
         self.sync_ring_charge(false);
@@ -2198,6 +2213,7 @@ where
             resident_messages: Cell::new(0),
             resident_message_size: Cell::new(0),
             newest_placed_end: Cell::new(0),
+            newest_placed_timestamp: Cell::new(0),
             evicted_ring: UnsafeCell::new(BTreeMap::new()),
             evicted_ring_bytes: Cell::new(RingBytes::default()),
             evicted_headers: UnsafeCell::new(VecDeque::new()),

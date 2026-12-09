@@ -1101,19 +1101,18 @@ cluster's local log is its only copy, see [Create a geo topic](#create-a-geo-top
 The partition keeps its local segments until the rewrite covers them. Past that point
 `local_retention_age` and `local_retention_size` remove whole local segments, as on a tiered
 topic, and a poll below what the disk holds reads the long-term segments from the bucket. A
-segment above the rewrite is never removed.
+segment above the rewrite is never removed. The same limits apply to a topic in the `geo` mode,
+whose local segments the rewrite covers in the same way.
 
 The partition's manifest also says that the partition may hold messages that only the local
 disks hold, which an [origin recovery](#recover-an-origin-that-lost-its-disks) cannot bring
-back. The leader of a partition takes no send of the topic before it has stored a manifest that
-says so. It stores one at once when it starts to lead the partition, in a new topic, after a
-restart or after a change of leader, and when the partition takes the `geo_tiered` mode. That
-store does not wait for the 1 s between two stores of the manifest. Until it ends, the leader
-refuses the sends of the partition as `TransientNotAccepted`, and producers send them again.
-The pause lasts one put of the manifest to the bucket, after one read of it by a new leader, or
-two puts when a store of the manifest was already on its way. A new leader whose put finds a
-manifest of a later view of the partition was deposed and stores none in its view. While the bucket refuses the put, it lasts until a retry succeeds: the
-leader tries again after 1 s, and doubles the wait after each failure in a row, up to 1 minute.
+back. The leader stores a manifest that says so at once when it starts to lead the partition,
+in a new topic, after a restart or after a change of leader, and when the partition takes the
+`geo_tiered` mode, without waiting for the 1 s between two stores of the manifest. Sends do not
+wait for that store: a `geo_tiered` partition never waits on the bucket to take a send. Each put
+of the manifest replaces only the manifest the leader last read or stored, so a late put of a
+former leader never replaces a newer one. A leader whose put finds a manifest of a later view of
+the partition was deposed and stores none in its view.
 
 ```bash
 iggy topic create my-stream orders 3 none --set topic_type=geo --set geo_mode=geo_tiered
@@ -1141,14 +1140,20 @@ is written in the new mode.
 
 Sends already on their way finish in the mode they started in, and a send never overtakes an
 earlier one of its partition: a send that arrives while sends of the old mode are unanswered
-waits for them. After a switch to `geo`, the leader refuses the sends of a partition as
-`TransientNotAccepted` until the long-term rewrite has stored every batch the partition wrote in
-the `geo_tiered` mode, and producers send them again. A partition is then never placed above a
-batch that only the local disks hold, so an origin recovery brings back each proven message. The
-manifest that lists the last of those batches is the first one that no longer says the partition
-may hold messages only the local disks hold. After a switch to `geo_tiered`, sends pause until
-the leader stores a manifest that says so again, as [The `geo_tiered` mode](#the-geo_tiered-mode)
-describes.
+waits for them. After a switch to `geo`, the leader holds the sends of a partition until the
+long-term rewrite has stored every batch the partition wrote in the `geo_tiered` mode and the
+leader has stored a manifest that lists them. It starts that rewrite at once, so the wait is
+about one rewrite and one store of the manifest, a second or two. A new leader of a partition
+that still holds such a batch, after a restart or a change of leader, holds them the same way
+until its first store of the manifest, which it makes at once. A send held for 10 s, as while
+the bucket does not answer, or one that would take the held sends of its partition past
+`[tiered_storage] fresh_partition_pending_bytes`, is refused as `TransientNotAccepted`, and
+producers send it again. A partition is then never placed above a batch that no stored manifest
+lists, so an origin recovery brings back each proven message. The manifest that lists the last
+of those batches is the first one that no longer says the partition may hold messages only the
+local disks hold. After a switch to `geo_tiered`, the leader stores a manifest that says so
+again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode) describes, and takes sends
+without waiting for it.
 Messages stay where they were written: the partition holds both kinds, every read serves them in
 offset order, and the long-term rewrite takes both. A node that restarts or a primary that
 changes during the switch reads the committed mode and goes on with it.
@@ -1332,10 +1337,14 @@ The producer is acknowledged after its messages are stored in the bucket and the
 commits. When the bucket does not answer, a send is answered with `TransientNotAccepted` (58),
 which the SDKs retry, after at most 3 attempts at the upload within 10 seconds. A shard also
 answers 58 while it holds `fresh_pending_bytes` (32 MiB by default) of sends that wait for the
-bucket or for their partition, or `fresh_partition_pending_bytes` (8 MiB by default) of the sends
-of one partition. [Tunables](#tunables) says when to raise them. When the messages a partition
-committed and no long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed
-instead of refused: each waits 10 ms to 250 ms before the shard takes it.
+bucket or for their partition, sends held after a switch of `geo_mode` included, or
+`fresh_partition_pending_bytes` (8 MiB by default) of the sends of one partition.
+[Tunables](#tunables) says when to raise them. When the messages a partition committed and no
+long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed: each waits 10 ms
+to 250 ms before the shard takes it. A `geo` partition is never refused for it. A `geo_tiered`
+partition keeps those messages on its local disk until the rewrite publishes them, so past twice
+the limit its sends are answered with 58 until the rewrite catches up, for example once the
+bucket answers again.
 
 A send to a shadow topic returns `ShadowStreamReadOnly` (1021). No SDK retries it, since a
 shadow topic never takes a send.
@@ -1716,7 +1725,8 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                   |
-| A cluster's bucket does not answer                                 | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                          |
+| A cluster's bucket does not answer                                 | Its `geo` topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                        |
+| A cluster's bucket does not answer, on a `geo_tiered` topic        | The topic takes sends into its local log, slowed past `long_term_backlog_limit` and refused with 58 past twice it, since no rewrite publishes them. Polls, offsets, rewrites and peers behave as in the row above.                                                                                                                                        |
 | A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic is always `persisted`, in every mode, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                      |
 | A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
 | A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
@@ -1868,15 +1878,18 @@ mode past the last long-term rewrite lived only on the lost disks, and nothing i
 says how much of it there was. The recovery takes the long-term segments and any proven batches
 that follow them without a gap, and gives the next message the offset after the cutover.
 
-The partition's last manifest says whether such a tail can exist. The leader took no
-`geo_tiered` send before it had stored a manifest that says the partition may hold messages
-only its disks hold, and stored one that no longer says so only once the long-term segments it
-lists held every such message, in the `geo` mode. The recovery flags each partition whose last
-manifest says so with `unuploaded_tail_lost` in its report, and logs a warning that names the
-partition. That is every partition of a `geo_tiered` topic, and every partition of a `geo` topic
-that was switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that
-mode. A partition of a `geo` topic that never ran `geo_tiered`, or whose rewrite stored all of
-it, is not flagged.
+The recovery flags such a partition with `unuploaded_tail_lost` in its report, and logs a
+warning that names the partition. That is every partition of a topic whose object names
+`geo_tiered`, and every partition whose last manifest says it may hold messages only its disks
+hold. The leader stores a manifest that no longer says so only once the long-term segments it
+lists hold every such message, in the `geo` mode. So a partition of a `geo` topic that was
+switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that mode is
+flagged, and one that never ran `geo_tiered`, or whose rewrite stored all of it, is not.
+
+One case can be under-reported. Right after a switch to `geo_tiered`, the leader takes sends
+before it has stored the manifest that says so, and the topic object in the bucket names the
+new mode only after the next pass of the metadata leader. A loss of every disk in that window
+can leave a partition with sends past its last rewrite and no flag.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
@@ -2326,7 +2339,7 @@ Alert on these first:
 | Key                                              | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[tiered_storage] fresh_upload_interval`         | `10 ms`     | The shortest time between the starts of two uploads of fresh objects on one shard, unless an object fills to 4 MiB first. `0` uploads as soon as a slot is free. Up to `10 s`. A longer interval makes fewer and larger objects, and makes every producer wait longer. A geo topic can set its own.                                                                                                                                       |
-| `[tiered_storage] long_term_backlog_limit`       | `1 GiB`     | The bytes of messages one partition may have committed that no long-term segment holds yet. Past it, the primary holds each send to that partition for 10 ms, up to 250 ms at twice the limit, and never refuses one for it. Its next rewrite then waits only the shortest interval, 1 s after its last. `0` turns this off. Otherwise at least `64 MiB`.                                                                                 |
+| `[tiered_storage] long_term_backlog_limit`       | `1 GiB`     | The bytes of messages one partition may have committed that no long-term segment holds yet. Past it, the primary holds each send to that partition for 10 ms, up to 250 ms at twice the limit. Past twice it, a `geo_tiered` partition answers with 58, a `geo` one never. Its next rewrite then waits only the shortest interval, 1 s after its last. `0` turns this off. Otherwise at least `64 MiB`.                                   |
 | `[tiered_storage] fresh_pending_bytes`           | `32 MiB`    | The most bytes of messages one shard holds for sends to geo topics that have not reached their partitions: in the open window, in fresh objects that upload or wait for a slot, and in stored objects whose partition has no room yet. A send past it is answered with 58 and sent again by the client. A send larger than it still gets in while nothing waits on the shard. At least `4 MiB`, one fresh object.                         |
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |

@@ -45,7 +45,7 @@ fn switch(owner: &IoTestShard, places_batches: bool) {
 }
 
 /// Whether the store holds the mark of a manifest of the partition `stuck`,
-/// so its primary takes whole sends.
+/// which its primary stores at once after a switch to `geo_tiered`.
 fn takes_whole_sends(owner: &IoTestShard, stuck: IggyNamespace) -> bool {
     owner
         .plane
@@ -132,18 +132,20 @@ async fn given_a_send_waiting_for_its_upload_when_the_partition_stops_placing_sh
 }
 
 /// A placed send at 0 and a direct one at 1, and the partition places
-/// again. Its first placed send waits for the long-term log to hold the
-/// whole batch, and the object of the next one claims where it commits,
-/// 2, not the 1 the shard expected before the direct send took it.
+/// again. Its first placed send is held, not refused, until the rewrite
+/// the shard starts at once and a stored manifest list the whole batch, and
+/// the object of that send claims where
+/// it commits, 2, not the 1 the shard expected before the direct send took
+/// it.
 #[compio::test]
-async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again_should_claim_where_the_next_commits()
+async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again_should_hold_the_next_and_claim_where_it_commits()
  {
     let directory = tempfile::tempdir().unwrap();
     let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
     give_publisher(&owner);
     let store = executor.0.store();
 
-    let (refused, last) = pumped(&owner, async {
+    let (held, last) = pumped(&owner, async {
         let _first = submit_send(&owner, 1, 100);
         until(&owner, |owner| committed_end(owner) == 1).await;
         switch(&owner, false);
@@ -151,19 +153,15 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
         let _direct = submit_send(&owner, 2, 100);
         until(&owner, |owner| committed_end(owner) == 2).await;
         switch(&owner, true);
-        let refused = submit_send(&owner, 3, 100);
-        until(&owner, |_| !refused.is_empty()).await;
-        rewrite_up_to(&owner, 1).await;
-        let last = submit_send(&owner, 4, 100);
+        let held = submit_send(&owner, 3, 100);
         until(&owner, |owner| committed_end(owner) == 3).await;
-        (refused, last)
+        let last = submit_send(&owner, 4, 100);
+        until(&owner, |owner| committed_end(owner) == 4).await;
+        (held, last)
     })
     .await;
 
-    assert_eq!(
-        status(&refused),
-        iggy_common::IggyError::TransientNotAccepted.as_code()
-    );
+    assert_eq!(status(&held), 0);
     assert_eq!(status(&last), 0);
     assert!(placed_at(&owner, 2));
     let mut keys = store.keys();
@@ -183,7 +181,7 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
                 .map(|row| row.claimed_first_offset),
         );
     }
-    assert_eq!(claims, [0, 2]);
+    assert_eq!(claims, [0, 2, 3]);
 }
 
 /// The partition places again while a send that went to it with its
@@ -219,4 +217,420 @@ async fn given_an_unanswered_direct_send_when_the_partition_places_again_should_
         assert_eq!(committed(&owner, stuck), 0);
     })
     .await;
+}
+
+/// The answer to `answer`, once it is there, is the not accepted one.
+fn not_accepted(answer: &Receiver<Option<Message<GenericHeader>>>) -> bool {
+    status(answer) == iggy_common::IggyError::TransientNotAccepted.as_code()
+}
+
+/// The topic switches to `geo_tiered` while a send waits for its upload,
+/// and the store fails it on every attempt. The sends held behind it are
+/// answered as not accepted with it: one that went on would commit ahead of
+/// the send its producer sends again.
+#[compio::test]
+async fn given_sends_held_behind_an_upload_when_the_upload_fails_should_answer_them_as_not_accepted()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+
+    let answers = pumped(&owner, async {
+        let placed = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        switch(&owner, false);
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        let second = submit_send(&owner, 2, 100);
+        let third = submit_send(&owner, 3, 100);
+        until(&owner, IoTestShard::holds_routed_sends).await;
+
+        for attempt in 0..2 {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == attempt + 2).await;
+        }
+        uploader.settle(2, false);
+        until(&owner, |_| {
+            !placed.is_empty() && !second.is_empty() && !third.is_empty()
+        })
+        .await;
+        assert!(!owner.holds_routed_sends());
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(committed_end(&owner), 0);
+        [placed, second, third]
+    })
+    .await;
+
+    for answer in &answers {
+        assert!(not_accepted(answer));
+    }
+}
+
+/// Sends held after a switch count against the shard's cap of pending
+/// bytes, with the sends that wait for the store. A placed send to another
+/// partition past the cap is answered as not accepted, and so is one more
+/// held send. The held ones still commit once the upload is stored.
+#[compio::test]
+async fn given_sends_held_after_a_switch_when_the_shard_is_at_its_cap_should_refuse_further_sends()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let other = place_other_partition(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+
+    let (refused_elsewhere, refused_held, held) = pumped(&owner, async {
+        let placed = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        switch(&owner, false);
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        let staged = owner.fresh_pending_bytes_total();
+        let held = [submit_send(&owner, 2, 100), submit_send(&owner, 3, 100)];
+        until(&owner, |owner| owner.fresh_pending_bytes_total() > staged).await;
+        until(&owner, |owner| {
+            owner.fresh_writes.routes.held_bytes() > 0
+                && owner.fresh_pending_bytes_total()
+                    == staged + owner.fresh_writes.routes.held_bytes()
+        })
+        .await;
+        let pending = owner.fresh_pending_bytes_total();
+        assert!(pending > staged);
+        owner.set_fresh_pending_bytes(pending, u64::MAX);
+
+        let refused_elsewhere = submit_send_to(&owner, other, 4, 100);
+        let refused_held = submit_send(&owner, 5, 100);
+        until(&owner, |_| {
+            !refused_elsewhere.is_empty() && !refused_held.is_empty()
+        })
+        .await;
+        assert_eq!(owner.fresh_pending_bytes_total(), pending);
+
+        uploader.settle(0, true);
+        until(&owner, |owner| committed_end(owner) == 3).await;
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(status(&placed), 0);
+        (refused_elsewhere, refused_held, held)
+    })
+    .await;
+
+    assert!(not_accepted(&refused_elsewhere));
+    assert!(not_accepted(&refused_held));
+    for answer in &held {
+        assert_eq!(status(answer), 0);
+    }
+    assert_eq!(owner.metrics().fresh_cap_denials_value(), (0, 2));
+}
+
+/// The partition leaves its view while a send waits for its upload and a
+/// later one waits behind it. The upload is stored, but the partition no
+/// longer takes the send, and both are answered as not accepted: none
+/// waits here for a view that never comes back to this replica.
+#[compio::test]
+async fn given_sends_held_behind_an_upload_when_the_partition_leaves_its_view_should_answer_them_all()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    let answers = pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let placed = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        switch_partition(&owner, stuck, false);
+        until(&owner, |owner| takes_whole_sends(owner, stuck)).await;
+        let held = submit_send_to(&owner, stuck, 2, 100);
+        until(&owner, IoTestShard::holds_routed_sends).await;
+
+        owner
+            .on_start_view_change(start_view_change(stuck, 2))
+            .await;
+        until(&owner, |owner| {
+            !owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .consensus()
+                .is_normal()
+        })
+        .await;
+        uploader.settle(0, true);
+        until(&owner, |_| !placed.is_empty() && !held.is_empty()).await;
+        assert!(!owner.holds_routed_sends());
+        assert_eq!(committed(&owner, stuck), 0);
+        [placed, held]
+    })
+    .await;
+
+    for answer in &answers {
+        assert!(not_accepted(answer));
+    }
+}
+
+/// A vote of the other replica of `partition`'s group for `view`. Two views
+/// past the primary's, it shows that the replica left the view, so the
+/// primary joins the vote.
+fn start_view_change(
+    partition: IggyNamespace,
+    view: u32,
+) -> Message<iggy_binary_protocol::StartViewChangeHeader> {
+    Message::<iggy_binary_protocol::StartViewChangeHeader>::new(size_of::<
+        iggy_binary_protocol::StartViewChangeHeader,
+    >())
+    .transmute_header(
+        |_, header: &mut iggy_binary_protocol::StartViewChangeHeader| {
+            header.command = iggy_binary_protocol::Command::StartViewChange;
+            header.size =
+                u32::try_from(size_of::<iggy_binary_protocol::StartViewChangeHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = partition.inner();
+            header.replica = 1;
+            header.view = view;
+            header.seal();
+        },
+    )
+}
+
+/// The partition no longer places its batches, and its long-term backlog
+/// passed the limit while the rewrite does not end. Its sends go to it with
+/// their messages after the delay the backlog asks for, and past twice the
+/// limit they are answered as not accepted, so its local disk stops growing.
+#[compio::test]
+async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit_should_delay_and_then_refuse_its_sends()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+    switch(&owner, false);
+
+    let (delayed, refused) = pumped(&owner, async {
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| backlog(owner).is_some()).await;
+        let backlog = backlog(&owner).unwrap();
+        assert!(backlog > 2);
+
+        owner.set_long_term_backlog_limit(backlog - 1);
+        let sent = owner.bus.monotonic_micros();
+        let delayed = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.metrics().long_term_backlog_value().1 == 1
+        })
+        .await;
+        assert!(owner.holds_routed_sends(), "held, not handed over");
+        assert_eq!(committed_end(&owner), 1);
+        until(&owner, |owner| committed_end(owner) == 2).await;
+        let waited = Duration::from_micros(owner.bus.monotonic_micros() - sent);
+        assert!(
+            waited >= crate::rewrite_pacing::BACKLOG_DELAY_MIN,
+            "{waited:?}"
+        );
+
+        owner.set_long_term_backlog_limit(1);
+        let refused = submit_send(&owner, 3, 100);
+        until(&owner, |_| !refused.is_empty()).await;
+        assert_eq!(committed_end(&owner), 2);
+        (delayed, refused)
+    })
+    .await;
+
+    assert_eq!(status(&delayed), 0);
+    assert!(not_accepted(&refused));
+}
+
+/// [`placing_owner`] with an uploader and a rewrite that never ends, so a
+/// whole batch its partition commits stays unpublished.
+#[allow(clippy::future_not_send)]
+async fn unpublished_owner(directory: &Path) -> IoTestShard {
+    let owner = Box::pin(placing_owner(directory)).await;
+    give_publisher(&owner);
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner
+}
+
+/// Commit a whole batch to the partition [`namespace`] and have it place
+/// again, so its placed sends wait for that batch to be published.
+#[allow(clippy::future_not_send)]
+async fn place_behind_an_unpublished_whole_batch(owner: &IoTestShard) {
+    switch(owner, false);
+    until(owner, |owner| takes_whole_sends(owner, namespace())).await;
+    let direct = submit_send(owner, 1, 100);
+    until(owner, |owner| committed_end(owner) == 1).await;
+    assert_eq!(status(&direct), 0);
+    switch(owner, true);
+    until(owner, |owner| {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .unwrap()
+            .waits_for_whole_tail_publish()
+    })
+    .await;
+}
+
+/// A send held behind unpublished whole batches holds its messages here
+/// for as long as the store takes, so it counts against the shard's cap of
+/// pending bytes. A placed send to another partition past the cap is
+/// answered as not accepted.
+#[compio::test]
+async fn given_a_send_held_behind_unpublished_whole_batches_when_the_shard_is_at_its_cap_should_refuse_further_sends()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(unpublished_owner(directory.path())).await;
+    let other = place_other_partition(&owner);
+
+    let refused = pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let _held = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+        let held = u64::from(owner.delayed_fresh_send_sizes(namespace())[0]);
+        assert_eq!(owner.fresh_pending_bytes_total(), held);
+        owner.set_fresh_pending_bytes(held, u64::MAX);
+
+        let refused = submit_send_to(&owner, other, 3, 100);
+        until(&owner, |_| !refused.is_empty()).await;
+        assert_eq!(committed(&owner, other), 0);
+        assert_eq!(owner.delayed_fresh_send_sizes(namespace()).len(), 1);
+        refused
+    })
+    .await;
+
+    assert!(not_accepted(&refused));
+    assert_eq!(owner.metrics().fresh_cap_denials_value(), (0, 1));
+}
+
+/// Two sends wait behind unpublished whole batches. The first is asked
+/// again every step and stays ahead of the second, so it cannot be
+/// overtaken once the batches are published.
+#[compio::test]
+async fn given_sends_held_behind_unpublished_whole_batches_when_the_first_is_asked_again_should_keep_it_ahead()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(unpublished_owner(directory.path())).await;
+
+    pumped(&owner, async {
+        place_behind_an_unpublished_whole_batch(&owner).await;
+        let _first = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+        compio::time::sleep(Duration::from_millis(25)).await;
+        let _second = submit_send(&owner, 3, 300);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 2
+        })
+        .await;
+        let order = owner.delayed_fresh_send_sizes(namespace());
+        assert!(order[0] < order[1], "{order:?}");
+        let asked = owner.metrics().long_term_backlog_value().1;
+
+        let watch_until = std::time::Instant::now() + Duration::from_millis(400);
+        while std::time::Instant::now() < watch_until {
+            assert_eq!(owner.delayed_fresh_send_sizes(namespace()), order);
+            compio::time::sleep(TASK_POLL_INTERVAL).await;
+        }
+        assert!(
+            owner.metrics().long_term_backlog_value().1 >= asked + 4,
+            "both were asked again"
+        );
+        assert_eq!(committed_end(&owner), 1);
+    })
+    .await;
+}
+
+/// A send waits for its upload, and a later send of its partition is held
+/// for the partition's backlog. The store fails the upload on every
+/// attempt, and the held send is answered as not accepted with it, so it
+/// cannot commit ahead of the send its producer sends again.
+#[compio::test]
+async fn given_a_send_held_for_the_backlog_behind_an_upload_when_the_upload_fails_should_answer_it_as_not_accepted()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+
+    let answers = pumped(&owner, async {
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        uploader.settle(0, true);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+                .is_some_and(|backlog| backlog > 2)
+        })
+        .await;
+
+        let failed = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        for attempt in 1..3 {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == attempt + 2).await;
+        }
+        owner.set_long_term_backlog_limit(1);
+        let held = submit_send(&owner, 3, 100);
+        until(&owner, |owner| {
+            owner.delayed_fresh_send_sizes(namespace()).len() == 1
+        })
+        .await;
+
+        uploader.settle(3, false);
+        until(&owner, |_| !failed.is_empty() && !held.is_empty()).await;
+        assert!(owner.delayed_fresh_send_sizes(namespace()).is_empty());
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(committed_end(&owner), 1);
+        [failed, held]
+    })
+    .await;
+
+    for answer in &answers {
+        assert!(not_accepted(answer));
+    }
 }

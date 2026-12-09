@@ -1528,8 +1528,7 @@ impl IggyClient {
     ///     read_ahead: As `read_cache_size`.
     ///     geo_mode: The mode to switch a geo topic to as `GeoMode | None`,
     ///         unchanged when `None`. The server switches only between
-    ///         `GeoMode.Geo` and `GeoMode.GeoTiered`, into `GeoMode.Geo` only
-    ///         when both durabilities of the topic are
+    ///         `GeoMode.Geo` and `GeoMode.GeoTiered`, and the topic stays
     ///         `Durability.PERSISTED`. It refuses any other change, and a mode
     ///         on a normal topic, with an `OptionError` of kind
     ///         `invalid_option_value`. A mode cannot be reset.

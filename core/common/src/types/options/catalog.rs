@@ -435,7 +435,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             "How long a tiered topic keeps an uploaded segment on local disk, and a geo topic \
-             in geo_tiered a segment its long-term segments hold, in microseconds or a \
+             in geo or geo_tiered a segment its long-term segments hold, in microseconds or a \
              humantime string (e.g. 6h), or never. A value above a finite message_expiry is \
              refused, and the default yields to a shorter message_expiry. No effect without \
              tiered_storage on a normal topic"
@@ -453,7 +453,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             "Topic-wide cap on the uploaded segments a tiered topic keeps on local disk, and on \
-             the segments a geo topic in geo_tiered keeps there once its long-term segments \
+             the segments a geo topic in geo or geo_tiered keeps there once its long-term segments \
              hold them, split across all partitions, in bytes or a byte-size string (e.g. 10 \
              GiB), or unlimited. A value above a finite max_topic_size is refused. No effect \
              without tiered_storage on a normal topic"

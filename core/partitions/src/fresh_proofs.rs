@@ -86,11 +86,15 @@ impl FreshProofs {
     }
 
     /// Note that the whole batch from `base_offset` to before `end_offset`
-    /// committed. It needs no row, and the next placed row follows it.
+    /// committed. It needs no row, and the next placed row follows it. One
+    /// that does not follow the last batch taken starts over, as
+    /// [`Self::commit`] does, so a walk in flight meets it where it ends.
     pub fn pass(&mut self, base_offset: u64, end_offset: u64) {
-        if self.next_offset == Some(base_offset) {
-            self.next_offset = Some(end_offset);
+        if self.next_offset != Some(base_offset) {
+            self.rows.clear();
+            self.complete_from = base_offset;
         }
+        self.next_offset = Some(end_offset);
     }
 
     /// Drop the rows no reader needs a proof for: those below the highest
@@ -262,14 +266,21 @@ where
     SB: SuperblockStore,
 {
     /// Whether this replica committed placed batches above its floors whose
-    /// proof rows it does not hold, and no walk for them is in flight.
+    /// proof rows it does not hold, and no walk for them is in flight. With
+    /// no placed batch above the long-term floor there is nothing to prove.
     #[must_use]
     pub fn needs_proof_walk(&self) -> bool {
         if !self.keeps_long_term_log() || !self.holds_committed_messages() {
             return false;
         }
-        let committed_end = self.offset.load(Ordering::Acquire).saturating_add(1);
         let long_term_floor = self.long_term_floor();
+        if self
+            .newest_placed_offset()
+            .is_none_or(|newest| newest < long_term_end(long_term_floor))
+        {
+            return false;
+        }
+        let committed_end = self.offset.load(Ordering::Acquire).saturating_add(1);
         self.fresh_proofs.as_deref().map_or_else(
             || committed_end > long_term_end(long_term_floor),
             |proofs| proofs.walking.is_none() && !proofs.covers(committed_end, long_term_floor),
@@ -569,5 +580,21 @@ mod tests {
         assert!(proofs.covers(5, None));
         proofs.pass(5, 6);
         assert!(proofs.covers(6, None));
+    }
+
+    /// Whole batches that commit while a walk reads 0 to 6 start a run the
+    /// walk's rows join, so the rows cover the committed end once it ends.
+    #[test]
+    fn given_whole_batches_committed_during_a_walk_when_it_ends_should_cover_them() {
+        let mut proofs = FreshProofs::default();
+        proofs.pass(6, 8);
+        proofs.pass(8, 10);
+        assert!(!proofs.covers(10, None));
+
+        proofs.fill(walked(0..3, 0), None);
+
+        assert_eq!(offsets(&proofs), [0, 2, 4]);
+        assert_eq!(proofs.next_offset(), Some(10));
+        assert!(proofs.covers(10, None));
     }
 }

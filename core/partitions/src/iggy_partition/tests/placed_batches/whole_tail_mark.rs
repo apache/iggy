@@ -16,8 +16,7 @@
 // under the License.
 
 //! The mark of a manifest that says the partition may hold whole batches
-//! that only the disks of its cluster hold, and the whole sends its primary
-//! takes only while the store holds that mark.
+//! that only the disks of its cluster hold. Whole sends never wait for it.
 
 use super::*;
 use crate::{MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher};
@@ -38,8 +37,8 @@ async fn primary() -> (
     (directory, partition, store)
 }
 
-/// A `geo_tiered` primary whose store holds the mark and which committed
-/// one whole batch at offset 0 as op 1.
+/// A `geo_tiered` primary that committed one whole batch at offset 0 as
+/// op 1, and stored a manifest with the mark.
 async fn tiered_primary_with_a_whole_batch(
     now: IggyTimestamp,
 ) -> (
@@ -49,11 +48,12 @@ async fn tiered_primary_with_a_whole_batch(
 ) {
     let (directory, mut partition, store) = Box::pin(primary()).await;
     partition.set_places_batches(false);
-    store_manifest(&mut partition, now).unwrap();
     assert_eq!(Box::pin(send_whole(&mut partition, 1)).await, None);
     partition.consensus().advance_commit_max(1);
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
     assert!(partition.holds_unpublished_whole_batches());
+    store_manifest(&mut partition, now).unwrap();
+    assert!(partition.store_marks_unpublished_whole_batches());
     (directory, partition, store)
 }
 
@@ -82,72 +82,48 @@ async fn send_whole(partition: &mut IggyPartition<IggyMessageBus>, request: u64)
     Some(answer.await.unwrap().header().status)
 }
 
-fn not_accepted() -> u32 {
-    IggyError::TransientNotAccepted.as_code()
-}
-
 fn after(moment: IggyTimestamp, wait: std::time::Duration) -> IggyTimestamp {
     IggyTimestamp::from(moment.as_micros() + u64::try_from(wait.as_micros()).unwrap())
 }
 
 /// The switch lands right after a store, inside the store interval. The
-/// store of the mark does not wait for it, and the primary takes no whole
-/// send while that store is still in flight.
+/// primary takes whole sends at once, and the store of the mark does not
+/// wait for the interval.
 #[compio::test]
-async fn given_a_switch_to_geo_tiered_when_a_whole_send_arrives_before_the_store_holds_the_mark_should_refuse_it()
+async fn given_a_switch_to_geo_tiered_when_a_whole_send_arrives_before_the_store_holds_the_mark_should_take_it_and_store_the_mark_at_once()
  {
     let (_directory, mut partition, _store) = Box::pin(primary()).await;
     let now = IggyTimestamp::now();
     let placing = store_manifest(&mut partition, now).unwrap();
     assert!(!placing.may_hold_unpublished_whole_batches);
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 1)).await,
-        Some(not_accepted())
-    );
 
     partition.set_places_batches(false);
 
     assert!(partition.may_hold_unpublished_whole_batches());
+    assert!(!partition.store_marks_unpublished_whole_batches());
+    assert_eq!(Box::pin(send_whole(&mut partition, 1)).await, None);
     assert!(!partition.manifest_store_held(now));
     assert!(partition.manifest_pass_due_at().unwrap().as_micros() <= now.as_micros());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 2)).await,
-        Some(not_accepted())
-    );
-    let (id, marked, _, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let marked = store_manifest(&mut partition, now).unwrap();
     assert!(marked.may_hold_unpublished_whole_batches);
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 3)).await,
-        Some(not_accepted())
-    );
-    partition.finish_manifest_publish(
-        id,
-        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
-        now,
-    );
     assert!(partition.store_marks_unpublished_whole_batches());
-    assert_eq!(Box::pin(send_whole(&mut partition, 4)).await, None);
 }
 
-/// A partition of a topic created in the `geo_tiered` mode stores its first
-/// manifest with the mark, before it holds any segment, and takes whole
-/// sends from then on.
+/// A partition of a topic created in the `geo_tiered` mode takes whole
+/// sends before its first manifest is stored, and that manifest carries the
+/// mark.
 #[compio::test]
-async fn given_a_new_geo_tiered_partition_when_its_first_manifest_is_stored_should_carry_the_mark_and_then_take_whole_sends()
+async fn given_a_new_geo_tiered_partition_when_whole_sends_arrive_before_its_first_manifest_should_take_them_and_mark_that_manifest()
  {
     let (_directory, mut partition, _store) = Box::pin(primary()).await;
     partition.set_places_batches(false);
     assert!(partition.manifest_awaits_first_pass());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 1)).await,
-        Some(not_accepted())
-    );
+    assert_eq!(Box::pin(send_whole(&mut partition, 1)).await, None);
 
     let first = store_manifest(&mut partition, IggyTimestamp::now()).unwrap();
 
     assert!(first.may_hold_unpublished_whole_batches);
     assert_eq!(first.segments, []);
-    assert_eq!(Box::pin(send_whole(&mut partition, 2)).await, None);
 }
 
 /// The rewrite published every whole batch, and the partition still writes
@@ -172,8 +148,8 @@ async fn given_a_geo_tiered_partition_whose_rewrite_caught_up_when_storing_its_m
 
 /// After a switch to `geo`, the manifests keep the mark while a whole batch
 /// waits for its rewrite. The one that lists the last whole batch clears
-/// it, and from its start the primary takes no whole send, also when its
-/// put fails.
+/// it, and from its start the store no longer counts as marked, also when
+/// its put fails.
 #[compio::test]
 async fn given_a_switch_to_geo_before_the_rewrite_caught_up_when_storing_manifests_should_clear_the_mark_only_with_the_last_whole_batch()
  {
@@ -196,16 +172,8 @@ async fn given_a_switch_to_geo_before_the_rewrite_caught_up_when_storing_manifes
     assert_eq!(cleared.floor, Some(0));
     assert!(!cleared.may_hold_unpublished_whole_batches);
     assert!(!partition.store_marks_unpublished_whole_batches());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 2)).await,
-        Some(not_accepted())
-    );
     partition.finish_manifest_publish(id, &REFUSED, now);
     assert!(!partition.store_marks_unpublished_whole_batches());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 3)).await,
-        Some(not_accepted())
-    );
 }
 
 /// The put of a manifest without the mark failed, and may have replaced
@@ -260,10 +228,11 @@ async fn given_a_whole_send_in_the_request_queue_when_the_partition_places_shoul
 }
 
 /// The store may hold a manifest of the view before, or one that a deposed
-/// primary's late put left there, so a new primary takes no whole send
-/// before its own manifest with the mark is stored.
+/// primary's late put left there. A new primary takes whole sends at once,
+/// and stores its own manifest with the mark without waiting for the
+/// interval.
 #[compio::test]
-async fn given_a_new_view_of_a_geo_tiered_partition_when_a_whole_send_arrives_before_its_first_manifest_should_refuse_it()
+async fn given_a_new_view_of_a_geo_tiered_partition_when_a_whole_send_arrives_before_its_first_manifest_should_take_it_and_store_the_mark()
  {
     let now = IggyTimestamp::now();
     let (_directory, mut partition, _store) =
@@ -273,13 +242,10 @@ async fn given_a_new_view_of_a_geo_tiered_partition_when_a_whole_send_arrives_be
 
     assert!(partition.manifest_awaits_first_pass());
     assert!(!partition.store_marks_unpublished_whole_batches());
-    assert_eq!(
-        Box::pin(send_whole(&mut partition, 2)).await,
-        Some(not_accepted())
-    );
+    assert_eq!(Box::pin(send_whole(&mut partition, 2)).await, None);
     let first = store_manifest(&mut partition, now).unwrap();
     assert!(first.may_hold_unpublished_whole_batches);
-    assert_eq!(Box::pin(send_whole(&mut partition, 3)).await, None);
+    assert!(partition.store_marks_unpublished_whole_batches());
 }
 
 /// A store in which another writer stores the manifest, one of the same

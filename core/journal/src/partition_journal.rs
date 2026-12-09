@@ -182,6 +182,10 @@ pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     segment_files: BTreeMap<(u64, u64), SegmentFile<S::File>>,
     segment_files_dirty: bool,
     segment_links_dirty: bool,
+    /// The public name a truncation kept at the end of the truncated tail,
+    /// holding dropped batches, until the log passes it. A replacement that
+    /// extends the tail or opens a segment above it must unlink the name.
+    truncated_tail_name: Option<u64>,
     preallocate_segments: bool,
     retained_bytes: u64,
     /// Holds one of the two logs of a partition consensus group, so its ops
@@ -385,6 +389,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             segment_files: BTreeMap::new(),
             segment_files_dirty: false,
             segment_links_dirty: false,
+            truncated_tail_name: None,
             preallocate_segments: options.preallocate_segments,
             retained_bytes: 0,
             sparse: options.sparse,
@@ -413,6 +418,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         journal.remove_obsolete_history().await?;
         journal.recover_segment_files().await?;
         if kept_tail {
+            journal.unlink_name_kept_tail_passed(state).await?;
             journal.sync_kept_tail(state.length).await?;
         }
         journal.migrate_segment_prepares().await?;
@@ -1081,6 +1087,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             )?;
         }
         self.poisoned = true;
+        if let Some(segments) = state.segment_storage {
+            let reopened = records.iter().any(|(_, record, _)| {
+                record.reference.is_some_and(|reference| {
+                    Some(reference.start_offset) == self.truncated_tail_name
+                })
+            });
+            self.unlink_passed_tail_name(segments.tail.position.next_offset, reopened)
+                .await?;
+        }
         self.write_segment_bodies(prepares, &records).await?;
         self.retain_segment_inodes(&records).await?;
         let _charge = DISK_USAGE.charge(extent.as_slice().len() as u64);
