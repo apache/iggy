@@ -196,3 +196,28 @@ fn given_a_chained_answer_when_checked_should_fit_only_where_the_shadow_expects_
     );
     assert!(!continues_at(&fetched(&[], 14), 12));
 }
+
+#[test]
+fn given_a_plain_read_out_when_the_pipeline_widens_should_chain_no_read_behind_it_and_chain_after_it()
+ {
+    let mut pipeline = ReadPipeline::new(1);
+    assert_eq!(pipeline.start(0, 10), FetchStart::Offset(10));
+    assert!(pipeline.answer(0, answered(fetched(&[(10, 2)], 12))));
+    assert!(pipeline.take().is_some());
+    assert_eq!(pipeline.extend(1), Some(FetchStart::Offset(12)));
+
+    pipeline.widen(3);
+
+    assert_eq!(
+        pipeline.extend(2),
+        None,
+        "the origin keeps no chain of the plain read out"
+    );
+    assert!(pipeline.answer(1, answered(fetched(&[(12, 3)], 15))));
+    assert_eq!(
+        starts(&pipeline.take().expect("the plain answer is back")),
+        (12, false)
+    );
+    assert_eq!(pipeline.extend(3), Some(FetchStart::ChainFrom(15)));
+    assert_eq!(pipeline.extend(4), Some(FetchStart::ChainAfter(15)));
+}

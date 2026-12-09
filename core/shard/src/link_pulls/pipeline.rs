@@ -57,6 +57,9 @@ struct Pipelined {
     seq: u64,
     from: u64,
     after: bool,
+    /// The read went out with a chained start, so the origin keeps it in
+    /// the chain of the partition and a `chain_after` read can follow it.
+    chained: bool,
     answer: Option<Answer>,
 }
 
@@ -108,6 +111,13 @@ impl ReadPipeline {
         }
     }
 
+    /// Allow `depth` reads out from now on. A pipeline that grows from one
+    /// read sends no chained read behind a plain one that is still out,
+    /// since the origin keeps no chain of it.
+    pub fn widen(&mut self, depth: usize) {
+        self.depth = self.depth.max(depth);
+    }
+
     /// Whether another read may go out now.
     #[must_use]
     pub fn wants_read(&self) -> bool {
@@ -138,6 +148,9 @@ impl ReadPipeline {
             let end = self.last_end?;
             return Some(self.push_first(seq, end));
         };
+        if !read.chained {
+            return None;
+        }
         // Any offset up to the end of the read before it would do, since
         // the origin starts the read there. This one costs a duplicate at
         // most when the origin has no read before it.
@@ -146,6 +159,7 @@ impl ReadPipeline {
             seq,
             from,
             after: true,
+            chained: true,
             answer: None,
         });
         Some(FetchStart::ChainAfter(from))
@@ -205,16 +219,18 @@ impl ReadPipeline {
     /// A read from `from` that starts a chain, a plain offset read for one
     /// read at a time.
     fn push_first(&mut self, seq: u64, from: u64) -> FetchStart {
+        let chained = self.depth > 1;
         self.reads.push_back(Pipelined {
             seq,
             from,
             after: false,
+            chained,
             answer: None,
         });
-        if self.depth == 1 {
-            FetchStart::Offset(from)
-        } else {
+        if chained {
             FetchStart::ChainFrom(from)
+        } else {
+            FetchStart::Offset(from)
         }
     }
 }

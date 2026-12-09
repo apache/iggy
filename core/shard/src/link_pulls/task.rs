@@ -75,6 +75,12 @@ use super::{
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{LinkUnusable, VerifiedLink};
 
+/// How long a topic reads plainly after the origin first refused chained
+/// reads, before it tries them again.
+const PLAIN_READS_MIN: Duration = Duration::from_mins(1);
+/// The longest a topic reads plainly before it tries chained reads again.
+const PLAIN_READS_MAX: Duration = Duration::from_mins(16);
+
 /// One shadow topic of one origin incarnation: what one pull serves.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TopicKey {
@@ -373,9 +379,12 @@ pub struct TopicPull<L: LinkedLogs> {
     routing: bool,
     creating_group: bool,
     next_seq: u64,
-    /// The origin refused chained reads: each partition has one plain read
-    /// out at a time.
-    plain_reads: bool,
+    /// The origin refused chained reads: until then each partition has one
+    /// plain read out at a time.
+    plain_reads_until: Option<Instant>,
+    /// The refusals of chained reads since the origin last took one, which
+    /// lengthen the time before the next try.
+    chain_refusals: u32,
 }
 
 impl<L: LinkedLogs> TopicPull<L> {
@@ -401,7 +410,8 @@ impl<L: LinkedLogs> TopicPull<L> {
             routing: false,
             creating_group: false,
             next_seq: 0,
-            plain_reads: false,
+            plain_reads_until: None,
+            chain_refusals: 0,
         }
     }
 
@@ -442,6 +452,7 @@ impl<L: LinkedLogs> TopicPull<L> {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Tick => {
+                self.retry_chained_reads(Instant::now());
                 self.refresh();
                 self.store_positions();
                 self.report();
@@ -662,10 +673,34 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     /// The most reads of one partition out at once.
     fn reads_in_flight(&self) -> usize {
-        if self.plain_reads {
+        if self.plain_reads() {
             1
         } else {
             self.settings.reads_in_flight.max(1)
+        }
+    }
+
+    const fn plain_reads(&self) -> bool {
+        self.plain_reads_until.is_some()
+    }
+
+    /// Try chained reads again once the plain reads after a refusal of them
+    /// lasted their time: the refusal can have come from an origin node
+    /// that a rolling upgrade has replaced since, or from another cause.
+    fn retry_chained_reads(&mut self, now: Instant) {
+        if self.plain_reads_until.is_none_or(|until| now < until) {
+            return;
+        }
+        self.plain_reads_until = None;
+        let depth = self.reads_in_flight();
+        info!(
+            target: "shard",
+            origin = %self.key.origin,
+            depth,
+            "the link tries chained reads of the linked shadow topic again"
+        );
+        for pulled in self.partitions.values_mut() {
+            pulled.pipeline.widen(depth);
         }
     }
 
@@ -963,8 +998,8 @@ impl<L: LinkedLogs> TopicPull<L> {
             Ok(fetched) => fetched,
             // An origin that does not know the chained kinds refuses the
             // whole request when it decodes it.
-            Err(LinkError::Rejected(IggyError::InvalidCommand)) if !self.plain_reads => {
-                return self.read_plainly();
+            Err(LinkError::Rejected(IggyError::InvalidCommand)) if !self.plain_reads() => {
+                return self.read_plainly(Instant::now());
             }
             Err(error) => {
                 self.logs
@@ -984,8 +1019,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             );
             return self.fail_reads(targets.into_iter());
         }
-        if !self.plain_reads && fetched.iter().any(refuses_chains) {
-            return self.read_plainly();
+        if !self.plain_reads() {
+            if fetched.iter().any(refuses_chains) {
+                return self.read_plainly(Instant::now());
+            }
+            self.chain_refusals = 0;
         }
         // A partition that brought messages ended the wait of the others.
         let waited = !fetched.iter().any(|partition| partition.status.is_ok());
@@ -1005,16 +1043,20 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// The origin does not know chained reads: every partition drops the
-    /// reads out and reads one plain read at a time from now on.
-    fn read_plainly(&mut self) {
+    /// The origin refused chained reads: every partition drops the reads
+    /// out and reads one plain read at a time until
+    /// [`plain_reads_for`] of the refusals ends.
+    fn read_plainly(&mut self, now: Instant) {
+        let lasts = plain_reads_for(self.chain_refusals);
+        self.chain_refusals = self.chain_refusals.saturating_add(1);
         warn!(
             target: "shard",
             origin = %self.key.origin,
+            retry_in = ?lasts,
             "the origin refuses chained reads: the link reads each partition of the linked \
-             shadow topic one read at a time"
+             shadow topic one read at a time, and tries chained reads again later"
         );
-        self.plain_reads = true;
+        self.plain_reads_until = Some(now + lasts);
         for pulled in self.partitions.values_mut() {
             pulled.pipeline = ReadPipeline::new(1);
         }
@@ -1603,6 +1645,15 @@ const fn is_missing_group(error: &LinkError) -> bool {
             IggyError::ConsumerGroupNameNotFound(..) | IggyError::ConsumerGroupIdNotFound(..)
         )
     )
+}
+
+/// How long a topic reads plainly after `refusals` earlier refusals of
+/// chained reads since the origin last took one: [`PLAIN_READS_MIN`],
+/// doubled for each, at most [`PLAIN_READS_MAX`].
+pub(super) fn plain_reads_for(refusals: u32) -> Duration {
+    PLAIN_READS_MIN
+        .saturating_mul(1 << refusals.min(31))
+        .min(PLAIN_READS_MAX)
 }
 
 /// The answer of an origin that does not know chained reads.

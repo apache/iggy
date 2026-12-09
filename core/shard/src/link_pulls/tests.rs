@@ -28,6 +28,7 @@ use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
+use super::task::plain_reads_for;
 use super::{
     AfterHandover, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, NextRead,
     PartitionFollow, PositionPacer, PullState, SkipReason, Step,
@@ -707,4 +708,16 @@ async fn given_another_incarnation_when_handed_over_should_propose_nothing() {
 
     assert!(outcome.proposed.is_empty());
     assert!(matches!(outcome.stop, Some(HandoverStop::Gone)));
+}
+
+#[test]
+fn given_refusals_of_chained_reads_when_reading_plainly_should_try_chains_again_later_each_time_up_to_a_bound()
+ {
+    let waits: Vec<Duration> = (0..7).map(plain_reads_for).collect();
+
+    assert_eq!(waits[0], Duration::from_mins(1));
+    assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(waits[4], Duration::from_mins(16));
+    assert_eq!(waits[6], Duration::from_mins(16));
+    assert_eq!(plain_reads_for(u32::MAX), Duration::from_mins(16));
 }
