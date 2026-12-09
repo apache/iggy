@@ -419,14 +419,16 @@ The account of the link needs these permissions in the peer:
 - To list streams and topics: the global `read_streams` or `manage_streams`, or `read_stream` or
   `manage_stream` on each stream whose `geo_link` topics this cluster takes. Streams outside the
   grants are not listed, and their topics are not adopted.
-- To pull messages and to store the position of the link: `poll_messages` on each of those
-  topics. A read or manage grant of streams or topics, global, on the stream or on the topic,
-  also gives it.
+- To pull messages: `poll_messages` on each of those topics. A read or manage grant of streams or
+  topics, global, on the stream or on the topic, also gives it.
 - To create the group that holds the retention of each topic for this cluster, `__link_<origin>`
-  with the `[geo] origin` of this cluster: a read or manage grant of the topic, of its stream or
-  of all streams or topics. The grant that lists the stream gives it. Without it the link pulls,
-  logs that it could not create the group, and holds nothing on the peer, see
-  [How the link pulls](#how-the-link-pulls).
+  with the `[geo] origin` of this cluster, and to store the position of the link as its offset:
+  `manage_topic` on the topic, `manage_topics` or `manage_stream` on its stream, or the global
+  `manage_topics` or `manage_streams`, the grant that deletes the topic's segments. A read grant
+  is not enough, because a group under `__link_` holds the peer's retention, see
+  [The position of the link](#the-position-of-the-link-and-the-retention-of-the-origin).
+  Without it the link pulls, logs that it could not create the group or store its position, and
+  holds nothing on the peer, see [How the link pulls](#how-the-link-pulls).
 - To read consumer positions, with `GetGeoPositions` (code 125): `poll_messages` on each topic of
   the peer whose positions this cluster takes. Those are the peer's `geo_link` topics that this
   cluster shadows, and the shadow topics in the peer of this cluster's own `geo_link` topics. The
@@ -951,6 +953,11 @@ origin itself. A group holds nothing until its first store. Every group whose na
 client that joins such a group, or commits through it, stores consumer group offsets, which are
 kept apart from the external offsets and hold nothing.
 
+On a `geo_link` topic the prefix is reserved: creating or deleting a group whose name starts with
+`__link_`, and storing or deleting its offsets, takes the permission that deletes the topic's
+segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
+the topic can neither pin its retention with a group of its own nor release the hold of a peer.
+
 While a peer is down, nothing removes what it holds:
 
 - The local disk of the origin stays bounded: `local_retention_age` and `local_retention_size`
@@ -960,7 +967,7 @@ While a peer is down, nothing removes what it holds:
 
 To release the hold of a peer that is gone for good, remove its link settings from the origin's
 peers or stop it pulling, then delete the consumer group `__link_<origin of the peer>` from each
-`geo_link` topic of the origin. A peer that still pulls creates the group again on its next
+`geo_link` topic of the origin, as a user that may manage the topic. A peer that still pulls creates the group again on its next
 store, from its own position. The origin's retention then removes what expired at its next pass.
 
 ##### Retention of a linked shadow topic

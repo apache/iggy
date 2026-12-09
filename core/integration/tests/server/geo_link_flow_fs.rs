@@ -59,6 +59,10 @@ const LARGE_BATCH_MESSAGES: u64 = 10;
 const LARGE_MESSAGE_BYTES: usize = 300 * 1024;
 /// One message wider than `[geo] link_partition_read_bytes` alone.
 const WIDE_MESSAGE_BYTES: usize = 1536 * 1024;
+/// The user of `dc-a` that the link of `dc-b` signs in as in the test of the
+/// permissions that a link needs.
+const LINK_USER: &str = "geo-link";
+const LINK_PASSWORD: &str = "geo-link-secret";
 
 #[tokio::test]
 async fn given_messages_sent_to_a_geo_link_topic_when_the_peer_pulls_them_should_serve_them_byte_for_byte_at_the_origins_offsets_and_report_no_lag()
@@ -155,6 +159,43 @@ async fn given_batches_wider_than_one_partition_read_when_the_peer_pulls_them_sh
         Some(3),
         "the shadow appended each of the three batches of the origin whole, in one append"
     );
+}
+
+#[tokio::test]
+async fn given_a_link_user_that_reads_and_manages_the_stream_when_the_shadow_commits_should_keep_its_position_on_the_origin()
+ {
+    let pair = started(link_pair().link_credentials(GeoSide::B, LINK_USER, LINK_PASSWORD)).await;
+    let (client_a, client_b) = clients(&pair).await;
+    let stream = client_a
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create the stream");
+    // A read grant lists and pulls the topic. Its link group takes the grant
+    // that manages the topic.
+    let read_and_manage = StreamPermissions {
+        read_stream: true,
+        manage_topics: true,
+        ..StreamPermissions::default()
+    };
+    client_a
+        .create_user(
+            LINK_USER,
+            LINK_PASSWORD,
+            UserStatus::Active,
+            Some(Permissions {
+                global: GlobalPermissions::default(),
+                streams: Some(BTreeMap::from([(stream.id as usize, read_and_manage)])),
+            }),
+            &UserCreateOptions::default(),
+        )
+        .await
+        .expect("create the link's user");
+    let linked = create_and_follow(&pair, GeoSide::A, &geo_link_options(1)).await;
+
+    send_texts(&client_a, linked.own(), 0, "first", 0..10, 5).await;
+    wait_until_served(&client_b, linked.shadow(), 0, 9).await;
+    let group = link_group_name(pair.b().origin());
+    wait_for_link_offset(&client_a, linked.own(), 0, &group, 9).await;
 }
 
 #[tokio::test]

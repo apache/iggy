@@ -47,6 +47,7 @@ pub mod submit;
 #[cfg(test)]
 pub mod test_support;
 
+pub use crate::dispatch::authz::offset_names_link_group;
 pub use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::failure::{
     FrameChannel, send_deny_reply, send_eviction, send_host_frame, send_pre_consensus_deny,

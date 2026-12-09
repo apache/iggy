@@ -391,6 +391,37 @@ impl Streams {
         })
     }
 
+    /// Whether `group` names one of the link groups of
+    /// [`Self::geo_link_holders`] on the topic `(stream_id, topic_id)`: a name
+    /// under [`iggy_common::LINK_GROUP_PREFIX`], or the id of a group that
+    /// has one, on a `geo_link` topic. A name counts before its group exists,
+    /// so that creating one is gated too.
+    #[must_use]
+    pub fn names_link_group(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        group: &WireIdentifier,
+    ) -> bool {
+        self.inner.read(|inner| {
+            let Some(topic) = inner
+                .items
+                .get(stream_id)
+                .and_then(|stream| stream.topics.get(topic_id))
+                .filter(|topic| topic.resolved.runtime.geo_link_origin)
+            else {
+                return false;
+            };
+            match group {
+                WireIdentifier::String(name) => is_link_group_name(name.as_str()),
+                WireIdentifier::Numeric(id) => topic
+                    .consumer_groups
+                    .get(&u64::from(*id))
+                    .is_some_and(|group| is_link_group_name(&group.name)),
+            }
+        })
+    }
+
     /// What a tiered topic keeps on local disk: its `local_retention_age`
     /// and `local_retention_size`. `None` for a topic that is not tiered.
     #[must_use]

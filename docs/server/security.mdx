@@ -80,6 +80,8 @@ The global permissions and the operations they unlock:
 | Poll messages | `poll_messages` |
 | Send messages | `send_messages` |
 
+On a `geo_link` topic, the consumer groups whose names start with `__link_` hold the topic's retention for the peers that pull it. Creating or deleting such a group, and storing or deleting its offsets, also needs `manage_topics`, the permission that deletes the topic's segments.
+
 Two kinds of implication apply on top of the table:
 
 - **Supersets**: every `manage_*` permission includes its `read_*` counterpart. In addition `manage_streams` includes `manage_topics`, `read_streams` includes `read_topics`, and `read_topics` includes `poll_messages`. `manage_topics` also includes `send_messages`, so `manage_streams` permits sending too.

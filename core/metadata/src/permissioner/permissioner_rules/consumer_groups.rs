@@ -73,4 +73,18 @@ impl Permissioner {
     ) -> Result<(), IggyError> {
         self.get_topic(user_id, stream_id, topic_id)
     }
+
+    /// Creating or deleting a link group of a `geo_link` topic, or storing or
+    /// deleting its offset, on top of the rule of the operation itself. Its
+    /// offset holds the topic's retention for a peer that pulls it, so
+    /// deleting it lets retention remove what the peer has not pulled, as
+    /// deleting segments would.
+    pub fn manage_link_group(
+        &self,
+        user_id: u32,
+        stream_id: usize,
+        topic_id: usize,
+    ) -> Result<(), IggyError> {
+        self.delete_segments(user_id, stream_id, topic_id)
+    }
 }

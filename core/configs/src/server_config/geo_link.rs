@@ -60,7 +60,8 @@ pub struct GeoPeerLinkConfig {
     #[serde(default)]
     pub tls: GeoPeerLinkTlsConfig,
     /// The user of the peer cluster that the link logs in as, with
-    /// `password`. It needs the permission to read the peer's geo topics.
+    /// `password`. It needs the permission to read the peer's geo topics and
+    /// to manage them, which the link's consumer group on each of them takes.
     #[serde(default)]
     pub username: String,
     /// The password of `username`.

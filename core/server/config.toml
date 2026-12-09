@@ -2054,7 +2054,10 @@ handshake_grace = "10 s"
 #addresses = ["dc-b-1.example.com:8090", "dc-b-2.example.com:8090"]
 # The user of the peer cluster that the link logs in as, and its password, or
 # a personal access token of such a user. With both, the link logs in with the
-# token. The user needs the permission to read the peer's geo topics. Set the
+# token. The user needs the permission to read the peer's geo topics and to
+# manage them: the link creates its consumer group on each of them and stores
+# its position there, and a group whose name starts with __link_ on a geo_link
+# topic takes the permission that deletes the topic's segments. Set the
 # password or the token in the environment, for the first peer with
 # IGGY_GEO_PEERS_0_LINK_PASSWORD or IGGY_GEO_PEERS_0_LINK_TOKEN, rather than in
 # this file. The printed configuration never shows them.
