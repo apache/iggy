@@ -93,8 +93,7 @@ pub enum NextRead {
     /// After the pause of a partition that waits for the origin's log.
     AfterPause,
     /// At once, a read of the last offset the shadow holds, alone in its
-    /// request and without a wait. The origin answers it only while its log
-    /// still holds that offset.
+    /// request and without a wait, see [`Probed`].
     Probe,
     /// Never: the partition is fenced.
     Never,
@@ -110,6 +109,22 @@ pub enum AfterHandover {
     /// The partition is gone, or this replica no longer leads its log. A
     /// batch the pump proposed before still commits or fails on its own.
     Stop,
+}
+
+/// What the origin answered to the probe of the last offset a shadow holds.
+///
+/// A probe is a poll, whose reply always names the last offset the
+/// partition holds, also when it returns no message. A fetch leaves out the
+/// section of a partition it read nothing of, the same for one that holds
+/// nothing there as for one that cannot serve yet. So a probe tells a lost
+/// tail apart from a refusal for now: the origin's answer proves the one,
+/// and any refusal is an error of the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// The last offset the origin's partition holds.
+    pub current_offset: u64,
+    /// Whether the poll returned a message.
+    pub found: bool,
 }
 
 /// Offsets the shadow will never hold.
@@ -181,6 +196,13 @@ pub struct PartitionFollow {
     gap: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
+    /// Handed over batches in a row that the partition did not commit. A
+    /// read that answers does not reset it, so a deny that persists keeps
+    /// the reads apart.
+    denials: u32,
+    /// The partition did not commit a batch since the last read was
+    /// scheduled, so the next read waits.
+    deferred: bool,
     origin_end: Option<u64>,
 }
 
@@ -192,6 +214,8 @@ impl PartitionFollow {
             gap: None,
             state: None,
             failures: 0,
+            denials: 0,
+            deferred: false,
             origin_end: None,
         }
     }
@@ -209,12 +233,39 @@ impl PartitionFollow {
         self.origin_end
     }
 
-    /// How long to wait before the next read after failures in a row,
-    /// doubling from `min` up to `max`.
+    /// How long to wait before the next read after failures or denied
+    /// batches in a row, doubling from `min` up to `max`.
     #[must_use]
     pub fn backoff(&self, min: Duration, max: Duration) -> Duration {
-        let doublings = self.failures.saturating_sub(1).min(16);
+        let doublings = self.failures.max(self.denials).saturating_sub(1).min(16);
         min.saturating_mul(1 << doublings).min(max)
+    }
+
+    /// When to read next instead of `next`: after the backoff, when the
+    /// partition did not commit a batch since the last read was scheduled.
+    /// Reading the origin again at once would bring the same batch back to
+    /// a partition that keeps denying it.
+    pub const fn next_read(&mut self, next: NextRead) -> NextRead {
+        let deferred = self.deferred;
+        self.deferred = false;
+        match next {
+            NextRead::Now if deferred => NextRead::AfterBackoff,
+            next => next,
+        }
+    }
+
+    /// The partition committed a handed over batch, so it takes them again.
+    pub const fn on_committed(&mut self) {
+        self.denials = 0;
+        self.deferred = false;
+    }
+
+    /// The partition did not commit a handed over batch: it denied it, as
+    /// while its free-space reserve holds or after a view change, or its
+    /// reply was lost.
+    pub const fn on_not_committed(&mut self) {
+        self.denials = self.denials.saturating_add(1);
+        self.deferred = true;
     }
 
     /// The offset the next read starts at: after the piece of a batch the
@@ -293,34 +344,20 @@ impl PartitionFollow {
     }
 
     /// What the probe of `probed`, the last offset of a shadow whose next
-    /// offset is now `shadow_next`, found.
-    pub fn on_probed(
-        &mut self,
-        shadow_next: u64,
-        probed: u64,
-        fetched: &FetchedPartition,
-    ) -> NextRead {
+    /// offset is now `shadow_next`, found. Only an origin that answered with
+    /// no message and a last offset below `probed` lost the tail.
+    pub fn on_probed(&mut self, shadow_next: u64, probed: u64, answer: Probed) -> NextRead {
         if probed.checked_add(1) != Some(shadow_next) {
             // The shadow moved since the probe started.
             return NextRead::Now;
         }
-        match &fetched.status {
-            Ok(()) => {
-                self.failures = 0;
-                let origin_end = fetched.current_offset.saturating_add(1);
-                self.origin_end = Some(origin_end);
-                if fetched.batches.is_empty() && origin_end < shadow_next {
-                    return self.lost_tail();
-                }
-                self.state = Some(PullState::Pulling);
-                NextRead::Now
-            }
-            Err(LinkError::NotRead) => {
-                self.failures = 0;
-                self.lost_tail()
-            }
-            Err(error) => self.on_failed(error).next,
+        self.failures = 0;
+        self.origin_end = Some(answer.current_offset.saturating_add(1));
+        if !answer.found && answer.current_offset < probed {
+            return self.lost_tail();
         }
+        self.state = Some(PullState::Pulling);
+        NextRead::Now
     }
 
     /// The partition took batches from the origin's bucket.
@@ -340,12 +377,12 @@ impl PartitionFollow {
         self.assembler.reset();
         self.gap = None;
         match error {
-            // The log holds those offsets already, or a batch before this one
-            // did not reach it. Either way the next read starts at the log's
-            // next offset.
-            LinkedAppendError::RepeatsOffsets { .. } | LinkedAppendError::SkipsOffsets { .. } => {
-                NextRead::Now
-            }
+            // The log holds those offsets already. The next read starts at
+            // the log's next offset.
+            LinkedAppendError::RepeatsOffsets { .. } => NextRead::Now,
+            // A batch before this one did not reach the log, so the
+            // partition may deny the next batch too.
+            LinkedAppendError::SkipsOffsets { .. } => NextRead::AfterBackoff,
             LinkedAppendError::NotLinked | LinkedAppendError::NotLinkedBatch => NextRead::Never,
         }
     }

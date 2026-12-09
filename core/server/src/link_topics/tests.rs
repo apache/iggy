@@ -40,6 +40,9 @@ struct FakePeer {
     forbidden: BTreeSet<(u32, u32)>,
     /// Streams that `GetStreams` does not list.
     hidden: BTreeSet<u32>,
+    /// What `GetTopic` finds at the ids of a topic that `GetStream` lists:
+    /// a topic created there since, with its incarnation.
+    replaced: BTreeMap<(u32, u32), (TopicResponse, u64)>,
     topic_reads: Cell<usize>,
     fail_topics: Cell<bool>,
     pages: RefCell<Vec<Option<WirePageCursor>>>,
@@ -106,6 +109,14 @@ impl PeerCatalog for FakePeer {
 
 impl FakePeer {
     fn topic_of(&self, stream_id: u32, topic_id: u32) -> Option<GetTopicResponse> {
+        if let Some((topic, revision)) = self.replaced.get(&(stream_id, topic_id)) {
+            return Some(GetTopicResponse {
+                topic: topic.clone(),
+                partitions: (0..topic.partitions_count)
+                    .map(|id| partition(id, *revision))
+                    .collect(),
+            });
+        }
         let stream = self
             .streams
             .iter()
@@ -246,6 +257,34 @@ fn given_topics_of_each_kind_when_listed_should_keep_only_the_geo_link_ones_as_o
         }]
     );
     assert!(listing.gone.is_empty() && listing.unlisted.is_empty());
+}
+
+#[test]
+fn given_a_topic_created_again_between_the_reads_when_listed_should_not_take_the_new_ones_incarnation()
+ {
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "linked", &geo(GeoMode::GeoLink)), 41)],
+    );
+    let mut created_again = topic(1, "plain", &TopicCreateOptions::default());
+    created_again.created_at = 500;
+    peer.replaced.insert((1, 1), (created_again, 77));
+    let mut linked_again = topic(1, "linked", &geo(GeoMode::GeoLink));
+    linked_again.created_at = 600;
+    let mut incarnations = Incarnations::default();
+
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+
+    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+    assert!(incarnations.0.is_empty());
+
+    // A geo_link topic of the same name created again is another topic too.
+    peer.replaced.insert((1, 1), (linked_again, 78));
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+
+    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+    assert!(incarnations.0.is_empty());
 }
 
 #[test]

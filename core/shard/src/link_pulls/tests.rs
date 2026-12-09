@@ -22,16 +22,17 @@ use iggy_binary_protocol::PartitionContext;
 use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
 };
+use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
 use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
 use partitions::LinkedAppendError;
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
-use super::task::plain_reads_for;
+use super::task::{plain_reads_for, probed};
 use super::{
     AfterHandover, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, NextRead,
-    PartitionFollow, PositionPacer, PullState, SkipReason, Step,
+    PartitionFollow, PositionPacer, Probed, PullState, SkipReason, Step,
 };
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
@@ -224,8 +225,42 @@ fn given_a_refusal_for_skipped_offsets_when_handled_should_drop_the_held_piece_a
         next_offset: 0,
     });
 
-    assert_eq!(next, NextRead::Now);
+    assert_eq!(next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(0), 0);
+}
+
+#[test]
+fn given_batches_the_partition_denies_when_the_next_read_is_due_should_back_off_longer_each_time_until_a_commit()
+ {
+    let (min, max) = (Duration::from_millis(50), Duration::from_secs(5));
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+
+    follow.on_not_committed();
+
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min);
+    assert_eq!(
+        follow.next_read(NextRead::Now),
+        NextRead::Now,
+        "one denial defers one read"
+    );
+
+    // The origin answers, and the partition denies the same batch again.
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    follow.on_not_committed();
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min * 2);
+    for _ in 0..20 {
+        follow.on_not_committed();
+    }
+    assert_eq!(follow.backoff(min, max), max);
+
+    follow.on_committed();
+
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
+    assert_eq!(follow.backoff(min, max), min);
 }
 
 #[test]
@@ -392,7 +427,14 @@ fn given_an_empty_shadow_when_a_wait_brought_nothing_should_read_again_without_a
 fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
     let mut follow = PartitionFollow::new();
 
-    let next = follow.on_probed(100, 99, &reply(vec![batch(99, 1)], 99, 100));
+    let next = follow.on_probed(
+        100,
+        99,
+        Probed {
+            current_offset: 99,
+            found: true,
+        },
+    );
 
     assert_eq!(next, NextRead::Now);
     assert_eq!(follow.state(), PullState::Pulling);
@@ -400,10 +442,18 @@ fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
 }
 
 #[test]
-fn given_a_probe_the_origin_reads_nothing_of_when_handled_should_report_the_lost_tail() {
+fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_report_the_lost_tail()
+{
     let mut follow = PartitionFollow::new();
 
-    let next = follow.on_probed(100, 99, &failed(LinkError::NotRead));
+    let next = follow.on_probed(
+        100,
+        99,
+        Probed {
+            current_offset: 97,
+            found: false,
+        },
+    );
 
     assert_eq!(next, NextRead::AfterPause);
     assert_eq!(follow.state(), PullState::OriginLostTail);
@@ -421,10 +471,52 @@ fn given_a_probe_the_origin_reads_nothing_of_when_handled_should_report_the_lost
 fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on() {
     let mut follow = PartitionFollow::new();
 
-    let next = follow.on_probed(102, 99, &failed(LinkError::NotRead));
+    let next = follow.on_probed(
+        102,
+        99,
+        Probed {
+            current_offset: 97,
+            found: false,
+        },
+    );
 
     assert_eq!(next, NextRead::Now);
     assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_the_origins_answer() {
+    let answered =
+        |current_offset: u64, messages_count: u32, incarnation: u64| PollMessagesResponseHeader {
+            partition_id: 0,
+            current_offset,
+            messages_count,
+            context: PartitionContext {
+                incarnation,
+                ..PartitionContext::default()
+            },
+        };
+
+    assert_eq!(
+        probed(&answered(97, 0, 5), 5).unwrap(),
+        Probed {
+            current_offset: 97,
+            found: false,
+        }
+    );
+    assert_eq!(
+        probed(&answered(120, 1, 5), 5).unwrap(),
+        Probed {
+            current_offset: 120,
+            found: true,
+        }
+    );
+    // The empty reply of a poll the server could not serve names no
+    // incarnation and no last offset.
+    assert!(matches!(
+        probed(&answered(0, 0, 0), 5),
+        Err(LinkError::Transient(_))
+    ));
 }
 
 #[test]

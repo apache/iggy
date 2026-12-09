@@ -83,8 +83,8 @@ pub struct LinkDial {
 pub struct LinkAddresses {
     /// Where a link first connects.
     pub seeds: Vec<SocketAddr>,
-    /// The address of each host name that a seed or the peer's list of its
-    /// nodes names.
+    /// Every address of each host name that a seed or the peer's list of its
+    /// nodes names, the address a listed node is dialled at first.
     pub hosts: Vec<(String, IpAddr)>,
 }
 
@@ -843,6 +843,7 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
         | LinkError::ConnectionLost
         | LinkError::Timeout
         | LinkError::Transient(_)
+        | LinkError::NotCommitted
         | LinkError::NotPrimary => Some(LinkState::Unreachable),
         LinkError::Permission(_) => Some(LinkState::Refused),
         LinkError::Fenced

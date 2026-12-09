@@ -19,7 +19,7 @@ use crate::connection::{Connection, Expect, FetchedSection, Reply};
 use crate::error::LinkError;
 use crate::fetch::{FetchRequest, FetchedPartition};
 use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
-use crate::session::{PeerSession, Session};
+use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
@@ -232,7 +232,7 @@ impl PeerLink {
                     &node,
                     GET_CLUSTER_METADATA_CODE,
                     self.read_context(),
-                    &GetClusterMetadataRequest,
+                    (&GetClusterMetadataRequest, None),
                     deadline,
                 )
                 .await;
@@ -258,7 +258,10 @@ impl PeerLink {
     /// unchanged until the request timeout, and follows the node that takes
     /// the metadata writes. A write whose reply was lost comes back as
     /// [`LinkError::ConnectionLost`] or [`LinkError::Timeout`] and is not
-    /// sent twice. Writes go out one at a time, reads all at once.
+    /// sent twice. A write that the peer took but did not commit yet goes
+    /// again under its request id, as long as the session lasts, and comes
+    /// back as [`LinkError::NotCommitted`] when the timeout ends it. Writes
+    /// go out one at a time, reads all at once.
     ///
     /// # Errors
     /// Returns the last [`LinkError`] when no attempt got its reply.
@@ -428,12 +431,9 @@ impl PeerLink {
         }
         let context = self.read_context();
         let requests: Vec<R> = nodes.iter().map(|node| request(node.address)).collect();
-        let replies = join_all(
-            nodes
-                .iter()
-                .zip(&requests)
-                .map(|(node, request)| self.node_request(node, code, context, request, deadline)),
-        )
+        let replies = join_all(nodes.iter().zip(&requests).map(|(node, request)| {
+            self.node_request(node, code, context, (request, None), deadline)
+        }))
         .await;
         Ok(nodes
             .iter()
@@ -506,6 +506,7 @@ impl PeerLink {
         };
         let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
+        let write = replicated.then(WriteId::default);
         let mut attempt = 0_usize;
         let mut refused = None;
         loop {
@@ -516,7 +517,7 @@ impl PeerLink {
                 self.read_context()
             };
             let error = match self
-                .node_request(&node, code, context, request, deadline)
+                .node_request(&node, code, context, (request, write.as_ref()), deadline)
                 .await
             {
                 Ok(payload) => {
@@ -544,10 +545,10 @@ impl PeerLink {
                     attempt += 1;
                     !replicated
                 }
-                error => retries.same_node(error),
+                error => retries.same_node(error, write.as_ref()),
             };
             if !again || !retries.pause().await {
-                return Err(error);
+                return Err(WriteId::settle(write.as_ref(), error));
             }
         }
     }
@@ -566,10 +567,11 @@ impl PeerLink {
         };
         let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
+        let write = replicated.then(WriteId::default);
         self.ensure_nodes().await?;
         loop {
             let error = match self
-                .partition_attempt(code, target, request, deadline)
+                .partition_attempt(code, target, (request, write.as_ref()), deadline)
                 .await
             {
                 Ok(payload) => return Ok(payload),
@@ -578,10 +580,10 @@ impl PeerLink {
             let again = match &error {
                 LinkError::NotPrimary | LinkError::Unreachable => true,
                 LinkError::ConnectionLost => !replicated,
-                error => retries.same_node(error),
+                error => retries.same_node(error, write.as_ref()),
             };
             if !again || !retries.pause().await {
-                return Err(error);
+                return Err(WriteId::settle(write.as_ref(), error));
             }
         }
     }
@@ -590,7 +592,7 @@ impl PeerLink {
         &self,
         code: u32,
         target: &PartitionTarget,
-        request: &R,
+        request: (&R, Option<&WriteId>),
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
         let route = self.resolve_route(&target.key, deadline).await?;
@@ -657,7 +659,7 @@ impl PeerLink {
                     &node,
                     GET_PARTITION_ROUTE_CODE,
                     self.read_context(),
-                    &request,
+                    (&request, None),
                     deadline,
                 )
                 .await;
@@ -708,7 +710,13 @@ impl PeerLink {
         let connection = self.connection(node).await?;
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
-            connection.request(FETCH_MESSAGES_CODE, context, request_frame(&wire), expect),
+            connection.request(
+                FETCH_MESSAGES_CODE,
+                context,
+                request_frame(&wire),
+                None,
+                expect,
+            ),
         )
         .await
         .unwrap_or(Err(LinkError::Timeout));
@@ -770,19 +778,30 @@ impl PeerLink {
         }
     }
 
-    /// One request to one node, without a retry.
+    /// One request to one node, without a retry. `write` holds the request
+    /// id of a write, which every attempt in one session carries.
     async fn node_request<R: WireEncode>(
         &self,
         node: &Node,
         code: u32,
         context: PartitionContext,
-        request: &R,
+        (request, write): (&R, Option<&WriteId>),
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
         let connection = self.connection(node).await?;
+        let request_id = match write {
+            Some(write) => Some(write.for_attempt(connection.bound(), &self.inner.session)?),
+            None => None,
+        };
         let reply = compio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            connection.request(code, context, request_frame(request), Expect::Frame),
+            connection.request(
+                code,
+                context,
+                request_frame(request),
+                request_id,
+                Expect::Frame,
+            ),
         )
         .await
         .unwrap_or(Err(LinkError::Timeout));
@@ -939,6 +958,7 @@ impl PeerLink {
             inner.single_node.set(true);
             inner.nodes_known.set(true);
             inner.unresolved_hosts.borrow_mut().clear();
+            self.keep_nodes(&[via.address]);
             return;
         }
         inner.single_node.set(false);
@@ -946,6 +966,7 @@ impl PeerLink {
         for node in nodes.iter() {
             node.replica_id.set(None);
         }
+        let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
         for listed in &roster.nodes {
@@ -960,6 +981,7 @@ impl PeerLink {
                 continue;
             }
             let address = SocketAddr::new(ip, listed.tcp_port);
+            listed_addresses.push(address);
             let known = nodes.iter().position(|node| node.address == address);
             let position = known.unwrap_or_else(|| {
                 nodes.push(Rc::new(Node::new(
@@ -976,6 +998,20 @@ impl PeerLink {
         inner.leader.set(leader);
         inner.nodes_known.set(true);
         inner.unresolved_hosts.replace(unresolved);
+        drop(nodes);
+        self.keep_nodes(&listed_addresses);
+    }
+
+    /// Drops every node that is neither a seed nor at one of `listed`, so a
+    /// node that left the roster or moved to another address is no longer
+    /// dialled. The seeds stay: the link reaches the cluster through them
+    /// when no listed node answers.
+    fn keep_nodes(&self, listed: &[SocketAddr]) {
+        let seeds = &self.inner.settings.addresses;
+        self.inner
+            .nodes
+            .borrow_mut()
+            .retain(|node| seeds.contains(&node.address) || listed.contains(&node.address));
     }
 
     /// The node for a call to the cluster: the leader, unless it is the node
@@ -1070,6 +1106,66 @@ impl Node {
     }
 }
 
+/// The request id of one write, drawn by its first attempt.
+///
+/// Every attempt in the session that drew the id carries it, so the peer
+/// applies the write at most once and answers a replay with the outcome of
+/// the attempt before. A new id would make the replay a second write.
+#[derive(Debug, Default)]
+struct WriteId {
+    drawn: Cell<Option<(Bound, u64)>>,
+    /// An attempt came back not committed: the write can still commit under
+    /// the drawn id.
+    in_doubt: Cell<bool>,
+    /// The session changed while the write was in doubt.
+    stranded: Cell<bool>,
+}
+
+impl WriteId {
+    /// The id of an attempt on a connection bound to `bound`. A write in
+    /// doubt does not move to another session, where the peer cannot match
+    /// its replay.
+    fn for_attempt(&self, bound: Bound, session: &RefCell<Session>) -> Result<u64, LinkError> {
+        match self.drawn.get() {
+            Some((drawn_in, id)) if drawn_in == bound => Ok(id),
+            Some(_) if self.in_doubt.get() => {
+                self.stranded.set(true);
+                Err(LinkError::NotCommitted)
+            }
+            _ => {
+                let id = session.borrow_mut().next_request_id();
+                self.drawn.set(Some((bound, id)));
+                Ok(id)
+            }
+        }
+    }
+
+    /// Notes an answer of not committed, and tells whether the write can go
+    /// again under its id.
+    fn replayable(&self) -> bool {
+        self.in_doubt.set(true);
+        !self.stranded.get()
+    }
+
+    /// The error a call ends with. A write in doubt that got no final answer
+    /// may still commit.
+    fn settle(write: Option<&Self>, error: LinkError) -> LinkError {
+        if !write.is_some_and(|write| write.in_doubt.get()) {
+            return error;
+        }
+        match error {
+            LinkError::Rejected(_)
+            | LinkError::Fenced
+            | LinkError::Protocol(_)
+            | LinkError::InvalidRequest(_)
+            | LinkError::Settings(_)
+            | LinkError::ConnectionLost
+            | LinkError::Timeout => error,
+            _ => LinkError::NotCommitted,
+        }
+    }
+}
+
 /// The retries of one call: a pause that doubles, until the deadline.
 struct Retries {
     deadline: Instant,
@@ -1087,9 +1183,11 @@ impl Retries {
     }
 
     /// Whether the same request can go to the same node again.
-    const fn same_node(&mut self, error: &LinkError) -> bool {
+    fn same_node(&mut self, error: &LinkError, write: Option<&WriteId>) -> bool {
         match error {
             LinkError::Transient(_) => true,
+            // Only under the id it took, which another session cannot replay.
+            LinkError::NotCommitted => write.is_none_or(WriteId::replayable),
             // The link forgot the session, so one more try signs in again.
             LinkError::Permission(IggyError::Unauthenticated) if !self.signed_in_again => {
                 self.signed_in_again = true;

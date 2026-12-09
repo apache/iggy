@@ -81,8 +81,8 @@ use iggy_binary_protocol::PrepareHeader;
 pub use bucket::PeerBucket;
 pub use catch_up::{CatchUp, CatchUpRead, SegmentRead, SegmentStart, TakeError, Taken};
 pub use follow::{
-    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, PullState,
-    Skip, SkipReason, Step,
+    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, Probed,
+    PullState, Skip, SkipReason, Step,
 };
 
 // A fetched batch becomes a linked request in place: the request header

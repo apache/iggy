@@ -327,7 +327,7 @@ async fn given_transient_refusals_when_called_should_retry_until_the_peer_takes_
             return Some(Answer::Committed(9, b"created".to_vec()));
         }
         refusals.set(refusals.get() - 1);
-        Some(Answer::Rejected(IggyError::TransientNotCommitted))
+        Some(Answer::Rejected(IggyError::TransientNotAccepted))
     })
     .await;
     let link = link_to(&peer);
@@ -338,11 +338,91 @@ async fn given_transient_refusals_when_called_should_retry_until_the_peer_takes_
     assert_eq!(created, text("created"));
     let attempts = peer.with_operation(Operation::CreateStream);
     assert_eq!(attempts.len(), 3);
-    assert!(attempts[2].header.request > attempts[0].header.request);
     assert_eq!(attempts[0].header.minimum_metadata_op, 0);
     // The read after the write names the commit the write returned.
     let reads = peer.with_code(GET_STREAMS_CODE);
     assert_eq!(reads[0].header.minimum_metadata_op, 9);
+}
+
+#[compio::test]
+async fn given_a_write_the_peer_did_not_commit_when_retried_should_replay_it_under_its_request_id()
+{
+    let refusals = Cell::new(2);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        if refusals.get() == 0 {
+            return Some(Answer::Committed(9, b"created".to_vec()));
+        }
+        refusals.set(refusals.get() - 1);
+        Some(Answer::Rejected(IggyError::TransientNotCommitted))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let created: Text = link.call(CREATE_STREAM_CODE, &text("s")).await.unwrap();
+
+    assert_eq!(created, text("created"));
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert_eq!(attempts.len(), 3);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.header.request == attempts[0].header.request),
+        "a replay under a new request id is a second write"
+    );
+    assert!(attempts.iter().all(|attempt| attempt.header.session == 100));
+}
+
+#[compio::test]
+async fn given_a_write_the_peer_never_commits_when_the_timeout_ends_should_report_it_in_doubt() {
+    let peer = FakePeer::start(|request| {
+        (request.header.operation == Operation::CreateStream)
+            .then_some(Answer::Rejected(IggyError::TransientNotCommitted))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let error = link.send(CREATE_STREAM_CODE, &text("s")).await.unwrap_err();
+
+    assert!(matches!(error, LinkError::NotCommitted));
+    assert!(error.outcome_unknown());
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert!(attempts.len() > 1);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.header.request == attempts[0].header.request)
+    );
+}
+
+#[compio::test]
+async fn given_a_write_in_doubt_when_the_peer_drops_the_session_should_not_send_it_in_another() {
+    let answers = RefCell::new(vec![
+        Answer::Status(IggyError::Unauthenticated),
+        Answer::Rejected(IggyError::TransientNotCommitted),
+    ]);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        Some(
+            answers
+                .borrow_mut()
+                .pop()
+                .unwrap_or(Answer::Committed(9, Vec::new())),
+        )
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let error = link.send(CREATE_STREAM_CODE, &text("s")).await.unwrap_err();
+
+    assert!(matches!(error, LinkError::NotCommitted));
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].header.request, attempts[1].header.request);
 }
 
 #[compio::test]
@@ -709,6 +789,65 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
 }
 
 #[compio::test]
+async fn given_a_roster_that_drops_or_moves_a_node_when_refreshed_should_forget_its_old_address() {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster(&roster_of.borrow(), 0)))
+    })
+    .await;
+    let elsewhere = |port_offset: u16| SocketAddr::new(peer.address.ip(), 1 + port_offset);
+    *listed.borrow_mut() = vec![peer.address, elsewhere(1), elsewhere(2)];
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    assert_eq!(link.nodes().len(), 3);
+
+    *listed.borrow_mut() = vec![peer.address, elsewhere(1), elsewhere(3)];
+    link.refresh_nodes().await.unwrap();
+    *listed.borrow_mut() = vec![peer.address, elsewhere(4)];
+    link.refresh_nodes().await.unwrap();
+
+    let known: Vec<(SocketAddr, Option<u8>)> = link
+        .nodes()
+        .iter()
+        .map(|node| (node.address, node.replica_id))
+        .collect();
+    assert_eq!(known, [(peer.address, Some(0)), (elsewhere(4), Some(1))]);
+}
+
+#[compio::test]
+async fn given_a_roster_without_the_seed_when_refreshed_should_keep_the_seed_to_reach_the_cluster()
+{
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster(&roster_of.borrow(), 0)))
+    })
+    .await;
+    let elsewhere = |port_offset: u16| SocketAddr::new(peer.address.ip(), 1 + port_offset);
+    *listed.borrow_mut() = vec![elsewhere(1), elsewhere(2)];
+    let link = link_to(&peer);
+
+    link.connect().await.unwrap();
+
+    let known: Vec<(SocketAddr, Option<u8>)> = link
+        .nodes()
+        .iter()
+        .map(|node| (node.address, node.replica_id))
+        .collect();
+    assert_eq!(
+        known,
+        [
+            (peer.address, None),
+            (elsewhere(1), Some(0)),
+            (elsewhere(2), Some(1)),
+        ]
+    );
+}
+
+#[compio::test]
 async fn given_a_cut_batch_when_fetched_should_decode_each_record_and_join_the_pieces() {
     let peer = FakePeer::start(cut_batch_peer).await;
     let link = link_to(&peer);
@@ -933,6 +1072,12 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     by_host.host_addresses = vec![("localhost".to_string(), peer.address.ip())];
     let mut by_wrong_host = by_host.clone();
     by_wrong_host.host_addresses = vec![("another.example".to_string(), peer.address.ip())];
+    // A seed reached at another address of its name than the first.
+    let mut by_second_address = by_host.clone();
+    by_second_address.host_addresses = vec![
+        ("localhost".to_string(), "127.0.0.2".parse().unwrap()),
+        ("localhost".to_string(), peer.address.ip()),
+    ];
 
     let trusted = PeerLink::new(trusted).unwrap();
     assert!(trusted.session().is_none());
@@ -944,8 +1089,10 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     let refused = PeerLink::new(wrong_name).unwrap().connect().await;
     let named = PeerLink::new(by_host).unwrap().connect().await;
     let misnamed = PeerLink::new(by_wrong_host).unwrap().connect().await;
+    let named_second = PeerLink::new(by_second_address).unwrap().connect().await;
 
     assert!(matches!(refused, Err(LinkError::Unreachable)));
     assert!(named.is_ok());
+    assert!(named_second.is_ok(), "{named_second:?}");
     assert!(matches!(misnamed, Err(LinkError::Unreachable)));
 }

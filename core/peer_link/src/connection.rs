@@ -137,8 +137,7 @@ impl Connection {
                 // The peer no longer knows the session, so the link starts
                 // a new one on this connection.
                 Err(
-                    LinkError::Permission(IggyError::Unauthenticated)
-                    | LinkError::Transient(IggyError::TransientNotCommitted),
+                    LinkError::Permission(IggyError::Unauthenticated) | LinkError::NotCommitted,
                 ) => session.borrow_mut().reset(identity.session)?,
                 Err(LinkError::Transient(IggyError::TransientNotAccepted))
                     if session.borrow_mut().note_bind_behind() =>
@@ -192,11 +191,15 @@ impl Connection {
     /// Sends one request and waits for its reply. `frame` starts with room
     /// for the header. A caller that stops waiting frees its slot, and the
     /// reader drops the reply if it still comes.
+    ///
+    /// `request_id` is the id of a write that the caller may send again in
+    /// this session, `None` draws a new one.
     pub(crate) async fn request(
         &self,
         code: u32,
         context: PartitionContext,
         mut frame: BytesMut,
+        request_id: Option<u64>,
         expect: Expect,
     ) -> Result<Reply, LinkError> {
         // Closed only with the connection, which the caller borrows.
@@ -209,7 +212,8 @@ impl Connection {
             return Err(LinkError::ConnectionLost);
         }
         let shared = &self.shared;
-        let request_id = shared.session.borrow_mut().next_request_id();
+        let request_id =
+            request_id.unwrap_or_else(|| shared.session.borrow_mut().next_request_id());
         let mut header = RequestHeader::for_request(
             code,
             shared.session.borrow().client_id(),
@@ -524,9 +528,9 @@ async fn register(
             }
             // Not committed, so the same registration goes again and still
             // registers one session.
-            Err(LinkError::Transient(
-                IggyError::TransientNotCommitted | IggyError::TransientNotAccepted,
-            )) => {
+            Err(
+                LinkError::NotCommitted | LinkError::Transient(IggyError::TransientNotAccepted),
+            ) => {
                 compio::time::sleep(pause).await;
                 pause = (pause * 2).min(REGISTER_RETRY_PAUSE_MAX);
             }

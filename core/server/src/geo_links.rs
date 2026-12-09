@@ -431,10 +431,12 @@ impl ResolvedPeer {
         }
         let mut unique = BTreeSet::new();
         seeds.retain(|address| unique.insert(*address));
+        // Every address of a name, so that the link verifies each node it
+        // dials under a name against that name, not against its IP.
         let hosts = self
             .names
             .iter()
-            .filter_map(|(name, found)| Some((name.clone(), *found.first()?)))
+            .flat_map(|(name, found)| found.iter().map(|address| (name.clone(), *address)))
             .collect();
         LinkAddresses { seeds, hosts }
     }
@@ -684,7 +686,10 @@ mod tests {
                 SocketAddr::new(ip(2), 8091),
             ]
         );
-        assert_eq!(addresses.hosts, vec![("dc-b-1".to_owned(), ip(1))]);
+        assert_eq!(
+            addresses.hosts,
+            vec![("dc-b-1".to_owned(), ip(1)), ("dc-b-1".to_owned(), ip(2))]
+        );
     }
 
     #[test]

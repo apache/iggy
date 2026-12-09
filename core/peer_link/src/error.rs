@@ -30,6 +30,12 @@ pub enum LinkError {
     /// can go again to the same node after a pause.
     #[error("the peer did not take the request yet: {0}")]
     Transient(IggyError),
+    /// The peer took the write but had not committed it when the call ended.
+    /// It can still commit. The link sent it again under its first request
+    /// id until the timeout, and only that replay is safe: a new call may
+    /// apply the write twice.
+    #[error("the peer took the write but did not commit it in time")]
+    NotCommitted,
     /// The node is not the primary of the target. The link already forgot
     /// the route, so the next call asks for it again.
     #[error("the peer node is not the primary")]
@@ -51,8 +57,10 @@ pub enum LinkError {
     #[error("the partition history is not the one the request named")]
     Fenced,
     /// The reply of a fetch carried no section for the partition: the peer
-    /// found no message at its start within the wait, or the messages of
-    /// another partition ended the wait first. Nothing failed.
+    /// found no message at its start within the wait, the messages of
+    /// another partition ended the wait first, the partition could not serve
+    /// yet, or the poll quota left it for a later fetch. It says nothing of
+    /// what the peer holds.
     #[error("the peer read nothing of the partition")]
     NotRead,
     /// The peer refused the credentials, or the user may not do this.
@@ -79,6 +87,7 @@ impl LinkError {
         matches!(
             self,
             Self::Transient(_)
+                | Self::NotCommitted
                 | Self::NotPrimary
                 | Self::ConnectionLost
                 | Self::Timeout
@@ -90,7 +99,10 @@ impl LinkError {
     /// Whether a write that failed this way may have taken effect on the peer.
     #[must_use]
     pub const fn outcome_unknown(&self) -> bool {
-        matches!(self, Self::ConnectionLost | Self::Timeout)
+        matches!(
+            self,
+            Self::NotCommitted | Self::ConnectionLost | Self::Timeout
+        )
     }
 
     pub(crate) fn malformed(reason: &'static str) -> Self {
@@ -101,8 +113,8 @@ impl LinkError {
 impl From<IggyError> for LinkError {
     fn from(error: IggyError) -> Self {
         match error {
-            IggyError::TransientNotCommitted
-            | IggyError::TransientNotAccepted
+            IggyError::TransientNotCommitted => Self::NotCommitted,
+            IggyError::TransientNotAccepted
             | IggyError::DeferredPollCapacityExceeded
             | IggyError::LifecycleBusy => Self::Transient(error),
             IggyError::NotPrimary => Self::NotPrimary,

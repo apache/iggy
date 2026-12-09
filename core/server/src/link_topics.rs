@@ -281,6 +281,10 @@ pub async fn list(
 /// The incarnation of `topic`, from `incarnations` while its creation time
 /// stays the same, else from `GetTopic`. `None` for a topic that went
 /// meanwhile, or whose partitions do not share one incarnation.
+///
+/// The peer reuses the ids of a deleted topic, so `GetTopic` can find
+/// another topic than the one `GetStream` listed: its incarnation counts
+/// only when it is the same topic.
 async fn incarnation(
     catalog: &impl PeerCatalog,
     incarnations: &mut Incarnations,
@@ -295,6 +299,9 @@ async fn incarnation(
     let Some(found) = catalog.topic(stream_id, topic.id).await? else {
         return Ok(None);
     };
+    if !is_same_topic(&found.topic, topic) {
+        return Ok(None);
+    }
     let Some(revision) = revision_of(&found) else {
         return Ok(None);
     };
@@ -302,6 +309,14 @@ async fn incarnation(
         .0
         .insert((stream_id, topic.id), (found.topic.created_at, revision));
     Ok(Some(revision))
+}
+
+/// Whether `found` is the topic `listed`, and not one created again at its
+/// ids since.
+fn is_same_topic(found: &TopicResponse, listed: &TopicResponse) -> bool {
+    found.created_at == listed.created_at
+        && found.name == listed.name
+        && geo_link_options(found).is_some()
 }
 
 /// The incarnation that every partition of `topic` names.

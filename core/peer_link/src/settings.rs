@@ -40,9 +40,11 @@ pub struct PeerLinkSettings {
     /// blocking pool, which a shard does not have.
     pub addresses: Vec<SocketAddr>,
     /// The addresses of the host names the peer cluster lists its nodes
-    /// under, for a peer that advertises names and not IP addresses. The
-    /// link cannot resolve a name itself, for the reason above, and skips a
-    /// node whose name is not here. `localhost` needs no entry.
+    /// under, for a peer that advertises names and not IP addresses, and of
+    /// the names of the seeds. The link cannot resolve a name itself, for
+    /// the reason above, and skips a node whose name is not here. A name
+    /// with several addresses has an entry for each, and a listed node is
+    /// dialled at the first. `localhost` needs no entry.
     pub host_addresses: Vec<(String, IpAddr)>,
     /// `None` connects in plain TCP.
     pub tls: Option<PeerTlsSettings>,
