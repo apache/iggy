@@ -38,9 +38,13 @@ use crate::store::{
 /// sit behind `dyn`. The set of providers is closed, so an enum dispatches
 /// each call instead.
 pub enum Backend {
+    /// Objects as files in a directory.
     Fs(FsStore),
+    /// Objects in an S3 bucket.
     S3(S3Store),
+    /// Objects in a Google Cloud Storage bucket.
     Gcs(GcsStore),
+    /// Objects in memory, answered after the latency of a remote store.
     MockS3(MockS3Store),
 }
 

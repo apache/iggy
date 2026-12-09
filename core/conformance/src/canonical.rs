@@ -179,6 +179,10 @@ pub struct RawResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per property of an option, as the canonical result form has it"
+)]
 pub struct OptionSpecResult {
     pub key: String,
     pub kind: String,
@@ -212,6 +216,10 @@ pub struct PermissionsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per global permission, as the canonical result form has it"
+)]
 pub struct GlobalPermissionsResult {
     pub manage_servers: bool,
     pub read_servers: bool,
@@ -446,7 +454,7 @@ mod tests {
             visitor: V,
         ) -> Result<V::Value, TraceError> {
             visitor.visit_map(Fields {
-                fields,
+                names: fields,
                 next: 0,
                 numbers: self.numbers,
             })
@@ -506,7 +514,7 @@ mod tests {
     }
 
     struct Fields<'a> {
-        fields: &'static [&'static str],
+        names: &'static [&'static str],
         next: usize,
         numbers: &'a RefCell<Numbers>,
     }
@@ -518,7 +526,7 @@ mod tests {
             &mut self,
             seed: S,
         ) -> Result<Option<S::Value>, TraceError> {
-            let Some(&field) = self.fields.get(self.next) else {
+            let Some(&field) = self.names.get(self.next) else {
                 return Ok(None);
             };
             let key: StrDeserializer<'_, TraceError> = field.into_deserializer();
@@ -529,7 +537,7 @@ mod tests {
             &mut self,
             seed: S,
         ) -> Result<S::Value, TraceError> {
-            let field = self.fields[self.next];
+            let field = self.names[self.next];
             self.next += 1;
             seed.deserialize(Tracer {
                 field,

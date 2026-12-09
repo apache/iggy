@@ -15,20 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! The prepare WAL of one partition log.
+//!
+//! Records live in a data file per generation, and a two-slot frontier file
+//! publishes how much of it is durable. Message bodies can live in segment
+//! files instead, with the WAL keeping a reference to them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::TryStreamExt;
-use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_binary_protocol::{Command, ConsensusHeader, Operation, PrepareHeader};
 use server_common::{
     DISK_USAGE, Message,
     fatal::NoteDescriptorExhaustion,
     iobuf::{Frozen, Owned},
-    send_messages::decode_prepare_slice,
+    send_messages::{BatchRef, decode_prepare_slice},
 };
 use twox_hash::XxHash3_64;
 
@@ -39,9 +43,13 @@ mod segments;
 pub use segments::SegmentPosition;
 use segments::{SegmentFile, SegmentState};
 
+/// Bytes every WAL record and frontier slot is padded to.
 pub const PARTITION_WAL_BLOCK_SIZE: usize = 4096;
+/// Default admission capacity of a partition WAL, in bytes.
 pub const PARTITION_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// Smallest admission capacity, in bytes: two records of the largest prepare.
 pub const PARTITION_WAL_CAPACITY_MIN: u64 = 2 * (64 * 1024 * 1024 + 4096);
+/// Largest admission capacity, in bytes.
 pub const PARTITION_WAL_CAPACITY_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const RECORD_PREFIX: usize = 32;
 /// The published frontier. Rewritten IN PLACE, so anything that freezes a
@@ -67,6 +75,7 @@ const _: () = assert!(FRONTIER_SEQUENCE_OFFSET + size_of::<u64>() <= PARTITION_W
 /// frontier that does not roll by age.
 const SEGMENT_AGE_OFFSET: usize = FRONTIER_SEQUENCE_OFFSET + size_of::<u64>();
 const _: () = assert!(SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES <= PARTITION_WAL_BLOCK_SIZE);
+/// Largest prepare frame a record holds, header included, in bytes.
 pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
 /// `IGGYWAL3` kept a purge marker in bytes 104..120, which are reserved now,
@@ -99,6 +108,8 @@ const FOREIGN_TAIL_BODY: &str = "the body of the next record is outside owned se
 pub struct WalOpenOptions {
     /// Admission budget. Recovery reads the existing history whatever it is.
     pub capacity: u64,
+    /// Reserve disk space for each owned segment file up to its maximum size
+    /// when the WAL opens it.
     pub preallocate_segments: bool,
     /// The WAL is one of the two logs of a partition consensus group and
     /// accepts gaps between its ops, see [`PartitionPrepareJournal::allow_gaps`].
@@ -143,19 +154,30 @@ impl Default for WalOpenOptions {
 /// WAL durably removes their operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentReference {
+    /// Generation of the segment file, which tells apart files that replaced
+    /// one another at the same start offset.
     pub generation: u64,
+    /// First message offset of the segment, which also names its file.
     pub start_offset: u64,
+    /// Byte position of the body in the segment file.
     pub position: u64,
+    /// Length of the body in bytes: the prepare without its header.
     pub length: u64,
 }
 
+/// Append a prepare and return only once it is durable.
 pub trait DurableAppend {
     /// # Errors
     /// Returns an error if persistence fails or the prepare does not extend the journal.
     fn append(&mut self, prepare: Frozen<4096>) -> impl Future<Output = io::Result<()>>;
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// The prepare WAL of one partition log, on storage `S`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent state of the journal: poison, dirty markers, \
+              write-back order and open options"
+)]
 pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     directory: PathBuf,
     file: S::File,
@@ -201,6 +223,10 @@ struct JournalState {
     segment_references: bool,
     segment_storage: Option<SegmentState>,
 }
+
+/// A record an append adds: its op, where it goes, and the index of its
+/// prepare in the batch.
+type AppendRecord = (u64, StoredPrepare, usize);
 
 #[derive(Clone, Copy)]
 struct StoredPrepare {
@@ -283,7 +309,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// # Errors
     /// Returns an error for invalid capacity or unverifiable durable history.
-    #[allow(clippy::too_many_lines)]
     pub async fn open_with_options(
         directory: &Path,
         group: u64,
@@ -292,15 +317,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         options: WalOpenOptions,
     ) -> io::Result<Self> {
         options.validate()?;
-        let parent = directory
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if !storage.exists(parent).await? {
-            return Err(invalid(
-                "partition WAL parent must already be durably materialized",
-            ));
-        }
+        let parent = Self::materialized_parent(&storage, directory).await?;
         let state_path = directory.join(FRONTIER_FILE_NAME);
         let (published, slots) = Self::open_frontier(&storage, &state_path).await?;
         let (existing, sequence, verified) = Self::read_frontier(published.as_ref(), slots).await?;
@@ -341,7 +358,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // moment its rename lands, and one naming a generation that does not
         // exist is unrecoverable history rather than a fresh journal.
         let (frontier, frontier_sequence) = match published {
-            Some(file) if slots == FRONTIER_SLOTS => (file, sequence),
+            Some(frontier) if slots == FRONTIER_SLOTS => (frontier, sequence),
             _ => {
                 let sequence =
                     Self::install_frontier(&storage, directory, &state_path, state, sequence)
@@ -406,6 +423,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(journal)
     }
 
+    /// The parent directory of `directory`, which must already exist.
+    async fn materialized_parent<'a>(storage: &S, directory: &'a Path) -> io::Result<&'a Path> {
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !storage.exists(parent).await? {
+            return Err(invalid(
+                "partition WAL parent must already be durably materialized",
+            ));
+        }
+        Ok(parent)
+    }
+
     /// Cut the data file to the recovered history and make that durable.
     ///
     /// A file that ends exactly at the recovered length under an intact
@@ -432,6 +463,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.sparse = true;
     }
 
+    /// Directory that holds the files of this WAL.
     #[must_use]
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -528,6 +560,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(newest_frontier_slot(&bytes))
     }
 
+    /// The view [`Self::certify_log_view`] last certified the log complete for.
+    /// `None` while no certificate covers the log: a record of a later view,
+    /// a truncation or a reset drops it.
     pub const fn certified_log_view(&self) -> Option<u32> {
         self.state.certified_log_view
     }
@@ -564,21 +599,27 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
+    /// Highest op that survives a crash. Ops above it are appended but not
+    /// yet synced and published.
     #[must_use]
     pub const fn durable_op(&self) -> u64 {
         self.durable_head
     }
 
+    /// Highest op the WAL holds, durable or not.
     #[must_use]
     pub const fn head(&self) -> u64 {
         self.state.head
     }
 
+    /// Op of the last checkpoint. The retained records extend it.
     #[must_use]
     pub const fn checkpoint_op(&self) -> u64 {
         self.state.checkpoint
     }
 
+    /// Checksum of the prepare at [`Self::checkpoint_op`], or `None` while the
+    /// WAL does not know it.
     #[must_use]
     pub const fn checkpoint_checksum(&self) -> Option<u128> {
         if self.state.anchor_known {
@@ -588,11 +629,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.state.generation
-    }
-
+    /// Bytes of records in the current data file, durable or not.
     #[must_use]
     pub const fn size_bytes(&self) -> u64 {
         self.state.length
@@ -640,6 +677,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
+    /// Whether the WAL holds the prepare `header` names, with the same
+    /// checksum, at or below [`Self::durable_op`].
     #[must_use]
     pub fn contains(&self, header: &PrepareHeader) -> bool {
         if header.op > self.durable_head {
@@ -650,6 +689,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .is_some_and(|entry| entry.checksum == header.checksum)
     }
 
+    /// The prepares the open read back, in op order, for the caller to replay.
+    /// Taking them leaves the list empty, and every append clears it.
     pub fn take_recovered_prepares(&mut self) -> Vec<Message<PrepareHeader>> {
         std::mem::take(&mut self.recovered_prepares)
     }
@@ -956,7 +997,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.append_batch_inner(prepares, Some(references)).await
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn append_batch_inner(
         &mut self,
         prepares: &[Frozen<4096>],
@@ -964,6 +1004,47 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ) -> io::Result<()> {
         self.ensure_healthy()?;
         self.recovered_prepares.clear();
+        let (state, retained_bytes, records) = self.plan_append(prepares, references)?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut extent = Owned::zeroed(
+            usize::try_from(state.length - self.state.length)
+                .map_err(|_| invalid("WAL extent overflow"))?,
+        );
+        for (_, record, index) in &records {
+            let position = usize::try_from(record.position - self.state.length)
+                .map_err(|_| invalid("WAL extent overflow"))?;
+            encode_record_into(
+                prepares[*index].as_slice(),
+                record.reference,
+                state.generation,
+                &mut extent.as_mut_slice()[position..position + record.length],
+            )?;
+        }
+        self.poisoned = true;
+        self.write_segment_bodies(prepares, &records).await?;
+        self.retain_segment_inodes(&records).await?;
+        let _charge = DISK_USAGE.charge(extent.as_slice().len() as u64);
+        self.file.write_aligned(self.state.length, extent).await?;
+        for (op, record, _) in records {
+            let _: Option<StoredPrepare> = self.entries.insert(op, record);
+        }
+        self.state = state;
+        self.retained_bytes = retained_bytes;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Check `prepares` against the history and lay out their records past
+    /// the current tail, without changing the journal. Prepares it already
+    /// holds are skipped. Returns the state and retained bytes after the
+    /// append, and each new record with its op and the index of its prepare.
+    fn plan_append(
+        &self,
+        prepares: &[Frozen<4096>],
+        references: Option<&[Option<SegmentReference>]>,
+    ) -> io::Result<(JournalState, u64, Vec<AppendRecord>)> {
         let mut state = self.state;
         let mut retained_bytes = self.retained_bytes;
         let mut records: Vec<(u64, StoredPrepare, usize)> = Vec::with_capacity(prepares.len());
@@ -1048,35 +1129,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 state.learn_anchor(header, adjacent)?;
             }
         }
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut extent = Owned::zeroed(
-            usize::try_from(state.length - self.state.length)
-                .map_err(|_| invalid("WAL extent overflow"))?,
-        );
-        for (_, record, index) in &records {
-            let position = usize::try_from(record.position - self.state.length)
-                .map_err(|_| invalid("WAL extent overflow"))?;
-            encode_record_into(
-                prepares[*index].as_slice(),
-                record.reference,
-                state.generation,
-                &mut extent.as_mut_slice()[position..position + record.length],
-            )?;
-        }
-        self.poisoned = true;
-        self.write_segment_bodies(prepares, &records).await?;
-        self.retain_segment_inodes(&records).await?;
-        let _charge = DISK_USAGE.charge(extent.as_slice().len() as u64);
-        self.file.write_aligned(self.state.length, extent).await?;
-        for (op, record, _) in records {
-            self.entries.insert(op, record);
-        }
-        self.state = state;
-        self.retained_bytes = retained_bytes;
-        self.poisoned = false;
-        Ok(())
+        Ok((state, retained_bytes, records))
     }
 
     /// Start the write-back of appended records and bodies, for appends that no
@@ -1092,9 +1145,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if started {
             self.bodies_write_back_first = !self.bodies_write_back_first;
         } else if self.bodies_write_back_first {
-            self.write_back.advance(&self.file, self.state.length);
+            let _: bool = self.write_back.advance(&self.file, self.state.length);
         } else {
-            self.start_segment_write_back();
+            let _: bool = self.start_segment_write_back();
         }
     }
 
@@ -1139,7 +1192,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Rebuild the entry index from the published prefix, which must verify in
     /// full, then from the records past it through
     /// [`Self::recover_unpublished_tail`].
-    #[allow(clippy::too_many_lines)]
     async fn recover_entries(
         &mut self,
         lost_publication: bool,
@@ -1217,22 +1269,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     (None, 0)
                 };
             self.recovered_prepares.push(prepare);
-            if checkpoint_prepare {
-                if header.op != state.checkpoint || header.checksum != state.checkpoint_checksum {
-                    return Err(invalid("partition WAL checkpoint prepare mismatch"));
-                }
-            } else {
-                let adjacent = header.op
-                    == previous
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("WAL op overflow"))?;
-                if !(adjacent || self.sparse && header.op > previous)
-                    || (adjacent && header.parent != checksum)
-                {
-                    return Err(invalid("partition WAL prepare chain is broken"));
-                }
-            }
-            self.entries.insert(
+            self.verify_recovered_link(&header, checkpoint_prepare, &state, previous, checksum)?;
+            let _: Option<StoredPrepare> = self.entries.insert(
                 header.op,
                 StoredPrepare {
                     position,
@@ -1258,6 +1296,35 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .sum();
         self.recover_unpublished_tail(previous, checksum, lost_publication, file_length)
             .await
+    }
+
+    /// Check that a record read back on open continues the chain. The
+    /// checkpoint prepare must be the checkpoint, and any other record must
+    /// follow `previous` and, when adjacent, name `checksum` as its parent.
+    fn verify_recovered_link(
+        &self,
+        header: &PrepareHeader,
+        checkpoint_prepare: bool,
+        state: &JournalState,
+        previous: u64,
+        checksum: u128,
+    ) -> io::Result<()> {
+        if checkpoint_prepare {
+            if header.op != state.checkpoint || header.checksum != state.checkpoint_checksum {
+                return Err(invalid("partition WAL checkpoint prepare mismatch"));
+            }
+        } else {
+            let adjacent = header.op
+                == previous
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("WAL op overflow"))?;
+            if !(adjacent || self.sparse && header.op > previous)
+                || (adjacent && header.parent != checksum)
+            {
+                return Err(invalid("partition WAL prepare chain is broken"));
+            }
+        }
+        Ok(())
     }
 
     /// Recover the records past the published frontier.
@@ -1334,7 +1401,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
             self.retained_bytes += entry.retained_bytes;
             self.recovered_prepares.push(prepare);
-            self.entries.insert(header.op, entry);
+            let _: Option<StoredPrepare> = self.entries.insert(header.op, entry);
             self.state = state;
             previous = header.op;
             checksum = header.checksum;
@@ -1559,9 +1626,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Partition prepares delegate body integrity to the canonical
             // batch, or to the placed batch that stands in for it.
             if segments::is_placed(message.as_slice()) {
-                segments::decode_batch(message.as_slice())?;
+                let _: BatchHeader = segments::decode_batch(message.as_slice())?;
             } else {
-                decode_prepare_slice(message.as_slice())
+                let _: BatchRef<'_> = decode_prepare_slice(message.as_slice())
                     .map_err(|_| invalid("referenced segment message checksum mismatch"))?;
             }
         }
@@ -1695,7 +1762,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn rewrite(
         &mut self,
         checkpoint: u64,
@@ -1724,60 +1790,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.obsolete.retain(|queued| queued != &path);
         let mut file = self.storage.open(&path, OpenMode::Create).await?;
         let mut entries = BTreeMap::new();
-        let mut state = JournalState {
-            generation,
-            checkpoint,
-            checkpoint_checksum: checksum,
-            head: checkpoint,
-            head_checksum: checksum,
-            length: 0,
-            checkpoint_prepare: false,
-            ..self.state
-        };
-        if let Some(segments) = &mut state.segment_storage {
-            if checkpoint > self.state.checkpoint {
-                segments.checkpoint = self
-                    .segment_boundary(checkpoint)
-                    .ok_or_else(|| invalid("missing segment checkpoint boundary"))?;
-            }
-            // Rebuild the retained suffix from the checkpoint cursor. Using
-            // the pre-truncate tail here and replaying the same rolls again
-            // allocates a fresh segment for an already-applied boundary.
-            segments.tail = segments.checkpoint;
-        }
-        if let Some((prepare, reference)) = checkpoint_prepare {
-            let length =
-                record_length(reference.map_or(prepare.len(), |_| REFERENCED_PREPARE_BYTES))?;
-            let mut encoded = Owned::zeroed(length);
-            encode_record_into(
-                prepare.as_slice(),
-                reference,
+        let mut state = self.rewritten_state(generation, checkpoint, checksum)?;
+        if let Some(checkpoint_prepare) = checkpoint_prepare {
+            Self::write_checkpoint_record(
+                &mut file,
+                &mut entries,
+                &mut state,
                 generation,
-                encoded.as_mut_slice(),
-            )?;
-            let length = encoded.as_slice().len();
-            let _charge = DISK_USAGE.charge(length as u64);
-            file.write_aligned(0, encoded).await?;
-            entries.insert(
                 checkpoint,
-                StoredPrepare {
-                    position: 0,
-                    length,
-                    checksum,
-                    reference,
-                    next_offset: None,
-                    segment_first_timestamp: state
-                        .segment_storage
-                        .zip(reference)
-                        .and_then(|(segments, reference)| {
-                            segments.cursor_first_timestamp(reference)
-                        })
-                        .unwrap_or(0),
-                    retained_bytes: record_length(prepare.len())? as u64,
-                },
-            );
-            state.length = length as u64;
-            state.checkpoint_prepare = true;
+                checksum,
+                checkpoint_prepare,
+            )
+            .await?;
         }
         // Only the kept entries, from the checkpoint up to any truncation.
         // Copying every entry cost the shard thread time proportional to the
@@ -1794,77 +1818,25 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .await?;
             let mut next_offset = entry.next_offset;
             let payload = &record.as_slice()[RECORD_PREFIX..RECORD_PREFIX + payload_length];
-            let mut converted = false;
-            if op > checkpoint
+            let converted = if op > checkpoint
                 && let Some(segments) = &mut state.segment_storage
             {
-                let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
-                    &payload[..size_of::<PrepareHeader>()],
-                )
-                .map_err(|_| invalid("invalid prepare during segment migration"))?;
-                if header.operation == Operation::RollSegment {
-                    let roll_next_offset = next_offset
-                        .or(Some(segments.tail.position.next_offset))
-                        .ok_or_else(|| invalid("roll operation has no segment boundary"))?;
-                    segments.reserve_roll_at(roll_next_offset)?;
-                    if reference.is_some() {
-                        return Err(invalid("roll operation has a segment body"));
-                    }
-                    next_offset = Some(roll_next_offset);
-                } else if header.operation == Operation::SendMessages {
-                    if let Some(existing) = reference {
-                        // Legacy referenced records predate owned-segment
-                        // offsets. The installed checkpoint already anchors
-                        // the physical tail; leave those bodies in place and
-                        // only advance it for newly migrated inline records.
-                        if let Some(next_offset) = next_offset {
-                            segments.replay_reference(
-                                existing,
-                                next_offset,
-                                entry.segment_first_timestamp,
-                            )?;
-                        }
-                    } else if segments::decode_batch(payload)?.base_offset
-                        >= segments.tail.position.next_offset
-                    {
-                        let (expected, expected_next_offset) = segments.reserve(header, payload)?;
-                        let expected =
-                            expected.ok_or_else(|| invalid("message has no segment reference"))?;
-                        self.write_segment_body(
-                            expected,
-                            &Frozen::from(Owned::copy_from_slice(payload)),
-                        )
-                        .await?;
-                        reference = Some(expected);
-                        converted = true;
-                        next_offset = expected_next_offset;
-                    }
-                }
-            }
-            let encoded_length = if converted {
-                REFERENCED_PREPARE_BYTES
-            } else {
-                payload.len()
-            };
-            let mut encoded = Owned::zeroed(record_length(encoded_length)?);
-            if converted {
-                encode_record_into(payload, reference, generation, encoded.as_mut_slice())?;
-            } else {
-                encode_payload_into(
+                self.migrate_rewritten_body(
+                    segments,
                     payload,
-                    if reference.is_some() {
-                        SEGMENT_RECORD
-                    } else {
-                        INLINE_RECORD
-                    },
-                    generation,
-                    encoded.as_mut_slice(),
-                )?;
-            }
+                    entry.segment_first_timestamp,
+                    &mut next_offset,
+                    &mut reference,
+                )
+                .await?
+            } else {
+                false
+            };
+            let encoded = Self::encode_rewritten_record(payload, reference, converted, generation)?;
             let length = encoded.as_slice().len();
             let _charge = DISK_USAGE.charge(length as u64);
             file.write_aligned(state.length, encoded).await?;
-            entries.insert(
+            let _: Option<StoredPrepare> = entries.insert(
                 op,
                 StoredPrepare {
                     position: state.length,
@@ -1889,12 +1861,183 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         file.sync().await?;
         self.storage.sync_directory(&self.directory).await?;
         self.publish(state).await?;
+        let obsolete = self.adopt_rewrite(file, state, entries);
+        self.poisoned = false;
+        self.obsolete.push_back(obsolete);
+        Ok(())
+    }
+
+    /// State of the empty generation a rewrite starts, with its checkpoint at
+    /// `checkpoint` and the segment cursor rewound to that checkpoint.
+    fn rewritten_state(
+        &self,
+        generation: u64,
+        checkpoint: u64,
+        checksum: u128,
+    ) -> io::Result<JournalState> {
+        let mut state = JournalState {
+            generation,
+            checkpoint,
+            checkpoint_checksum: checksum,
+            head: checkpoint,
+            head_checksum: checksum,
+            length: 0,
+            checkpoint_prepare: false,
+            ..self.state
+        };
+        if let Some(segments) = &mut state.segment_storage {
+            if checkpoint > self.state.checkpoint {
+                segments.checkpoint = self
+                    .segment_boundary(checkpoint)
+                    .ok_or_else(|| invalid("missing segment checkpoint boundary"))?;
+            }
+            // Rebuild the retained suffix from the checkpoint cursor. Using
+            // the pre-truncate tail here and replaying the same rolls again
+            // allocates a fresh segment for an already-applied boundary.
+            segments.tail = segments.checkpoint;
+        }
+        Ok(state)
+    }
+
+    /// Write the checkpoint prepare as the first record of the generation a
+    /// rewrite builds, and index it.
+    async fn write_checkpoint_record(
+        file: &mut S::File,
+        entries: &mut BTreeMap<u64, StoredPrepare>,
+        state: &mut JournalState,
+        generation: u64,
+        checkpoint: u64,
+        checksum: u128,
+        (prepare, reference): (Frozen<4096>, Option<SegmentReference>),
+    ) -> io::Result<()> {
+        let padded_length =
+            record_length(reference.map_or(prepare.len(), |_| REFERENCED_PREPARE_BYTES))?;
+        let mut encoded = Owned::zeroed(padded_length);
+        encode_record_into(
+            prepare.as_slice(),
+            reference,
+            generation,
+            encoded.as_mut_slice(),
+        )?;
+        let length = encoded.as_slice().len();
+        let _charge = DISK_USAGE.charge(length as u64);
+        file.write_aligned(0, encoded).await?;
+        let _: Option<StoredPrepare> = entries.insert(
+            checkpoint,
+            StoredPrepare {
+                position: 0,
+                length,
+                checksum,
+                reference,
+                next_offset: None,
+                segment_first_timestamp: state
+                    .segment_storage
+                    .zip(reference)
+                    .and_then(|(segments, reference)| segments.cursor_first_timestamp(reference))
+                    .unwrap_or(0),
+                retained_bytes: record_length(prepare.len())? as u64,
+            },
+        );
+        state.length = length as u64;
+        state.checkpoint_prepare = true;
+        Ok(())
+    }
+
+    /// Move the inline body of a kept message prepare into owned segment
+    /// storage, or advance the segment cursor over a roll or a body already
+    /// there. Returns whether the record now references a new segment body.
+    async fn migrate_rewritten_body(
+        &mut self,
+        segments: &mut SegmentState,
+        payload: &[u8],
+        segment_first_timestamp: u64,
+        next_offset: &mut Option<u64>,
+        reference: &mut Option<SegmentReference>,
+    ) -> io::Result<bool> {
+        let mut converted = false;
+        let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
+            &payload[..size_of::<PrepareHeader>()],
+        )
+        .map_err(|_| invalid("invalid prepare during segment migration"))?;
+        if header.operation == Operation::RollSegment {
+            let roll_next_offset = next_offset
+                .or(Some(segments.tail.position.next_offset))
+                .ok_or_else(|| invalid("roll operation has no segment boundary"))?;
+            segments.reserve_roll_at(roll_next_offset)?;
+            if reference.is_some() {
+                return Err(invalid("roll operation has a segment body"));
+            }
+            *next_offset = Some(roll_next_offset);
+        } else if header.operation == Operation::SendMessages {
+            if let Some(existing) = *reference {
+                // Legacy referenced records predate owned-segment
+                // offsets. The installed checkpoint already anchors
+                // the physical tail; leave those bodies in place and
+                // only advance it for newly migrated inline records.
+                if let Some(next_offset) = *next_offset {
+                    segments.replay_reference(existing, next_offset, segment_first_timestamp)?;
+                }
+            } else if segments::decode_batch(payload)?.base_offset
+                >= segments.tail.position.next_offset
+            {
+                let (expected, expected_next_offset) = segments.reserve(header, payload)?;
+                let expected =
+                    expected.ok_or_else(|| invalid("message has no segment reference"))?;
+                self.write_segment_body(expected, &Frozen::from(Owned::copy_from_slice(payload)))
+                    .await?;
+                *reference = Some(expected);
+                converted = true;
+                *next_offset = expected_next_offset;
+            }
+        }
+        Ok(converted)
+    }
+
+    /// Encode a kept record for the generation a rewrite builds: a converted
+    /// record as a segment reference, any other with its payload as it was.
+    fn encode_rewritten_record(
+        payload: &[u8],
+        reference: Option<SegmentReference>,
+        converted: bool,
+        generation: u64,
+    ) -> io::Result<Owned<4096>> {
+        let encoded_length = if converted {
+            REFERENCED_PREPARE_BYTES
+        } else {
+            payload.len()
+        };
+        let mut encoded = Owned::zeroed(record_length(encoded_length)?);
+        if converted {
+            encode_record_into(payload, reference, generation, encoded.as_mut_slice())?;
+        } else {
+            encode_payload_into(
+                payload,
+                if reference.is_some() {
+                    SEGMENT_RECORD
+                } else {
+                    INLINE_RECORD
+                },
+                generation,
+                encoded.as_mut_slice(),
+            )?;
+        }
+        Ok(encoded)
+    }
+
+    /// Swap in the generation a rewrite published, and queue the segment links
+    /// it no longer retains for removal. Returns the replaced data file.
+    fn adopt_rewrite(
+        &mut self,
+        file: S::File,
+        state: JournalState,
+        entries: BTreeMap<u64, StoredPrepare>,
+    ) -> PathBuf {
         let obsolete = data_path(&self.directory, self.state.generation);
         let retained = self.retained_segment_paths(&entries, state.segment_storage);
         self.obsolete.extend(
             self.retained_segment_paths(&self.entries, self.state.segment_storage)
                 .into_iter()
-                .filter(|path| !retained.contains(path)),
+                .filter(|old_path| !retained.contains(old_path)),
         );
         self.file = file;
         self.write_back = WalWriteBack::default();
@@ -1907,9 +2050,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map(|entry| entry.retained_bytes)
             .sum();
         self.retain_active_segment_file();
-        self.poisoned = false;
-        self.obsolete.push_back(obsolete);
-        Ok(())
+        obsolete
     }
 }
 
@@ -2206,11 +2347,11 @@ impl SegmentReference {
             return Err(invalid("invalid partition WAL segment reference size"));
         }
         let mut fields = [0; SEGMENT_REFERENCE_BYTES / size_of::<u64>()];
-        for (field, bytes) in fields
+        for (field, chunk) in fields
             .iter_mut()
             .zip(bytes.as_chunks::<{ size_of::<u64>() }>().0)
         {
-            *field = u64::from_le_bytes(*bytes);
+            *field = u64::from_le_bytes(*chunk);
         }
         let [generation, start_offset, position, length] = fields;
         Ok(Self {

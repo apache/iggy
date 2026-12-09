@@ -74,5 +74,5 @@ xaes-256-gcm = { workspace = true }
 name = "stream_encryption"
 harness = false
 
-[lints]
-workspace = true
+[lints.rust]
+warnings = "deny"

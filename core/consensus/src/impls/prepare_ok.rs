@@ -228,14 +228,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Whether self-addressed messages wait in the loopback queue for the
+    /// owner to drain.
     #[must_use]
     pub fn has_loopback(&self) -> bool {
         !self.loopback_queue.borrow().is_empty()
     }
 
     /// Send a message to `target`, routing self-addressed messages through the loopback queue.
-    // VsrConsensus uses Cell/RefCell for single-threaded compio shards; futures are intentionally !Send.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn send_or_loopback(&self, target: u8, message: Message<GenericHeader>) -> bool
     where
         B: MessageBus,
@@ -263,8 +263,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// The bus error, or `ReplicaNotConnected` when `member` is outside the group.
-    // VsrConsensus uses Cell/RefCell for single-threaded compio shards; futures are intentionally !Send.
-    #[allow(clippy::future_not_send)]
     pub async fn send_to_member(
         &self,
         member: u8,
@@ -295,6 +293,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// The transport to the other replicas and to clients.
     #[must_use]
     pub const fn message_bus(&self) -> &B {
         &self.message_bus

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Password hashing with Argon2, and random secrets.
+
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash};
 use rand::{RngExt, distr::Alphanumeric};
 use std::ops::Range;
@@ -31,9 +33,10 @@ pub fn hash_password(password: &str) -> String {
     hash_with_salt(password, &password_hash::generate_salt())
 }
 
-/// SIMULATOR / TEST ONLY. Argon2-hash with a fixed salt so the hash is a pure
-/// function of the password, letting a replayed simulation seed reproduce
-/// identical replicated user metadata. Additive: production [`hash_password`]
+/// SIMULATOR / TEST ONLY. Argon2-hash with a fixed salt.
+///
+/// The hash is a pure function of the password, letting a replayed simulation
+/// seed reproduce identical replicated user metadata. Additive: production [`hash_password`]
 /// keeps its OS-random salt regardless of this feature, and no production path
 /// calls this. Output is a valid Argon2 PHC string, so [`verify_password`]
 /// accepts it exactly as it does a random-salted hash.
@@ -45,6 +48,11 @@ pub fn hash_with_fixed_salt(password: &str) -> String {
     hash_with_salt(password, &SIMULATOR_SALT)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the default Argon2 parameters and a 16-byte salt are valid, so only a \
+              password longer than 4 GiB fails, and no request carries one"
+)]
 fn hash_with_salt(password: &str, salt: &[u8]) -> String {
     Argon2::default()
         .hash_password_with_salt(password.as_bytes(), salt)
@@ -52,17 +60,21 @@ fn hash_with_salt(password: &str, salt: &[u8]) -> String {
         .to_string()
 }
 
-/// Verify a password against a stored Argon2 PHC hash. Fails closed: an
-/// unparsable stored hash denies the login (`false`) instead of panicking the
+/// Verify a password against a stored Argon2 PHC hash.
+///
+/// Fails closed: an unparsable stored hash denies the login (`false`) instead of panicking the
 /// caller. The hash is persisted/replicated state, so a single corrupt one must
 /// not take down the pump on every login. Not a timing oracle: the password
 /// input cannot influence whether the stored hash parses.
+#[must_use]
 pub fn verify_password(password: &str, hash: &str) -> bool {
     Argon2::default()
         .verify_password(password.as_bytes(), hash)
         .is_ok()
 }
 
+/// A random alphanumeric string, with a length drawn uniformly from `range`.
+#[must_use]
 pub fn generate_secret(range: Range<usize>) -> String {
     let length = rand::rng().random_range(range);
     let mut rng = rand::rng();

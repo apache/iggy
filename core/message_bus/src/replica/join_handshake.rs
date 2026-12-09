@@ -60,10 +60,15 @@ const JOIN_PLACEMENT: LinkPlacement = LinkPlacement { links: 0, link: 0 };
 /// What a joiner needs to dial a seed. Auth is mandatory.
 #[derive(Clone)]
 pub struct JoinerCtx {
+    /// Cluster id derived from the cluster name; the seed must match it.
     pub cluster_id: u128,
+    /// Build identity of this node.
     pub binary_identity: [u8; IDENTITY_LEN],
+    /// Releases this one lists in the release compatibility table.
     pub compatible_releases: Rc<[CompatibleRelease]>,
+    /// Heartbeat timings the seed must match.
     pub heartbeat: HeartbeatTimings,
+    /// MAC keys of the cluster PSK.
     pub auth: Rc<ReplicaAuth>,
     /// Client side of `cluster.tls`, verifying the seed's IP address.
     pub tls: Option<Arc<rustls::ClientConfig>>,
@@ -91,35 +96,46 @@ pub(crate) enum JoinServeError {
 /// Why a joiner got no answer from a seed.
 #[derive(Debug, Error)]
 pub enum JoinRequestError {
+    /// Connecting to the seed failed.
     #[error("join link to the seed failed: {0}")]
     Io(#[source] io::Error),
+    /// Writing or reading a handshake frame failed.
     #[error("join link transport failed: {0}")]
     Transport(#[source] IggyError),
+    /// The whole exchange did not finish within the given time.
     #[error("no answer from the seed within {0:?}")]
     TimedOut(Duration),
+    /// The seed sent a reject challenge with this status.
     #[error("seed refused the join handshake: {}", .0.as_str())]
     Rejected(HandshakeStatus),
+    /// The heartbeat timings of the seed differ from ours.
     #[error("join link refused: {0}")]
     HeartbeatMismatch(HeartbeatMismatch),
+    /// The seed answered with a command other than a challenge.
     #[error("seed answered with an unexpected frame")]
     UnexpectedFrame,
+    /// The challenge names another cluster or a build this node does not
+    /// accept.
     #[error("seed runs a build or cluster this node does not accept")]
     IncompatibleSeed,
+    /// The MAC of the seed did not verify.
     #[error(
         "seed MAC did not verify, so the seed holds another cluster secret or the link was altered"
     )]
     SeedMacMismatch,
+    /// Reading or verifying a join frame after the finish failed.
     #[error(transparent)]
     Frame(#[from] JoinFrameError),
+    /// The answer of the seed does not decode.
     #[error(transparent)]
     Wire(#[from] JoinWireError),
+    /// The TLS handshake with the seed failed.
     #[error("replica TLS connect failed: {0}")]
     Tls(#[source] io::Error),
 }
 
 /// Serve the join link `stream` on shard 0 of a seed. Rejections before the
 /// challenge reach the joiner, except a hello without a nonce.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 async fn serve_join<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
@@ -157,7 +173,10 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
         );
         let status = HandshakeStatus::HeartbeatMismatch;
         let refusal = build_challenge_message(cluster_id, self_id, status, None);
-        let _ = framing::write_message(stream, with_timings(refusal, ctx.heartbeat)).await;
+        // Best effort: the refusal is logged above, and the link closes either way.
+        let _: Option<()> = framing::write_message(stream, with_timings(refusal, ctx.heartbeat))
+            .await
+            .ok();
         return Err(JoinServeError::Rejected(status));
     }
     let Some(auth) = ctx.auth.as_deref() else {
@@ -237,18 +256,19 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
 }
 
 /// Send `status` as a reject challenge and close.
-#[allow(clippy::future_not_send)]
 async fn refuse<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
     status: HandshakeStatus,
 ) -> JoinServeError {
     let (cluster_id, self_id) = (ctx.cluster_id, ctx.self_id);
-    let _ = reject(stream, cluster_id, self_id, JOIN_DIALER_ID, status, true).await;
+    // `reject` logs the refusal and always fails; the caller needs only the status.
+    let _: Option<()> = reject(stream, cluster_id, self_id, JOIN_DIALER_ID, status, true)
+        .await
+        .ok();
     JoinServeError::Rejected(status)
 }
 
-#[allow(clippy::future_not_send)]
 async fn request_join<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &JoinerCtx,
@@ -346,7 +366,6 @@ async fn request_join<S: AsyncRead + AsyncWrite>(
 /// # Errors
 ///
 /// Returns why no answer arrived.
-#[allow(clippy::future_not_send)]
 pub async fn join_seed(
     seed: SocketAddr,
     ctx: &JoinerCtx,
@@ -383,7 +402,6 @@ pub async fn join_seed(
 
 /// Shard 0: serve the join link `stream` by `deadline`, under the join cap.
 /// The link is answered here and dropped, never delegated or installed.
-#[allow(clippy::future_not_send)]
 pub(crate) async fn serve_join_link(bus: &IggyMessageBus, stream: TcpStream, deadline: Instant) {
     let peer = stream.peer_addr().ok();
     let Some(ctx) = bus.replica_handshake_ctx() else {
@@ -451,7 +469,11 @@ const fn decision_label(decision: &JoinDecision) -> &'static str {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the compiled release row is short: even `MAX_COMPATIBLE_RELEASES` identities \
+              keep the frame under 5 KiB"
+)]
 fn build_join_hello(
     ctx: &JoinerCtx,
     join: JoinHello,

@@ -24,23 +24,32 @@ use bytes::{BufMut, BytesMut};
 /// probe or reply is a run of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionStatusEntry {
+    /// Packed stream, topic and partition key of [`crate::namespace`].
     pub namespace: u64,
+    /// Metadata creation revision of the partition. It changes when a partition id is reused.
     pub created_revision: u64,
     /// The configuration epoch of the group that leads `view`. A sealed source
     /// can still change views after its cut, so only this orders its views
     /// against the target's.
     pub configuration_epoch: u64,
+    /// View that the reporting primary leads in the partition group.
     pub view: u32,
+    /// Commit op of the partition group on the primary.
     pub commit: u64,
+    /// Current offset of the partition.
     pub current_offset: u64,
+    /// Messages stored in the partition.
     pub messages_count: u64,
+    /// Bytes stored in the partition.
     pub size_bytes: u64,
+    /// Segments of the partition.
     pub segments_count: u32,
     /// Nodes the primary counts in sync, bit `n` for node `n`, itself included.
     pub in_sync_nodes: u32,
 }
 
 impl PartitionStatusEntry {
+    /// Wire size in bytes: seven little-endian `u64` and three little-endian `u32` fields.
     pub const ENCODED_SIZE: usize = 68;
 }
 

@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::needless_pass_by_ref_mut,
+    clippy::needless_pass_by_value,
+    reason = "the cucumber step attributes take only `&mut World` as the first argument and an owned `FromStr` type for each capture, also when the step only reads them"
+)]
+
 pub mod auth;
 pub mod deferred_polling;
 pub mod leader_redirection;

@@ -15,12 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreateConsumerGroup`, code 602.
 pub mod create_consumer_group;
+/// `DeleteConsumerGroup`, code 603.
 pub mod delete_consumer_group;
+/// `GetConsumerGroup`, code 600.
 pub mod get_consumer_group;
+/// `GetConsumerGroups`, code 601: one page of the consumer groups of a topic.
 pub mod get_consumer_groups;
+/// `JoinConsumerGroup`, code 604.
 pub mod join_consumer_group;
+/// `LeaveConsumerGroup`, code 605.
 pub mod leave_consumer_group;
+/// `SyncConsumerGroup`, code 606: a member reads its partition assignment.
 pub mod sync_consumer_group;
 
 pub use create_consumer_group::CreateConsumerGroupRequest;

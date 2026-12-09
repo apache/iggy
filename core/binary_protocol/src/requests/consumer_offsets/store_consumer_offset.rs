@@ -36,11 +36,17 @@ use bytes::{BufMut, BytesMut};
 /// for the u32 value (0 when None).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreConsumerOffsetRequest {
+    /// Consumer or group, see [`WireConsumer`].
     pub consumer: WireConsumer,
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition id, `Some` only when the flag byte is 1. The server reads `None` as partition 0.
     pub partition_id: Option<u32>,
+    /// Offset to store for the consumer.
     pub offset: u64,
+    /// When the server replies, see [`AckLevel`]. Decode refuses an unknown code.
     pub ack: AckLevel,
 }
 
@@ -74,12 +80,12 @@ impl WireEncode for StoreConsumerOffsetRequest {
 impl WireDecode for StoreConsumerOffsetRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let mut pos = 0;
-        let (consumer, n) = WireConsumer::decode(&buf[pos..])?;
-        pos += n;
-        let (stream_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
+        let (consumer, consumer_size) = WireConsumer::decode(&buf[pos..])?;
+        pos += consumer_size;
+        let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += stream_id_size;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
         let partition_flag = read_u8(buf, pos)?;
         pos += 1;
         let partition_raw = read_u32_le(buf, pos)?;

@@ -39,7 +39,7 @@ pub async fn when_create_stream(world: &mut GlobalContext, stream_name: String) 
 }
 
 #[then("the stream should be created successfully")]
-pub async fn then_stream_created_successfully(world: &mut GlobalContext) {
+pub fn then_stream_created_successfully(world: &mut GlobalContext) {
     assert!(
         world.last_stream_id.is_some(),
         "Stream should have been created"
@@ -47,7 +47,7 @@ pub async fn then_stream_created_successfully(world: &mut GlobalContext) {
 }
 
 #[then(regex = r#"^the stream should have name "(.+)"$"#)]
-pub async fn then_stream_has_name(world: &mut GlobalContext, expected_name: String) {
+pub fn then_stream_has_name(world: &mut GlobalContext, expected_name: String) {
     assert_last_stream_name(world, &expected_name);
 }
 
@@ -62,7 +62,7 @@ pub async fn when_get_stream_by_numeric_id(world: &mut GlobalContext) {
 }
 
 #[then(regex = r#"^the returned stream should have name "(.+)"$"#)]
-pub async fn then_returned_stream_has_name(world: &mut GlobalContext, expected_name: String) {
+pub fn then_returned_stream_has_name(world: &mut GlobalContext, expected_name: String) {
     assert_last_stream_name(world, &expected_name);
 }
 
@@ -81,7 +81,7 @@ pub async fn when_list_all_streams(world: &mut GlobalContext) {
 }
 
 #[then("the stream list should contain the created stream")]
-pub async fn then_stream_list_contains_created_stream(world: &mut GlobalContext) {
+pub fn then_stream_list_contains_created_stream(world: &mut GlobalContext) {
     assert!(
         world.last_stream_was_found,
         "Stream list should contain the created stream"
@@ -98,7 +98,7 @@ pub async fn when_update_stream_name(world: &mut GlobalContext, stream_name: Str
         .update_stream(
             &Identifier::numeric(stream_id).expect("Stream ID should be valid"),
             &StreamUpdateOptions {
-                name: Some(stream_name.to_owned()),
+                name: Some(stream_name.clone()),
                 ..StreamUpdateOptions::default()
             },
         )

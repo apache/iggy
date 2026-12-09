@@ -45,25 +45,35 @@ use std::borrow::Cow;
 /// No grant, verifier or secret is part of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterOperationResponse {
+    /// Id of the operation.
     pub operation_id: u64,
+    /// `request_id` of the `ManageCluster` request that started the operation.
     pub request_id: u128,
+    /// What the operation does.
     pub kind: WireClusterOperationKind,
+    /// Where the operation stands at the time of the read.
     pub state: WireClusterOperationState,
     /// The membership revision now.
     pub revision: u64,
+    /// Node id of the slot that the operation admits.
     pub node_id: u8,
+    /// Prepare timestamp in microseconds of the commit that started the operation.
     pub created_at_us: u64,
+    /// Prepare timestamp in microseconds after which no disk binds: the end of the join grant.
     pub expires_at_us: u64,
     /// The metadata op of the operation's last change.
     pub updated_op: u64,
     /// 0 until a disk is bound.
     pub bound_incarnation: u128,
+    /// The first thing the operation waits for.
     pub blocker: WireClusterBlocker,
+    /// Who observed the groups, in which metadata view, and when.
     pub observation: WireClusterObservation,
     /// Present for an evacuation, redistribution, replacement or maintenance.
     pub placement: Option<WirePlacementStatus>,
     /// Present for a change of the metadata voters.
     pub metadata: Option<WireMetadataTransitionStatus>,
+    /// One page of partition group progress, in ascending namespace order.
     pub groups: PageResponse<ClusterGroupProgressResponse>,
 }
 
@@ -169,12 +179,18 @@ pub struct WireNodeStop {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterGroupProgressResponse {
+    /// Packed stream, topic and partition key of [`crate::namespace`].
     pub namespace: u64,
+    /// Metadata creation revision of the partition. It changes when a partition id is reused.
     pub created_revision: u64,
+    /// View that the reporting primary leads in the partition group.
     pub view: u32,
+    /// Commit op of the partition group on the primary.
     pub commit: u64,
-    /// How long ago the observer received the report.
+    /// How long ago the observer received the report, in microseconds.
     pub age_us: u64,
+    /// The metadata primary found no copy newer than its stale cutoff, so the report lists no
+    /// member in sync until the primary reports again.
     pub stale: bool,
     pub movement: WireGroupMovement,
 }

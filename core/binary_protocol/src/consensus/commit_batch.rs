@@ -68,16 +68,24 @@ impl TryFrom<u8> for HeartbeatState {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitEntry {
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Commit point that the primary announces for this group.
     pub commit: u64,
+    /// Monotonic heartbeat stamp of the primary. A backup echoes it in its [`CommitReplyEntry`],
+    /// which proves that the backup still answers.
     pub timestamp_monotonic: u64,
+    /// View of the primary in this group.
     pub view: u32,
     /// A [`HeartbeatState`]. Raw, so the receiver rejects an unknown value in
     /// this entry alone.
     pub heartbeat_state: u8,
     /// Member index of the sender in this group.
     pub replica: u8,
+    /// Zero padding to 40 bytes.
     pub reserved: [u8; 2],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -85,7 +93,7 @@ pub struct CommitEntry {
 const _: () = assert!(size_of::<CommitEntry>() == 48);
 
 impl CommitEntry {
-    /// One argument per field of the wire entry.
+    /// Build an entry with zero reserved bytes. `heartbeat_state` is stored as its raw byte.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -122,9 +130,14 @@ impl CommitEntry {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitReplyEntry {
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Echo of the [`CommitEntry::timestamp_monotonic`] that this entry answers.
     pub timestamp_monotonic: u64,
+    /// View of the backup in this group.
     pub view: u32,
     /// Member index of the sender in this group.
     pub replica: u8,
@@ -134,6 +147,7 @@ pub struct CommitReplyEntry {
     /// acknowledges nothing in this one, so it keeps no write quorum alive.
     /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
     pub flags: u8,
+    /// Zero: [`Self::validate`] refuses a nonzero byte.
     pub reserved: [u8; 2],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -151,6 +165,7 @@ impl CommitReplyEntry {
     /// The sender is leaving and cannot accept a handoff.
     pub const LEAVING: u8 = 1 << 2;
 
+    /// Build an entry with no flags and zero reserved bytes.
     #[must_use]
     pub const fn new(
         group: u64,
@@ -175,6 +190,7 @@ impl CommitReplyEntry {
     /// Every flag bit this build understands.
     pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
 
+    /// Whether the sender is leaving the cluster. See [`Self::flags`].
     #[must_use]
     pub const fn leaving(&self) -> bool {
         self.flags & Self::LEAVING != 0

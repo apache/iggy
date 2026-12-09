@@ -65,16 +65,30 @@ use tracing::{debug, error, trace};
 /// loops in [`crate::replica::listener`] / [`crate::client_listener`]
 /// drive a raw `TcpListener` directly. Kept `pub(crate)` so the
 /// `TransportListener` impl below is actually exercisable; the
-/// `dead_code` allow is intentional and will fall away when the listener
+/// `dead_code` expectation is intentional and will fall away when the listener
 /// loops migrate behind the trait.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the trait-conformance tests build it until the accept loops move \
+                  behind the trait"
+    )
+)]
 pub(crate) struct TcpTransportListener {
     inner: TcpListener,
 }
 
 impl TcpTransportListener {
     #[must_use]
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the trait-conformance tests build it until the accept loops move \
+                      behind the trait"
+        )
+    )]
     pub(crate) const fn new(inner: TcpListener) -> Self {
         Self { inner }
     }
@@ -83,7 +97,6 @@ impl TcpTransportListener {
 impl TransportListener for TcpTransportListener {
     type Conn = TcpTransportConn;
 
-    #[allow(clippy::future_not_send)]
     async fn accept(&self) -> io::Result<(Self::Conn, SocketAddr)> {
         let (stream, addr) = self.inner.accept().await?;
         Ok((TcpTransportConn::new(stream), addr))
@@ -130,7 +143,6 @@ impl TcpTransportConn {
 }
 
 impl TransportConn for TcpTransportConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let Self {
             stream,
@@ -190,8 +202,10 @@ impl TransportConn for TcpTransportConn {
             label,
             peer,
         ));
-        let _ = reader_handle.await;
-        let _ = writer_handle.await;
+        // compio catches a panic of either task; the scopeguards of the
+        // installer clean up after it, so the payload is not needed here.
+        let _: Option<()> = reader_handle.await.ok();
+        let _: Option<()> = writer_handle.await.ok();
     }
 }
 
@@ -207,7 +221,11 @@ impl TransportConn for TcpTransportConn {
 /// (returns ENOTCONN). All TCP-family transports converge on this
 /// shutdown model: the reader never sits inside a `select!` against the
 /// shutdown token; the watchdog wakes the parked `io_uring` read instead.
-#[allow(clippy::future_not_send)]
+#[expect(
+    unsafe_code,
+    reason = "`poll_fd` keeps the kernel fd open across the shutdown(2) call, and SHUT_RD \
+              only wakes the parked read"
+)]
 fn spawn_shutdown_watchdog(
     poll_fd: PollFd<socket2::Socket>,
     shutdown: crate::lifecycle::FusedShutdown,
@@ -253,7 +271,6 @@ impl<R> CountingRead<R> {
 }
 
 impl<R: AsyncRead> AsyncRead for CountingRead<R> {
-    #[allow(clippy::future_not_send)]
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
         let res = self.inner.read(buf).await;
         // Counted regardless of outcome: an error and an `Ok(0)` each
@@ -303,7 +320,6 @@ impl<R> ReadAhead<R> {
 impl<R: AsyncRead> ReadAhead<R> {
     /// Refill the buffer from the socket. A short read is normal and
     /// means the socket held nothing more.
-    #[allow(clippy::future_not_send)]
     async fn fill(&mut self) -> io::Result<()> {
         self.buf.clear();
         self.pos = 0;
@@ -317,7 +333,6 @@ impl<R: AsyncRead> ReadAhead<R> {
 }
 
 impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
-    #[allow(clippy::future_not_send)]
     async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
         if self.pos == self.buf.len() {
             // The caller left room for a whole buffer or more, so the
@@ -353,7 +368,6 @@ impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
 /// `framing::read_message` surfaces it as an EOF error on the next
 /// iteration. Frames already complete in the read-ahead buffer are still
 /// decoded and handed to the dispatcher before that happens.
-#[allow(clippy::future_not_send)]
 async fn reader_loop<R: AsyncRead>(
     mut read_half: R,
     in_tx: async_channel::Sender<server_common::Message<iggy_binary_protocol::GenericHeader>>,
@@ -393,7 +407,6 @@ async fn reader_loop<R: AsyncRead>(
 /// `transport_handle` scopeguard can evict the registry slot. Without
 /// this trigger, a writer-task panic would leave the reader parked
 /// indefinitely on the live socket.
-#[allow(clippy::future_not_send)]
 async fn writer_loop(
     mut write_half: TcpStream,
     rx: crate::lifecycle::BusReceiver,
@@ -438,8 +451,10 @@ async fn writer_loop(
         let drained = batch.len();
         trace!(%label, %peer, batch = drained, "writev batch");
 
-        // `drain(..)` keeps the batch allocation for the next round.
-        #[allow(clippy::iter_with_drain)]
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "`drain(..)` keeps the batch allocation for the next round"
+        )]
         for mut frame in batch.drain(..) {
             write_receipts.extend(frame.take_write_receipt());
             iovecs.extend(frame.into_fragments());
@@ -456,7 +471,10 @@ async fn writer_loop(
             );
             return;
         }
-        #[allow(clippy::iter_with_drain)]
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "`drain(..)` keeps the receipt allocation for the next round"
+        )]
         for receipt in write_receipts.drain(..) {
             receipt.complete();
         }
@@ -468,7 +486,6 @@ async fn writer_loop(
 /// with `EMSGSIZE` (the socket path is `io_uring` `sendmsg(2)`). `scratch`
 /// carries each chunk in flight. Leaves both vecs empty with their
 /// allocations intact for the next batch.
-#[allow(clippy::future_not_send)]
 async fn write_iovecs(
     write_half: &mut TcpStream,
     iovecs: &mut Vec<Frozen<MESSAGE_ALIGN>>,
@@ -501,6 +518,11 @@ async fn write_iovecs(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
@@ -515,7 +537,7 @@ mod tests {
     use std::io::Read;
     use std::time::Duration;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
@@ -525,7 +547,6 @@ mod tests {
             .into_frozen()
     }
 
-    #[allow(clippy::future_not_send)]
     async fn local_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -542,7 +563,6 @@ mod tests {
         crate::MessageBusConfig::default().replica_read_buffer_size
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive(
         conn: TcpTransportConn,
     ) -> (
@@ -569,7 +589,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn listener_accept_yields_conn() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -582,7 +601,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn run_pumps_three_frames_through_writev() {
         let (client, server) = local_pair().await;
         let (client_out, _client_in, client_shutdown, client_handle) =
@@ -620,7 +638,6 @@ mod tests {
     /// plane's read-ahead buffer at the configured default, plus the
     /// counters the A/B run reads.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn run_pumps_three_frames_through_buffered_reader() {
         let (client, server) = local_pair().await;
         let stats = Rc::new(ReplicaReadStats::default());
@@ -668,7 +685,6 @@ mod tests {
     /// baseline arm of an A/B run reports the same ratio as the buffered
     /// arms instead of zeros.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn unbuffered_replica_read_still_counts() {
         let (client, server) = local_pair().await;
         let stats = Rc::new(ReplicaReadStats::default());
@@ -708,7 +724,6 @@ mod tests {
     /// is sent only once the peer has it), so the iovec count is exactly the
     /// fragment count and the chunk boundaries land where the cases say.
     #[compio::test]
-    #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
     async fn run_writes_frames_fragmented_at_and_past_iov_max() {
         let (client, server) = local_pair().await;
         let (client_out, _client_in, client_shutdown, client_handle) =
@@ -738,7 +753,7 @@ mod tests {
             let whole = Message::<GenericHeader>::new(frame_len)
                 .transmute_header(|_, h: &mut GenericHeader| {
                     h.command = Command::Ping;
-                    h.size = frame_len as u32;
+                    h.size = u32::try_from(frame_len).expect("test frame size fits u32");
                 })
                 .into_frozen();
             let mut fragments = server_common::ResponseFragments::with_capacity(fragment_count);
@@ -787,7 +802,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn run_exits_on_shutdown_signal() {
         let (client, _server) = local_pair().await;
         let (_out_tx, _in_rx, shutdown, handle) = drive(TcpTransportConn::new(client));
@@ -799,7 +813,6 @@ mod tests {
     /// The `SHUT_RD` watchdog still tears the reader down when its read
     /// half sits under a `ReadAhead`.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn buffered_run_exits_on_shutdown_signal() {
         let (client, _server) = local_pair().await;
         let conn = TcpTransportConn::new(client).with_replica_read(
@@ -813,7 +826,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn run_reports_oversize_frame_and_exits() {
         let (mut client, server) = local_pair().await;
         let (_out, server_in, server_shutdown, server_handle) =
@@ -844,7 +856,6 @@ mod tests {
 
     /// Fires the watchdog of `socket` and returns the socket, once the
     /// watchdog has made its call and let go of it, with the logged events.
-    #[allow(clippy::future_not_send)]
     async fn fire_watchdog(socket: socket2::Socket) -> (socket2::Socket, Vec<LoggedEvent>) {
         let shared = SharedFd::new(socket);
         let poll_fd = PollFd::from_shared_fd(shared.clone()).expect("poll fd");
@@ -873,7 +884,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_connected_socket_when_watchdog_fires_should_shut_reads_down_without_a_log() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
@@ -897,7 +907,6 @@ mod tests {
     /// A peer that closed first leaves the socket unconnected, and its
     /// `ENOTCONN` is expected.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_unconnected_socket_when_watchdog_fires_should_not_log_enotconn() {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
             .expect("socket");
@@ -918,7 +927,6 @@ mod tests {
     /// an error other than `ENOTCONN`. Only Linux has them.
     #[cfg(target_os = "linux")]
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_socket_that_refuses_shutdown_when_watchdog_fires_should_log_the_error() {
         let socket = socket2::Socket::new(
             socket2::Domain::from(libc::AF_NETLINK),
@@ -941,7 +949,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_more_queued_frames_than_max_batch_when_writing_should_write_full_batches_first()
     {
         let (_client, server) = local_pair().await;

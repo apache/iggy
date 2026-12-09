@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use iggy_common::{CancelClusterAdmission, Client, ClusterRequestId};
 use tracing::{Level, event};
 
+/// Cancels a pending admission and revokes its grant.
 pub struct CancelClusterAdmissionCmd {
     operation_id: u64,
     request_id: Option<ClusterRequestId>,
@@ -29,7 +30,16 @@ pub struct CancelClusterAdmissionCmd {
 }
 
 impl CancelClusterAdmissionCmd {
-    pub fn new(operation_id: u64, request_id: Option<ClusterRequestId>, quiet_mode: bool) -> Self {
+    /// Creates the command for the admission `operation_id`.
+    ///
+    /// `request_id` repeats an earlier attempt. With `quiet_mode` the result is
+    /// printed with `println!` and not through tracing.
+    #[must_use]
+    pub const fn new(
+        operation_id: u64,
+        request_id: Option<ClusterRequestId>,
+        quiet_mode: bool,
+    ) -> Self {
         Self {
             operation_id,
             request_id,

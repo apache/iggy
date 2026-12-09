@@ -148,6 +148,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Whether the journal still has to prove it holds the log of the view
+    /// this replica installed. Until it does, entries above `commit_min` are
+    /// not applied. See [`Self::settle_view_log_proof`].
     #[must_use]
     pub const fn view_log_unproven(&self) -> bool {
         self.view_log_unproven.get()
@@ -162,6 +165,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view_log_merged.get()
     }
 
+    /// The journal proved it holds the installed view's log: clear the
+    /// unproven and untrusted marks, finish storage recovery when `Normal`,
+    /// and record the proven `log_view` of a partition.
     pub fn settle_view_log_proof(&self) {
         self.view_log_unproven.set(false);
         self.untrusted_log.set(false);
@@ -232,6 +238,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// The journal disagrees with the view's log at `op`: mark the log
+    /// unproven through `unproven_through` and name `op` as the one to repair.
     pub fn fence_view_log(&self, op: u64, unproven_through: u64) {
         self.mark_view_log_unproven();
         self.view_log_unproven_through.set(unproven_through);
@@ -239,6 +247,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.invalidate_local_dvc_suffix();
     }
 
+    /// Whether `op` may be applied or served: the log is proven, or `op` lies
+    /// outside the unproven range.
     #[must_use]
     pub const fn view_log_entry_proven(&self, op: u64) -> bool {
         !self.view_log_unproven()
@@ -258,6 +268,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 )
     }
 
+    /// The ops the view-log proof must still cover, from above `commit_min`.
+    /// Empty when nothing is unproven.
     #[must_use]
     pub const fn view_log_unproven_range(&self) -> std::ops::RangeInclusive<u64> {
         self.commit_min().saturating_add(1)..=if self.view_log_unproven() {
@@ -282,6 +294,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Fill the blank head of the parked view log with a repaired `header`,
+    /// when `evidence` proves it. Any other repair leaves the parked log as is.
     pub fn note_repaired_view_header(&self, header: PrepareHeader, evidence: RepairEvidence) {
         // A body awaiting proof cannot become the checksum that proves itself.
         if evidence != RepairEvidence::Proven {

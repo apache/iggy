@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, IggyBenchDashboardServerError>;
 
-/// Same-origin copy of the ECharts build that `charming` bundles, placed in the frontend dist
+/// Same-origin copy of the `ECharts` build that `charming` bundles, placed in the frontend dist
 /// by `frontend/scripts/copy_echarts.sh`.
 const ECHARTS_SCRIPT_PATH: &str = "/vendor/echarts-5.5.1.min.js";
 /// How long a browser or a proxy can keep an iggy-bench PNG. A report seldom changes after upload,
@@ -58,7 +58,7 @@ const IGGY_BENCH_PNG_MAX_AGE_SECS: u32 = 86_400;
 /// The hexadecimal digits of the card hash in the name of a cached card.
 const CARD_HASH_CHARS: usize = 16;
 /// Shorter than the PNG max age, because the page loads `ECHARTS_SCRIPT_PATH`, and an upgrade that
-/// changes the ECharts version removes that file. A page kept for longer shows an empty frame.
+/// changes the `ECharts` version removes that file. A page kept for longer shows an empty frame.
 const IGGY_BENCH_PAGE_MAX_AGE_SECS: u32 = 3600;
 const ARTIFACTS_CACHE_DIR: &str = "artifacts";
 const UNKNOWN_API_PATH: &str = "Unknown API path";
@@ -91,7 +91,7 @@ pub async fn list_benchmark_summaries(
         client_addr,
         summaries.len()
     );
-    Ok(HttpResponse::Ok().json(summaries.as_slice()))
+    Ok(HttpResponse::Ok().json(&*summaries))
 }
 
 #[get("/api/config")]
@@ -169,24 +169,20 @@ pub async fn get_benchmark_report_light(
         }
     };
 
-    match data.cache.get_benchmark_report_light(&uuid) {
-        Some(report) => {
-            info!(
-                "{}: Found light benchmark report for uuid '{}'",
-                client_addr, uuid_str
-            );
-            Ok(HttpResponse::Ok().json(report))
-        }
-        None => {
-            warn!(
-                "{}: Light benchmark report not found for uuid '{}'",
-                client_addr, uuid_str
-            );
-            Err(IggyBenchDashboardServerError::NotFound(format!(
-                "Benchmark '{uuid_str}' not found"
-            )))
-        }
-    }
+    let Some(report) = data.cache.get_benchmark_report_light(&uuid) else {
+        warn!(
+            "{}: Light benchmark report not found for uuid '{}'",
+            client_addr, uuid_str
+        );
+        return Err(IggyBenchDashboardServerError::NotFound(format!(
+            "Benchmark '{uuid_str}' not found"
+        )));
+    };
+    info!(
+        "{}: Found light benchmark report for uuid '{}'",
+        client_addr, uuid_str
+    );
+    Ok(HttpResponse::Ok().json(report))
 }
 
 #[derive(Deserialize)]
@@ -226,34 +222,31 @@ pub async fn get_benchmark_series(
         IggyBenchDashboardServerError::NotFound(format!("Benchmark '{uuid_str}' not found"))
     })?;
 
-    let json = match data.cache.series().get(&key) {
-        Some(json) => {
-            info!(
-                "{}: Serving {} cached bytes of series of '{}'",
-                client_addr,
-                json.len(),
-                uuid_str
-            );
-            json
-        }
-        None => {
-            let start = Instant::now();
-            let json = data
-                .series_builder
-                .build(json_path, key, generation)
-                .await
-                .inspect_err(|e| {
-                    error!("{client_addr}: Failed to build series of '{uuid_str}': {e}");
-                })?;
-            info!(
-                "{}: Built {} bytes of series of '{}' in {:.2?}",
-                client_addr,
-                json.len(),
-                uuid_str,
-                start.elapsed()
-            );
-            json
-        }
+    let json = if let Some(json) = data.cache.series().get(&key) {
+        info!(
+            "{}: Serving {} cached bytes of series of '{}'",
+            client_addr,
+            json.len(),
+            uuid_str
+        );
+        json
+    } else {
+        let start = Instant::now();
+        let json = data
+            .series_builder
+            .build(json_path, key, generation)
+            .await
+            .inspect_err(|e| {
+                error!("{client_addr}: Failed to build series of '{uuid_str}': {e}");
+            })?;
+        info!(
+            "{}: Built {} bytes of series of '{}' in {:.2?}",
+            client_addr,
+            json.len(),
+            uuid_str,
+            start.elapsed()
+        );
+        json
     };
 
     Ok(HttpResponse::Ok()
@@ -273,28 +266,22 @@ pub async fn get_test_artifacts_zip(
         client_addr, uuid_str
     );
 
-    let uuid = match Uuid::parse_str(&uuid_str) {
-        Ok(uuid) => uuid,
-        Err(_) => {
-            warn!("{client_addr}: Invalid UUID format in test artifacts request: '{uuid_str}'",);
-            return Err(IggyBenchDashboardServerError::InvalidUuid(
-                uuid_str.to_string(),
-            ));
-        }
+    let Ok(uuid) = Uuid::parse_str(&uuid_str) else {
+        warn!("{client_addr}: Invalid UUID format in test artifacts request: '{uuid_str}'",);
+        return Err(IggyBenchDashboardServerError::InvalidUuid(
+            uuid_str.to_string(),
+        ));
     };
 
     // Get the benchmark report to find its directory
-    let artifacts_dir = match data.cache.get_benchmark_path(&uuid) {
-        Some(path) => path,
-        None => {
-            warn!(
-                "{}: Benchmark not found for uuid '{}'",
-                client_addr, uuid_str
-            );
-            return Err(IggyBenchDashboardServerError::NotFound(format!(
-                "Benchmark '{uuid_str}' not found"
-            )));
-        }
+    let Some(artifacts_dir) = data.cache.get_benchmark_path(&uuid) else {
+        warn!(
+            "{}: Benchmark not found for uuid '{}'",
+            client_addr, uuid_str
+        );
+        return Err(IggyBenchDashboardServerError::NotFound(format!(
+            "Benchmark '{uuid_str}' not found"
+        )));
     };
 
     let zip_path = data
@@ -342,15 +329,15 @@ fn default_theme() -> String {
 
 const IGGY_BENCH_PAGE_TITLE: &str = "Iggy Benchmark Chart";
 
-fn default_png_width() -> u32 {
+const fn default_png_width() -> u32 {
     PngSize::DEFAULT.width()
 }
 
-fn default_png_height() -> u32 {
+const fn default_png_height() -> u32 {
     PngSize::DEFAULT.height()
 }
 
-fn default_legend() -> bool {
+const fn default_legend() -> bool {
     true
 }
 
@@ -525,7 +512,8 @@ pub async fn embed_chart_png(
             .await?;
         render_png(&render_pool, chart, variant).await
     };
-    let png = data.embed_cache.get_or_build(&name, build).await?;
+    // The build holds a whole chart, so its future waits on the heap.
+    let png = Box::pin(data.embed_cache.get_or_build(&name, build)).await?;
     Ok(embed_response(
         mime::IMAGE_PNG,
         png,
@@ -642,6 +630,13 @@ async fn render_png(
 
 /// Strips the interactive parts of the chart, puts the hardware line above its subtext, and
 /// scales its text and legend to the image size.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "each `PngSize` gives a scale between 0.78 and 1.35, so every rounded size is a small \
+              positive number of pixels, and a chart has far fewer than 2^53 series"
+)]
 fn png_chart(
     chart: EmbedChart,
     width: u32,
@@ -665,23 +660,19 @@ fn png_chart(
         ))
     })?;
     if let Some(obj) = chart_value.as_object_mut() {
-        obj.remove("dataZoom");
-        obj.insert("toolbox".to_string(), serde_json::json!({ "show": false }));
+        let _: Option<serde_json::Value> = obj.remove("dataZoom");
+        set_key(obj, "toolbox", serde_json::json!({ "show": false }));
         let series_count = obj
             .get("series")
             .and_then(|s| s.as_array())
-            .map(|s| s.len())
-            .unwrap_or(0);
+            .map_or(0, Vec::len);
         if transparent {
-            obj.insert(
-                "backgroundColor".to_string(),
-                serde_json::json!("transparent"),
-            );
+            set_key(obj, "backgroundColor", serde_json::json!("transparent"));
         } else if !is_dark {
-            obj.insert("backgroundColor".to_string(), serde_json::json!("#ffffff"));
+            set_key(obj, "backgroundColor", serde_json::json!("#ffffff"));
         }
         // Scale text relative to image dimensions (baseline: 1200x800)
-        let scale = (width as f64 / 1200.0).min(height as f64 / 800.0);
+        let scale = (f64::from(width) / 1200.0).min(f64::from(height) / 800.0);
         if let Some(t) = obj
             .get_mut("title")
             .and_then(|t| t.as_array_mut())
@@ -690,20 +681,23 @@ fn png_chart(
         {
             // Prepend hardware identifier to existing subtext
             if let Some(existing) = t.get("subtext").and_then(|s| s.as_str()) {
-                t.insert(
-                    "subtext".to_string(),
+                set_key(
+                    t,
+                    "subtext",
                     serde_json::json!(format!("{hardware_line}\n{existing}")),
                 );
             }
-            t.insert(
-                "subtextStyle".to_string(),
+            set_key(
+                t,
+                "subtextStyle",
                 serde_json::json!({
                     "fontSize": (10.0 * scale).round() as u32,
                     "lineHeight": (14.0 * scale).round() as u32,
                 }),
             );
-            t.insert(
-                "textStyle".to_string(),
+            set_key(
+                t,
+                "textStyle",
                 serde_json::json!({ "fontSize": (16.0 * scale).round() as u32 }),
             );
         }
@@ -716,34 +710,35 @@ fn png_chart(
             .and_then(|grids| grids.first_mut())
             .and_then(|g| g.as_object_mut())
         {
-            g.insert("left".to_string(), serde_json::json!("12%"));
-            g.insert("top".to_string(), serde_json::json!("20%"));
-            g.insert("bottom".to_string(), serde_json::json!("10%"));
+            set_key(g, "left", serde_json::json!("12%"));
+            set_key(g, "top", serde_json::json!("20%"));
+            set_key(g, "bottom", serde_json::json!("10%"));
             if !legend {
-                g.insert("right".to_string(), serde_json::json!("10%"));
+                set_key(g, "right", serde_json::json!("10%"));
             } else if series_count > 20 {
-                g.insert("right".to_string(), serde_json::json!("25%"));
+                set_key(g, "right", serde_json::json!("25%"));
             }
         }
         if !legend {
-            obj.remove("legend");
+            let _: Option<serde_json::Value> = obj.remove("legend");
         } else if let Some(leg) = obj.get_mut("legend").and_then(first_legend) {
             {
-                let available_height = height as f64 * 0.75;
+                let available_height = f64::from(height) * 0.75;
                 let entry_height = available_height / series_count.max(1) as f64;
                 // In a small image the cap falls below the floor, and `clamp` panics on that.
                 let font_size = (entry_height * 0.55).min(10.0 * scale).max(6.0).round() as u32;
                 let item_gap = (entry_height * 0.2).clamp(1.0, 10.0).round() as u32;
                 let item_height = font_size.max(4);
-                let item_width = (item_height as f64 * 1.5).round() as u32;
+                let item_width = (f64::from(item_height) * 1.5).round() as u32;
 
-                leg.insert(
-                    "textStyle".to_string(),
+                set_key(
+                    leg,
+                    "textStyle",
                     serde_json::json!({ "fontSize": font_size }),
                 );
-                leg.insert("itemGap".to_string(), serde_json::json!(item_gap));
-                leg.insert("itemWidth".to_string(), serde_json::json!(item_width));
-                leg.insert("itemHeight".to_string(), serde_json::json!(item_height));
+                set_key(leg, "itemGap", serde_json::json!(item_gap));
+                set_key(leg, "itemWidth", serde_json::json!(item_width));
+                set_key(leg, "itemHeight", serde_json::json!(item_height));
             }
         }
     }
@@ -761,8 +756,21 @@ fn first_legend(
 ) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
     match legend {
         serde_json::Value::Array(legends) => legends.first_mut()?.as_object_mut(),
-        legend => legend.as_object_mut(),
+        serde_json::Value::Object(legend) => Some(legend),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => None,
     }
+}
+
+/// Sets `key` of a chart option object, in place of what charming wrote there.
+fn set_key(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: serde_json::Value,
+) {
+    let _: Option<serde_json::Value> = object.insert(key.to_owned(), value);
 }
 
 /// The renderer writes the chart with `Chart::to_string`, and the titles hold text from the result
@@ -840,7 +848,7 @@ pub async fn embed_chart(
 /// A page with one interactive chart, for an iframe, or with `action=download` a page that saves
 /// the chart as a PNG file in the browser.
 struct EmbedPage<'a> {
-    /// The ECharts option as a JavaScript expression.
+    /// The `ECharts` option as a JavaScript expression.
     option: &'a str,
     /// The page puts it above the chart's subtext.
     hardware_line: &'a str,
@@ -853,56 +861,43 @@ struct EmbedPage<'a> {
 impl EmbedPage<'_> {
     fn html(&self) -> String {
         let option = script_safe(self.option);
-        let hardware_line = script_string(self.hardware_line);
         let title = self.title;
         let bg_color = if self.dark { "#070C18" } else { "#ffffff" };
         // The chart option sets no text colors. Without the theme, ECharts draws the text of a dark
         // page in its dark grey defaults for a white page. The dashboard and the PNG use this theme.
         let echarts_theme = if self.dark { "'dark'" } else { "null" };
+        let adapt_layout_js = adapt_layout_js(self.hardware_line);
 
-        let adapt_layout_js = format!(
-            r#"
-  var hardwareLine = {hardware_line};
-  function adaptLayout() {{
-    var w = window.innerWidth;
-    var h = window.innerHeight;
-    var scale = Math.min(w / 1000, h / 600);
-
-    if (option.title && option.title.length) {{
-      var t = option.title[0];
-      t.textStyle = Object.assign(t.textStyle || {{}}, {{ fontSize: Math.round(18 * scale) }});
-      if (t.subtext && t.subtext.indexOf(hardwareLine) === -1) {{
-        t.subtext = hardwareLine + '\n' + t.subtext;
-      }}
-      if (t.subtext) {{
-        t.subtextStyle = Object.assign(t.subtextStyle || {{}}, {{
-          fontSize: Math.round(11 * scale),
-          lineHeight: Math.round(15 * scale)
-        }});
-      }}
-    }}
-    if (option.grid && option.grid.length) {{
-      option.grid[0].top = '18%';
-      option.grid[0].left = '8%';
-      option.grid[0].bottom = '14%';
-    }}
-    if (option.dataZoom && option.dataZoom.length) {{
-      option.dataZoom[0].bottom = '3%';
-    }}
-    var legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
-    if (legend) {{
-      legend.textStyle = Object.assign(legend.textStyle || {{}}, {{
-        fontSize: Math.round(10 * scale)
-      }});
-    }}
-
-    chart.setOption(option);
-    chart.resize();
-  }}"#
-        );
-
-        match &self.download_name {
-            Some(download_name) => {
+        self.download_name.as_deref().map_or_else(
+            || {
+                format!(
+                    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<script src="{ECHARTS_SCRIPT_PATH}"></script>
+<style>
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  body {{ background: {bg_color}; overflow: hidden; }}
+  #chart {{ width: 100%; height: 100vh; }}
+</style>
+</head>
+<body>
+<div id="chart"></div>
+<script>
+  var chart = echarts.init(document.getElementById('chart'), {echarts_theme});
+  var option = {option};
+  {adapt_layout_js}
+  adaptLayout();
+  window.addEventListener('resize', function() {{ adaptLayout(); }});
+</script>
+</body>
+</html>"#
+                )
+            },
+            |download_name| {
                 let download_name = script_string(download_name);
                 format!(
                     r#"<!DOCTYPE html>
@@ -940,35 +935,55 @@ impl EmbedPage<'_> {
 </body>
 </html>"#
                 )
-            }
-            None => format!(
-                r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
-<script src="{ECHARTS_SCRIPT_PATH}"></script>
-<style>
-  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-  body {{ background: {bg_color}; overflow: hidden; }}
-  #chart {{ width: 100%; height: 100vh; }}
-</style>
-</head>
-<body>
-<div id="chart"></div>
-<script>
-  var chart = echarts.init(document.getElementById('chart'), {echarts_theme});
-  var option = {option};
-  {adapt_layout_js}
-  adaptLayout();
-  window.addEventListener('resize', function() {{ adaptLayout(); }});
-</script>
-</body>
-</html>"#
-            ),
-        }
+            },
+        )
     }
+}
+
+/// The script of an embed page that scales the title, the grid and the legend to the window, and
+/// puts `hardware_line` above the subtext.
+fn adapt_layout_js(hardware_line: &str) -> String {
+    let hardware_line = script_string(hardware_line);
+    format!(
+        r"
+  var hardwareLine = {hardware_line};
+  function adaptLayout() {{
+    var w = window.innerWidth;
+    var h = window.innerHeight;
+    var scale = Math.min(w / 1000, h / 600);
+
+    if (option.title && option.title.length) {{
+      var t = option.title[0];
+      t.textStyle = Object.assign(t.textStyle || {{}}, {{ fontSize: Math.round(18 * scale) }});
+      if (t.subtext && t.subtext.indexOf(hardwareLine) === -1) {{
+        t.subtext = hardwareLine + '\n' + t.subtext;
+      }}
+      if (t.subtext) {{
+        t.subtextStyle = Object.assign(t.subtextStyle || {{}}, {{
+          fontSize: Math.round(11 * scale),
+          lineHeight: Math.round(15 * scale)
+        }});
+      }}
+    }}
+    if (option.grid && option.grid.length) {{
+      option.grid[0].top = '18%';
+      option.grid[0].left = '8%';
+      option.grid[0].bottom = '14%';
+    }}
+    if (option.dataZoom && option.dataZoom.length) {{
+      option.dataZoom[0].bottom = '3%';
+    }}
+    var legend = Array.isArray(option.legend) ? option.legend[0] : option.legend;
+    if (legend) {{
+      legend.textStyle = Object.assign(legend.textStyle || {{}}, {{
+        fontSize: Math.round(10 * scale)
+      }});
+    }}
+
+    chart.setOption(option);
+    chart.resize();
+  }}"
+    )
 }
 
 /// `text` as a JavaScript string literal that can stand in a `<script>` element.
@@ -993,6 +1008,10 @@ fn get_client_addr(req: &HttpRequest) -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::cache::read_report;
@@ -1942,14 +1961,14 @@ mod tests {
             assert_eq!(test::read_body(response).await, CACHED_PNG, "{query}");
 
             // The cache keeps the PNG of a run that is gone, and the lookup answers first.
-            let response = test::call_service(
+            let gone_run_response = test::call_service(
                 &app,
                 test::TestRequest::get()
                     .uri(&png_uri(&Uuid::nil().to_string(), query))
                     .to_request(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{query}");
+            assert_eq!(gone_run_response.status(), StatusCode::NOT_FOUND, "{query}");
         }
     }
 

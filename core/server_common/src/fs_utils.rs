@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! File system work for shard threads: segment preallocation, directory
+//! walks and removal, truncation, and blocking calls moved off the shard.
+
 use compio::fs;
 use futures::channel::oneshot;
 use futures::lock::Mutex;
@@ -43,15 +46,20 @@ static PREALLOCATION_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
 #[cfg(target_os = "linux")]
 const FILE_BLOCK_BYTES: u64 = 512;
 
+/// One entry that [`walk_dir`] found.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
+    /// The full path of the entry.
     pub path: PathBuf,
+    /// Whether the entry is a directory. A symlink counts as a file.
     pub is_dir: bool,
+    /// The file name of a file, or the full path of a directory. `None` if it
+    /// is not valid UTF-8.
     pub name: Option<String>,
 }
 
 impl DirEntry {
-    fn file(path: PathBuf, name: Option<String>) -> Self {
+    const fn file(path: PathBuf, name: Option<String>) -> Self {
         Self {
             path,
             is_dir: false,
@@ -59,7 +67,7 @@ impl DirEntry {
         }
     }
 
-    fn dir(path: PathBuf, name: Option<String>) -> Self {
+    const fn dir(path: PathBuf, name: Option<String>) -> Self {
         Self {
             path,
             is_dir: true,
@@ -155,7 +163,7 @@ fn reserve(file: &std::fs::File, len: i64, usage: &DiskUsage) -> io::Result<u64>
     Ok(reserved_bytes(len.unsigned_abs(), after))
 }
 
-/// The blocks decide, not `fallocate`: OpenZFS reports success without
+/// The blocks decide, not `fallocate`: `OpenZFS` reports success without
 /// allocating anything. Unknown blocks count as no reservation, so the writes
 /// are charged and the estimate errs towards a fuller disk.
 #[cfg(target_os = "linux")]
@@ -171,6 +179,10 @@ fn reserved_bytes(requested_bytes: u64, allocated_bytes: Option<u64>) -> u64 {
 /// No platform but Linux supports it here, so this charges nothing and returns
 /// 0, and callers charge every write.
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unused_async,
+    reason = "callers await the Linux version, which reserves the space with file I/O"
+)]
 pub async fn preallocate_file(_file: &fs::File, file_path: &Path, _len: u64) -> u64 {
     PREALLOCATION_UNAVAILABLE.call_once(|| {
         warn!(
@@ -183,8 +195,10 @@ pub async fn preallocate_file(_file: &fs::File, file_path: &Path, _len: u64) -> 
 }
 
 /// Whether reserving `len` bytes with [`preallocate_file`] allocates them on
-/// the volume holding `directory`. Some filesystems refuse `fallocate`, and
-/// OpenZFS reports success without allocating anything while still counting a
+/// the volume holding `directory`.
+///
+/// Some filesystems refuse `fallocate`, and
+/// `OpenZFS` reports success without allocating anything while still counting a
 /// block per file for its dnode, so only blocks that cover `len` count. It
 /// probes with a file of its own in `directory` and removes it.
 ///
@@ -223,14 +237,19 @@ pub fn supports_preallocation(directory: &Path, len: u64) -> io::Result<bool> {
 /// # Errors
 /// Never fails. It returns a `Result` to match the Linux probe.
 #[cfg(not(target_os = "linux"))]
-pub fn supports_preallocation(_directory: &Path, _len: u64) -> io::Result<bool> {
+pub const fn supports_preallocation(_directory: &Path, _len: u64) -> io::Result<bool> {
     Ok(false)
 }
 
 /// Asynchronously walks a directory tree iteratively (without recursion).
+///
 /// Returns all entries with directories listed after their contents to enable
 /// safe deletion (contents before containers).
 /// Symlinks are treated as files and not followed.
+///
+/// # Errors
+/// Returns an error if `root` is not a directory, if a directory or an entry
+/// cannot be read, or if the worker thread cannot start.
 pub async fn walk_dir(root: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
     let root = root.as_ref().to_path_buf();
     run_blocking("iggy-directory-walk", move || walk_dir_blocking(&root)).await
@@ -252,15 +271,15 @@ fn walk_dir_blocking(root: &Path) -> io::Result<Vec<DirEntry>> {
     while let Some(current_dir) = stack.pop() {
         directories.push(DirEntry::dir(
             current_dir.clone(),
-            current_dir.to_str().map(|s| s.to_string()),
+            current_dir.to_str().map(std::string::ToString::to_string),
         ));
 
         for entry in std::fs::read_dir(&current_dir)? {
             let entry = entry?;
             let entry_path = entry.path();
-            let metadata = entry.file_type()?;
+            let file_type = entry.file_type()?;
 
-            if metadata.is_dir() {
+            if file_type.is_dir() {
                 stack.push(entry_path);
             } else {
                 files.push(DirEntry::file(
@@ -278,18 +297,23 @@ fn walk_dir_blocking(root: &Path) -> io::Result<Vec<DirEntry>> {
 
 /// Removes a directory and all its contents.
 /// This is the equivalent of `tokio::fs::remove_dir_all` for compio.
-/// Uses walk_dir to traverse the directory tree without recursion.
+/// Uses `walk_dir` to traverse the directory tree without recursion.
+///
+/// # Errors
+/// Returns the first error of [`walk_dir`] or of a removal. The entries
+/// removed before it stay removed.
 pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     for entry in walk_dir(path).await? {
-        match entry.is_dir {
-            true => fs::remove_dir(&entry.path).await?,
-            false => fs::remove_file(&entry.path).await?,
+        if entry.is_dir {
+            fs::remove_dir(&entry.path).await?;
+        } else {
+            fs::remove_file(&entry.path).await?;
         }
     }
     Ok(())
 }
 
-/// Truncate the open inode without requiring IORING_OP_FTRUNCATE support.
+/// Truncate the open inode without requiring `IORING_OP_FTRUNCATE` support.
 ///
 /// # Errors
 /// Returns descriptor duplication or filesystem errors.
@@ -303,7 +327,7 @@ pub async fn truncate_file(file: &fs::File, length: u64) -> io::Result<()> {
     .await
 }
 
-/// Run filesystem work unsupported by io_uring with one concurrent operation per shard.
+/// Run filesystem work unsupported by `io_uring` with one concurrent operation per shard.
 /// The operation owns its state and continues to completion if the caller is dropped.
 ///
 /// # Errors
@@ -320,18 +344,29 @@ pub async fn run_blocking<T: Send + 'static>(
     }
     let permit = WORKER.with(Arc::clone).lock_owned().await;
     let (sender, receiver) = oneshot::channel();
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || {
-            let _permit = permit;
-            let _ = sender.send(operation());
-        })?;
+    // Detached: the operation finishes even if the caller is dropped.
+    drop(
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _permit = permit;
+                // A dropped caller no longer waits for the result.
+                let _: Option<()> = sender.send(operation()).ok();
+            })?,
+    );
     receiver
         .await
         .map_err(|_| io::Error::other(format!("{name} stopped")))?
 }
 
 #[cfg(test)]
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        unused_results,
+        reason = "test code stops at the first broken assumption"
+    )
+)]
 mod tests {
     use super::*;
     use crate::executor::create_shard_executor;
@@ -421,7 +456,7 @@ mod tests {
         );
 
         // Not `fs::write`: it truncates, and truncating frees the reservation.
-        file.write_all_at(&[7u8; BODY_BYTES], 0).unwrap();
+        file.write_all_at(&vec![7u8; BODY_BYTES], 0).unwrap();
         assert_eq!(
             allocated(),
             fresh,

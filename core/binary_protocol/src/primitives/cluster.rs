@@ -68,7 +68,9 @@ impl PartitionStoreBlocker {
 wire_code_enum! {
     /// The membership a node is meant to have.
     WireMemberIntent {
+        /// Code 1: a voting member of the metadata group.
         Voter = 1,
+        /// Code 2: a member that receives the metadata log but does not vote.
         Learner = 2,
     }
 }
@@ -76,8 +78,11 @@ wire_code_enum! {
 wire_code_enum! {
     /// The membership the metadata group committed for a node.
     WireCommittedRole {
+        /// Code 0: not a committed member.
         None = 0,
+        /// Code 1: committed as a voter.
         Voter = 1,
+        /// Code 2: committed as a learner.
         Learner = 2,
     }
 }
@@ -85,8 +90,11 @@ wire_code_enum! {
 wire_code_enum! {
     /// Whether the observer heard from a node in its current view.
     WireReachability {
+        /// Code 0: no fresh evidence of the node in the observed metadata view.
         Unknown = 0,
+        /// Code 1: fresh evidence of the node in the observed metadata view.
         Reachable = 1,
+        /// Code 2: the observer cannot reach the node.
         Unreachable = 2,
     }
 }
@@ -94,9 +102,13 @@ wire_code_enum! {
 wire_code_enum! {
     /// The metadata role of the node that made an observation.
     WireObserverRole {
+        /// Code 0: the observer reports no metadata role.
         Unknown = 0,
+        /// Code 1: the metadata primary, the only observer with fresh peer evidence.
         Primary = 1,
+        /// Code 2: a metadata backup. It reports every node but itself as unknown.
         Backup = 2,
+        /// Code 3: a learner. It reports every node but itself as unknown.
         Learner = 3,
     }
 }
@@ -104,6 +116,7 @@ wire_code_enum! {
 wire_code_enum! {
     /// What a cluster operation does.
     WireClusterOperationKind {
+        /// Code 1: admission of a new node, started by a `ManageCluster` `AdmitNode` action.
         Admission = 1,
         PartitionMove = 8,
         Evacuation = 9,
@@ -120,7 +133,9 @@ wire_code_enum! {
     WireClusterOperationState {
         /// Admitted, waiting for the joining node to bind its disk.
         Pending = 1,
+        /// The joining node bound its disk, which ends the admission.
         Bound = 2,
+        /// A `CancelAdmission` action ended the operation before the node bound its disk.
         Cancelled = 3,
         /// The grant expired before the joining node bound its disk.
         Expired = 4,
@@ -135,6 +150,7 @@ wire_code_enum! {
 wire_code_enum! {
     /// The first thing an operation waits for.
     WireClusterBlocker {
+        /// Nothing blocks the operation.
         None = 0,
         /// The joining node has not presented its grant yet.
         AwaitingJoiner = 1,
@@ -173,7 +189,9 @@ wire_code_enum! {
 wire_code_enum! {
     /// The action of a `ManageCluster` request.
     WireClusterActionKind {
+        /// Code 1: admit a new node into a slot, with the verifier of its join grant.
         AdmitNode = 1,
+        /// Code 2: cancel a pending admission, named by its operation id.
         CancelAdmission = 2,
         MovePartition = 3,
         EvacuateNode = 8,
@@ -257,13 +275,19 @@ pub mod choices {
 /// `[name:WireName][ip:WireName][tcp:2][quic:2][http:2][websocket:2][replica:2]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireNodeEndpoint {
+    /// Node name, 1 to 255 bytes.
     pub name: WireName,
     /// The replica plane address, a literal IP.
     pub ip: WireName,
+    /// TCP port for clients.
     pub tcp: u16,
+    /// QUIC port for clients.
     pub quic: u16,
+    /// HTTP port for clients.
     pub http: u16,
+    /// WebSocket port for clients.
     pub websocket: u16,
+    /// Replica plane port. An admission refuses 0.
     pub replica: u16,
 }
 
@@ -311,14 +335,19 @@ impl WireDecode for WireNodeEndpoint {
 /// `[metadata_view:4][configuration_epoch:8][observer:1][observer_role:1][served_at_us:8]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireClusterObservation {
+    /// Metadata view in which the observer made the observations.
     pub metadata_view: u32,
+    /// Configuration epoch of the metadata group as the observer knows it.
     pub configuration_epoch: u64,
+    /// Node id of the observer, below [`CLUSTER_NODE_SLOTS`]. Decode refuses a larger id.
     pub observer: u8,
+    /// Metadata role of the observer. Only the primary holds fresh peer evidence.
     pub observer_role: WireObserverRole,
     /// Realtime of the observer, for display only.
     pub served_at_us: u64,
 }
 
+/// Wire size in bytes of a [`WireClusterObservation`].
 pub const CLUSTER_OBSERVATION_SIZE: usize = 4 + 8 + 1 + 1 + 8;
 
 impl WireEncode for WireClusterObservation {

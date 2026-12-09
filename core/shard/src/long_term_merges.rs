@@ -176,7 +176,7 @@ fn micros(duration: Duration) -> u64 {
 /// other partitions, the highest first. A log near its limit stops taking
 /// segments soon, so its merge goes before any that only saves more
 /// segments.
-fn merge_rank(
+const fn merge_rank(
     pressed: bool,
     reclaim: usize,
     start_offset: u64,

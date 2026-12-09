@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `LoginWithPersonalAccessToken` request. Wire format: `[token_len:u8][token:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginWithPersonalAccessTokenRequest {
+    /// The token, 1 to 255 bytes.
     pub token: WireName,
 }
 

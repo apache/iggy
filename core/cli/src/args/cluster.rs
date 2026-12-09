@@ -24,7 +24,11 @@ use iggy_common::{
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ClusterAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum ClusterAction {
     /// Get cluster metadata
     #[clap(visible_alias = "m")]
     Metadata(ClusterMetadataArgs),
@@ -130,13 +134,13 @@ pub(crate) enum ClusterAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMetadataArgs {
+pub struct ClusterMetadataArgs {
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMembersArgs {
+pub struct ClusterMembersArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
@@ -145,7 +149,7 @@ pub(crate) struct ClusterMembersArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterOperationArgs {
+pub struct ClusterOperationArgs {
     /// The operation with this id
     #[clap(long, conflicts_with = "request_id")]
     pub(crate) operation_id: Option<u64>,
@@ -168,7 +172,7 @@ impl ClusterOperationArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterAdmitArgs {
+pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
     /// Replica plane address of the joining node, a literal IP
@@ -218,81 +222,81 @@ fn admission_ttl(value: &str) -> Result<IggyDuration, String> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMoveArgs {
+pub struct ClusterMoveArgs {
     /// Stream id of the partition
-    pub(crate) stream_id: u32,
+    pub stream_id: u32,
     /// Topic id of the partition
-    pub(crate) topic_id: u32,
+    pub topic_id: u32,
     /// Partition id
-    pub(crate) partition_id: u32,
+    pub partition_id: u32,
     /// Nodes that store the partition once the move completes, in member order
     #[clap(value_delimiter = ',', required = true, value_parser = node_id)]
-    pub(crate) target_nodes: Vec<ClusterNodeId>,
+    pub target_nodes: Vec<ClusterNodeId>,
     /// Target node that leads the target configuration first
     #[clap(long, value_parser = node_id)]
-    pub(crate) primary: ClusterNodeId,
+    pub primary: ClusterNodeId,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterNodeArgs {
+pub struct ClusterNodeArgs {
     /// Node id
     #[clap(value_parser = node_id)]
-    pub(crate) node_id: ClusterNodeId,
+    pub node_id: ClusterNodeId,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterRedistributeArgs {
+pub struct ClusterRedistributeArgs {
     /// New nodes, each once
     #[clap(required = true, value_parser = node_id)]
-    pub(crate) node_ids: Vec<ClusterNodeId>,
+    pub node_ids: Vec<ClusterNodeId>,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterReplaceArgs {
+pub struct ClusterReplaceArgs {
     /// Node whose copies move
     #[clap(value_parser = node_id)]
-    pub(crate) node_id: ClusterNodeId,
+    pub node_id: ClusterNodeId,
     /// Spare node that takes them
     #[clap(value_parser = node_id)]
-    pub(crate) spare_node_id: ClusterNodeId,
+    pub spare_node_id: ClusterNodeId,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterPromoteVotersArgs {
+pub struct ClusterPromoteVotersArgs {
     /// Bound learners that become voters, each once
     #[clap(value_delimiter = ',', required = true, value_parser = node_id)]
-    pub(crate) nodes: Vec<ClusterNodeId>,
+    pub nodes: Vec<ClusterNodeId>,
     /// Voter that leads the new configuration first
     #[clap(long, value_parser = node_id)]
-    pub(crate) primary: ClusterNodeId,
+    pub primary: ClusterNodeId,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterRemoveVoterArgs {
+pub struct ClusterRemoveVoterArgs {
     /// Voter that leaves the metadata group
     #[clap(value_parser = node_id)]
-    pub(crate) node: ClusterNodeId,
+    pub node: ClusterNodeId,
     /// Voter that stays and leads the new configuration first
     #[clap(long, value_parser = node_id)]
-    pub(crate) primary: ClusterNodeId,
+    pub primary: ClusterNodeId,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<ClusterRequestId>,
+    pub request_id: Option<ClusterRequestId>,
 }
 
 fn node_id(value: &str) -> Result<ClusterNodeId, String> {
@@ -301,7 +305,7 @@ fn node_id(value: &str) -> Result<ClusterNodeId, String> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterCancelArgs {
+pub struct ClusterCancelArgs {
     /// Id of the pending admission or of the placement operation
     pub(crate) operation_id: u64,
     /// Request id of an earlier attempt to repeat, 32 hex characters

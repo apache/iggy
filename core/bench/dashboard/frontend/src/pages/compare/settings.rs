@@ -32,7 +32,7 @@ use crate::pages::run::history::NO_VALUE;
 const VERSION_LABEL: &str = "Version";
 const COMMIT_LABEL: &str = "Commit";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingRow {
     pub label: String,
     /// One per run, the baseline first.

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use darling::{FromDeriveInput, FromField, FromVariant};
+use darling::{FromDeriveInput, FromField, FromVariant, util::Flag};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{DeriveInput, Generics, Ident, Type};
@@ -43,15 +43,12 @@ pub struct ConfigEnvOpts {
     data: darling::ast::Data<VariantOpts, FieldOpts>,
 
     /// Environment variable prefix (e.g., "IGGY_"). Only needed on root config.
-    #[darling(default)]
     prefix: Option<String>,
 
     /// Metadata name for figment Provider (e.g., "iggy-server-config"). Only needed on root config.
-    #[darling(default)]
     name: Option<String>,
 
     /// Tag field name for internally-tagged serde enums (mirrors `#[serde(tag = "...")]`).
-    #[darling(default)]
     tag: Option<String>,
 }
 
@@ -59,13 +56,10 @@ pub struct ConfigEnvOpts {
 #[derive(Debug, FromVariant)]
 #[darling(attributes(config_env))]
 struct VariantOpts {
-    #[allow(dead_code)]
-    ident: Ident,
     fields: darling::ast::Fields<FieldOpts>,
 
     /// Skip this variant entirely
-    #[darling(default)]
-    skip: bool,
+    skip: Flag,
 }
 
 /// Field-level attributes for `#[config_env(...)]`
@@ -76,31 +70,26 @@ struct FieldOpts {
     ty: Type,
 
     /// Explicit env var segment name (overrides field name conversion)
-    #[darling(default)]
     name: Option<String>,
 
     /// Skip this field entirely
-    #[darling(default)]
-    skip: bool,
+    skip: Flag,
 
     /// Mark as secret (for builder documentation)
-    #[darling(default)]
-    secret: bool,
+    secret: Flag,
 
     /// Treat this field as a leaf value (not a nested config struct)
-    #[darling(default)]
-    leaf: bool,
+    leaf: Flag,
 
     /// Cap the array-index expansion of a `Vec` field below
     /// [`MAX_ARRAY_ELEMENTS`]. Ignored on non-Vec fields.
-    #[darling(default)]
     max_elements: Option<usize>,
 }
 
 /// Represents a single environment variable mapping (leaf field)
 struct EnvMapping {
     const_name: Ident,
-    /// Relative env name suffix (e.g., "ENABLED" not "IGGY_HTTP_ENABLED")
+    /// Relative env name suffix (e.g., "ENABLED" not `IGGY_HTTP_ENABLED`)
     env_suffix: String,
     /// Relative config path (e.g., "enabled" not "http.enabled")
     config_path: String,
@@ -114,7 +103,7 @@ struct NestedFieldInfo {
     element_type: Type,
     /// Whether this is a Vec field requiring array index expansion
     is_vec: bool,
-    /// The field name in UPPER_CASE for env var construction
+    /// The field name in `UPPER_CASE` for env var construction
     field_env_segment: String,
     /// The field name for config path construction
     field_name: String,
@@ -136,43 +125,43 @@ fn generate_from_opts(opts: ConfigEnvOpts) -> TokenStream2 {
     match opts.data {
         darling::ast::Data::Struct(fields) => generate_struct_impl(
             type_name,
-            impl_generics,
-            ty_generics,
+            &impl_generics,
+            &ty_generics,
             where_clause,
-            opts.prefix,
+            opts.prefix.as_deref(),
             opts.name,
-            fields.fields,
+            &fields.fields,
         ),
         darling::ast::Data::Enum(variants) => generate_enum_impl(
             type_name,
-            impl_generics,
-            ty_generics,
+            &impl_generics,
+            &ty_generics,
             where_clause,
             opts.tag,
-            variants,
+            &variants,
         ),
     }
 }
 
 /// Generate implementation for enum types.
-/// Combines mappings from all variant inner types that implement ConfigEnvMappings.
+/// Combines mappings from all variant inner types that implement `ConfigEnvMappings`.
 fn generate_enum_impl(
     enum_name: &Ident,
-    impl_generics: syn::ImplGenerics,
-    ty_generics: syn::TypeGenerics,
+    impl_generics: &syn::ImplGenerics,
+    ty_generics: &syn::TypeGenerics,
     where_clause: Option<&syn::WhereClause>,
     tag: Option<String>,
-    variants: Vec<VariantOpts>,
+    variants: &[VariantOpts],
 ) -> TokenStream2 {
     // Collect inner types from newtype variants (single unnamed field)
     let variant_types: Vec<&Type> = variants
         .iter()
-        .filter(|v| !v.skip)
+        .filter(|v| !v.skip.is_present())
         .filter_map(|v| {
             // Only handle newtype variants: Variant(InnerType)
             if v.fields.style == darling::ast::Style::Tuple && v.fields.fields.len() == 1 {
                 let field = &v.fields.fields[0];
-                if !field.skip {
+                if !field.skip.is_present() {
                     return Some(&field.ty);
                 }
             }
@@ -235,14 +224,14 @@ fn generate_enum_impl(
 /// Generate implementation for struct types.
 fn generate_struct_impl(
     struct_name: &Ident,
-    impl_generics: syn::ImplGenerics,
-    ty_generics: syn::TypeGenerics,
+    impl_generics: &syn::ImplGenerics,
+    ty_generics: &syn::TypeGenerics,
     where_clause: Option<&syn::WhereClause>,
-    prefix: Option<String>,
+    prefix: Option<&str>,
     name: Option<String>,
-    fields: Vec<FieldOpts>,
+    fields: &[FieldOpts],
 ) -> TokenStream2 {
-    let prefix_str = prefix.as_deref().unwrap_or("");
+    let prefix_str = prefix.unwrap_or("");
     // Metadata name: use provided or derive from type name (e.g., "ServerConfig" -> "server-config")
     let metadata_name = name.unwrap_or_else(|| {
         let type_name = struct_name.to_string();
@@ -256,7 +245,7 @@ fn generate_struct_impl(
         result
     });
 
-    let (mappings, nested_fields) = collect_mappings(&fields);
+    let (mappings, nested_fields) = collect_mappings(fields);
 
     let const_definitions = generate_const_definitions(&mappings, prefix_str);
     let builder_methods = generate_builder_methods(&mappings, prefix_str);
@@ -275,43 +264,9 @@ fn generate_struct_impl(
             }
         }
     });
-    let nested_template_extends = nested_fields.iter().map(|info| {
-        let ty = &info.element_type;
-        let env_segment = if info.is_vec {
-            format!("{}{}_<N>", prefix_str, info.field_env_segment)
-        } else {
-            format!("{}{}", prefix_str, info.field_env_segment)
-        };
-        let config_segment = if info.is_vec {
-            format!("{}.<N>", info.field_name)
-        } else {
-            info.field_name.clone()
-        };
-        let limits = if info.is_vec {
-            let max_elements = info.max_elements;
-            quote! {
-                Box::leak(std::iter::once(#max_elements)
-                    .chain(template.max_elements.iter().copied())
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice())
-            }
-        } else {
-            quote! { template.max_elements }
-        };
-        quote! {
-            for template in <#ty as configs::ConfigEnvMappings>::env_templates() {
-                let env_name = Box::leak(format!("{}_{}", #env_segment, template.env_name).into_boxed_str());
-                let config_path = Box::leak(format!("{}.{}", #config_segment, template.config_path).into_boxed_str());
-                let max_elements = #limits;
-                all_templates.push(configs::EnvVarTemplate {
-                    env_name,
-                    config_path,
-                    is_secret: template.is_secret,
-                    max_elements,
-                });
-            }
-        }
-    });
+    let nested_template_extends = nested_fields
+        .iter()
+        .map(|info| nested_template_extend(info, prefix_str));
 
     quote! {
         impl #impl_generics #struct_name #ty_generics #where_clause {
@@ -381,6 +336,45 @@ fn generate_struct_impl(
     }
 }
 
+/// Generate the code that adds the templates of one nested field to `all_templates`.
+fn nested_template_extend(info: &NestedFieldInfo, prefix_str: &str) -> TokenStream2 {
+    let ty = &info.element_type;
+    let env_segment = if info.is_vec {
+        format!("{}{}_<N>", prefix_str, info.field_env_segment)
+    } else {
+        format!("{}{}", prefix_str, info.field_env_segment)
+    };
+    let config_segment = if info.is_vec {
+        format!("{}.<N>", info.field_name)
+    } else {
+        info.field_name.clone()
+    };
+    let limits = if info.is_vec {
+        let max_elements = info.max_elements;
+        quote! {
+            Box::leak(std::iter::once(#max_elements)
+                .chain(template.max_elements.iter().copied())
+                .collect::<Vec<_>>()
+                .into_boxed_slice())
+        }
+    } else {
+        quote! { template.max_elements }
+    };
+    quote! {
+        for template in <#ty as configs::ConfigEnvMappings>::env_templates() {
+            let env_name = Box::leak(format!("{}_{}", #env_segment, template.env_name).into_boxed_str());
+            let config_path = Box::leak(format!("{}.{}", #config_segment, template.config_path).into_boxed_str());
+            let max_elements = #limits;
+            all_templates.push(configs::EnvVarTemplate {
+                env_name,
+                config_path,
+                is_secret: template.is_secret,
+                max_elements,
+            });
+        }
+    }
+}
+
 /// Check if a type is a Rust primitive that doesn't need nested expansion.
 fn is_primitive_type(ty: &Type) -> bool {
     let Type::Path(type_path) = ty else {
@@ -428,7 +422,7 @@ fn is_primitive_type(ty: &Type) -> bool {
 }
 
 /// Extract type info, unwrapping Vec/Arc/Box/Option.
-/// Returns (inner_type, is_vec).
+/// Returns `(inner_type, is_vec)`.
 fn extract_type_info(ty: &Type) -> (Type, bool) {
     let Type::Path(type_path) = ty else {
         return (ty.clone(), false);
@@ -464,13 +458,12 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
     let mut nested_fields = Vec::new();
 
     for field in fields {
-        if field.skip {
+        if field.skip.is_present() {
             continue;
         }
 
-        let field_ident = match &field.ident {
-            Some(ident) => ident,
-            None => continue,
+        let Some(field_ident) = &field.ident else {
+            continue;
         };
 
         let field_name = field_ident.to_string();
@@ -482,7 +475,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
         // A field is a leaf if:
         // 1. It's explicitly marked with #[config_env(leaf)]
         // 2. It's a Rust primitive type (bool, u32, String, etc.)
-        let is_leaf = field.leaf || is_primitive_type(&inner_type);
+        let is_leaf = field.leaf.is_present() || is_primitive_type(&inner_type);
 
         if is_leaf {
             // Leaf field: generate a direct mapping with relative paths
@@ -498,7 +491,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
                 const_name,
                 env_suffix,
                 config_path: field_name,
-                is_secret: field.secret,
+                is_secret: field.secret.is_present(),
                 builder_method_name,
             });
         } else {
@@ -522,7 +515,12 @@ fn generate_const_definitions(mappings: &[EnvMapping], prefix: &str) -> Vec<Toke
         .map(|m| {
             let const_name = &m.const_name;
             let env_var_name = format!("{}{}", prefix, m.env_suffix);
+            let doc = format!(
+                "Name of the environment variable that sets the `{}` field.",
+                m.config_path
+            );
             quote! {
+                #[doc = #doc]
                 pub const #const_name: &'static str = #env_var_name;
             }
         })
@@ -540,7 +538,7 @@ fn generate_builder_methods(mappings: &[EnvMapping], prefix: &str) -> Vec<TokenS
             } else {
                 ""
             };
-            let doc = format!("Set `{}` environment variable.{}", env_var_name, doc_secret);
+            let doc = format!("Set `{env_var_name}` environment variable.{doc_secret}");
 
             quote! {
                 #[doc = #doc]

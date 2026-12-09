@@ -21,6 +21,7 @@ use super::ShardId;
 /// was written at.
 #[derive(Debug, Clone, Copy)]
 pub struct PartitionLocation {
+    /// The shard that owns the partition.
     pub shard_id: ShardId,
     /// `Partition::created_revision` from the committed metadata at the
     /// time this row was written. The reconciler compares it against the
@@ -30,7 +31,9 @@ pub struct PartitionLocation {
 }
 
 impl PartitionLocation {
-    pub fn new(shard_id: ShardId, epoch: u64) -> Self {
+    /// A row for a partition owned by `shard_id`, written at `epoch`.
+    #[must_use]
+    pub const fn new(shard_id: ShardId, epoch: u64) -> Self {
         Self { shard_id, epoch }
     }
 }

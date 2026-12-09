@@ -38,8 +38,11 @@ pub struct PartitionContext {
 }
 
 impl PartitionContext {
+    /// Wire size in bytes: `incarnation`, `owner_generation` and `metadata_op`, each a
+    /// little-endian `u64`.
     pub const ENCODED_SIZE: usize = 3 * size_of::<u64>();
 
+    /// The wire bytes: the three fields as little-endian `u64`, in declaration order.
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; Self::ENCODED_SIZE] {
         let mut bytes = [0; Self::ENCODED_SIZE];
@@ -49,6 +52,8 @@ impl PartitionContext {
         bytes
     }
 
+    /// Copies the context into the request header fields `partition_incarnation`,
+    /// `owner_generation` and `minimum_metadata_op`.
     pub const fn stamp(self, header: &mut crate::RequestHeader) {
         header.partition_incarnation = self.incarnation;
         header.owner_generation = self.owner_generation;
@@ -90,7 +95,10 @@ impl WireDecode for PartitionContext {
 /// Zero client and session together install an unowned fence without discarding its generation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumerGroupOwner {
+    /// Consensus client id of the owner. Zero, with a zero `session`, for no owner.
     pub client_id: u128,
+    /// Session epoch of the owner, the commit op of its `Register`. Zero, with a zero `client_id`,
+    /// for no owner.
     pub session: u64,
     /// The metadata op that decided this owner, so it changes only when this
     /// partition's assignment changes. A recreated group restarts its own
@@ -99,6 +107,7 @@ pub struct ConsumerGroupOwner {
 }
 
 impl ConsumerGroupOwner {
+    /// Whether the fence names no owner: zero client and zero session.
     #[must_use]
     pub const fn is_unassigned(self) -> bool {
         self.client_id == 0 && self.session == 0

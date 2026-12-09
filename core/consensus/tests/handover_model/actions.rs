@@ -83,7 +83,27 @@ impl fmt::Display for Action {
             Self::Deliver { node, message } => {
                 write!(formatter, "node {node} receives {message:?}")
             }
-            other => write!(formatter, "{other:?}"),
+            other @ (Self::Propose { .. }
+            | Self::Write { .. }
+            | Self::IssueWrite { .. }
+            | Self::CompleteWrite { .. }
+            | Self::StartViewChange { .. }
+            | Self::ProbeExhausted { .. }
+            | Self::UnenteredJoin { .. }
+            | Self::Placeholder { .. }
+            | Self::StartView { .. }
+            | Self::RepairBody { .. }
+            | Self::BindRecoveryView { .. }
+            | Self::StateTransfer { .. }
+            | Self::Enter { .. }
+            | Self::Stage { .. }
+            | Self::ExpireStage { .. }
+            | Self::Retire { .. }
+            | Self::Cancel
+            | Self::Crash { .. }
+            | Self::Restart { .. }
+            | Self::LoseStorage { .. }
+            | Self::LoseBody { .. }) => write!(formatter, "{other:?}"),
         }
     }
 }
@@ -166,7 +186,13 @@ impl Model<'_> {
                     && memory.cut_committed
             }
             Action::Retire { node } => self.spec.is_source(*node) && !self.spec.is_target(*node),
-            _ => true,
+            Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Cancel
+            | Action::Restart { .. }
+            | Action::LoseBody { .. } => true,
         }
     }
 

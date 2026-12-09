@@ -36,31 +36,41 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 /// The format version that this runner reads.
-pub const FORMAT_VERSION: FormatVersion = FormatVersion { major: 1, minor: 0 };
+pub(crate) const FORMAT_VERSION: FormatVersion = FormatVersion { major: 1, minor: 0 };
 
 /// Objects that are not entities.
-pub const ORCHESTRATOR: &str = "orchestrator";
-pub const PROXY: &str = "proxy";
+pub(crate) const ORCHESTRATOR: &str = "orchestrator";
+pub(crate) const PROXY: &str = "proxy";
 /// The orchestrator's own client, for a setup step in the middle of a test.
-pub const ADMIN: &str = "admin";
+pub(crate) const ADMIN: &str = "admin";
 
 /// The proxy listeners of the cluster nodes, which a test names in place of a
 /// client.
-pub const NODE_LISTENERS: [&str; 2] = ["@leader", "@follower"];
+pub(crate) const NODE_LISTENERS: [&str; 2] = ["@leader", "@follower"];
 
 /// The most `$$ref` arguments of one call that the load decodes. Each one
 /// doubles the attempts, since a reference can hold a number or a text.
 const MAX_CHECKED_REFS: u32 = 8;
 
+/// One YAML file of the corpus.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestFile {
-    pub schema_version: String,
-    pub description: String,
+    #[expect(
+        dead_code,
+        reason = "the key must be present, and the loader reads it in a first pass"
+    )]
+    pub(crate) schema_version: String,
+    #[expect(
+        dead_code,
+        reason = "the key must be present, and only readers of the file use it"
+    )]
+    pub(crate) description: String,
     #[serde(default)]
-    pub run_on: Vec<Requirements>,
+    pub(crate) run_on: Vec<Requirements>,
     #[serde(default)]
-    pub initial_data: Vec<AdminCall>,
+    pub(crate) initial_data: Vec<AdminCall>,
+    /// The tests of the file, in the order in which they run.
     pub tests: Vec<TestCase>,
 }
 
@@ -68,7 +78,7 @@ pub struct TestFile {
 /// set passes, and an empty list always passes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Requirements {
+pub(crate) struct Requirements {
     pub topology: Option<Topology>,
     #[serde(default)]
     pub transports: Vec<Transport>,
@@ -78,48 +88,54 @@ pub struct Requirements {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Topology {
+pub(crate) enum Topology {
     Single,
     Cluster,
     NoQuorum,
 }
 
+/// The transport between an SDK client and the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
+    /// The binary protocol over TCP.
     Tcp,
+    /// The REST API.
     Http,
+    /// The binary protocol over QUIC.
     Quic,
+    /// The binary protocol over WebSocket.
     Websocket,
 }
 
+/// One test of a file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestCase {
-    pub description: String,
+    pub(crate) description: String,
     #[serde(default)]
-    pub run_on: Vec<Requirements>,
+    pub(crate) run_on: Vec<Requirements>,
     #[serde(default)]
-    pub create_entities: Vec<EntitySpec>,
+    pub(crate) create_entities: Vec<EntitySpec>,
     #[serde(default)]
-    pub operations: Vec<Operation>,
+    pub(crate) operations: Vec<Operation>,
     #[serde(default)]
-    pub expect_frames: Vec<FrameExpectation>,
+    pub(crate) expect_frames: Vec<FrameExpectation>,
     #[serde(default)]
-    pub outcome: Vec<AdminCall>,
+    pub(crate) outcome: Vec<AdminCall>,
 }
 
 /// One entity to create. YAML has no single-key enum form, so each kind is
 /// a field, and a client is the only kind that a test creates directly.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EntitySpec {
+pub(crate) struct EntitySpec {
     pub client: ClientSpec,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClientSpec {
+pub(crate) struct ClientSpec {
     pub id: String,
     #[serde(default)]
     pub login: Login,
@@ -132,7 +148,7 @@ pub struct ClientSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-pub enum Login {
+pub(crate) enum Login {
     Keyword(LoginKeyword),
     Credentials(Credentials),
 }
@@ -145,22 +161,25 @@ impl Default for Login {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LoginKeyword {
+pub(crate) enum LoginKeyword {
     Root,
     None,
 }
 
+/// A user name and its password, for a login.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
+    /// The user name.
     pub username: String,
+    /// The password, in plain text.
     pub password: String,
 }
 
 /// The server node that a client dials.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Node {
+pub(crate) enum Node {
     #[default]
     Default,
     NoQuorum,
@@ -170,7 +189,7 @@ pub enum Node {
 
 impl Node {
     #[must_use]
-    pub fn topology(self) -> Topology {
+    pub const fn topology(self) -> Topology {
         match self {
             Self::Default => Topology::Single,
             Self::NoQuorum => Topology::NoQuorum,
@@ -181,7 +200,7 @@ impl Node {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Operation {
+pub(crate) struct Operation {
     pub object: String,
     pub name: String,
     #[serde(default)]
@@ -204,7 +223,7 @@ pub struct Operation {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ErrorExpectation {
+pub(crate) struct ErrorExpectation {
     pub name: Option<String>,
     pub code: Option<u32>,
     #[serde(default, deserialize_with = "present")]
@@ -242,14 +261,14 @@ impl fmt::Display for ErrorExpectation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Direction {
+pub(crate) enum Direction {
     Request,
     Reply,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FrameExpectation {
+pub(crate) struct FrameExpectation {
     /// A client, or several listeners whose frames match as one list in the
     /// order in which the proxy read them, such as both nodes of a cluster.
     pub client: Listeners,
@@ -267,7 +286,7 @@ pub struct FrameExpectation {
 /// The proxy listeners that an expectation reads.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-pub enum Listeners {
+pub(crate) enum Listeners {
     One(String),
     Many(Vec<String>),
 }
@@ -292,7 +311,7 @@ impl fmt::Display for Listeners {
 /// the server directly.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AdminCall {
+pub(crate) struct AdminCall {
     pub name: String,
     #[serde(default)]
     pub arguments: Map<String, Value>,
@@ -304,8 +323,8 @@ pub struct AdminCall {
 #[derive(Debug)]
 pub struct LoadedFile {
     /// The path below the corpus root, with `/` separators.
-    pub name: String,
-    pub path: PathBuf,
+    pub(crate) name: String,
+    /// The decoded content of the file.
     pub file: TestFile,
 }
 
@@ -318,7 +337,7 @@ impl LoadedFile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FormatVersion {
+pub(crate) struct FormatVersion {
     pub major: u32,
     pub minor: u32,
 }
@@ -342,25 +361,42 @@ impl fmt::Display for FormatVersion {
     }
 }
 
+/// Why the corpus cannot be loaded.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
+    /// A file cannot be read.
     #[error("cannot read {path}: {source}")]
     Read {
+        /// The path of the file.
         path: PathBuf,
+        /// The read error.
         source: std::io::Error,
     },
+    /// A file is not YAML of the test file form.
     #[error("{path}: {source}")]
     Parse {
+        /// The path of the file.
         path: PathBuf,
+        /// The decode error.
         source: serde_yaml_ng::Error,
     },
+    /// The `schema_version` of a file is not `MAJOR.MINOR`.
     #[error("schema_version {0:?} is not MAJOR.MINOR")]
     Version(String),
+    /// A file has another format version, or breaks a rule of the format.
     #[error("{path}: {message}")]
-    Invalid { path: PathBuf, message: String },
+    Invalid {
+        /// The path of the file.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+    /// The corpus directory cannot be walked.
     #[error("cannot walk {path}: {source}")]
     Walk {
+        /// The corpus root.
         path: PathBuf,
+        /// The walk error.
         source: walkdir::Error,
     },
 }
@@ -402,7 +438,7 @@ pub fn load_corpus(root: &Path) -> Result<Vec<LoadedFile>, LoadError> {
             .collect::<Vec<_>>()
             .join("/");
         let file = load_file(&path)?;
-        loaded.push(LoadedFile { name, path, file });
+        loaded.push(LoadedFile { name, file });
     }
     Ok(loaded)
 }
@@ -460,8 +496,8 @@ fn validate(file: &TestFile) -> Result<(), String> {
         .map(|test| test.description.as_str())
         .collect();
     descriptions.sort_unstable();
-    if let Some(pair) = descriptions.windows(2).find(|pair| pair[0] == pair[1]) {
-        return Err(format!("two tests share the description {:?}", pair[0]));
+    if let Some([description, _]) = descriptions.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!("two tests share the description {description:?}"));
     }
     Ok(())
 }
@@ -475,7 +511,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(captures: Vec<&'a str>) -> Self {
+    const fn new(captures: Vec<&'a str>) -> Self {
         Self {
             entities: Vec::new(),
             proxied: Vec::new(),
@@ -599,7 +635,7 @@ fn validate_test<'a>(
 /// Whether a test routes a client through the proxy, calls the proxy or
 /// reads its frames.
 #[must_use]
-pub fn uses_proxy(test: &TestCase) -> bool {
+pub(crate) fn uses_proxy(test: &TestCase) -> bool {
     test.create_entities
         .iter()
         .any(|entity| entity.client.through_proxy)
@@ -612,7 +648,7 @@ pub fn uses_proxy(test: &TestCase) -> bool {
 
 /// Whether a test names a listener of a cluster node.
 #[must_use]
-pub fn uses_node_listeners(test: &TestCase) -> bool {
+pub(crate) fn uses_node_listeners(test: &TestCase) -> bool {
     let named = |name: &str| NODE_LISTENERS.contains(&name);
     test.expect_frames
         .iter()
@@ -868,7 +904,9 @@ fn with_placeholders(arguments: &Value, placeholders: u32, next: &mut u32) -> Va
                 .map(|item| with_placeholders(item, placeholders, next))
                 .collect(),
         ),
-        other => other.clone(),
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => {
+            other.clone()
+        }
     }
 }
 
@@ -922,27 +960,27 @@ fn check_admin_call<'a>(call: &'a AdminCall, scope: &mut Scope<'a>) -> Result<()
 /// The arguments of `wait`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WaitArgs {
+pub(crate) struct WaitArgs {
     pub duration_ms: u64,
 }
 
 /// The arguments of `await` and `cancel`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskArgs {
+pub(crate) struct TaskArgs {
     pub task: String,
 }
 
 /// The arguments of `close`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EntityArgs {
+pub(crate) struct EntityArgs {
     pub entity: String,
 }
 
 /// Calls on the `orchestrator` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrchestratorCall {
+pub(crate) enum OrchestratorCall {
     /// Sleeps for `duration_ms`.
     Wait,
     /// Collects the answer of the background task `task`.
@@ -969,7 +1007,7 @@ impl FromStr for OrchestratorCall {
 
 /// Calls on the `proxy` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyCall {
+pub(crate) enum ProxyCall {
     FailFrames,
     RefuseConnections,
     ClearRules,

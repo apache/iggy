@@ -21,7 +21,7 @@
 /// Used by the `ConfigEnv` derive macro to generate compile-time mappings.
 #[derive(Debug, Clone, Copy)]
 pub struct EnvVarMapping {
-    /// The environment variable name (e.g., "IGGY_HTTP_ENABLED")
+    /// The environment variable name (e.g., `IGGY_HTTP_ENABLED`)
     pub env_name: &'static str,
     /// The config path (e.g., "http.enabled")
     pub config_path: &'static str,
@@ -55,21 +55,25 @@ pub trait ConfigEnvMappings {
     fn env_templates() -> &'static [EnvVarTemplate];
 
     /// Finds a mapping by environment variable name.
+    #[must_use]
     fn find_by_env_name(env_name: &str) -> Option<&'static EnvVarMapping> {
         Self::env_mappings().iter().find(|m| m.env_name == env_name)
     }
 
     /// Finds a mapping by config path.
+    #[must_use]
     fn find_by_config_path(path: &str) -> Option<&'static EnvVarMapping> {
         Self::env_mappings().iter().find(|m| m.config_path == path)
     }
 
     /// Returns all valid environment variable names.
+    #[must_use]
     fn all_env_var_names() -> Vec<&'static str> {
         Self::env_mappings().iter().map(|m| m.env_name).collect()
     }
 
     /// Returns environment variable names marked as secrets.
+    #[must_use]
     fn secret_env_names() -> Vec<&'static str> {
         Self::env_mappings()
             .iter()
@@ -129,6 +133,10 @@ pub fn expand_env_templates(templates: &[EnvVarTemplate]) -> Vec<EnvVarMapping> 
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

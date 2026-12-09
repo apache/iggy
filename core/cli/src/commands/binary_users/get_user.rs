@@ -23,12 +23,15 @@ use iggy_common::Client;
 use iggy_common::Identifier;
 use tracing::{Level, event};
 
+/// Prints one user and its permissions.
 pub struct GetUserCmd {
     user_id: Identifier,
 }
 
 impl GetUserCmd {
-    pub fn new(user_id: Identifier) -> Self {
+    /// Creates the command for the user `user_id`.
+    #[must_use]
+    pub const fn new(user_id: Identifier) -> Self {
         Self { user_id }
     }
 }
@@ -45,7 +48,7 @@ impl CliCommand for GetUserCmd {
             .await
             .with_context(|| format!("Problem getting user with ID: {}", self.user_id))?;
 
-        if user.is_none() {
+        let Some(user) = user else {
             event!(
                 target: PRINT_TARGET,
                 Level::INFO,
@@ -53,36 +56,37 @@ impl CliCommand for GetUserCmd {
                 self.user_id
             );
             return Ok(());
-        }
+        };
 
-        let user = user.unwrap();
         let mut table = Table::new();
 
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec!["User ID", format!("{}", user.id).as_str()]);
-        table.add_row(vec![
-            "Created",
-            user.created_at
-                .to_local_string("%Y-%m-%d %H:%M:%S")
-                .as_str(),
-        ]);
-        table.add_row(vec!["Status", format!("{}", user.status).as_str()]);
-        table.add_row(vec!["Username", user.username.as_str()]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec!["User ID", format!("{}", user.id).as_str()])
+            .add_row(vec![
+                "Created",
+                user.created_at
+                    .to_local_string("%Y-%m-%d %H:%M:%S")
+                    .as_str(),
+            ])
+            .add_row(vec!["Status", format!("{}", user.status).as_str()])
+            .add_row(vec!["Username", user.username.as_str()]);
 
         if let Some(permissions) = user.permissions {
             let global_permissions: Table = permissions.global.into();
-            table.add_row(vec!["Global", format!("{global_permissions}").as_str()]);
+            let _: &mut Table =
+                table.add_row(vec!["Global", format!("{global_permissions}").as_str()]);
 
             if let Some(streams) = permissions.streams {
-                streams.iter().for_each(|(stream_id, stream_permissions)| {
+                for (stream_id, stream_permissions) in &streams {
                     let stream_permissions: Table = stream_permissions.into();
-                    table.add_row(vec![
+                    let _: &mut Table = table.add_row(vec![
                         format!("Stream: {stream_id}").as_str(),
                         format!("{stream_permissions}").as_str(),
                     ]);
-                });
+                }
             }
-        };
+        }
 
         event!(target: PRINT_TARGET, Level::INFO, "{table}");
 

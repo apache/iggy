@@ -24,6 +24,12 @@
 //! that reads one field too few or too many fails the prefix check, because a cut inside that
 //! field goes unnoticed or a complete body reads as truncated.
 
+#![expect(
+    clippy::panic,
+    clippy::expect_used,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use bytes::{BufMut, Bytes, BytesMut};
 use iggy_kafka_wire::Result;
 use iggy_kafka_wire::api::{

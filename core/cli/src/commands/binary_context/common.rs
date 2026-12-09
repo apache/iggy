@@ -31,25 +31,35 @@ static ACTIVE_CONTEXT_FILE_NAME: &str = ".active_context";
 static CONTEXTS_FILE_NAME: &str = "contexts.toml";
 pub(crate) static DEFAULT_CONTEXT_NAME: &str = "default";
 
+/// The contexts of `contexts.toml`, keyed by context name.
 pub type ContextsConfigMap = BTreeMap<String, ContextConfig>;
 
+/// One named context of `contexts.toml`: the connection settings and the
+/// credentials that `iggy` uses when this context is active.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct ContextConfig {
+    /// User name to sign in with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
+    /// Password to sign in with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
 
+    /// Personal access token to sign in with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 
+    /// Name of a personal access token stored in the OS keyring.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_name: Option<String>,
 
+    /// Transport and client settings, flattened into the context table.
     #[serde(flatten)]
     pub iggy: ArgsOptional,
 
+    /// Keys of the context table that no other field reads, kept so that a
+    /// rewrite of the file does not drop them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }
@@ -61,15 +71,20 @@ struct ContextState {
 
 impl Default for ContextState {
     fn default() -> Self {
-        let mut contexts = ContextsConfigMap::new();
-        contexts.insert(DEFAULT_CONTEXT_NAME.to_string(), ContextConfig::default());
         Self {
             active_context: DEFAULT_CONTEXT_NAME.to_string(),
-            contexts,
+            contexts: ContextsConfigMap::from([(
+                DEFAULT_CONTEXT_NAME.to_string(),
+                ContextConfig::default(),
+            )]),
         }
     }
 }
 
+/// Reads, caches and changes the contexts of the Iggy home directory.
+///
+/// The contexts live in `contexts.toml`, and `.active_context` names the
+/// active one. The `default` context always exists and cannot be removed.
 pub struct ContextManager {
     context_rw: ContextReaderWriter,
     context_state: Option<ContextState>,
@@ -82,13 +97,22 @@ impl Default for ContextManager {
 }
 
 impl ContextManager {
-    pub fn new(context_rw: ContextReaderWriter) -> Self {
+    /// Creates a manager that reads and writes the context files through
+    /// `context_rw`. Nothing is read until the first call that needs it.
+    #[must_use]
+    pub const fn new(context_rw: ContextReaderWriter) -> Self {
         Self {
             context_rw,
             context_state: None,
         }
     }
 
+    /// Returns the configuration of the active context.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the context files cannot be read or parsed, or when the
+    /// active context is missing from `contexts.toml`.
     pub async fn get_active_context(&mut self) -> Result<ContextConfig> {
         let active_context_key = self.get_active_context_key().await?;
         let contexts = self.get_contexts().await?;
@@ -100,9 +124,16 @@ impl ContextManager {
         Ok(active_context.clone())
     }
 
+    /// Makes `context_name` the active context and writes it to the
+    /// `.active_context` file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the context files cannot be read, when `context_name` is
+    /// not in `contexts.toml`, or when the active context file cannot be
+    /// written.
     pub async fn set_active_context_key(&mut self, context_name: &str) -> Result<()> {
-        self.get_context_state().await?;
-        let cs = self.context_state.take().unwrap();
+        let cs = self.take_context_state().await?;
 
         if !cs.contexts.contains_key(context_name) {
             bail!("context key '{context_name}' is missing from {CONTEXTS_FILE_NAME}")
@@ -113,7 +144,7 @@ impl ContextManager {
             .await
             .context(format!("failed writing active context '{context_name}'"))?;
 
-        self.context_state.replace(ContextState {
+        self.context_state = Some(ContextState {
             active_context: context_name.to_string(),
             contexts: cs.contexts,
         });
@@ -121,16 +152,36 @@ impl ContextManager {
         Ok(())
     }
 
+    /// Returns the name of the active context, `default` when no context
+    /// was chosen.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the context files cannot be read or parsed, or when the
+    /// active context is missing from `contexts.toml`.
     pub async fn get_active_context_key(&mut self) -> Result<String> {
         let context_state = self.get_context_state().await?;
         Ok(context_state.active_context.clone())
     }
 
+    /// Returns all contexts, the `default` context included.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the context files cannot be read or parsed, or when the
+    /// active context is missing from `contexts.toml`.
     pub async fn get_contexts(&mut self) -> Result<ContextsConfigMap> {
         let context_state = self.get_context_state().await?;
         Ok(context_state.contexts.clone())
     }
 
+    /// Adds the context `name` with `config` and writes `contexts.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `name` is empty, holds characters other than letters,
+    /// digits, `-` and `_`, is `default` or already exists, and when the
+    /// context files cannot be read or written.
     pub async fn create_context(&mut self, name: &str, config: ContextConfig) -> Result<()> {
         validate_context_name(name)?;
 
@@ -138,52 +189,59 @@ impl ContextManager {
             bail!("cannot create a context named '{DEFAULT_CONTEXT_NAME}' - it is reserved")
         }
 
-        self.get_context_state().await?;
-        let cs = self.context_state.as_ref().unwrap();
+        let cs = self.get_context_state().await?;
 
         if cs.contexts.contains_key(name) {
             bail!("context '{name}' already exists in {CONTEXTS_FILE_NAME}")
         }
 
+        let active_context = cs.active_context.clone();
         let mut new_contexts = cs.contexts.clone();
-        new_contexts.insert(name.to_string(), config);
+        let _: Option<ContextConfig> = new_contexts.insert(name.to_string(), config);
 
         self.context_rw
             .write_contexts(new_contexts.clone())
             .await
             .context(format!("failed writing contexts after creating '{name}'"))?;
 
-        self.context_state.replace(ContextState {
-            active_context: cs.active_context.clone(),
+        self.context_state = Some(ContextState {
+            active_context,
             contexts: new_contexts,
         });
 
         Ok(())
     }
 
+    /// Removes the context `name` and writes `contexts.toml`. When `name` is
+    /// the active context, `default` becomes the active context first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `name` is `default` or does not exist, and when the
+    /// context files cannot be read or written.
     pub async fn delete_context(&mut self, name: &str) -> Result<()> {
         if name == DEFAULT_CONTEXT_NAME {
             bail!("cannot delete the '{DEFAULT_CONTEXT_NAME}' context")
         }
 
-        self.get_context_state().await?;
-        let cs = self.context_state.as_ref().unwrap();
+        let cs = self.get_context_state().await?;
 
         if !cs.contexts.contains_key(name) {
             bail!("context '{name}' not found in {CONTEXTS_FILE_NAME}")
         }
 
+        let current_active_context = cs.active_context.clone();
         let mut new_contexts = cs.contexts.clone();
-        new_contexts.remove(name);
+        let _: Option<ContextConfig> = new_contexts.remove(name);
 
-        let active_context = if cs.active_context == name {
+        let active_context = if current_active_context == name {
             self.context_rw
                 .write_active_context(DEFAULT_CONTEXT_NAME)
                 .await
                 .context("failed resetting active context to default")?;
             DEFAULT_CONTEXT_NAME.to_string()
         } else {
-            cs.active_context.clone()
+            current_active_context
         };
 
         self.context_rw
@@ -191,7 +249,7 @@ impl ContextManager {
             .await
             .context(format!("failed writing contexts after deleting '{name}'"))?;
 
-        self.context_state.replace(ContextState {
+        self.context_state = Some(ContextState {
             active_context,
             contexts: new_contexts,
         });
@@ -200,49 +258,70 @@ impl ContextManager {
     }
 
     async fn get_context_state(&mut self) -> Result<&ContextState> {
-        if self.context_state.is_none() {
-            let (active_context_res, contexts_res) = join!(
-                self.context_rw.read_active_context(),
-                self.context_rw.read_contexts()
-            );
+        let context_state = self.take_context_state().await?;
+        Ok(self.context_state.insert(context_state))
+    }
 
-            let (maybe_active_context, maybe_contexts) = active_context_res
-                .and_then(|a| contexts_res.map(|b| (a, b)))
-                .context("could not read context state")?;
+    /// Takes the cached state, and reads it from the files when none is cached.
+    async fn take_context_state(&mut self) -> Result<ContextState> {
+        match self.context_state.take() {
+            Some(context_state) => Ok(context_state),
+            None => self.read_context_state().await,
+        }
+    }
 
-            let mut context_state = ContextState::default();
+    async fn read_context_state(&self) -> Result<ContextState> {
+        let (active_context_res, contexts_res) = join!(
+            self.context_rw.read_active_context(),
+            self.context_rw.read_contexts()
+        );
 
-            if let Some(contexts) = maybe_contexts {
-                context_state.contexts.extend(contexts)
-            }
+        let (maybe_active_context, maybe_contexts) = active_context_res
+            .and_then(|a| contexts_res.map(|b| (a, b)))
+            .context("could not read context state")?;
 
-            if let Some(active_context) = maybe_active_context {
-                if !context_state.contexts.contains_key(&active_context) {
-                    bail!("context key '{active_context}' is missing from {CONTEXTS_FILE_NAME}")
-                }
-                context_state.active_context = active_context;
-            }
+        let mut context_state = ContextState::default();
 
-            self.context_state.replace(context_state);
+        if let Some(contexts) = maybe_contexts {
+            context_state.contexts.extend(contexts);
         }
 
-        Ok(self.context_state.as_ref().unwrap())
+        if let Some(active_context) = maybe_active_context {
+            if !context_state.contexts.contains_key(&active_context) {
+                bail!("context key '{active_context}' is missing from {CONTEXTS_FILE_NAME}")
+            }
+            context_state.active_context = active_context;
+        }
+
+        Ok(context_state)
     }
 }
 
+/// Reads and writes `contexts.toml` and `.active_context` in the Iggy home
+/// directory. Without a home directory, reads find nothing and writes do
+/// nothing.
 pub struct ContextReaderWriter {
     iggy_home: Option<PathBuf>,
 }
 
 impl ContextReaderWriter {
+    /// Uses the home directory that [`iggy_home`] finds.
+    #[must_use]
     pub fn from_env() -> Self {
         Self::new(iggy_home())
     }
 
-    pub fn new(iggy_home: Option<PathBuf>) -> Self {
+    /// Uses `iggy_home` as the Iggy home directory.
+    #[must_use]
+    pub const fn new(iggy_home: Option<PathBuf>) -> Self {
         Self { iggy_home }
     }
 
+    /// Reads `contexts.toml`. Returns `None` when the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read or is not valid TOML of contexts.
     pub async fn read_contexts(&self) -> Result<Option<ContextsConfigMap>> {
         let maybe_contexts_path = &self.contexts_path();
 
@@ -278,23 +357,36 @@ impl ContextReaderWriter {
         }
     }
 
+    /// Writes `contexts` to `contexts.toml`, readable by the owner only on
+    /// Unix, and creates the home directory when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `contexts` cannot be serialized, or when the directory, the
+    /// file or its permissions cannot be written.
     pub async fn write_contexts(&self, contexts: ContextsConfigMap) -> Result<()> {
         let maybe_contexts_path = self.contexts_path();
 
         if let Some(contexts_path) = maybe_contexts_path {
-            let contents = toml::to_string(&contexts).context(format!(
+            let serialized = toml::to_string(&contexts).context(format!(
                 "failed serializing contexts file {}",
                 contexts_path.display()
             ))?;
 
             self.ensure_iggy_home_exists().await?;
-            tokio::fs::write(&contexts_path, contents).await?;
+            tokio::fs::write(&contexts_path, serialized).await?;
             Self::set_owner_only_permissions(&contexts_path).await?;
         }
 
         Ok(())
     }
 
+    /// Reads the name in `.active_context`. Returns `None` when the file
+    /// does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists and cannot be read.
     pub async fn read_active_context(&self) -> Result<Option<String>> {
         let maybe_active_context_path = self.active_context_path();
 
@@ -318,6 +410,12 @@ impl ContextReaderWriter {
         }
     }
 
+    /// Writes `context_name` to `.active_context`, and creates the home
+    /// directory when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory or the file cannot be written.
     pub async fn write_active_context(&self, context_name: &str) -> Result<()> {
         self.ensure_iggy_home_exists().await?;
         let maybe_active_context_path = self.active_context_path();
@@ -334,6 +432,11 @@ impl ContextReaderWriter {
         Ok(())
     }
 
+    /// Creates the home directory and its parents when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory cannot be created.
     pub async fn ensure_iggy_home_exists(&self) -> Result<()> {
         if let Some(ref iggy_home) = self.iggy_home
             && !tokio::fs::try_exists(iggy_home).await.unwrap_or(false)
@@ -373,15 +476,18 @@ impl ContextReaderWriter {
 
 impl Default for ContextReaderWriter {
     fn default() -> Self {
-        ContextReaderWriter::new(iggy_home())
+        Self::new(iggy_home())
     }
 }
 
+/// The Iggy home directory: `IGGY_HOME` when it is set, else `.iggy` in the
+/// user's home directory. `None` when neither is known.
+#[must_use]
 pub fn iggy_home() -> Option<PathBuf> {
-    match var(ENV_IGGY_HOME) {
-        Ok(home) => Some(PathBuf::from(home)),
-        Err(_) => home_dir().map(|dir| dir.join(path::Path::new(DEFAULT_IGGY_HOME_VALUE))),
-    }
+    var(ENV_IGGY_HOME).map_or_else(
+        |_| home_dir().map(|dir| dir.join(path::Path::new(DEFAULT_IGGY_HOME_VALUE))),
+        |home| Some(PathBuf::from(home)),
+    )
 }
 
 fn validate_context_name(name: &str) -> Result<()> {
@@ -397,18 +503,27 @@ fn validate_context_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checks that `transport` names a transport: `tcp`, `quic`, `http` or `ws`.
+///
+/// # Errors
+///
+/// Fails with the list of valid names when `transport` is none of them.
 pub fn validate_transport(transport: &str) -> Result<()> {
     use std::str::FromStr;
-    iggy_common::TransportProtocol::from_str(transport).map_err(|_| {
-        anyhow::anyhow!(
-            "invalid transport '{}' - valid values are: tcp, quic, http, ws",
-            transport
-        )
-    })?;
+    let _: iggy_common::TransportProtocol = iggy_common::TransportProtocol::from_str(transport)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "invalid transport '{transport}' - valid values are: tcp, quic, http, ws"
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use tempfile::tempdir;

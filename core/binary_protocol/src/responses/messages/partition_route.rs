@@ -32,9 +32,13 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionRouteResponse {
+    /// Incarnation of the partition, from metadata at `metadata_op` or later.
     pub incarnation: u64,
+    /// Metadata op that the answering replica had applied before it read the route.
     pub metadata_op: u64,
+    /// View of the partition group on the answering replica.
     pub view: u32,
+    /// Number of partitions of the topic, from metadata at `metadata_op` or later.
     pub partitions_count: u32,
     /// Configured replica id of the primary of `view`, as `GetClusterMetadata`
     /// reports it, never a roster position.
@@ -42,6 +46,8 @@ pub struct PartitionRouteResponse {
 }
 
 impl PartitionRouteResponse {
+    /// Wire size in bytes: `incarnation` and `metadata_op`, each a little-endian `u64`, `view`
+    /// and `partitions_count`, each a little-endian `u32`, then `primary_replica`.
     pub const ENCODED_SIZE: usize = 2 * size_of::<u64>() + 2 * size_of::<u32>() + size_of::<u8>();
 
     /// The context a request routed by this reply carries. A route names no

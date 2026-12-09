@@ -28,6 +28,7 @@ use bytes::BytesMut;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetClientsResponse {
+    /// The connected clients. The list runs to the end of the payload.
     pub clients: Vec<ClientResponse>,
 }
 

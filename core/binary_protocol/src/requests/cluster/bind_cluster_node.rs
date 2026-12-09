@@ -28,7 +28,9 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindClusterNodeRequest {
+    /// Admission operation whose node binds its disk.
     pub operation_id: u64,
+    /// Storage incarnation of the joining node's disk.
     pub storage_incarnation: u128,
     pub certificate: Option<[u8; 32]>,
 }

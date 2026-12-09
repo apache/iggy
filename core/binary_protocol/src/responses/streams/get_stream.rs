@@ -41,13 +41,21 @@ use bytes::{BufMut, BytesMut};
 /// Message expiry, compression and the size cap live in those blocks only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicResponse {
+    /// Numeric id of the topic within the stream.
     pub id: u32,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Number of partitions of the topic.
     pub partitions_count: u32,
+    /// Size in bytes of the stored messages. A node-local counter, not a consistent read.
     pub size_bytes: u64,
+    /// Number of stored messages. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Topic name.
     pub name: WireName,
+    /// Options that the client set at create.
     pub options: WireOptions,
+    /// Defaults that the admitting primary resolved.
     pub derived_options: WireOptions,
 }
 
@@ -116,7 +124,9 @@ impl WireDecode for TopicResponse {
 /// consuming remaining bytes (topics are packed sequentially).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetStreamResponse {
+    /// The stream. The decoder reads `topics_count` topics after it.
     pub stream: StreamResponse,
+    /// Topics of the stream.
     pub topics: Vec<TopicResponse>,
 }
 

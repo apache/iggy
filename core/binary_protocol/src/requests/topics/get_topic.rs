@@ -23,7 +23,9 @@ use bytes::BytesMut;
 /// `GetTopic` request. Wire format: `[stream_id:WireIdentifier][topic_id:WireIdentifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetTopicRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
 }
 

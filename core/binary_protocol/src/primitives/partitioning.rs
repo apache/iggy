@@ -38,8 +38,11 @@ pub const MAX_MESSAGES_KEY_LENGTH: usize = 255;
 /// with validation. Direct enum construction is possible but skips the length check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WirePartitioning {
+    /// Kind 1, length 0: the server picks the partition.
     Balanced,
+    /// Kind 2, length 4: the partition id as a little-endian `u32`.
     PartitionId(u32),
+    /// Kind 3, length 1 to 255: the key bytes. Messages with one key go to one partition.
     MessagesKey(Vec<u8>),
 }
 
@@ -92,7 +95,11 @@ impl WireEncode for WirePartitioning {
                     key.len()
                 );
                 buf.put_u8(KIND_MESSAGES_KEY);
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "`messages_key` and `decode` keep a key within 1 to 255 bytes. A longer \
+                              key built directly breaks the contract that the `debug_assert!` checks"
+                )]
                 buf.put_u8(key.len() as u8);
                 buf.put_slice(key);
             }

@@ -15,186 +15,216 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Command-line arguments of the examples.
+
 use clap::Parser;
 use iggy::prelude::IggyDuration;
 use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
+use std::error::Error;
 use std::str::FromStr;
 
+/// Options of the Rust examples. Each example reads only the options it needs.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag, not a state"
+)]
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
+    /// Number of message batches to send or poll before the example exits. Most
+    /// examples treat `0` as no limit.
     #[arg(long, default_value = "10")]
     pub message_batches_limit: u64,
 
+    /// User name that the client logs in with.
     #[arg(long, default_value = DEFAULT_ROOT_USERNAME)]
     pub username: String,
 
+    /// Password that the client logs in with.
     #[arg(long, default_value = DEFAULT_ROOT_PASSWORD)]
     pub password: String,
 
+    /// Time between two batches, such as `1ms` or `5s`. An empty value, `0` or
+    /// `none` means no wait.
     #[arg(long, default_value = "1ms")]
     pub interval: String,
 
+    /// Stream name. Left at `example-stream`, it becomes the stream name of the
+    /// example.
     #[arg(long, default_value = "example-stream")]
     pub stream_id: String,
 
+    /// Topic name. Left at `example-topic`, it becomes the topic name of the
+    /// example.
     #[arg(long, default_value = "example-topic")]
     pub topic_id: String,
 
+    /// Partition to send to or poll from. Partition IDs start at 0.
     #[arg(long, default_value = "0")]
     pub partition_id: u32,
 
+    /// Number of partitions of a topic that the example creates.
     #[arg(long, default_value = "1")]
     pub partitions_count: u32,
 
     #[arg(long, default_value = "1")]
-    pub compression_algorithm: u8,
+    pub(crate) compression_algorithm: u8,
 
+    /// Consumer kind code: 1 for a single consumer, 2 for a consumer group, 3 for
+    /// an external group.
     #[arg(long, default_value = "1")]
     pub consumer_kind: u8,
 
+    /// Numeric ID of the consumer. The server stores the offset of each consumer
+    /// ID.
     #[arg(long, default_value = "0")]
     pub consumer_id: u32,
 
+    /// Spread the messages over all partitions instead of sending them to
+    /// `--partition-id`.
     #[arg(long, default_value = "false")]
     pub balanced_producer: bool,
 
+    /// Number of messages in one batch.
     #[arg(long, default_value = "1")]
     pub messages_per_batch: u32,
 
     #[arg(long, default_value = "0")]
-    pub offset: u64,
+    offset: u64,
 
     #[arg(long, default_value = "false")]
-    pub auto_commit: bool,
+    auto_commit: bool,
 
+    /// Transport to the server: `tcp`, `quic`, `http` or `ws`.
     #[arg(long, default_value = "tcp")]
     pub transport: String,
 
     #[arg(long, default_value = "")]
-    pub encryption_key: String,
+    encryption_key: String,
 
     #[arg(long, default_value = "http://localhost:3000")]
-    pub http_api_url: String,
+    http_api_url: String,
 
     #[arg(long, default_value = "3")]
-    pub http_retries: u32,
+    http_retries: u32,
 
     #[arg(long, default_value = "true")]
-    pub tcp_reconnection_enabled: bool,
+    tcp_reconnection_enabled: bool,
 
     #[arg(long)]
-    pub tcp_reconnection_max_retries: Option<u32>,
+    tcp_reconnection_max_retries: Option<u32>,
 
     #[arg(long, default_value = "1s")]
-    pub tcp_reconnection_interval: String,
+    tcp_reconnection_interval: String,
 
     #[arg(long, default_value = "5s")]
-    pub tcp_reconnection_reestablish_after: String,
+    tcp_reconnection_reestablish_after: String,
 
     #[arg(long, default_value = "5s")]
-    pub tcp_heartbeat_interval: String,
+    tcp_heartbeat_interval: String,
 
+    /// Address of the TCP server, as `host:port`.
     #[arg(long, default_value = "127.0.0.1:8090")]
     pub tcp_server_address: String,
 
     #[arg(long, default_value = "false")]
-    pub tcp_tls_enabled: bool,
+    tcp_tls_enabled: bool,
 
     #[arg(long, default_value = "")]
-    pub tcp_tls_domain: String,
+    tcp_tls_domain: String,
 
     #[arg(long, default_value = "")]
-    pub tcp_tls_ca_file: String,
+    tcp_tls_ca_file: String,
 
     #[arg(long, default_value = "false")]
-    pub tcp_nodelay: bool,
+    tcp_nodelay: bool,
 
     #[arg(long, default_value = "127.0.0.1:0")]
-    pub quic_client_address: String,
+    quic_client_address: String,
 
     #[arg(long, default_value = "127.0.0.1:8080")]
-    pub quic_server_address: String,
+    quic_server_address: String,
 
     #[arg(long, default_value = "localhost")]
-    pub quic_server_name: String,
+    quic_server_name: String,
 
     #[arg(long, default_value = "true")]
-    pub quic_reconnection_enabled: bool,
+    quic_reconnection_enabled: bool,
 
     #[arg(long)]
-    pub quic_reconnection_max_retries: Option<u32>,
+    quic_reconnection_max_retries: Option<u32>,
 
     #[arg(long, default_value = "1s")]
-    pub quic_reconnection_interval: String,
+    quic_reconnection_interval: String,
 
     #[arg(long, default_value = "5s")]
-    pub quic_reconnection_reestablish_after: String,
+    quic_reconnection_reestablish_after: String,
 
     #[arg(long, default_value = "10000")]
-    pub quic_max_concurrent_bidi_streams: u64,
+    quic_max_concurrent_bidi_streams: u64,
 
     #[arg(long, default_value = "100000")]
-    pub quic_datagram_send_buffer_size: u64,
+    quic_datagram_send_buffer_size: u64,
 
     #[arg(long, default_value = "1200")]
-    pub quic_initial_mtu: u16,
+    quic_initial_mtu: u16,
 
     #[arg(long, default_value = "100000")]
-    pub quic_send_window: u64,
+    quic_send_window: u64,
 
     #[arg(long, default_value = "100000")]
-    pub quic_receive_window: u64,
+    quic_receive_window: u64,
 
     #[arg(long, default_value = "1048576")]
-    pub quic_response_buffer_size: u64,
+    quic_response_buffer_size: u64,
 
     #[arg(long, default_value = "5000")]
-    pub quic_keep_alive_interval: u64,
+    quic_keep_alive_interval: u64,
 
     #[arg(long, default_value = "10000")]
-    pub quic_max_idle_timeout: u64,
+    quic_max_idle_timeout: u64,
 
     #[arg(long, default_value = "false")]
-    pub quic_validate_certificate: bool,
+    quic_validate_certificate: bool,
 
     #[arg(long, default_value = "5s")]
-    pub quic_heartbeat_interval: String,
+    quic_heartbeat_interval: String,
 
     #[arg(long, default_value = "127.0.0.1:8092")]
-    pub websocket_server_address: String,
+    websocket_server_address: String,
 
     #[arg(long, default_value = "true")]
-    pub websocket_reconnection_enabled: bool,
+    websocket_reconnection_enabled: bool,
 
     #[arg(long)]
-    pub websocket_reconnection_max_retries: Option<u32>,
+    websocket_reconnection_max_retries: Option<u32>,
 
     #[arg(long, default_value = "1s")]
-    pub websocket_reconnection_interval: String,
+    websocket_reconnection_interval: String,
 
     #[arg(long, default_value = "5s")]
-    pub websocket_reconnection_reestablish_after: String,
+    websocket_reconnection_reestablish_after: String,
 
     #[arg(long, default_value = "5s")]
-    pub websocket_heartbeat_interval: String,
+    websocket_heartbeat_interval: String,
 
     #[arg(long, default_value = "false")]
-    pub websocket_tls_enabled: bool,
+    websocket_tls_enabled: bool,
 
     #[arg(long, default_value = "localhost")]
-    pub websocket_tls_domain: String,
+    websocket_tls_domain: String,
 
     #[arg(long, default_value = "false")]
-    pub websocket_tls_ca_file: Option<String>,
+    websocket_tls_ca_file: Option<String>,
 
     #[arg(long, default_value = "false")]
-    pub websocket_tls_validate_certificate: bool,
+    websocket_tls_validate_certificate: bool,
 }
 
 impl Args {
     #[inline]
-    pub fn new(stream_id: String, topic_id: String) -> Self {
+    #[must_use]
+    pub(crate) fn new(stream_id: String, topic_id: String) -> Self {
         Self {
             stream_id,
             topic_id,
@@ -233,7 +263,7 @@ impl Default for Args {
             tcp_server_address: "127.0.0.1:8090".to_string(),
             tcp_tls_enabled: false,
             tcp_tls_domain: "localhost".to_string(),
-            tcp_tls_ca_file: "".to_string(),
+            tcp_tls_ca_file: String::new(),
             tcp_nodelay: true,
             quic_client_address: "127.0.0.1:0".to_string(),
             quic_server_address: "127.0.0.1:8080".to_string(),
@@ -243,11 +273,11 @@ impl Default for Args {
             quic_reconnection_interval: "1s".to_string(),
             quic_reconnection_reestablish_after: "5s".to_string(),
             quic_max_concurrent_bidi_streams: 10000,
-            quic_datagram_send_buffer_size: 100000,
+            quic_datagram_send_buffer_size: 100_000,
             quic_initial_mtu: 1200,
-            quic_send_window: 100000,
-            quic_receive_window: 100000,
-            quic_response_buffer_size: 1048576,
+            quic_send_window: 100_000,
+            quic_receive_window: 100_000,
+            quic_response_buffer_size: 1_048_576,
             quic_keep_alive_interval: 5000,
             quic_max_idle_timeout: 10000,
             quic_validate_certificate: false,
@@ -268,6 +298,7 @@ impl Default for Args {
 
 impl Args {
     /// Parse command line arguments and apply example-specific defaults if not overridden
+    #[must_use]
     pub fn parse_with_defaults(example_name: &str) -> Self {
         let mut args = Self::parse();
 
@@ -308,20 +339,24 @@ impl Args {
         match example_name {
             "basic-producer" | "basic-consumer" => "basic-topic",
             "getting-started-producer" | "getting-started-consumer" => "getting-started-topic",
-            "message-envelope-producer" | "message-envelope-consumer" => "orders",
-            "message-headers-producer" | "message-headers-consumer" => "orders",
+            "message-envelope-producer"
+            | "message-envelope-consumer"
+            | "message-headers-producer"
+            | "message-headers-consumer" => "orders",
             "multi-tenant-producer" | "multi-tenant-consumer" => "events",
             "new-sdk-producer" | "new-sdk-consumer" => "new-sdk-topic",
             "sink-data-producer" => "users",
             "tcp-tls-producer" | "tcp-tls-consumer" => "tls-topic",
-            "stream-basic" => "stream-topic",
-            "stream-producer" | "stream-consumer" => "stream-topic",
+            "stream-basic" | "stream-producer" | "stream-consumer" => "stream-topic",
             "stream-producer-config" | "stream-consumer-config" => "config-topic",
             _ => "example-topic",
         }
         .to_string()
     }
 
+    /// Converts the arguments to the SDK arguments that
+    /// `ClientProviderConfig::from_args` takes.
+    #[must_use]
     pub fn to_sdk_args(&self) -> iggy::prelude::Args {
         iggy::prelude::Args {
             transport: self.transport.clone(),
@@ -376,10 +411,20 @@ impl Args {
         }
     }
 
-    pub fn get_interval(&self) -> Option<IggyDuration> {
+    /// Returns the time between two batches, or `None` when `--interval` is
+    /// empty, `0` or `none`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `--interval` is not a valid duration.
+    pub fn get_interval(&self) -> Result<Option<IggyDuration>, Box<dyn Error>> {
         match self.interval.to_lowercase().as_str() {
-            "" | "0" | "none" => None,
-            x => Some(IggyDuration::from_str(x).expect("Invalid interval format")),
+            "" | "0" | "none" => Ok(None),
+            x => {
+                let interval = IggyDuration::from_str(x)
+                    .map_err(|error| format!("Invalid interval format: {error}"))?;
+                Ok(Some(interval))
+            }
         }
     }
 }

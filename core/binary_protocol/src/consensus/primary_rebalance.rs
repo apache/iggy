@@ -20,15 +20,28 @@ use crate::primitives::partition_status::PartitionStatusEntry;
 use bytemuck::{CheckedBitPattern, NoUninit};
 use std::mem::offset_of;
 
+/// Step of a partition primary move in a [`PrimaryRebalanceHeader`] exchange. Each probe kind is
+/// answered by the reply kind after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(u8)]
 pub enum PrimaryRebalanceKind {
+    /// Metadata primary to a node: a probe whose body can carry partition status reports. It
+    /// advertises the metadata commit and the quorum evidence.
     MetadataProbe = 0,
+    /// Answer to a `MetadataProbe`: whether the node is ready and can tier topics, with its own
+    /// partition status reports in the body.
     MetadataReply = 1,
+    /// Coordinator to the move target: whether it holds the partition prefix up to the source's
+    /// `commit`.
     PartitionProbe = 2,
+    /// Answer to a `PartitionProbe`.
     PartitionReply = 3,
+    /// Coordinator to the current partition primary, the source: capture the commit point for a
+    /// move.
     SourceProbe = 4,
+    /// Answer to a `SourceProbe`, with the source's `commit_max` in `commit`.
     SourceReply = 5,
+    /// Coordinator to the source: the grant to hand the partition primary to `target`.
     PrimaryTransfer = 6,
 }
 
@@ -46,26 +59,49 @@ pub enum PrimaryRebalanceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct PrimaryRebalanceHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body of partition status entries. Zero when the frame is header-only:
+    /// `validate` refuses any other value then.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`], plus whole [`PartitionStatusEntry`] records on
+    /// the two metadata kinds.
     pub size: u32,
+    /// View of the metadata coordinator.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::PrimaryRebalance`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the sending node. Ingress must authenticate it.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..120. Zero: `validate` refuses a nonzero byte.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster. The
     /// partition kinds name the epoch of the probed partition's group.
     pub configuration_epoch: u64,
+    /// Exchange id, nonzero, minted by the coordinator and echoed by the reply.
     pub nonce: u128,
+    /// Packed stream, topic and partition key of the partition that moves. Zero in the metadata
+    /// kinds.
     pub namespace: u64,
+    /// Revision that created the partition, which names its incarnation. Nonzero in the partition
+    /// kinds, zero in the metadata kinds.
     pub created_revision: u64,
+    /// `MetadataProbe`: the metadata primary's applied frontier. `SourceReply`: the source's
+    /// `commit_max`, which the `PartitionProbe` and the grant carry on. Zero in a `MetadataReply`.
     pub commit: u64,
     /// Metadata primary's quorum-evidence age at send, or `NO_QUORUM_EVIDENCE`.
     pub quorum_age_ns: u64,
+    /// View of the partition's group. Zero in the metadata kinds.
     pub partition_view: u32,
+    /// Step of the exchange.
     pub kind: PrimaryRebalanceKind,
+    /// 0 or 1. A reply sets 1 when the sender is ready for its part of the move. Probes and grants
+    /// send 0.
     pub ready: u8,
     /// The replica a `PrimaryTransfer` hands off to. Zero in every other kind.
     pub target: u8,
@@ -78,6 +114,7 @@ pub struct PrimaryRebalanceHeader {
     /// predates it drops a reply that sets it as a reserved-byte violation,
     /// and that primary admits no tiered topic whatever its peers report.
     pub tiered_storage_ready: u8,
+    /// Bytes 184..256. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 72],
 }
 
@@ -89,6 +126,8 @@ const _: () = {
 };
 
 impl PrimaryRebalanceHeader {
+    /// [`Self::quorum_age_ns`] of a frame without quorum evidence. Every kind except
+    /// `MetadataProbe` must carry it.
     pub const NO_QUORUM_EVIDENCE: u64 = u64::MAX;
 }
 

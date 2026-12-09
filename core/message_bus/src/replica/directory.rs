@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Peers outside the static roster that joined through a join operation,
+//! and this node's storage incarnation, shared by every shard.
+
 use iggy_common::StorageIncarnation;
 use std::net::SocketAddr;
 use std::sync::{PoisonError, RwLock};
@@ -22,9 +25,12 @@ use std::sync::{PoisonError, RwLock};
 /// A node outside the static roster that this node links to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryPeer {
+    /// Replica id of the peer, at or above the roster size.
     pub slot: u8,
+    /// Replica address of the peer that the lower id of a pair dials.
     pub endpoint: SocketAddr,
     pub certificate: Option<[u8; 32]>,
+    /// Storage incarnation that every link with the peer binds.
     pub storage_incarnation: StorageIncarnation,
 }
 
@@ -88,6 +94,7 @@ impl PeerDirectory {
         self.read(|state| state.peers.clone())
     }
 
+    /// The directory peer in `slot`, if there is one.
     #[must_use]
     pub fn peer(&self, slot: u8) -> Option<DirectoryPeer> {
         self.read(|state| state.peers.iter().find(|peer| peer.slot == slot).copied())
@@ -99,6 +106,8 @@ impl PeerDirectory {
         self.read(|state| state.self_incarnation)
     }
 
+    /// Set the storage incarnation of this node's disk; shard 0 calls it at
+    /// boot, after the admission of the node.
     pub fn set_self_incarnation(&self, incarnation: StorageIncarnation) {
         self.state
             .write()

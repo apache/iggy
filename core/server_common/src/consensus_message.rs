@@ -37,31 +37,45 @@ use std::{
     mem::{offset_of, size_of},
 };
 
+/// Alignment of every consensus frame buffer, in bytes: one 4 KiB page.
 pub const MESSAGE_ALIGN: usize = 4096;
 
-/// Fragment list behind a [`ResponseBacking`]. Inline for the single-buffer
+/// Fragment list behind a [`ResponseBacking`].
+///
+/// Inline for the single-buffer
 /// frame every reply but a poll is, so the per-connection mailboxes and the
 /// inter-shard reply lane stay one word wider than a bare [`Frozen`]; a
 /// vectored poll reply spills its fragment table to the heap once.
 pub type ResponseFragments = SmallVec<[Frozen<MESSAGE_ALIGN>; 1]>;
 
+/// The bytes behind a [`Message`]: one owned buffer for a request, or a list
+/// of frozen fragments for a response.
 pub trait MessageBacking<H>
 where
     H: ConsensusHeader,
 {
+    /// The typed header at the front of the frame.
     fn header(&self) -> &H;
+    /// The bytes that hold the header: the whole buffer, or the first
+    /// fragment.
     fn header_storage(&self) -> &[u8];
+    /// The length of the frame in bytes, over all fragments.
     fn total_len(&self) -> usize;
 }
 
+/// Marks a backing of one owned, writable buffer.
 pub trait RequestBackingKind {}
+/// Marks a backing of frozen fragments written back to back.
 pub trait ResponseBackingKind {}
 
+/// A backing whose bytes are one slice, readable and writable.
 pub trait MutableBacking<H>: MessageBacking<H> + RequestBackingKind
 where
     H: ConsensusHeader,
 {
+    /// The bytes of the frame.
     fn as_slice(&self) -> &[u8];
+    /// The bytes of the frame, writable.
     fn as_mut_slice(&mut self) -> &mut [u8];
 }
 
@@ -69,15 +83,19 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// A backing of frozen fragments that a vectored write sends back to back.
+/// Only [`ResponseBacking`] implements it.
 pub trait FragmentedBacking<H>: MessageBacking<H> + ResponseBackingKind + sealed::Sealed
 where
     H: ConsensusHeader,
 {
+    /// The fragments, in wire order.
     fn fragments(&self) -> &[Frozen<MESSAGE_ALIGN>];
 }
 
 impl sealed::Sealed for ResponseBacking {}
 
+/// The backing of a received or built frame: one owned, aligned buffer.
 #[derive(Debug, Clone)]
 pub struct RequestBacking {
     owned: Owned<MESSAGE_ALIGN>,
@@ -98,6 +116,17 @@ pub struct ResponseBacking {
 pub struct WriteReceipt(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
 impl WriteReceipt {
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "the guard lives through the `send`, and taking the sender out first would \
+                  release the lock earlier, which changes the lock scope"
+    )]
+    #[expect(
+        clippy::let_underscore_must_use,
+        clippy::let_underscore_untyped,
+        reason = "the send fails only when the observer stopped waiting, and the result drops \
+                  at the end of the statement, still under the lock"
+    )]
     pub fn complete(self) {
         if let Some(sender) = self
             .0
@@ -114,34 +143,51 @@ impl RequestBackingKind for RequestBacking {}
 impl ResponseBackingKind for ResponseBacking {}
 
 impl ResponseBacking {
+    /// Attaches a receipt that the transport completes once the whole frame is
+    /// written and flushed. The returned receiver resolves then, or reports a
+    /// cancellation if every copy of the receipt drops first.
     pub fn track_write(&mut self) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
         self.write_receipt = Some(WriteReceipt(Arc::new(Mutex::new(Some(sender)))));
         receiver
     }
 
-    pub fn take_write_receipt(&mut self) -> Option<WriteReceipt> {
+    /// Takes the receipt that [`Self::track_write`] attached, for the
+    /// transport to complete.
+    pub const fn take_write_receipt(&mut self) -> Option<WriteReceipt> {
         self.write_receipt.take()
     }
 
     /// The fragment carrying the frame header.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fragment list is empty, which construction refuses.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "every constructor puts at least one fragment in the list"
+    )]
     pub fn first(&self) -> &Frozen<MESSAGE_ALIGN> {
         self.fragments
             .first()
             .expect("response backing is never empty")
     }
 
+    /// The fragments, in wire order.
     #[must_use]
     pub fn fragments(&self) -> &[Frozen<MESSAGE_ALIGN>] {
         &self.fragments
     }
 
+    /// The fragments, in wire order. A receipt that was not taken drops,
+    /// which cancels its observer.
     #[must_use]
     pub fn into_fragments(self) -> ResponseFragments {
         self.fragments
     }
 
+    /// The length of the frame in bytes, over all fragments.
     #[must_use]
     pub fn total_len(&self) -> usize {
         self.fragments.iter().map(Frozen::len).sum()
@@ -189,6 +235,10 @@ impl<H> MessageBacking<H> for RequestBacking
 where
     H: ConsensusHeader,
 {
+    #[expect(
+        clippy::expect_used,
+        reason = "a message is typed only after its header bytes passed the checked cast to `H`"
+    )]
     fn header(&self) -> &H {
         let bytes = &self.owned.as_slice()[..size_of::<H>()];
         bytemuck::checked::try_from_bytes(bytes)
@@ -221,6 +271,11 @@ impl<H> MessageBacking<H> for ResponseBacking
 where
     H: ConsensusHeader,
 {
+    #[expect(
+        clippy::expect_used,
+        reason = "construction refuses an empty fragment list, and a message is typed only \
+                  after its header bytes passed the checked cast to `H`"
+    )]
     fn header(&self) -> &H {
         let first = self
             .fragments
@@ -231,6 +286,10 @@ where
             .expect("response header bytes must match the requested header type")
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "construction refuses an empty fragment list"
+    )]
     fn header_storage(&self) -> &[u8] {
         self.fragments
             .first()
@@ -252,10 +311,12 @@ where
     }
 }
 
+/// A consensus frame with a typed header.
 pub trait ConsensusMessage<H>
 where
     H: ConsensusHeader,
 {
+    /// The typed header of the frame.
     fn header(&self) -> &H;
 }
 
@@ -269,6 +330,11 @@ where
     }
 }
 
+/// A consensus frame with a header of type `H`, in the backing `B`.
+///
+/// A frame parsed with `TryFrom` or [`Self::try_into_typed`] has a header that
+/// passed the checks of `H`. [`Message::new`] builds a zeroed frame whose
+/// header the caller stamps.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Message<H, B = RequestBacking> {
@@ -281,18 +347,22 @@ where
     H: ConsensusHeader,
     B: MessageBacking<H>,
 {
+    /// The typed header of the frame.
     pub fn header(&self) -> &H {
         self.backing.header()
     }
 
+    /// The length of the frame in bytes.
     pub fn total_len(&self) -> usize {
         self.backing.total_len()
     }
 
+    /// The backing, without the type of the header.
     pub fn into_inner(self) -> B {
         self.backing
     }
 
+    /// The same frame, typed by its [`GenericHeader`] only.
     pub fn into_generic(self) -> Message<GenericHeader, B>
     where
         B: MessageBacking<GenericHeader>,
@@ -303,6 +373,12 @@ where
         }
     }
 
+    /// A view of the same frame, typed by its [`GenericHeader`] only.
+    #[expect(
+        unsafe_code,
+        reason = "`Message` is `repr(C)` and `H` is only a `PhantomData` marker, so every \
+                  `Message<_, B>` has the layout of `B` and the cast keeps the borrow"
+    )]
     pub const fn as_generic(&self) -> &Message<GenericHeader, B>
     where
         B: MessageBacking<GenericHeader>,
@@ -382,8 +458,13 @@ where
         typed.verify_frame()?;
         typed.validate()?;
 
+        #[expect(
+            unsafe_code,
+            reason = "the header bytes passed the checks of `T` above, and every \
+                      `Message<_, B>` has the layout of `B`, so the cast keeps the borrow"
+        )]
         let typed_message = unsafe { &*std::ptr::from_ref(self).cast::<Message<T, B>>() };
-        let _ = typed;
+        let _: &T = typed;
         Ok(typed_message)
     }
 
@@ -398,6 +479,11 @@ where
     ///
     /// Prefer `try_into_typed::<H>()`. Only use when bytes already validated
     /// via another route (e.g. enclosing `MessageBag::try_from` dispatch).
+    #[expect(
+        unsafe_code,
+        reason = "callers prove the header checks of `H` themselves, as the `# Safety` \
+                  section lists"
+    )]
     const unsafe fn from_backing_unchecked(backing: B) -> Self {
         Self {
             backing,
@@ -414,6 +500,11 @@ where
     ///
     /// Panics if `size` is smaller than `size_of::<H>()`.
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "the assert keeps the zeroed buffer at least one header long, which is the \
+                  bound that `from_backing_unchecked` needs; the caller stamps the header"
+    )]
     pub fn new(size: usize) -> Self {
         assert!(
             size >= size_of::<H>(),
@@ -428,6 +519,7 @@ where
         }
     }
 
+    /// The bytes of the frame.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         <RequestBacking as MutableBacking<H>>::as_slice(&self.backing)
@@ -451,10 +543,13 @@ where
         &self.as_slice()[size_of::<H>()..self.header().size() as usize]
     }
 
+    /// The bytes of the frame, writable. A header changed here is not
+    /// checked again.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         <RequestBacking as MutableBacking<H>>::as_mut_slice(&mut self.backing)
     }
 
+    /// The bytes of the frame, writable, as [`Self::as_mut_slice`] gives them.
     pub fn prefix_mut(&mut self) -> &mut [u8] {
         self.as_mut_slice()
     }
@@ -463,16 +558,22 @@ where
     ///
     /// Panics if re-validating the copied message unexpectedly fails.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the copy holds the bytes of a frame that already passed the same checks"
+    )]
     pub fn deep_copy(&self) -> Self {
         Self::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(self.as_slice()))
             .expect("deep copied request message must stay valid")
     }
 
+    /// The buffer of the frame.
     #[must_use]
     pub fn into_owned(self) -> Owned<MESSAGE_ALIGN> {
         self.backing.into_owned()
     }
 
+    /// The frame as a [`Frozen`] buffer, for sharing.
     #[must_use]
     pub fn into_frozen(self) -> Frozen<MESSAGE_ALIGN> {
         self.backing.into_frozen()
@@ -489,6 +590,11 @@ where
     ///
     /// Panics if `H` and `T` have different sizes, or if the rewritten header
     /// does not validate as `T`.
+    #[expect(
+        clippy::expect_used,
+        reason = "zeroed bytes are a valid bit pattern of every consensus header, and the \
+                  closure must leave a valid `T`, as the `# Panics` section says"
+    )]
     pub fn transmute_header<T: ConsensusHeader>(self, f: impl FnOnce(H, &mut T)) -> Message<T> {
         assert_eq!(size_of::<H>(), size_of::<T>());
 
@@ -521,6 +627,11 @@ impl Message<RequestHeader> {
     /// unreachable when `self` already passed [`RequestHeader`] validation,
     /// which enforces the same field rules.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "a valid request header stays valid as a routed header once the routing \
+                  fields are zeroed, since both check the same field rules"
+    )]
     pub fn into_routed(self) -> Message<RoutedRequestHeader> {
         let group_offset = offset_of!(RoutedRequestHeader, group);
         let metadata_offset = offset_of!(RoutedRequestHeader, metadata_watermark);
@@ -534,6 +645,7 @@ impl<H> Message<H, ResponseBacking>
 where
     H: ConsensusHeader,
 {
+    /// The fragments of the frame, in wire order.
     #[must_use]
     pub fn fragments(&self) -> &[Frozen<MESSAGE_ALIGN>] {
         <ResponseBacking as FragmentedBacking<H>>::fragments(&self.backing)
@@ -570,6 +682,11 @@ where
 {
     type Error = ConsensusError;
 
+    #[expect(
+        unsafe_code,
+        reason = "the buffer holds the header, the header passed the cast and the checks of \
+                  `H`, and its size spans the header and fits the buffer"
+    )]
     fn try_from(owned: Owned<MESSAGE_ALIGN>) -> Result<Self, Self::Error> {
         let bytes = owned.as_slice();
         if bytes.len() < size_of::<H>() {
@@ -611,6 +728,11 @@ where
 {
     type Error = ConsensusError;
 
+    #[expect(
+        unsafe_code,
+        reason = "the first fragment holds the header, the header passed the cast and the \
+                  checks of `H`, and its size spans the header and fits the fragments"
+    )]
     fn try_from(fragments: ResponseFragments) -> Result<Self, Self::Error> {
         let Some(first) = fragments.first() else {
             return Err(ConsensusError::InvalidCommand {
@@ -658,19 +780,34 @@ where
 
 // `from = false`: a generated `From<Message<H>>` would collide with the
 // `TryFrom<Message<T>>` impl below, which validates the frame.
+/// A received frame, typed by its command.
+///
+/// [`MessageBag::try_from`] checks the header of the matching type, and the
+/// router dispatches on the variant.
 #[derive(Debug)]
 #[whichever::dispatch(from = false)]
 pub enum MessageBag {
+    /// A client request, retyped for routing.
     Request(Message<RoutedRequestHeader>),
+    /// The primary replicates an operation.
     Prepare(Message<PrepareHeader>),
+    /// A replica acknowledges a prepare.
     PrepareOk(Message<PrepareOkHeader>),
+    /// A replica suspects that the primary failed.
     StartViewChange(Message<StartViewChangeHeader>),
+    /// A replica votes for a view change, with a suffix of its log headers.
     DoViewChange(Message<DoViewChangeHeader>),
+    /// The new primary starts a view.
     StartView(Message<StartViewHeader>),
+    /// The primary's batch of commit points, one entry per group.
     Commit(Message<CommitHeader>),
+    /// A backup's batch of heartbeat echoes, one entry per group.
     CommitReply(Message<CommitReplyHeader>),
+    /// A probe of replication progress, or the reply to one.
     PrepareProgress(Message<PrepareProgressHeader>),
+    /// A replica asks the primary of the current view for a `StartView`.
     RequestStartView(Message<RequestStartViewHeader>),
+    /// A replica asks a peer to repair a range of journaled prepares.
     RequestPrepares(Message<RequestPreparesHeader>),
     /// A journaled prepare re-sent verbatim for repair (command byte
     /// distinguishes it from a live `Prepare`: repair bypasses the view
@@ -681,8 +818,11 @@ pub enum MessageBag {
     RepairPrepare(Message<RepairPrepareHeader>),
     /// `RepairDone` / `RangeEvicted` (one layout, two commands).
     RepairRangeReply(Message<RepairRangeReplyHeader>),
+    /// A restarted replica asks the primary for a state-transfer target.
     RequestStateTransfer(Message<RequestStateTransferHeader>),
+    /// The artifacts that a state transfer fetches, in the body.
     StateTransferTarget(Message<StateTransferTargetHeader>),
+    /// A replica pulls one bounded chunk of an artifact.
     RequestStateChunk(Message<RequestStateChunkHeader>),
     /// Artifact bytes ride the body (`size` spans header + payload).
     StateChunk(Message<StateChunkHeader>),
@@ -699,6 +839,8 @@ pub enum MessageBag {
     ConsumerSessionHeartbeat(Message<ConsumerSessionHeartbeatHeader>),
     /// Readiness exchanges pass through shard 0 before reaching a partition owner.
     PrimaryRebalance(Message<PrimaryRebalanceHeader>),
+    /// Metadata asks the partition primary to resolve a segment count before
+    /// it commits the truncation.
     SegmentDelete(Message<SegmentDeleteHeader>),
     /// A backup relays a partition completion to the metadata primary without a reply.
     ForwardCompletion(Message<ForwardCompletionHeader>),
@@ -916,14 +1058,17 @@ impl MessageBag {
     #[dispatch(*)]
     pub fn into_generic(self) -> Message<GenericHeader>;
 
+    /// The command of the frame.
     #[must_use]
     #[dispatch(*, via = .header())]
     pub fn command(&self) -> Command;
 
+    /// The length of the frame in bytes, as its header states it.
     #[must_use]
     #[dispatch(*, via = .header())]
     pub fn size(&self) -> u32;
 
+    /// The operation of the frame.
     #[must_use]
     #[dispatch(*, via = .header())]
     pub fn operation(&self) -> Operation;
@@ -1081,7 +1226,14 @@ where
             // Reply / Eviction are server-to-client frames; they do not
             // appear on the inbound dispatch path.
             Command::Reply | Command::Eviction => Err(ConsensusError::ClientBoundCommand(command)),
-            other => Err(ConsensusError::InvalidCommand {
+            other @ (Command::Reserved
+            | Command::Ping
+            | Command::Pong
+            | Command::PingClient
+            | Command::PongClient
+            | Command::ReplicaHello
+            | Command::ReplicaChallenge
+            | Command::ReplicaFinish) => Err(ConsensusError::InvalidCommand {
                 expected: Command::Reserved,
                 found: other,
             }),
@@ -1090,6 +1242,15 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "test frames stay far below `u32::MAX` bytes"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::{
@@ -1526,7 +1687,7 @@ mod tests {
                 .try_into_typed::<PrimaryRebalanceHeader>()
                 .unwrap();
             assert_eq!(*decoded.header(), expected);
-            assert!(decoded.body().is_empty());
+            assert_eq!(decoded.body(), b"");
         }
     }
 
@@ -1672,7 +1833,7 @@ mod tests {
         // header must yield an empty slice rather than an inverted-range panic.
         let owned = header_bytes_sized(Command::Prepare, size_of::<GenericHeader>() as u32, 512);
         let message = Message::<GenericHeader>::try_from(owned).expect("valid generic");
-        assert!(message.body().is_empty());
+        assert_eq!(message.body(), b"");
     }
 
     // try_as_typed: validation gates the unsafe ptr-cast reborrow

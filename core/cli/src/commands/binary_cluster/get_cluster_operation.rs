@@ -26,6 +26,7 @@ use std::mem;
 use std::sync::OnceLock;
 use tracing::{Level, event};
 
+/// Prints one cluster operation and its partition groups.
 pub struct GetClusterOperationCmd {
     operation_id: Option<u64>,
     request_id: Option<ClusterRequestId>,
@@ -33,7 +34,11 @@ pub struct GetClusterOperationCmd {
 }
 
 impl GetClusterOperationCmd {
-    pub fn new(
+    /// Creates the command for the operation `operation_id`, else for the one
+    /// that `request_id` started, else for the operation in progress. `rows`
+    /// pages the partition groups.
+    #[must_use]
+    pub const fn new(
         operation_id: Option<u64>,
         request_id: Option<ClusterRequestId>,
         rows: ListRows,
@@ -67,10 +72,9 @@ impl CliCommand for GetClusterOperationCmd {
             .rows
             .read(|query| async move {
                 // The active operation can end mid-read, so later pages name the first one.
-                let selector = match first_reply.get() {
-                    Some(operation) => ClusterOperationSelector::Operation(operation.operation_id),
-                    None => selector,
-                };
+                let selector = first_reply.get().map_or(selector, |operation| {
+                    ClusterOperationSelector::Operation(operation.operation_id)
+                });
                 let mut reply = client.get_cluster_operation(selector, &query.page).await?;
                 let page = mem::replace(
                     &mut reply.groups,
@@ -79,7 +83,7 @@ impl CliCommand for GetClusterOperationCmd {
                         next: None,
                     },
                 );
-                first_reply.get_or_init(|| reply);
+                let _: &ClusterOperation = first_reply.get_or_init(|| reply);
                 Ok(page)
             })
             .await
