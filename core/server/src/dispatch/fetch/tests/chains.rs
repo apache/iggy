@@ -127,3 +127,63 @@ async fn given_a_chained_read_behind_one_that_read_nothing_when_served_should_st
     assert!(futures::poll!(second.as_mut()).is_pending());
     assert_eq!(waited_starts(&fixture), [START]);
 }
+
+#[compio::test]
+async fn given_a_ready_target_beside_a_chained_read_behind_a_waiting_one_when_served_should_answer_without_waiting_for_the_chain()
+ {
+    let fixture = connected(2);
+    let quiet_wire = fetch_of(vec![fixture.target(0, WirePollingStrategy::chain_from(0))]);
+    let mixed_wire = fetch_of(vec![
+        fixture.target(0, WirePollingStrategy::chain_after(0)),
+        fixture.target(1, WirePollingStrategy::chain_from(0)),
+    ]);
+    let quiet = fixture.fetch(&quiet_wire);
+    let mut quiet = pin!(quiet);
+    assert!(futures::poll!(quiet.as_mut()).is_pending());
+    let quiet_wait = fixture.owner_work();
+    assert_eq!(
+        quiet_wait.waits.len(),
+        1,
+        "the quiet read waits at its owner"
+    );
+
+    let mixed = fixture.fetch(&mixed_wire);
+    let mut mixed = pin!(mixed);
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    let watched: Vec<u64> = fixture
+        .answer_wait(vec![ready(1, u64::from(STORED_BATCH_MESSAGES))])
+        .targets
+        .iter()
+        .map(|target| target.namespace.partition_id() as u64)
+        .collect();
+    assert_eq!(
+        watched,
+        [1],
+        "while the chain waits, the fetch waits for the target that can read"
+    );
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    fixture.answer_wait(vec![ready(1, u64::from(STORED_BATCH_MESSAGES))]);
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    fixture
+        .reads()
+        .remove(&1)
+        .expect("the ready target is read")
+        .answer(served(
+            fixture.context(1),
+            whole(&stored_batch_record(None)),
+        ));
+    let Poll::Ready(reply) = futures::poll!(mixed.as_mut()) else {
+        panic!("the fetch answers with the ready target while the quiet chain waits");
+    };
+    let reply = reply.expect("the fetch is served").into_contiguous();
+    let partitions: Vec<u32> = sections(reply.as_slice())
+        .iter()
+        .map(|section| section.header.partition_id)
+        .collect();
+    assert_eq!(
+        partitions,
+        [1],
+        "the chained target without a start has no section"
+    );
+    assert!(futures::poll!(quiet.as_mut()).is_pending());
+}
