@@ -45,7 +45,7 @@ fn switch(owner: &IoTestShard, places_batches: bool) {
 }
 
 /// Whether the store holds the mark of a manifest of the partition `stuck`,
-/// so its primary takes whole sends.
+/// which its primary stores at once after a switch to `geo_tiered`.
 fn takes_whole_sends(owner: &IoTestShard, stuck: IggyNamespace) -> bool {
     owner
         .plane
@@ -132,18 +132,20 @@ async fn given_a_send_waiting_for_its_upload_when_the_partition_stops_placing_sh
 }
 
 /// A placed send at 0 and a direct one at 1, and the partition places
-/// again. Its first placed send waits for a stored manifest to list the
-/// whole batch, and the object of the next one claims where it commits,
-/// 2, not the 1 the shard expected before the direct send took it.
+/// again. Its first placed send is held, not refused, until the rewrite
+/// the shard starts at once and a stored manifest list the whole batch, and
+/// the object of that send claims where
+/// it commits, 2, not the 1 the shard expected before the direct send took
+/// it.
 #[compio::test]
-async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again_should_claim_where_the_next_commits()
+async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again_should_hold_the_next_and_claim_where_it_commits()
  {
     let directory = tempfile::tempdir().unwrap();
     let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
     give_publisher(&owner);
     let store = executor.0.store();
 
-    let (refused, last) = pumped(&owner, async {
+    let (held, last) = pumped(&owner, async {
         let _first = submit_send(&owner, 1, 100);
         until(&owner, |owner| committed_end(owner) == 1).await;
         switch(&owner, false);
@@ -151,28 +153,15 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
         let _direct = submit_send(&owner, 2, 100);
         until(&owner, |owner| committed_end(owner) == 2).await;
         switch(&owner, true);
-        let refused = submit_send(&owner, 3, 100);
-        until(&owner, |_| !refused.is_empty()).await;
-        rewrite_up_to(&owner, 1).await;
-        // The fence lifts once a stored manifest lists the whole batch.
-        until(&owner, |owner| {
-            let partitions = owner.plane.partitions();
-            partitions
-                .get_by_ns(&namespace())
-                .unwrap()
-                .takes_placed_sends()
-        })
-        .await;
-        let last = submit_send(&owner, 4, 100);
+        let held = submit_send(&owner, 3, 100);
         until(&owner, |owner| committed_end(owner) == 3).await;
-        (refused, last)
+        let last = submit_send(&owner, 4, 100);
+        until(&owner, |owner| committed_end(owner) == 4).await;
+        (held, last)
     })
     .await;
 
-    assert_eq!(
-        status(&refused),
-        iggy_common::IggyError::TransientNotAccepted.as_code()
-    );
+    assert_eq!(status(&held), 0);
     assert_eq!(status(&last), 0);
     assert!(placed_at(&owner, 2));
     let mut keys = store.keys();
@@ -192,7 +181,7 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
                 .map(|row| row.claimed_first_offset),
         );
     }
-    assert_eq!(claims, [0, 2]);
+    assert_eq!(claims, [0, 2, 3]);
 }
 
 /// The partition places again while a send that went to it with its

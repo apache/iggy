@@ -195,6 +195,18 @@ where
             && !self.holds_whole_batches_above_the_stored_floor()
     }
 
+    /// Whether a send would go to the object store for this partition but
+    /// for the whole batches it holds above the floor of its stored
+    /// manifest, which the rewrite and the next store publish. The node's
+    /// upload path holds such a send instead of refusing it.
+    #[must_use]
+    pub fn waits_for_whole_tail_publish(&self) -> bool {
+        self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && self.holds_whole_batches_above_the_stored_floor()
+    }
+
     /// Whether this replica proves the placed batches its partition
     /// committed: it keeps the long-term log, which may hold placed batches
     /// in any mode, and it is a primary in normal status that is not on its

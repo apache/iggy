@@ -66,6 +66,12 @@
 //! Its bytes count as pending, in the cap of the shard and in the share of
 //! its partition, only once the shard takes it, which is when it is checked
 //! against both.
+//!
+//! A send to a partition that holds whole batches no stored manifest lists,
+//! as after a switch to `geo`, waits the same way until the rewrite and the
+//! manifest store publish them, which the shard starts at once. It is
+//! refused only past a bound, or when the held sends would pass the share
+//! of their partition.
 
 use crate::rewrite_pacing::backlog_delay;
 use crate::send_routes::SendRoutes;
@@ -154,6 +160,16 @@ pub const FRESH_CONFIRM_AFTER: Duration = Duration::from_millis(250);
 /// walks again.
 const PROOF_WALK_RETRY: Duration = Duration::from_secs(1);
 
+/// How often a send held behind its partition's unpublished whole batches
+/// asks again. The rewrite and the manifest store that lift the hold take a
+/// put or two.
+const WHOLE_TAIL_HOLD_STEP: Duration = Duration::from_millis(50);
+
+/// The longest a send waits behind its partition's unpublished whole
+/// batches before it is refused, for a bucket that does not answer. Below
+/// the retry budget of the SDKs, so the producer sends it again.
+const WHOLE_TAIL_HOLD_MAX: Duration = Duration::from_secs(10);
+
 /// The submit channel a send arrived with.
 type SubmitReply = Sender<Option<Message<GenericHeader>>>;
 
@@ -176,7 +192,8 @@ struct StagedSend {
     blob_checksum: u64,
 }
 
-/// A send held back because the rewrites of its partition fell behind.
+/// A send held back because the rewrites of its partition fell behind, or
+/// because its partition holds whole batches no stored manifest lists.
 struct DelayedSend {
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
@@ -184,6 +201,9 @@ struct DelayedSend {
     due_at: u64,
     /// The upload interval of the send, see [`Window::interval_micros`].
     interval_micros: u64,
+    /// Until when it may wait behind unpublished whole batches, once it
+    /// started to.
+    whole_tail_deadline: Option<u64>,
 }
 
 impl DelayedSend {
@@ -192,12 +212,14 @@ impl DelayedSend {
         reply: SubmitReply,
         due_at: u64,
         interval_micros: u64,
+        whole_tail_deadline: Option<u64>,
     ) -> Self {
         Self {
             request,
             reply,
             due_at,
             interval_micros,
+            whole_tail_deadline,
         }
     }
 }
@@ -749,18 +771,21 @@ where
     ) {
         let interval_micros =
             upload_interval.map_or_else(|| self.fresh_writes.interval_micros.get(), micros);
-        self.admit_fresh_send(request, reply, true, interval_micros);
+        self.admit_fresh_send(request, reply, true, interval_micros, None);
         self.drive_fresh_uploads();
     }
 
     /// [`Self::offer_fresh_send`] without starting an upload. `may_delay` is
     /// false for a send that was held back once already.
+    /// `whole_tail_deadline` is when a send that already waited behind
+    /// unpublished whole batches stops waiting.
     fn admit_fresh_send(
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
         may_delay: bool,
         interval_micros: u64,
+        whole_tail_deadline: Option<u64>,
     ) {
         let header = *request.header();
         let deny = |error: &IggyError| {
@@ -784,6 +809,15 @@ where
             .get_by_ns(&namespace)
             .is_some_and(IggyPartition::takes_placed_sends)
         {
+            if let Some((due_at, deadline)) =
+                self.whole_tail_hold(namespace, u64::from(header.size), whole_tail_deadline)
+            {
+                self.hold_fresh_send(
+                    namespace,
+                    DelayedSend::new(request, reply, due_at, interval_micros, Some(deadline)),
+                );
+                return;
+            }
             deny(&IggyError::TransientNotAccepted);
             return;
         }
@@ -794,7 +828,7 @@ where
         if may_delay && let Some(due_at) = self.fresh_send_due_at(namespace) {
             self.hold_fresh_send(
                 namespace,
-                DelayedSend::new(request, reply, due_at, interval_micros),
+                DelayedSend::new(request, reply, due_at, interval_micros, None),
             );
             return;
         }
@@ -1252,11 +1286,61 @@ where
             request,
             reply,
             interval_micros,
+            whole_tail_deadline,
             ..
         } in released
         {
-            self.admit_fresh_send(request, reply, false, interval_micros);
+            self.admit_fresh_send(request, reply, false, interval_micros, whole_tail_deadline);
         }
+    }
+
+    /// When a send of `size` bytes to `namespace` that its partition does
+    /// not take now is asked again, and until when it may wait, from
+    /// `deadline` or from now: only while the partition holds whole batches
+    /// no stored manifest lists, see
+    /// [`IggyPartition::waits_for_whole_tail_publish`]. After a switch to
+    /// `geo` the rewrite and the manifest store that lift the hold take a
+    /// put or two, while a refusal counts against the producer's retry
+    /// budget. `None` once the wait is over, for a bucket that does not
+    /// answer, or when the held sends would pass the partition's share.
+    fn whole_tail_hold(
+        &self,
+        namespace: IggyNamespace,
+        size: u64,
+        deadline: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        if !self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .is_some_and(IggyPartition::waits_for_whole_tail_publish)
+        {
+            return None;
+        }
+        let now = self.bus.monotonic_micros();
+        let deadline = deadline.unwrap_or_else(|| now.saturating_add(micros(WHOLE_TAIL_HOLD_MAX)));
+        if now >= deadline || self.delayed_over_partition_share(namespace, size) {
+            return None;
+        }
+        let due_at = self
+            .fresh_send_due_at(namespace)
+            .unwrap_or(0)
+            .max(now.saturating_add(micros(WHOLE_TAIL_HOLD_STEP)));
+        Some((due_at, deadline))
+    }
+
+    /// Whether the held sends of `namespace` and one more of `size` bytes
+    /// would pass the share of one partition, so a partition held behind its
+    /// whole batches does not gather messages without a bound.
+    fn delayed_over_partition_share(&self, namespace: IggyNamespace, size: u64) -> bool {
+        let fresh = &self.fresh_writes;
+        let held: u64 = fresh.delayed.borrow().get(&namespace).map_or(0, |sends| {
+            sends
+                .iter()
+                .map(|send| u64::from(send.request.header().size))
+                .sum()
+        });
+        held > 0 && held.saturating_add(size) > fresh.partition_pending_bytes_max.get()
     }
 
     /// Whether a send of `size` bytes to `namespace` would take the waiting
