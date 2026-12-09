@@ -131,6 +131,8 @@ Each connection has two pools of chunks in `/dev/shm`, one for each direction. T
 
 These numbers are the chunk payload. iceoryx2 adds a header to each chunk and a few small files for each connection.
 
+The kernel counts each pool toward the memory limit of the process that reserves it, for example the `memory.max` of its cgroup in a container. A pool stays counted while its connection is idle. If the memory limit of the server has no room for its pools, the kernel can stop the server with its OOM killer at a setup. Keep room for the server pools in that limit.
+
 A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space is not there, the server refuses that connection and logs the warning `cannot create a shared memory connection`. The server and its other connections keep running.
 
 The check and the setup are two steps, and another process can use the free space between them. iceoryx2 writes the small objects of a connection, under 100 KiB, as it creates them, and it cannot reserve their memory first. If `/dev/shm` is full at such a write, the kernel stops the writing process, server or client, with `SIGBUS`. So keep spare room in `/dev/shm` above the sum of the pools, also for many clients that connect at the same time.
