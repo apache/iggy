@@ -119,13 +119,18 @@ Iggy accepted gets its answer at once. The others wait until the cache keeps the
 then reuse the login. Without the log, each connection logs in to Iggy at once, as without the cache, and
 the cache keeps no new login.
 
-A connection that the cache admitted closes at its next request once the bridge finds a gap or stops
-reading the log, with the cause `reauthentication_required`. It does not wait for the read of the current
-state, which can fail or never come. Its client then signs in again. Until the bridge follows the log again,
-each of these sign-ins goes to Iggy and waits at the gate below. After that, the cache answers no login from
-before the gap, so the first sign-in of each user goes to Iggy. A connection whose password Iggy checked
-stays open. A gap is rare. By default, Iggy keeps the last 65,536 changes of users and resources
-(`[metadata] change_log_resource_capacity`), and sessions do not count against them.
+A connection that the cache admitted closes at its next request while the bridge does not follow the log,
+with the cause `reauthentication_required`. That is the case once the last read that reached the end of the
+log started 2 s ago. For example, the node that the bridge reads answers behind the bridge's position, or
+the reads time out. A password change can then wait unread in the log. The connection also closes once the
+bridge finds a gap or stops reading the log. It does not wait for the read of the current state, which can
+fail or never come.
+
+The client then signs in again. Until the bridge follows the log again, each of these sign-ins goes to Iggy
+and waits at the gate below. After a gap, the cache answers no login from before the gap, so the first
+sign-in of each user goes to Iggy. A connection whose password Iggy checked stays open. A gap is rare. By
+default, Iggy keeps the last 65,536 changes of users and resources (`[metadata] change_log_resource_capacity`),
+and sessions do not count against them.
 
 The cache holds at most 4096 users. It drops each login that is older than the lifetime, and each user
 without a login that no connection uses: at the first SASL login after each lifetime, with or without the

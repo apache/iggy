@@ -143,7 +143,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `idle_timeout` | debug | No request within `IGGY_KAFKA_IDLE_TIMEOUT_SECS`, or within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` before authentication |
 | `shutdown` | debug | The gateway shut down |
 | `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed |
-| `reauthentication_required` | info | The SASL credential cache admitted the connection, and then the gateway found a gap in Iggy's metadata change log or stopped reading it. A password change can hide in the part that it missed, so the client signs in again |
+| `reauthentication_required` | info | The SASL credential cache admitted the connection, and then the gateway did not follow Iggy's metadata change log. For 2 s no read reached the end of the log, or the gateway found a gap in it or stopped reading it. A password change can go unseen meanwhile, so the client signs in again |
 | `read_timeout` | warn | A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS` |
 | `write_timeout` | warn | The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS` |
 | `frame_too_large` | warn | A frame is larger than `IGGY_KAFKA_MAX_FRAME_SIZE`. A TLS or HTTP client on a plaintext listener looks the same |

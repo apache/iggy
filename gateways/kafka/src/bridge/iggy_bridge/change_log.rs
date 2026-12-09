@@ -117,7 +117,7 @@ pub(super) struct Follower {
 
 /// What the change log last said of each Iggy user, for the connections that authenticated as
 /// one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
@@ -125,10 +125,12 @@ pub struct PermissionBoard {
     /// reads, or a read of the current state. See [`Self::missed_changes_since`].
     missed: AtomicU64,
     users: Mutex<Users>,
-    /// Until when the board follows the log: [`FRESH_FOR`] after the start of the last read that
-    /// reached the end of the log. `None` before the first one, after a gap in the log, and once
-    /// the gateway stops reading the log.
-    fresh_until: Mutex<Option<Instant>>,
+    /// When the board was made. `fresh_until` counts from it.
+    start: Instant,
+    /// Until when the board follows the log, in nanoseconds after `start`: [`FRESH_FOR`] after
+    /// the start of the last read that reached the end of the log. 0 before the first one, after
+    /// a gap in the log, and once the gateway stops reading the log. See [`Self::follows`].
+    fresh_until: AtomicU64,
 }
 
 /// What an Iggy user can do, as the change log last said.
@@ -170,10 +172,11 @@ impl PermissionBoard {
 
     /// Whether the board follows Iggy's metadata change log: a read that reached the end of the
     /// log started less than 2 s ago. Each change of a user that the node it read committed
-    /// before that start shows in [`Self::changed_since`].
+    /// before that start shows in [`Self::changed_since`]. Takes no lock, so a connection can ask
+    /// at each request.
     #[must_use]
     pub fn follows(&self) -> bool {
-        lock(&self.fresh_until).is_some_and(|until| Instant::now() < until)
+        self.since_start(Instant::now()) < self.fresh_until.load(Ordering::Acquire)
     }
 
     /// Whether the board can have missed a change of a user after revision `seen`: it found a gap
@@ -186,14 +189,15 @@ impl PermissionBoard {
 
     /// Records a read that started at `started` and reached the end of the log.
     fn reached_the_end(&self, started: Instant) {
-        *lock(&self.fresh_until) = Some(started + FRESH_FOR);
+        self.fresh_until
+            .store(self.since_start(started + FRESH_FOR), Ordering::Release);
     }
 
     /// Stops following the log, after a gap in it and once the gateway stops reading it. From
     /// here on the board can miss changes, so [`Self::missed_changes_since`] moves past every
     /// revision before, also if no read of the current state follows.
     fn stop_following(&self) {
-        *lock(&self.fresh_until) = None;
+        self.fresh_until.store(0, Ordering::Release);
         self.lose_track(&lock(&self.users));
     }
 
@@ -322,6 +326,23 @@ impl PermissionBoard {
     fn next_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
     }
+
+    /// The nanoseconds from the start of the board to `at`, 0 for an earlier `at`.
+    fn since_start(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.start).as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+impl Default for PermissionBoard {
+    fn default() -> Self {
+        Self {
+            revision: AtomicU64::default(),
+            missed: AtomicU64::default(),
+            users: Mutex::default(),
+            start: Instant::now(),
+            fresh_until: AtomicU64::default(),
+        }
+    }
 }
 
 /// What the follower shows on the board, for the tests of the SASL credential cache.
@@ -345,7 +366,8 @@ impl PermissionBoard {
 
     /// The board follows the log for `period` from now.
     pub(crate) fn show_following_for(&self, period: Duration) {
-        *lock(&self.fresh_until) = Some(Instant::now() + period);
+        self.fresh_until
+            .store(self.since_start(Instant::now() + period), Ordering::Release);
     }
 
     pub(crate) fn show_lost_log(&self) {
@@ -2577,6 +2599,7 @@ mod tests {
         followed.task.abort();
     }
 
+    /// A node behind the position is no gap: the board misses no change, and only stops following.
     #[tokio::test(start_paused = true)]
     async fn given_a_node_that_stays_behind_should_stop_following_once_the_last_full_read_is_old() {
         let mut answers: Vec<Answer> =
@@ -2587,6 +2610,7 @@ mod tests {
 
         sleep(FOLLOW_INTERVAL * 4).await;
         let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
         sleep(FRESH_FOR).await;
 
         assert!(following, "the read to the end started a second ago");
@@ -2594,6 +2618,30 @@ mod tests {
             !followed.permissions.follows(),
             "only reads behind the position since"
         );
+        assert!(!followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    /// Reads that time out are no gap either: the board misses no change, and only stops following.
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_that_time_out_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Err(BridgeError::Timeout)));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads that timed out since"
+        );
+        assert!(!followed.permissions.missed_changes_since(before));
         followed.task.abort();
     }
 

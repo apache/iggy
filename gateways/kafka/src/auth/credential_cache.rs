@@ -34,8 +34,9 @@
 //!   rename and no permission change.
 //! - The login is younger than the lifetime that `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` sets.
 //!
-//! A connection that the cache admitted closes at its next request once the board misses part of
-//! the log, so that its client signs in again ([`AuthenticatedPrincipal::cached_login`]).
+//! A connection that the cache admitted closes at its next request while the board does not
+//! follow the log, and once it misses part of the log, so that its client signs in again
+//! ([`AuthenticatedPrincipal::cached_login`]).
 //!
 //! The cache keeps an Argon2id hash of the password with a random salt, as Iggy does, and never
 //! the password. Concurrent first logins of one user wait for one Iggy login. At most as many
@@ -172,7 +173,7 @@ impl CachedAuthenticator {
 
     /// The principal of `login` if `credentials` hold its password and it may still answer them
     /// after the verify. The principal names the login, so that its connection signs in again
-    /// once the board misses part of the log.
+    /// when the board does not follow the log or misses part of it.
     async fn reuse(
         &self,
         login: &Arc<Verified>,

@@ -1666,8 +1666,8 @@ impl<'a> PermissionFollow<'a> {
     /// Applies to `principal` what the change log said of its Iggy user since the last call. The
     /// board's revision from before that. `Err` when the user was deleted or is no longer
     /// active: the connection then closes, as Iggy ends the sessions of such a user. `Err` too
-    /// when the credential cache admitted the connection and the board can have missed a change
-    /// since that login.
+    /// when the credential cache admitted the connection, and the board does not follow the log
+    /// or can have missed a change since that login.
     fn apply(
         &mut self,
         principal: Option<&mut AuthenticatedPrincipal>,
@@ -1679,12 +1679,13 @@ impl<'a> PermissionFollow<'a> {
         let Some(principal) = principal.filter(|_| self.follows) else {
             return Ok(revision);
         };
-        // The cache matched the password against an earlier login. A gap in the log since then
-        // can hide a password change, so the client signs in again. Asked at each request and
-        // apart from `seen`, so that no read of the board can move past the gap unseen.
+        // The cache matched the password against an earlier login. A password change since then
+        // can wait unread in the log while the board does not follow it, or hide in a gap, so the
+        // client signs in again. Asked at each request and apart from `seen`, so that no read of
+        // the board can move past a gap unseen.
         if principal
             .cached_login
-            .is_some_and(|login| board.missed_changes_since(login))
+            .is_some_and(|login| !board.follows() || board.missed_changes_since(login))
         {
             return Err(Disconnect::with_detail(
                 CloseCause::ReauthenticationRequired,
@@ -2340,6 +2341,9 @@ pub fn init_tracing() -> WorkerGuard {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::time::advance;
 
     use super::{
         AuthenticatedPrincipal, CloseCause, Closing, Disconnect, PermissionBoard, PermissionFollow,
@@ -2352,6 +2356,9 @@ mod tests {
         user_id: 7,
         created_at: 1_000,
     };
+
+    /// Longer than any test runs.
+    const TEST_RUN: Duration = Duration::from_hours(1);
 
     fn alice(cached_login: Option<u64>) -> AuthenticatedPrincipal {
         AuthenticatedPrincipal {
@@ -2373,12 +2380,19 @@ mod tests {
         }
     }
 
+    /// A board that holds `alice` and follows the change log for `period` from now.
+    fn board_following_for(period: Duration) -> PermissionBoard {
+        let board = PermissionBoard::default();
+        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        board.show_following_for(period);
+        board
+    }
+
     /// A gap in the change log can hide a password change. A connection that the credential cache
     /// admitted signs in again. One whose password Iggy checked stays, as before.
     #[test]
     fn given_a_gap_in_the_log_should_close_only_the_connections_that_the_cache_admitted() {
-        let board = PermissionBoard::default();
-        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        let board = board_following_for(TEST_RUN);
         let login = board.revision();
         let (mut cached, mut checked) = (alice(Some(login)), alice(None));
         let (mut cached_follow, mut checked_follow) =
@@ -2407,8 +2421,7 @@ mod tests {
     /// request.
     #[test]
     fn given_a_connection_that_looked_past_a_gap_should_still_close_it() {
-        let board = PermissionBoard::default();
-        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        let board = board_following_for(TEST_RUN);
         let login = board.revision();
         let mut cached = alice(Some(login));
         board.show_current_state(HashMap::from([(
@@ -2430,8 +2443,7 @@ mod tests {
     /// not wait for a read that may never come.
     #[test]
     fn given_a_board_that_lost_the_log_should_close_the_connections_that_the_cache_admitted() {
-        let board = PermissionBoard::default();
-        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        let board = board_following_for(TEST_RUN);
         let login = board.revision();
         let (mut cached, mut checked) = (alice(Some(login)), alice(None));
         let (mut cached_follow, mut checked_follow) =
@@ -2444,6 +2456,38 @@ mod tests {
                 .apply(Some(&mut cached))
                 .map_err(|disconnect| disconnect.cause())
                 .err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
+
+    /// The follower's node answers behind its position, or its reads time out. No read reaches
+    /// the end of the log, and the board stops following without a gap. A password change can
+    /// wait unread in the log meanwhile, so a connection that the cache admitted signs in again
+    /// at its next request. One whose password Iggy checked stays, as before.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_board_whose_last_read_to_the_end_is_old_should_close_the_connections_that_the_cache_admitted()
+     {
+        let board = board_following_for(Duration::from_secs(2));
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+        let while_following = cached_follow.apply(Some(&mut cached));
+
+        advance(Duration::from_secs(3)).await;
+        let once_old = cached_follow.apply(Some(&mut cached));
+
+        assert!(while_following.is_ok());
+        assert!(
+            !board.missed_changes_since(login),
+            "no gap, only no read to the end"
+        );
+        assert_eq!(
+            once_old.map_err(|disconnect| disconnect.cause()).err(),
             Some(CloseCause::ReauthenticationRequired)
         );
         assert!(
