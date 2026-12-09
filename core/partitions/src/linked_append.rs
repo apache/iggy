@@ -32,11 +32,12 @@
 //! The one way past an offset the log does not hold is a batch that the
 //! caller lets continue the log above its next offset
 //! ([`LinkedGap::Continue`]): the other cluster deleted the offsets between.
-//! The primary marks that batch, and every replica then starts a new segment
-//! at its base offset, so no segment names an offset the log does not hold.
-//! The mark stays on the stored batch: it is what lets the WAL, a restart
-//! and a state transfer take a segment that starts above the end of the one
-//! before it.
+//! The primary marks that batch with the offset where the gap starts, the
+//! log's next one, and every replica then starts a new segment at its base
+//! offset, so no segment names an offset the log does not hold. The mark
+//! stays on the stored batch under its checksum: it is what lets the WAL, a
+//! restart and a state transfer take a segment that starts above the end of
+//! the one before it, and only when that end is just below the gap.
 
 use crate::{IggyPartition, Segment};
 use iggy_binary_protocol::batch::BatchHeader;
@@ -168,7 +169,9 @@ pub fn linked_request_in(
     }
     let size = u32::try_from(buffer.as_slice().len()).map_err(|_| LinkedBatchError::TooLarge)?;
     let (room, body) = buffer.as_mut_slice().split_at_mut(header_size);
-    linked::mark_linked(body, LinkedStart::Next);
+    // `whole_batch` checked the other cluster's checksums, so the one the
+    // mark takes covers the bytes it stored.
+    linked::mark_linked(body, LinkedStart::Next).map_err(|_| LinkedBatchError::Malformed)?;
     room.fill(0);
     let request = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(room)
         .map_err(|_| LinkedBatchError::Malformed)?;
@@ -302,7 +305,10 @@ where
         if !self.refuses_requests() {
             let start = self.linked_batch_start(&batch, gap)?;
             let header_size = size_of::<RoutedRequestHeader>();
-            linked::mark_linked(&mut message.as_mut_slice()[header_size..], start);
+            let body_end = message.header().size as usize;
+            // `linked_request_batch` checked the checksums of the batch.
+            linked::mark_linked(&mut message.as_mut_slice()[header_size..body_end], start)
+                .map_err(|_| LinkedAppendError::NotLinkedBatch)?;
         }
         self.admit_linked_request(message, reply).await;
         Ok(())
@@ -365,7 +371,9 @@ where
                     next_offset,
                 })
             }
-            std::cmp::Ordering::Greater => Ok(LinkedStart::AfterGap),
+            std::cmp::Ordering::Greater => Ok(LinkedStart::AfterGap {
+                gap_start: next_offset,
+            }),
         }
     }
 
@@ -379,7 +387,7 @@ where
     ) -> bool {
         match start {
             LinkedStart::Next => base_offset == next_offset,
-            LinkedStart::AfterGap => base_offset > next_offset,
+            LinkedStart::AfterGap { .. } => base_offset > next_offset,
         }
     }
 
@@ -493,7 +501,7 @@ mod tests {
         let body = &request.as_slice()[size_of::<RoutedRequestHeader>()..header.size as usize];
         assert_eq!(linked::linked_start(body), Some(LinkedStart::Next));
         let mut unmarked = body.to_vec();
-        linked::clear_linked(&mut unmarked);
+        linked::clear_linked(&mut unmarked).unwrap();
         assert_eq!(unmarked, batch, "the request must carry the stored bytes");
     }
 
@@ -503,7 +511,7 @@ mod tests {
         let mut damaged = whole.clone();
         *damaged.last_mut().unwrap() ^= 1;
         let mut marked = whole.clone();
-        linked::mark_linked(&mut marked, LinkedStart::Next);
+        linked::mark_linked(&mut marked, LinkedStart::Next).unwrap();
         let mut trailing = whole.clone();
         trailing.push(0);
         let cases = [

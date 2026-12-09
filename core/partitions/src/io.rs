@@ -1219,7 +1219,7 @@ impl TransferFileJob {
                     segment.end_offset = meta.end_offset;
                     segment.size = IggyByteSize::from(meta.size);
                     segment.current_position = meta.size;
-                    segment.starts_after_gap = meta.starts_after_gap;
+                    segment.starts_after_gap = meta.gap_start.is_some();
                     Ok(InstalledSegment {
                         segment,
                         storage,

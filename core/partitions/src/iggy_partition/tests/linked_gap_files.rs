@@ -518,7 +518,8 @@ async fn given_a_gap_in_segment_files_when_the_mark_above_it_is_gone_should_refu
     iggy_binary_protocol::linked::mark_linked(
         &mut bytes,
         iggy_binary_protocol::linked::LinkedStart::Next,
-    );
+    )
+    .unwrap();
     std::fs::write(&above, bytes).unwrap();
 
     let refused = crate::segment_recovery::load_persisted_segments(
@@ -545,6 +546,88 @@ async fn given_a_gap_in_segment_files_when_the_mark_above_it_is_gone_should_refu
         "{:?}",
         refused.err()
     );
+}
+
+/// The boot of a linked log on disk whose batches are `batches`, after
+/// `damage` changed its files.
+async fn boot_after(
+    batches: &[Vec<u8>],
+    damage: impl FnOnce(&PartitionsConfig),
+) -> Result<crate::RecoveredLog, crate::PartitionRecoveryError> {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut primary) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut primary, &config, batches)).await;
+    drop(primary);
+    damage(&config);
+    crate::segment_recovery::load_persisted_segments(
+        &config,
+        IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2),
+        IggyByteSize::from(16 * 1024 * 1024_u64),
+        false,
+        &PartitionStats::default(),
+    )
+    .await
+}
+
+fn is_hole(
+    booted: &Result<crate::RecoveredLog, crate::PartitionRecoveryError>,
+    previous: u64,
+    next: u64,
+) -> bool {
+    matches!(
+        booted,
+        Err(crate::PartitionRecoveryError::Refused {
+            reason: crate::PartitionRecoveryRefusal::Hole {
+                previous_end,
+                next_start,
+                ..
+            },
+            ..
+        }) if *previous_end == previous && *next_start == next
+    )
+}
+
+/// The mark above a gap names where the gap starts, so a boot that lost the
+/// segment between two gaps does not take the gaps for one.
+#[compio::test]
+async fn given_a_lost_segment_below_a_marked_one_when_the_partition_boots_should_refuse_the_chain()
+{
+    let batches = [
+        origin_batch(0, 3),
+        origin_batch(40, 2),
+        origin_batch(100, 2),
+    ];
+
+    let booted = Box::pin(boot_after(&batches, |config| {
+        let (stream, topic, partition) = NAMESPACE;
+        std::fs::remove_file(config.get_messages_path(stream, topic, partition, 40)).unwrap();
+        std::fs::remove_file(config.get_index_path(stream, topic, partition, 40)).unwrap();
+    }))
+    .await;
+
+    assert!(is_hole(&booted, 2, 100), "{:?}", booted.err());
+}
+
+/// A segment below the mark that lost its last batch ends below where the
+/// gap starts.
+#[compio::test]
+async fn given_a_segment_that_lost_its_tail_below_a_marked_one_when_the_partition_boots_should_refuse_the_chain()
+ {
+    let batches = [origin_batch(0, 2), origin_batch(2, 1), origin_batch(40, 2)];
+    let kept = batches[0].len() as u64;
+
+    let booted = Box::pin(boot_after(&batches, |config| {
+        let (stream, topic, partition) = NAMESPACE;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(config.get_messages_path(stream, topic, partition, 0))
+            .unwrap()
+            .set_len(kept)
+            .unwrap();
+    }))
+    .await;
+
+    assert!(is_hole(&booted, 1, 40), "{:?}", booted.err());
 }
 
 /// Install what `origin` offers on a linked replica with files under `root`.
@@ -616,4 +699,112 @@ async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_i
     assert_eq!(bytes, batches.concat());
     drop(receiver);
     assert_eq!(Box::pin(recovered_bounds(&config)).await, [(0, 4)]);
+}
+
+/// What a linked log on disk whose batches are `batches` offers, with the
+/// directory that holds the segments it names.
+async fn offer_of(
+    batches: &[Vec<u8>],
+) -> (
+    tempfile::TempDir,
+    Rc<crate::state_transfer::PartitionStateTransferOffer>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut origin) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut origin, &config, batches)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    (root, offer)
+}
+
+/// Stage `segments`, each the segment at an index of an offer, on
+/// `receiver`, and queue their install at the op of `last`.
+async fn queued_install(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    segments: &[(&crate::state_transfer::PartitionStateTransferOffer, usize)],
+    last: &crate::state_transfer::PartitionStateTransferOffer,
+) -> Result<(), crate::state_transfer::PartitionInstallError> {
+    let mut staged = Vec::with_capacity(segments.len());
+    for (offer, index) in segments {
+        let source = &offer.segments[*index];
+        let mut bytes = std::fs::read(&source.log_path).unwrap();
+        bytes.truncate(usize::try_from(source.entry.len).unwrap());
+        staged.push(
+            receiver
+                .spill_transfer_segment(&source.entry, bytes, None)
+                .await
+                .unwrap(),
+        );
+    }
+    receiver.queue_state_transfer_install_with_chain(
+        last.commit_op,
+        staged,
+        &last.offsets.1,
+        None,
+        0,
+    )
+}
+
+/// A donor that lost the segment between two gaps offers segments whose
+/// marks name gaps that start elsewhere.
+#[compio::test]
+async fn given_an_offer_without_the_segment_between_two_gaps_when_installing_should_refuse_it() {
+    let batches = [
+        origin_batch(0, 3),
+        origin_batch(40, 2),
+        origin_batch(100, 2),
+    ];
+    let (_origin_root, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (_config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+
+    let queued = Box::pin(queued_install(
+        &mut receiver,
+        &[(&offer, 0), (&offer, 2)],
+        &offer,
+    ))
+    .await;
+
+    assert!(
+        matches!(
+            queued,
+            Err(
+                crate::state_transfer::PartitionInstallError::SegmentSetHole {
+                    previous_end: 2,
+                    next_start: 100,
+                }
+            )
+        ),
+        "{queued:?}"
+    );
+}
+
+/// A donor whose segment below a gap lost its last batch offers a segment
+/// that ends below where the mark above says the gap starts.
+#[compio::test]
+async fn given_an_offer_whose_segment_below_a_gap_lost_its_tail_when_installing_should_refuse_it() {
+    let (_cut_root, cut_offer) = Box::pin(offer_of(&[origin_batch(0, 2)])).await;
+    let batches = [origin_batch(0, 2), origin_batch(2, 1), origin_batch(40, 2)];
+    let (_whole_root, whole_offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (_config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+
+    let queued = Box::pin(queued_install(
+        &mut receiver,
+        &[(&cut_offer, 0), (&whole_offer, 1)],
+        &whole_offer,
+    ))
+    .await;
+
+    assert!(
+        matches!(
+            queued,
+            Err(
+                crate::state_transfer::PartitionInstallError::SegmentSetHole {
+                    previous_end: 1,
+                    next_start: 40,
+                }
+            )
+        ),
+        "{queued:?}"
+    );
 }

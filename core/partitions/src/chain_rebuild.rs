@@ -344,9 +344,10 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
-    /// The first local segment starts after a gap: its first batch says the
-    /// log holds no offset between the segment before it and the front.
-    pub front_starts_after_gap: bool,
+    /// Where the gap before the first local segment starts, when its first
+    /// batch says that the log holds no offset between the segment before
+    /// it and the front.
+    pub front_gap_start: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -416,7 +417,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
-        front_after_gap: input.front_starts_after_gap,
+        front_gap_start: input.front_gap_start,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
@@ -673,7 +674,7 @@ struct Walk<'a> {
     front: u64,
     floor: Option<u64>,
     checkpoint_start: Option<u64>,
-    front_after_gap: bool,
+    front_gap_start: Option<u64>,
 }
 
 impl Walk<'_> {
@@ -707,7 +708,7 @@ impl Walk<'_> {
                                 .filter(|planted| *planted > next && *planted <= self.front)
                         },
                     )
-                    .or_else(|| self.marked_gap(next));
+                    .or_else(|| self.marked_gap(next, walked.is_empty()));
                 match planted {
                     Some(planted) if planted == self.front => break,
                     Some(planted) => {
@@ -895,13 +896,28 @@ impl Walk<'_> {
     /// starts after a gap: the first object the store lists there, or the
     /// front when the store lists none. The log never held the offsets from
     /// `next` up to it.
-    fn marked_gap(&self, next: u64) -> Option<u64> {
+    ///
+    /// The front's first batch records where its gap starts, which must be
+    /// `next`, the offset after the segment the walk took last: a lost object
+    /// or a cut one ends lower. With no segment taken yet, retention may have
+    /// removed the ones before the gap, so it may start at or below `next`.
+    /// An object's metadata carries only the mark.
+    fn marked_gap(&self, next: u64, leading: bool) -> Option<u64> {
         match self.view.listed.range(next..self.front).next() {
             Some((start, _)) => self
                 .recorded(*start)
                 .is_some_and(|metadata| metadata.starts_after_gap)
                 .then_some(*start),
-            None => self.front_after_gap.then_some(self.front),
+            None => self
+                .front_gap_start
+                .is_some_and(|gap_start| {
+                    if leading {
+                        gap_start <= next
+                    } else {
+                        gap_start == next
+                    }
+                })
+                .then_some(self.front),
         }
     }
 

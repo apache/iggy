@@ -20,10 +20,13 @@
 //! other batch may start above the tail.
 
 use super::*;
-use iggy_binary_protocol::linked::{self, LinkedStart};
+use iggy_binary_protocol::linked::LinkedStart;
 
 const BODY_BYTES: usize = 4096;
 const SEGMENT_BYTES: u64 = (4 * BODY_BYTES) as u64;
+/// The WAL takes a marked batch above its tail wherever the gap starts: the
+/// segment chain checks are where that offset matters.
+const AFTER_GAP: LinkedStart = LinkedStart::AfterGap { gap_start: 1 };
 
 /// [`segment_prepare`] whose batch is marked linked, as `start` says.
 fn linked_prepare(
@@ -35,7 +38,13 @@ fn linked_prepare(
     let template = segment_prepare(op, parent, offset, BODY_BYTES);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
     let body = &mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..];
-    linked::mark_linked(body, start);
+    // The template's blob is no message layout, so the mark goes into the
+    // header as `linked::mark_linked` would stamp it, without the layout
+    // check.
+    let mut batch = BatchHeader::decode(&body[..BATCH_HEADER_SIZE]).unwrap();
+    batch.linked = Some(start);
+    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
+    batch.encode_into(body);
     let checksum = XxHash3_64::oneshot(body);
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
@@ -66,7 +75,7 @@ async fn given_a_batch_marked_after_a_gap_when_appended_should_open_a_segment_at
     let partition = tempdir().unwrap();
     let mut journal = owned_journal(partition.path()).await;
     let first = linked_prepare(1, 0, 0, LinkedStart::Next);
-    let after_gap = linked_prepare(2, first.header().checksum, 100, LinkedStart::AfterGap);
+    let after_gap = linked_prepare(2, first.header().checksum, 100, AFTER_GAP);
     let next = linked_prepare(3, after_gap.header().checksum, 101, LinkedStart::Next);
 
     journal
@@ -108,7 +117,7 @@ async fn given_an_empty_log_when_a_marked_batch_starts_above_zero_should_start_i
 {
     let partition = tempdir().unwrap();
     let mut journal = owned_journal(partition.path()).await;
-    let first = linked_prepare(1, 0, 1_000, LinkedStart::AfterGap);
+    let first = linked_prepare(1, 0, 1_000, AFTER_GAP);
     let next = linked_prepare(2, first.header().checksum, 1_001, LinkedStart::Next);
 
     journal
@@ -145,9 +154,9 @@ async fn given_a_batch_above_the_tail_when_it_is_not_marked_after_a_gap_should_r
     // The log only goes forward: a marked batch below the tail is refused too.
     let partition = tempdir().unwrap();
     let mut journal = owned_journal(partition.path()).await;
-    let first = linked_prepare(1, 0, 50, LinkedStart::AfterGap);
+    let first = linked_prepare(1, 0, 50, AFTER_GAP);
     journal.append(first.clone().into_frozen()).await.unwrap();
-    let below = linked_prepare(2, first.header().checksum, 10, LinkedStart::AfterGap);
+    let below = linked_prepare(2, first.header().checksum, 10, AFTER_GAP);
     assert!(journal.append(below.into_frozen()).await.is_err());
 }
 
@@ -158,7 +167,7 @@ async fn given_a_gap_segment_when_the_wal_is_checkpointed_and_rewritten_should_k
     let directory = partition.path().join("prepares-7");
     let mut journal = owned_journal(partition.path()).await;
     let first = linked_prepare(1, 0, 0, LinkedStart::Next);
-    let after_gap = linked_prepare(2, first.header().checksum, 100, LinkedStart::AfterGap);
+    let after_gap = linked_prepare(2, first.header().checksum, 100, AFTER_GAP);
     let next = linked_prepare(3, after_gap.header().checksum, 101, LinkedStart::Next);
     let dropped = linked_prepare(4, next.header().checksum, 102, LinkedStart::Next);
     journal

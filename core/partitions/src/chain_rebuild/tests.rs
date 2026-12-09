@@ -142,7 +142,7 @@ struct Local {
     anchors: BTreeMap<u64, SegmentAnchor>,
     sealed: Vec<(u64, u64)>,
     checkpoint_start: Option<u64>,
-    front_starts_after_gap: bool,
+    front_gap_start: Option<u64>,
 }
 
 impl Local {
@@ -155,7 +155,7 @@ impl Local {
             anchors: BTreeMap::new(),
             sealed: Vec::new(),
             checkpoint_start: None,
-            front_starts_after_gap: false,
+            front_gap_start: None,
         }
     }
 
@@ -171,7 +171,7 @@ impl Local {
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
-            front_starts_after_gap: self.front_starts_after_gap,
+            front_gap_start: self.front_gap_start,
         }
     }
 
@@ -846,7 +846,7 @@ fn given_a_gap_the_next_object_starts_after_when_rebuilding_should_walk_past_it(
 fn given_a_gap_up_to_a_front_that_starts_after_it_when_rebuilding_should_end_before_it() {
     let view = view(&[(0, 9)], 0, 100);
     let mut local = Local::new(100, 0, Some(9));
-    local.front_starts_after_gap = true;
+    local.front_gap_start = Some(10);
 
     assert_eq!(local.rebuild(&view).unwrap().records, vec![remote(0, 9)]);
 }
@@ -857,7 +857,7 @@ fn given_a_log_whose_first_object_starts_after_a_gap_when_rebuilding_should_trim
     mark_after_gap(&mut view, 100);
     mark_after_gap(&mut view, 200);
     let mut local = Local::new(300, 0, Some(209));
-    local.front_starts_after_gap = true;
+    local.front_gap_start = Some(210);
 
     let rebuilt = local.rebuild(&view).unwrap();
 
@@ -877,7 +877,7 @@ fn given_a_store_without_objects_below_a_front_that_starts_after_a_gap_when_rebu
  {
     let view = view(&[], 0, 100);
     let mut local = Local::new(100, 0, None);
-    local.front_starts_after_gap = true;
+    local.front_gap_start = Some(0);
 
     let rebuilt = local.rebuild(&view).unwrap();
 
@@ -905,6 +905,31 @@ fn given_a_gap_before_an_object_or_a_front_that_does_not_start_after_one_when_re
     assert_eq!(
         Local::new(210, 0, Some(209)).rebuild(&later_mark),
         Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+}
+
+/// The front's first batch names where its gap starts, so an object that
+/// lost its tail, or a lost object between the last one and the gap, leaves
+/// the walk below that offset.
+#[test]
+fn given_a_front_whose_gap_does_not_start_after_the_last_object_when_rebuilding_should_refuse() {
+    let after_object = view(&[(0, 9)], 0, 100);
+    for gap_start in [5, 9, 12, 99] {
+        let mut local = Local::new(100, 0, Some(99));
+        local.front_gap_start = Some(gap_start);
+        assert_eq!(
+            local.rebuild(&after_object),
+            Err(lost(10, 99, ChainLostReason::MissingObject)),
+            "gap from {gap_start}"
+        );
+    }
+
+    let mut local = Local::new(100, 0, Some(99));
+    local.front_gap_start = Some(50);
+    assert_eq!(
+        local.rebuild(&view(&[], 0, 100)),
+        Err(lost(0, 99, ChainLostReason::MissingObject)),
+        "a gap that starts above the first offset kept leaves offsets below it unaccounted for"
     );
 }
 

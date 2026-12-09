@@ -1447,7 +1447,8 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
 pub(super) fn starts_after_gap(prepare: &[u8]) -> bool {
     prepare
         .get(size_of::<PrepareHeader>()..)
-        .is_some_and(|body| linked::linked_start(body) == Some(LinkedStart::AfterGap))
+        .and_then(linked::linked_start)
+        .is_some_and(LinkedStart::is_after_gap)
 }
 
 /// Whether a message prepare carries a placed batch.

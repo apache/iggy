@@ -652,6 +652,7 @@ impl Origin {
                 batch_checksum: 0,
                 message_count: batch_row.message_count,
                 producer: None,
+                linked: None,
             },
             Placement {
                 object_id: object_id.get(),

@@ -864,7 +864,7 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         index_staging: PathBuf::new(),
         checksum: 0,
         linked: false,
-        starts_after_gap: false,
+        gap_start: None,
     };
     let mut scanned = ReuseScanned::default();
     scanned.reused.push((0, adopted));

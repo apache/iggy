@@ -403,7 +403,7 @@ async fn given_a_linked_backup_when_prepares_arrive_should_take_only_the_batch_t
     let after_gap = retained_prepare(&backup, 3);
     assert_eq!(
         linked::linked_start(&after_gap.as_slice()[size_of::<PrepareHeader>()..]),
-        Some(LinkedStart::AfterGap)
+        Some(LinkedStart::AfterGap { gap_start: 3 })
     );
 }
 

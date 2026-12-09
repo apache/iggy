@@ -40,8 +40,8 @@ use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
-use compio::io::AsyncWriteAtExt;
-use iggy_binary_protocol::linked::{self, LinkedStart};
+use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
 use server_common::fatal::NoteDescriptorExhaustion;
@@ -1082,16 +1082,19 @@ async fn load_segments(
         let follows_previous = planned.last().is_some_and(|previous| {
             previous.segment.end_offset.checked_add(1) == Some(start_offset)
         });
-        segment.starts_after_gap = !placed
-            && !follows_previous
-            && first_batch_starts_after_gap(
+        let gap_start = if placed || follows_previous {
+            None
+        } else {
+            first_batch_gap_start(
                 identity,
                 &messages_path,
                 start_offset,
                 bounds.messages_size,
                 &mut scratch,
             )
-            .await?;
+            .await?
+        };
+        segment.starts_after_gap = gap_start.is_some();
 
         planned.push(PlannedSegment {
             segment,
@@ -1100,6 +1103,7 @@ async fn load_segments(
             index_size: bounds.index_size,
             rebuilt_index_staging,
             recovered_empty,
+            gap_start,
         });
     }
 
@@ -1420,6 +1424,10 @@ struct PlannedSegment {
     /// The pair holds bytes but nothing in them decodes; pass C fences the
     /// files aside and reseeds empty ones instead of truncating.
     recovered_empty: bool,
+    /// Where the gap before a local segment starts, as its first batch
+    /// records it. `None` for a tiered segment, whose chain record carries
+    /// only the mark.
+    gap_start: Option<u64>,
 }
 
 impl PlannedSegment {
@@ -1452,6 +1460,7 @@ impl PlannedSegment {
             index_size: 0,
             rebuilt_index_staging: None,
             recovered_empty: false,
+            gap_start: None,
         }
     }
 }
@@ -1650,7 +1659,16 @@ async fn ensure_contiguous_chain(
                     previous.end_offset,
                 )
             });
-        let marked = previous.end_offset < next.start_offset && next.starts_after_gap;
+        // The first batch of a local segment records where its gap starts,
+        // under the batch checksum, so the segment before it must end just
+        // below that: a lost segment or a cut tail leaves its end lower. A
+        // tiered segment's chain record carries only the mark, which this
+        // node wrote after one of these checks passed.
+        let marked = previous.end_offset < next.start_offset
+            && next.starts_after_gap
+            && pair[1]
+                .gap_start
+                .is_none_or(|gap_start| previous.end_offset.checked_add(1) == Some(gap_start));
         if !anchored && !marked {
             return Err(identity.refusal(PartitionRecoveryRefusal::Hole {
                 previous_start: previous.start_offset,
@@ -1673,29 +1691,74 @@ async fn ensure_contiguous_chain(
     Ok(())
 }
 
-/// Whether the first batch of the segment file named for `start_offset` is a
-/// linked batch marked to continue the log above a gap, at that offset.
+/// Where the gap before the segment logged at `messages_path` starts.
+///
+/// It reads the first batch as [`first_batch_gap_start`] does, for a caller
+/// past recovery that holds no scanner: chain rebuild reads it for the first
+/// local segment.
+///
+/// # Errors
+/// The failure of a read of the file.
+pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Result<Option<u64>> {
+    let file = fs::File::open(messages_path).await?;
+    let size = file.metadata().await?.len();
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    let compio::BufResult(read, header) = file.read_exact_at(vec![0; COMMAND_HEADER_SIZE], 0).await;
+    read?;
+    let Some(header) = BatchHeader::decode(&header).ok().filter(|header| {
+        header.base_offset == start_offset
+            && header.total_size() as u64 <= size.min(MAX_RECOVERABLE_BATCH_BYTES)
+            && header.linked.is_some_and(LinkedStart::is_after_gap)
+    }) else {
+        return Ok(None);
+    };
+    let compio::BufResult(read, batch) = file.read_exact_at(vec![0; header.total_size()], 0).await;
+    read?;
+    Ok(decode_batch_slice(&batch)
+        .ok()
+        .and_then(|batch| batch.header.linked)
+        .and_then(LinkedStart::gap_start))
+}
+
+/// Where the gap before the segment file named for `start_offset` starts,
+/// when its first batch is a linked batch marked to continue the log above a
+/// gap, at that offset, and passes its checksum, which covers the mark.
 /// `size` is the length of the file that recovery keeps.
-async fn first_batch_starts_after_gap(
+async fn first_batch_gap_start(
     identity: PartitionIdentity<'_>,
     messages_path: &str,
     start_offset: u64,
     size: u64,
     scratch: &mut ScanScratch,
-) -> Result<bool, PartitionRecoveryError> {
+) -> Result<Option<u64>, PartitionRecoveryError> {
     if size < COMMAND_HEADER_SIZE as u64 {
-        return Ok(false);
+        return Ok(None);
     }
     let messages = open_messages_file(identity, messages_path).await?;
     let mut scanner = FileScanner::new(&messages, size, scratch);
     let header = scanner
         .slice_at(0, COMMAND_HEADER_SIZE)
         .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?
+        .and_then(|bytes| BatchHeader::decode(bytes).ok())
+        .filter(|header| {
+            header.base_offset == start_offset
+                && header.batch_length <= MAX_RECOVERABLE_BATCH_BYTES
+                && header.linked.is_some_and(LinkedStart::is_after_gap)
+        });
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let batch = scanner
+        .slice_at(0, header.total_size())
+        .await
         .map_err(|source| scan_read_failure(identity, messages_path, &source))?;
-    Ok(header.is_some_and(|bytes| {
-        linked::linked_start(bytes) == Some(LinkedStart::AfterGap)
-            && BatchHeader::decode(bytes).is_ok_and(|header| header.base_offset == start_offset)
-    }))
+    Ok(batch
+        .and_then(|batch| decode_batch_slice(batch).ok())
+        .and_then(|batch| batch.header.linked)
+        .and_then(LinkedStart::gap_start))
 }
 
 /// Unlink the partition directory's scratch leftovers: every `*.staging` spill
