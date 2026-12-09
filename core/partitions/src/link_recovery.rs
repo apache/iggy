@@ -224,7 +224,7 @@ impl StoredRecoveryPlan {
 ///
 /// A failed HEAD says nothing of the store, so it never ends the walk: the
 /// walk sends the HEAD of a segment it needs again after a backoff, and
-/// fails once [`STORE_WALK_HEAD_ATTEMPTS`] of them failed. Taking the store
+/// fails once `STORE_WALK_HEAD_ATTEMPTS` of them failed. Taking the store
 /// as ending there would drop every segment above it for good.
 ///
 /// # Errors
