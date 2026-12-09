@@ -22,9 +22,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use iggy::prelude::{
     AutoLogin, Client, ClusterClient, Credentials, Identifier, IggyClient, IggyClientBuilder,
-    IggyError, OptionKey, OptionSpec, OptionsScope, SystemClient, UserClient,
+    IggyError, IggyMessage, MessageClient, OptionKey, OptionSpec, OptionsScope, Partitioning,
+    SystemClient, TopicClient, TopicDetails, UserClient,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -34,11 +35,13 @@ use crate::auth::{AuthError, AuthenticatedPrincipal, PrincipalResolver, resolve_
 use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS};
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::validate_kafka_topic_name;
 use crate::bridge::topic_settings::TopicDefaults;
 
 mod change_log;
 mod cluster_id;
+mod consumer_offsets;
 mod coordinator_log;
 mod fetch;
 mod group_index;
@@ -47,6 +50,7 @@ mod offsets;
 mod produce;
 mod producer_ids;
 mod reach;
+mod shadows;
 mod topics;
 
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
@@ -60,6 +64,7 @@ pub(crate) use fetch::{FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionP
 use fetch::{FetchPool, LazyClient};
 use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
+pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
 pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing};
 pub(crate) use offsets::{LocatedRecord, RecordLookup};
@@ -68,6 +73,7 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
+use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
     TopicCreationOutcome, TopicLoad,
@@ -202,6 +208,8 @@ pub struct IggyBridge {
     topic_changes: Arc<watch::Sender<u64>>,
     /// The Kafka topics the change log shows. See [`IggyBridge::topic_shape`].
     topic_shapes: Arc<watch::Sender<Arc<TopicShapes>>>,
+    /// The shadows the bridge last saw, which name resolution reads. See `iggy_names`.
+    shadows: Arc<ShadowCatalog>,
     permissions: Arc<PermissionBoard>,
     /// Gets each topic that the change log shows deleted.
     topic_deletions: broadcast::Sender<DeletedTopic>,
@@ -211,6 +219,8 @@ pub struct IggyBridge {
     issued_producer_ids: producer_ids::IssuedProducerIds,
     /// The pings that say whether the bridge reaches Iggy. See [`IggyBridge::reach`].
     reach: ReachProbe,
+    /// The writer of `__consumer_offsets`, once `prepare_consumer_offsets` started it.
+    consumer_offsets: OnceCell<consumer_offsets::OffsetsFeed>,
 }
 
 /// The task that follows the change log. Dropping it stops the task.
@@ -302,11 +312,13 @@ impl IggyBridge {
             follower: FollowerTask::default(),
             topic_changes: Arc::new(watch::Sender::new(0)),
             topic_shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::default(),
             topic_deletions: broadcast::Sender::new(TOPIC_DELETIONS_CAPACITY),
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
+            consumer_offsets: OnceCell::new(),
         };
         bridge.follow_change_log().await;
         Ok(bridge)
@@ -327,9 +339,9 @@ impl IggyBridge {
     }
 
     /// What the change log last said of each Iggy user. A connection applies it to the
-    /// permissions its principal authenticated with.
+    /// permissions its principal authenticated with, and the SASL credential cache keeps a clone.
     #[must_use]
-    pub fn permission_board(&self) -> &PermissionBoard {
+    pub const fn permission_board(&self) -> &Arc<PermissionBoard> {
         &self.permissions
     }
 
@@ -388,6 +400,7 @@ impl IggyBridge {
             groups: self.group_index.feed(),
             topics: Arc::clone(&self.topic_changes),
             shapes: Arc::clone(&self.topic_shapes),
+            shadows: Arc::clone(&self.shadows),
             permissions: Arc::clone(&self.permissions),
             deletions: self.topic_deletions.clone(),
         };
@@ -403,31 +416,43 @@ impl IggyBridge {
             .unwrap_or_else(PoisonError::into_inner) = Some(tokio::spawn(run));
     }
 
-    /// Checks `kafka_topic` against Kafka's name rules and resolves its Iggy stream and topic.
+    /// Checks `kafka_topic` against Kafka's name rules and resolves its Iggy stream and topic, a
+    /// shadow's among them. See `iggy_names`.
     ///
     /// Creates nothing. `Metadata` owns topic creation.
     ///
     /// # Errors
     ///
     /// [`BridgeError::InvalidKafkaTopicName`] if the name fails Kafka's own rules.
-    /// [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
+    /// [`BridgeError::ShadowsLoading`] for a name that can name a shadow, before the bridge read
+    /// the shadows. [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
     pub fn topic_target(&self, kafka_topic: &str) -> Result<TopicTarget, BridgeError> {
         validate_kafka_topic_name("kafka_topic", kafka_topic)?;
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
+        let names = self.iggy_names(kafka_topic)?;
         Ok(TopicTarget {
-            stream_id: Identifier::named(stream_name).map_err(BridgeError::Iggy)?,
-            topic_id: Identifier::named(topic_name).map_err(BridgeError::Iggy)?,
+            stream_id: Identifier::named(&names.stream).map_err(BridgeError::Iggy)?,
+            topic_id: Identifier::named(&names.topic).map_err(BridgeError::Iggy)?,
         })
     }
 
-    /// Iggy stream and topic names `kafka_topic` resolves to.
+    /// The Iggy topic that `target` names. `None` when the stream or the topic does not exist.
     ///
-    /// Callers have already checked the Kafka name. Retention synonym memory is
-    /// keyed by this pair.
+    /// # Errors
+    ///
+    /// [`BridgeError::Iggy`] when the read fails. [`BridgeError::Timeout`] past `REQUEST_TIMEOUT`.
+    pub async fn get_topic(
+        &self,
+        target: &TopicTarget,
+    ) -> Result<Option<TopicDetails>, BridgeError> {
+        with_request_timeout(self.client.get_topic(&target.stream_id, &target.topic_id)).await
+    }
+
+    /// Whether `kafka_topic` names a shadow, by the shadows the bridge last saw. `false` before
+    /// it read them.
     #[must_use]
-    pub(crate) fn topic_identity(&self, kafka_topic: &str) -> (String, String) {
-        let (stream, topic) = self.config.topic_mapping.resolve(kafka_topic);
-        (stream.to_string(), topic.to_string())
+    pub fn is_shadow(&self, kafka_topic: &str) -> bool {
+        self.iggy_names(kafka_topic)
+            .is_ok_and(|names| names.origin.is_some())
     }
 
     /// Whether `kafka_topic` is no override's key yet resolves to an override's Iggy topic. See
@@ -442,6 +467,13 @@ impl IggyBridge {
     #[must_use]
     pub fn known_nodes(&self) -> KnownNodes {
         self.config.nodes.clone()
+    }
+
+    /// The gate of the bridge's sign-ins. A SASL login passes it too, so the gateway's sign-ins
+    /// take turns.
+    #[must_use]
+    pub fn sign_ins(&self) -> SignIns {
+        self.config.sign_ins.clone()
     }
 
     /// Settings of the topics the gateway creates, where the request names none.
@@ -518,6 +550,7 @@ impl IggyBridge {
             change_client,
             id_client,
             shared_client,
+            feed_client,
             (),
         ) = tokio::join!(
             self.produce_pool.close(),
@@ -530,6 +563,7 @@ impl IggyBridge {
             change_client,
             self.id_client.close(),
             sign_out_and_shut_down(&self.client),
+            self.close_consumer_offsets(),
             reach,
         );
         produce_clients
@@ -542,6 +576,7 @@ impl IggyBridge {
             .and(change_client)
             .and(id_client)
             .and(shared_client)
+            .and(feed_client)
     }
 
     /// Recovers a canceled metadata write before submitting a later, unsent one.
@@ -577,6 +612,57 @@ async fn write_with_recovery<T, F: Future<Output = Result<T, IggyError>>>(
             result => return result,
         }
     }
+}
+
+/// What [`send_settled`] does with an earlier send that Iggy cannot settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unsettled {
+    /// Fails the send, so nothing goes past the earlier one.
+    Fail,
+    /// Frees the lane and sends anyway. The earlier messages can then land late, or not at all.
+    Abandon,
+}
+
+/// Sends `messages` to `partition` on `client`. A send of the client that timed out or ended in
+/// doubt keeps its lane, and fails each later send there at once. So that send is settled first:
+/// it lands or proves refused before these messages go, and their order holds. When Iggy cannot
+/// tell how it ended, `unsettled` decides.
+pub(super) async fn send_settled(
+    client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    partition: u32,
+    messages: &mut [IggyMessage],
+    unsettled: Unsettled,
+) -> Result<(), BridgeError> {
+    let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();
+    let partitioning = Partitioning::partition_id(partition);
+    with_request_timeout(async {
+        loop {
+            match client
+                .send_messages(stream_id, topic_id, &partitioning, messages)
+                .await
+            {
+                Err(IggyError::LaneBlocked(operation)) => {
+                    let Err(error) = resolve_blocker(client, operation, deadline).await else {
+                        continue;
+                    };
+                    if unsettled == Unsettled::Fail {
+                        return Err(error);
+                    }
+                    debug!(%error, operation, "abandoning a send that Iggy could not settle");
+                    // A reconnect can have freed the lane already, so the send goes again
+                    // either way.
+                    if let Err(error) = client.abandon_operation(operation).await {
+                        debug!(%error, operation, "the lane of the abandoned send was free");
+                    }
+                }
+                sent => return sent,
+            }
+        }
+    })
+    .await
+    .map(drop)
 }
 
 async fn resolve_blocker(
@@ -632,6 +718,7 @@ impl IggyBridge {
             tls: crate::bridge::IggyTls::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         };
         let client = Arc::new(client);
@@ -652,25 +739,33 @@ impl IggyBridge {
             follower: FollowerTask::default(),
             topic_changes: Arc::new(watch::Sender::new(0)),
             topic_shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::default(),
             topic_deletions: broadcast::Sender::new(TOPIC_DELETIONS_CAPACITY),
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
+            consumer_offsets: OnceCell::new(),
         }
     }
 }
 
 /// A client for `config`, connected and signed in. See [`IggyBridge::connect`].
 ///
-/// Dials `config.address` first, then each node of the last roster, until one answers. A node
-/// that answers and refuses the sign-in ends the dial, since every node would refuse it.
+/// Waits for a slot of the sign-in gate, `config.sign_ins`. Then it dials `config.address`, then
+/// each node of the last roster, until one answers. A node that answers and refuses the sign-in
+/// ends the dial, since every node would refuse it.
 async fn connect_client(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     if config.address.trim().is_empty() {
         return Err(BridgeError::InvalidConfig(
             "Iggy address must not be empty".to_string(),
         ));
     }
+    config.sign_ins.run(dial(config)).await
+}
+
+/// [`connect_client`] once its sign-in may start.
+async fn dial(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     let mut failure = BridgeError::Iggy(IggyError::CannotEstablishConnection);
     for address in config.nodes.dial_order(&config.address) {
         match connect_client_to(config, &address).await {

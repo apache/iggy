@@ -25,6 +25,7 @@ use tracing::warn;
 
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::KnownNodes;
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::{TopicMapping, validate_identifier_name};
 use crate::bridge::topic_settings::TopicDefaults;
 use crate::env::parse_bool;
@@ -182,6 +183,9 @@ pub struct IggyBridgeConfig {
     /// The nodes of the last roster the bridge read, which each new client dials after `address`.
     /// No variable sets it: the bridge fills it, and every clone of this config shares it.
     pub nodes: KnownNodes,
+    /// The gate of the sign-ins of the bridge's clients. [`SignIns`] names the two that skip it.
+    /// No variable sets it, and every clone of this config shares it.
+    pub sign_ins: SignIns,
     /// Settings of the topics the gateway creates, where the request names none.
     pub topic_defaults: TopicDefaults,
 }
@@ -212,6 +216,7 @@ impl IggyBridgeConfig {
         "IGGY_KAFKA_TOPIC_RETENTION_MS",
         "IGGY_KAFKA_TOPIC_RETENTION_BYTES",
         "IGGY_KAFKA_TOPIC_DURABILITY",
+        "IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC",
     ];
 
     /// Builds config from `IGGY_KAFKA_*` env vars, defaulting to the Iggy server's own
@@ -296,6 +301,17 @@ impl IggyBridgeConfig {
             )?
         };
 
+        // Off by default: each commit then costs one more write to Iggy.
+        let topic_mapping = match std::env::var("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC") {
+            Ok(raw)
+                if parse_bool("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC", &raw)
+                    .map_err(BridgeError::InvalidConfig)? =>
+            {
+                topic_mapping.with_consumer_offsets()?
+            }
+            _ => topic_mapping,
+        };
+
         let max_message_size = match std::env::var("IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE") {
             Err(_) => DEFAULT_MAX_MESSAGE_SIZE,
             Ok(value) => value
@@ -346,6 +362,7 @@ impl IggyBridgeConfig {
             produce_sessions,
             idempotent_producers,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults,
         })
     }
@@ -395,6 +412,7 @@ mod tests {
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         }
     }

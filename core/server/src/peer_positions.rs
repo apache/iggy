@@ -48,15 +48,18 @@ use std::rc::Rc;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     GeoLog, GeoPosition, IdentityRead, KeyLayout, MAX_POSITIONS_OBJECT_LEN, ObjectStore,
     ObjectStoreError, PositionHolder, PositionsObject, StoreIdentity, TierExecutor, TierJobClass,
     TierJobRequest, TierScope, TierScopeToken,
 };
-use message_bus::MessageBus;
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::geo_positions::{GeoPositionSettings, PeerPositions, local_logs};
 use shard::metrics::ShardMetrics;
@@ -65,7 +68,7 @@ use shard::shards_table::PartitionShards;
 use tracing::{debug, warn};
 
 use crate::peer_manifests::{NodePlace, backoff, list_all, micros};
-use crate::shell::ServerShard;
+use crate::shell::{ShellBus, ShellShard};
 
 /// The listings of the geo peers' consumer group positions that shard 0
 /// runs.
@@ -125,7 +128,18 @@ impl PeerPositionLister {
 
     /// Start a pass of listings in a detached task, on shard 0, at most once
     /// an interval. A pass while that task runs starts nothing.
-    pub fn pass(&self, shard: &Rc<ServerShard>, now: IggyTimestamp, place: NodePlace) {
+    pub fn pass<B, MJ, S, SB>(
+        &self,
+        shard: &Rc<ShellShard<B, MJ, S, SB>>,
+        now: IggyTimestamp,
+        place: NodePlace,
+    ) where
+        B: ShellBus + Unpin,
+        MJ: JournalHandle + 'static,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        S: 'static,
+        SB: SuperblockStore + 'static,
+    {
         let Some(interval) = self.interval else {
             return;
         };
@@ -436,13 +450,45 @@ fn merged(objects: &Objects) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPosition
 }
 
 /// Hand every shard the positions of `origin` for the partitions it owns.
-fn hand_out(
-    shard: &ServerShard,
+fn hand_out<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     objects: &Objects,
     logs: &[shard::geo_positions::LocalLog],
     partition_shards: PartitionShards,
-) {
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    for (owner, partitions) in by_shard(objects, logs, partition_shards)
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(owner) = u16::try_from(owner) else {
+            continue;
+        };
+        shard.send_peer_positions(
+            owner,
+            PeerPositions {
+                origin: origin.to_owned(),
+                partitions,
+            },
+        );
+    }
+}
+
+/// The positions in `objects` of each partition of `logs`, by the shard that
+/// owns the partition. A position of a partition that `logs` lacks is left
+/// out: the pass keeps every object it read and hands it out again on each
+/// pass, so the position reaches the partition once it exists here.
+fn by_shard(
+    objects: &Objects,
+    logs: &[shard::geo_positions::LocalLog],
+    partition_shards: PartitionShards,
+) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
     let merged = merged(objects);
     let mut by_shard: Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> =
         vec![Vec::new(); usize::from(partition_shards.shard_count())];
@@ -460,18 +506,7 @@ fn hand_out(
             }
         }
     }
-    for (owner, partitions) in by_shard.into_iter().enumerate() {
-        let Ok(owner) = u16::try_from(owner) else {
-            continue;
-        };
-        shard.send_peer_positions(
-            owner,
-            PeerPositions {
-                origin: origin.to_owned(),
-                partitions,
-            },
-        );
-    }
+    by_shard
 }
 
 /// Whether this node leads a partition of a geo or shadow topic, as the
@@ -725,6 +760,56 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The local log of the topic of [`led_object`] with the partitions
+    /// `0..count`.
+    fn local_log(count: u32) -> shard::geo_positions::LocalLog {
+        shard::geo_positions::LocalLog {
+            log: led_object(0, &[]).key.log,
+            stream_id: 4,
+            topic_id: 5,
+            partitions: (0..count)
+                .map(|partition_id| {
+                    (
+                        partition_id,
+                        IggyNamespace::new(4, 5, partition_id as usize),
+                        9,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn handed_partitions(objects: &Objects, count: u32) -> Vec<u32> {
+        let mut handed: Vec<u32> =
+            by_shard(objects, &[local_log(count)], PartitionShards::new(1, false))
+                .into_iter()
+                .flatten()
+                .map(|(namespace, _, _)| u32::try_from(namespace.partition_id()).unwrap())
+                .collect();
+        handed.sort_unstable();
+        handed
+    }
+
+    #[test]
+    fn given_positions_of_partitions_this_cluster_lacks_when_handing_out_should_hand_them_once_the_partitions_exist()
+     {
+        let objects = Objects::from([(
+            "a".to_owned(),
+            (
+                "1".to_owned(),
+                led_object(0, &[(0, 10, 0), (1, 20, 0), (2, 30, 0), (3, 40, 0)]),
+            ),
+        )]);
+
+        assert_eq!(handed_partitions(&objects, 2), vec![0, 1]);
+        assert_eq!(
+            objects["a"].1.partitions.len(),
+            4,
+            "the object keeps the positions of the partitions not handed out"
+        );
+        assert_eq!(handed_partitions(&objects, 4), vec![0, 1, 2, 3]);
     }
 
     #[test]

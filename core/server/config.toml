@@ -665,11 +665,13 @@ previous_shared_secret = ""
 [cluster.tls]
 # When true every replica connection is wrapped in TLS 1.3 (ALPN
 # "iggy-replica") before the replica handshake runs. Requires
-# cluster.auth.enabled: TLS carries no client certificates, so it
-# authenticates the acceptor only; the PSK handshake authenticates the
-# peer, TLS supplies confidentiality. Off by default = plaintext replica
-# traffic. Enabling it is a coordinated-restart change: a TLS dialer
-# cannot talk to a plaintext acceptor or vice versa.
+# cluster.auth.enabled: the PSK handshake authenticates the peer and TLS
+# supplies confidentiality. Without voter_certificate_sha256 the dialer
+# presents no certificate, so TLS authenticates the acceptor only. With it,
+# both sides present cert_file and each checks the other's certificate.
+# Off by default = plaintext replica traffic. Enabling it is a
+# coordinated-restart change: a TLS dialer cannot talk to a plaintext
+# acceptor or vice versa.
 enabled = false
 
 # When true the node auto-generates a self-signed certificate at boot and
@@ -677,19 +679,59 @@ enabled = false
 # cert_file / key_file / ca_file are all required.
 self_signed = false
 
-# PEM certificate chain presented by this node's acceptor side.
+# PEM certificate chain this node presents as the acceptor, and also as the
+# dialer when voter_certificate_sha256 is set.
 cert_file = ""
 
 # PEM private key matching cert_file.
 key_file = ""
 
-# PEM trust anchor(s) the dialer verifies peer certificates against.
-# Unused when self_signed = true.
+# PEM trust anchor(s) the dialer verifies the acceptor's certificate
+# against. When voter_certificate_sha256 is set, the acceptor verifies the
+# dialer's certificate against them too. Unused when self_signed = true.
 # The dialer verifies each peer against the 'ip' string from that peer's
 # cluster.nodes entry, and that string is the TLS server name as well as a
 # literal IP, so every peer certificate needs a matching IP SAN. A
 # certificate carrying only DNS SANs fails verification.
 ca_file = ""
+
+# SHA-256 fingerprints of the voters' leaf certificates, 64 hex characters
+# each, indexed by replica ID, with "" for every ID no cluster.nodes entry
+# uses. Empty by default, which leaves peer authentication to the PSK
+# handshake. When set, a peer that announces a voter ID must present that
+# voter's certificate, and any other peer must present a certificate pinned
+# for no voter, checked by the dialer and the acceptor alike. Requires CA
+# TLS (enabled = true, self_signed = false).
+voter_certificate_sha256 = []
+
+# Admission of a node that no cluster.nodes entry lists, into a running
+# cluster. An operator creates the admission operation on the cluster first,
+# which prints its id and a one-time secret for this node.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.join]
+# When true and this node's --replica-id is not in cluster.nodes, the node
+# asks a seed for admission instead of refusing to boot. Requires
+# cluster.auth.enabled: the join link authenticates with the cluster secret
+# before the admission secret is sent. Off by default.
+enabled = false
+
+# Replica addresses (ip:port, literal IPs) of running members, tried in order.
+seeds = []
+
+# Id of the admission operation created for this node.
+operation_id = 0
+
+# This node's replica address (ip:port, literal IP), the one the admission
+# operation names. The node binds it and the members dial it.
+endpoint = ""
+
+# The admission secret printed when the operation was created, 64 hex
+# characters. Prefer the IGGY_CLUSTER_JOIN_SECRET env var (masked in logs,
+# never persisted). Needed only until the node is admitted. An admitted node
+# restarts from the slot, storage incarnation and replica endpoint it keeps
+# on disk.
+secret = ""
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]
@@ -701,16 +743,17 @@ skip_shard_zero_for_replicas = true
 
 # TCP links to each peer replica, at most the shard count. Link j carries the
 # frames of the shards in range j, so more links spread replication over more
-# shards. Every node must run the same value: the replica handshake refuses a
-# peer that differs. Shard counts may differ between nodes. A range with fewer
+# shards. Every node must use the same effective count. If nodes with different
+# shard counts derive different values, set a common count. A range with fewer
 # shards than there are peers puts links to two peers on one shard. With
 # skip_shard_zero_for_replicas on, range 0 keeps its links off shard 0, so it
 # needs one shard more than there are peers.
-replica_connections_per_peer = 1
+# Leave commented for automatic sizing from the allocated shards and cluster roster.
+# Uncomment to use exactly one link per peer. An environment override takes precedence.
+# replica_connections_per_peer = 1
 
 # When the server runs more than one shard, exclude shard 0 from client
-# placement. Off by default: client connections are short-lived and benefit
-# from shard-0 parallelism more than replicas do.
+# placement. By default, every shard can accept delegated client sockets.
 skip_shard_zero_for_clients = false
 
 # Place no partition on shard 0, so a stall of the metadata plane there cannot
@@ -1069,6 +1112,18 @@ change_log_activity_capacity = 16384
 # plane), a pipeline exists per partition, so raising this multiplies pinned
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
+# Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
+# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
+# transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
+# Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
+# These budgets do not impose a hard limit on total process memory.
+# If a maximum-size transfer cannot fit alongside the other budgets, boot warns and continues with one receive slot instead of rejecting a low-memory replica.
+# In that case, boot budgets half the host or cgroup memory for receives and sizes the other partition budgets from the remaining 25%, after the process reserve.
+# With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+# This preserves startup for small workloads. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory.
+# Boot does not lower transfer_artifact_bytes_max because it must accept the largest legal segment.
+
 # Retention is per topic, set at CreateTopic and readable on GetTopic:
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
@@ -1124,7 +1179,9 @@ change_log_activity_capacity = 16384
 # Per-partition active WAL and queued/in-flight prepare budget under both
 # durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB to 4 GiB.
 # The minimum accommodates the retained commit-point prepare and a maximum-size successor.
-# Checkpointing starts at half the byte budget.
+# Checkpointing starts at 3/8 to 5/8 of the byte budget, varied per partition and checkpoint.
+# The range ends at least one maximum-size prepare (64 MiB + 4 KiB) below the budget,
+# which lowers its top under about 171 MiB, to half the budget at the minimum.
 # Explicit requests or 1024 dirty files can trigger checkpointing sooner.
 # File barriers run with at most 16 concurrent operations. Temporary rewrites need extra disk
 # space. Lowering this budget preserves existing history and blocks new writes
@@ -1263,7 +1320,7 @@ evicted_ring_bytes_max = "64 MiB"
 # Must be > 0, and the share must be at least 1 byte.
 # Past its share, a shard sheds in three steps on each tick:
 # 1. The rings that grew earliest release batches to their segments, until
-#    the shard is one eighth under the share.
+#    the shard is one eighth or 1 MiB under the share, whichever is less.
 # 2. The partitions whose committed ops waited longest get a flush through
 #    their commit point. The flush moves those ops to the ring, where step 1
 #    releases their batches. A flush that cannot start, for example in a view
@@ -1313,7 +1370,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # state-transfer chunk requests. PER SHARD, and shard count defaults to core
 # count, so the process-wide high-water is this times the core count on top of
 # page cache -- keep that product in mind before raising it. The default is a
-# FIXED 2176 MiB: two sealed segments at the built-in 1 GiB segment ceiling,
+# 2176 MiB before boot-time lowering: two sealed segments at the built-in 1 GiB segment ceiling,
 # each of which can close one whole message_bus.max_message_size past its
 # target, which is why it is not 2 GiB. That ceiling is a compile-time
 # constant: no config key moves it, and a per-topic segment_size is refused
@@ -1321,7 +1378,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # floor(this / max(partition.transfer_artifact_bytes_max, 1 GiB + 64 MiB)),
 # minimum one. So raising transfer_artifact_bytes_max without raising this
 # lowers concurrency and can take it to one, serialising rejoins; boot warns
-# when it drops below two.
+# when it drops below two, including after boot-time lowering, and logs the effective cap.
 # Below one segment a single rejoining node thrashes the cache by itself and
 # every miss re-reads and re-hashes a whole segment to serve one 256 KiB chunk.
 # Running under the budget costs re-reads, not failures.
@@ -1330,7 +1387,7 @@ transfer_served_cache_bytes_max = "2176 MiB"
 
 # Alloc ceiling for ONE received state-transfer artifact, per shard. The
 # receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run at once. MUST cover the largest segment any topic may be
+# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with
@@ -1912,6 +1969,40 @@ handshake_grace = "10 s"
 # node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# An IAM role, usually of the peer's AWS account, that the node assumes with
+# STS AssumeRole, signed with the credentials above, to read an s3 peer. The
+# role trusts the node's role and grants s3:GetObject and s3:ListBucket on
+# the peer's bucket (and kms:Decrypt on its own KMS key, if any), and the
+# node's role may call sts:AssumeRole on it. STS is the one of the peer's
+# region unless AWS_ENDPOINT_URL_STS is set. external_id is the ExternalId
+# that the role's trust policy asks for, if any. Empty reads with the
+# credentials above directly. Only for the s3 backend. With keep_copy, the
+# node reads the peer's segments with the role and writes them itself, never
+# copying them inside the store.
+#role_arn = ""
+#external_id = ""
+# Keep a copy of every long-term segment that this peer publishes in this
+# cluster's own bucket, under "<prefix>/meta/peers/<origin>/", and serve the
+# peer's shadow topics from it, so they keep serving what the peer published
+# while the peer's whole region, its bucket too, is down. The primary of each
+# shadow partition copies each new segment as soon as it reads the manifest
+# that lists it, whether a consumer reads it or not, and the shadow serves the
+# segment once it is copied: the peer's data is stored twice and crosses
+# between the regions once, and new messages reach the shadow later by the
+# time of the copy. A segment whose copy keeps failing for 30 s is served from
+# the peer's bucket anyway. The copy follows the trims that the shadow topic
+# commits, and leaves with the shadow topic. Messages the peer did not publish
+# are not in it. It needs a [tiered_storage] backend on this node. Off by
+# default (IGGY_GEO_PEERS_0_KEEP_COPY for the first peer).
+#keep_copy = false
+# The topics of this peer that the copy holds, with the names the peer gives
+# them: "<stream>/<topic>", or "<stream>/*" for every topic of the stream. The
+# others are read from the peer's bucket as without keep_copy, and only the
+# listed ones are stored twice. Empty, the default, holds every topic. Needs
+# keep_copy = true. A topic that leaves the list has its copy deleted after
+# [tiered_storage] orphan_grace. As an environment variable:
+# IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'.
+#keep_copy_topics = []
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.

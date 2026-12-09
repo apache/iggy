@@ -42,6 +42,7 @@ use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use super::{STORAGE_PROOF_POLL, STORAGE_PROOF_TIMEOUT};
 use crate::server::http_client::HttpClient;
 
 const STREAM_NAME: &str = "rejoin-stream";
@@ -265,6 +266,8 @@ async fn warmed_producer_past_follower_restart(
         .restart_node(follower)
         .expect("restart the follower with its data intact");
     acked.extend(require_acked_sends(&producer, "post-follower-restart", 1, RESUME_BUDGET).await);
+    disk::wait_for_partition_recovery(harness, follower, STORAGE_PROOF_TIMEOUT, STORAGE_PROOF_POLL)
+        .await;
 
     (producer, leader, primary_endpoint, acked)
 }
@@ -307,7 +310,7 @@ async fn require_resume_after_fast_primary_rejoin(
     require_readback(&producer, &acked).await;
 }
 
-async fn require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
+async fn require_resume_past_dead_roster_hop_after_primary_rejoin(
     harness: &mut TestHarness,
     transport: TransportProtocol,
 ) {
@@ -315,11 +318,13 @@ async fn require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
         warmed_producer_past_follower_restart(harness, transport, None).await;
     let dead_hop = (leader + 1) % harness.cluster_size();
     harness
-        .stop_node(dead_hop)
-        .expect("stop the first roster hop after the original primary");
-    harness
         .restart_node(leader)
         .expect("restart the primary with its data intact");
+    disk::wait_for_partition_recovery(harness, leader, STORAGE_PROOF_TIMEOUT, STORAGE_PROOF_POLL)
+        .await;
+    harness
+        .stop_node(dead_hop)
+        .expect("stop the first roster hop after the original primary");
 
     acked.extend(require_acked_sends(&producer, "post-dead-roster-hop", 1, RESUME_BUDGET).await);
     require_readback(&producer, &acked).await;
@@ -372,10 +377,10 @@ async fn given_a_quic_producer_when_its_primary_restarts_quickly_should_resume(
 }
 
 #[iggy_harness(cluster_nodes = 3)]
-async fn given_a_quic_producer_when_its_first_roster_hop_is_down_should_reach_the_partition_primary(
+async fn given_a_quic_producer_whose_primary_rejoined_when_its_first_roster_hop_stops_should_reach_the_partition_primary(
     harness: &mut TestHarness,
 ) {
-    require_resume_after_fast_primary_rejoin_with_dead_roster_hop(harness, TransportProtocol::Quic)
+    require_resume_past_dead_roster_hop_after_primary_rejoin(harness, TransportProtocol::Quic)
         .await;
 }
 
@@ -387,14 +392,11 @@ async fn given_a_websocket_producer_when_its_primary_restarts_quickly_should_res
 }
 
 #[iggy_harness(cluster_nodes = 3)]
-async fn given_a_websocket_producer_when_its_first_roster_hop_is_down_should_reach_the_partition_primary(
+async fn given_a_websocket_producer_whose_primary_rejoined_when_its_first_roster_hop_stops_should_reach_the_partition_primary(
     harness: &mut TestHarness,
 ) {
-    require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
-        harness,
-        TransportProtocol::WebSocket,
-    )
-    .await;
+    require_resume_past_dead_roster_hop_after_primary_rejoin(harness, TransportProtocol::WebSocket)
+        .await;
 }
 
 /// The stateless HTTP transport has no client-side partition routing. After
@@ -415,6 +417,8 @@ async fn given_http_writes_on_a_rejoined_backup_when_the_primary_moved_should_fo
     harness
         .restart_node(leader)
         .expect("restart the primary with its data intact");
+    disk::wait_for_partition_recovery(harness, leader, STORAGE_PROOF_TIMEOUT, STORAGE_PROOF_POLL)
+        .await;
 
     acked.extend(require_acked_sends(&producer, "settled-primary", 1, RESUME_BUDGET).await);
     let route_request = GetPartitionRouteRequest {

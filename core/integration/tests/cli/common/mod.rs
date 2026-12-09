@@ -174,6 +174,20 @@ impl IggyCmdTest {
         }
     }
 
+    /// A cluster of `count` nodes whatever `IGGY_TEST_CLUSTER_NODES` says.
+    pub(crate) fn with_cluster(config: TestServerConfig, count: usize) -> Self {
+        let harness = TestHarnessBuilder::default()
+            .server(config)
+            .cluster_nodes(count)
+            .build()
+            .unwrap();
+
+        Self {
+            harness,
+            start_server: true,
+        }
+    }
+
     pub(crate) fn help_message() -> Self {
         Self::new(false)
     }

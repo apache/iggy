@@ -40,6 +40,8 @@ struct ErrorCodeTests {
         #expect(IggyErrorCode(rawValue: 2023) == .partitionResizeDisabled)
         #expect(IggyErrorCode(rawValue: 4042) == .invalidOptionValue)
         #expect(IggyErrorCode(rawValue: 5006) == .consumerGroupMemberNotFound)
+        #expect(IggyErrorCode(rawValue: 15000) == .clusterRevisionChanged)
+        #expect(IggyErrorCode.clusterAdmissionRefused.name == "cluster_admission_refused")
         #expect(IggyErrorCode.streamIdNotFound.name == "stream_id_not_found")
         #expect(Set(IggyErrorCode.allCases.map(\.name)).count == IggyErrorCode.allCases.count)
     }

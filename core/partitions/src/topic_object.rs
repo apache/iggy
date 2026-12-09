@@ -66,7 +66,9 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<TopicRead>>;
 
-    /// Store `object` under its key, over any object there.
+    /// Store `object` under its key, with the partition count of the object
+    /// there when that one counts more, see
+    /// [`TopicObject::put_keeping_count`].
     fn put(
         &self,
         object: TopicObject,
@@ -168,7 +170,7 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .with_bytes(MAX_TOPIC_OBJECT_LEN as u64);
         self.executor
             .submit(request, move |store| async move {
-                object.put(&*store, &layout).await
+                object.put_keeping_count(&*store, &layout).await.map(|_| ())
             })
             .boxed_local()
     }
@@ -415,11 +417,16 @@ where
             return;
         }
         let namespace_raw = self.namespace().inner();
+        let partition_id = self.namespace().partition_id();
         let key = self.topic_key();
         let check = &mut self.topic_object_check;
         check.running = None;
         let miss = match outcome {
-            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+            // A partition added to the topic writes to the store only once
+            // the object counts it, so the topic's tombstone deletes it too.
+            Ok(Ok(TopicRead::Found(object)))
+                if object.is_live() && partition_id < object.partition_count as usize =>
+            {
                 check.found = true;
                 debug!(
                     namespace_raw,
@@ -427,6 +434,9 @@ where
                     "found the object of the partition's geo topic; the partition takes messages"
                 );
                 return;
+            }
+            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+                "the object does not count this partition yet".to_owned()
             }
             Ok(Ok(TopicRead::Found(_))) => "the store holds the tombstone of the topic".to_owned(),
             Ok(Ok(TopicRead::Missing)) => "the object is not in the store yet".to_owned(),

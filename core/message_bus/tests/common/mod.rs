@@ -33,6 +33,7 @@ use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 use message_bus::ConnectionInstaller;
 use message_bus::client_listener::RequestHandler;
 use message_bus::replica::auth::{ChannelBinding, LinkPlacement, ReplicaAuth};
+use message_bus::replica::directory::PeerDirectory;
 use message_bus::replica::handshake::{
     CompatibleRelease, ReplicaHandshakeCtx, ReplicaTlsCtx, acceptor_handshake, binary_identity,
 };
@@ -131,7 +132,8 @@ pub fn set_replica_ctx_of_release(
     let compatible_releases = release
         .compatible_with
         .iter()
-        .map(|release| CompatibleRelease::new(release, STORAGE_FORMAT))
+        .copied()
+        .map(compatible_release)
         .collect();
     install_replica_ctx(
         bus,
@@ -169,6 +171,12 @@ fn install_replica_ctx(
 #[must_use]
 pub fn release_identity(release: &str) -> [u8; 32] {
     binary_identity(release, STORAGE_FORMAT)
+}
+
+/// The entry for `release` in the compatibility row of a test node.
+#[must_use]
+pub fn compatible_release(release: &str) -> CompatibleRelease {
+    CompatibleRelease::new(release, STORAGE_FORMAT)
 }
 
 /// [`set_replica_ctx`] variant with a replica TLS context attached.
@@ -219,6 +227,7 @@ pub fn self_signed_replica_tls_ctx(replica_count: u8) -> Rc<ReplicaTlsCtx> {
         })
         .collect();
     Rc::new(ReplicaTlsCtx {
+        voter_certificates: Vec::new(),
         server: Arc::new(server),
         client: Arc::new(client),
         peer_names,
@@ -312,6 +321,7 @@ pub async fn spawn_stalled_replica(
             acceptor_handshake(
                 &mut stream,
                 &ctx,
+                &PeerDirectory::default(),
                 preamble.dialer,
                 LinkPlacement {
                     links: layout.links(),

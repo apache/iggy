@@ -16,7 +16,8 @@
 // under the License.
 
 //! A relay between a bridge and a test `iggy-server` that holds back the polls of some partitions,
-//! as a node does that stops answering, or sends replies slowly, as a slow link does.
+//! or every send, as a node does that stops answering, or sends replies slowly, as a slow link
+//! does.
 
 #![allow(dead_code)]
 
@@ -43,12 +44,13 @@ const CHUNK: usize = 64 * 1024;
 
 /// A relay in front of a test server for every Iggy connection of one bridge.
 ///
-/// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and sends the kept
-/// ones on when the stall ends. Iggy then answers them late, on the connections they came in on.
-/// While [`Self::pace`] holds a rate, it passes replies back at that many bytes a second.
+/// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
+/// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
+/// ends. Iggy then answers them late, on the connections they came in on. While [`Self::pace`]
+/// holds a rate, it passes replies back at that many bytes a second.
 pub struct PollRelay {
     address: String,
-    stall: watch::Sender<bool>,
+    stall: watch::Sender<Stalls>,
     pace: watch::Sender<Option<u64>>,
     connections: Arc<AtomicUsize>,
 }
@@ -59,7 +61,7 @@ impl PollRelay {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("relay");
         let address = listener.local_addr().expect("relay address").to_string();
         let upstream = server.test_config().address;
-        let (stall, stalls) = watch::channel(false);
+        let (stall, stalls) = watch::channel(Stalls::default());
         let (pace, paces) = watch::channel(None);
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = Arc::clone(&connections);
@@ -93,9 +95,14 @@ impl PollRelay {
         config
     }
 
-    /// Starts or ends the stall. Ending it sends on every poll it kept.
+    /// Starts or ends the stall of polls. Ending it sends on every poll it kept.
     pub fn stall(&self, stall: bool) {
-        self.stall.send_replace(stall);
+        self.stall.send_modify(|stalls| stalls.polls = stall);
+    }
+
+    /// Starts or ends the stall of sends. Ending it sends on every send it kept.
+    pub fn stall_sends(&self, stall: bool) {
+        self.stall.send_modify(|stalls| stalls.sends = stall);
     }
 
     /// Passes replies back at `bytes_per_second`, or as they come with `None`.
@@ -109,13 +116,29 @@ impl PollRelay {
     }
 }
 
-/// Passes request frames on until a side closes. While `stalls` holds `true`, keeps each poll of
-/// a `stalled` partition, and sends the kept ones on once it turns `false`.
+/// What the relay holds back.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stalls {
+    /// The polls of the stalled partitions.
+    polls: bool,
+    /// Every send of messages.
+    sends: bool,
+}
+
+impl Stalls {
+    fn hold(self, frame: &[u8], stalled: &[u32]) -> bool {
+        (self.polls && polled_partition(frame).is_some_and(|polled| stalled.contains(&polled)))
+            || (self.sends && is_send(frame))
+    }
+}
+
+/// Passes request frames on until a side closes. Keeps each frame that `stalls` holds, and sends
+/// the kept ones on, in order, once it no longer does.
 async fn pass_requests(
     requests: OwnedReadHalf,
     writes: &mut OwnedWriteHalf,
     stalled: &[u32],
-    mut stalls: watch::Receiver<bool>,
+    mut stalls: watch::Receiver<Stalls>,
 ) {
     // Frames come through a channel, so the end of a stall never wakes the relay mid-frame.
     let (frames, mut incoming) = mpsc::channel(64);
@@ -125,8 +148,7 @@ async fn pass_requests(
         let frames = tokio::select! {
             frame = incoming.recv() => {
                 let Some(frame) = frame else { break };
-                let polled = polled_partition(&frame);
-                if *stalls.borrow() && polled.is_some_and(|polled| stalled.contains(&polled)) {
+                if stalls.borrow().hold(&frame, stalled) {
                     kept.push(frame);
                     continue;
                 }
@@ -136,10 +158,11 @@ async fn pass_requests(
                 if changed.is_err() {
                     break;
                 }
-                if *stalls.borrow_and_update() {
-                    continue;
-                }
-                std::mem::take(&mut kept)
+                let now = *stalls.borrow_and_update();
+                let (still, released) =
+                    std::mem::take(&mut kept).into_iter().partition(|frame| now.hold(frame, stalled));
+                kept = still;
+                released
             }
         };
         for frame in frames {
@@ -194,6 +217,13 @@ async fn pass_replies(
             tokio::time::sleep(Duration::from_micros(read * 1_000_000 / bytes_per_second)).await;
         }
     }
+}
+
+/// Whether a request frame sends messages.
+fn is_send(frame: &[u8]) -> bool {
+    frame
+        .get(offset_of!(RequestHeader, operation))
+        .is_some_and(|&operation| operation == Operation::SendMessages as u8)
 }
 
 /// The partition that a request frame polls, if it is a poll. The SDK sends a poll with options,

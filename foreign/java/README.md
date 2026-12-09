@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-This checkout builds `0.10.2-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
+This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.10.2-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
 }
 ```
 
@@ -72,7 +72,7 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.10.2-SNAPSHOT</version>
+        <version>0.10.3-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
@@ -611,6 +611,40 @@ consumer.shutdown().get();
 ```
 
 `shutdown()` stops a running loop after its current handler, counts the last message under `PROCESSING`, stores, moves offsets back under `OnRead`, and leaves the group.
+
+### Geo topic with its shadow topics
+
+`withShadows()` on the reader builder of a consumer group reads a geo topic and the shadow topic of each other datacenter as one `IggyGeoConsumer`. It joins a group of the same name on each topic, so offsets stay per log. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. A change of the reader builder after `build()` reaches no topic.
+
+```java
+IggyGeoConsumer consumer = client.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.manual()))
+        .withShadows()
+        .build()
+        .get();
+while (running) {
+    GeoReceivedMessage received;
+    try {
+        received = consumer.next().get();
+    } catch (ExecutionException error) {
+        // A GeoReadException of one topic: the consumer reads on.
+        continue;
+    }
+    // received.origin() tells where the message was written.
+    process(received.message());
+    consumer.commit(received.checkpoint()).get();
+}
+consumer.shutdown().get();
+```
+
+- The consumer finds the shadow streams of `orders`, such as `__shadow_dc-b_orders`, by `shadow_origin` and by name, and reads their topic `payments`. It lists the streams again every `discoveryInterval` (5 s by default): it starts to read a shadow topic that appears later without a restart, and stops reading one that is gone.
+- `origin()` is the `shadow_origin` of the shadow stream, or `GeoOrigin.local()` for the topic in this cluster, whose origin a client cannot read. Order holds within one origin and partition only. A topic that is slow or has no messages does not hold back the others.
+- `sources(GeoSources)` chooses the topics: `BOTH` (default), `LOCAL_ONLY` or `SHADOWS_ONLY`.
+- An error of one topic fails `next()` with a `GeoReadException` that names its origin, and the other topics are read on. A shadow topic that cannot be opened is reported once and tried again later. `seek(origin, partition, start)` moves a partition of one topic.
+- A message counts in its topic only once `next()` yields it. `shutdown()` stores nothing past the messages that the consumer read and did not yield, and a failed `seek` keeps them. Once a message is on its way to the future of `next()`, a cancel or a timeout of that future returns false, and the future completes with the message.
+- The futures of `next()` and `build()` complete on the thread of the consumer, which serves every topic, or on the thread that calls `next()`. A callback must not block: run blocking work with an async variant such as `thenApplyAsync` on an executor of the application.
+- `build()` refuses a standalone consumer, a group named by its id, and a transport that cannot list the streams. When it reads the topic in this cluster, it refuses a topic that is not a geo topic and a stream that is itself a shadow stream. The HTTP client has no reader.
 
 ### Transport notes
 

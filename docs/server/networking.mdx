@@ -22,7 +22,7 @@ Every request and reply on the stateful transports starts with a fixed 256-byte 
 
 ## Connection handling across shards
 
-The server runs one thread and runtime per selected shard (thread-per-core, shared-nothing), with CPU selection and optional pinning controlled by `[sharding]`. All listeners (every client transport) bind on shard 0 only. Shard 0's coordinator hands accepted plaintext TCP and WebSocket connections to peer shards round-robin by transferring the file descriptor at accept time. From then on the connection lives entirely on its shard. QUIC, TCP with TLS, WebSocket with TLS, and HTTP terminate on shard 0, because their per-connection state cannot move between threads. Sockets **never migrate** after accept: an operation that touches a partition owned by another shard rides the internal message bus instead.
+The server runs one thread and runtime per selected shard (thread-per-core, shared-nothing), with CPU selection and optional pinning controlled by `[sharding]`. All listeners (every client transport) bind on shard 0 only. For TCP and WebSocket, shard 0 transfers each accepted socket to an eligible shard using the [coordinator placement policy](/docs/clustering/configuration#coordinator-placement). The receiving shard runs any TLS or WebSocket handshake and serves the socket until it closes. QUIC and HTTP terminate on shard 0. Operations on partitions owned by other shards travel over the internal message bus.
 
 ## TCP
 

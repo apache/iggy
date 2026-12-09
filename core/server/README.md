@@ -48,8 +48,15 @@ Command-line arguments include `--replica-id`, `--fresh` (`-f`), `--with-default
 
 Deploy compatible server and SDK releases together. A rolling server upgrade requires a pair of stable releases listed in the [release compatibility table](#upgrade-recovery). For example, builds that require partition incarnation numbers reject control frames from older builds that send incarnation zero. Those builds cannot complete partition view changes together.
 
-The `IGGY-TIERED-SEGMENT-CHAIN-2` storage gate
-requires fresh storage and rejects older data directories without modifying them.
+The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
+`IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` and re-marks them.
+Every older marker requires fresh storage, and the gate rejects those directories
+without modifying them.
+The metadata snapshot keeps its streams in segment files, and snapshot format 23
+lists them. This build still reads formats 21 and 22, so a restart of all nodes on
+it keeps the data of such a directory. A build from before that change reads no
+format 23 snapshot. So boot replaces the marker ahead of every other write, and
+such a build then refuses the directory.
 A partition of a tiered topic keeps a chain file, and its older segments live
 only in the object store. A build from before tiered storage would read such a
 partition as one that lost data, so `IGGY-METADATA-CHANGE-LOG-2` data directories
@@ -78,7 +85,7 @@ wire change that SDKs from before this release cannot decode.
 
 The preceding storage format, `IGGY-METADATA-CHANGE-LOG-2`, used replica wire revision 3. It introduced batched session finalization (op 70) and refused directories marked `IGGY-METADATA-CHANGE-LOG-1` before writing to them.
 
-Server 0.10.1-edge.2 records the account revision and source personal access token used to establish a session. Replica wire revision 4 introduced its replicated registration and password-change requests. State transfer uses client table format `ICT6` and metadata snapshot format 21.
+Server 0.10.1-edge.2 records the account revision and source personal access token used to establish a session. Replica wire revision 4 introduced its replicated registration and password-change requests. State transfer in revision 4 uses client table format `ICT6` and metadata snapshot format 21.
 
 When moving from a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, start each replica with fresh storage. Boot refuses a directory marked `IGGY-METADATA-CHANGE-LOG-2`, `IGGY-METADATA-CHANGE-LOG-3` or `IGGY-TIERED-SEGMENT-CHAIN-1` before changing it. After upgrading from a build that predates the credential change, sign in again over HTTP or in the web UI.
 
@@ -86,7 +93,17 @@ Replica wire revision 5 lets a ReplicaHello carry the identities of the releases
 
 Replica wire revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics, and its partition state transfer sends every segment that the store holds as its chain record alone. To move from revision 4 or 5 to 6 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
-For an older storage marker, use an offline cutover with logical re-ingestion:
+Replica wire revision 7 adds the replicated `RollSegment` operation. To move from revision 4, 5 or 6 to 7 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
+
+Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
+
+Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
+
+Replica wire revision 10 raises the metadata snapshot to format 23, whose streams section lists segment files, and introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. It still reads formats 21 and 22. To move to it from revision 4, 5, 6, 7, 8 or 9 on `IGGY-TIERED-SEGMENT-CHAIN-2` or `IGGY-REVISION-CHECKSUMS-1`, stop every node, keep its data directory and restart all nodes on the new build.
+
+The first start replaces the marker, and an older build then refuses the directory. If you may need to roll back, take the backup in [Upgrade recovery](#upgrade-recovery) before that start.
+
+For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
    changes. While the old cluster is still readable, export the required messages
@@ -112,7 +129,7 @@ The server no longer generates a root password when `IGGY_ROOT_USERNAME` and `IG
 
 Releases up to 0.9 printed a generated password to stdout, and 0.9 also wrote it to the log file. Change any root password that was generated, and delete log files and container logs that still hold it. Snapshots redact that legacy log line.
 
-All data directories from earlier storage formats must be wiped before upgrading. The storage-format check rejects them before metadata replay. There is no in-place upgrade or automatic migration.
+The restart described above takes over a data directory marked `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2`. The storage-format check rejects a data directory with an older marker before metadata replay. There is no in-place upgrade or automatic migration for such a directory. Keep it unchanged and use the offline cutover above with a separate, empty storage path.
 
 After storage-format admission, a checkpoint above op 0 preserves initialized metadata. An empty checkpoint at op 0 does not prove that root exists. Without an initialized checkpoint, startup searches the current-format journal for root creation at op 1 because repair can write operations out of order. A journal with complete entries but no validated root creation is rejected before replay.
 
@@ -134,11 +151,7 @@ vote as a log without the latest writes and can drop acknowledged writes. Stop
 the cluster and upgrade every replica together. Older builds are not affected,
 because their frames carry incarnation zero and are rejected.
 
-Replica links now open with an 8-byte placement preamble, and the replica hello
-carries the link count. Nodes from earlier builds and newer nodes refuse each
-other's links, so stop the cluster and upgrade every replica together. Every
-node must run the same `cluster.coordinator.replica_connections_per_peer`. A
-node refuses a peer that runs another value. Shard counts may differ.
+Replica links open with an 8-byte placement preamble, and the replica hello carries the effective number of links per peer. Nodes that predate this preamble refuse links from newer builds, so stop the cluster and upgrade every replica together. Nodes with different shard counts can derive different link counts. If they do, set `cluster.coordinator.replica_connections_per_peer` to a common count that every node supports.
 
 Cluster metadata includes `replica_id`. Java's `ClusterNode` record adds a leading
 `replicaId` component, changing constructor calls and record patterns. C# callers
@@ -199,6 +212,10 @@ elections of other partitions.
 `/metrics` reports `partitions_in_view_change`, every partition of a shard in a
 view change, and `partition_view_change_votes_held`, the elections it holds
 back.
+
+After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
+
+On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
 
 The 10 ms tick of a shard visits only the partitions with work. A partition
 with nothing to commit, replicate, persist or repair sleeps until its next
@@ -391,8 +408,10 @@ revoked during that return hop, the response is denied and the batch can be lost
 Topics have an immutable `partition_resize_policy` creation option. The default,
 `mutable`, permits partition addition and deletion without a bounded cutover or
 per-key ordering across partition layouts. `fixed` rejects both operations with
-`PartitionResizeDisabled` (2023). Existing messages stay in their original
-partitions. Neither policy prevents retention or deletion of the topic.
+`PartitionResizeDisabled` (2023). `grow_only` permits addition and rejects
+deletion with `PartitionResizeDisabled`. Every geo topic has `grow_only`, and
+only a geo topic can have it. Existing messages stay in their original
+partitions. No policy prevents retention or deletion of the topic.
 Set the option through `TopicCreateOptions::partition_resize_policy`, HTTP's
 `options` map, or the CLI's `--set partition_resize_policy=fixed`.
 
@@ -1046,6 +1065,24 @@ Each `[[geo.peers]]` table gives the peer's `origin` and the keys of the peer's
 for `gcs`, with the keys of `[tiered_storage.gcs]`. A cluster reads at most 16
 peers.
 
+`keep_copy = true` in a peer's table makes this cluster copy each long-term
+segment that the peer publishes into its own store, under
+`<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
+it, and serve the peer's shadow topics from that copy alone: a shadow serves a
+segment once it is copied, and keeps serving the copy while the peer's region
+is down. It is off by default. `keep_copy_topics` limits the copy to some of
+the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
+peer gives them. Empty, the default, copies every topic. The [geo topics
+guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
+it costs and what it does not cover. Each shard exports, per peer, the
+segments and bytes its copies stored (`geo_peer_copied_segments_total`,
+`geo_peer_copied_bytes_total`), the passes that stopped early
+(`geo_peer_copy_failures_total`), the segments served from the peer because
+their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+objects it deleted
+(`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
+(`geo_peer_copy_behind_segments`).
+
 An `s3` peer signs with its static keys `access_key_id` and
 `secret_access_key` when both are set. The printed configuration never shows
 them. Without them, it takes the node's credentials in the order of the `s3`
@@ -1053,6 +1090,15 @@ backend: web identity, then the role of the EC2 instance. That role needs
 `s3:GetObject` and `s3:ListBucket` on the peer's bucket. Web identity calls STS
 in the region of `[tiered_storage]`, or in the peer's region when that is
 empty, unless `AWS_ENDPOINT_URL_STS` is set.
+
+With `role_arn`, an `s3` peer signs with the credentials of that IAM role,
+usually one of the peer's AWS account. The node fetches them from STS with
+`AssumeRole`, signed with the credentials above, in the peer's region unless
+`AWS_ENDPOINT_URL_STS` is set, and refreshes them before they expire.
+`external_id` is the `ExternalId` that the role's trust policy asks for. The
+printed configuration never shows it. Both keys are refused on `fs` and `gcs`
+peers. With `keep_copy`, the node reads such a peer's segments with the role and
+writes them to its own store, never copying them inside the store.
 
 A node on which neither source can be chosen does not start: it has no web
 identity variables and `AWS_EC2_METADATA_DISABLED` is `true`. A node that
@@ -1420,12 +1466,12 @@ A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `no
 
 Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
 
-A geo topic keeps its name, its partition count and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `fixed` on it, so adding or deleting its partitions returns `PartitionResizeDisabled` (2023). An update of its name or of any other option returns `OptionNotUpdatable` (4103).
+A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023). A new partition takes sends once the topic's object in the store counts it, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
 Unset, each node applies its own setting. An update can change them, and a reset of one returns `OptionNotResettable` (4104). A normal topic that sets one returns `InvalidOptionValue` (4042). See [durations of a geo topic](docs/GEO_TOPICS.md#durations-of-a-geo-topic).
 
-A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `fixed`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
+A create that sets `tiered_storage` to `true`, or a `partition_resize_policy` other than `grow_only`, on a geo topic returns `InvalidOptionValue` (4042). A geo topic in an encrypted stream returns `FeatureUnavailable` (5), because its sends reach the object store before the stream's encryption runs.
 
 Both keys are critical. A node on a build without them refuses a topic that sets them, and does not serve it as a normal topic.
 
@@ -1527,11 +1573,15 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocol 0.12.3 at login. Replica wire revision 6 is checked separately when servers connect.
+This checkout accepts client protocol 0.12.3 at login. Replica wire revision 10 is checked separately when servers connect.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot format 21 is the only readable format. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4 or 5 cluster already on the current storage marker and snapshot format can reuse its directories in a coordinated restart to revision 6.
+Metadata snapshot formats 21, 22 and 23 are readable, and this build writes 23. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
+
+A revision 4, 5, 6, 7, 8 or 9 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` or `IGGY-REVISION-CHECKSUMS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 10. An older build then refuses them. See [Upgrading](#upgrading).
+
+Each node keeps its format 21 or 22 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 23 snapshot. Until then a state transfer can ship the older snapshot.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The
@@ -1545,7 +1595,7 @@ Replacing the binary does not migrate old data. Use the offline re-ingestion
 procedure above for an upgrade. A recovery from a backup must use a separately
 verified, compatible backup; copying a format marker is not a migration.
 
-Within compatible `IGGY-TIERED-SEGMENT-CHAIN-2` storage, this release reads superblock
+Within compatible `IGGY-METADATA-SEGMENTS-1` storage, this release reads superblock
 envelope versions 1 and 2 and writes version 2. Legacy 66- and 74-byte consensus
 records remain readable. New records atomically retain an adopted view, its
 advertised head and exact prepare headers alongside the existing consensus state.
@@ -1581,7 +1631,25 @@ does not repair those records automatically.
 Partition directories hold a `created.revision` file with the revision that
 created the partition. Recovery deletes a directory whose file names an older
 revision. The partition then starts empty, as if it had no directory, and in a
-cluster the replica copies its data from the other replicas.
+cluster the replica copies its data from the other replicas. The file carries a
+checksum. Recovery refuses a partition whose file fails it and keeps the
+directory. It does the same if the file names an older revision than the
+initialization record described below. To serve the partition again, stop the
+node, copy that record over the file and restart the node.
+
+Builds with storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` wrote the file as 8
+bytes without a checksum. Recovery accepts such a file if the initialization
+record does not contradict it. Once the partition loads, recovery writes both
+again with a checksum, so the first start of a node with many partitions takes
+longer.
+
+Those builds cannot read a file with a checksum. The first start on this build
+replaces the storage marker, so they refuse the data directory from then on, and
+replacing the binary is not a rollback. Before the first start, stop every node
+and copy its complete data directory, with the storage marker, the metadata, the
+partition directories and `partition-initialization`. To roll back, stop every
+node, restore the copies on all of them and start the old build. Everything
+written after the copy is lost.
 
 A directory that an older server made has no such file. A delete that did not
 finish before a restart leaves such a directory on disk, and a later create
@@ -1619,7 +1687,7 @@ Before a partition can serve, initialization publishes its incarnation in
 directory. This atomic record remains outside the partition directory, including
 after that directory is lost. Preserve it with metadata and partition backups.
 
-Storage format `IGGY-TIERED-SEGMENT-CHAIN-2` requires this initialization record. The server refuses older directories before writing to them.
+Storage formats since `IGGY-TIERED-SEGMENT-CHAIN-2` require this initialization record. The server refuses older directories before writing to them.
 
 Retirement also writes `retirement.fence` in that external namespace directory
 before counting a permanently failed partition as retired. The fence names the

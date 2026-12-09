@@ -25,26 +25,27 @@
 //! buffer: `kafka_protocol` slices them out of the `Bytes` without a copy.
 
 use bytes::Bytes;
+use iggy_kafka_wire::describe_log_dirs;
 use kafka_protocol::messages::{
     AlterConfigsResponse, CreatePartitionsResponse, CreateTopicsResponse, DeleteGroupsResponse,
     DeleteTopicsResponse, DescribeAclsResponse, DescribeClusterResponse, DescribeConfigsResponse,
-    DescribeGroupsResponse, FetchResponse, FindCoordinatorResponse, HeartbeatResponse,
-    IncrementalAlterConfigsResponse, InitProducerIdResponse, JoinGroupResponse, LeaveGroupResponse,
-    ListGroupsResponse, ListOffsetsResponse, MetadataResponse, OffsetCommitResponse,
-    OffsetDeleteResponse, OffsetFetchResponse, ProduceResponse, SaslAuthenticateResponse,
-    SaslHandshakeResponse, SyncGroupResponse,
+    DescribeGroupsResponse, DescribeLogDirsResponse, FetchResponse, FindCoordinatorResponse,
+    HeartbeatResponse, IncrementalAlterConfigsResponse, InitProducerIdResponse, JoinGroupResponse,
+    LeaveGroupResponse, ListGroupsResponse, ListOffsetsResponse, MetadataResponse,
+    OffsetCommitResponse, OffsetDeleteResponse, OffsetFetchResponse, ProduceResponse,
+    SaslAuthenticateResponse, SaslHandshakeResponse, SyncGroupResponse,
 };
 use kafka_protocol::protocol::Decodable;
 
 use crate::protocol::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
     API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_ACLS, API_KEY_DESCRIBE_CLUSTER,
-    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_FETCH, API_KEY_FIND_COORDINATOR,
-    API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_INIT_PRODUCER_ID,
-    API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_OFFSET_FETCH,
-    API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, API_KEY_SYNC_GROUP,
-    ERROR_NONE,
+    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_DESCRIBE_LOG_DIRS, API_KEY_FETCH,
+    API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS,
+    API_KEY_INIT_PRODUCER_ID, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE,
+    API_KEY_SYNC_GROUP, ERROR_NONE,
 };
 
 /// Calls `found` with each error code other than NONE in `body`, the response to a request of
@@ -100,6 +101,16 @@ pub(super) fn error_codes(
         }
         API_KEY_OFFSET_DELETE => scan::<OffsetDeleteResponse>(version, body, each),
         API_KEY_DESCRIBE_CLUSTER => scan::<DescribeClusterResponse>(version, body, each),
+        // `kafka_protocol` decodes to v4. v5 adds a flag per log directory.
+        API_KEY_DESCRIBE_LOG_DIRS if version > describe_log_dirs::CODEC_MAX_VERSION => {
+            match describe_log_dirs::v5_error_codes(body) {
+                Ok(codes) => codes.into_iter().for_each(each),
+                Err(error) => {
+                    tracing::debug!(%error, "could not read the error codes of a response");
+                }
+            }
+        }
+        API_KEY_DESCRIBE_LOG_DIRS => scan::<DescribeLogDirsResponse>(version, body, each),
         _ => {}
     }
 }
@@ -259,6 +270,15 @@ impl ErrorCodes for DeleteTopicsResponse {
 
 impl ErrorCodes for DescribeConfigsResponse {
     fn each_code(&self, each: &mut dyn FnMut(i16)) {
+        for result in &self.results {
+            each(result.error_code);
+        }
+    }
+}
+
+impl ErrorCodes for DescribeLogDirsResponse {
+    fn each_code(&self, each: &mut dyn FnMut(i16)) {
+        each(self.error_code);
         for result in &self.results {
             each(result.error_code);
         }
@@ -719,6 +739,34 @@ mod tests {
         ]
     }
 
+    /// `DescribeLogDirs` at v4, which `kafka_protocol` decodes, and at v5, which it does not.
+    fn log_dir_cases() -> Vec<Case> {
+        vec![
+            (
+                API_KEY_DESCRIBE_LOG_DIRS,
+                4,
+                encoded(&log_dirs_response(), 4),
+                vec![31, 56],
+            ),
+            (
+                API_KEY_DESCRIBE_LOG_DIRS,
+                5,
+                describe_log_dirs::encode_response(5, &log_dirs_response())
+                    .expect("a v5 response encodes"),
+                vec![31, 56],
+            ),
+        ]
+    }
+
+    fn log_dirs_response() -> DescribeLogDirsResponse {
+        DescribeLogDirsResponse::default()
+            .with_error_code(31)
+            .with_results(vec![
+            kafka_protocol::messages::describe_log_dirs_response::DescribeLogDirsResult::default()
+                .with_error_code(56),
+        ])
+    }
+
     /// One response per type, and per shape where the codes move between versions. Each level
     /// carries a code of its own, so a walker that skips a level loses its code.
     #[test]
@@ -728,9 +776,10 @@ mod tests {
             offset_fetch_cases(),
             group_cases(),
             other_cases(),
+            log_dir_cases(),
         ]
         .concat();
-        assert_eq!(cases.len(), 28);
+        assert_eq!(cases.len(), 30);
         for (api_key, version, body, expected) in cases {
             assert_eq!(
                 codes(api_key, version, &body),

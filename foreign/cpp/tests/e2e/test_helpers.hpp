@@ -27,6 +27,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -46,6 +47,16 @@ inline iggy::ffi::Identifier make_numeric_identifier(const std::uint32_t value) 
     iggy::ffi::Identifier identifier;
     identifier.set_numeric(value);
     return identifier;
+}
+
+// The bridge answers a lookup of a resource that does not exist with an empty vector. A test that
+// needs the resource fails at the lookup when it is missing.
+template <typename Value>
+Value require_found(rust::Vec<Value> found) {
+    if (found.empty()) {
+        throw std::runtime_error("The resource does not exist");
+    }
+    return std::move(found[0]);
 }
 
 inline rust::Vec<std::uint8_t> to_payload(const std::string &s) {
@@ -161,8 +172,9 @@ inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::ffi::
     constexpr auto assignment_timeout       = std::chrono::seconds(10);
     constexpr auto assignment_poll_interval = std::chrono::milliseconds(100);
     const auto deadline                     = std::chrono::steady_clock::now() + assignment_timeout;
+    iggy::ffi::ErrorInfo error_info{};
     while (true) {
-        const auto group = client->get_consumer_group(stream_id, topic_id, group_id);
+        const auto group = require_found(client->get_consumer_group(stream_id, topic_id, group_id, error_info));
         std::set<std::uint32_t> assigned;
         std::uint32_t fewest = group.partitions_count;
         std::uint32_t most   = 0;
@@ -224,7 +236,7 @@ class E2ETestFixture : public ::testing::Test {
             return nullptr;
         }
 
-        EXPECT_NO_THROW(client->connect());
+        EXPECT_NO_THROW(client->connect(error_info));
         EXPECT_NO_THROW(client->login_user("iggy", "iggy", error_info));
 
         return client;
@@ -465,7 +477,7 @@ class E2ETestFixture : public ::testing::Test {
         ClientPtr cleanup_client{nullptr, iggy::ffi::delete_client};
         ASSERT_NO_THROW(cleanup_client.reset(iggy::ffi::new_connection({})));
         ASSERT_NE(cleanup_client, nullptr);
-        ASSERT_NO_THROW(cleanup_client->connect());
+        ASSERT_NO_THROW(cleanup_client->connect(error_info));
         ASSERT_NO_THROW(cleanup_client->login_user("iggy", "iggy", error_info));
         cleanup(cleanup_client.get());
     }
@@ -477,7 +489,7 @@ class E2ETestFixture : public ::testing::Test {
             cleanup_client.reset(iggy::ffi::new_connection({}));
             if (cleanup_client != nullptr) {
                 iggy::ffi::ErrorInfo error_info{};
-                cleanup_client->connect();
+                cleanup_client->connect(error_info);
                 cleanup_client->login_user("iggy", "iggy", error_info);
                 cleanup(cleanup_client.get());
             }

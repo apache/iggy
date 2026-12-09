@@ -23,6 +23,7 @@
 //! same condition as a header, but only the JSON API answers a missing
 //! bucket with a body on every call and lists from a start key.
 
+mod copy;
 pub mod credentials;
 mod json;
 
@@ -43,6 +44,7 @@ use url::Url;
 
 pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -124,12 +126,17 @@ pub struct GcsStore {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// Whether the endpoint is a host of Google, so that a server-side copy
+    /// reaches every bucket of GCS.
+    google: bool,
     /// The bucket, encoded as a path segment.
     bucket_segment: String,
     bucket: String,
     auth: GcsAuth,
     /// Whether [`ObjectStore::parts_limits`] offers uploads in parts.
     uploads_in_parts: bool,
+    /// The token of each unfinished rewrite, for its retry to resume.
+    rewrites: RefCell<copy::RewriteTokens>,
 }
 
 /// One page of the versions of the objects under a prefix.
@@ -199,10 +206,12 @@ impl GcsStore {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{authority}"),
+            google,
             bucket_segment: encode(&config.bucket),
             bucket: config.bucket,
             auth: config.auth,
             uploads_in_parts: google,
+            rewrites: RefCell::default(),
         })
     }
 
@@ -259,9 +268,14 @@ impl GcsStore {
             self.bucket_segment,
             encode(key)
         );
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => url.push_str("&ifGenerationMatch=0"),
+            // The etag of an object of this provider is its generation.
+            PutMode::IfMatch(etag) => {
+                url.push_str("&ifGenerationMatch=");
+                url.push_str(&encode(etag));
+            }
         }
         let metadata = UploadMetadata {
             name: key,
@@ -530,6 +544,10 @@ impl GcsStore {
         match mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => url.push_str("?ifGenerationMatch=0"),
+            PutMode::IfMatch(etag) => {
+                url.push_str("?ifGenerationMatch=");
+                url.push_str(&encode(etag));
+            }
         }
         let body = compose_request(sources, metadata, crc32c);
         let headers = [("content-type", "application/json".to_owned())];
@@ -900,6 +918,30 @@ impl ObjectStore for GcsStore {
                 upload.key
             ))),
         }
+    }
+
+    /// `objects.rewrite`, called again with its token until it is done.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, &|| Ok(())).await
+    }
+
+    /// Asks `admits` before each call of the rewrite, as one copy can take
+    /// several.
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, admits).await
     }
 
     /// Deletes every version of the temporary objects of the upload, also
@@ -1488,6 +1530,23 @@ mod tests {
         assert_eq!(
             store.list_url("", None, 1000, None),
             "https://storage.googleapis.com/storage/v1/b/segments/o?maxResults=1000"
+        );
+    }
+
+    #[test]
+    fn given_an_etag_when_building_the_upload_should_ask_for_that_generation() {
+        let store = GcsStore::new(config(DEFAULT_ENDPOINT)).unwrap();
+        let options = PutOptions {
+            mode: PutMode::IfMatch("1700000000000042".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let replace = store.upload("iggy/a", &options);
+
+        assert_eq!(
+            replace.url,
+            "https://storage.googleapis.com/upload/storage/v1/b/segments/o\
+             ?uploadType=multipart&name=iggy%2Fa&ifGenerationMatch=1700000000000042"
         );
     }
 

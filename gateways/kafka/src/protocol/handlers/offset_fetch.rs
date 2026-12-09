@@ -603,7 +603,14 @@ async fn read_listed_topic(
     calls: &OffsetCalls,
 ) -> core::result::Result<Option<TopicAnswer>, BridgeError> {
     let target = bridge.topic_target(&topic.kafka_topic)?;
-    match bridge.holds_offset_group(group, &target, calls).await {
+    // Iggy keeps the offsets that another datacenter moved without a group here, so a geo topic
+    // and a shadow are read by name.
+    let held = if topic.geo {
+        Ok(true)
+    } else {
+        bridge.holds_offset_group(group, &target, calls).await
+    };
+    match held {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         // A topic deleted since the listing holds no offsets.

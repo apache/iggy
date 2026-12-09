@@ -1,0 +1,563 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// One cap holds the bytes of every send that has not reached its
+/// partition, whether its object is open, waits for an upload or uploads.
+/// It holds for a send that fits in the share of its own partition.
+#[compio::test]
+async fn given_fresh_bytes_at_the_cap_when_a_send_arrives_should_answer_it_and_keep_nothing_of_it()
+{
+    // Larger than the share of its partition, the first send gets in
+    // because nothing of its partition waits.
+    let first_bytes =
+        usize::try_from(FRESH_PENDING_BYTES_MAX - 3 * FRESH_PARTITION_PENDING_BYTES_MAX / 2)
+            .unwrap();
+    let send_bytes = usize::try_from(FRESH_PARTITION_PENDING_BYTES_MAX * 7 / 8).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let second = place_other_partition(&owner);
+    let third = place_partition(&owner, IggyNamespace::new(0, 0, 2));
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+
+    pumped(&owner, async {
+        // One object uploads and the other waits for its slot, so the open
+        // window is empty when the cap is reached.
+        let held = [
+            submit_send_when_room(&owner, 1, first_bytes).await,
+            submit_send_to_when_room(&owner, second, 2, send_bytes).await,
+        ];
+        until(&owner, |owner| owner.metrics().fresh_load_value().3 == 2).await;
+        let pending = owner.fresh_pending_bytes(third);
+        let refused = submit_send_to(&owner, third, 3, send_bytes);
+        until(&owner, |_| !refused.is_empty()).await;
+
+        assert!(refused.try_recv().unwrap().is_some());
+        assert!(held.iter().all(|answer| answer.is_empty()));
+        let (_, denied, in_flight, staged) = owner.metrics().fresh_load_value();
+        assert_eq!((denied, in_flight, staged), (1, 1, 2));
+        assert_eq!(owner.metrics().fresh_cap_denials_value(), (0, 1));
+        assert_eq!(owner.fresh_pending_bytes(third), pending);
+        assert_eq!(uploader.started(), 1);
+    })
+    .await;
+
+    assert_eq!(committed_sends(&owner), 0);
+}
+
+/// Two sends of 6 MiB: the first to [`namespace`], and the second, while the
+/// upload of the first waits, to the same partition or to another one. The
+/// shard keeps `bounds` as its cap and share, or its defaults without them.
+/// Returns how many of the two sends committed, and the denials of the share
+/// and of the cap.
+#[allow(clippy::future_not_send)]
+async fn two_large_sends(
+    bounds: Option<(u64, u64)>,
+    to_another_partition: bool,
+) -> (u64, (u64, u64)) {
+    let send_bytes = 6 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let second_partition = if to_another_partition {
+        place_other_partition(&owner)
+    } else {
+        namespace()
+    };
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    if let Some((shard_bytes, partition_bytes)) = bounds {
+        owner.set_fresh_pending_bytes(shard_bytes, partition_bytes);
+    }
+    let committed_of_both = |owner: &IoTestShard| {
+        if to_another_partition {
+            committed(owner, namespace()) + committed(owner, second_partition)
+        } else {
+            committed(owner, namespace())
+        }
+    };
+
+    pumped(&owner, async {
+        let _first = submit_send_when_room(&owner, 1, send_bytes).await;
+        until(&owner, |_| uploader.started() == 1).await;
+        let _second = submit_send_to_when_room(&owner, second_partition, 2, send_bytes).await;
+        until(&owner, |owner| {
+            let (_, denied, _, staged) = owner.metrics().fresh_load_value();
+            denied + u64::try_from(staged).unwrap() == 2
+        })
+        .await;
+        let taken = u64::try_from(owner.metrics().fresh_load_value().3).unwrap();
+        for attempt in 0..usize::try_from(taken).unwrap() {
+            until(&owner, |_| uploader.started() == attempt + 1).await;
+            uploader.settle(attempt, true);
+        }
+        until(&owner, |owner| committed_of_both(owner) == taken).await;
+        (
+            committed_of_both(&owner),
+            owner.metrics().fresh_cap_denials_value(),
+        )
+    })
+    .await
+}
+
+/// Sends of several MiB to one partition pass its default share of 8 MiB.
+/// A share raised above both takes them, and the default turns the second
+/// away.
+#[compio::test]
+async fn given_a_raised_partition_share_when_two_sends_to_one_partition_pass_the_default_should_take_both()
+ {
+    let raised = (
+        4 * FRESH_PENDING_BYTES_MAX,
+        2 * FRESH_PARTITION_PENDING_BYTES_MAX,
+    );
+
+    assert_eq!(
+        Box::pin(two_large_sends(None, false)).await,
+        (1, (1, 0)),
+        "the default share"
+    );
+    assert_eq!(
+        Box::pin(two_large_sends(Some(raised), false)).await,
+        (2, (0, 0)),
+        "a share of 16 MiB"
+    );
+}
+
+/// The cap of the shard holds at the value it was given: a send to a
+/// partition that has nothing waiting is turned away once the waiting sends
+/// of the shard would pass it, where the default takes it.
+#[compio::test]
+async fn given_a_lowered_shard_cap_when_sends_to_two_partitions_pass_it_should_answer_the_second() {
+    let lowered = (10 * 1024 * 1024, FRESH_PARTITION_PENDING_BYTES_MAX);
+
+    assert_eq!(
+        Box::pin(two_large_sends(None, true)).await,
+        (2, (0, 0)),
+        "the default cap"
+    );
+    assert_eq!(
+        Box::pin(two_large_sends(Some(lowered), true)).await,
+        (1, (0, 1)),
+        "a cap of 10 MiB"
+    );
+}
+
+/// A primary that commits nothing keeps the sends that wait for its room.
+/// They fill its share of the shard's bytes and no more, so the other
+/// partitions of the shard keep sending. The share is free again once the
+/// partition stops taking requests and its sends are answered.
+#[compio::test]
+async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_deny_them_and_commit_the_sends_of_another()
+ {
+    const PIPELINE: u64 =
+        (consensus::PIPELINE_PREPARE_QUEUE_MAX + consensus::PIPELINE_REQUEST_QUEUE_MAX) as u64;
+    let send_bytes = usize::try_from(FRESH_PARTITION_PENDING_BYTES_MAX / 2).unwrap() - 64 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let other = place_other_partition(&owner);
+    let stuck = place_stuck_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    let has_room = |owner: &IoTestShard| {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&stuck)
+            .unwrap()
+            .has_request_room()
+    };
+
+    let waiting = pumped(&owner, async {
+        let mut handed = Vec::new();
+        for request in 1..=PIPELINE {
+            handed.push(submit_send_to_when_room(&owner, stuck, request, 100).await);
+        }
+        until(&owner, |owner| {
+            !has_room(owner) && owner.metrics().fresh_load_value().3 == 0
+        })
+        .await;
+        assert!(handed.iter().all(|answer| answer.is_empty()));
+        assert_eq!(owner.fresh_pending_bytes(stuck), (0, 0));
+
+        let stored = owner.metrics().fresh_uploads_value().0;
+        let waiting = [
+            submit_send_to_when_room(&owner, stuck, PIPELINE + 1, send_bytes).await,
+            submit_send_to_when_room(&owner, stuck, PIPELINE + 2, send_bytes).await,
+        ];
+        until(&owner, |owner| {
+            owner.metrics().fresh_uploads_value().0 == stored + 2
+        })
+        .await;
+        let (held, pending) = owner.fresh_pending_bytes(stuck);
+        assert_eq!(held, pending);
+        assert!(held <= FRESH_PARTITION_PENDING_BYTES_MAX);
+
+        let refused = submit_send_to(&owner, stuck, PIPELINE + 3, send_bytes);
+        until(&owner, |_| !refused.is_empty()).await;
+        assert!(refused.try_recv().unwrap().is_some());
+        assert_eq!(owner.fresh_pending_bytes(stuck), (held, pending));
+        assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));
+
+        let accepted = submit_send_to(&owner, other, PIPELINE + 4, send_bytes);
+        until(&owner, |owner| committed(owner, other) == 1).await;
+        until(&owner, |_| !accepted.is_empty()).await;
+        assert!(accepted.try_recv().unwrap().is_some());
+        assert_eq!(owner.fresh_pending_bytes(other), (0, pending));
+        assert!(waiting.iter().all(|answer| answer.is_empty()));
+
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&stuck)
+            .unwrap()
+            .begin_shutdown_io();
+        until(&owner, |owner| owner.fresh_pending_bytes(stuck) == (0, 0)).await;
+        until(&owner, |_| waiting.iter().all(|answer| !answer.is_empty())).await;
+        waiting
+    })
+    .await;
+
+    assert!(
+        waiting
+            .iter()
+            .all(|answer| answer.try_recv().unwrap().is_some())
+    );
+    let (_, denied, _, staged) = owner.metrics().fresh_load_value();
+    assert_eq!((denied, staged), (3, 0));
+    assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));
+}
+
+/// The partition would refuse the request after the upload, so the shard
+/// asks first and stores nothing for it.
+#[compio::test]
+async fn given_a_primary_that_takes_no_requests_when_a_send_arrives_should_answer_it_and_upload_nothing()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    pumped(&owner, async {
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .begin_shutdown_io();
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| !answer.is_empty()).await;
+
+        assert!(answer.try_recv().unwrap().is_some());
+        assert_eq!(uploader.started(), 0);
+        assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
+    })
+    .await;
+}
+
+/// The sends of a partition that stops taking requests are answered while
+/// their object still uploads, not when the store answers at last.
+#[compio::test]
+async fn given_a_partition_that_stops_taking_requests_when_its_sends_wait_for_an_upload_should_answer_them()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    pumped(&owner, async {
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        assert!(answer.is_empty());
+
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .begin_shutdown_io();
+        until(&owner, |_| !answer.is_empty()).await;
+
+        assert!(answer.try_recv().unwrap().is_some());
+        let (_, denied, in_flight, staged) = owner.metrics().fresh_load_value();
+        assert_eq!((denied, in_flight, staged), (1, 1, 0));
+        assert_eq!(owner.fresh_pending_bytes(namespace()), (0, 0));
+    })
+    .await;
+
+    assert_eq!(committed_sends(&owner), 0);
+}
+
+/// A store that stopped answering must not hold the producers until they
+/// give up, nor the upload slot that the next object needs.
+#[compio::test]
+async fn given_a_store_that_never_answers_when_the_upload_runs_out_of_time_should_answer_its_sends_and_free_the_slot()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+
+    pumped(&owner, async {
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        compio::time::sleep(
+            FRESH_UPLOAD_DEADLINE
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        )
+        .await;
+        assert!(answer.is_empty());
+        compio::time::sleep(Duration::from_secs(1)).await;
+        until(&owner, |_| !answer.is_empty()).await;
+
+        assert!(answer.try_recv().unwrap().is_some());
+        let (stored, refused, _) = owner.metrics().fresh_uploads_value();
+        assert_eq!((stored, refused), (0, 1));
+        assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
+
+        let _next = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        uploader.settle(1, true);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+    })
+    .await;
+}
+
+/// The fresh objects the shard tells a sweep to keep.
+fn awaited(owner: &IoTestShard) -> Vec<u128> {
+    owner.fresh_writes.awaited_objects().into_iter().collect()
+}
+
+/// An object that has no upload slot yet is in no store and no journal. The
+/// sweep must not take it for one that nothing needs, and neither the object
+/// that uploads beside it.
+#[compio::test]
+async fn given_an_object_that_waits_for_an_upload_slot_when_asked_for_the_awaited_objects_should_name_it_until_its_send_is_answered()
+ {
+    let large = usize::try_from(FRESH_OBJECT_BYTES).unwrap() + 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(LONG_INTERVAL, 1);
+
+    pumped(&owner, async {
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        // As large as an object, so its window closes at once, and the one
+        // upload slot is taken.
+        let second = submit_send(&owner, 2, large);
+        until(&owner, |owner| owner.metrics().fresh_load_value().3 == 2).await;
+        let uploading = uploader.object_id(0);
+        let named = awaited(&owner);
+        assert_eq!(uploader.started(), 1);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(named.contains(&uploading));
+
+        uploader.settle(0, true);
+        until(&owner, |_| uploader.started() == 2).await;
+        let waited = uploader.object_id(1);
+        assert!(named.contains(&waited));
+        until(&owner, |_| !first.is_empty()).await;
+        assert_eq!(awaited(&owner), vec![waited]);
+
+        uploader.settle(1, true);
+        until(&owner, |owner| {
+            let answered = !second.is_empty();
+            assert!(answered || awaited(owner) == vec![waited]);
+            answered
+        })
+        .await;
+        assert_eq!(awaited(&owner), Vec::<u128>::new());
+    })
+    .await;
+}
+
+/// Between two attempts an object has no upload running, and the attempt
+/// that failed may have left it in the store.
+#[compio::test]
+async fn given_an_object_the_store_failed_once_when_it_waits_for_its_next_attempt_should_name_it_among_the_awaited_objects()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    pumped(&owner, async {
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let object = uploader.object_id(0);
+
+        uploader.settle(0, false);
+        until(&owner, |owner| owner.metrics().fresh_load_value().0 == 1).await;
+        assert_eq!(awaited(&owner), vec![object]);
+        until(&owner, |owner| {
+            assert_eq!(awaited(owner), vec![object]);
+            uploader.started() == 2
+        })
+        .await;
+        assert_eq!(uploader.object_id(1), object);
+
+        uploader.settle(1, true);
+        until(&owner, |owner| {
+            let answered = !answer.is_empty();
+            assert!(answered || awaited(owner) == vec![object]);
+            answered
+        })
+        .await;
+        assert_eq!(awaited(&owner), Vec::<u128>::new());
+    })
+    .await;
+}
+
+/// A stored object whose sends wait for room in their partition is named by
+/// no journal, and by nothing that uploads. The pump does not run until the
+/// state is read, so no send commits and the partition stays full.
+#[compio::test]
+async fn given_a_stored_object_whose_sends_wait_behind_a_full_partition_when_asked_for_the_awaited_objects_should_name_it_until_its_last_send_is_answered()
+ {
+    const SENDS: u64 =
+        2 * (consensus::PIPELINE_PREPARE_QUEUE_MAX + consensus::PIPELINE_REQUEST_QUEUE_MAX) as u64;
+    let large = usize::try_from(FRESH_OBJECT_BYTES).unwrap() + 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(LONG_INTERVAL, 2);
+    let offer = |request: u64, payload_len: usize| {
+        let (reply, answer) = channel(1);
+        owner.offer_fresh_send(
+            sized_send_request(namespace(), request, payload_len),
+            reply,
+            None,
+        );
+        answer
+    };
+    let stored = |sequence: u64| crate::fresh_writes::FinishedFreshUpload {
+        sequence,
+        outcome: Ok(Ok(())),
+    };
+
+    // The first send uploads alone. The ones after it share the second
+    // object, which the large send closes. The large send is the third.
+    let mut answers = vec![offer(1, 100)];
+    for request in 2..=SENDS {
+        answers.push(offer(request, 100));
+    }
+    let last = offer(SENDS + 1, large);
+    until(&owner, |_| uploader.started() == 2).await;
+    Box::pin(owner.on_fresh_upload_finished(stored(0))).await;
+    Box::pin(owner.on_fresh_upload_finished(stored(1))).await;
+    until(&owner, |_| uploader.started() == 3).await;
+    Box::pin(owner.on_fresh_upload_finished(stored(2))).await;
+
+    let objects: Vec<_> = (0..3).map(|attempt| uploader.object_id(attempt)).collect();
+    let (_, denied, in_flight, staged) = owner.metrics().fresh_load_value();
+    assert_eq!((denied, in_flight), (0, 0), "every object is stored");
+    assert!(staged > 1, "sends of the second object wait for room");
+    assert!(answers.iter().all(|answer| answer.is_empty()) && last.is_empty());
+    assert_eq!(awaited(&owner), objects);
+
+    pumped(&owner, async {
+        until(&owner, |owner| {
+            let answered = !last.is_empty();
+            assert!(answered || awaited(owner).contains(&objects[2]));
+            answered
+        })
+        .await;
+    })
+    .await;
+
+    assert!(answers.iter().all(|answer| !answer.is_empty()));
+    assert_eq!(committed_sends(&owner), SENDS + 1);
+    assert_eq!(awaited(&owner), Vec::<u128>::new());
+}
+
+/// The sends of an object the store refused are answered, and so is the
+/// later send of their partition, whose own object is stored after that.
+/// Nothing waits on either object then.
+#[compio::test]
+async fn given_an_object_the_store_fails_for_good_when_its_sends_and_the_later_ones_are_answered_should_stop_naming_their_objects()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+
+    pumped(&owner, async {
+        let failed = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let later = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        let objects = [uploader.object_id(0), uploader.object_id(1)];
+        assert_eq!(awaited(&owner), objects);
+
+        for (attempt, started) in [(0, 3), (2, 4)] {
+            uploader.settle(attempt, false);
+            until(&owner, |_| uploader.started() == started).await;
+        }
+        uploader.settle(3, false);
+        until(&owner, |_| !failed.is_empty() && !later.is_empty()).await;
+        assert_eq!(
+            awaited(&owner),
+            vec![objects[1]],
+            "the later object still uploads"
+        );
+
+        uploader.settle(1, true);
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().0 == 1).await;
+        assert_eq!(awaited(&owner), Vec::<u128>::new());
+    })
+    .await;
+
+    assert_eq!(committed_sends(&owner), 0);
+}
+
+/// A partition that stops taking requests drops its waiting sends. Their
+/// object is kept while it uploads, and no longer.
+#[compio::test]
+async fn given_a_partition_that_stops_taking_requests_when_the_object_of_its_sends_is_stored_should_stop_naming_it()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    pumped(&owner, async {
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let object = uploader.object_id(0);
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .begin_shutdown_io();
+        until(&owner, |_| !answer.is_empty()).await;
+        assert_eq!(awaited(&owner), vec![object]);
+
+        uploader.settle(0, true);
+        until(&owner, |owner| owner.metrics().fresh_uploads_value().0 == 1).await;
+        assert_eq!(awaited(&owner), Vec::<u128>::new());
+    })
+    .await;
+}

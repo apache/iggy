@@ -83,7 +83,7 @@ final class MetadataChangesFeatureTest extends TestCase
                 cleanup_stream($root, $this->streamName);
             }
             if ($this->username !== null) {
-                delete_user_by_name($root, $this->username);
+                $root->deleteUser($this->username);
             }
         }
 
@@ -230,7 +230,7 @@ final class MetadataChangesFeatureTest extends TestCase
         }
 
         if (preg_match('/^a user named "([^"]+)" with password "([^"]+)" and no server permissions exists$/', $step, $matches) === 1) {
-            create_user_without_permissions($this->requireClient(), $matches[1], $matches[2]);
+            $this->requireClient()->createUser($matches[1], $matches[2]);
             $this->username = $matches[1];
             return;
         }

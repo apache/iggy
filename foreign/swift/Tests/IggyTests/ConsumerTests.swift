@@ -2833,7 +2833,7 @@ struct ConsumerTests {
             }
             storing.withLock { $0 = true }
             guard cameBack.withLock({ $0 }) else {
-                // The coordinator connection carries one request at a time, so a store that the server held would also hold
+                // The client sends its stores and syncs one after another, so a store that the server held would also hold
                 // the sync of the return. A store that is not accepted goes again, and the sync goes between its attempts.
                 return .status(IggyErrorCode.transientNotAccepted.rawValue)
             }
@@ -4379,6 +4379,61 @@ struct ConsumerTests {
 
         #expect(batch.partitionID == 2 && batch.messages.map(\.offset) == [0, 1])
         try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A join whose reply never comes has an unknown outcome. As in the Rust
+    /// SDK, the reader abandons it at once, so no metadata write of the
+    /// client waits for it, and the next build joins under a new request
+    /// number.
+    @Test func anUncertainJoinIsAbandonedAndTheNextBuildJoinsAgain() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 1], assignment: [1])
+        let stalled = Locked(false)
+        await serve(server, topic: topic) { request in
+            request.code == CommandCode.joinConsumerGroup.rawValue && !stalled.exchange(true) ? .stall : nil
+        }
+        let client = try await signedInClient(server, requestTimeout: .milliseconds(500))
+
+        let uncertain = try await reportedError { _ = try await member(client, commit: .manual) }
+        #expect(uncertain.code == .operationUncertain)
+        await expectCode(.operationNotRetained) { try client.abandonOperation(try #require(uncertain.operationID)) }
+        let reader = try await member(client, commit: .manual)
+
+        let joins = await requests(server, .joinConsumerGroup)
+        #expect(joins.count == 2)
+        #expect(Set(joins.map(\.requestID)).count == 2)
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A leave with an unknown outcome would block every later metadata
+    /// write of the client. As in the Rust SDK, the close abandons it before
+    /// it returns, so the client writes on.
+    @Test func theCloseAbandonsALeaveWithAnUnknownOutcome() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 1], assignment: [1])
+        let lost = Locked<UInt64?>(nil)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.leaveConsumerGroup.rawValue else {
+                return nil
+            }
+            let isLost = lost.withLock { id in
+                id = id ?? request.requestID
+                return id == request.requestID
+            }
+            return isLost ? .stall : nil
+        }
+        let client = try await signedInClient(server, requestTimeout: .milliseconds(500))
+        let reader = try await member(client, commit: .manual)
+
+        try await reader.close()
+
+        try await client.deleteStream(9)
+        let leave = try #require(lost.withLock { $0 })
+        await expectCode(.operationNotRetained) { try client.abandonOperation(UInt128Value(leave)) }
         await client.shutdown()
         await server.stop()
     }

@@ -115,13 +115,12 @@ async fn given_a_geo_topic_past_the_repair_window_when_a_node_returns_without_it
     send_and_read_through(&harness, &[0, 2], MESSAGES_PAST_REPAIR).await;
 }
 
-/// A replica that answered a send or an offset store before writing it can
-/// return from a crash without it, so after every node dies the partition
-/// trusts no such replica's log and elects only once all are back. A geo
-/// topic writes both first, so the two nodes that return elect without the
-/// third and serve every acknowledged send and the stored offset.
+/// A geo topic writes each send and offset store before it answers, so after
+/// every node dies the nodes serve every acknowledged send and the stored
+/// offset. A restarted voter counts again only once every other voter answered
+/// it, so all three return.
 #[tokio::test]
-async fn given_a_geo_topic_on_three_nodes_when_every_node_dies_and_two_return_should_serve_the_sends_and_the_stored_offset()
+async fn given_a_geo_topic_on_three_nodes_when_every_node_dies_and_returns_should_serve_the_sends_and_the_stored_offset()
  {
     let store = tempfile::tempdir().expect("a directory for the object store");
     let mut harness = cluster_with_fs_store(store.path(), &[]);
@@ -145,7 +144,7 @@ async fn given_a_geo_topic_on_three_nodes_when_every_node_dies_and_two_return_sh
         .expect("store the consumer offset");
 
     harness.kill_cluster().expect("kill every node");
-    for node in [0, 1] {
+    for node in [0, 1, 2] {
         harness.restart_node(node).expect("restart the node");
     }
 

@@ -390,15 +390,17 @@ impl PlacementState {
                     .map_err(|_| IggyError::InvalidCommand)?
                     .partitions
             }
-            // Only an adoption or a restore adds partitions. Every other
-            // shadow op takes an empty reservation, since the pipeline lists
-            // each of them.
+            // Only an adoption, a restore or a growth adds partitions. Every
+            // other shadow op takes an empty reservation, since the pipeline
+            // lists each of them.
             Operation::ShadowTopic => {
                 match ShadowTopicRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => create.partitions,
                     _ => Vec::new(),
                 }
             }
@@ -783,13 +785,20 @@ mod tests {
     use super::*;
     use crate::stm::StateHandler;
     use crate::stm::lifecycle::{apply_with_lifecycle_completion, complete_lifecycle};
+    use crate::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopicTarget};
     use crate::stm::snapshot::Snapshotable;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use crate::stm::stream::{RECENT_PARTITION_CHANGES_RETAINED, StreamsInner};
-    use iggy_binary_protocol::WireIdentifier;
-    use iggy_binary_protocol::requests::partitions::DeletePartitionsRequest;
+    use bytes::Bytes;
+    use iggy_binary_protocol::requests::partitions::{
+        CreatePartitionsRequest, DeletePartitionsRequest,
+    };
     use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
-    use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
-    use iggy_common::{Durability, IggyTimestamp, TopicCreateOptions};
+    use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
+    use iggy_binary_protocol::{
+        Command, HEADER_SIZE, WireEncode, WireIdentifier, WireName, WireOptions,
+    };
+    use iggy_common::{Durability, GeoMode, IggyTimestamp, TopicCreateOptions};
 
     const HISTORIES: u64 = 200;
     const STEPS_PER_HISTORY: usize = 150;
@@ -1002,7 +1011,7 @@ mod tests {
         for topic in [1, 2] {
             inner
                 .items
-                .make_mut(0)
+                .make_mut(0, WITHOUT_OP)
                 .unwrap()
                 .topics
                 .get_mut(topic)
@@ -1069,7 +1078,7 @@ mod tests {
         let mut inner = deleting.read(Clone::clone);
         inner
             .items
-            .make_mut(0)
+            .make_mut(0, WITHOUT_OP)
             .unwrap()
             .topics
             .get_mut(HIDDEN_TOPIC)
@@ -1737,6 +1746,264 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_move() {
+        const NODES: u8 = 4;
+        let streams = Streams::default();
+        let mut placement = PlacementState::default();
+        for topic in 0..3 {
+            let namespace = IggyNamespace::new(0, topic, 0);
+            streams.seed_namespace_on(
+                namespace,
+                u64::try_from(topic).unwrap() + 1,
+                0,
+                Durability::Persisted,
+                &[0, 1],
+            );
+        }
+        observe_views(
+            &mut placement,
+            &streams,
+            &[((0, 0), 0), ((1, 0), 0), ((2, 0), 0)],
+        );
+
+        let transfer = placement
+            .primary_rebalance_candidate(
+                &streams,
+                NODES,
+                &[true, true, true, false],
+                None,
+                &NO_MOVES,
+            )
+            .expect("three of four nodes may move a primary of node 0 to node 1");
+        assert_eq!(
+            (transfer.namespace, transfer.target),
+            (IggyNamespace::new(0, 0, 0), 1)
+        );
+        assert_eq!(
+            placement.primary_rebalance_candidate(
+                &streams,
+                NODES,
+                &[true, true, false, false],
+                None,
+                &NO_MOVES
+            ),
+            None,
+            "two of four nodes are no majority, though both members of each group are ready"
+        );
+    }
+
+    #[test]
+    fn given_another_node_count_when_rebalancing_should_find_primaries_for_that_count() {
+        // Created view 3 names node 0 of three nodes and node 3 of four.
+        let (streams, mut placement) = observed_topics(&[3, 3, 3, 3]);
+        for (nodes, target) in [(3, 1), (4, 0)] {
+            let transfer = placement.primary_rebalance_candidate(
+                &streams,
+                nodes,
+                &vec![true; usize::from(nodes)],
+                None,
+                &NO_MOVES,
+            );
+            assert_eq!(
+                transfer.map(|transfer| (transfer.namespace, transfer.target)),
+                Some((IggyNamespace::new(0, 0, 0), target)),
+                "{nodes} nodes"
+            );
+        }
+    }
+
+    /// The scan memo is keyed by revision, yet a dropped observation must end
+    /// it even when the tree comes back at the revision the scan read.
+    #[test]
+    fn given_a_tree_handed_back_after_an_observation_was_dropped_when_rebalancing_should_scan_again()
+     {
+        const NODES: u8 = 3;
+        let moved = IggyNamespace::new(0, 1, 0);
+        // Node 0 leads topic 0, never observed, and topic 1, the one partition
+        // that can move.
+        let streams = Streams::default();
+        streams.seed_namespace(IggyNamespace::new(0, 0, 0), 1, 0);
+        let older = Streams::from_snapshot(streams.to_snapshot()).unwrap();
+        streams.seed_namespace(moved, 2, 0);
+        let mut placement = PlacementState::default();
+        let transfer = |placement: &mut PlacementState| {
+            placement
+                .primary_rebalance_candidate(&streams, NODES, &[true; 3], None, &NO_MOVES)
+                .map(|transfer| (transfer.namespace, transfer.target))
+        };
+
+        observe_views(&mut placement, &streams, &[((1, 0), 0)]);
+        assert_eq!(transfer(&mut placement), Some((moved, 1)));
+        placement.committed_counts(&older, NODES);
+        assert_eq!(
+            transfer(&mut placement),
+            None,
+            "the older tree has no topic 1, so its observation is gone"
+        );
+
+        observe_views(&mut placement, &streams, &[((1, 0), 0)]);
+        assert_eq!(transfer(&mut placement), Some((moved, 1)));
+        let deleted = apply_to(
+            &streams,
+            &DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(1),
+            },
+        );
+        placement.committed_counts(&deleted, NODES);
+        assert_eq!(
+            transfer(&mut placement),
+            None,
+            "the delete removed the observation of topic 1"
+        );
+    }
+
+    #[test]
+    fn given_a_partition_create_in_the_pipeline_when_remembering_should_reserve_until_pruned() {
+        const NODES: u8 = 3;
+        let mut placement = PlacementState::default();
+        // Primaries 1, 0 and 1: view 1 of members [0, 1], view 0 of [0, 2],
+        // and view 2 of [1, 2].
+        let create_partitions = prepare(
+            1,
+            Operation::CreatePartitionsWithAssignments,
+            &CreatePartitionsWithAssignmentsRequest {
+                request: CreatePartitionsRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(0),
+                    partitions_count: 3,
+                },
+                partitions: vec![
+                    assignment(7, 1, &[0, 1]),
+                    assignment(9, 0, &[0, 2]),
+                    assignment(8, 2, &[1, 2]),
+                ],
+            }
+            .to_bytes(),
+        );
+        let create_topic = prepare(
+            2,
+            Operation::CreateTopicWithAssignments,
+            &topic_create(vec![assignment(4, 0, &[])]).to_bytes(),
+        );
+        assert_eq!(placement.remember(&create_partitions, NODES), Ok(Some(9)));
+        assert_eq!(placement.remember(&create_topic, NODES), Ok(Some(4)));
+        assert!(placement.contains(create_partitions.header()));
+        assert_eq!(
+            placement.reserved_partitions(create_partitions.header()),
+            Ok(3)
+        );
+        let mut counts = PlacementCounts {
+            primaries: vec![5, 0, 1],
+            replicas: vec![1, 2, 3],
+        };
+        placement
+            .add_reservation(create_partitions.header(), &mut counts)
+            .unwrap();
+        assert_eq!(
+            counts,
+            PlacementCounts {
+                primaries: vec![6, 2, 1],
+                replicas: vec![3, 4, 5],
+            }
+        );
+        let mut replaced = *create_partitions.header();
+        replaced.checksum += 1;
+        assert!(
+            !placement.contains(&replaced),
+            "a prepare that replaced op 1 reserves nothing yet"
+        );
+
+        placement.prune(|op, _| op != 1);
+        assert!(!placement.contains(create_partitions.header()));
+        assert_eq!(
+            placement.add_reservation(create_partitions.header(), &mut counts),
+            Err(IggyError::TransientNotAccepted)
+        );
+        assert!(placement.contains(create_topic.header()));
+    }
+
+    #[test]
+    fn given_each_operation_when_remembering_should_reserve_only_the_partitions_it_adds() {
+        const NODES: u8 = 3;
+        let mut placement = PlacementState::default();
+        let target = ShadowTopicTarget {
+            stream_id: 1,
+            source: ShadowStream {
+                origin: "dc-b".to_owned(),
+                cluster_uid: 1,
+                stream_id: 1,
+            },
+            topic_id: 1,
+            created_revision: 1,
+        };
+        let shadow = |request: ShadowTopicRequest| request.to_bytes();
+        let restore = ShadowTopicRequest::RestoreTopic {
+            target: target.clone(),
+            create: Box::new(topic_create(vec![
+                assignment(11, 0, &[]),
+                assignment(12, 0, &[]),
+            ])),
+        };
+        let adopt = ShadowTopicRequest::AdoptTopic {
+            target: target.clone(),
+            create: Box::new(topic_create(vec![assignment(13, 0, &[])])),
+            retention: ShadowRetention {
+                message_expiry: u64::MAX,
+                max_topic_size: u64::MAX,
+            },
+            geo_mode: GeoMode::Geo,
+        };
+        let create_topic = topic_create(vec![assignment(4, 0, &[]), assignment(3, 1, &[])]);
+        let rows = [
+            (
+                Operation::CreateTopicWithAssignments,
+                create_topic.to_bytes(),
+                Some((4, 2)),
+            ),
+            (Operation::ShadowTopic, shadow(restore), Some((12, 2))),
+            (Operation::ShadowTopic, shadow(adopt), Some((13, 1))),
+            (
+                Operation::ShadowTopic,
+                shadow(ShadowTopicRequest::RemoveTopic { target }),
+                Some((0, 0)),
+            ),
+            (Operation::CreateStream, Bytes::new(), None),
+        ];
+        for (op, (operation, body, reserved)) in (1..).zip(rows) {
+            let pending = prepare(op, operation, &body);
+            assert_eq!(
+                placement.remember(&pending, NODES),
+                Ok(reserved.map(|(highest_group_id, _)| highest_group_id)),
+                "op {op}"
+            );
+            assert_eq!(placement.contains(pending.header()), reserved.is_some());
+            assert_eq!(
+                placement.reserved_partitions(pending.header()).ok(),
+                reserved.map(|(_, partitions)| partitions),
+                "op {op}"
+            );
+        }
+
+        // The topic create names no members, so its partitions are stored on
+        // every node, led by nodes 0 and 1.
+        let mut counts = PlacementCounts::new(NODES);
+        placement
+            .add_reservation(
+                prepare(1, Operation::CreateTopicWithAssignments, &[]).header(),
+                &mut counts,
+            )
+            .unwrap();
+        assert_eq!(
+            counts,
+            PlacementCounts {
+                primaries: vec![1, 1, 0],
+                replicas: vec![2, 2, 2],
+            }
+        );
+    }
+
     fn observe_views(
         placement: &mut PlacementState,
         streams: &Streams,
@@ -1752,6 +2019,48 @@ mod tests {
                     view,
                 }],
             );
+        }
+    }
+
+    /// A prepare of `operation` carrying `body`, its checksum derived from `op`.
+    fn prepare(op: u64, operation: Operation, body: &[u8]) -> Message<PrepareHeader> {
+        let size = HEADER_SIZE + body.len();
+        let mut prepare = Message::<PrepareHeader>::new(size);
+        prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
+        prepare.transmute_header(|_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = operation;
+            header.op = op;
+            header.checksum = u128::from(op) << 64;
+            header.size = u32::try_from(size).unwrap();
+        })
+    }
+
+    fn assignment(
+        consensus_group_id: u64,
+        initial_view: u32,
+        members: &[u8],
+    ) -> CreatedPartitionAssignment {
+        CreatedPartitionAssignment {
+            partition_id: 0,
+            consensus_group_id,
+            initial_view,
+            members: members.to_vec(),
+        }
+    }
+
+    fn topic_create(
+        partitions: Vec<CreatedPartitionAssignment>,
+    ) -> CreateTopicWithAssignmentsRequest {
+        CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(1),
+                partitions_count: u32::try_from(partitions.len()).unwrap(),
+                name: WireName::new("reserved").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions,
         }
     }
 

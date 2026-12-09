@@ -55,6 +55,9 @@
 //! - A write of the cap starts only when a whole bridge write fits before `SETTLE_LIMIT`, and is
 //!   never cut short, so the lock is not released while it can still land.
 //!
+//! A geo topic keeps the `max_topic_size` it was created with, and Iggy refuses to change it, so
+//! a grow of a geo topic leaves its cap as it is, and each partition keeps a smaller share.
+//!
 //! An alter that writes a size cap takes the same lock, so on one gateway it never runs between
 //! the raise and the read that follows the add. Another gateway, or an Iggy client, that changes
 //! the cap or the count at the same time can still leave a partition with a smaller share.
@@ -84,7 +87,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::{
-    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicCreateOptions, TopicDetails,
+    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicDetails, TopicType,
 };
 use kafka_protocol::messages::create_partitions_request::{
     CreatePartitionsAssignment, CreatePartitionsTopic,
@@ -103,9 +106,10 @@ use crate::bridge::{
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_CREATE_PARTITIONS, ApiVersionRange, ConnectionState, ERROR_INVALID_PARTITIONS,
-    ERROR_INVALID_REPLICA_ASSIGNMENT, ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_NOT_CONTROLLER,
-    ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_AUTHORIZATION_FAILED,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome,
+    ERROR_INVALID_REPLICA_ASSIGNMENT, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    HandleOutcome,
 };
 use crate::protocol::bounds_guard::validate_create_partitions_shape;
 use crate::protocol::handlers::topic_config::{
@@ -157,6 +161,8 @@ const MAY_HAVE_BEEN_ADDED: &str = "timed out waiting for Iggy; the partitions ma
 const NOTHING_ADDED: &str = "timed out waiting for Iggy; no partitions were added";
 
 const FIXED_PARTITION_COUNT: &str = "this topic was created with a fixed partition count";
+
+const SHADOW: &str = "this topic is the read-only shadow of another datacenter's geo topic";
 
 const CAP_IN_DOUBT: &str = "timed out waiting for Iggy to raise the size cap of the topic for \
                             the new partitions; no partitions were added";
@@ -366,8 +372,13 @@ impl GrowthBridge for IggyBridge {
         &self,
         kafka_topic: &str,
     ) -> core::result::Result<Option<TopicState>, BridgeError> {
-        let details = self.get_kafka_topic(kafka_topic).await?;
-        Ok(details.as_ref().map(TopicState::from))
+        // Here, so `validate_only` answers as the grow itself does.
+        self.refuse_internal(kafka_topic)?;
+        let (names, details) = self.read_kafka_topic(kafka_topic).await?;
+        Ok(details.as_ref().map(|details| TopicState {
+            shadow: names.origin.is_some(),
+            ..TopicState::from(details)
+        }))
     }
 
     async fn add_partitions(
@@ -725,6 +736,8 @@ const fn refused_before_apply(error: &BridgeError) -> bool {
                     | IggyError::PartitionIdSpaceExhausted
                     // The op never entered Iggy's pipeline.
                     | IggyError::TransientNotAccepted
+                    // Iggy refuses every write to a shadow at its edge.
+                    | IggyError::ShadowStreamReadOnly
             )
     )
 }
@@ -820,18 +833,23 @@ pub(crate) struct TopicState {
     fixed_partition_count: bool,
     /// The topic's `max_topic_size`, in its `u64` form.
     max_topic_size: u64,
+    /// Whether Iggy refuses a change of `max_topic_size`, as it does on a geo topic.
+    fixed_size_cap: bool,
+    /// A read-only copy of another datacenter's geo topic.
+    shadow: bool,
 }
 
 impl From<&TopicDetails> for TopicState {
     fn from(details: &TopicDetails) -> Self {
+        let resolved = details.resolved_options();
         Self {
             id: details.id,
             created_at: details.created_at,
             partitions_count: details.partitions_count,
-            fixed_partition_count: TopicCreateOptions::from_resource_options(&details.options)
-                .partition_resize_policy
-                == Some(PartitionResizePolicy::Fixed),
-            max_topic_size: u64::from(details.resolved_options().max_topic_size),
+            fixed_partition_count: resolved.partition_resize_policy == PartitionResizePolicy::Fixed,
+            max_topic_size: u64::from(resolved.max_topic_size),
+            fixed_size_cap: resolved.topic_type == TopicType::Geo,
+            shadow: false,
         }
     }
 }
@@ -860,8 +878,11 @@ impl Plan {
     }
 
     /// The size cap that gives each partition of the grown topic the share each one has now, or
-    /// `None` when the topic has no cap.
+    /// `None` when the topic has no cap or keeps the one it has.
     fn raised_size_cap(&self) -> Option<MaxTopicSize> {
+        if self.before.fixed_size_cap {
+            return None;
+        }
         scaled_size_cap(
             self.before.max_topic_size,
             self.before.partitions_count,
@@ -872,6 +893,9 @@ impl Plan {
     /// The size cap that gives each of `count` partitions the share that `max_topic_size`, raised
     /// for the requested count, gives each of those, or `None` when that is no raise.
     fn raised_for(&self, count: u32, max_topic_size: u64) -> Option<MaxTopicSize> {
+        if self.before.fixed_size_cap {
+            return None;
+        }
         scaled_size_cap(max_topic_size, self.target(), count)
     }
 
@@ -974,6 +998,16 @@ async fn plan_growth<B: GrowthBridge>(
         }
         Err(error) => return Err(bridge_failure(kafka_topic, &error)),
     };
+    if before.shadow {
+        tracing::debug!(
+            kafka_topic,
+            "CreatePartitions refused: the topic is a shadow"
+        );
+        return Err((
+            ERROR_INVALID_TOPIC_EXCEPTION,
+            StrBytes::from_static_str(SHADOW),
+        ));
+    }
 
     let added = partitions_to_add(kafka_topic, before.partitions_count, topic.count)
         .and_then(|added| {
@@ -1122,6 +1156,13 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
             );
             StrBytes::from(reason.clone())
         }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(
+                kafka_topic,
+                "CreatePartitions refused: the topic is internal"
+            );
+            StrBytes::from(err.to_string())
+        }
         BridgeError::Iggy(
             IggyError::StreamIdNotFound(_)
             | IggyError::StreamNameNotFound(_)
@@ -1177,6 +1218,15 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
                 "CreatePartitions refused: Iggy has no partition ids left for this topic"
             );
             StrBytes::from_static_str("Iggy has no partition ids left for this topic")
+        }
+        BridgeError::Iggy(IggyError::ShadowStreamReadOnly) => {
+            tracing::debug!(
+                kafka_topic,
+                "CreatePartitions refused: the topic is the shadow of another datacenter's geo topic"
+            );
+            StrBytes::from_static_str(
+                "this topic is the read-only shadow of another datacenter's geo topic",
+            )
         }
         // Iggy refuses writes while a view change or a lifecycle step runs. Routine, and the
         // retriable code already tells the client to try again.
@@ -1265,6 +1315,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 
@@ -1275,6 +1326,8 @@ mod tests {
             partitions_count,
             fixed_partition_count: false,
             max_topic_size: u64::from(MaxTopicSize::Unlimited),
+            fixed_size_cap: false,
+            shadow: false,
         }
     }
 
@@ -1517,6 +1570,11 @@ mod tests {
                 &BridgeError::Iggy(IggyError::TransientNotAccepted),
                 ERROR_NOT_LEADER_OR_FOLLOWER,
                 "Iggy is not accepting writes right now; retry",
+            ),
+            (
+                &BridgeError::Iggy(IggyError::ShadowStreamReadOnly),
+                ERROR_INVALID_TOPIC_EXCEPTION,
+                "this topic is the read-only shadow of another datacenter's geo topic",
             ),
             (
                 &BridgeError::Timeout,
@@ -1893,7 +1951,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn given_a_refusal_that_changed_nothing_should_answer_without_rereading() {
-        let cases: [(fn() -> BridgeError, i16); 8] = [
+        let cases: [(fn() -> BridgeError, i16); 9] = [
             (
                 || BridgeError::Iggy(IggyError::PartitionResizeDisabled),
                 ERROR_POLICY_VIOLATION,
@@ -1925,6 +1983,10 @@ mod tests {
             (
                 || BridgeError::Iggy(IggyError::TransientNotAccepted),
                 ERROR_NOT_LEADER_OR_FOLLOWER,
+            ),
+            (
+                || BridgeError::Iggy(IggyError::ShadowStreamReadOnly),
+                ERROR_INVALID_TOPIC_EXCEPTION,
             ),
         ];
         for (error, expected_code) in cases {
@@ -2014,6 +2076,30 @@ mod tests {
             bridge.calls(),
             [Call::Read, Call::Resize(gib(5)), Call::Add, Call::Read],
             "the old partitions keep their share while the new ones appear"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_geo_topic_with_a_size_cap_when_it_grows_should_add_without_resizing_it() {
+        let geo = |count: u32| {
+            Reply::Now(Ok(Some(TopicState {
+                max_topic_size: 3 * GIB,
+                fixed_size_cap: true,
+                ..topic_state(7, 1_000, count)
+            })))
+        };
+        let bridge = ScriptedIggy::new(
+            move |call| if call == 0 { geo(3) } else { geo(5) },
+            |_| Reply::Now(Ok(())),
+        );
+        assert_eq!(
+            grow_orders(&bridge, far_deadline()).await,
+            (ERROR_NONE, None)
+        );
+        assert_eq!(
+            bridge.calls(),
+            [Call::Read, Call::Add, Call::Read],
+            "Iggy refuses a change of the cap of a geo topic"
         );
     }
 
@@ -2203,6 +2289,36 @@ mod tests {
             plan_growth(bridge.as_ref(), &topic("orders", 5), NODE_ID).await,
             Err(expected)
         );
+        assert_eq!(bridge.writes(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_shadow_when_validating_or_growing_should_refuse_it_as_invalid_topic() {
+        let shadow = TopicState {
+            shadow: true,
+            ..topic_state(7, 1_000, 3)
+        };
+        let bridge = ScriptedIggy::new(
+            move |_| Reply::Now(Ok(Some(shadow))),
+            |_| Reply::Now(Ok(())),
+        );
+        let request = topic("dc-a.orders", 5);
+        let deadline = Instant::now() + WRITE_LIMIT;
+
+        let validated = validate_one_topic(bridge.as_ref(), &request, deadline, NODE_ID).await;
+        let grown = grow_one_topic(
+            &bridge,
+            &Arc::new(Mutex::new(())),
+            &request,
+            deadline,
+            NODE_ID,
+        )
+        .await;
+
+        for result in [validated, grown] {
+            assert_eq!(result.error_code, ERROR_INVALID_TOPIC_EXCEPTION);
+            assert_eq!(result.error_message.as_deref(), Some(SHADOW));
+        }
         assert_eq!(bridge.writes(), 0);
     }
 }

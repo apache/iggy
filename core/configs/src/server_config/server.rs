@@ -602,6 +602,18 @@ mod tests {
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn given_replica_link_env_override_when_loading_should_preserve_explicit_count() {
+        let config =
+            load_with_env_vars(&[("IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER", "1")])
+                .unwrap();
+        assert_eq!(
+            config.cluster.coordinator.replica_connections_per_peer,
+            Some(1)
+        );
+    }
+
     /// The shipped file, like every file written before tiered storage, has
     /// no `[tiered_storage]` table.
     #[test]
@@ -845,6 +857,131 @@ mod tests {
     }
 
     #[test]
+    fn given_peers_in_the_file_when_loading_should_keep_a_copy_only_of_those_that_ask() {
+        let cfg: ServerConfig = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(Toml::string(
+                "[geo]\norigin = \"dc-a\"\n\
+                 [[geo.peers]]\norigin = \"dc-b\"\nbackend = \"fs\"\npath = \"/mnt/dc-b\"\n\
+                 keep_copy = true\n\
+                 [[geo.peers]]\norigin = \"dc-c\"\nbackend = \"fs\"\npath = \"/mnt/dc-c\"\n",
+            ))
+            .extract()
+            .expect("TOML with two peers deserializes");
+
+        let kept: Vec<_> = cfg
+            .geo
+            .peers
+            .iter()
+            .map(|peer| (peer.origin.as_str(), peer.keep_copy))
+            .collect();
+        assert_eq!(kept, [("dc-b", true), ("dc-c", false)]);
+        assert!(cfg.geo.peers[0].to_string().contains("keep_copy: true"));
+        cfg.validate().expect("a peer that keeps a copy validates");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_keep_copy_in_the_env_when_loading_should_keep_a_copy_of_that_peer() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            ("IGGY_GEO_PEERS_0_BACKEND", "fs"),
+            ("IGGY_GEO_PEERS_0_PATH", "/mnt/dc-b"),
+            ("IGGY_GEO_PEERS_0_KEEP_COPY", "true"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert!(peer.keep_copy);
+        cfg.validate().expect("a peer that keeps a copy validates");
+    }
+
+    #[test]
+    fn given_keep_copy_topics_in_the_file_when_loading_should_copy_only_those() {
+        let load = |peer: &str| -> ServerConfig {
+            Figment::new()
+                .merge(Toml::string(include_str!("../../../server/config.toml")))
+                .merge(Toml::string(&format!(
+                    "[geo]\norigin = \"dc-a\"\n\
+                     [[geo.peers]]\norigin = \"dc-b\"\nbackend = \"fs\"\npath = \"/mnt/dc-b\"\n\
+                     {peer}"
+                )))
+                .extract()
+                .expect("TOML with a peer deserializes")
+        };
+
+        let listed = load("keep_copy = true\nkeep_copy_topics = [\"orders/eu\", \"billing/*\"]\n");
+        let without_keep_copy = load("keep_copy_topics = [\"orders/eu\"]\n");
+        let wildcard_stream = load("keep_copy = true\nkeep_copy_topics = [\"*/eu\"]\n");
+
+        let peer = &listed.geo.peers[0];
+        assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+        assert!(topics.holds("orders", "eu"));
+        assert!(topics.holds("billing", "refunds"));
+        assert!(!topics.holds("orders", "us"));
+        listed.validate().expect("a listed selection validates");
+        assert!(without_keep_copy.validate().is_err());
+        assert!(wildcard_stream.validate().is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_keep_copy_topics_in_the_env_when_loading_should_copy_only_those() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            ("IGGY_GEO_PEERS_0_BACKEND", "fs"),
+            ("IGGY_GEO_PEERS_0_PATH", "/mnt/dc-b"),
+            ("IGGY_GEO_PEERS_0_KEEP_COPY", "true"),
+            (
+                "IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS",
+                r#"["orders/eu","billing/*"]"#,
+            ),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
+        cfg.validate().expect("a listed selection validates");
+    }
+
+    #[test]
     #[serial_test::serial]
     fn given_geo_env_vars_when_loading_should_set_the_origin_and_a_peer() {
         let vars = [
@@ -858,6 +995,11 @@ mod tests {
             ("IGGY_GEO_PEERS_0_URL_STYLE", "path"),
             ("IGGY_GEO_PEERS_0_ACCESS_KEY_ID", "AKIDPEEREXAMPLE"),
             ("IGGY_GEO_PEERS_0_SECRET_ACCESS_KEY", "peerSecretKeyExample"),
+            (
+                "IGGY_GEO_PEERS_0_ROLE_ARN",
+                "arn:aws:iam::210987654321:role/iggy-geo-reader",
+            ),
+            ("IGGY_GEO_PEERS_0_EXTERNAL_ID", "dc-a-reads-dc-b"),
         ];
         let known = ServerConfig::all_env_var_names();
         for (name, value) in vars {
@@ -893,9 +1035,16 @@ mod tests {
         assert_eq!(peer.url_style, S3UrlStyle::Path);
         assert_eq!(peer.access_key_id, "AKIDPEEREXAMPLE");
         assert_eq!(peer.secret_access_key, "peerSecretKeyExample");
+        assert_eq!(
+            peer.role_arn,
+            "arn:aws:iam::210987654321:role/iggy-geo-reader"
+        );
+        assert_eq!(peer.external_id, "dc-a-reads-dc-b");
+        assert!(!peer.keep_copy, "a peer keeps no copy unless it asks");
         cfg.validate()
             .expect("a geo section from the environment validates");
         assert!(!cfg.to_string().contains("peerSecretKeyExample"));
+        assert!(!cfg.to_string().contains("dc-a-reads-dc-b"));
         assert!(
             !known.contains(&"IGGY_GEO_PEERS_16_ORIGIN"),
             "env overrides stop at geo::MAX_PEERS"

@@ -19,6 +19,7 @@
 //! hold offsets, when a topic changes and what its users can do, without listing any of them.
 //! `docs/OFFSET_STORAGE.md` has the reasoning.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
@@ -28,10 +29,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iggy::prelude::{
-    IggyClient, IggyError, MAX_METADATA_CHANGES_LIMIT, MetadataChange, MetadataChangeCursor,
-    MetadataChangeGroup, MetadataChangeStart, MetadataChangeStatus, MetadataChanges,
-    MetadataChangesQuery, MetadataCurrentItem, MetadataOptions, MetadataUserChange, SystemClient,
-    TopicCreateOptions, UserStatus,
+    HeaderKey, IggyClient, IggyError, MAX_METADATA_CHANGES_LIMIT, MetadataChange,
+    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart, MetadataChangeStatus,
+    MetadataChanges, MetadataChangesQuery, MetadataCurrentItem, MetadataOptions,
+    MetadataUserChange, OptionKey, ResourceOptions, SystemClient, TopicCreateOptions, UserStatus,
 };
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, sleep};
@@ -40,11 +41,12 @@ use tracing::{debug, info, warn};
 
 use super::group_index::GroupFeed;
 use super::group_offsets::kafka_group_of;
+use super::shadows::{SHADOW_READ_INTERVAL, ShadowCatalog, list_shadows};
 use super::{LazyClient, REQUEST_TIMEOUT};
 use crate::auth::{Grants, UserKey};
 use crate::bridge::config::IggyBridgeConfig;
 use crate::bridge::error::BridgeError;
-use crate::bridge::topic_map::TopicMapping;
+use crate::bridge::topic_map::{Shadows, TopicMapping};
 
 /// The record groups the follower reads. Members and sessions change with every consumer, and
 /// nothing here needs them.
@@ -59,6 +61,10 @@ const FOLLOWED: [MetadataChangeGroup; 5] = [
 /// The pause between two reads once the follower has read every record. Another gateway's
 /// change shows here within about this long, plus the replication lag of the node it reads.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long after the start of a read that reached the end of the log the board still follows the
+/// log. A follower that reads every [`FOLLOW_INTERVAL`] stays inside it through a few slow reads.
+const FRESH_FOR: Duration = Duration::from_secs(2);
 
 /// The first pause, and the longest, after a read that failed.
 const RETRY_PAUSE_FIRST: Duration = Duration::from_millis(250);
@@ -102,6 +108,8 @@ pub(super) struct Follower {
     /// Replaced after each read that showed a stream, topic or partition change, before the groups
     /// and `topics` move.
     pub(super) shapes: Arc<watch::Sender<Arc<TopicShapes>>>,
+    /// Replaced with the shadows of each read that showed a stream or topic change.
+    pub(super) shadows: Arc<ShadowCatalog>,
     pub(super) permissions: Arc<PermissionBoard>,
     /// Gets each topic that the change log shows deleted.
     pub(super) deletions: broadcast::Sender<DeletedTopic>,
@@ -109,11 +117,20 @@ pub(super) struct Follower {
 
 /// What the change log last said of each Iggy user, for the connections that authenticated as
 /// one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
+    /// The revision of the last time the board lost track of the log: a gap in it, the end of the
+    /// reads, or a read of the current state. See [`Self::missed_changes_since`].
+    missed: AtomicU64,
     users: Mutex<Users>,
+    /// When the board was made. `fresh_until` counts from it.
+    start: Instant,
+    /// Until when the board follows the log, in nanoseconds after `start`: [`FRESH_FOR`] after
+    /// the start of the last read that reached the end of the log. 0 before the first one, after
+    /// a gap in the log, and once the gateway stops reading the log. See [`Self::follows`].
+    fresh_until: AtomicU64,
 }
 
 /// What an Iggy user can do, as the change log last said.
@@ -151,6 +168,43 @@ impl PermissionBoard {
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Whether the board follows Iggy's metadata change log: a read that reached the end of the
+    /// log started less than 2 s ago. Each change of a user that the node it read committed
+    /// before that start shows in [`Self::changed_since`]. Takes no lock, so a connection can ask
+    /// at each request.
+    #[must_use]
+    pub fn follows(&self) -> bool {
+        self.since_start(Instant::now()) < self.fresh_until.load(Ordering::Acquire)
+    }
+
+    /// Whether the board can have missed a change of a user after revision `seen`: it found a gap
+    /// in the log since, stopped reading the log, or read the current state. A password change
+    /// can hide in the part it missed. Takes no lock, so a connection can ask at each request.
+    #[must_use]
+    pub fn missed_changes_since(&self, seen: u64) -> bool {
+        self.missed.load(Ordering::Acquire) > seen
+    }
+
+    /// Records a read that started at `started` and reached the end of the log.
+    fn reached_the_end(&self, started: Instant) {
+        self.fresh_until
+            .store(self.since_start(started + FRESH_FOR), Ordering::Release);
+    }
+
+    /// Stops following the log, after a gap in it and once the gateway stops reading it. From
+    /// here on the board can miss changes, so [`Self::missed_changes_since`] moves past every
+    /// revision before, also if no read of the current state follows.
+    fn stop_following(&self) {
+        self.fresh_until.store(0, Ordering::Release);
+        self.lose_track(&lock(&self.users));
+    }
+
+    /// Moves [`Self::missed_changes_since`] past every revision before. `_users` is the users
+    /// lock, under which the revision moves.
+    fn lose_track(&self, _users: &Users) {
+        self.missed.store(self.next_revision(), Ordering::Release);
     }
 
     /// What changed for Iggy user `user`, named `username`, after revision `seen`, if anything
@@ -229,7 +283,8 @@ impl PermissionBoard {
     }
 
     /// The users of a current state read. A user that it left out is revoked. Revoked users that
-    /// it left out are dropped, so users that never come back do not pile up.
+    /// it left out are dropped, so users that never come back do not pile up. The read moves
+    /// [`Self::missed_changes_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
         let held = users.by_key.len();
@@ -261,11 +316,62 @@ impl PermissionBoard {
             let revision = self.next_revision();
             users.set(user, &username, access, revision);
         }
+        // A user that the read shows unchanged can still have changed its password in the gap,
+        // also during a login that started after the gap was found.
+        self.lose_track(&users);
+        drop(users);
     }
 
     /// Under the users lock only, so a reader that sees the revision also sees the entry.
     fn next_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The nanoseconds from the start of the board to `at`, 0 for an earlier `at`.
+    fn since_start(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.start).as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+impl Default for PermissionBoard {
+    fn default() -> Self {
+        Self {
+            revision: AtomicU64::default(),
+            missed: AtomicU64::default(),
+            users: Mutex::default(),
+            start: Instant::now(),
+            fresh_until: AtomicU64::default(),
+        }
+    }
+}
+
+/// What the follower shows on the board, for the tests of the SASL credential cache.
+#[cfg(test)]
+impl PermissionBoard {
+    pub(crate) fn show_user(&self, user: UserKey, username: &str, access: UserAccess) {
+        self.set(user, username, access);
+    }
+
+    pub(crate) fn show_password_change(&self, user: UserKey, username: &str) {
+        self.end_sessions(user, username);
+    }
+
+    pub(crate) fn show_permissions(&self, user: UserKey, username: &str, grants: Grants) {
+        self.set_permissions(user, username, grants);
+    }
+
+    pub(crate) fn show_current_state(&self, current: HashMap<UserKey, (String, UserAccess)>) {
+        self.replace(current);
+    }
+
+    /// The board follows the log for `period` from now.
+    pub(crate) fn show_following_for(&self, period: Duration) {
+        self.fresh_until
+            .store(self.since_start(Instant::now() + period), Ordering::Release);
+    }
+
+    pub(crate) fn show_lost_log(&self) {
+        self.stop_following();
     }
 }
 
@@ -337,8 +443,11 @@ impl UserAccess {
 enum Next {
     /// It read the current state, anchored at this cursor. The changes after it come at once.
     Rebuilt(MetadataChangeCursor),
-    /// Read the changes after this cursor after a pause.
+    /// It read every change up to the end of the log. Read the changes after this cursor after a
+    /// pause.
     At(MetadataChangeCursor),
+    /// The node has not applied this cursor yet. Read from it again after a pause.
+    Behind(MetadataChangeCursor),
     /// Read the current state after a pause: the log no longer holds the changes after the
     /// position, or the node answered behind during a current state read.
     Rebuild,
@@ -367,9 +476,38 @@ impl Follower {
                 client.until(config, deadline, call).await
             }
         };
+        let list = || {
+            let client = client.clone();
+            async move {
+                let deadline = Instant::now() + REQUEST_TIMEOUT;
+                let call =
+                    |connected: Arc<IggyClient>| async move { list_shadows(&connected).await };
+                client.until(config, deadline, call).await
+            }
+        };
         tokio::select! {
             () = cancel.cancelled() => {}
-            () = self.follow(read) => {}
+            () = async {
+                self.follow(read).await;
+                self.list_shadows_from_now_on(list).await;
+            } => {}
+        }
+    }
+
+    /// Lists the shadows with `list` each [`SHADOW_READ_INTERVAL`], for a gateway that cannot read
+    /// the change log. Never returns.
+    async fn list_shadows_from_now_on<F, Fut>(&self, list: F)
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Shadows, BridgeError>>,
+    {
+        self.shadows.lose_change_log();
+        loop {
+            match list().await {
+                Ok(shadows) => self.shadows.show_listing(shadows),
+                Err(error) => debug!(%error, "could not list Iggy's shadow streams"),
+            }
+            sleep(SHADOW_READ_INTERVAL).await;
         }
     }
 
@@ -384,11 +522,14 @@ impl Follower {
         F: Fn(MetadataChangesQuery) -> Fut + Send + Sync,
         Fut: Future<Output = Result<MetadataChanges, BridgeError>> + Send,
     {
+        // However the follower stops, the board stops following at once.
+        let _stopped = StopsFollowing(Arc::clone(&self.permissions));
         let mut mirror = Mirror::default();
         let mut position = None;
         let mut pause = RETRY_PAUSE_FIRST;
         let mut failing = false;
         loop {
+            let started = Instant::now();
             let next = match position {
                 None => self.rebuild(&read, &mut mirror).await,
                 Some(cursor) => self.catch_up(&read, &mut mirror, cursor).await,
@@ -405,8 +546,17 @@ impl Follower {
                             position = Some(anchor);
                             continue;
                         }
-                        Next::At(cursor) => position = Some(cursor),
-                        Next::Rebuild => position = None,
+                        Next::At(cursor) => {
+                            self.permissions.reached_the_end(started);
+                            position = Some(cursor);
+                        }
+                        Next::Behind(cursor) => position = Some(cursor),
+                        Next::Rebuild => {
+                            // The board misses the changes of the gap until it reads the
+                            // current state again.
+                            self.permissions.stop_following();
+                            position = None;
+                        }
                     }
                     FOLLOW_INTERVAL
                 }
@@ -414,8 +564,9 @@ impl Follower {
                     warn!(
                         "the bridge's Iggy user lacks the manage_servers permission, so the \
                          gateway cannot read Iggy's metadata change log. It lists the Kafka \
-                         groups that hold offsets with one Iggy call per topic instead, and an \
-                         open connection keeps its permissions until it closes"
+                         groups that hold offsets with one Iggy call per topic instead, an open \
+                         connection keeps its permissions until it closes, and every SASL login \
+                         goes to Iggy, since the credential cache needs the log"
                     );
                     self.groups.fall_back();
                     return;
@@ -428,11 +579,13 @@ impl Follower {
                         %error,
                         "Iggy does not serve its metadata change log to the gateway. It lists \
                          the Kafka groups that hold offsets with one Iggy call per topic instead, \
-                         and an open connection keeps its permissions until it closes"
+                         an open connection keeps its permissions until it closes, and every \
+                         SASL login goes to Iggy, since the credential cache needs the log"
                     );
                     self.groups.fall_back();
                     return;
                 }
+                // The board keeps what it read, and stops following once that read is too old.
                 Err(error) => {
                     if failing {
                         debug!(%error, "could not read Iggy's metadata change log");
@@ -505,7 +658,7 @@ impl Follower {
             match page.status {
                 MetadataChangeStatus::Ok => {}
                 // A node that has not applied the position yet. The same read works later.
-                MetadataChangeStatus::Behind => return Ok(Next::At(cursor)),
+                MetadataChangeStatus::Behind => return Ok(Next::Behind(cursor)),
                 MetadataChangeStatus::Expired | MetadataChangeStatus::Reset => {
                     info!(
                         status = %page.status,
@@ -542,6 +695,7 @@ impl Follower {
     /// The topics go first, so a caller that saw the groups move sees the topics of that read.
     fn publish(&self, mirror: &Mirror, changed: Changed) {
         if changed.topics {
+            self.shadows.show_change_log(mirror.shadows());
             self.shapes
                 .send_replace(Arc::new(mirror.kafka_topic_shapes(&self.mapping)));
         }
@@ -568,6 +722,15 @@ fn query(start: MetadataChangeStart) -> MetadataChangesQuery {
         groups: FOLLOWED.to_vec(),
         limit: MAX_METADATA_CHANGES_LIMIT,
         ..MetadataChangesQuery::default()
+    }
+}
+
+/// Makes the board stop following the log when the follower drops it.
+struct StopsFollowing(Arc<PermissionBoard>);
+
+impl Drop for StopsFollowing {
+    fn drop(&mut self) {
+        self.0.stop_following();
     }
 }
 
@@ -622,6 +785,8 @@ struct Mirror {
 struct StreamEntry {
     created_op: u64,
     name: String,
+    /// The datacenter whose geo topics this shadow stream copies, `None` for a stream of this one.
+    shadow_origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -698,7 +863,12 @@ impl Mirror {
     ) -> Changed {
         match change {
             MetadataChange::StreamCreated(stream) | MetadataChange::StreamUpdated(stream) => {
-                self.put_stream(stream.stream_id, stream.stream_created_op, &stream.name);
+                self.put_stream(
+                    stream.stream_id,
+                    stream.stream_created_op,
+                    &stream.name,
+                    &stream.options,
+                );
                 Changed::ALL
             }
             MetadataChange::StreamDeleted(stream) => {
@@ -706,7 +876,7 @@ impl Mirror {
                 deleted.extend(
                     self.kafka_topics(mapping)
                         .filter(|(key, _)| key.in_stream(stream_id, created_op))
-                        .map(|(key, kafka_topic)| deleted_topic(key, kafka_topic)),
+                        .map(|(key, kafka_topic)| deleted_topic(key, &kafka_topic)),
                 );
                 self.drop_stream(stream_id, created_op);
                 Changed::ALL
@@ -722,9 +892,10 @@ impl Mirror {
             }
             MetadataChange::TopicDeleted(topic) => {
                 let key = topic_key!(topic);
+                let shadows = self.shadows();
                 deleted.extend(
-                    self.kafka_topic_of(key, mapping)
-                        .map(|kafka_topic| deleted_topic(key, kafka_topic)),
+                    self.kafka_topic_of(key, mapping, &shadows)
+                        .map(|kafka_topic| deleted_topic(key, &kafka_topic)),
                 );
                 self.drop_topic(key);
                 Changed::ALL
@@ -768,7 +939,12 @@ impl Mirror {
     ) {
         match item {
             MetadataCurrentItem::Stream(stream) => {
-                self.put_stream(stream.stream_id, stream.stream_created_op, &stream.name);
+                self.put_stream(
+                    stream.stream_id,
+                    stream.stream_created_op,
+                    &stream.name,
+                    &stream.options,
+                );
             }
             MetadataCurrentItem::Topic(topic) => {
                 self.put_topic(topic_key!(topic), &topic.name, None, geo_of(&topic.options));
@@ -791,9 +967,10 @@ impl Mirror {
 
     /// The Kafka groups with offsets on a topic that a Kafka name lists under `mapping`.
     fn kafka_groups(&self, mapping: &TopicMapping) -> BTreeSet<String> {
+        let shadows = self.shadows();
         self.groups
             .iter()
-            .filter(|(key, _)| self.kafka_topic_of(key.topic, mapping).is_some())
+            .filter(|(key, _)| self.kafka_topic_of(key.topic, mapping, &shadows).is_some())
             .map(|(_, group)| group.clone())
             .collect()
     }
@@ -802,26 +979,31 @@ impl Mirror {
     fn kafka_topics<'a>(
         &'a self,
         mapping: &'a TopicMapping,
-    ) -> impl Iterator<Item = (TopicKey, &'a str)> {
-        self.topics
-            .values()
-            .filter_map(move |topic| Some((topic.key, self.kafka_topic_of(topic.key, mapping)?)))
+    ) -> impl Iterator<Item = (TopicKey, Cow<'a, str>)> {
+        let shadows = self.shadows();
+        self.topics.values().filter_map(move |topic| {
+            Some((
+                topic.key,
+                self.kafka_topic_of(topic.key, mapping, &shadows)?,
+            ))
+        })
     }
 
     /// Each Kafka topic that `mapping` names, by name.
     fn kafka_topic_shapes(&self, mapping: &TopicMapping) -> TopicShapes {
+        let shadows = self.shadows();
         self.topics
             .values()
             .filter_map(|topic| {
-                let kafka_topic = self.kafka_topic_of(topic.key, mapping)?;
+                let kafka_topic = self.kafka_topic_of(topic.key, mapping, &shadows)?;
                 let shape = TopicShape {
                     incarnation: topic.key.topic_created_op,
                     partitions: topic.partitions,
                     stream_id: topic.key.stream_id,
                     topic_id: topic.key.topic_id,
-                    geo: topic.geo,
+                    geo: topic.geo || self.shadow_origin(topic.key).is_some(),
                 };
-                Some((kafka_topic.to_owned(), shape))
+                Some((kafka_topic.into_owned(), shape))
             })
             .collect()
     }
@@ -829,19 +1011,27 @@ impl Mirror {
     /// The topics that this mirror lists under `mapping` and `newer` does not, also those that
     /// `newer` lists under the same name in another incarnation.
     fn kafka_topics_left_out(&self, newer: &Self, mapping: &TopicMapping) -> Vec<DeletedTopic> {
-        let kept: HashSet<(&str, u64)> = newer
+        let kept: HashSet<(Cow<'_, str>, u64)> = newer
             .kafka_topics(mapping)
             .map(|(key, kafka_topic)| (kafka_topic, key.topic_created_op))
             .collect();
         self.kafka_topics(mapping)
-            .filter(|(key, kafka_topic)| !kept.contains(&(*kafka_topic, key.topic_created_op)))
-            .map(|(key, kafka_topic)| deleted_topic(key, kafka_topic))
+            .filter(|(key, kafka_topic)| {
+                !kept.contains(&(kafka_topic.clone(), key.topic_created_op))
+            })
+            .map(|(key, kafka_topic)| deleted_topic(key, &kafka_topic))
             .collect()
     }
 
     /// The Kafka name of topic `key`, when the mirror holds that incarnation and `mapping` lists
-    /// it.
-    fn kafka_topic_of<'a>(&'a self, key: TopicKey, mapping: &'a TopicMapping) -> Option<&'a str> {
+    /// it. A topic of a shadow stream goes by `TopicMapping::shadow_kafka_topic`. A topic whose
+    /// name a shadow of `shadows` takes is not listed.
+    fn kafka_topic_of<'a>(
+        &'a self,
+        key: TopicKey,
+        mapping: &'a TopicMapping,
+        shadows: &Shadows,
+    ) -> Option<Cow<'a, str>> {
         let stream = self
             .streams
             .get(&key.stream_id)
@@ -850,22 +1040,73 @@ impl Mirror {
             .topics
             .get(&(key.stream_id, key.topic_id))
             .filter(|topic| topic.key == key)?;
-        mapping.kafka_topic_of(&stream.name, &topic.name)
+        if let Some(origin) = &stream.shadow_origin {
+            return mapping
+                .shadow_kafka_topic(&stream.name, origin, &topic.name)
+                .map(Cow::Owned);
+        }
+        let kafka_topic = mapping.kafka_topic_of(&stream.name, &topic.name)?;
+        let shadowed = mapping.resolve_name(kafka_topic, shadows).origin.is_some();
+        (!shadowed).then_some(Cow::Borrowed(kafka_topic))
+    }
+
+    /// The shadow streams that the mirror holds, with their topics.
+    fn shadows(&self) -> Shadows {
+        let mut shadows = Shadows::default();
+        for (stream_id, stream) in &self.streams {
+            let Some(origin) = &stream.shadow_origin else {
+                continue;
+            };
+            let topics = self
+                .topics
+                .values()
+                .filter(|topic| topic.key.in_stream(*stream_id, stream.created_op))
+                .map(|topic| topic.name.clone());
+            shadows.insert(stream.name.clone(), origin.clone(), topics);
+        }
+        shadows
+    }
+
+    /// The datacenter whose geo topics the stream of topic `key` copies, `None` for a stream of
+    /// this datacenter.
+    fn shadow_origin(&self, key: TopicKey) -> Option<&str> {
+        self.streams
+            .get(&key.stream_id)
+            .filter(|stream| stream.created_op == key.stream_created_op)?
+            .shadow_origin
+            .as_deref()
     }
 
     /// Ops only grow, so a stream of the same id created by a later op is newer, and the record of
-    /// an older one is left out.
-    fn put_stream(&mut self, stream_id: u32, created_op: u64, name: &str) {
-        match self.streams.get(&stream_id).map(|stream| stream.created_op) {
-            Some(known) if known > created_op => return,
-            Some(older) if older < created_op => self.drop_stream(stream_id, older),
-            _ => {}
+    /// an older one is left out. With `options` that the log could not read, the stream keeps the
+    /// `shadow_origin` it had.
+    fn put_stream(
+        &mut self,
+        stream_id: u32,
+        created_op: u64,
+        name: &str,
+        options: &MetadataOptions,
+    ) {
+        let mut known_origin = None;
+        match self
+            .streams
+            .get_mut(&stream_id)
+            .map(|stream| (stream.created_op, &mut stream.shadow_origin))
+        {
+            Some((known, _)) if known > created_op => return,
+            Some((older, _)) if older < created_op => self.drop_stream(stream_id, older),
+            Some((_, origin)) => known_origin = origin.take(),
+            None => {}
         }
         self.streams.insert(
             stream_id,
             StreamEntry {
                 created_op,
                 name: name.to_owned(),
+                shadow_origin: match options {
+                    MetadataOptions::Readable(options) => shadow_origin_of(options),
+                    MetadataOptions::Unreadable => known_origin,
+                },
             },
         );
     }
@@ -952,6 +1193,13 @@ fn geo_of(options: &MetadataOptions) -> Option<bool> {
     }
 }
 
+/// The `shadow_origin` that a stream's `options` report, `None` for a stream of this datacenter.
+fn shadow_origin_of(options: &ResourceOptions) -> Option<String> {
+    options
+        .get(&HeaderKey::from(OptionKey::ShadowOrigin))
+        .and_then(|option| option.value.as_str().ok().map(str::to_owned))
+}
+
 fn deleted_topic(key: TopicKey, kafka_topic: &str) -> DeletedTopic {
     DeletedTopic {
         name: kafka_topic.to_owned(),
@@ -969,11 +1217,12 @@ mod tests {
     use std::collections::VecDeque;
 
     use iggy::prelude::{
-        GlobalPermissions, MetadataChangePhase, MetadataChangeRecord, MetadataConsumerGroupCreated,
-        MetadataConsumerGroupDeleted, MetadataConsumerGroupItem, MetadataOptions,
-        MetadataPartitionsChanged, MetadataPermissionsUpdatedReason, MetadataStreamChange,
-        MetadataStreamDeleted, MetadataTopicChange, MetadataTopicDeleted, MetadataTopicItem,
-        MetadataUserIdentity, MetadataUserPermissionsUpdated, Permissions, TopicType,
+        GlobalPermissions, HeaderValue, MetadataChangePhase, MetadataChangeRecord,
+        MetadataConsumerGroupCreated, MetadataConsumerGroupDeleted, MetadataConsumerGroupItem,
+        MetadataOptions, MetadataPartitionsChanged, MetadataPermissionsUpdatedReason,
+        MetadataStreamChange, MetadataStreamDeleted, MetadataTopicChange, MetadataTopicDeleted,
+        MetadataTopicItem, MetadataUserIdentity, MetadataUserPermissionsUpdated, OptionValue,
+        Permissions, ResourceOptions, TopicType,
     };
 
     use super::super::ScannedGroups;
@@ -1450,6 +1699,142 @@ mod tests {
             mirror.kafka_topic_shapes(&mapping())["orders"].geo,
             "unreadable options change nothing"
         );
+    }
+
+    /// Stream `name`, which Iggy reports as the shadow of `origin`'s streams.
+    fn shadow_stream(stream_id: u32, name: &str, origin: &str) -> MetadataChange {
+        let mut options = ResourceOptions::new();
+        options.insert(
+            HeaderKey::from(OptionKey::ShadowOrigin),
+            OptionValue::derived(HeaderValue::try_from(origin).expect("an origin")),
+        );
+        MetadataChange::StreamCreated(MetadataStreamChange {
+            options: MetadataOptions::Readable(options),
+            ..stream(stream_id, u64::from(stream_id), name)
+        })
+    }
+
+    const SHADOW: u32 = 3;
+
+    #[test]
+    fn given_a_shadow_stream_should_show_its_topics_as_geo_under_the_origin_and_hide_a_local_name()
+    {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 2, 21, "dc-a.orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 3, 22, "dc-b.orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 4, 23, "dc-a.invoices")),
+            ],
+        );
+
+        let shapes = mirror.kafka_topic_shapes(&mapping());
+        let shadow = shapes["dc-a.orders"];
+        assert_eq!(
+            (shadow.stream_id, shadow.topic_id),
+            (SHADOW, 1),
+            "the shadow takes the name from the local topic"
+        );
+        assert!(shadow.geo, "a shadow reads as geo");
+        assert!(!shapes["orders"].geo);
+        assert!(
+            shapes.contains_key("dc-b.orders"),
+            "no stream here shadows dc-b"
+        );
+        assert!(
+            shapes.contains_key("dc-a.invoices"),
+            "dc-a has no shadow of that name"
+        );
+        let mut expected = Shadows::default();
+        expected.insert(
+            "__shadow_dc-a_kafka".to_string(),
+            "dc-a".to_string(),
+            ["orders".to_string()],
+        );
+        assert_eq!(mirror.shadows(), expected);
+        assert_eq!(
+            deleted_by(&mut mirror, &[topic_deleted(SHADOW, 1, 20)]),
+            ["dc-a.orders"]
+        );
+        let local = mirror.kafka_topic_shapes(&mapping())["dc-a.orders"];
+        assert_eq!(
+            (local.stream_id, local.topic_id),
+            (KAFKA, 2),
+            "the local topic is back once the shadow is gone"
+        );
+    }
+
+    #[test]
+    fn given_a_stream_named_as_a_shadow_without_a_shadow_origin_should_list_no_shadow() {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                MetadataChange::StreamCreated(stream(
+                    SHADOW,
+                    u64::from(SHADOW),
+                    "__shadow_dc-a_kafka",
+                )),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 2, 21, "dc-a.orders")),
+            ],
+        );
+
+        assert_eq!(mirror.shadows(), Shadows::default());
+        let shapes = mirror.kafka_topic_shapes(&mapping());
+        let local = shapes["dc-a.orders"];
+        assert_eq!((local.stream_id, local.topic_id), (KAFKA, 2));
+        assert!(!local.geo);
+    }
+
+    #[test]
+    fn given_a_stream_update_with_unreadable_options_should_keep_its_shadow_origin() {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::StreamUpdated(stream(
+                    SHADOW,
+                    u64::from(SHADOW),
+                    "__shadow_dc-a_kafka",
+                )),
+            ],
+        );
+
+        assert_eq!(mirror.shadows().origin("__shadow_dc-a_kafka"), Some("dc-a"));
+    }
+
+    #[test]
+    fn given_an_override_that_targets_a_shadow_should_show_the_shadow_under_its_key() {
+        let mapping = TopicMapping::new(
+            "kafka".to_owned(),
+            HashMap::from([(
+                "orders-of-a".to_owned(),
+                TopicOverride {
+                    stream: "__shadow_dc-a_kafka".to_owned(),
+                    topic: "orders".to_owned(),
+                },
+            )]),
+        )
+        .expect("a valid mapping");
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+            ],
+        );
+
+        let shapes = mirror.kafka_topic_shapes(&mapping);
+        let shadow = shapes["orders-of-a"];
+        assert_eq!((shadow.stream_id, shadow.topic_id), (SHADOW, 1));
+        assert!(shadow.geo);
+        assert!(!shapes.contains_key("dc-a.orders"), "one name per topic");
     }
 
     /// A gap in the log can hide a delete and the create of a topic of the same name.
@@ -2005,6 +2390,7 @@ mod tests {
             groups: index.feed(),
             topics: Arc::clone(&topics),
             shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::clone(&permissions),
             deletions,
         };
@@ -2182,5 +2568,130 @@ mod tests {
             "the first read of the current state reports nothing"
         );
         followed.task.abort();
+    }
+
+    #[test]
+    fn given_a_current_state_read_should_count_each_earlier_revision_as_missed() {
+        let board = PermissionBoard::default();
+        board.set(ALICE, "alice", reads_nothing());
+        let before = board.revision();
+
+        board.replace(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), reads_nothing()),
+        )]));
+
+        assert!(
+            board.missed_changes_since(before),
+            "a user the read shows unchanged can hide a password change"
+        );
+        assert!(!board.missed_changes_since(board.revision()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_to_the_end_of_the_log_should_follow_it() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+
+        sleep(FRESH_FOR * 4).await;
+
+        assert!(followed.permissions.follows());
+        followed.task.abort();
+    }
+
+    /// A node behind the position is no gap: the board misses no change, and only stops following.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_node_that_stays_behind_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Ok(page(MetadataChangeStatus::Behind, Some(cursor(5))))));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads behind the position since"
+        );
+        assert!(!followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    /// Reads that time out are no gap either: the board misses no change, and only stops following.
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_that_time_out_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Err(BridgeError::Timeout)));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads that timed out since"
+        );
+        assert!(!followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_expired_position_should_stop_following_until_it_read_the_current_state_again()
+    {
+        let log = FakeLog::new(vec![
+            Ok(current(5, "kafka.cg.first-app")),
+            Ok(changes(5, vec![])),
+            Ok(page(MetadataChangeStatus::Expired, None)),
+            Ok(current(50, "kafka.cg.first-app")),
+        ]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let before = followed.permissions.revision();
+        let following = followed.permissions.follows();
+
+        sleep(FOLLOW_INTERVAL).await;
+        let in_the_gap = followed.permissions.follows();
+        let missed_in_the_gap = followed.permissions.missed_changes_since(before);
+        sleep(FOLLOW_INTERVAL).await;
+
+        assert!(following);
+        assert!(!in_the_gap, "the board misses the changes of the gap");
+        assert!(
+            missed_in_the_gap,
+            "the gap counts before a read of the current state, which can fail"
+        );
+        assert!(followed.permissions.follows());
+        assert!(followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_follower_that_stops_should_stop_following_at_once() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+
+        followed.task.abort();
+        let stopped = followed.task.await;
+
+        assert!(following);
+        assert!(stopped.is_err_and(|error| error.is_cancelled()));
+        assert!(!followed.permissions.follows());
+        assert!(
+            followed.permissions.missed_changes_since(before),
+            "no read of the current state follows, and the board misses every change from now on"
+        );
     }
 }

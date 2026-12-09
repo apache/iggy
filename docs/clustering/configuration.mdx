@@ -57,14 +57,20 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 ## Coordinator placement
 
-These settings live under `[cluster.coordinator]` and apply when the server has more than one shard:
+These settings live under `[cluster.coordinator]`.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `skip_shard_zero_for_replicas` | `true` | Places replica connections on peer shards instead of shard 0 |
-| `replica_connections_per_peer` | `1` | Replica links per peer. Every node must use the same value. |
+| `replica_connections_per_peer` | Automatic | TCP links per peer. Every node must use the same effective count. |
 | `skip_shard_zero_for_clients` | `false` | When enabled, excludes shard 0 from client connection placement |
 | `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a stall of the metadata plane there cannot stop the heartbeats of partition groups. Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
+
+With `replica_connections_per_peer` omitted, Iggy divides the allocated shard count by the larger of four and the configured roster size, rounds down, and uses one to eight links per peer within the handshake limit. Three nodes with 32 shards each use eight links per peer. Five nodes with 32 shards each use six. If nodes derive different counts, configure a common value that fits the smallest node.
+
+To select one link, set `replica_connections_per_peer = 1`. The environment variable `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER` overrides the file. The count must be at least one and at most the allocated shard count. The count multiplied by the number of configured peers must be at most 256. To restore automatic sizing, comment out or remove the setting and unset the environment variable. Restart the cluster together when changing the effective count.
+
+TCP, WebSocket and their TLS variants delegate new sockets round-robin across the eligible shards. The `client_sockets_delegated` gauge counts delegated TCP and WebSocket sockets per shard, including queued handoffs and TLS handshakes. HTTP and QUIC connections stay on shard 0 and are excluded from this gauge. The `replica_links_installed` gauge counts installed replica links per shard.
 
 ## Node roster
 
@@ -128,6 +134,55 @@ Rules and caveats:
 - Every `address` must be routable from inside its own `client_cidr`: leader-aware clients redial whatever address metadata advertises, and a selector pointing at an unreachable host strands them mid-redirect.
 - Prefer literal IPs over hostnames. SDKs differ in how they compare an advertised hostname against the address they dialed, and a mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
+
+## Joining a running cluster
+
+A node that no `cluster.nodes` entry lists can ask a running cluster for admission instead of refusing to boot. An operator with the server management permission first creates an admission operation for it. The client generates a one-time secret of 64 hex characters and submits its verifier. The operation reserves the slot and endpoint and returns the operation ID.
+
+Start the node with `--replica-id` set to the reserved slot and this section:
+
+```toml
+[cluster.join]
+enabled = true
+seeds = ["10.0.0.1:8071", "10.0.0.2:8071"]
+operation_id = 42
+endpoint = "10.0.0.4:8071"
+secret = ""
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Ask a seed for admission when `--replica-id` names a slot no roster entry lists. Requires `cluster.auth.enabled = true`. |
+| `seeds` | `[]` | Replica addresses (`ip:port`, literal IPs) of running members, tried in order. At least one, at most 32, no duplicates. |
+| `operation_id` | `0` | Id of the admission operation created for this node. Must be nonzero. |
+| `endpoint` | `""` | This node's replica address (`ip:port`, literal IP). It must match the endpoint the operation names and must differ from every seed and roster address. |
+| `secret` | `""` | The admission secret, 64 hex characters. Set it through `IGGY_CLUSTER_JOIN_SECRET`. It is masked in logs and never written to `runtime/current_config.toml`. |
+
+Before its first attempt the node creates its storage identity in the data directory. It then dials the seeds over the replica port. The seed authenticates the link with the cluster secret, and the node sends its admission secret only after the seed proved it holds the cluster secret too.
+
+The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret. The node repeats the check against `join.record` on restart. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
+
+After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
+
+An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
+
+A caught-up metadata primary refuses a request for an unknown, cancelled or expired operation, a wrong secret, another disk, another slot or another endpoint than the operation names. The node stops with the reason. A backup can confirm an existing binding. When it cannot confirm the binding, the joiner tries its other seeds.
+
+A slot refusal comes before any binding. The error names the reserved slot and the storage identity file created for the wrong one. While the operation is pending, that file is safe to remove before the node starts again with `--replica-id` set to the reserved slot.
+
+A bound operation answers a slot refusal only to the disk it is bound to, and that disk joins only with the identity it was bound with, since the operation refuses a new one. `iggy cluster operation --operation-id <id>` shows whether the operation is pending or bound.
+
+Only a refusal that carries a valid seed MAC stops the node. A rejected handshake, a seed MAC that does not verify, a timeout, or an acceptance of another slot or endpoint counts against that seed only. The node logs the failure and asks the next seed, with a wait between rounds that doubles up to 5 seconds.
+
+So a wrong address in `seeds`, a seed with other heartbeat settings, a seed with `cluster.auth.enabled = false`, or a forged answer on the network cannot end the admission while another seed can admit the node.
+
+The node cannot tell a broken seed from its own wrong setting, so it never gives up on its own. When its `cluster.auth.shared_secret`, `cluster.name` or commit heartbeat settings differ from the cluster's, every seed fails, and the node keeps retrying and logs `Join attempt through seed <address> failed` with the reason for each seed in every round.
+
+A node that logs this for every seed is the misconfigured one. Check that `cluster.auth.shared_secret` matches the seeds, that `cluster.name` names their cluster, and that `commit_heartbeat_grid` and the `commit_busy_heartbeat_*` and `commit_idle_heartbeat_*` settings of `[cluster]` match theirs, then restart the node.
+
+An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent.
+
+A bound learner keeps its slot and replica endpoint. This release has no action that removes it, and its admission cannot be cancelled. A learner whose disk is lost cannot rejoin under its operation, so its replacement needs a new admission with a free slot and a new replica endpoint. A later release adds removal.
 
 ## Authentication and TLS
 
