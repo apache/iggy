@@ -87,6 +87,7 @@ fn plan_of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>)
             floor: Some(FLOOR),
             trim_point: None,
             segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
             segments: vec![segment(0, 4), segment(5, FLOOR)],
         }),
         proven_end: FLOOR + 3,

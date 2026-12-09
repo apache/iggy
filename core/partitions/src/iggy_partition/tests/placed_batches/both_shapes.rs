@@ -173,7 +173,8 @@ async fn given_segments_of_both_shapes_when_booting_should_read_the_shape_of_eac
 /// A booted replica finds the whole batches its segments hold, so it holds
 /// placed sends back behind the ones the long-term log lacks.
 #[compio::test]
-async fn given_whole_segments_above_the_floor_when_booting_should_hold_placed_sends_back() {
+async fn given_whole_segments_above_the_floor_when_booting_should_hold_placed_sends_back_and_mark_the_manifest()
+ {
     let root = tempfile::tempdir().unwrap();
     let (config, partition) = Box::pin(long_term_partition_on_disk(root.path())).await;
     drop(partition);
@@ -198,6 +199,12 @@ async fn given_whole_segments_above_the_floor_when_booting_should_hold_placed_se
 
     assert_eq!(segment_shapes(booted.log.segments()), MIXED_SEGMENTS);
     assert!(booted.holds_unpublished_whole_batches());
+    assert!(
+        booted
+            .manifest(IggyTimestamp::now())
+            .unwrap()
+            .may_hold_unpublished_whole_batches
+    );
 }
 
 #[compio::test]
@@ -233,14 +240,15 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
     let store = Box::pin(store_with(bytes::Bytes::new())).await;
     let (_directory, mut partition) = Box::pin(placing_primary_with(&[], &store)).await;
     let config = repair_config();
+    partition.set_places_batches(false);
+    assert!(partition.keeps_long_term_log());
+    store_manifest(&mut partition, IggyTimestamp::now()).unwrap();
     let whole = super::super::free_space::send_request(&partition);
 
     Box::pin(partition.on_request(whole, None)).await;
     assert_eq!(partition.consensus().sequencer().current_sequence(), 1);
     partition.consensus().advance_commit_max(1);
     Box::pin(settle_partition_io(&mut partition, &config)).await;
-    partition.set_places_batches(false);
-    assert!(partition.keeps_long_term_log());
     Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
         .await
         .unwrap();
@@ -313,6 +321,8 @@ async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refu
 #[compio::test]
 async fn given_an_uncommitted_whole_batch_when_it_is_truncated_should_take_placed_sends_again() {
     let (_directory, mut partition) = Box::pin(placing_primary()).await;
+    partition.set_places_batches(false);
+    store_manifest(&mut partition, IggyTimestamp::now()).unwrap();
     let whole = super::super::free_space::send_request(&partition);
     Box::pin(partition.on_request(whole, None)).await;
     assert!(partition.holds_unpublished_whole_batches());

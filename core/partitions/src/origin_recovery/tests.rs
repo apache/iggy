@@ -59,6 +59,7 @@ fn manifest(floor: u64, max_timestamp: u64) -> PartitionManifest {
         floor: Some(floor),
         trim_point: None,
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         segments: vec![ManifestSegment {
             start_offset: 0,
             end_offset: floor,

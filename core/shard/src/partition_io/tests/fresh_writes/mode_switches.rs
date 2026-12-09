@@ -16,15 +16,43 @@
 // under the License.
 
 use super::*;
+use partitions::ExecutorManifestPublisher;
 
-/// Switch the partition [`namespace`] to placing its batches or not, as its
-/// reconciler does when the topic's mode changes. It keeps the long-term
-/// log either way.
-fn switch(owner: &IoTestShard, places_batches: bool) {
+/// Give `owner` a store for the manifests of its partitions, which a
+/// primary must have stored with the mark before it takes a whole send.
+fn give_publisher(owner: &IoTestShard) {
+    owner.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+        InlineTierExecutor::new(MemoryStore::new()),
+        layout(),
+    ))));
+}
+
+/// Switch the partition `stuck` to placing its batches or not, as its
+/// reconciler does when the topic's mode changes, with the manifest store
+/// it asks for. It keeps the long-term log either way.
+fn switch_partition(owner: &IoTestShard, stuck: IggyNamespace, places_batches: bool) {
     let partitions = owner.plane.partitions();
-    let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+    let partition = partitions.get_mut_by_ns(&stuck).unwrap();
     partition.set_places_batches(true);
     partition.set_places_batches(places_batches);
+    let created_revision = partition.created_revision();
+    owner.request_publish_manifest(stuck, created_revision, IggyTimestamp::now());
+}
+
+/// [`switch_partition`] for the partition [`namespace`].
+fn switch(owner: &IoTestShard, places_batches: bool) {
+    switch_partition(owner, namespace(), places_batches);
+}
+
+/// Whether the store holds the mark of a manifest of the partition `stuck`,
+/// so its primary takes whole sends.
+fn takes_whole_sends(owner: &IoTestShard, stuck: IggyNamespace) -> bool {
+    owner
+        .plane
+        .partitions()
+        .get_by_ns(&stuck)
+        .unwrap()
+        .store_marks_unpublished_whole_batches()
 }
 
 /// One past the last offset the partition [`namespace`] committed. Its
@@ -72,6 +100,7 @@ async fn given_a_send_waiting_for_its_upload_when_the_partition_stops_placing_sh
  {
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
     let uploader = GatedUploader::new();
     owner.set_fresh_uploader(Some(uploader.clone()));
     owner.set_fresh_upload_pace(Duration::ZERO, 1);
@@ -80,6 +109,7 @@ async fn given_a_send_waiting_for_its_upload_when_the_partition_stops_placing_sh
         let placed = submit_send(&owner, 1, 100);
         until(&owner, |_| uploader.started() == 1).await;
         switch(&owner, false);
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
         let second = submit_send(&owner, 2, 100);
         let third = submit_send(&owner, 3, 100);
         until(&owner, IoTestShard::holds_routed_sends).await;
@@ -110,12 +140,14 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
  {
     let directory = tempfile::tempdir().unwrap();
     let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    give_publisher(&owner);
     let store = executor.0.store();
 
     let (refused, last) = pumped(&owner, async {
         let _first = submit_send(&owner, 1, 100);
         until(&owner, |owner| committed_end(owner) == 1).await;
         switch(&owner, false);
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
         let _direct = submit_send(&owner, 2, 100);
         until(&owner, |owner| committed_end(owner) == 2).await;
         switch(&owner, true);
@@ -162,13 +194,13 @@ async fn given_an_unanswered_direct_send_when_the_partition_places_again_should_
 {
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
     owner.set_fresh_uploader(Some(TestUploader::new()));
     let stuck = stuck_partition(&owner);
-    let partition = owner.plane.partitions().get_mut_by_ns(&stuck).unwrap();
-    partition.set_places_batches(true);
-    partition.set_places_batches(false);
+    switch_partition(&owner, stuck, false);
 
     pumped(&owner, async {
+        until(&owner, |owner| takes_whole_sends(owner, stuck)).await;
         let direct = submit_send_to(&owner, stuck, 1, 100);
         until(&owner, |owner| {
             let partition = owner.plane.partitions().get_by_ns(&stuck).unwrap();

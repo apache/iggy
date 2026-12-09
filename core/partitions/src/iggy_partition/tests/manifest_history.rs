@@ -443,6 +443,7 @@ impl History {
                 .or(trim_point),
             trim_point,
             segments_keyed_by_both_offsets: false,
+            may_hold_unpublished_whole_batches: false,
             segments: stored,
         };
         assert_eq!(manifest.as_ref(), Some(&expected), "{}", self.trace());

@@ -211,6 +211,9 @@ impl PeerManifestDelta {
             floor: self.floor,
             trim_point: self.trim_point,
             segments_keyed_by_both_offsets: self.segments_keyed_by_both_offsets,
+            // What the origin's disks may hold past its segments never
+            // reaches a peer, so a delta does not carry the mark.
+            may_hold_unpublished_whole_batches: false,
             segments: kept.iter().chain(&self.segments).copied().collect(),
         })
     }
@@ -496,7 +499,8 @@ where
     }
 }
 
-/// Whether two manifests list the same, apart from when they were published.
+/// Whether two manifests list the same, apart from when they were published
+/// and whether the origin may hold whole batches past them.
 fn lists_the_same(left: &PartitionManifest, right: &PartitionManifest) -> bool {
     left.prefix == right.prefix
         && left.floor == right.floor

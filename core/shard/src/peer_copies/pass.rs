@@ -1185,6 +1185,7 @@ impl CopyPass {
             floor: segments.last().map(|segment| segment.end_offset),
             trim_point,
             segments_keyed_by_both_offsets: keyed_by_both_offsets,
+            may_hold_unpublished_whole_batches: false,
             segments: segments.into_iter().copied().collect(),
         }
     }

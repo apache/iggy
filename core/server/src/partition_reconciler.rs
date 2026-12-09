@@ -2770,7 +2770,8 @@ fn enable_committed_tiering(ctx: &ReconcilerCtx, ns: IggyNamespace, created_revi
 /// Make a live owned partition of a geo topic write its next sends the way
 /// the topic's committed mode does: placed in the `geo` mode, whole in the
 /// `geo_tiered` mode. The batches it already holds keep their shape, and the
-/// partition reads and rewrites both, so the switch has no other step. Every
+/// partition reads and rewrites both, so the switch has no other step but the
+/// manifest store that a primary waits for before it takes whole sends. Every
 /// pass can ask: a partition that writes the committed way is left alone,
 /// and one built after the commit took the mode when it was built.
 fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
@@ -2796,6 +2797,7 @@ fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
         && partition.places_batches() != places_batches
     {
         partition.set_places_batches(places_batches);
+        let created_revision = partition.created_revision();
         info!(
             stream_id = ns.stream_id(),
             topic_id = ns.topic_id(),
@@ -2804,6 +2806,10 @@ fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
             %geo_mode,
             "geo topic partition writes its next sends in its new mode"
         );
+        // A primary that now writes whole batches takes none before its
+        // manifest says so, so the store is not left to the next tick.
+        ctx.shard
+            .request_publish_manifest(ns, created_revision, IggyTimestamp::now());
     }
 }
 

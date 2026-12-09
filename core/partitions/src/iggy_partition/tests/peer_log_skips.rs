@@ -523,6 +523,7 @@ impl OriginHistory {
             floor: self.log.floor(),
             trim_point: self.log.trim_point(),
             segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: false,
             segments: self.log.segments().to_vec(),
         }
     }

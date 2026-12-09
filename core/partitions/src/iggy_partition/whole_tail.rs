@@ -25,7 +25,12 @@
 //! no placed send while it holds a whole batch above the floor, and the
 //! rewrite publishes those batches first. So every placed batch above the
 //! floor follows the floor without a whole batch between them.
+//!
+//! The same whole batches are what an origin recovery cannot bring back, so
+//! the manifest marks a partition that may hold them, see
+//! [`IggyPartition::may_hold_unpublished_whole_batches`].
 
+use iggy_binary_protocol::Operation;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
@@ -62,6 +67,33 @@ where
             return false;
         };
         self.long_term_floor().is_none_or(|floor| floor < whole_end)
+    }
+
+    /// Whether the manifest this replica builds says the partition may hold
+    /// whole batches above its long-term segments: it writes its next sends
+    /// whole, it holds a whole batch above its floor, or a whole send waits
+    /// in its request queue for a prepare. Only a manifest built while none
+    /// holds clears the mark, and its segments hold every whole batch the
+    /// partition acknowledged. Never for a partition that keeps no long-term
+    /// log.
+    #[must_use]
+    pub fn may_hold_unpublished_whole_batches(&self) -> bool {
+        self.keeps_long_term_log()
+            && (!self.places_batches()
+                || self.holds_unpublished_whole_batches()
+                || self.queues_whole_sends())
+    }
+
+    /// Whether a `SendMessages` that carries its messages waits in the
+    /// request queue. The queue holds requests that were admitted and are
+    /// not journaled yet, so the highest whole batch does not count them.
+    fn queues_whole_sends(&self) -> bool {
+        self.consensus().with_pipeline(|pipeline| {
+            pipeline.pending_requests().any(|entry| {
+                entry.message.header().operation == Operation::SendMessages
+                    && !self.is_placed_request(&entry.message)
+            })
+        })
     }
 
     /// Take the batch of a prepare this replica journaled into the highest
