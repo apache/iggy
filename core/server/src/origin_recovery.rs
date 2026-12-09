@@ -273,9 +273,11 @@ pub struct PartitionReport {
     /// that never reached the store: whole batches it wrote in the
     /// `geo_tiered` mode and had not rewritten yet. Nothing in the store
     /// counts them, and the recovery gives the next message the offset
-    /// after the cutover. A `geo` topic may have been `geo_tiered` for a
-    /// while, and the store keeps no record of that, so every partition
-    /// says so.
+    /// after the cutover. The partition's last manifest says so: its
+    /// primary took no whole batch before a manifest that said so was
+    /// stored, and stored one that does not only once the listed segments
+    /// held every whole batch. `false` without a manifest, which no
+    /// partition that took a whole batch lacks.
     pub unuploaded_tail_lost: bool,
 }
 
@@ -756,7 +758,10 @@ impl PartitionReport {
                 TopicGeoMode::GeoTiered => "geo_tiered",
                 TopicGeoMode::GeoLink => "geo_link",
             },
-            unuploaded_tail_lost: true,
+            unuploaded_tail_lost: plan
+                .manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.may_hold_unpublished_whole_batches),
         }
     }
 }
@@ -1191,10 +1196,10 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 topic_id = partition.topic_id,
                 partition_id = partition.partition_id,
                 cutover_through = ?partition.cutover_through,
-                "the retired cluster may have written whole batches of this partition to its \
-                 disks before the store, in the geo_tiered mode or before a switch to geo; what \
-                 it committed past the cutover and had not yet written to the store is lost, \
-                 and the store does not record how much"
+                "the retired cluster's last manifest of this partition says it may have \
+                 committed whole batches that only its disks held, in the geo_tiered mode or \
+                 before a switch to geo; what it committed past the cutover and had not yet \
+                 written to the store is lost, and the store does not record how much"
             );
         }
         if let Some(conflict_at) = partition.conflict_at {
@@ -1499,39 +1504,57 @@ mod tests {
         );
     }
 
-    /// Nothing in the store counts what a `geo_tiered` topic committed past
-    /// its last rewrite, so the report says the tail may be lost instead of
-    /// naming offsets it cannot know. A topic now in the `geo` mode may have
-    /// committed whole batches before its switch from `geo_tiered`, and lost
-    /// them with the disks before the rewrite, so its tail is flagged too.
+    /// Nothing in the store counts what a partition committed past its last
+    /// rewrite in the `geo_tiered` mode, so the report flags the tail of a
+    /// partition whose last manifest says it may hold such batches, whatever
+    /// mode its topic object names, and no other. The four partitions: a
+    /// `geo` topic that never ran `geo_tiered`, a `geo_tiered` one, one
+    /// switched back to `geo` after its rewrite published every whole batch,
+    /// and one switched back before. A partition that stored no manifest
+    /// took no whole batch.
     #[test]
-    fn given_partitions_of_both_modes_when_reporting_should_flag_the_tail_of_each() {
+    fn given_partitions_of_both_modes_when_reporting_should_flag_the_tail_their_manifest_marks() {
         let recovery = OriginRecovery {
             retired_cluster_uid: RETIRED,
             adopt_unproven: false,
             accept_link_loss: false,
             origin: "dc-a".to_owned(),
         };
-        let geo = object(3, "orders", 10);
-        let mut tiered = object(4, "orders", 10);
-        tiered.geo_mode = TopicGeoMode::GeoTiered;
+        let cases = [
+            (3, TopicGeoMode::Geo, Some(false)),
+            (4, TopicGeoMode::GeoTiered, Some(true)),
+            (5, TopicGeoMode::Geo, Some(false)),
+            (6, TopicGeoMode::Geo, Some(true)),
+            (7, TopicGeoMode::Geo, None),
+        ];
+        let topics: Vec<RetiredTopic> = cases
+            .iter()
+            .map(|&(stream_id, geo_mode, _)| RetiredTopic {
+                geo_mode,
+                ..object(stream_id, "orders", 10)
+            })
+            .collect();
         let scan = FreshScan::default();
-        let plans: Vec<PartitionRecovery> = [&geo, &tiered]
-            .into_iter()
-            .map(|topic| {
-                plan_partition(RETIRED, topic.key.partition_prefix(0), None, &scan, false)
+        let plans: Vec<PartitionRecovery> = topics
+            .iter()
+            .zip(&cases)
+            .map(|(topic, &(_, _, marked))| {
+                let prefix = topic.key.partition_prefix(0);
+                let manifest = marked.map(|marked| PartitionManifest {
+                    prefix,
+                    published_at: 1,
+                    floor: None,
+                    trim_point: None,
+                    segments_keyed_by_both_offsets: true,
+                    may_hold_unpublished_whole_batches: marked,
+                    segments: Vec::new(),
+                });
+                plan_partition(RETIRED, prefix, manifest, &scan, false)
                     .expect("an empty partition plans")
             })
             .collect();
 
-        let report = recovery.report(
-            0x0b0b,
-            IggyTimestamp::now(),
-            &scan,
-            &[geo, tiered],
-            &plans,
-            &[],
-        );
+        let report = recovery.report(0x0b0b, IggyTimestamp::now(), &scan, &topics, &plans, &[]);
 
         let flags: Vec<_> = report
             .partitions
@@ -1544,7 +1567,16 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(flags, [(3, "geo", true), (4, "geo_tiered", true)]);
+        assert_eq!(
+            flags,
+            [
+                (3, "geo", false),
+                (4, "geo_tiered", true),
+                (5, "geo", false),
+                (6, "geo", true),
+                (7, "geo", false),
+            ]
+        );
     }
 
     #[test]

@@ -98,7 +98,7 @@ Updates use UpdateResource with a set/reset patch. SDKs retain resource-specific
 | `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout`, `long_term_rewrite_max_interval` | yes, only on a geo topic | no |
 | `geo_mode` | only on a geo topic, between `geo` and `geo_tiered` | no |
 
-A geo topic keeps its name and every other option: an update of a geo topic may carry only its durations, `read_cache_size` and `read_ahead`, `local_retention_age` and `local_retention_size`, and `geo_mode`. A switch keeps the topic `persisted`, and a switch into or out of `geo_link` is refused with `InvalidOptionValue`. Messages stay where they were written, and reads serve both kinds in offset order.
+A geo topic keeps its name and every other option: an update of a geo topic may carry only its durations, `read_cache_size` and `read_ahead`, `local_retention_age` and `local_retention_size`, and `geo_mode`. A switch keeps the topic `persisted`, and a switch into or out of `geo_link` is refused with `InvalidOptionValue`. Messages stay where they were written, and reads serve both kinds in offset order. After a switch to `geo_tiered`, and when a partition of a `geo_tiered` topic gets a new leader, the leader refuses the partition's sends as `TransientNotAccepted` until it has stored the partition's manifest in the object store, which records that the local disks may hold messages the store does not. That takes one put, and producers send again. An origin recovery reports a possible loss of unstored messages only for the partitions whose manifest says so.
 
 ```bash
 iggy topic update my-stream orders --set geo_mode=geo_tiered
