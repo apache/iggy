@@ -121,7 +121,7 @@ HTTP updates use a flat JSON object, not a nested `options` object:
 }
 ```
 
-`compression_algorithm`, `segment_size`, both durability policies, flush thresholds, `preallocate_segments`, `partition_resize_policy`, `replication_factor`, `segment_max_age`, `topic_type` and `geo_mode` are create-only. Select them before creating the topic. A finite size limit must still be at least the segment size.
+`compression_algorithm`, `segment_size`, both durability policies, flush thresholds, `preallocate_segments`, `partition_resize_policy`, `replication_factor`, `segment_max_age` and `topic_type` are create-only. Select them before creating the topic. `geo_mode` changes only between `geo` and `geo_tiered`, as described above. A finite size limit must still be at least the segment size.
 
 ## Replication factor
 
