@@ -43,7 +43,7 @@ use bytes::{Bytes, BytesMut};
 use compio::fs::File;
 use compio::io::AsyncReadAtExt;
 use futures::{StreamExt, stream};
-use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchChecksum, BatchHeader};
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchChecksum, BatchHeader, BatchVerifier};
 use iggy_binary_protocol::placement::{self, BlobChecksum, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 use iggy_object_store::{
@@ -1564,15 +1564,33 @@ async fn hand_over(
 }
 
 /// [`hand_over`] for the bytes of a whole batch, once they pass their
-/// checksums.
+/// checksums. The messages are checked a stride of `share` at a time: a
+/// batch can hold far more than one stride.
 async fn hand_over_whole(
     bytes: &[u8],
     take: &mut impl FnMut(BatchPiece<'_>),
     share: &mut RewriteShare,
 ) -> Result<(), DiskFault> {
-    let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
-    share.took(bytes.len());
-    hand_over(&batch.header, batch.blob(), take, share).await;
+    let header = BatchHeader::decode(bytes).map_err(|_| DiskFault::Unreadable)?;
+    let blob = header
+        .blob_len()
+        .ok()
+        .and_then(|len| bytes.get(BATCH_HEADER_SIZE..BATCH_HEADER_SIZE.checked_add(len)?))
+        .ok_or(DiskFault::Unreadable)?;
+    let mut verifier = BatchVerifier::new(&header, blob);
+    let mut checked = 0;
+    while checked < blob.len() {
+        let end = checked.saturating_add(share.room().await).min(blob.len());
+        verifier
+            .verify_until(end)
+            .map_err(|_| DiskFault::Unreadable)?;
+        share.took(end - checked);
+        checked = end;
+    }
+    if verifier.finish() != Ok(header.batch_checksum) {
+        return Err(DiskFault::Unreadable);
+    }
+    hand_over(&header, blob, take, share).await;
     Ok(())
 }
 
@@ -1926,11 +1944,16 @@ mod tests {
     /// The bytes [`PlacedReadPlan::read_blobs`] hands over between two of
     /// its yields while it reads `placed`, and after the last one.
     async fn stretches_of(plan: &PlacedReadPlan, placed: &[PlacedBatch]) -> Vec<usize> {
+        stretches_of_batches(plan, &log_of(placed)).await
+    }
+
+    /// The bytes [`PlacedReadPlan::read_blobs`] hands over of `batches`
+    /// between two yields, the first poll's first.
+    async fn stretches_of_batches(plan: &PlacedReadPlan, batches: &[LogBatch]) -> Vec<usize> {
         let handed = Cell::new(0);
         let mut share = RewriteShare::unpaced();
-        let batches = log_of(placed);
         let mut reading = std::pin::pin!(plan.read_blobs(
-            &batches,
+            batches,
             |piece| {
                 let len = match piece {
                     BatchPiece::Header(_) => BATCH_HEADER_SIZE,
@@ -2289,6 +2312,55 @@ mod tests {
         assert_eq!(batch[BATCH_HEADER_SIZE..], object[..]);
         // The verifying decode walks the messages on its own.
         assert!(decode_batch_slice(&batch).is_ok());
+    }
+
+    /// A whole batch of a local segment, as the rewrite takes it: its
+    /// messages are checked a stride at a time before the header is handed
+    /// over, so a batch of several strides never holds the shard for longer
+    /// than one.
+    #[compio::test]
+    async fn given_a_stored_whole_batch_larger_than_a_stride_when_reading_it_should_check_it_in_strides()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let (blob, placed) = object_of_messages(1, 2_500, 1_000);
+        assert!(blob.len() > 2 * REWRITE_YIELD_BYTES);
+        let mut header = placed.header;
+        header.batch_length = (BATCH_HEADER_SIZE + blob.len()) as u64;
+        let mut batch = vec![0; BATCH_HEADER_SIZE];
+        header.encode_into(&mut batch);
+        batch.extend_from_slice(&blob);
+        let log = directory.path().join(format!("{:020}.log", 0));
+        std::fs::write(&log, &batch).unwrap();
+        let mut plan = plan(&Rc::new(Objects::default()));
+        plan.partition_dir =
+            PartitionDirResolution::Resolved(directory.path().to_string_lossy().into_owned());
+        let stored = [LogBatch::Stored {
+            header,
+            segment: 0,
+            position: 0,
+        }];
+
+        let stretches = stretches_of_batches(&plan, &stored).await;
+
+        assert_eq!(
+            stretches[..2],
+            [0, 0],
+            "checked two strides before the header"
+        );
+        assert!(
+            stretches
+                .iter()
+                .all(|&stretch| stretch <= REWRITE_YIELD_BYTES)
+        );
+        assert_eq!(stretches.iter().sum::<usize>(), batch.len());
+
+        let last = batch.len() - 1;
+        batch[last] ^= 0xFF;
+        std::fs::write(&log, &batch).unwrap();
+        let read = plan
+            .read_blobs(&stored, |_| {}, &mut RewriteShare::unpaced())
+            .await;
+        assert_eq!(read, Err(DiskFault::Unreadable));
     }
 
     /// While sends wait on the shard, a rewrite works its share of the time
