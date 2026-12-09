@@ -162,6 +162,9 @@ where
     /// when it joined the log, zero when none did. A segment that fills
     /// later takes its batches through the journal, which keeps its own.
     newest_placed_end: u64,
+    /// The newest `max_timestamp` of a segment that held a placed batch when
+    /// it joined the log, kept as [`Self::newest_placed_end`] is.
+    newest_placed_timestamp: u64,
 }
 
 impl<J> Default for SegmentedLog<J>
@@ -179,6 +182,7 @@ where
             sealed_read_state: Vec::new(),
             sealed_lru: VecDeque::with_capacity(SEALED_READ_STATE_CAP + 1),
             newest_placed_end: 0,
+            newest_placed_timestamp: 0,
         }
     }
 }
@@ -202,11 +206,23 @@ where
         self.newest_placed_end.checked_sub(1)
     }
 
+    /// The broker timestamp of the newest placed batch a segment held when
+    /// it joined the log, `None` when none held one. It never falls when a
+    /// segment leaves.
+    pub const fn newest_placed_timestamp(&self) -> Option<u64> {
+        if self.newest_placed_end == 0 {
+            None
+        } else {
+            Some(self.newest_placed_timestamp)
+        }
+    }
+
     fn note_placed(&mut self, segment: &Segment) {
         if segment.holds_placed && segment.size.as_bytes_u64() > 0 {
             self.newest_placed_end = self
                 .newest_placed_end
                 .max(segment.end_offset.saturating_add(1));
+            self.newest_placed_timestamp = self.newest_placed_timestamp.max(segment.max_timestamp);
         }
     }
 

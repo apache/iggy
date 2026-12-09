@@ -57,6 +57,7 @@ use tracing::error;
 
 use crate::RemoteSegments;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
+use crate::iggy_index_reader::IggyIndexReader;
 use crate::journal::MessageLookup;
 use crate::poll_plan::{DiskFault, PartitionDirResolution, entry_names_batch};
 use crate::remote_segments::{
@@ -642,8 +643,7 @@ impl PlacedReadPlan {
                 continue;
             }
             if !segment.holds_placed {
-                let index = read_local_index(directory, segment).await;
-                let start = wanted.first_entry(&index, segment.size);
+                let start = local_index_entry(directory, segment, wanted).await;
                 if with_messages {
                     walk_whole_segment(directory, segment, start, |bytes| {
                         if wanted.is_full() {
@@ -780,8 +780,7 @@ impl PlacedReadPlan {
             };
             if !segment.holds_placed {
                 let from_start = Wanted::reading_from(start, up_to);
-                let index = read_local_index(directory, segment).await;
-                let start = from_start.first_entry(&index, segment.size);
+                let start = local_index_entry(directory, segment, &from_start).await;
                 walk_segment_headers(directory, segment, start, |_, header| {
                     walked.pass(header);
                     Ok(header.base_offset <= up_to)
@@ -863,8 +862,7 @@ impl PlacedReadPlan {
             .filter(|segment| segment.end_offset >= from && segment.start_offset <= up_to);
         for segment in segments {
             if !segment.holds_placed {
-                let index = read_local_index(directory, segment).await;
-                let entry = start.first_entry(&index, segment.size);
+                let entry = local_index_entry(directory, segment, &start).await;
                 walk_segment_headers(directory, segment, entry, |_, header| {
                     counted.take(header);
                     Ok(header.base_offset <= up_to)
@@ -1594,11 +1592,43 @@ async fn hand_over_whole(
     Ok(())
 }
 
-/// The `.index` of the local `segment` in `directory`. Empty when it cannot
-/// be read, so a walk starts at the segment's first batch.
-async fn read_local_index(directory: &str, segment: &PlacedSegment) -> Vec<u8> {
+/// The entry of the `.index` of the local `segment` in `directory` that a
+/// walk for `wanted` starts from: the last one before where the poll starts,
+/// as [`Wanted::first_entry`] picks it. `None`, for the segment's first
+/// batch, when the poll starts at or before the segment, or when the index
+/// cannot be read.
+///
+/// A lower-bound search that reads one entry per probe, so a segment of
+/// many small batches costs a few reads rather than its whole index. Only
+/// the first segment a walk reads starts inside it: once the walk took a
+/// batch, it goes on from the offset after it.
+async fn local_index_entry(
+    directory: &str,
+    segment: &PlacedSegment,
+    wanted: &Wanted,
+) -> Option<IggyIndex> {
     let path = format!("{directory}/{:0>20}.index", segment.start_offset);
-    compio::fs::read(&path).await.unwrap_or_default()
+    let entry = match wanted.poll_offset() {
+        Some(offset) if offset <= segment.start_offset => return None,
+        Some(offset) => {
+            let reader = IggyIndexReader::new(&path).await.ok()?;
+            let entries = reader.entry_count().await.ok()?;
+            reader.offset_lower_bound(entries, offset).await.ok()?
+        }
+        None => {
+            let MessageLookup::Timestamp { timestamp, .. } = wanted.query else {
+                return None;
+            };
+            // A batch stamped at the poll's start is one it takes, and
+            // several batches can share a stamp: the walk starts at the
+            // last entry stamped before it.
+            let before = timestamp.checked_sub(1)?;
+            let reader = IggyIndexReader::new(&path).await.ok()?;
+            let entries = reader.entry_count().await.ok()?;
+            reader.timestamp_lower_bound(entries, before).await.ok()?
+        }
+    };
+    entry.filter(|entry| entry.position < segment.size)
 }
 
 /// Hand `visit` each whole batch of the local `segment` in `directory` from
@@ -2553,5 +2583,75 @@ mod tests {
             .sum();
 
         assert_eq!(plan.batch_bytes(1, 4).await, Ok(lengths));
+    }
+
+    /// A whole segment from offset 0 of `size` bytes, with four index
+    /// entries: offsets 0, 5, 9 and 12, stamped 10, 20, 20 and 30.
+    fn indexed_segment(directory: &Path, size: u64) -> PlacedSegment {
+        let entries: [[u64; 3]; 4] = [[0, 10, 0], [5, 20, 100], [9, 20, 200], [12, 30, 300]];
+        let bytes: Vec<u8> = entries
+            .iter()
+            .flatten()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        std::fs::write(directory.join(format!("{:0>20}.index", 0)), bytes).unwrap();
+        PlacedSegment {
+            start_offset: 0,
+            end_offset: 14,
+            max_timestamp: 30,
+            size,
+            holds_placed: false,
+        }
+    }
+
+    fn by_timestamp(timestamp: u64) -> Wanted {
+        Wanted::new(
+            MessageLookup::Timestamp {
+                timestamp,
+                count: u32::MAX,
+                ceiling: u64::MAX,
+            },
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
+    /// The walk of a whole local segment starts at the entry a lower-bound
+    /// search finds, as the whole index read found it: the last at or before
+    /// the offset, or the last stamped before the timestamp. No entry for a
+    /// poll that starts at the segment's start, an entry past the bytes the
+    /// segment counts, or an index that cannot be read.
+    #[compio::test]
+    async fn given_a_local_index_when_finding_where_a_walk_starts_should_take_the_lower_bound_entry()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let segment = indexed_segment(directory.path(), 400);
+        let entry_at = |offset| async move {
+            local_index_entry(path, &segment, &Wanted::reading_from(offset, u64::MAX))
+                .await
+                .map(|entry| (entry.offset, entry.position))
+        };
+
+        assert_eq!(entry_at(0).await, None);
+        assert_eq!(entry_at(7).await, Some((5, 100)));
+        assert_eq!(entry_at(9).await, Some((9, 200)));
+        assert_eq!(entry_at(14).await, Some((12, 300)));
+        for (timestamp, expected) in [(0, None), (10, None), (20, Some(0)), (21, Some(9))] {
+            let entry = local_index_entry(path, &segment, &by_timestamp(timestamp)).await;
+            assert_eq!(entry.map(|entry| entry.offset), expected, "{timestamp}");
+        }
+
+        let short = indexed_segment(directory.path(), 300);
+        let entry = local_index_entry(path, &short, &Wanted::reading_from(14, u64::MAX)).await;
+        assert_eq!(entry, None, "past the bytes the segment counts");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let entry = local_index_entry(
+            elsewhere.path().to_str().unwrap(),
+            &segment,
+            &Wanted::reading_from(7, u64::MAX),
+        )
+        .await;
+        assert_eq!(entry, None, "no index");
     }
 }
