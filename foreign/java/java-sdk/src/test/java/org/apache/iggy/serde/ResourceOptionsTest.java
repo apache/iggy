@@ -217,8 +217,6 @@ class ResourceOptionsTest {
         assertRefusal(
                 () -> TopicUpdate.builder().reset(TopicOptionKey.TOPIC_TYPE).build(),
                 IggyErrorCode.OPTION_NOT_UPDATABLE);
-        assertRefusal(
-                () -> TopicUpdate.builder().reset(TopicOptionKey.GEO_MODE).build(), IggyErrorCode.OPTION_NOT_UPDATABLE);
         assertRefusal(() -> StreamOptions.builder().encryptionKey(new byte[31]), IggyErrorCode.INVALID_ENCRYPTION_KEY);
         assertRefusal(() -> StreamOptions.builder().encryptionKeyBase64("AAAA"), IggyErrorCode.INVALID_ENCRYPTION_KEY);
         assertThat(StreamUpdate.builder().name(" ").build().entries().get(StreamOptionKey.NAME.value()))
@@ -299,6 +297,16 @@ class ResourceOptionsTest {
         for (TopicOptionKey key : READ_CACHE_SIZES) {
             assertRefusal(() -> TopicUpdate.builder().reset(key).build(), IggyErrorCode.OPTION_NOT_RESETTABLE);
         }
+    }
+
+    @Test
+    void givenGeoModeWhenBuildingUpdateShouldSendItAsTextAndRefuseAReset() {
+        TopicUpdate update = TopicUpdate.builder().geoMode(GeoMode.GEO_TIERED).build();
+
+        assertThat(update.entries()).isEqualTo(Map.of("geo_mode", HeaderValue.fromString("geo_tiered")));
+        assertRefusal(
+                () -> TopicUpdate.builder().reset(TopicOptionKey.GEO_MODE).build(),
+                IggyErrorCode.OPTION_NOT_RESETTABLE);
     }
 
     @Test

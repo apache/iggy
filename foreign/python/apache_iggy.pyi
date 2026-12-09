@@ -1949,6 +1949,7 @@ class IggyClient:
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
         read_cache_size: builtins.int | None = None,
         read_ahead: builtins.int | None = None,
+        geo_mode: GeoMode | None = None,
     ) -> collections.abc.Awaitable[None]:
         r"""
         Update an existing topic.
@@ -1994,9 +1995,10 @@ class IggyClient:
                 `datetime.timedelta | None`, unchanged when `None`. This and
                 the five durations below have the meaning and bounds
                 `TopicOptions` gives them, zero is a value, and none of them
-                can be reset. With `read_cache_size` and `read_ahead` they are
-                the only options an update changes on a geo topic, and the
-                server refuses them on a normal topic.
+                can be reset. With `read_cache_size`, `read_ahead`,
+                `geo_mode` and the two local retention limits they are the
+                only options an update changes on a geo topic, and the server
+                refuses them on a normal topic.
             consumer_offset_upload_interval: As `fresh_upload_interval`.
             positions_publish_interval: As `fresh_upload_interval`.
             tombstone_grace: As `fresh_upload_interval`.
@@ -2007,6 +2009,13 @@ class IggyClient:
                 and bounds `TopicOptions` gives them, zero is a value, and
                 neither can be reset. An update can change them on any topic.
             read_ahead: As `read_cache_size`.
+            geo_mode: The mode to switch a geo topic to as `GeoMode | None`,
+                unchanged when `None`. The server switches only between
+                `GeoMode.Geo` and `GeoMode.GeoTiered`, into `GeoMode.Geo` only
+                when both durabilities of the topic are
+                `Durability.PERSISTED`. It refuses any other change, and a mode
+                on a normal topic, with an `OptionError` of kind
+                `invalid_option_value`. A mode cannot be reset.
 
         Returns:
             An awaitable that resolves to `None` when the topic is updated.
@@ -6074,9 +6083,9 @@ class TopicOptions:
 
         Every setting left as `None` resolves against the server default at
         admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
-        `local_retention_age`, `local_retention_size`, the six durations of a
-        geo topic, `read_cache_size`, `read_ahead` and the name can change
-        after creation, through `update_topic`.
+        `local_retention_age`, `local_retention_size`, the six durations and
+        the `geo_mode` of a geo topic, `read_cache_size`, `read_ahead` and the
+        name can change after creation, through `update_topic`.
 
         The six durations, `fresh_upload_interval` to
         `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -6143,9 +6152,10 @@ class TopicOptions:
                 `None` resolves to `GeoMode.Geo` on a geo topic.
                 `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
                 fixes `tiered_storage` to on and both durability policies to
-                `Durability.PERSISTED`. The server refuses `GeoMode.GeoTiered`
-                with `FeatureUnavailable` for now, and any mode on a normal
-                topic.
+                `Durability.PERSISTED`. A topic update switches a geo topic
+                between `GeoMode.Geo` and `GeoMode.GeoTiered`, into `GeoMode.Geo`
+                only with both durabilities `Durability.PERSISTED`. The server
+                refuses any mode on a normal topic.
             fresh_upload_interval: Longest time a send waits for the upload of
                 its fresh object to start, at most 10 seconds. One object
                 carries the sends of every partition a shard leads.

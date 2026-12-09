@@ -22,7 +22,7 @@ import { wrapCommand } from '../command.utils.js';
 import { OptionsScope } from '../system/describe-options.command.js';
 import { UPDATE_RESOURCE, columnOption } from '../system/update-resource.command.js';
 import {
-  geoDurationOptions, readCacheOptions, type GeoTopicDurations, type TopicReadCache
+  GeoMode, geoDurationOptions, readCacheOptions, type GeoTopicDurations, type TopicReadCache
 } from './topic.utils.js';
 
 
@@ -70,6 +70,13 @@ export type UpdateTopic = GeoTopicDurations & TopicReadCache & {
    */
   localRetentionSize?: bigint,
   /**
+   * The mode to switch a geo topic to. The server switches only between `geo`
+   * and `geo_tiered`, into `geo` only when both durabilities are
+   * `persisted`, and refuses any other change, and a mode on a normal topic,
+   * with error 4042, invalid option value. The mode cannot be reset.
+   */
+  geoMode?: GeoMode,
+  /**
    * Keys to reset to their defaults: `message_expiry`, `max_topic_size`,
    * `local_retention_age` or `local_retention_size`
    */
@@ -110,6 +117,7 @@ export const UPDATE_TOPIC = {
     tombstoneGrace,
     positionsResumeTimeout,
     longTermRewriteMaxInterval,
+    geoMode,
     readCacheSize,
     readAhead,
     reset,
@@ -148,6 +156,11 @@ export const UPDATE_TOPIC = {
       freshUploadInterval, consumerOffsetUploadInterval, positionsPublishInterval,
       tombstoneGrace, positionsResumeTimeout, longTermRewriteMaxInterval
     }));
+    if (geoMode !== undefined) {
+      if (!Object.values<string>(GeoMode).includes(geoMode))
+        throw new Error(`Invalid geo_mode: ${geoMode}`);
+      options.push({ key: 'geo_mode', value: HeaderValue.String(geoMode) });
+    }
     options.push(...readCacheOptions({ readCacheSize, readAhead }));
 
     return UPDATE_RESOURCE.serialize({

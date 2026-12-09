@@ -492,9 +492,8 @@ pub struct GeoTopicAdmission {
 /// # Errors
 ///
 /// `FeatureUnavailable` when `explicit` asks for a geo topic while
-/// `cluster.cluster_ready` is false, and for a geo topic in the `geo_tiered`
-/// mode, which clients cannot pick yet. `InvalidConfiguration` when
-/// `explicit` asks for a `geo_link` topic in a cluster without an origin.
+/// `cluster.cluster_ready` is false. `InvalidConfiguration` when `explicit`
+/// asks for a `geo_link` topic in a cluster without an origin.
 pub fn admit_geo_topic(
     explicit: &ResourceOptions,
     cluster: GeoTopicAdmission,
@@ -503,13 +502,69 @@ pub fn admit_geo_topic(
     if !parsed.is_geo() {
         return Ok(());
     }
-    let geo_mode = parsed.geo_mode.unwrap_or_default();
-    if geo_mode == GeoMode::GeoTiered {
-        return Err(IggyError::FeatureUnavailable);
-    }
     admit_geo_link_origin(explicit, cluster.has_origin)?;
     if !cluster.cluster_ready {
         return Err(IggyError::FeatureUnavailable);
+    }
+    Ok(())
+}
+
+/// Refuse an update that changes the mode of a topic other than as
+/// [`GeoMode::may_switch_to`] allows, given the topic's `stored` options and
+/// the `patched` ones the update would leave.
+///
+/// A switch into `geo` also needs `persisted` for both of
+/// [`Durability::KEYS`], the durability that mode fixes. Both are create-only
+/// and fixed in each partition when it opens: the durability decides how the
+/// partition's log writes a message and which of its replicas may lead after
+/// every one of them stopped, and a partition that acknowledged messages as
+/// `replicated` cannot take that back. So the update is refused rather than
+/// the durability changed under the topic.
+///
+/// The rule reads the two maps alone, so the edge and the apply of the
+/// update give the same verdict.
+///
+/// # Errors
+///
+/// `InvalidOptionValue` naming `geo_mode` when `patched` names a mode on a
+/// topic that is not geo, or a mode that the stored one may not switch to,
+/// and naming the first key of [`Durability::KEYS`] that `stored` does not
+/// hold as `persisted` for a switch into `geo`.
+pub fn validate_geo_mode_switch(
+    stored: &ResourceOptions,
+    patched: &ResourceOptions,
+) -> Result<(), IggyError> {
+    let before = TopicCreateOptions::from_resource_options(stored);
+    let after = TopicCreateOptions::from_resource_options(patched);
+    let refused = |key: &str| Err(IggyError::InvalidOptionValue(key.to_owned()));
+    let Some(from) = before.resolved_geo_mode() else {
+        return if after.geo_mode.is_some() {
+            refused(topic_option_keys::GEO_MODE)
+        } else {
+            Ok(())
+        };
+    };
+    let to = after.geo_mode.unwrap_or_default();
+    if from == to {
+        return Ok(());
+    }
+    if !from.may_switch_to(to) {
+        return refused(topic_option_keys::GEO_MODE);
+    }
+    if let Some(required) = to.fixed_durability() {
+        let stored_durability = [
+            (topic_option_keys::DURABILITY, before.durability),
+            (
+                topic_option_keys::CONSUMER_OFFSET_DURABILITY,
+                before.consumer_offset_durability,
+            ),
+        ];
+        if let Some((key, _)) = stored_durability
+            .into_iter()
+            .find(|(_, durability)| *durability != required)
+        {
+            return refused(key);
+        }
     }
     Ok(())
 }
@@ -821,6 +876,10 @@ pub struct TopicUpdateOptions {
     /// The durations to change on a geo topic. A `None` keeps the stored
     /// value. None of them can be reset.
     pub geo_durations: GeoTopicDurations,
+    /// The mode to switch a geo topic to. `None` keeps its mode. The server
+    /// switches only between [`GeoMode::Geo`] and [`GeoMode::GeoTiered`],
+    /// see [`validate_geo_mode_switch`], and a mode cannot be reset.
+    pub geo_mode: Option<GeoMode>,
     /// The read cache settings to change, on any topic. A `None` keeps the
     /// stored value. Neither can be reset.
     pub read_cache: TopicReadCache,
@@ -1052,11 +1111,18 @@ impl OptionKey {
     }
 
     /// Whether an update can change the key on a geo topic: one of its
-    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings. A geo
-    /// topic keeps its name and every other option.
+    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its mode,
+    /// which [`validate_geo_mode_switch`] rules on, or how long its local
+    /// segments stay once the long-term segments hold them. A geo topic keeps
+    /// its name and every other option.
     #[must_use]
     pub fn is_geo_updatable(self) -> bool {
-        self.is_geo_duration() || TopicReadCache::KEYS.contains(&self)
+        self.is_geo_duration()
+            || TopicReadCache::KEYS.contains(&self)
+            || matches!(
+                self,
+                Self::GeoMode | Self::LocalRetentionAge | Self::LocalRetentionSize
+            )
     }
 }
 
@@ -1281,6 +1347,12 @@ impl TopicUpdateOptions {
             );
         }
         self.geo_durations.insert_into(&mut options)?;
+        if let Some(geo_mode) = self.geo_mode {
+            options.insert(
+                HeaderKey::from(OptionKey::GeoMode),
+                OptionValue::explicit(geo_mode.encode()?),
+            );
+        }
         self.read_cache.insert_into(&mut options)?;
         Ok(options)
     }
@@ -1733,8 +1805,9 @@ pub struct TopicCreateOptions {
     pub topic_type: Option<TopicType>,
     /// How a geo topic writes its messages. `None` resolves to
     /// [`GeoMode::Geo`] on a geo topic, and a normal topic refuses any mode.
-    /// The server refuses [`GeoMode::GeoTiered`] for now, and takes
-    /// [`GeoMode::GeoLink`] only in a cluster that has an origin.
+    /// The server takes [`GeoMode::GeoLink`] only in a cluster that has an
+    /// origin. An update can switch a topic between [`GeoMode::Geo`] and
+    /// [`GeoMode::GeoTiered`], see [`validate_geo_mode_switch`].
     pub geo_mode: Option<GeoMode>,
     /// The durations of a geo topic that override the server settings of
     /// each node. A normal topic refuses them.

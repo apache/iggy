@@ -119,7 +119,8 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
   topicType?: TopicType,
   /**
    * How a geo topic writes its messages. A geo topic created without one uses
-   * `geo`. The server refuses `geo_tiered` with error 5 for now. `geo_link`
+   * `geo`. A topic update switches a geo topic between `geo` and
+   * `geo_tiered`, into `geo` only with both durabilities `persisted`. `geo_link`
    * needs a cluster that sets a `[geo] origin`. It fixes `tieredStorage` to
    * `true` and both durabilities to `persisted`, so the server ignores
    * `durability` and `consumerOffsetDurability` on such a topic. Only a geo

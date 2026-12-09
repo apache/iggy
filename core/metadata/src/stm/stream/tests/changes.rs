@@ -830,3 +830,111 @@ fn make_create_stream_prepare(
     buffer.as_mut_slice()[header_size..].copy_from_slice(&body);
     Message::try_from(buffer).unwrap()
 }
+
+fn store_geo_topic(inner: &mut StreamsInner, mode: &str, durability: &str) {
+    let mut options = ResourceOptions::new();
+    for (key, value) in [
+        (OptionKey::TopicType, "geo"),
+        (OptionKey::GeoMode, mode),
+        (OptionKey::Durability, durability),
+        (OptionKey::ConsumerOffsetDurability, durability),
+    ] {
+        options.insert(
+            HeaderKey::from(key),
+            OptionValue::explicit(HeaderValue::try_from(value).unwrap()),
+        );
+    }
+    inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0].set_options(options);
+}
+
+fn geo_mode_patch(mode: &str) -> UpdateTopicResolvedRequest {
+    let mut explicit = ResourceOptions::new();
+    explicit.insert(
+        HeaderKey::from(OptionKey::GeoMode),
+        OptionValue::explicit(HeaderValue::try_from(mode).unwrap()),
+    );
+    UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All).unwrap(),
+        derived_options: WireOptions::empty(),
+    }
+}
+
+/// The leader of each partition writes the topic's next sends the other way
+/// once its node's reconciler learns of the switch, so the switch records
+/// one change per partition. A patch that names the mode the topic has
+/// records nothing.
+#[test]
+fn given_a_geo_topic_when_its_mode_switches_should_record_each_partition_once() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 2);
+    store_geo_topic(&mut inner, "geo", "persisted");
+    let created = inner.revision;
+
+    let to_geo_tiered = geo_mode_patch("geo_tiered");
+    assert_eq!(
+        StateHandler::apply(&to_geo_tiered, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &inner.items[0].topics[0];
+    assert_eq!(topic.resolved.geo_mode, Some(GeoMode::GeoTiered));
+    assert!(!topic.resolved.runtime.places_batches);
+    assert!(topic.resolved.runtime.geo_topic);
+    let switched = inner.revision;
+    assert_eq!(switched, created + 1);
+    let change = |partition_id| {
+        (
+            switched,
+            PartitionChange {
+                namespace: IggyNamespace::new(0, 0, partition_id),
+                created_revision: created,
+                kind: PartitionChangeKind::GeoModeSwitched,
+                skips_object_deletes: true,
+            },
+        )
+    };
+    assert_eq!(changes_since(&inner, created), [change(0), change(1)]);
+
+    assert_eq!(
+        StateHandler::apply(&to_geo_tiered, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    assert_eq!(inner.revision, switched);
+
+    assert_eq!(
+        StateHandler::apply(&geo_mode_patch("geo"), &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &inner.items[0].topics[0];
+    assert_eq!(topic.resolved.geo_mode, Some(GeoMode::Geo));
+    assert!(topic.resolved.runtime.places_batches);
+    assert_eq!(inner.revision, switched + 1);
+}
+
+/// The apply rules again on what the edge admitted, so a patch admitted
+/// against a stale view changes nothing.
+#[test]
+fn given_a_geo_topic_when_a_patch_asks_for_a_switch_it_may_not_make_should_refuse_it() {
+    for (stored, durability, target) in [
+        ("geo", "persisted", "geo_link"),
+        ("geo_tiered", "persisted", "geo_link"),
+        ("geo_link", "persisted", "geo"),
+        ("geo_tiered", "replicated", "geo"),
+    ] {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        create_topic_with_partitions(&mut inner, 1);
+        store_geo_topic(&mut inner, stored, durability);
+        let before = inner.items[0].topics[0].options.clone();
+        let revision = inner.revision;
+
+        let reply = StateHandler::apply(&geo_mode_patch(target), &mut inner, IggyTimestamp::now());
+
+        assert_ne!(reply.code, 0, "{stored} ({durability}) -> {target}");
+        assert_eq!(inner.items[0].topics[0].options, before);
+        assert_eq!(inner.revision, revision);
+    }
+}

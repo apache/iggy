@@ -346,7 +346,7 @@ struct ResourceOptionsTests {
             name: "renamed", messageExpiry: .never, maxTopicSize: .bytes(1 << 30), tieredStorage: true, localRetentionAge: .after(.seconds(1_800)),
             localRetentionSize: .bytes(1 << 29), freshUploadInterval: .milliseconds(50), consumerOffsetUploadInterval: .zero,
             positionsPublishInterval: .seconds(2), tombstoneGrace: .seconds(3_600), positionsResumeTimeout: .zero, longTermRewriteMaxInterval: .seconds(20),
-            readCacheSizeBytes: 0, readAheadBytes: 1 << 20)
+            geoMode: .geoTiered, readCacheSizeBytes: 0, readAheadBytes: 1 << 20)
         let userUpdate = UserUpdateOptions(username: "renamed", status: .inactive)
         let untyped: Set<String> = ["reset", "raw", "rawReset"]
         #expect(unsetFields(streamUpdate, except: untyped).isEmpty)
@@ -380,6 +380,16 @@ struct ResourceOptionsTests {
                 #expect(reads(stream), "\(vector.name) \(key)")
             }
         }
+    }
+
+    /// Which switch of mode is allowed is the server's call, so the client
+    /// only sends the mode and refuses a reset of it.
+    @Test func givenGeoModeWhenPatchingShouldSendItAsTextAndRefuseAReset() throws {
+        let patch = try TopicUpdateOptions(geoMode: .geoTiered).toPatch()
+        let geoTiered = OptionValue.explicit(try .string("geo_tiered"))
+        #expect(patch.set == [TopicOptionKey.geoMode.rawValue: geoTiered])
+        #expect(patch.reset.isEmpty)
+        #expect(throws: IggyError(.optionNotResettable)) { try TopicUpdateOptions(reset: [.geoMode]).toPatch() }
     }
 
     /// A raw key or reset name may be one a newer server knows, so only the

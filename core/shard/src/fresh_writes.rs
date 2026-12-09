@@ -687,15 +687,38 @@ where
     /// partition: a `SendMessages` for a partition here that places its
     /// batches and that this replica leads. A backup answers such a send
     /// itself, with where the primary is.
+    ///
+    /// A partition whose topic switched to `geo_tiered` takes whole batches
+    /// from then on, but its sends that wait here would commit after the
+    /// ones that skip the store. So its sends go on through the store until
+    /// none of its sends waits here, and none is overtaken.
     pub(crate) fn places_send(&self, request: &RoutedRequestHeader) -> bool {
+        let namespace = IggyNamespace::from_raw(request.group);
         request.operation == Operation::SendMessages
             && self
                 .plane
                 .partitions()
-                .get_by_ns(&IggyNamespace::from_raw(request.group))
+                .get_by_ns(&namespace)
                 .is_some_and(|partition| {
-                    partition.places_batches() && partition.consensus().is_primary()
+                    partition.consensus().is_primary()
+                        && (partition.places_batches() || self.holds_fresh_sends_of(namespace))
                 })
+    }
+
+    /// Whether a send of `namespace` waits on this shard: staged for an
+    /// object, or held back for its partition's rewrite backlog.
+    fn holds_fresh_sends_of(&self, namespace: IggyNamespace) -> bool {
+        let fresh = &self.fresh_writes;
+        fresh
+            .staged
+            .borrow()
+            .get(&namespace)
+            .is_some_and(|sends| !sends.is_empty())
+            || fresh
+                .delayed
+                .borrow()
+                .get(&namespace)
+                .is_some_and(|sends| !sends.is_empty())
     }
 
     /// Add the messages of `request` to the open window, and keep the
