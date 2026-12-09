@@ -28,10 +28,10 @@ const TEST_STREAM_NAME: &str = "race-test-stream";
 const TEST_TOPIC_NAME: &str = "race-test-topic";
 const PARTITIONS_COUNT: u32 = 1;
 const LOGIN_USER_PREFIX: &str = "race-login-user-";
-/// The server logs this line for each binary sign-in that it refuses. The
-/// login scenario signs in with valid credentials only, so every line is a
-/// refusal that the SDK must answer with a new attempt.
+/// The server logs each binary sign-in that it refuses with this text, and
+/// the cause of the refusal on the same line.
 const LOGIN_REFUSAL_LOG: &str = "login/register failed";
+const PREPARE_QUEUE_FULL: &str = "metadata prepare queue is full";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceType {
@@ -165,11 +165,13 @@ pub async fn run_login(
     let root_client = create_client_for_transport(harness, transport).await;
     let accounts = login_accounts(&root_client, scenario_type).await;
 
+    // The server log also holds the refusals of the harness and setup sign-ins.
+    let refusals_before = full_queue_login_refusals(harness);
     let signed_in = execute_logins(harness, transport, &accounts, use_barrier).await;
 
     validate_logins(&signed_in, &accounts);
     validate_sessions(&signed_in, &accounts).await;
-    validate_login_refusals(harness, transport, use_barrier);
+    validate_login_refusals(harness, transport, use_barrier, refusals_before);
 }
 
 async fn execute_users_hot(
@@ -1137,13 +1139,28 @@ async fn validate_sessions(signed_in: &[LoginResult], accounts: &[LoginAccount])
 // QUIC handshakes spread the sign-ins so far apart that the queue rarely
 // fills. An HTTP sign-in only issues a token, without consensus, so the
 // metadata queue never refuses it.
-fn validate_login_refusals(harness: &TestHarness, transport: TransportProtocol, use_barrier: bool) {
+fn validate_login_refusals(
+    harness: &TestHarness,
+    transport: TransportProtocol,
+    use_barrier: bool,
+    refusals_before: usize,
+) {
     if !use_barrier || transport == TransportProtocol::Http {
         return;
     }
-    let refusals = harness.server().stdout_occurrences(LOGIN_REFUSAL_LOG);
+    let refusals_after = full_queue_login_refusals(harness);
     assert!(
-        refusals > 0,
-        "No sign-in was refused, so the burst did not fill the metadata prepare queue"
+        refusals_after > refusals_before,
+        "No sign-in of the burst was refused for a full metadata prepare queue \
+         ({refusals_before} refusals before the burst, {refusals_after} after it)"
     );
+}
+
+fn full_queue_login_refusals(harness: &TestHarness) -> usize {
+    harness
+        .server()
+        .stdout_plain()
+        .lines()
+        .filter(|line| line.contains(LOGIN_REFUSAL_LOG) && line.contains(PREPARE_QUEUE_FULL))
+        .count()
 }

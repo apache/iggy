@@ -56,8 +56,9 @@ async fn matrix(
 // Sign-in matrix: Transport (4) × Path (2) × Barrier (2) = 16 test cases.
 // A metadata prepare queue of one slot, with its waiting queue of two, holds
 // three requests at once. A burst of sign-ins overflows it, and the SDK must
-// send each refused sign-in again.
-#[iggy_harness(server(metadata.prepare_queue_depth = "1"))]
+// send each refused sign-in again. The test counts the refusal warnings, so
+// the log level is fixed: the harness then ignores the caller's `RUST_LOG`.
+#[iggy_harness(server(metadata.prepare_queue_depth = "1", logging.level = "info"))]
 #[test_matrix(
     [tcp(), http(), quic(), websocket()],
     [hot(), cold()],
