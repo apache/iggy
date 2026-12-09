@@ -1475,7 +1475,7 @@ fn given_a_shadow_partition_when_naming_its_peer_log_should_use_the_peers_incarn
 }
 
 /// The peer switches its topic between `geo` and `geo_tiered`. The pass
-/// proposes the switch, after which GetTopic on the shadow topic reports
+/// proposes the switch, after which `GetTopic` on the shadow topic reports
 /// the peer's mode, and a link mode in the object proposes nothing.
 #[test]
 fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topic_follow() {
