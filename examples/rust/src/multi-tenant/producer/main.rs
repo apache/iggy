@@ -115,6 +115,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     print_info(&format!(
         "Multi-tenant producer has started, tenants: {tenants_count}, producers: {producers_count}, partitions: {partitions_count}"
     ));
+    let linger_time = args.get_interval()?.unwrap_or_default();
     let address = args.tcp_server_address;
 
     print_info("Creating root client to manage streams and users");
@@ -163,7 +164,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
             &tenant.stream,
             TOPICS,
             args.messages_per_batch,
-            &args.interval,
+            linger_time,
         )
         .await?;
         tenant.add_producers(producers);
@@ -270,7 +271,7 @@ async fn create_producers(
     stream: &str,
     topics: &[&str],
     batch_length: u32,
-    interval: &str,
+    linger_time: IggyDuration,
 ) -> Result<Vec<TenantProducer>, Box<dyn Error>> {
     let mut producers = Vec::new();
     for topic in topics {
@@ -280,10 +281,7 @@ async fn create_producers(
                 .direct(
                     DirectConfig::builder()
                         .batch_length(batch_length)
-                        .linger_time(
-                            IggyDuration::from_str(interval)
-                                .map_err(|error| format!("Invalid duration: {error}"))?,
-                        )
+                        .linger_time(linger_time)
                         .build(),
                 )
                 .partitioning(Partitioning::balanced())

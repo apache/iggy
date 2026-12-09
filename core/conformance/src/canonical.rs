@@ -289,6 +289,10 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use crate::wire::RESULT_FIELDS;

@@ -22,13 +22,6 @@
 //! SDK calls. See `conformance/README.md` for the format and the protocol.
 
 #![expect(
-    unused_results,
-    clippy::shadow_unrelated,
-    clippy::let_underscore_must_use,
-    clippy::let_underscore_untyped,
-    reason = "test code stops at the first broken assumption"
-)]
-#![expect(
     clippy::empty_enums,
     reason = "serde's Deserialize derive emits an empty field enum for `NoArgs` and `NextArgs`"
 )]

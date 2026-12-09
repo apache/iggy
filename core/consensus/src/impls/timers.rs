@@ -206,7 +206,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         if !history_fenced && timeouts.fired(TimeoutKind::RequestStartViewMessage) {
             drop(timeouts);
-            actions.extend(self.handle_request_start_view_message_timeout(plane));
+            self.handle_request_start_view_message_timeout(plane, &mut actions);
             timeouts = self.timeouts.borrow_mut();
         }
 
@@ -222,8 +222,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Called when `request_start_view_message` fires: a recovering replica
     /// probes again or, once its probes went unanswered, elects; a backup in a
     /// view change asks again for the `StartView`.
-    fn handle_request_start_view_message_timeout(&self, plane: PlaneKind) -> Vec<VsrAction> {
-        let mut actions = Vec::new();
+    fn handle_request_start_view_message_timeout(
+        &self,
+        plane: PlaneKind,
+        actions: &mut Vec<VsrAction>,
+    ) {
         // Two probers share this timeout, both asking "resend me the
         // current StartView":
         // - Recovering (boot probe): re-broadcast until the settled
@@ -323,8 +326,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     .stop(TimeoutKind::RequestStartViewMessage);
             }
         }
-
-        actions
     }
 
     /// Called when `normal_heartbeat` timeout fires: the backup did not hear its

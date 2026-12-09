@@ -51,7 +51,7 @@ impl Captures {
     }
 
     pub fn insert(&mut self, name: &str, value: Value) {
-        self.0.insert(name.to_owned(), value);
+        let _previous = self.0.insert(name.to_owned(), value);
     }
 }
 

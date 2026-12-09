@@ -383,7 +383,7 @@ impl Runner {
                     let source = proxy_host
                         .parse()
                         .map_err(|_| ClusterError::ProxyHost(proxy_host.clone()))?;
-                    node_proxy
+                    let _address = node_proxy
                         .listen_at(key, &bind, upstream, Some(source))
                         .await
                         .map_err(|error| ClusterError::Listen {
@@ -1002,7 +1002,7 @@ impl Runner {
         };
         match self.request(request, self.config.call_timeout).await? {
             Reply::Result(_) => {
-                state.entities.insert(spec.id.clone(), EntityKind::Client);
+                let _previous = state.entities.insert(spec.id.clone(), EntityKind::Client);
                 Ok(())
             }
             Reply::Unsupported(reason) => Err(Step::Skipped(SkipCause::Unsupported, reason)),
@@ -1087,7 +1087,7 @@ impl Runner {
             };
             return match self.request(request, self.config.call_timeout).await? {
                 Reply::Result(Value::Null) => {
-                    state.tasks.insert(
+                    let _previous = state.tasks.insert(
                         task.clone(),
                         Task {
                             method,
@@ -1137,7 +1137,7 @@ impl Runner {
         self.judge_recorded(state, method, kind, operation, reply, elapsed)?;
         self.bounds_recorded(state, elapsed, operation)?;
         if let (Some(created), Some(id), true) = (method.creates(), save_as, produced) {
-            state.entities.insert(id, created);
+            let _previous = state.entities.insert(id, created);
         }
         Ok(())
     }
@@ -1262,7 +1262,7 @@ impl Runner {
             }
             OrchestratorCall::Cancel => {
                 let args: TaskArgs = decode(args)?;
-                state
+                let _cancelled = state
                     .tasks
                     .remove(&args.task)
                     .ok_or_else(|| Step::Errored(format!("no task {:?}", args.task)))?;
@@ -1276,7 +1276,7 @@ impl Runner {
             }
             OrchestratorCall::Close => {
                 let args: EntityArgs = decode(args)?;
-                state
+                let _closed = state
                     .entities
                     .remove(&args.entity)
                     .ok_or_else(|| Step::Errored(format!("no entity {:?}", args.entity)))?;
@@ -1522,8 +1522,8 @@ impl Runner {
             }) => {}
             outcome => {
                 tracing::warn!("The agent did not reset ({outcome:?}), so it restarts");
-                if let Some(host) = self.host.take() {
-                    host.stop().await;
+                if let Some(stopped_host) = self.host.take() {
+                    stopped_host.stop().await;
                 }
             }
         }
@@ -1929,17 +1929,16 @@ fn answer_of(method: Method, reply: &Reply) -> Value {
             let mut value = value.clone();
             // A result that breaks the form keeps its text, and the judge
             // reports the break.
-            let _ = wire::to_numbers(&mut value, method.result_fields());
+            drop(wire::to_numbers(&mut value, method.result_fields()));
             json!({ "result": value })
         }
         Reply::Error(error) => {
-            let mut fields = serde_json::Map::new();
-            fields.insert("code".to_owned(), Value::from(error.code));
+            let mut fields = json!({ "code": error.code });
             if let Some(operation_id) = error.operation_id {
-                fields.insert("operation_id".to_owned(), Value::from(operation_id));
+                fields["operation_id"] = Value::from(operation_id);
             }
             if let Some(partition_id) = error.partition_id {
-                fields.insert("partition_id".to_owned(), Value::from(partition_id));
+                fields["partition_id"] = Value::from(partition_id);
             }
             json!({ "error": fields })
         }

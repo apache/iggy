@@ -115,17 +115,17 @@ impl AgentHost {
             AgentCommand::BuiltIn => {
                 let program = std::env::current_exe().map_err(HostError::Spawn)?;
                 let mut process = Command::new(program);
-                process.arg("agent");
+                let _: &mut Command = process.arg("agent");
                 process
             }
             AgentCommand::Shell(line) => {
                 let mut process = Command::new("sh");
-                process.arg("-c").arg(format!("exec {line}"));
+                let _: &mut Command = process.arg("-c").arg(format!("exec {line}"));
                 process
             }
         };
         #[cfg(unix)]
-        process.process_group(0);
+        let process = process.process_group(0);
         let mut child = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -190,7 +190,7 @@ impl AgentHost {
             if pending.closed {
                 return Err(HostError::Exited);
             }
-            pending.waiters.insert(id, answer);
+            let _previous = pending.waiters.insert(id, answer);
         }
         let mut line =
             serde_json::to_string(&RequestLine { id, request }).map_err(HostError::Encode)?;
@@ -210,14 +210,14 @@ impl AgentHost {
         };
         let outcome = timeout(limit, exchange).await;
         if !matches!(outcome, Ok(Ok(_))) {
-            self.pending.locked().waiters.remove(&id);
+            let _removed = self.pending.locked().waiters.remove(&id);
         }
         match outcome {
             Err(_) => Err(HostError::Timeout(limit)),
             Ok(Err(error)) => Err(error),
             Ok(Ok(Err(reason))) => Err(HostError::BadAnswer(reason)),
-            Ok(Ok(Ok(line))) => {
-                Answer::try_from(line).map_err(|error| HostError::BadAnswer(error.to_string()))
+            Ok(Ok(Ok(response))) => {
+                Answer::try_from(response).map_err(|error| HostError::BadAnswer(error.to_string()))
             }
         }
     }
@@ -278,7 +278,7 @@ async fn read_answers(
         match (waiter, answer) {
             // The waiter can have timed out already.
             (Some(waiter), answer) => {
-                let _ = waiter.send(answer);
+                drop(waiter.send(answer));
             }
             (None, Ok(_)) => tracing::warn!("An answer for no request: {line}"),
             (None, Err(error)) => tracing::error!("An invalid answer line: {error}"),

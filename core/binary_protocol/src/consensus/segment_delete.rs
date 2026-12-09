@@ -48,7 +48,7 @@ pub struct SegmentDeleteHeader {
     pub cluster: u128,
     /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
-    /// Metadata view of the sender.
+    /// Metadata view of the requester. The reply echoes the query value.
     pub view: u32,
     /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,

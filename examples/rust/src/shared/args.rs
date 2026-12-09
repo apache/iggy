@@ -80,8 +80,7 @@ pub struct Args {
     #[arg(long, default_value = "0")]
     pub consumer_id: u32,
 
-    /// Spread the messages over all partitions instead of sending them to
-    /// `--partition-id`.
+    /// Spread messages over all partitions in `new-sdk-producer`.
     #[arg(long, default_value = "false")]
     pub balanced_producer: bool,
 

@@ -375,6 +375,7 @@ impl ContextReaderWriter {
 
             self.ensure_iggy_home_exists().await?;
             tokio::fs::write(&contexts_path, serialized).await?;
+            #[cfg(unix)]
             Self::set_owner_only_permissions(&contexts_path).await?;
         }
 
@@ -456,11 +457,6 @@ impl ContextReaderWriter {
         tokio::fs::set_permissions(path, perms)
             .await
             .context(format!("failed setting permissions on {}", path.display()))
-    }
-
-    #[cfg(not(unix))]
-    async fn set_owner_only_permissions(_path: &PathBuf) -> Result<()> {
-        Ok(())
     }
 
     fn active_context_path(&self) -> Option<PathBuf> {

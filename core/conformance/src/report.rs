@@ -107,6 +107,10 @@ impl Totals {
 /// One `testsuite` per test file. A known divergence is a skip that names its
 /// issue, since it does not fail the run.
 #[must_use]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting into a String cannot fail"
+)]
 pub fn junit_xml(report: &RunReport) -> String {
     let mut files: BTreeMap<&str, Vec<&TestReport>> = BTreeMap::new();
     for test in &report.tests {
@@ -194,6 +198,10 @@ fn class_name(sdk: &str, file: &str) -> String {
 /// outcome that is not a pass. `known` marks a failure that a divergence of
 /// the skip list names, and its note links the issue.
 #[must_use]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting into a String cannot fail"
+)]
 pub fn matrix_markdown(reports: &[RunReport]) -> String {
     let columns: Vec<String> = reports
         .iter()
@@ -234,8 +242,16 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
                 }
             };
             let _ = write!(notes, "- {column}, {}: {}", test.id, outcome_word(test));
-            if let Some(Listed { issue, reason }) = &test.listed {
-                let _ = write!(notes, ", [{}]({issue}): {reason}", issue_label(issue));
+            if let Some(Listed {
+                issue,
+                reason: listed_reason,
+            }) = &test.listed
+            {
+                let _ = write!(
+                    notes,
+                    ", [{}]({issue}): {listed_reason}",
+                    issue_label(issue)
+                );
             }
             let _ = writeln!(notes, " ({reason})");
         }

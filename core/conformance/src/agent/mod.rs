@@ -107,7 +107,7 @@ pub async fn serve_stdio() -> std::io::Result<()> {
         }
         let agent = agent.clone();
         let answers = answers.clone();
-        calls.spawn(async move {
+        let _abort = calls.spawn(async move {
             let answer = agent.handle(request.request).await;
             match serde_json::to_string(&answer.into_line(request.id)) {
                 Ok(text) => send(&answers, text),
@@ -195,7 +195,7 @@ impl RustAgent {
                 });
                 {
                     let mut started = self.state.started.locked();
-                    started.retain(|task| !task.is_finished());
+                    started.retain(|pending| !pending.is_finished());
                     started.push(handle.abort_handle());
                 }
                 if let Some(previous) = self.state.tasks.locked().insert(task, handle) {
@@ -254,7 +254,7 @@ impl RustAgent {
         }
         match connect(args).await {
             Ok(client) => {
-                self.state.clients.locked().insert(entity, Arc::new(client));
+                let _previous = self.state.clients.locked().insert(entity, Arc::new(client));
                 Reply::Result(Value::Null)
             }
             Err(error) => sdk_error(&error),
@@ -270,7 +270,8 @@ impl RustAgent {
     }
 
     fn keep_reader(&self, entity: String, reader: PartitionReader) {
-        self.state
+        let _previous = self
+            .state
             .readers
             .locked()
             .insert(entity, Arc::new(Mutex::new(reader)));
@@ -281,7 +282,8 @@ impl RustAgent {
     }
 
     fn keep_consumer(&self, entity: String, consumer: IggyConsumer) {
-        self.state
+        let _previous = self
+            .state
             .consumers
             .locked()
             .insert(entity, Arc::new(Mutex::new(consumer)));
@@ -292,7 +294,7 @@ impl RustAgent {
         reason = "`consumer` moves into the `if let`, so nothing drops late"
     )]
     async fn close(&self, entity: &str) {
-        self.state.readers.locked().remove(entity);
+        drop(self.state.readers.locked().remove(entity));
         let consumer = self.state.consumers.locked().remove(entity);
         if let Some(consumer) = consumer {
             shut_down(entity, &consumer).await;
@@ -387,7 +389,7 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
     let client = IggyClient::create(ClientWrapper::Tcp(tcp), None, None);
     client.connect().await?;
     if let Some(credentials) = args.login {
-        client
+        let _identity = client
             .login_user(&credentials.username, &credentials.password)
             .await?;
     }

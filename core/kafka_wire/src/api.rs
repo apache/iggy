@@ -222,7 +222,7 @@ pub const ERROR_UNSUPPORTED_COMPRESSION_TYPE: i16 =
 /// KIP-394: a `JoinGroup` v4+ with an empty member id is answered with a freshly minted id and
 /// this code, and the client rejoins carrying it.
 pub const ERROR_MEMBER_ID_REQUIRED: i16 = 79;
-/// `JoinGroup`: the group already holds as many members as the coordinator admits.
+/// `JoinGroup`: the roster exceeds its byte limit or the member limit, which includes pending IDs.
 pub const ERROR_GROUP_MAX_SIZE_REACHED: i16 = 81;
 /// The member id does not hold the `group_instance_id` it named, or a static member that
 /// returned has since replaced it.

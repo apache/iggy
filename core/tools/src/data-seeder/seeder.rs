@@ -16,6 +16,7 @@
 // under the License.
 
 use iggy::prelude::*;
+use rand::RngExt;
 use std::collections::BTreeMap;
 
 const PROD_STREAM_NAME: &str = "prod";
@@ -117,9 +118,9 @@ async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result
                 let messages_count = rand::random_range(messages_per_batch_range.clone());
                 let mut messages = Vec::with_capacity(messages_count);
 
-                for _ in 1..=messages_count {
+                for include_headers in rand::rng().random_iter::<bool>().take(messages_count) {
                     let payload = format!("{}_data_{}", topic.name, message_id);
-                    let headers = if rand::random_bool(0.5) {
+                    let headers = if include_headers {
                         Some(BTreeMap::from([
                             (
                                 HeaderKey::try_from("key 1")?,

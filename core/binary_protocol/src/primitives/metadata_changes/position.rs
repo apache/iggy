@@ -108,9 +108,9 @@ impl WireDecode for WireMetadataChangeCursor {
 /// Continuation of a current state scan.
 ///
 /// The page token names the anchor captured before the first page, the
-/// highest head any previous page reported, the requested groups and the key
-/// of the last item returned, so any node that covers `required_head` can
-/// serve the next page.
+/// highest head any previous page reported, and the exclusive scan position.
+/// The scan can advance past items outside the reply. Pass the token unchanged
+/// to any node that covers `required_head` to continue.
 ///
 /// Wire format:
 /// ```text
@@ -131,9 +131,9 @@ pub struct WireMetadataCurrentPageToken {
     /// The requested groups, one bit per group, see
     /// [`WireMetadataChangeGroup::mask_bit`].
     pub groups_mask: u8,
-    /// Group of the last item returned. [`Self::validate`] requires it in `groups_mask`.
+    /// Group of the scan position. [`Self::validate`] requires it in `groups_mask`.
     pub group: WireMetadataChangeGroup,
-    /// Key of the last item returned, in the layout of `group` (see the type docs), at most
+    /// Exclusive scan key, in the layout of `group` (see the type docs), at most
     /// [`MAX_PAGE_TOKEN_KEY_SIZE`] bytes.
     pub last_key: Bytes,
 }

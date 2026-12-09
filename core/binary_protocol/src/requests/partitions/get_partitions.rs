@@ -30,7 +30,7 @@ pub struct GetPartitionsRequest {
     pub stream_id: WireIdentifier,
     /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
-    /// Page block: order, direction, limit, cursor and name filter.
+    /// Partition pages accept ID cursors and require an absent name filter.
     pub page: WirePageQuery,
 }
 

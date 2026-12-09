@@ -262,7 +262,7 @@ pub struct GenericHeader {
     pub release: u32,
     /// Byte 60. Selects the typed header that the frame is cast to.
     pub command: Command,
-    /// Byte 61. Id of the sending node on replica frames.
+    /// Byte 61. The command determines whether this holds a group member index, node id or zero.
     pub replica: u8,
     /// Bytes 62..120, the rest of the shared frame prefix. Zero. Some commands refuse a frame with
     /// a nonzero byte here.
@@ -1221,7 +1221,7 @@ pub struct PrepareHeader {
     /// [`Command::Prepare`]. `validate` refuses any other command. A repaired copy travels as
     /// [`RepairPrepareHeader`].
     pub command: Command,
-    /// Id of the primary that sent the prepare.
+    /// Group member index of the primary.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero: the identity covers it, and `validate`
     /// refuses a nonzero byte.
@@ -1520,7 +1520,7 @@ pub struct PrepareOkHeader {
     pub release: u32,
     /// [`Command::PrepareOk`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the acknowledging backup.
+    /// Group member index of the backup.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -1819,7 +1819,7 @@ pub struct PrepareProgressHeader {
     pub release: u32,
     /// [`Command::PrepareProgress`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the sending node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -1999,7 +1999,7 @@ pub struct StartViewChangeHeader {
     pub release: u32,
     /// [`Command::StartViewChange`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the sending node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2083,7 +2083,7 @@ pub struct DoViewChangeHeader {
     pub release: u32,
     /// [`Command::DoViewChange`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the sending node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2367,7 +2367,7 @@ pub struct StartViewHeader {
     pub release: u32,
     /// [`Command::StartView`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the new primary.
+    /// Group member index of the new primary.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2501,7 +2501,7 @@ pub struct RequestStartViewHeader {
     pub release: u32,
     /// [`Command::RequestStartView`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the recovering node.
+    /// Group member index of the requester.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2605,7 +2605,7 @@ pub struct RequestPreparesHeader {
     pub release: u32,
     /// [`Command::RequestPrepares`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the requesting node.
+    /// Group member index of the requester.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2701,7 +2701,7 @@ pub struct RepairRangeReplyHeader {
     /// [`Command::RepairDone`] or [`Command::RangeEvicted`]: one layout serves both. `validate`
     /// refuses any other command.
     pub command: Command,
-    /// Id of the serving node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2802,7 +2802,7 @@ pub struct RequestStateTransferHeader {
     pub release: u32,
     /// [`Command::RequestStateTransfer`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the requesting node.
+    /// Group member index of the requester.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -2908,7 +2908,7 @@ pub struct StateTransferTargetHeader {
     pub release: u32,
     /// [`Command::StateTransferTarget`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the serving node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -3066,7 +3066,7 @@ pub struct RequestStateChunkHeader {
     pub release: u32,
     /// [`Command::RequestStateChunk`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the requesting node.
+    /// Group member index of the requester.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],
@@ -3178,7 +3178,7 @@ pub struct StateChunkHeader {
     pub release: u32,
     /// [`Command::StateChunk`]. `validate` refuses any other command.
     pub command: Command,
-    /// Id of the serving node.
+    /// Group member index of the sender.
     pub replica: u8,
     /// Rest of the shared frame prefix, bytes 62..120. Zero.
     pub reserved_frame: [u8; 58],

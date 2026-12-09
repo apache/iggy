@@ -133,10 +133,6 @@ pub fn expand_env_templates(templates: &[EnvVarTemplate]) -> Vec<EnvVarMapping> 
 }
 
 #[cfg(test)]
-#[expect(
-    unused_results,
-    reason = "test code stops at the first broken assumption"
-)]
 mod tests {
     use super::*;
 
@@ -158,23 +154,23 @@ mod tests {
     #[test]
     #[should_panic(expected = "env template placeholder count must match max_elements")]
     fn template_with_missing_env_placeholder_panics() {
-        expand_env_templates(&[EnvVarTemplate {
+        drop(expand_env_templates(&[EnvVarTemplate {
             env_name: "ITEMS",
             config_path: "items.<N>",
             is_secret: false,
             max_elements: &[2],
-        }]);
+        }]));
     }
 
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "config path placeholder count must match max_elements")]
     fn template_with_missing_config_path_placeholder_panics() {
-        expand_env_templates(&[EnvVarTemplate {
+        drop(expand_env_templates(&[EnvVarTemplate {
             env_name: "ITEMS_<N>",
             config_path: "items",
             is_secret: false,
             max_elements: &[2],
-        }]);
+        }]));
     }
 }

@@ -135,8 +135,9 @@ pub struct HttpJwtConfig {
     // (and the diagnostic snapshot that cats it). The live secrets are read from
     // env / on-disk config at boot, never from the snapshot.
     /// Secret that signs tokens. When empty, the server uses
-    /// `decoding_secret`. With both empty, it derives one from
-    /// `cluster.auth.shared_secret`, or else makes a random one per start.
+    /// `decoding_secret`. With both empty, the server derives a key from
+    /// `cluster.auth.shared_secret` when clustering and cluster authentication
+    /// are enabled. Otherwise it generates a key at startup.
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub encoding_secret: String,

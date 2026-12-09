@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use darling::{FromDeriveInput, FromField, FromVariant, util::Flag};
+use darling::{FromDeriveInput, FromField, FromVariant};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{DeriveInput, Generics, Ident, Type};
@@ -59,7 +59,7 @@ struct VariantOpts {
     fields: darling::ast::Fields<FieldOpts>,
 
     /// Skip this variant entirely
-    skip: Flag,
+    skip: Option<bool>,
 }
 
 /// Field-level attributes for `#[config_env(...)]`
@@ -73,13 +73,13 @@ struct FieldOpts {
     name: Option<String>,
 
     /// Skip this field entirely
-    skip: Flag,
+    skip: Option<bool>,
 
     /// Mark as secret (for builder documentation)
-    secret: Flag,
+    secret: Option<bool>,
 
     /// Treat this field as a leaf value (not a nested config struct)
-    leaf: Flag,
+    leaf: Option<bool>,
 
     /// Cap the array-index expansion of a `Vec` field below
     /// [`MAX_ARRAY_ELEMENTS`]. Ignored on non-Vec fields.
@@ -156,12 +156,12 @@ fn generate_enum_impl(
     // Collect inner types from newtype variants (single unnamed field)
     let variant_types: Vec<&Type> = variants
         .iter()
-        .filter(|v| !v.skip.is_present())
+        .filter(|v| !v.skip.unwrap_or_default())
         .filter_map(|v| {
             // Only handle newtype variants: Variant(InnerType)
             if v.fields.style == darling::ast::Style::Tuple && v.fields.fields.len() == 1 {
                 let field = &v.fields.fields[0];
-                if !field.skip.is_present() {
+                if !field.skip.unwrap_or_default() {
                     return Some(&field.ty);
                 }
             }
@@ -458,7 +458,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
     let mut nested_fields = Vec::new();
 
     for field in fields {
-        if field.skip.is_present() {
+        if field.skip.unwrap_or_default() {
             continue;
         }
 
@@ -475,7 +475,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
         // A field is a leaf if:
         // 1. It's explicitly marked with #[config_env(leaf)]
         // 2. It's a Rust primitive type (bool, u32, String, etc.)
-        let is_leaf = field.leaf.is_present() || is_primitive_type(&inner_type);
+        let is_leaf = field.leaf.unwrap_or_default() || is_primitive_type(&inner_type);
 
         if is_leaf {
             // Leaf field: generate a direct mapping with relative paths
@@ -491,7 +491,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
                 const_name,
                 env_suffix,
                 config_path: field_name,
-                is_secret: field.secret.is_present(),
+                is_secret: field.secret.unwrap_or_default(),
                 builder_method_name,
             });
         } else {

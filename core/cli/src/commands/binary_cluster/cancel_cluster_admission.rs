@@ -32,8 +32,7 @@ pub struct CancelClusterAdmissionCmd {
 impl CancelClusterAdmissionCmd {
     /// Creates the command for the admission `operation_id`.
     ///
-    /// `request_id` repeats an earlier attempt. With `quiet_mode` the result is
-    /// printed with `println!` and not through tracing.
+    /// `request_id` repeats an earlier attempt. Quiet mode prints only the retry hint to stdout.
     #[must_use]
     pub const fn new(
         operation_id: u64,

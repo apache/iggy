@@ -146,7 +146,7 @@ pub enum WireChangeOptions {
     Readable {
         /// The options that the client set.
         explicit: WireOptions,
-        /// The defaults that the server resolved. The effective options are the union.
+        /// Defaults and computed values. Together with the explicit values they form the effective options.
         derived: WireOptions,
     },
     /// State 1: the stored options hold critical state that this build cannot read.

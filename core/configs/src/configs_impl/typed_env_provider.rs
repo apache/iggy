@@ -478,9 +478,11 @@ mod tests {
     #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigEnv)]
     #[config_env(prefix = "TEST_", name = "test-config")]
     struct TestConfig {
+        #[config_env(skip = false, secret = true)]
         enabled: bool,
         name: String,
         count: u32,
+        #[config_env(leaf = false)]
         nested: NestedConfig,
     }
 
@@ -599,6 +601,7 @@ mod tests {
             .find(|m| m.env_name == "TEST_ENABLED")
             .unwrap();
         assert_eq!(enabled.config_path, "enabled");
+        assert!(enabled.is_secret);
 
         let nested_value = mappings
             .iter()

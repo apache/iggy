@@ -510,10 +510,9 @@ pub async fn embed_chart_png(
         let chart = render_pool
             .load_chart(json_path, chart_type, subtext, variant.theme.dark)
             .await?;
-        render_png(&render_pool, chart, variant).await
+        Box::pin(render_png(&render_pool, chart, variant)).await
     };
-    // The build holds a whole chart, so its future waits on the heap.
-    let png = Box::pin(data.embed_cache.get_or_build(&name, build)).await?;
+    let png = data.embed_cache.get_or_build(&name, build).await?;
     Ok(embed_response(
         mime::IMAGE_PNG,
         png,

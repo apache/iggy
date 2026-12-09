@@ -74,8 +74,7 @@ pub fn init_logging(
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
     if telemetry_config.enabled {
-        let telemetry = init_telemetry(telemetry_config, version)
-            .map_err(McpRuntimeError::TelemetryExporter)?;
+        let telemetry = init_telemetry(telemetry_config, version)?;
 
         let service_name = telemetry_config.service_name.clone();
         let tracer = telemetry.tracer_provider.tracer(service_name);
@@ -129,7 +128,7 @@ pub fn init_logging(
 fn init_telemetry(
     telemetry_config: &TelemetryConfig,
     version: &'static str,
-) -> Result<Telemetry, ExporterBuildError> {
+) -> Result<Telemetry, McpRuntimeError> {
     let service_name = telemetry_config.service_name.clone();
     let resource = Resource::builder()
         .with_service_name(service_name)
@@ -139,8 +138,10 @@ fn init_telemetry(
         ))
         .build();
 
-    let logger_provider = init_logs_exporter(telemetry_config, resource.clone())?;
-    let tracer_provider = init_traces_exporter(telemetry_config, resource)?;
+    let logger_provider = init_logs_exporter(telemetry_config, resource.clone())
+        .map_err(McpRuntimeError::LogExporter)?;
+    let tracer_provider =
+        init_traces_exporter(telemetry_config, resource).map_err(McpRuntimeError::TraceExporter)?;
 
     Ok(Telemetry {
         logger_provider,

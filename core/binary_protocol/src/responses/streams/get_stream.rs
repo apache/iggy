@@ -35,9 +35,9 @@ use bytes::{BufMut, BytesMut};
 /// [derived_options_len:4][derived options TLV]
 /// ```
 ///
-/// `options` are the keys the client pinned at create; `derived_options` are
-/// the defaults the admitting primary resolved. A round-tripping client
-/// re-sends only `options`; the effective configuration is the union.
+/// `options` contains the current explicit values. The effective configuration
+/// also includes defaults and computed values from `derived_options`.
+/// A client that resends the configuration sends only `options`.
 /// Message expiry, compression and the size cap live in those blocks only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicResponse {
@@ -53,9 +53,9 @@ pub struct TopicResponse {
     pub messages_count: u64,
     /// Topic name.
     pub name: WireName,
-    /// Options that the client set at create.
+    /// Current explicit topic options.
     pub options: WireOptions,
-    /// Defaults that the admitting primary resolved.
+    /// Defaults and computed values for this topic.
     pub derived_options: WireOptions,
 }
 

@@ -812,7 +812,7 @@ fn validate_orchestrator_call(operation: &Operation, scope: &mut Scope<'_>) -> R
                 .iter()
                 .position(|started| *started == task)
                 .ok_or_else(|| format!("no task {task:?} runs at this point of the test"))?;
-            scope.tasks.remove(running);
+            let _removed = scope.tasks.remove(running);
             Ok(())
         }
         OrchestratorCall::Close => {
@@ -822,7 +822,7 @@ fn validate_orchestrator_call(operation: &Operation, scope: &mut Scope<'_>) -> R
                 .iter()
                 .position(|(id, _)| *id == entity)
                 .ok_or_else(|| format!("no entity {entity:?} at this point of the test"))?;
-            scope.entities.remove(open);
+            let _removed = scope.entities.remove(open);
             Ok(())
         }
     }
@@ -872,7 +872,7 @@ fn check_call_args(method: Method, arguments: &Map<String, Value>) -> Result<(),
         match method.check_args(&candidate) {
             Ok(()) => return Ok(()),
             Err(error) => {
-                first_error.get_or_insert(error);
+                let _first = first_error.get_or_insert(error);
             }
         }
     }
@@ -1039,6 +1039,11 @@ fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duratio
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
 

@@ -179,10 +179,6 @@ fn reserved_bytes(requested_bytes: u64, allocated_bytes: Option<u64>) -> u64 {
 /// No platform but Linux supports it here, so this charges nothing and returns
 /// 0, and callers charge every write.
 #[cfg(not(target_os = "linux"))]
-#[expect(
-    clippy::unused_async,
-    reason = "callers await the Linux version, which reserves the space with file I/O"
-)]
 pub async fn preallocate_file(_file: &fs::File, file_path: &Path, _len: u64) -> u64 {
     PREALLOCATION_UNAVAILABLE.call_once(|| {
         warn!(

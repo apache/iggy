@@ -42,7 +42,7 @@ pub struct StoreConsumerOffsetRequest {
     pub stream_id: WireIdentifier,
     /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
-    /// Partition id, `Some` only when the flag byte is 1. The server reads `None` as partition 0.
+    /// Required partition id. The server rejects a request that omits it.
     pub partition_id: Option<u32>,
     /// Offset to store for the consumer.
     pub offset: u64,

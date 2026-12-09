@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let client = client_provider::get_raw_client(client_provider_config, false).await?;
     let client = IggyClient::builder().with_client(client).build()?;
     client.connect().await?;
-    let interval = IggyDuration::from_str(&args.interval)?;
+    let interval = args.get_interval()?.unwrap_or_default();
     let partitioning = if args.balanced_producer {
         Partitioning::balanced()
     } else {

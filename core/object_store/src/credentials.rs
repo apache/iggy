@@ -72,7 +72,8 @@ pub enum CredentialError {
 /// One HTTP request of a credential source. `Debug` shows neither the
 /// headers nor the body, which can hold tokens.
 pub struct CredentialRequest {
-    pub(crate) method: Method,
+    /// HTTP method to use for this request.
+    pub method: Method,
     /// The URL that the request goes to, query included.
     pub url: String,
     /// The headers of the request by name, which can hold a token.

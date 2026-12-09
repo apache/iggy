@@ -81,13 +81,12 @@ impl StreamPermissionsArg {
             result.set_permission(permission);
         }
 
-        if !topic_permissions.is_empty() {
-            result.permissions.topics = Some(
-                topic_permissions
-                    .into_iter()
-                    .map(|permission| (permission.topic_id, permission.permissions))
-                    .collect(),
-            );
+        for permission in topic_permissions {
+            let _previous = result
+                .permissions
+                .topics
+                .get_or_insert_default()
+                .insert(permission.topic_id, permission.permissions);
         }
 
         result

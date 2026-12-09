@@ -99,7 +99,7 @@ async fn consumer_call(
             method.name()
         )));
     }
-    decode::<NextArgs>(args)?;
+    let NextArgs {} = decode(args)?;
     let mut consumer = consumer.lock().await;
     let received = consumer
         .next()
@@ -129,7 +129,7 @@ async fn reader_call(
             method.name()
         )));
     }
-    decode::<NextArgs>(args)?;
+    let NextArgs {} = decode(args)?;
     let mut reader = reader.lock().await;
     let polled = reader
         .next()
@@ -201,19 +201,19 @@ async fn client_call(
 }
 
 async fn connect(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     client.connect().await.map_err(sdk)?;
     Ok(Value::Null)
 }
 
 async fn disconnect(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     client.disconnect().await.map_err(sdk)?;
     Ok(Value::Null)
 }
 
 async fn ping(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     client.ping().await.map_err(sdk)?;
     Ok(Value::Null)
 }
@@ -228,7 +228,7 @@ async fn login_user(client: &IggyClient, args: Value) -> Result<Value, Reply> {
 }
 
 async fn logout_user(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     client.logout_user().await.map_err(sdk)?;
     Ok(Value::Null)
 }
@@ -246,7 +246,7 @@ async fn get_stream(client: &IggyClient, args: Value) -> Result<Value, Reply> {
 }
 
 async fn get_streams(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     let streams = client.get_streams().await.map_err(sdk)?;
     let streams = streams
         .iter()
@@ -371,7 +371,7 @@ async fn send_messages(client: &IggyClient, args: Value) -> Result<Value, Reply>
         .iter()
         .map(message)
         .collect::<Result<Vec<_>, _>>()?;
-    client
+    let _receipt = client
         .send_messages(
             &identifier(&args.stream_id)?,
             &identifier(&args.topic_id)?,
@@ -690,7 +690,7 @@ async fn get_metadata_changes(client: &IggyClient, args: Value) -> Result<Value,
 }
 
 async fn get_connection_info(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     let info = client.get_connection_info().await;
     json(&ConnectionInfoResult {
         server_address: info.server_address,
@@ -698,7 +698,7 @@ async fn get_connection_info(client: &IggyClient, args: Value) -> Result<Value, 
 }
 
 async fn get_cluster_metadata(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    decode::<NoArgs>(args)?;
+    let NoArgs {} = decode(args)?;
     let metadata = client.get_cluster_metadata().await.map_err(sdk)?;
     json(&ClusterMetadataResult::from(&metadata))
 }

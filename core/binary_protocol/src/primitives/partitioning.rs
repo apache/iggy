@@ -42,7 +42,7 @@ pub enum WirePartitioning {
     Balanced,
     /// Kind 2, length 4: the partition id as a little-endian `u32`.
     PartitionId(u32),
-    /// Kind 3, length 1 to 255: the key bytes. Messages with one key go to one partition.
+    /// Kind 3, length 1 to 255: the key bytes. A key maps to the same partition while the partition count stays fixed.
     MessagesKey(Vec<u8>),
 }
 

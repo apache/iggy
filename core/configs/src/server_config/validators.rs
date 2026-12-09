@@ -636,7 +636,7 @@ fn is_container_indicators(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = cgroup_path;
+    let _: &str = cgroup_path;
 
     false
 }

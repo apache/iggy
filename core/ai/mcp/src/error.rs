@@ -27,8 +27,10 @@ pub enum McpRuntimeError {
     SignalRegistration(#[source] std::io::Error),
     #[error("Failed to load configuration: {0}")]
     Configuration(#[source] ConfigurationError),
-    #[error("Failed to initialize telemetry exporter: {0}")]
-    TelemetryExporter(#[source] opentelemetry_otlp::ExporterBuildError),
+    #[error("Failed to initialize telemetry log exporter: {0}")]
+    LogExporter(#[source] opentelemetry_otlp::ExporterBuildError),
+    #[error("Failed to initialize telemetry trace exporter: {0}")]
+    TraceExporter(#[source] opentelemetry_otlp::ExporterBuildError),
     #[error("Failed to create service")]
     FailedToCreateService,
     #[error("Failed to start HTTP server")]

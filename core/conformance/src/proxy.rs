@@ -517,7 +517,7 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
         let connection = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let task = tokio::spawn(serve(client, connection, Arc::clone(&state)));
         let mut tasks = state.tasks.locked();
-        tasks.retain(|task| !task.is_finished());
+        tasks.retain(|pending| !pending.is_finished());
         tasks.push(task);
     }
 }
@@ -641,12 +641,12 @@ async fn pump(
                 }
             }
             Some((Action::CloseBeforeForward, _)) => {
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
             Some((Action::CloseAfterForward, _)) => {
                 forward(&mut to, &bytes).await?;
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
         }
@@ -669,7 +669,7 @@ async fn read_frame(from: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
     }
     let mut frame = vec![0u8; size];
     frame[..HEADER_SIZE].copy_from_slice(&header);
-    from.read_exact(&mut frame[HEADER_SIZE..]).await?;
+    let _: usize = from.read_exact(&mut frame[HEADER_SIZE..]).await?;
     Ok(Some(frame))
 }
 
@@ -714,7 +714,7 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
                 // and gets no reply, so the poll keeps naming the reply.
                 if code != CANCEL_DEFERRED_REQUEST_CODE || !requests.contains_key(&request.request)
                 {
-                    requests.insert(
+                    let _previous = requests.insert(
                         request.request,
                         Sent {
                             code,
@@ -792,6 +792,10 @@ fn log_end(result: io::Result<()>) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::SIZE_FIELD_OFFSET;

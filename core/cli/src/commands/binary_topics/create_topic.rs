@@ -40,10 +40,8 @@ pub struct CreateTopicCmd {
 impl CreateTopicCmd {
     /// Creates the command for the topic `name` in stream `stream_id`.
     ///
-    /// A value equal to the server default is not sent, so the server applies
-    /// its own default. `raw_options` are the `--set` options of the topic,
-    /// and the two durability values apply to its messages and to its consumer
-    /// offsets.
+    /// Default compression, server-default expiry and server-default size are omitted.
+    /// The command sends both durability values and the options from `--set`.
     #[expect(
         clippy::too_many_arguments,
         reason = "public constructor of the published library, and a params struct would change its signature"

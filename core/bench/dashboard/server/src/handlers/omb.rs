@@ -222,10 +222,9 @@ pub async fn embed_omb_chart_png(
     let render_pool = Arc::clone(&app.render_pool);
     let build = async move {
         let chart = load_embed_chart(run, chart_type, variant.theme.dark).await?;
-        render_png(&render_pool, chart, variant).await
+        Box::pin(render_png(&render_pool, chart, variant)).await
     };
-    // The build holds a whole chart, so its future waits on the heap.
-    let png = Box::pin(app.embed_cache.get_or_build(&name, build)).await?;
+    let png = app.embed_cache.get_or_build(&name, build).await?;
     Ok(embed_response(mime::IMAGE_PNG, png, OMB_EMBED_MAX_AGE_SECS))
 }
 
