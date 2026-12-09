@@ -124,6 +124,7 @@ fn App() -> Element {
     let _: Signal<Option<Session>> = use_context_provider(|| Signal::new(Session::restore()));
     let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
     let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
+    use_hook(move || settings::follow_other_tabs(settings));
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }

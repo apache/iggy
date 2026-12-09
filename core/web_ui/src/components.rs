@@ -22,6 +22,7 @@ use web_sys::wasm_bindgen::JsCast;
 
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::settings::UiSettings;
 use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
@@ -31,6 +32,29 @@ pub fn use_session() -> Signal<Option<Session>> {
 /// Bumped by the refresh timer and the Refresh button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshTick(pub Signal<u64>);
+
+/// Cancels a reload of `page` that is still running when a dialog opens.
+/// The refresh tick does not start one under a dialog, but one can start just
+/// before it opens. Pages render their dialogs from the loaded data, so that
+/// reload, if it failed or no longer listed the item, would unmount the
+/// dialog. A cancelled resource keeps its last value, and the next tick after
+/// the dialog closes reloads it.
+pub fn use_hold_under_dialog<D: 'static, T: 'static>(
+    dialog: Signal<Option<D>>,
+    mut page: Resource<T>,
+) {
+    let _: Effect = use_effect(move || {
+        if dialog.read().is_some() && page.pending() {
+            page.cancel();
+        }
+    });
+}
+
+/// This browser's preferences, restored at start and saved by the settings
+/// page.
+pub fn use_settings() -> Signal<UiSettings> {
+    use_context()
+}
 
 pub fn use_api() -> Api {
     Api {

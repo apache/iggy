@@ -20,7 +20,14 @@
 
 use std::str::FromStr;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use dioxus::prelude::*;
+use web_sys::StorageEvent;
+use web_sys::wasm_bindgen::JsCast;
+use web_sys::wasm_bindgen::closure::Closure;
 
 use crate::storage;
 
@@ -28,6 +35,7 @@ const SETTINGS_KEY: &str = "iggy_ui_settings";
 
 pub const MIN_REFRESH_INTERVAL_MS: u32 = 500;
 pub const MAX_REFRESH_INTERVAL_MS: u32 = 3_600_000;
+const DEFAULT_REFRESH_INTERVAL_MS: u32 = 4_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,39 +67,78 @@ impl Theme {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct UiSettings {
     pub theme: Theme,
-    pub refresh_interval_ms: u32,
-}
-
-impl Default for UiSettings {
-    fn default() -> Self {
-        Self {
-            theme: Theme::System,
-            refresh_interval_ms: 4_000,
-        }
-    }
+    #[serde(rename = "refresh_interval_ms")]
+    pub refresh_interval: RefreshInterval,
 }
 
 impl UiSettings {
-    /// Falls back to the defaults when nothing is stored, storage is blocked
-    /// or the stored interval is out of range.
+    /// Falls back to the defaults when nothing is stored or storage is
+    /// blocked.
     pub fn restore() -> Self {
-        storage::read::<Self>(SETTINGS_KEY)
-            .filter(|settings| RefreshInterval::try_from(settings.refresh_interval_ms).is_ok())
-            .unwrap_or_default()
+        storage::read::<Map<String, Value>>(SETTINGS_KEY)
+            .map_or_else(Self::default, |stored| Self::from_stored(&stored))
     }
 
     pub fn persist(self) {
         // A failed write only means the defaults come back after a reload.
         storage::write(SETTINGS_KEY, &self);
     }
+
+    /// Reads each field on its own, so a value this version cannot read, such
+    /// as a theme added later, resets only that field.
+    fn from_stored(stored: &Map<String, Value>) -> Self {
+        Self {
+            theme: stored_field(stored, "theme").unwrap_or_default(),
+            refresh_interval: stored_field(stored, "refresh_interval_ms").unwrap_or_default(),
+        }
+    }
+}
+
+/// Keeps `settings` in step with other tabs of this site, which the browser
+/// reports through `storage` events. Without this, a save in one tab would
+/// write back the other tab's old theme or interval. The listener lives as
+/// long as the page.
+pub fn follow_other_tabs(mut settings: Signal<UiSettings>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let listener = Closure::<dyn FnMut(StorageEvent)>::new(move |event: StorageEvent| {
+        // No key means another tab cleared the site's storage.
+        if event.key().is_none_or(|key| key == SETTINGS_KEY) {
+            settings.set(UiSettings::restore());
+        }
+    });
+    // Without the listener, tabs only fall out of step, so a failure is
+    // ignored.
+    let _: Option<()> = window
+        .add_event_listener_with_callback("storage", listener.as_ref().unchecked_ref())
+        .ok();
+    listener.forget();
+}
+
+fn stored_field<T: DeserializeOwned>(stored: &Map<String, Value>, name: &str) -> Option<T> {
+    serde_json::from_value(stored.get(name)?.clone()).ok()
 }
 
 /// How often pages reload their data, in milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RefreshInterval(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct RefreshInterval(u32);
+
+impl RefreshInterval {
+    pub const fn ms(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for RefreshInterval {
+    fn default() -> Self {
+        Self(DEFAULT_REFRESH_INTERVAL_MS)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
@@ -111,6 +158,12 @@ impl TryFrom<u32> for RefreshInterval {
     }
 }
 
+impl From<RefreshInterval> for u32 {
+    fn from(interval: RefreshInterval) -> Self {
+        interval.0
+    }
+}
+
 impl FromStr for RefreshInterval {
     type Err = InvalidRefreshInterval;
 
@@ -127,10 +180,38 @@ impl FromStr for RefreshInterval {
 mod tests {
     use super::*;
 
+    fn stored(json: &str) -> UiSettings {
+        UiSettings::from_stored(&serde_json::from_str(json).unwrap())
+    }
+
     #[test]
     fn given_interval_in_range_should_accept_it() {
         assert_eq!(" 500 ".parse(), Ok(RefreshInterval(500)));
         assert_eq!("3600000".parse(), Ok(RefreshInterval(3_600_000)));
+    }
+
+    #[test]
+    fn given_saved_settings_should_read_back_the_same() {
+        let settings = UiSettings {
+            theme: Theme::Dark,
+            refresh_interval: RefreshInterval(1_500),
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(json, r#"{"theme":"dark","refresh_interval_ms":1500}"#);
+        assert_eq!(stored(&json), settings);
+    }
+
+    #[test]
+    fn given_one_unreadable_stored_field_should_reset_only_that_field() {
+        let bad_interval = stored(r#"{"theme":"light","refresh_interval_ms":1}"#);
+        assert_eq!(bad_interval.theme, Theme::Light);
+        assert_eq!(bad_interval.refresh_interval, RefreshInterval::default());
+
+        let unknown_theme = stored(r#"{"theme":"sepia","refresh_interval_ms":800,"later":true}"#);
+        assert_eq!(unknown_theme.theme, Theme::System);
+        assert_eq!(unknown_theme.refresh_interval, RefreshInterval(800));
+
+        assert_eq!(stored("{}"), UiSettings::default());
     }
 
     #[test]

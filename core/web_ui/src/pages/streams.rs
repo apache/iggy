@@ -19,7 +19,9 @@ use dioxus::prelude::*;
 
 use crate::Route;
 use crate::api::ApiError;
-use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, use_api};
+use crate::components::{
+    Crumb, ErrorView, Loading, PageHeader, Stat, use_api, use_hold_under_dialog,
+};
 use crate::format;
 use crate::forms::{NewStreamForm, NewTopicForm, StreamSettingsForm};
 use crate::models::{Stream, StreamDetails};
@@ -121,6 +123,7 @@ fn StreamView(stream_id: u32) -> Element {
     let api = use_api();
     let mut dialog = use_signal(|| None::<StreamDialog>);
     let mut stream = use_resource(move || async move { api.client().stream(stream_id).await });
+    use_hold_under_dialog(dialog, stream);
     let close = move |()| dialog.set(None);
     // Cleared before the reload, so no action opens on the old stream.
     let saved = move |()| {

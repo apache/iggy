@@ -29,7 +29,8 @@ type StreamTopics = (u32, Result<Vec<Topic>, ApiError>);
 
 /// Global, per-stream and per-topic checkboxes for a new user's permissions.
 /// One stream and one topic are edited at a time, chosen from lists, which
-/// reload when `lists_generation` changes.
+/// reload when `lists_generation` changes. The editor lives in a dialog, and
+/// the refresh tick waits while one is open, so the tick does not reload them.
 #[component]
 pub fn PermissionsEditor(
     draft: Signal<PermissionsDraft>,

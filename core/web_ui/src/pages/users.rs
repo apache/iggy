@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use dioxus::prelude::*;
 
 use crate::api::ApiError;
-use crate::components::{ErrorView, Loading, PageHeader, use_api};
+use crate::components::{ErrorView, Loading, PageHeader, use_api, use_hold_under_dialog};
 use crate::format;
 use crate::forms::{EditUserForm, NewUserForm};
 use crate::models::{ROOT_USER_ID, UserInfo, UserStatus};
@@ -137,11 +137,15 @@ pub fn Users() -> Element {
             }
             match users_page.next {
                 None => {
+                    // Set only on a change, so an unchanged tick does not
+                    // filter and sort the whole list again.
                     if refreshing {
-                        loaded.set(LoadedUsers {
-                            users: walked,
-                            complete: true,
-                        });
+                        if loaded.peek().users != walked {
+                            loaded.set(LoadedUsers {
+                                users: walked,
+                                complete: true,
+                            });
+                        }
                     } else {
                         loaded.write().complete = true;
                     }
@@ -156,6 +160,7 @@ pub fn Users() -> Element {
             }
         }
     });
+    use_hold_under_dialog(dialog, loader);
     let shown = use_memo(move || {
         let query = search.read().trim().to_lowercase();
         visible_users(&loaded.read().users, &query, sort())

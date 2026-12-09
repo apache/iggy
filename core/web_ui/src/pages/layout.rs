@@ -22,12 +22,11 @@ use gloo_timers::future::TimeoutFuture;
 
 use crate::Route;
 use crate::api::{self, ApiClient};
-use crate::components::{Logo, OpenModals, RefreshTick, use_session};
-use crate::settings::UiSettings;
+use crate::components::{Logo, OpenModals, RefreshTick, use_session, use_settings};
 
 use super::topic::UnconfirmedPartitions;
 
-const IN_FLIGHT_POLL_MS: u32 = 50;
+const WAIT_POLL_MS: u32 = 50;
 
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
@@ -36,21 +35,26 @@ pub fn DashboardLayout() -> Element {
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
-    let settings = use_context::<Signal<UiSettings>>();
+    let settings = use_settings();
     let RefreshTick(mut refresh) = use_context();
+    // A memo, so a theme change does not restart the wait below.
+    let interval = use_memo(move || settings.read().refresh_interval);
 
     // A resource rather than a future because reading the interval subscribes
     // it: saving a new interval cancels the current wait instead of letting
-    // an hour-long one run out first. The read is its own statement, since a
-    // guard held across the await would keep the settings borrowed.
+    // an hour-long one run out first.
     let _ticker = use_resource(move || async move {
-        let interval_ms = settings.read().refresh_interval_ms;
+        let interval_ms = interval().ms();
         loop {
             TimeoutFuture::new(interval_ms).await;
             // A tick restarts every page resource, so it waits for the last
             // reload to finish instead of cancelling it and piling up fetches.
-            while api::requests_in_flight() > 0 {
-                TimeoutFuture::new(IN_FLIGHT_POLL_MS).await;
+            // It also waits while a dialog is open: pages render their dialogs
+            // from the loaded data, so a reload that fails or no longer lists
+            // the item would unmount the dialog. That loses typed input, and
+            // the notice of a change that can still apply.
+            while api::requests_in_flight() > 0 || *open_modals.peek() > 0 {
+                TimeoutFuture::new(WAIT_POLL_MS).await;
             }
             refresh += 1;
         }

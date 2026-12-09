@@ -40,9 +40,11 @@ thiserror = { workspace = true }
 web-sys = { workspace = true, features = [
     "Document",
     "Element",
+    "EventTarget",
     "HtmlElement",
     "RequestRedirect",
     "Storage",
+    "StorageEvent",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

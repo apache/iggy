@@ -17,29 +17,20 @@
 
 use dioxus::prelude::*;
 
-use crate::components::PageHeader;
+use crate::components::{PageHeader, use_settings};
 use crate::format;
-use crate::settings::{
-    MAX_REFRESH_INTERVAL_MS, MIN_REFRESH_INTERVAL_MS, RefreshInterval, Theme, UiSettings,
-};
+use crate::settings::{MAX_REFRESH_INTERVAL_MS, MIN_REFRESH_INTERVAL_MS, RefreshInterval, Theme};
 
 /// Preferences for this browser. The theme applies as soon as it is picked,
 /// and the refresh interval when it is saved.
 #[component]
 pub fn WebUiSettings() -> Element {
-    let mut settings = use_context::<Signal<UiSettings>>();
-    let saved_interval = settings.read().refresh_interval_ms;
-    let mut interval = use_signal(move || saved_interval.to_string());
+    let mut settings = use_settings();
+    let saved_interval = settings.read().refresh_interval;
+    let mut interval = use_signal(move || saved_interval.ms().to_string());
     let parsed = interval().parse::<RefreshInterval>();
-    let unchanged = parsed == Ok(RefreshInterval(saved_interval));
+    let unchanged = parsed == Ok(saved_interval);
     let invalid = parsed.is_err();
-
-    let mut update = move |change: &dyn Fn(&mut UiSettings)| {
-        let mut next = *settings.peek();
-        change(&mut next);
-        next.persist();
-        settings.set(next);
-    };
 
     rsx! {
         PageHeader { title: "Web UI settings" }
@@ -52,7 +43,13 @@ pub fn WebUiSettings() -> Element {
                         role: "radio",
                         aria_checked: settings.read().theme == theme,
                         class: if settings.read().theme == theme { "selected" },
-                        onclick: move |_| update(&|next| next.theme = theme),
+                        onclick: move |_| {
+                            settings
+                                .with_mut(|next| {
+                                    next.theme = theme;
+                                    next.persist();
+                                });
+                        },
                         "{theme.label()}"
                     }
                 }
@@ -67,8 +64,12 @@ pub fn WebUiSettings() -> Element {
                 class: "inline-form",
                 onsubmit: move |event: FormEvent| {
                     event.prevent_default();
-                    if let Ok(RefreshInterval(ms)) = interval().parse() {
-                        update(&|next| next.refresh_interval_ms = ms);
+                    if let Ok(refresh_interval) = interval().parse() {
+                        settings
+                            .with_mut(|next| {
+                                next.refresh_interval = refresh_interval;
+                                next.persist();
+                            });
                     }
                 },
                 input {
@@ -80,9 +81,9 @@ pub fn WebUiSettings() -> Element {
                     oninput: move |event| interval.set(event.value()),
                 }
                 span { class: "muted", "ms" }
-                if let Ok(RefreshInterval(ms)) = parsed {
-                    if ms >= 1_000 {
-                        span { class: "muted", "({format::elapsed(u64::from(ms) * 1_000)})" }
+                if let Ok(parsed) = parsed {
+                    if parsed.ms() >= 1_000 {
+                        span { class: "muted", "({format::elapsed(u64::from(parsed.ms()) * 1_000)})" }
                     }
                 }
                 button { r#type: "submit", disabled: invalid || unchanged, "Save" }

@@ -98,13 +98,12 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
     }));
 
     let mut show = move |target: Option<u64>| {
-        // A second click would restart the poll in flight and fetch the same
-        // page again.
-        if page.pending() {
-            return;
-        }
         if target == offset {
-            page.restart();
+            // A second click would restart the poll in flight and fetch the
+            // same page again.
+            if !page.pending() {
+                page.restart();
+            }
         } else {
             let _: Option<_> = navigator.push(Route::Messages {
                 stream_id,

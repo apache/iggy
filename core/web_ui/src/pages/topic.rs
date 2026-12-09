@@ -21,7 +21,9 @@ use dioxus::prelude::*;
 
 use crate::Route;
 use crate::api::ApiError;
-use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, use_api};
+use crate::components::{
+    Crumb, ErrorView, Loading, PageHeader, Stat, use_api, use_hold_under_dialog,
+};
 use crate::format;
 use crate::forms::{AddPartitionsForm, DeletePartitionsForm, TopicSettingsForm};
 use crate::models::TopicDetails;
@@ -67,7 +69,9 @@ fn TopicView(stream_id: u32, topic_id: u32) -> Element {
             client.topic(stream_id, topic_id).await
         }
     });
-    // Cleared before every reload, so no action opens on an old count.
+    use_hold_under_dialog(dialog, topic);
+    // Cleared before each reload after a change, so no action opens on an
+    // old count. The refresh tick does not run under an open dialog.
     let mut reload = move || {
         topic.clear();
         if from_primary() {
