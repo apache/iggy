@@ -789,6 +789,65 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
 }
 
 #[compio::test]
+async fn given_a_roster_that_drops_or_moves_a_node_when_refreshed_should_forget_its_old_address() {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster(&roster_of.borrow(), 0)))
+    })
+    .await;
+    let elsewhere = |port_offset: u16| SocketAddr::new(peer.address.ip(), 1 + port_offset);
+    *listed.borrow_mut() = vec![peer.address, elsewhere(1), elsewhere(2)];
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    assert_eq!(link.nodes().len(), 3);
+
+    *listed.borrow_mut() = vec![peer.address, elsewhere(1), elsewhere(3)];
+    link.refresh_nodes().await.unwrap();
+    *listed.borrow_mut() = vec![peer.address, elsewhere(4)];
+    link.refresh_nodes().await.unwrap();
+
+    let known: Vec<(SocketAddr, Option<u8>)> = link
+        .nodes()
+        .iter()
+        .map(|node| (node.address, node.replica_id))
+        .collect();
+    assert_eq!(known, [(peer.address, Some(0)), (elsewhere(4), Some(1))]);
+}
+
+#[compio::test]
+async fn given_a_roster_without_the_seed_when_refreshed_should_keep_the_seed_to_reach_the_cluster()
+{
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster(&roster_of.borrow(), 0)))
+    })
+    .await;
+    let elsewhere = |port_offset: u16| SocketAddr::new(peer.address.ip(), 1 + port_offset);
+    *listed.borrow_mut() = vec![elsewhere(1), elsewhere(2)];
+    let link = link_to(&peer);
+
+    link.connect().await.unwrap();
+
+    let known: Vec<(SocketAddr, Option<u8>)> = link
+        .nodes()
+        .iter()
+        .map(|node| (node.address, node.replica_id))
+        .collect();
+    assert_eq!(
+        known,
+        [
+            (peer.address, None),
+            (elsewhere(1), Some(0)),
+            (elsewhere(2), Some(1)),
+        ]
+    );
+}
+
+#[compio::test]
 async fn given_a_cut_batch_when_fetched_should_decode_each_record_and_join_the_pieces() {
     let peer = FakePeer::start(cut_batch_peer).await;
     let link = link_to(&peer);

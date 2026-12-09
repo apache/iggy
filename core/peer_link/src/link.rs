@@ -958,6 +958,7 @@ impl PeerLink {
             inner.single_node.set(true);
             inner.nodes_known.set(true);
             inner.unresolved_hosts.borrow_mut().clear();
+            self.keep_nodes(&[via.address]);
             return;
         }
         inner.single_node.set(false);
@@ -965,6 +966,7 @@ impl PeerLink {
         for node in nodes.iter() {
             node.replica_id.set(None);
         }
+        let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
         for listed in &roster.nodes {
@@ -979,6 +981,7 @@ impl PeerLink {
                 continue;
             }
             let address = SocketAddr::new(ip, listed.tcp_port);
+            listed_addresses.push(address);
             let known = nodes.iter().position(|node| node.address == address);
             let position = known.unwrap_or_else(|| {
                 nodes.push(Rc::new(Node::new(
@@ -995,6 +998,20 @@ impl PeerLink {
         inner.leader.set(leader);
         inner.nodes_known.set(true);
         inner.unresolved_hosts.replace(unresolved);
+        drop(nodes);
+        self.keep_nodes(&listed_addresses);
+    }
+
+    /// Drops every node that is neither a seed nor at one of `listed`, so a
+    /// node that left the roster or moved to another address is no longer
+    /// dialled. The seeds stay: the link reaches the cluster through them
+    /// when no listed node answers.
+    fn keep_nodes(&self, listed: &[SocketAddr]) {
+        let seeds = &self.inner.settings.addresses;
+        self.inner
+            .nodes
+            .borrow_mut()
+            .retain(|node| seeds.contains(&node.address) || listed.contains(&node.address));
     }
 
     /// The node for a call to the cluster: the leader, unless it is the node
