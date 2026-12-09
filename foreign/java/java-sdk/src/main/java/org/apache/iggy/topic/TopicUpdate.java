@@ -46,8 +46,14 @@ import static org.apache.iggy.system.OptionKey.MAX_NAME_LENGTH;
  *
  * <p>The six durations from {@code freshUploadInterval} to {@code longTermRewriteMaxInterval} change only on a
  * geo topic, and the server refuses them on a normal topic. {@code readCacheSize} and {@code readAhead}
- * change on any topic. On a geo topic these eight are the only settings an update changes. Zero is a value
- * for them and is sent. They have no default, so they cannot be reset.
+ * change on any topic. Zero is a value for these eight and is sent. They have no default, so they cannot be
+ * reset. On a geo topic an update changes only these eight, the two local retention limits and
+ * {@code geoMode}.
+ *
+ * <p>{@code geoMode} switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, into
+ * {@link GeoMode#GEO} only when both durability keys of the topic are {@code persisted}. The server refuses
+ * every other change of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}. A mode cannot
+ * be reset.
  *
  * <p>An update the server would refuse for its shape is refused before anything is sent, with the server's
  * error code. An update with a raw key or a raw reset name gets only the structural checks, the server
@@ -78,6 +84,7 @@ import static org.apache.iggy.system.OptionKey.MAX_NAME_LENGTH;
  *     object store, zero keeping nothing, otherwise at least 512 KiB
  * @param readAhead the most bytes that readahead fetches in front of a sequential reader of the topic, zero
  *     turning readahead off, otherwise at least 128 KiB
+ * @param geoMode the mode to switch the geo topic to
  */
 public record TopicUpdate(
         Optional<String> name,
@@ -96,7 +103,8 @@ public record TopicUpdate(
         Optional<BigInteger> positionsResumeTimeout,
         Optional<BigInteger> longTermRewriteMaxInterval,
         Optional<BigInteger> readCacheSize,
-        Optional<BigInteger> readAhead) {
+        Optional<BigInteger> readAhead,
+        Optional<GeoMode> geoMode) {
 
     public TopicUpdate {
         reset = copyOf(reset);
@@ -117,6 +125,7 @@ public record TopicUpdate(
                                 tombstoneGrace,
                                 positionsResumeTimeout,
                                 longTermRewriteMaxInterval,
+                                geoMode,
                                 readCacheSize,
                                 readAhead,
                                 raw)
@@ -130,6 +139,47 @@ public record TopicUpdate(
                     TopicOptionKey.NAME.value(), value, 1, MAX_NAME_LENGTH, IggyErrorCode.INVALID_TOPIC_NAME));
             tieredStorage.ifPresent(enabled -> OptionKey.requireEnabled(TopicOptionKey.TIERED_STORAGE, enabled));
         }
+    }
+
+    /** An update of the keys that predate the geo mode switch. */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public TopicUpdate(
+            Optional<String> name,
+            Optional<BigInteger> messageExpiry,
+            Optional<BigInteger> maxTopicSize,
+            Set<TopicOptionKey> reset,
+            Map<String, HeaderValue> raw,
+            Set<String> rawReset,
+            Optional<BigInteger> localRetentionAge,
+            Optional<BigInteger> localRetentionSize,
+            Optional<Boolean> tieredStorage,
+            Optional<BigInteger> freshUploadInterval,
+            Optional<BigInteger> consumerOffsetUploadInterval,
+            Optional<BigInteger> positionsPublishInterval,
+            Optional<BigInteger> tombstoneGrace,
+            Optional<BigInteger> positionsResumeTimeout,
+            Optional<BigInteger> longTermRewriteMaxInterval,
+            Optional<BigInteger> readCacheSize,
+            Optional<BigInteger> readAhead) {
+        this(
+                name,
+                messageExpiry,
+                maxTopicSize,
+                reset,
+                raw,
+                rawReset,
+                localRetentionAge,
+                localRetentionSize,
+                tieredStorage,
+                freshUploadInterval,
+                consumerOffsetUploadInterval,
+                positionsPublishInterval,
+                tombstoneGrace,
+                positionsResumeTimeout,
+                longTermRewriteMaxInterval,
+                readCacheSize,
+                readAhead,
+                Optional.empty());
     }
 
     /** An update of the keys that predate the read cache sizes. */
@@ -239,6 +289,7 @@ public record TopicUpdate(
                 tombstoneGrace,
                 positionsResumeTimeout,
                 longTermRewriteMaxInterval,
+                geoMode,
                 readCacheSize,
                 readAhead,
                 raw);
@@ -258,6 +309,7 @@ public record TopicUpdate(
             Optional<BigInteger> tombstoneGrace,
             Optional<BigInteger> positionsResumeTimeout,
             Optional<BigInteger> longTermRewriteMaxInterval,
+            Optional<GeoMode> geoMode,
             Optional<BigInteger> readCacheSize,
             Optional<BigInteger> readAhead,
             Map<String, HeaderValue> raw) {
@@ -286,6 +338,7 @@ public record TopicUpdate(
         putDuration(entries, TopicOptionKey.TOMBSTONE_GRACE, tombstoneGrace);
         putDuration(entries, TopicOptionKey.POSITIONS_RESUME_TIMEOUT, positionsResumeTimeout);
         putDuration(entries, TopicOptionKey.LONG_TERM_REWRITE_MAX_INTERVAL, longTermRewriteMaxInterval);
+        geoMode.ifPresent(mode -> entries.put(TopicOptionKey.GEO_MODE.value(), HeaderValue.fromString(mode.value())));
         readCacheSize.ifPresent(
                 bytes -> entries.put(TopicOptionKey.READ_CACHE_SIZE.value(), HeaderValue.fromUint64(bytes)));
         readAhead.ifPresent(bytes -> entries.put(TopicOptionKey.READ_AHEAD.value(), HeaderValue.fromUint64(bytes)));
@@ -307,7 +360,7 @@ public record TopicUpdate(
                 + consumerOffsetUploadInterval + ", positionsPublishInterval=" + positionsPublishInterval
                 + ", tombstoneGrace=" + tombstoneGrace + ", positionsResumeTimeout=" + positionsResumeTimeout
                 + ", longTermRewriteMaxInterval=" + longTermRewriteMaxInterval + ", readCacheSize=" + readCacheSize
-                + ", readAhead=" + readAhead + "]";
+                + ", readAhead=" + readAhead + ", geoMode=" + geoMode + "]";
     }
 
     private static Set<TopicOptionKey> copyOf(Set<TopicOptionKey> keys) {
@@ -340,6 +393,7 @@ public record TopicUpdate(
         private Optional<BigInteger> longTermRewriteMaxInterval = Optional.empty();
         private Optional<BigInteger> readCacheSize = Optional.empty();
         private Optional<BigInteger> readAhead = Optional.empty();
+        private Optional<GeoMode> geoMode = Optional.empty();
 
         private Builder() {}
 
@@ -416,6 +470,16 @@ public record TopicUpdate(
             return this;
         }
 
+        /**
+         * Switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, into {@link GeoMode#GEO}
+         * only when both durability keys of the topic are {@code persisted}. The server refuses every other change
+         * of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}.
+         */
+        public Builder geoMode(GeoMode mode) {
+            this.geoMode = Optional.of(mode);
+            return this;
+        }
+
         public Builder reset(TopicOptionKey key) {
             reset.add(key);
             return this;
@@ -454,7 +518,8 @@ public record TopicUpdate(
                     positionsResumeTimeout,
                     longTermRewriteMaxInterval,
                     readCacheSize,
-                    readAhead);
+                    readAhead,
+                    geoMode);
         }
     }
 }
