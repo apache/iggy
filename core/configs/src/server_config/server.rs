@@ -949,6 +949,10 @@ mod tests {
             ("IGGY_GEO_PEERS_0_LINK_TLS_ENABLED", "true"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_CA_FILE", "/etc/iggy/dc-b-ca.pem"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_DOMAIN", "dc-b.example.com"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID",
+                "0123456789abcdef0011223344556677",
+            ),
             ("IGGY_GEO_LINK_READ_WAIT", "2 s"),
             ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
             ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
@@ -993,6 +997,10 @@ mod tests {
         assert!(link.tls.enabled);
         assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
         assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(
+            link.accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
         assert_eq!(
             cfg.geo.link_read_wait.get_duration(),
             Duration::from_secs(2)

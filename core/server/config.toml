@@ -2099,6 +2099,17 @@ handshake_grace = "10 s"
 # connection. A pull waits on the peer for new messages for less than this.
 # At least 1 s.
 #request_timeout = "30 s"
+# The cluster_uid of the cluster that recovered the peer after it lost every
+# disk, as 32 lowercase hex digits: successor_cluster_uid of the recovery
+# report, which this node's warning names too. The link follows that cluster,
+# and no other, as the successor of the peer's cluster. A cluster restored from
+# a copy of the peer's bucket claims the same succession, and only the
+# operator can tell the two apart when this cluster does not read the peer's
+# bucket. Empty, the default, follows no successor of a peer that this cluster
+# only dials. For a peer whose bucket it reads, the recovery record there
+# proves the successor, and a set value must name the same cluster. As an
+# environment variable: IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID.
+#accept_successor_uid = ""
 # TLS of the link. Turn it on when the peer's TCP listeners use TLS. ca_file
 # is a PEM file of the certificate authorities that sign the certificates of
 # the peer's nodes; empty verifies against the public authorities that the

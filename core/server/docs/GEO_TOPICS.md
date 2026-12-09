@@ -354,6 +354,11 @@ password = ""
 token = ""
 connect_timeout = "5 s"
 request_timeout = "30 s"
+# The cluster that recovered the peer, as 32 lowercase hex digits, which the link may
+# follow as the successor of the peer's cluster. Set it after an origin recovery of the
+# peer, see "Recover an origin that lost its disks". Empty follows no successor unless
+# this cluster reads the peer's bucket.
+accept_successor_uid = ""
 
 [geo.peers.link.tls]
 enabled = true
@@ -368,14 +373,16 @@ domain = ""
 In the environment the keys are `IGGY_GEO_PEERS_<n>_LINK_ADDRESSES` (a JSON array),
 `IGGY_GEO_PEERS_<n>_LINK_USERNAME`, `IGGY_GEO_PEERS_<n>_LINK_PASSWORD`,
 `IGGY_GEO_PEERS_<n>_LINK_TOKEN`, `IGGY_GEO_PEERS_<n>_LINK_CONNECT_TIMEOUT`,
-`IGGY_GEO_PEERS_<n>_LINK_REQUEST_TIMEOUT`, `IGGY_GEO_PEERS_<n>_LINK_TLS_ENABLED`,
-`IGGY_GEO_PEERS_<n>_LINK_TLS_CA_FILE` and `IGGY_GEO_PEERS_<n>_LINK_TLS_DOMAIN`. The password and
-the token stay out of the printed configuration.
+`IGGY_GEO_PEERS_<n>_LINK_REQUEST_TIMEOUT`, `IGGY_GEO_PEERS_<n>_LINK_ACCEPT_SUCCESSOR_UID`,
+`IGGY_GEO_PEERS_<n>_LINK_TLS_ENABLED`, `IGGY_GEO_PEERS_<n>_LINK_TLS_CA_FILE` and
+`IGGY_GEO_PEERS_<n>_LINK_TLS_DOMAIN`. The password and the token stay out of the printed
+configuration.
 
 A node refuses to start with a link that has addresses and no credentials, a username without a
 password or the reverse, an address that is not `host:port`, the same address twice, a TLS key
-set while TLS is off, a timeout of zero or a `request_timeout` under 1 s, and any link key set
-on a peer that has no addresses. Two peers cannot name the same address.
+set while TLS is off, a timeout of zero or a `request_timeout` under 1 s, an
+`accept_successor_uid` that is not 32 lowercase hex digits, and any link key set on a peer that
+has no addresses. Two peers cannot name the same address.
 
 A node also refuses to start with a TLS `domain` that is not a valid server name, or a `ca_file`
 that it cannot read as PEM certificates. It resolves the host names of `addresses` on a thread of
@@ -1840,6 +1847,20 @@ one starts from the position its peers hold.
 6. Read the report, `<prefix>/meta/recovery/<cluster_uid>/report.json`.
 7. Remove `recover_cluster_uid` from replica 0. It does nothing once the bucket names the
    rebuilt cluster.
+8. On every node of each peer that pulls this cluster's `geo_link` topics over a link and does
+   not read its bucket, name the rebuilt cluster in that peer's `[[geo.peers]]` entry for this
+   origin, and restart the node:
+
+   ```toml
+   [geo.peers.link]
+   accept_successor_uid = "89abcdef0123456700112233445566ff"
+   ```
+
+   Or `IGGY_GEO_PEERS_<n>_LINK_ACCEPT_SUCCESSOR_UID`. The value is `successor_cluster_uid` of
+   the report, which a peer's warning names too. Until it is set, such a peer pulls nothing from
+   the rebuilt cluster, see below. A peer that also reads the bucket needs no setting. Once the
+   peer follows the rebuilt cluster the key does nothing, and a later recovery needs it changed
+   to the cluster that one rebuilds, or removed on a peer that reads the bucket.
 
 A recovery that fails logs the reason and runs again at the next check, 5 seconds later.
 Each attempt finds what an earlier one stored and goes on. It refuses a topic of another
@@ -1874,10 +1895,24 @@ of a shadowed stream gets a shadow topic. A stream that has no shadow stream get
 peer logs it.
 
 A peer that pulls the `geo_link` topics over the link learns of the rebuilt cluster from the
-link itself, and reads no record. The rebuilt cluster answers the link's identity check with its
-own `cluster_uid` and the clusters it recovered, which its metadata records on each restored
-topic. A link that expects one of those clusters takes the rebuilt one as its successor, and the
-peer moves its shadow streams of that origin to it in one commit. The shadow topics keep their
+link itself. The rebuilt cluster answers the link's identity check with its own `cluster_uid`
+and the clusters it recovered, which its metadata records on each restored topic. A cluster
+restored from a copy of the bucket, such as a recovery drill that the link can reach, answers
+the same way, so that answer alone proves nothing. A link that expects one of those clusters
+takes the rebuilt one as its successor only with a proof:
+
+| The peer                       | `link.accept_successor_uid` | The link follows the rebuilt cluster when                |
+| ------------------------------ | --------------------------- | -------------------------------------------------------- |
+| Only dials the origin          | Empty                       | Never.                                                   |
+| Only dials the origin          | Set                         | The key names it.                                        |
+| Also reads the origin's bucket | Empty                       | The record in the bucket names it.                       |
+| Also reads the origin's bucket | Set                         | The record in the bucket names it, and the key does too. |
+
+Until then the link stays in `connecting` and pulls nothing from the rebuilt cluster, and the
+peer warns once with the rebuilt cluster's `cluster_uid` and the `accept_successor_uid` line
+that would accept it. A node that restarts takes the first cluster its link reaches, and moves
+no shadow stream to it under the same rules. Once the link follows the rebuilt cluster, the peer
+moves its shadow streams of that origin to it in one commit. The shadow topics keep their
 ids and what they hold, and pull on from their end, so a peer adopts nothing again. The peer's
 link also creates its `__link_<origin>` group again on the rebuilt cluster with its next store,
 which holds the messages it has not pulled from then on. A link that expects a cluster that the

@@ -922,7 +922,7 @@ fn exact_splits(entry: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// 32 lowercase hex digits, as the store identity object writes a
 /// `cluster_uid`.
-fn parse_cluster_uid(text: &str) -> Option<u128> {
+pub(super) fn parse_cluster_uid(text: &str) -> Option<u128> {
     let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     (text.len() == 32 && text.bytes().all(hex))
         .then(|| u128::from_str_radix(text, 16).ok())

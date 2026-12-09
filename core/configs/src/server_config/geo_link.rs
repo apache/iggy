@@ -26,7 +26,7 @@
 //! How the link pulls, the same for every peer, is set by the `link_*` keys
 //! of `[geo]`, see [`GeoLinkPullFault`].
 
-use super::geo::GeoConfig;
+use super::geo::{GeoConfig, parse_cluster_uid};
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyDuration, MAX_DEFERRED_POLL_WAIT_US, MIN_DEFERRED_POLL_MAX_BYTES};
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,15 @@ pub struct GeoPeerLinkConfig {
     #[serde(default = "default_request_timeout")]
     #[config_env(leaf)]
     pub request_timeout: IggyDuration,
+    /// The `cluster_uid` of a cluster that recovered the peer, as 32
+    /// lowercase hex digits, which the link may follow as the successor of
+    /// the peer's cluster. Empty, the default, follows no successor unless
+    /// this cluster reads the peer's store, where the recovery record proves
+    /// one. A cluster restored from a copy of the peer's store names the
+    /// peer's cluster as its predecessor too, and only the operator can tell
+    /// the two apart for a peer that this cluster only dials.
+    #[serde(default)]
+    pub accept_successor_uid: String,
 }
 
 /// TLS of the connections of one link.
@@ -163,6 +172,10 @@ pub enum GeoPeerLinkFault {
         key: &'static str,
     },
     RequestTimeoutTooShort,
+    /// `accept_successor_uid` is not 32 lowercase hex digits.
+    SuccessorUid {
+        uid: String,
+    },
 }
 
 impl Default for GeoPeerLinkConfig {
@@ -175,6 +188,7 @@ impl Default for GeoPeerLinkConfig {
             token: String::new(),
             connect_timeout: default_connect_timeout(),
             request_timeout: default_request_timeout(),
+            accept_successor_uid: String::new(),
         }
     }
 }
@@ -184,6 +198,13 @@ impl GeoPeerLinkConfig {
     #[must_use]
     pub const fn is_configured(&self) -> bool {
         !self.addresses.is_empty()
+    }
+
+    /// The `cluster_uid` that [`Self::accept_successor_uid`] names, `None`
+    /// when it is empty or not 32 lowercase hex digits.
+    #[must_use]
+    pub fn accepted_successor_uid(&self) -> Option<u128> {
+        parse_cluster_uid(&self.accept_successor_uid)
     }
 
     /// What the link logs in with: the token when one is set, or else the
@@ -266,6 +287,11 @@ impl GeoPeerLinkConfig {
         if self.request_timeout.get_duration() < LINK_REQUEST_TIMEOUT_MIN {
             return Some(GeoPeerLinkFault::RequestTimeoutTooShort);
         }
+        if !self.accept_successor_uid.is_empty() && self.accepted_successor_uid().is_none() {
+            return Some(GeoPeerLinkFault::SuccessorUid {
+                uid: self.accept_successor_uid.clone(),
+            });
+        }
         None
     }
 
@@ -278,6 +304,8 @@ impl GeoPeerLinkConfig {
             Some("password")
         } else if !self.token.is_empty() {
             Some("token")
+        } else if !self.accept_successor_uid.is_empty() {
+            Some("accept_successor_uid")
         } else if self.tls.enabled {
             Some("tls.enabled")
         } else {
@@ -349,13 +377,14 @@ impl Display for GeoPeerLinkConfig {
         write!(
             f,
             "{{ addresses: {:?}, tls: {}, username: {}, credentials: {}, connect_timeout: {}, \
-             request_timeout: {} }}",
+             request_timeout: {}, accept_successor_uid: {} }}",
             self.addresses,
             self.tls,
             self.username,
             self.shown_credentials(),
             self.connect_timeout,
             self.request_timeout,
+            self.accept_successor_uid,
         )
     }
 }
@@ -404,6 +433,10 @@ impl Display for GeoPeerLinkFault {
                 f,
                 "link.request_timeout must be at least {}",
                 IggyDuration::new(LINK_REQUEST_TIMEOUT_MIN)
+            ),
+            Self::SuccessorUid { uid } => write!(
+                f,
+                "link.accept_successor_uid {uid:?} must be 32 lowercase hex digits"
             ),
         }
     }
@@ -569,6 +602,10 @@ mod tests {
             ),
             (without(|link| link.password = "p".to_owned()), "password"),
             (without(|link| link.token = "t".to_owned()), "token"),
+            (
+                without(|link| link.accept_successor_uid = "0".repeat(32)),
+                "accept_successor_uid",
+            ),
             (without(|link| link.tls.enabled = true), "tls.enabled"),
             (
                 without(|link| link.tls.ca_file = "/etc/ca.pem".to_owned()),
@@ -582,6 +619,37 @@ mod tests {
             assert_eq!(
                 fault,
                 Some(GeoPeerLinkFault::SettingWithoutAddresses { key })
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_accepted_successor_uid_when_checked_should_take_only_32_lowercase_hex_digits() {
+        let uid = "0123456789abcdef0011223344556677";
+        let with_uid = |accept_successor_uid: &str| GeoPeerLinkConfig {
+            accept_successor_uid: accept_successor_uid.to_owned(),
+            ..link()
+        };
+
+        assert_eq!(link().accepted_successor_uid(), None);
+        assert_eq!(with_uid(uid).fault(), None);
+        assert_eq!(
+            with_uid(uid).accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
+        assert!(format!("{}", with_uid(uid)).contains(uid));
+        for refused in [
+            "0123456789ABCDEF0011223344556677",
+            "0123456789abcdef001122334455667",
+            "0x23456789abcdef0011223344556677",
+            " 123456789abcdef0011223344556677",
+        ] {
+            assert_eq!(
+                with_uid(refused).fault(),
+                Some(GeoPeerLinkFault::SuccessorUid {
+                    uid: refused.to_owned()
+                }),
+                "{refused}"
             );
         }
     }

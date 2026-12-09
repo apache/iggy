@@ -88,6 +88,7 @@ struct NodeLink {
     dial: Option<LinkDial>,
     addresses: SharedLinkAddresses,
     status: SharedLinkStatus,
+    accepted_successor: Option<u128>,
 }
 
 /// One seed address of a link, as `link.addresses` names it.
@@ -281,6 +282,7 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
                 dial,
                 addresses,
                 status,
+                accepted_successor: peer.link.accepted_successor_uid(),
             }
         })
         .collect();
@@ -314,6 +316,7 @@ impl NodeLinks {
                 store_status: stores
                     .get(&peer.origin)
                     .map(|store| store.shared_status().clone()),
+                accepted_successor: peer.accepted_successor,
             })
             .collect()
     }
@@ -741,7 +744,13 @@ mod tests {
     fn given_peers_with_and_without_links_when_built_should_keep_an_entry_for_each() {
         let config = GeoConfig {
             peers: vec![
-                geo_peer("dc-b", link(&["10.0.0.1:8090"])),
+                geo_peer(
+                    "dc-b",
+                    GeoPeerLinkConfig {
+                        accept_successor_uid: "0000000000000000000000000000c0c0".to_owned(),
+                        ..link(&["10.0.0.1:8090"])
+                    },
+                ),
                 geo_peer("dc-c", GeoPeerLinkConfig::default()),
             ],
             ..GeoConfig::default()
@@ -753,6 +762,8 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|entry| entry.store_status.is_none()));
         assert!(entries[0].dial.is_some());
+        assert_eq!(entries[0].accepted_successor, Some(0xc0c0));
+        assert_eq!(entries[1].accepted_successor, None);
         assert_eq!(entries[0].status.get().state, LinkState::Connecting);
         assert_eq!(
             entries[0].addresses.read().1.seeds,

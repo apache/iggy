@@ -17,8 +17,10 @@
 
 //! `dc-a` loses every disk and a cluster on an empty disk recovers its
 //! `geo_link` topic: the sealed segments from its bucket and the tail that
-//! only `dc-b`'s shadow holds over the link. `dc-b` takes the new cluster as
-//! the successor and goes on pulling into the same shadow.
+//! only `dc-b`'s shadow holds over the link. `dc-b` reads nothing of
+//! `dc-a`'s bucket, so it takes the new cluster as the successor only once
+//! its `link.accept_successor_uid` names it, and then goes on pulling into
+//! the same shadow.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -48,7 +50,7 @@ const SENT_AFTER: u64 = 5;
 const UPLOADED_SEGMENTS: usize = 2;
 
 #[tokio::test]
-async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it_should_take_the_tail_from_the_peer_byte_for_byte_and_keep_the_peers_shadow_pulling()
+async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it_should_take_the_tail_from_the_peer_byte_for_byte_and_the_peer_should_pull_from_it_once_named()
  {
     let mut pair = started(link_pair()).await;
     let (linked, written, retired) = sent_and_pulled(&pair).await;
@@ -65,7 +67,10 @@ async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it
     assert_same_messages(&written, &recovered, "the recovered dc-a");
 
     send_sized(&client_a, linked.own(), SENT..SENT + SENT_AFTER).await;
-    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    assert_refuses_successor(&pair, linked, successor).await;
+
+    accept_successor(&mut pair, successor).await;
+    let client_b = booted_client(pair.b()).await;
     wait_until_served(&client_b, linked.shadow(), 0, SENT + SENT_AFTER - 1).await;
     let origin = read_range(&client_a, linked.own(), 0, 0..SENT + SENT_AFTER).await;
     let shadow = read_range(&client_b, linked.shadow(), 0, 0..SENT + SENT_AFTER).await;
@@ -107,7 +112,8 @@ async fn given_a_recovery_that_cannot_reach_the_peer_when_the_link_returns_shoul
     assert_offsets(&recovered, 0..SENT, "the recovered dc-a");
     assert_same_messages(&written, &recovered, "the recovered dc-a");
     send_sized(&client_a, linked.own(), SENT..SENT + 1).await;
-    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    accept_successor(&mut pair, successor).await;
+    let client_b = booted_client(pair.b()).await;
     wait_until_served(&client_b, linked.shadow(), 0, SENT).await;
 }
 
@@ -129,7 +135,8 @@ async fn given_a_recovery_that_cannot_reach_the_peer_when_the_operator_accepts_t
         retired,
         &[("IGGY_GEO_RECOVER_ACCEPT_LINK_LOSS", "true")],
     );
-    successor_of(pair.a().bucket(), retired).await;
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    accept_successor(&mut pair, successor).await;
     let client_a = booted_client(pair.a()).await;
     let held = wait_for(
         || current_offset(&client_a, linked),
@@ -267,6 +274,47 @@ async fn successor_of(bucket: &Bucket, retired: u128) -> u128 {
         );
         sleep(RETRY).await;
     }
+}
+
+/// Wait until `dc-b` warns that its link refuses `successor`, which its
+/// settings do not name, and check that its shadow of `linked` took nothing
+/// that `dc-a` holds past the messages sent before the loss.
+async fn assert_refuses_successor(pair: &GeoClusterPair, linked: Linked, successor: u128) {
+    let successor = format!("{successor:032x}");
+    let node = pair.b().harness().node(0);
+    wait_for(
+        || async {
+            let (stdout, stderr) = node.collect_logs();
+            stdout.lines().chain(stderr.lines()).any(|line| {
+                line.contains("accept_successor_uid") && line.contains(successor.as_str())
+            })
+        },
+        |warned| *warned,
+        "the warning of dc-b that names the successor to accept",
+    )
+    .await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    sleep(QUIET_WAIT).await;
+    assert!(
+        !serves(&client_b, &linked.shadow(), 0, SENT).await,
+        "dc-b pulled from a successor that its settings do not name"
+    );
+}
+
+/// Restart every node of `dc-b` with `successor` in its link's
+/// `accept_successor_uid`, as an operator does once it confirmed that
+/// `successor` recovered `dc-a`.
+async fn accept_successor(pair: &mut GeoClusterPair, successor: u128) {
+    let cluster = pair.cluster_mut(GeoSide::B);
+    cluster.stop().await.expect("dc-b stops");
+    let harness = cluster.harness_mut();
+    for node in 0..harness.cluster_size() {
+        harness.node_mut(node).add_env(
+            "IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID",
+            format!("{successor:032x}"),
+        );
+    }
+    cluster.start().await.expect("dc-b starts again");
 }
 
 /// For [`QUIET_WAIT`], `dc-a` takes no send to `linked` and its bucket

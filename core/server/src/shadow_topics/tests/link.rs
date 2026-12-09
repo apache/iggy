@@ -49,6 +49,7 @@ fn link_view(
 ) -> BTreeMap<String, PeerView> {
     let view = PeerView {
         predecessors: Vec::new(),
+        accepted_successor: None,
         share: Share::Linked { with_store },
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
@@ -345,18 +346,25 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
         })
     };
 
-    record_listing(&mut state, PEER, false, listing(vec![key()]), NOW);
-    record_listing(&mut state, PEER, false, listing(vec![key()]), NOW + 5);
+    record_listing(&mut state, PEER, (false, None), listing(vec![key()]), NOW);
+    record_listing(
+        &mut state,
+        PEER,
+        (false, Some(OTHER_CLUSTER)),
+        listing(vec![key()]),
+        NOW + 5,
+    );
 
     let view = &state.links[PEER];
     assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
     assert!(view.objects.contains_key(&recreated_key()));
     assert!(view.complete && !view.stale);
+    assert_eq!(view.accepted_successor, Some(OTHER_CLUSTER));
 
     record_listing(
         &mut state,
         PEER,
-        false,
+        (false, None),
         Err(LinkListError::Unusable(LinkUnusable::NotReady)),
         NOW + 10,
     );
@@ -486,8 +494,13 @@ fn given_a_detached_linked_shadow_when_its_listing_grows_should_add_no_partition
 }
 
 /// The view of a link that reaches `cluster_uid`, which names
-/// `predecessors`, and lists the peer's topic as that cluster's.
-fn successor_view(cluster_uid: u128, predecessors: &[u128]) -> BTreeMap<String, PeerView> {
+/// `predecessors`, and lists the peer's topic as that cluster's. The
+/// operator named `accepted` in the peer's `link.accept_successor_uid`.
+fn successor_view(
+    cluster_uid: u128,
+    predecessors: &[u128],
+    accepted: Option<u128>,
+) -> BTreeMap<String, PeerView> {
     let mut links = link_view(
         [TopicObject {
             cluster_uid,
@@ -499,6 +512,7 @@ fn successor_view(cluster_uid: u128, predecessors: &[u128]) -> BTreeMap<String, 
     for view in links.values_mut() {
         view.cluster_uid = Some(cluster_uid);
         view.predecessors = predecessors.to_vec();
+        view.accepted_successor = accepted;
     }
     links
 }
@@ -507,7 +521,7 @@ fn successor_view(cluster_uid: u128, predecessors: &[u128]) -> BTreeMap<String, 
 fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning_should_move_the_shadows_to_it_first()
  {
     let (mut inner, stream_id) = adopted_over_the_link();
-    let links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER]);
+    let links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
 
     let follow = proposal(&inner, &NO_VIEWS, &links, NOW);
 
@@ -538,7 +552,7 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
 fn given_a_peer_whose_store_is_read_when_its_link_reaches_a_successor_should_move_the_shadows_only_once_the_store_names_it()
  {
     let (inner, _) = adopted_over_the_link();
-    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER]);
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], None);
     for view in links.values_mut() {
         view.share = Share::Linked { with_store: true };
     }
@@ -564,11 +578,86 @@ fn given_a_peer_whose_store_is_read_when_its_link_reaches_a_successor_should_mov
 }
 
 #[test]
+fn given_a_peer_whose_store_is_read_and_a_named_successor_when_its_link_reaches_a_successor_should_move_the_shadows_only_with_both_proofs()
+ {
+    let (inner, _) = adopted_over_the_link();
+    let follows = |accepted: Option<u128>, store_cluster: Option<u128>| {
+        let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], accepted);
+        for view in links.values_mut() {
+            view.share = Share::Linked { with_store: true };
+        }
+        let mut stores = store_view_beside_a_link([]);
+        for view in stores.values_mut() {
+            view.cluster_uid = store_cluster;
+        }
+        matches!(
+            proposal(&inner, &stores, &links, NOW),
+            Some(ShadowTopicRequest::FollowSuccessor { .. })
+        )
+    };
+
+    assert!(follows(Some(OTHER_CLUSTER), Some(OTHER_CLUSTER)));
+    assert!(
+        !follows(Some(OTHER_CLUSTER), Some(PEER_CLUSTER)),
+        "the named successor without the store's proof"
+    );
+    assert!(
+        !follows(Some(0x0d0d), Some(OTHER_CLUSTER)),
+        "the store's proof of another successor than the named one"
+    );
+}
+
+#[test]
+fn given_a_link_only_peer_when_its_link_reaches_a_successor_should_move_the_shadows_only_to_the_named_one_and_report_the_others()
+ {
+    let (inner, _) = adopted_over_the_link();
+    let planned = |accepted: Option<u128>| {
+        plan(
+            &inner,
+            Views {
+                stores: &NO_VIEWS,
+                links: &successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], accepted),
+            },
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+    };
+    let unaccepted = Report::UnacceptedSuccessor {
+        origin: PEER.to_owned(),
+        predecessor: PEER_CLUSTER,
+        successor: OTHER_CLUSTER,
+    };
+
+    for accepted in [None, Some(0x0d0d)] {
+        let refused = planned(accepted);
+        assert!(
+            !matches!(
+                refused.proposal,
+                Some(ShadowTopicRequest::FollowSuccessor { .. })
+            ),
+            "{accepted:?}"
+        );
+        assert!(refused.reports.contains(&unaccepted), "{accepted:?}");
+    }
+    let followed = planned(Some(OTHER_CLUSTER));
+    assert!(matches!(
+        followed.proposal,
+        Some(ShadowTopicRequest::FollowSuccessor {
+            successor: OTHER_CLUSTER,
+            ..
+        })
+    ));
+    assert!(!followed.reports.contains(&unaccepted));
+}
+
+#[test]
 fn given_a_link_that_reaches_a_cluster_naming_other_predecessors_when_planning_should_move_nothing()
 {
     let (inner, _) = adopted_over_the_link();
     for predecessors in [&[][..], &[0x0d0d]] {
-        let links = successor_view(OTHER_CLUSTER, predecessors);
+        let links = successor_view(OTHER_CLUSTER, predecessors, Some(OTHER_CLUSTER));
 
         assert_eq!(
             proposal(&inner, &NO_VIEWS, &links, NOW),
