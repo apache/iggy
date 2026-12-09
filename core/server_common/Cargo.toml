@@ -30,6 +30,10 @@ publish = false
 # so cargo feature unification into a co-built server cannot alter production
 # password hashing. No production caller.
 simulator = []
+# Test-only, additive: adds the `tracing_capture` module, which records the
+# tracing events a test triggers. A crate that tests its log lines enables it
+# as a dev-dependency. No production caller.
+tracing-capture = []
 
 [dependencies]
 aligned-vec = { workspace = true }

@@ -351,4 +351,37 @@ mod tests {
         assert!(verify_snapshot.users.is_some());
         assert!(verify_snapshot.streams.is_some());
     }
+
+    #[test]
+    fn given_a_snapshot_missing_a_section_when_restoring_in_place_should_refuse_before_any_state_changes()
+     {
+        let source = MuxStateMachine::<(Users, (Streams, ()))>::default();
+        source.inner().0.ensure_root_user("iggy", "hash");
+        let mut whole = MetadataSnapshot::new(1);
+        source.fill_snapshot(&mut whole).unwrap();
+        let mut without_users = whole.clone();
+        without_users.users = None;
+        let mut without_streams = whole.clone();
+        without_streams.streams = None;
+        let target = MuxStateMachine::<(Users, (Streams, ()))>::default();
+        let users = || target.inner().0.read(|users| users.items.len());
+
+        for (snapshot, section) in [(without_users, "users"), (without_streams, "streams")] {
+            let error = target.check_restorable(&snapshot).expect_err(section);
+            assert!(error.to_string().contains(section), "{error}");
+            let error = target
+                .restore_snapshot_in_place(&snapshot)
+                .expect_err(section);
+            assert!(error.to_string().contains(section), "{error}");
+            assert_eq!(
+                users(),
+                0,
+                "without {section} the users must stay as they were"
+            );
+        }
+
+        target.check_restorable(&whole).unwrap();
+        target.restore_snapshot_in_place(&whole).unwrap();
+        assert_eq!(users(), 1);
+    }
 }

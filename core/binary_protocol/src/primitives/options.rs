@@ -406,6 +406,40 @@ mod tests {
         ));
     }
 
+    /// 192 entries of a 255-byte key and value take 520 bytes each, and one
+    /// of a 75-byte key and value takes 160: exactly 100,000 bytes.
+    #[test]
+    fn given_a_block_at_the_byte_limit_when_validating_should_accept_it_and_refuse_one_byte_more() {
+        let value = [b'v'; 255];
+        let keys: Vec<String> = (0..192).map(|i| format!("{i:0>255}")).collect();
+        let last_key = "k".repeat(75);
+        let mut entries: Vec<(u8, &[u8], u8, &[u8])> = keys
+            .iter()
+            .map(|key| (STRING, key.as_bytes(), STRING, value.as_slice()))
+            .collect();
+        entries.push((STRING, last_key.as_bytes(), STRING, &value[..75]));
+        let buf = encode(&entries);
+        assert_eq!(buf.len(), 100_000);
+        assert_eq!(validate_options(&buf), Ok(193));
+
+        entries[192].3 = &value[..76];
+        let buf = encode(&entries);
+        assert_eq!(
+            validate_options(&buf),
+            Err(WireError::Validation(
+                "options block is 100001 bytes, exceeds maximum 100000".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn given_options_when_consumed_into_bytes_should_hand_back_the_block() {
+        let buf = encode(&[(STRING, b"key", STRING, b"value")]);
+        let options = WireOptions::from_slice(&buf).unwrap();
+
+        assert_eq!(options.into_bytes(), buf.freeze());
+    }
+
     #[test]
     fn truncated_block_errors() {
         let buf = encode(&[(STRING, b"segment_size", STRING, b"1 GiB")]);

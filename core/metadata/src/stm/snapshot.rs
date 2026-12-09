@@ -1116,6 +1116,7 @@ pub(crate) mod tests {
         HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
     };
     use std::collections::BTreeMap;
+    use std::error::Error as _;
 
     const LISTED_SEGMENT: StreamSegmentRef = StreamSegmentRef {
         id: 4,
@@ -1647,6 +1648,31 @@ pub(crate) mod tests {
             peek_sequence_number(&short),
             Err(SnapshotError::Deserialize(_))
         ));
+    }
+
+    #[test]
+    fn given_a_header_of_only_the_leading_fields_when_peeking_sequence_number_should_read_it() {
+        let header = rmp_serde::to_vec(&(SNAPSHOT_FORMAT_VERSION, 0u64, 5u64)).unwrap();
+        assert_eq!(peek_sequence_number(&header).unwrap(), 5);
+    }
+
+    #[test]
+    fn given_a_failure_with_a_cause_when_reading_its_source_should_return_the_cause() {
+        let cause = || std::io::Error::other("disk gone");
+        for error in [
+            SnapshotError::Io(cause()),
+            SnapshotError::Persist {
+                stage: PersistStage::Rename,
+                source: cause(),
+            },
+        ] {
+            assert_eq!(
+                error.source().map(ToString::to_string).as_deref(),
+                Some("disk gone"),
+                "{error}"
+            );
+        }
+        assert!(SnapshotError::Truncated { size: 3 }.source().is_none());
     }
 
     #[test]

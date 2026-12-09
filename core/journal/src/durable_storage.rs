@@ -527,16 +527,225 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiskStorage, DurableFile, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, run_blocking,
+        DiskStorage, DurableFile, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry,
+        run_blocking,
     };
+    use compio::fs::File;
     use futures::TryStreamExt;
     use futures::channel::oneshot;
     use futures::future::{Either, select};
+    use nix::errno::Errno;
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    use server_common::fatal::descriptors_exhausted;
     use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use crate::test_process::in_own_process;
+
     const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// A backend that keeps every default of the trait.
+    struct DefaultStorage;
+
+    impl DurableStorage for DefaultStorage {
+        type File = File;
+
+        async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
+            DiskStorage.open(path, mode).await
+        }
+        async fn create_directories(&self, path: &Path) -> io::Result<()> {
+            DiskStorage.create_directories(path).await
+        }
+        async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            DiskStorage.sync_directory(path).await
+        }
+        async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
+            DiskStorage.rename(source, target).await
+        }
+        async fn remove_file(&self, path: &Path) -> io::Result<()> {
+            DiskStorage.remove_file(path).await
+        }
+        async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
+            DiskStorage.hard_link(source, target).await
+        }
+        async fn exists(&self, path: &Path) -> io::Result<bool> {
+            DiskStorage.exists(path).await
+        }
+        async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
+            DiskStorage.entries(path).await
+        }
+        async fn remove_tree(&self, path: &Path) -> io::Result<()> {
+            DiskStorage.remove_tree(path).await
+        }
+    }
+
+    /// One identity shared by every path would make each writer of such a
+    /// backend fence all the others.
+    #[test]
+    fn given_a_backend_without_identities_when_resolving_a_writer_should_return_none() {
+        assert_eq!(
+            DefaultStorage
+                .writer_identity(Path::new("/data/partition"))
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Two spellings of one directory must resolve to one writer.
+    #[test]
+    fn given_relative_and_dotted_paths_when_resolving_a_writer_should_return_the_absolute_path() {
+        assert_eq!(
+            DiskStorage
+                .writer_identity(Path::new("/data/./streams/../partition"))
+                .unwrap(),
+            Some(PathBuf::from("/data/partition"))
+        );
+        assert_eq!(
+            DiskStorage
+                .writer_identity(Path::new("streams/../partition"))
+                .unwrap(),
+            Some(std::env::current_dir().unwrap().join("partition"))
+        );
+    }
+
+    /// A failed read fails only its own request, while a failed write stops
+    /// the server, which then exits with the exhaustion status. So only a
+    /// writing open records that no descriptor was free.
+    #[compio::test]
+    async fn given_no_free_descriptor_when_opening_should_record_the_exhaustion_only_for_a_writing_open()
+     {
+        // Only stdin, stdout and stderr sit below this limit, so every open fails.
+        const STANDARD_STREAMS: u64 = 3;
+        // The descriptor limit and the record bind the whole process.
+        if !in_own_process(
+            "durable_storage::tests::given_no_free_descriptor_when_opening_should_record_the_exhaustion_only_for_a_writing_open",
+        ) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        std::fs::write(&path, []).unwrap();
+        let (soft_limit, hard_limit) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        setrlimit(Resource::RLIMIT_NOFILE, STANDARD_STREAMS, hard_limit).unwrap();
+        let mut outcomes = Vec::new();
+        for mode in [OpenMode::Read, OpenMode::ReadWrite] {
+            let error = DiskStorage.open(&path, mode).await.unwrap_err();
+            outcomes.push((error.raw_os_error(), descriptors_exhausted()));
+        }
+        setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit).unwrap();
+        let exhausted = Some(Errno::EMFILE as i32);
+        assert_eq!(outcomes, [(exhausted, false), (exhausted, true)]);
+    }
+
+    #[compio::test]
+    async fn given_a_missing_directory_when_syncing_should_return_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        DiskStorage.sync_directory(directory.path()).await.unwrap();
+        let error = DiskStorage
+            .sync_directory(&directory.path().join("missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Only a missing path is absent. Any other failure leaves the answer
+    /// unknown, so it must reach the caller.
+    #[compio::test]
+    async fn given_a_path_below_a_regular_file_when_checking_existence_should_return_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        let below_file = file.join("child");
+        let missing = directory.path().join("missing");
+
+        for error in [
+            DiskStorage.exists(&below_file).await.unwrap_err(),
+            DiskStorage
+                .exists_following_links(&below_file)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        }
+        assert!(!DiskStorage.exists(&missing).await.unwrap());
+        assert!(!DiskStorage.exists_following_links(&missing).await.unwrap());
+    }
+
+    #[compio::test]
+    async fn given_a_nested_tree_when_removing_should_delete_only_the_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("tree");
+        let sibling = directory.path().join("sibling");
+        std::fs::create_dir_all(tree.join("nested/deeper")).unwrap();
+        std::fs::write(tree.join("top"), b"top").unwrap();
+        std::fs::write(tree.join("nested/deeper/leaf"), b"leaf").unwrap();
+        std::fs::write(&sibling, b"keep").unwrap();
+
+        DiskStorage.remove_tree(&tree).await.unwrap();
+
+        assert!(!tree.exists());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"keep");
+        DiskStorage
+            .remove_tree(&tree)
+            .await
+            .expect("a missing tree counts as removed");
+    }
+
+    /// A link is removed as a link: the directory it points to is not part of
+    /// the tree.
+    #[compio::test]
+    async fn given_a_link_to_a_directory_when_removing_it_as_a_tree_should_keep_the_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let link = directory.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        DiskStorage.remove_tree(&link).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(target.join("file")).unwrap(), b"keep");
+    }
+
+    /// Reporting a tree as removed while part of it is left would let its
+    /// data come back.
+    #[compio::test]
+    async fn given_a_tree_that_cannot_be_fully_removed_when_removing_should_return_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        let error = DiskStorage
+            .remove_tree(&file.join("child"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+
+        // `rmdir` refuses a final `.` component, so the last step fails after
+        // the contents are gone, for root as well.
+        let tree = directory.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("leaf"), []).unwrap();
+        let error = DiskStorage.remove_tree(&tree.join(".")).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!tree.join("leaf").exists());
+    }
+
+    /// The null device has no sync, so a sync on it cannot report durable
+    /// bytes.
+    #[compio::test]
+    async fn given_a_file_that_cannot_sync_when_syncing_should_return_the_error() {
+        let file = DiskStorage
+            .open(Path::new("/dev/null"), OpenMode::ReadWrite)
+            .await
+            .unwrap();
+        assert_eq!(
+            file.sync().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     #[compio::test]
     async fn given_symlink_when_target_disappears_should_report_target_absent() {

@@ -224,8 +224,7 @@ fn key_fits_group(group: WireMetadataChangeGroup, key: &[u8]) -> bool {
         WireMetadataChangeGroup::ConsumerGroups => key.len() == 12,
         WireMetadataChangeGroup::ConsumerGroupMembers => key.len() == 16,
         WireMetadataChangeGroup::PersonalAccessTokens => {
-            key.len() > 4
-                && read_wire_name(key, 4).is_ok_and(|(_, consumed)| 4 + consumed == key.len())
+            read_wire_name(key, 4).is_ok_and(|(_, consumed)| 4 + consumed == key.len())
         }
     }
 }
@@ -276,6 +275,21 @@ mod tests {
         assert!(zero.is_zero());
         let (decoded, _) = WireMetadataChangeCursor::decode(&zero.to_bytes()).unwrap();
         assert_eq!(decoded, zero);
+    }
+
+    #[test]
+    fn given_a_cursor_past_op_zero_when_checking_should_not_be_zero() {
+        assert!(!cursor().is_zero());
+    }
+
+    #[test]
+    fn given_a_head_at_its_anchor_when_validating_a_token_should_accept_it_and_refuse_one_below() {
+        let mut token = token(WireMetadataChangeGroup::Streams, &[0; 4]);
+        token.required_head = 4187;
+        assert_eq!(token.validate(), Ok(()));
+
+        token.required_head = 4186;
+        assert!(matches!(token.validate(), Err(WireError::Validation(_))));
     }
 
     #[test]
@@ -349,6 +363,37 @@ mod tests {
         bad_name.push(0);
         let bytes = token(WireMetadataChangeGroup::PersonalAccessTokens, &bad_name).to_bytes();
         assert!(WireMetadataCurrentPageToken::decode(&bytes).is_err());
+    }
+
+    /// A token key is a 4-byte user id, a length byte and a name of at least
+    /// one byte, so the shortest key that fits is 6 bytes. A 5-byte key ends
+    /// at its length byte, whatever that byte says.
+    #[test]
+    fn given_token_keys_shorter_than_six_bytes_when_validating_a_page_token_should_refuse() {
+        let group = WireMetadataChangeGroup::PersonalAccessTokens;
+        let shortest = token_key(1, "a");
+        assert_eq!(shortest.len(), 6);
+        assert_eq!(token(group, &shortest).validate(), Ok(()));
+
+        let short_keys: [&[u8]; 5] = [
+            &[],
+            &[1, 0, 0],
+            &[1, 0, 0, 0],
+            &[1, 0, 0, 0, 0],
+            &[1, 0, 0, 0, 1],
+        ];
+        for key in short_keys {
+            let message = format!(
+                "page token key of {} bytes does not fit group {}",
+                key.len(),
+                group.as_u8()
+            );
+            assert_eq!(
+                token(group, key).validate(),
+                Err(WireError::Validation(message.into())),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]
