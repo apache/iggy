@@ -37,6 +37,8 @@ use std::fmt::{Display, Formatter};
 #[serde(default, deny_unknown_fields)]
 pub struct IpcConfig {
     /// Whether the server opens the link. Off by default, and Linux only.
+    /// It needs `tcp.enabled`, because a client joins the link through its
+    /// TCP connection.
     pub enabled: bool,
     /// Replaces the TCP port in the name of the link. Empty leaves the port
     /// in the name. At most [`MAX_IPC_NAME_LEN`] bytes of ASCII letters,
