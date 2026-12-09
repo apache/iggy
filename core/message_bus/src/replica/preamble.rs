@@ -26,7 +26,11 @@
 //! The bytes are not authenticated. They only pick a shard; the hello that
 //! follows names the same peer and link, and the owner shard refuses a
 //! mismatch.
+//!
+//! Version 2 opens a join link, which shard 0 of the seed serves itself. An
+//! older build refuses it as [`PreambleError::BadVersion`].
 
+use crate::replica::directory::PeerDirectory;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +42,13 @@ use thiserror::Error;
 pub const PREAMBLE_LEN: usize = 8;
 const PREAMBLE_MAGIC: u32 = u32::from_le_bytes(*b"IGRL");
 const PREAMBLE_VERSION: u8 = 1;
+const JOIN_PREAMBLE_VERSION: u8 = 2;
+
+/// Preamble of a join link: version 2 with the dialer and link bytes zero.
+pub const JOIN_PREAMBLE: [u8; PREAMBLE_LEN] = {
+    let [m0, m1, m2, m3] = PREAMBLE_MAGIC.to_le_bytes();
+    [m0, m1, m2, m3, JOIN_PREAMBLE_VERSION, 0, 0, 0]
+};
 
 /// Wire layout, little-endian like the rest of the wire format:
 /// magic `u32`, version `u8`, dialer replica id `u8`, link index `u16`.
@@ -45,6 +56,13 @@ const PREAMBLE_VERSION: u8 = 1;
 pub struct Preamble {
     pub dialer: u8,
     pub link: u16,
+}
+
+/// What an accepted socket opens: a static replica link or a join link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundPreamble {
+    Link(Preamble),
+    Join,
 }
 
 /// Why an acceptor closed a connection before delegating it.
@@ -60,6 +78,8 @@ pub enum PreambleError {
     BadMagic(u32),
     #[error("unsupported preamble version {0}")]
     BadVersion(u8),
+    #[error("join preamble contains nonzero dialer or link bytes")]
+    InvalidJoinPreamble,
     #[error(
         "dialer {dialer} is not a lower replica id of this {replica_count}-node cluster \
          (own id {self_id})"
@@ -120,6 +140,37 @@ impl Preamble {
     }
 }
 
+impl InboundPreamble {
+    /// Classify `bytes` for the acceptor `self_id`. A join link has no dialer
+    /// id yet. Version 1 goes through [`Preamble::admit`], which also admits a
+    /// lower `directory` peer outside the roster.
+    pub(crate) fn read(
+        bytes: [u8; PREAMBLE_LEN],
+        self_id: u8,
+        replica_count: u8,
+        links: u16,
+        directory: &PeerDirectory,
+    ) -> Result<Self, PreambleError> {
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if magic == PREAMBLE_MAGIC && bytes[4] == JOIN_PREAMBLE_VERSION {
+            return if bytes == JOIN_PREAMBLE {
+                Ok(Self::Join)
+            } else {
+                Err(PreambleError::InvalidJoinPreamble)
+            };
+        }
+        let dialer = bytes[5];
+        // Outside the roster only the lower-id rule bounds the dialer.
+        let bound =
+            if (replica_count..self_id).contains(&dialer) && directory.peer(dialer).is_some() {
+                self_id
+            } else {
+                replica_count
+            };
+        Preamble::admit(bytes, self_id, bound, links).map(Self::Link)
+    }
+}
+
 /// Write `preamble` on the raw socket of a dialed link.
 ///
 /// # Errors
@@ -158,6 +209,9 @@ pub async fn read_preamble(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replica::directory::DirectoryPeer;
+    use iggy_common::StorageIncarnation;
+    use std::net::SocketAddr;
 
     const SELF_ID: u8 = 2;
     const REPLICAS: u8 = 3;
@@ -213,6 +267,82 @@ mod tests {
     }
 
     #[test]
+    fn given_join_preamble_when_encoding_should_write_version_two_and_zero_placement() {
+        assert_eq!(JOIN_PREAMBLE, [b'I', b'G', b'R', b'L', 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn given_join_preamble_when_reading_should_require_zero_placement() {
+        let directory = PeerDirectory::default();
+        assert_eq!(
+            read(JOIN_PREAMBLE, 0, &directory).unwrap(),
+            InboundPreamble::Join
+        );
+        for offset in 5..PREAMBLE_LEN {
+            let mut bytes = JOIN_PREAMBLE;
+            bytes[offset] = 1;
+            assert!(matches!(
+                read(bytes, 0, &directory),
+                Err(PreambleError::InvalidJoinPreamble)
+            ));
+        }
+    }
+
+    #[test]
+    fn given_static_preamble_when_reading_should_apply_every_version_one_rule() {
+        let empty = PeerDirectory::default();
+        let preamble = Preamble { dialer: 1, link: 3 };
+        let placed = read(preamble.encode(), SELF_ID, &empty);
+        assert_eq!(placed.unwrap(), InboundPreamble::Link(preamble));
+        let mut higher = preamble.encode();
+        higher[5] = SELF_ID;
+        assert!(matches!(
+            read(higher, SELF_ID, &empty),
+            Err(PreambleError::UnknownDialer { .. })
+        ));
+        let mut foreign = preamble.encode();
+        foreign[4] = 3;
+        assert!(matches!(
+            read(foreign, SELF_ID, &empty),
+            Err(PreambleError::BadVersion(3))
+        ));
+        foreign[0] = 0x16;
+        assert!(matches!(
+            read(foreign, SELF_ID, &empty),
+            Err(PreambleError::BadMagic(_))
+        ));
+    }
+
+    #[test]
+    fn given_directory_peer_when_reading_should_admit_it_below_self_only() {
+        const LEARNER_ID: u8 = 6;
+        let directory = PeerDirectory::default();
+        directory.replace([5, 7].map(|slot| DirectoryPeer {
+            slot,
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 1)),
+            storage_incarnation: StorageIncarnation::from(7),
+        }));
+        let lower = Preamble { dialer: 5, link: 1 };
+        let placed = read(lower.encode(), LEARNER_ID, &directory);
+        assert_eq!(placed.unwrap(), InboundPreamble::Link(lower));
+        for dialer in [4, 7] {
+            let mut bytes = lower.encode();
+            bytes[5] = dialer;
+            let placed = read(bytes, LEARNER_ID, &directory);
+            assert!(
+                matches!(placed, Err(PreambleError::UnknownDialer { .. })),
+                "dialer {dialer}"
+            );
+        }
+        let mut out_of_range = lower.encode();
+        out_of_range[6..].copy_from_slice(&LINKS.to_le_bytes());
+        assert!(matches!(
+            read(out_of_range, LEARNER_ID, &directory),
+            Err(PreambleError::LinkOutOfRange { .. })
+        ));
+    }
+
+    #[test]
     fn acceptor_refuses_a_link_out_of_range() {
         let bytes = Preamble {
             dialer: 0,
@@ -223,5 +353,13 @@ mod tests {
             Preamble::admit(bytes, SELF_ID, REPLICAS, LINKS),
             Err(PreambleError::LinkOutOfRange { link: LINKS, .. })
         ));
+    }
+
+    fn read(
+        bytes: [u8; PREAMBLE_LEN],
+        self_id: u8,
+        directory: &PeerDirectory,
+    ) -> Result<InboundPreamble, PreambleError> {
+        InboundPreamble::read(bytes, self_id, REPLICAS, LINKS, directory)
     }
 }

@@ -110,7 +110,8 @@ pub fn bind_reusable_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::{
-        REPLICA_KEEPALIVE_PERIOD, apply_replica_socket_options, bind_reusable_tcp_listener,
+        REPLICA_KEEPALIVE_PERIOD, apply_nodelay_for_connection, apply_replica_socket_options,
+        bind_reusable_tcp_listener,
     };
     use compio::net::{TcpListener, TcpStream};
     use compio::runtime::Runtime;
@@ -166,6 +167,21 @@ mod tests {
                 "bind over a live listener must fail with EADDRINUSE"
             );
         });
+    }
+
+    #[compio::test]
+    async fn given_fresh_connection_when_applying_nodelay_should_disable_nagle() {
+        let listener = TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+            .await
+            .expect("bind");
+        let stream = TcpStream::connect(listener.local_addr().expect("listener addr"))
+            .await
+            .expect("connect");
+        let socket = SockRef::from(&stream);
+        assert!(!socket.tcp_nodelay().expect("TCP_NODELAY"));
+
+        apply_nodelay_for_connection(&stream).expect("apply nodelay");
+        assert!(socket.tcp_nodelay().expect("TCP_NODELAY"));
     }
 
     #[compio::test]

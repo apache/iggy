@@ -19,8 +19,10 @@ mod api;
 mod auth;
 mod components;
 mod format;
+mod forms;
 mod models;
 mod pages;
+mod permissions;
 
 use dioxus::prelude::*;
 
@@ -39,7 +41,8 @@ mod route {
     use dioxus::prelude::*;
 
     use crate::pages::{
-        DashboardLayout, Messages, NotFound, SignIn, StreamPage, Streams, TopicPage,
+        DashboardLayout, Messages, NotFound, Overview, SignIn, StreamPage, Streams, TopicPage,
+        Users,
     };
 
     #[derive(Debug, Clone, PartialEq, Routable)]
@@ -49,7 +52,9 @@ mod route {
         #[route("/auth/sign-in")]
         SignIn {},
         #[layout(DashboardLayout)]
-            #[redirect("/dashboard", || Route::Streams {})]
+            #[redirect("/dashboard", || Route::Overview {})]
+            #[route("/dashboard/overview")]
+            Overview {},
             #[route("/dashboard/streams")]
             Streams {},
             #[route("/dashboard/streams/:stream_id")]
@@ -58,6 +63,8 @@ mod route {
             TopicPage { stream_id: u32, topic_id: u32 },
             #[route("/dashboard/streams/:stream_id/topics/:topic_id/partitions/:partition_id/messages?:offset")]
             Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64> },
+            #[route("/dashboard/settings/users")]
+            Users {},
         #[end_layout]
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },

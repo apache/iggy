@@ -50,6 +50,15 @@ pub enum DeletedResource {
     Topic { stream_id: usize, topic_id: usize },
 }
 
+/// A personal access token a committed delete removed, so the sessions it
+/// opened end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedToken {
+    pub user: WireUserKey,
+    /// The op that created the token.
+    pub token_id: u64,
+}
+
 /// Outcome of applying one committed metadata op.
 ///
 /// `code == 0` is success, `body` the typed reply payload. Nonzero `code` is a
@@ -64,6 +73,9 @@ pub struct ApplyReply {
     /// committed operation on every replay and never part of the client reply
     /// or persisted receipt.
     pub(crate) revoked_user: Option<WireUserKey>,
+    pub(crate) kept_session_client: Option<u128>,
+    /// Local apply effect, like `revoked_user`: the sessions this token opened end.
+    pub(crate) revoked_token: Option<RevokedToken>,
     /// Local apply effect, like `revoked_user`: the grants on this resource must go.
     pub(crate) deleted_resource: Option<DeletedResource>,
     /// Public results for the change log, in canonical order. Like
@@ -79,6 +91,8 @@ impl ApplyReply {
             code: 0,
             body,
             revoked_user: None,
+            kept_session_client: None,
+            revoked_token: None,
             deleted_resource: None,
             changes: Vec::new(),
         }
@@ -92,6 +106,8 @@ impl ApplyReply {
             code: code.into(),
             body: Bytes::new(),
             revoked_user: None,
+            kept_session_client: None,
+            revoked_token: None,
             deleted_resource: None,
             changes: Vec::new(),
         }
@@ -345,6 +361,25 @@ result_enum!(LeaveConsumerGroupResult {
     ConsumerGroupMemberNotFound = 5006,
 });
 
+// Cluster membership. `InvalidCommand` is an action that cannot apply.
+result_enum!(ManageClusterResult {
+    InvalidCommand = 3,
+    RevisionChanged = 15000,
+    RequestMismatch = 15001,
+    OperationActive = 15002,
+    OperationNotFound = 15003,
+    NodeConflict = 15004,
+    HistoryFull = 15005,
+    AdmissionRefused = 15007,
+    InvalidAdmissionExpiry = 15008,
+});
+// `Unauthorized` is a bind proposed by anything but the server.
+result_enum!(BindClusterNodeResult {
+    Unauthorized = 41,
+    OperationNotFound = 15003,
+    AdmissionRefused = 15007,
+});
+
 /// `IggyError::Unauthorized`. Any control-plane op can commit as an in-apply
 /// authorization no-op, so this code is valid for every op regardless of its
 /// own result enum. Pinned, like the two codes below, to the wire discriminant in
@@ -413,6 +448,10 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
         Operation::DeleteConsumerGroup => DeleteConsumerGroupResult::from_u32(code).is_some(),
         Operation::JoinConsumerGroup => JoinConsumerGroupResult::from_u32(code).is_some(),
         Operation::LeaveConsumerGroup => LeaveConsumerGroupResult::from_u32(code).is_some(),
+        Operation::ManageCluster | Operation::ManageClusterResolved => {
+            ManageClusterResult::from_u32(code).is_some()
+        }
+        Operation::BindClusterNode => BindClusterNodeResult::from_u32(code).is_some(),
         _ => true,
     }
 }
@@ -559,6 +598,65 @@ mod tests {
     }
 
     #[test]
+    fn given_an_op_with_a_result_enum_when_the_code_is_undeclared_should_not_be_recognized() {
+        const UNDECLARED_CODE: u32 = u32::MAX;
+        for operation in [
+            Operation::CreateStream,
+            Operation::UpdateStreamResolved,
+            Operation::DeleteStream,
+            Operation::CreateTopic,
+            Operation::CreateTopicWithAssignments,
+            Operation::UpdateTopicResolved,
+            Operation::UpdateResource,
+            Operation::DeleteTopic,
+            Operation::CreatePartitions,
+            Operation::CreatePartitionsWithAssignments,
+            Operation::DeletePartitions,
+            Operation::TruncatePartition,
+            Operation::ShadowTopic,
+            Operation::CreateUser,
+            Operation::UpdateUserResolved,
+            Operation::DeleteUser,
+            Operation::ChangePassword,
+            Operation::UpdatePermissions,
+            Operation::CreatePersonalAccessToken,
+            Operation::DeletePersonalAccessToken,
+            Operation::CreateConsumerGroup,
+            Operation::DeleteConsumerGroup,
+            Operation::JoinConsumerGroup,
+            Operation::LeaveConsumerGroup,
+            Operation::ManageCluster,
+            Operation::ManageClusterResolved,
+            Operation::BindClusterNode,
+        ] {
+            assert!(
+                result_code_recognized(operation, 0),
+                "{operation:?} must accept Ok"
+            );
+            assert!(
+                !result_code_recognized(operation, UNDECLARED_CODE),
+                "{operation:?} must reject a code that its result enum does not declare"
+            );
+        }
+    }
+
+    #[test]
+    fn given_update_resource_when_one_scope_declares_the_code_should_be_recognized() {
+        // Each code is declared by exactly one of the three scopes, so every
+        // scope must be consulted.
+        for code in [
+            u32::from(UpdateStreamResult::InvalidStreamName),
+            u32::from(UpdateTopicResult::TopicNotFound),
+            u32::from(UpdateUserResult::UserNotFound),
+        ] {
+            assert!(
+                result_code_recognized(Operation::UpdateResource, code),
+                "UpdateResource must accept code {code}"
+            );
+        }
+    }
+
+    #[test]
     fn given_an_op_without_a_lifecycle_gate_when_lifecycle_busy_should_not_be_recognized() {
         for operation in [
             Operation::CreateUser,
@@ -631,6 +729,69 @@ mod tests {
             u32::from(ShadowTopicResult::InvalidTopicId),
             IggyError::InvalidTopicId.as_code()
         );
+    }
+
+    #[test]
+    fn given_cluster_results_then_match_iggy_error_codes() {
+        let manage = [
+            ManageClusterResult::InvalidCommand,
+            ManageClusterResult::RevisionChanged,
+            ManageClusterResult::RequestMismatch,
+            ManageClusterResult::OperationActive,
+            ManageClusterResult::OperationNotFound,
+            ManageClusterResult::NodeConflict,
+            ManageClusterResult::HistoryFull,
+            ManageClusterResult::AdmissionRefused,
+            ManageClusterResult::InvalidAdmissionExpiry,
+        ]
+        .map(u32::from);
+        let manage_errors = [
+            IggyError::InvalidCommand,
+            IggyError::ClusterRevisionChanged,
+            IggyError::ClusterRequestMismatch,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterNodeConflict,
+            IggyError::ClusterHistoryFull,
+            IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
+        ];
+        assert_eq!(manage, manage_errors.map(|error| error.as_code()));
+        let bind = [
+            BindClusterNodeResult::Unauthorized,
+            BindClusterNodeResult::OperationNotFound,
+            BindClusterNodeResult::AdmissionRefused,
+        ]
+        .map(u32::from);
+        let bind_errors = [
+            IggyError::Unauthorized,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterAdmissionRefused,
+        ];
+        assert_eq!(bind, bind_errors.map(|error| error.as_code()));
+        for code in manage {
+            assert!(result_code_recognized(Operation::ManageCluster, code));
+            assert!(result_code_recognized(
+                Operation::ManageClusterResolved,
+                code
+            ));
+        }
+        for code in bind {
+            assert!(result_code_recognized(Operation::BindClusterNode, code));
+        }
+        let stream_not_found = IggyError::StreamIdNotFound(Identifier::default()).as_code();
+        for operation in [
+            Operation::ManageCluster,
+            Operation::ManageClusterResolved,
+            Operation::BindClusterNode,
+        ] {
+            assert!(!result_code_recognized(operation, stream_not_found));
+        }
+        let node_conflict = IggyError::ClusterNodeConflict.as_code();
+        assert!(!result_code_recognized(
+            Operation::BindClusterNode,
+            node_conflict
+        ));
     }
 
     // Pins every result-enum discriminant to the `IggyError` variant its doc

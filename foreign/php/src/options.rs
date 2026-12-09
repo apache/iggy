@@ -26,7 +26,7 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    HeaderKind, HeaderValue, IggyError, OptionKey, OptionSpec as RustOptionSpec,
+    HeaderField, HeaderKind, IggyError, OptionKey, OptionSpec as RustOptionSpec,
     OptionsScope as RustOptionsScope, ResourceOptions,
 };
 
@@ -87,7 +87,8 @@ impl StubLiteral for StreamOptionKey {
 ///
 /// Only `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize` are
 /// resettable in this release. The server refuses every other case with its own category. The
-/// durations of a geo topic, from `FreshUploadInterval` on, have no default to return to.
+/// durations of a geo topic, from `FreshUploadInterval` on, and the read cache settings,
+/// `ReadCacheSize` and `ReadAhead`, have no default to return to.
 #[php_enum]
 #[php(name = "Iggy\\TopicOptionKey")]
 #[derive(Clone, Copy)]
@@ -140,6 +141,10 @@ pub enum TopicOptionKey {
     PositionsResumeTimeout,
     #[php(value = "long_term_rewrite_max_interval")]
     LongTermRewriteMaxInterval,
+    #[php(value = "read_cache_size")]
+    ReadCacheSize,
+    #[php(value = "read_ahead")]
+    ReadAhead,
 }
 
 impl From<TopicOptionKey> for OptionKey {
@@ -169,6 +174,8 @@ impl From<TopicOptionKey> for OptionKey {
             TopicOptionKey::TombstoneGrace => Self::TombstoneGrace,
             TopicOptionKey::PositionsResumeTimeout => Self::PositionsResumeTimeout,
             TopicOptionKey::LongTermRewriteMaxInterval => Self::LongTermRewriteMaxInterval,
+            TopicOptionKey::ReadCacheSize => Self::ReadCacheSize,
+            TopicOptionKey::ReadAhead => Self::ReadAhead,
         }
     }
 }
@@ -201,6 +208,8 @@ impl StubLiteral for TopicOptionKey {
             Self::TombstoneGrace => "TombstoneGrace",
             Self::PositionsResumeTimeout => "PositionsResumeTimeout",
             Self::LongTermRewriteMaxInterval => "LongTermRewriteMaxInterval",
+            Self::ReadCacheSize => "ReadCacheSize",
+            Self::ReadAhead => "ReadAhead",
         };
         format!("\\Iggy\\TopicOptionKey::{case}")
     }
@@ -339,7 +348,20 @@ pub(crate) fn options_array(
     {
         let name = key.as_str().map_err(to_php_exception)?;
         array
-            .insert(name, option_scalar(&option.value)?)
+            .insert(name, scalar(&option.value)?)
+            .map_err(to_php_exception)?;
+    }
+    Ok(array)
+}
+
+/// The kind of each option as a PHP array of option name to the text of `OptionSpec::$kind`, which
+/// the scalars of [`options_array`] do not tell.
+pub(crate) fn option_kinds(options: &ResourceOptions) -> PhpResult<ZBox<ZendHashTable>> {
+    let mut array = ZendHashTable::new();
+    for (key, option) in options {
+        let name = key.as_str().map_err(to_php_exception)?;
+        array
+            .insert(name, option.value.kind().to_string())
             .map_err(to_php_exception)?;
     }
     Ok(array)
@@ -354,7 +376,8 @@ pub(crate) fn unsigned_scalar(number: u64) -> PhpResult<Zval> {
     .map_err(to_php_exception)
 }
 
-fn option_scalar(value: &HeaderValue) -> PhpResult<Zval> {
+/// An option value, or the key or the value of a user header, as a PHP scalar.
+pub(crate) fn scalar<T>(value: &HeaderField<T>) -> PhpResult<Zval> {
     let zval = match value.kind() {
         HeaderKind::Raw => Binary::new(value.as_bytes().to_vec()).into_zval(false),
         HeaderKind::String => value.as_str().map_err(to_php_exception)?.into_zval(false),

@@ -47,7 +47,8 @@ impl ReplicaSet {
     }
 
     /// # Errors
-    /// If `nodes` is empty, longer than [`REPLICAS_MAX`], or repeats a node.
+    /// If `nodes` is empty, longer than [`REPLICAS_MAX`], repeats a node, or
+    /// names a node id of [`REPLICAS_MAX`] or more.
     pub fn new(nodes: &[u8]) -> Result<Self, ReplicaSetError> {
         if nodes.is_empty() {
             return Err(ReplicaSetError::Empty);
@@ -56,6 +57,10 @@ impl ReplicaSet {
             return Err(ReplicaSetError::TooMany { len: nodes.len() });
         }
         for (index, node) in nodes.iter().enumerate() {
+            // Node masks hold one bit per node id in a u32.
+            if usize::from(*node) >= REPLICAS_MAX {
+                return Err(ReplicaSetError::NodeOutOfRange { node: *node });
+            }
             if nodes[..index].contains(node) {
                 return Err(ReplicaSetError::Duplicate { node: *node });
             }
@@ -104,6 +109,7 @@ pub enum ReplicaSetError {
     Empty,
     TooMany { len: usize },
     Duplicate { node: u8 },
+    NodeOutOfRange { node: u8 },
 }
 
 impl fmt::Display for ReplicaSetError {
@@ -117,6 +123,10 @@ impl fmt::Display for ReplicaSetError {
             Self::Duplicate { node } => {
                 write!(formatter, "replica set lists node {node} twice")
             }
+            Self::NodeOutOfRange { node } => write!(
+                formatter,
+                "replica set lists node {node}, at or above the {REPLICAS_MAX} node id limit"
+            ),
         }
     }
 }
@@ -164,5 +174,23 @@ mod tests {
                 len: REPLICAS_MAX + 1
             })
         );
+    }
+
+    #[test]
+    fn given_node_id_of_32_or_more_when_building_should_refuse() {
+        let highest = u8::try_from(REPLICAS_MAX - 1).expect("fits");
+        assert!(ReplicaSet::new(&[0, highest]).is_ok());
+        for node in [highest + 1, u8::MAX] {
+            assert_eq!(
+                ReplicaSet::new(&[0, node]),
+                Err(ReplicaSetError::NodeOutOfRange { node })
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_refused_set_when_reported_should_name_the_offending_node() {
+        let error = ReplicaSet::new(&[1, 2, 1]).expect_err("node 1 repeats");
+        assert!(error.to_string().contains("node 1"), "{error}");
     }
 }

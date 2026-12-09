@@ -41,6 +41,9 @@ final class SensitiveParameterTest extends TestCase
             'raw stream update' => ['updateStream', 'raw'],
             'raw topic options' => ['createTopic', 'raw'],
             'raw topic update' => ['updateTopic', 'raw'],
+            'password of a new user' => ['createUser', 'password'],
+            'raw user options' => ['createUser', 'raw'],
+            'raw user update' => ['updateUser', 'raw'],
         ];
     }
 
@@ -50,8 +53,10 @@ final class SensitiveParameterTest extends TestCase
         return [
             'createStream' => ['createStream', 2, static fn (IggyClient $client, array $raw) => $client->createStream('never-sent', null, $raw, 'unexpected')],
             'updateStream' => ['updateStream', 3, static fn (IggyClient $client, array $raw) => $client->updateStream('never-sent', null, [], $raw, null, 'unexpected')],
-            'createTopic' => ['createTopic', 14, static fn (IggyClient $client, array $raw) => $client->createTopic('never-sent', 'never-sent', 1, null, null, null, null, null, null, null, null, null, null, null, $raw, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
-            'updateTopic' => ['updateTopic', 6, static fn (IggyClient $client, array $raw) => $client->updateTopic('never-sent', 'never-sent', null, null, null, [], $raw, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
+            'createTopic' => ['createTopic', 14, static fn (IggyClient $client, array $raw) => $client->createTopic('never-sent', 'never-sent', 1, null, null, null, null, null, null, null, null, null, null, null, $raw, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
+            'updateTopic' => ['updateTopic', 6, static fn (IggyClient $client, array $raw) => $client->updateTopic('never-sent', 'never-sent', null, null, null, [], $raw, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
+            'createUser' => ['createUser', 4, static fn (IggyClient $client, array $raw) => $client->createUser('never-sent', 'never-sent', null, null, $raw, 'unexpected')],
+            'updateUser' => ['updateUser', 3, static fn (IggyClient $client, array $raw) => $client->updateUser('never-sent', null, null, $raw, null, 'unexpected')],
         ];
     }
 
@@ -137,6 +142,18 @@ final class SensitiveParameterTest extends TestCase
 
         assert_instance_of(ArgumentCountError::class, $error);
         self::assertHidden($error, 'loginUser', 1, $password);
+    }
+
+    #[TestDox('The password of a new user never reaches the trace when createUser rejects another argument')]
+    public function testGivenPasswordWhenCreateUserRejectsPermissionsShouldHidePasswordInTrace(): void
+    {
+        $password = bin2hex(random_bytes(16));
+        $client = new IggyClient(server_address());
+
+        $error = assert_throws(static fn () => $client->createUser('never-sent', $password, null, 'not-an-array'));
+
+        assert_instance_of(TypeError::class, $error);
+        self::assertHidden($error, 'createUser', 1, $password);
     }
 
     #[TestDox('Connection string credentials never reach the trace when fromConnectionString rejects the call')]

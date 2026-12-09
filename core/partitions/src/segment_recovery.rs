@@ -28,17 +28,19 @@
 //! recovery panic). This module is that writer's matching loader, kept in the
 //! same crate and reading the same 24-byte format it emits.
 
+use crate::chain_rebuild::{ChainLost, ChainLostReason};
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::{
-    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, read_chain, truncate_chain,
+    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, chain_path, read_chain,
+    truncate_chain,
 };
 use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
-use compio::buf::{IntoInner, IoBuf};
+
 use compio::fs;
-use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
 use server_common::fatal::NoteDescriptorExhaustion;
@@ -46,10 +48,16 @@ use server_common::fs_utils::truncate_file;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
 use server_common::sharding::IggyNamespace;
 use server_common::{DISK_USAGE, SegmentStorage, yield_to_reactor};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, info, warn};
+
+mod file_scanner;
+mod index_anchor;
+
+use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
+use index_anchor::{find_provable_index_anchor, index_is_consistent};
 
 const LOG_EXTENSION: &str = "log";
 const INDEX_EXTENSION: &str = "index";
@@ -313,6 +321,24 @@ pub enum PartitionRecoveryRefusal {
     /// The chain starts above the trim point: a front this replica's own
     /// retention never removed is gone.
     FrontAboveTrimPoint { first_start: u64, trim_point: u64 },
+    /// The chain file of a tiered partition is gone, and the offsets from
+    /// `from` to `to` below the local front are accounted for neither on
+    /// disk nor in the store.
+    ChainLost {
+        from: u64,
+        to: u64,
+        reason: ChainLostReason,
+    },
+}
+
+impl From<ChainLost> for PartitionRecoveryRefusal {
+    fn from(lost: ChainLost) -> Self {
+        Self::ChainLost {
+            from: lost.from,
+            to: lost.to,
+            reason: lost.reason,
+        }
+    }
 }
 
 impl std::fmt::Display for PartitionRecoveryRefusal {
@@ -496,6 +522,20 @@ impl std::fmt::Display for PartitionRecoveryRefusal {
                 "the chain starts at {first_start}, above trim point {trim_point}, so \
                  a front this replica never removed is gone"
             ),
+            Self::ChainLost {
+                from,
+                reason: reason @ ChainLostReason::NoLocalLog,
+                ..
+            } => write!(
+                f,
+                "the segment chain is gone and {reason}, so the offsets from {from} on are not \
+                 accounted for"
+            ),
+            Self::ChainLost { from, to, reason } => write!(
+                f,
+                "the segment chain is gone and the offsets {from} to {to} below the local log \
+                 are not accounted for: {reason}"
+            ),
         }
     }
 }
@@ -647,6 +687,10 @@ pub struct RecoveredLog {
     pub segments: Vec<RecoveredSegment>,
     /// The partition's `remote.chain`, `None` when it keeps none.
     pub chain: Option<Chain>,
+    /// The start offsets of the `.index` and `.anchor` files below the first
+    /// `.log` that [`load_tiered_segments`] kept without a `.log`, because no
+    /// chain names their segments. Empty from every other loader.
+    pub stems_without_log: Vec<u64>,
 }
 
 /// Loads every persisted segment for a partition, sorted by start offset.
@@ -734,9 +778,85 @@ pub async fn load_persisted_segments_with_checkpoint(
         durable_segments,
         stats,
         checkpoint,
-        false,
+        SegmentFiles::Logs,
     )
     .await
+}
+
+/// [`load_persisted_segments_with_checkpoint`] for a partition of a tiered
+/// topic.
+///
+/// Without a chain, the `.index` and `.anchor` files below the first `.log`
+/// stay on disk, and their start offsets come back in
+/// [`RecoveredLog::stems_without_log`]: an eviction keeps exactly those
+/// files, so they are the only local trace of a front that left the disk.
+/// With no `.log` at all, every one of them stays.
+///
+/// # Errors
+///
+/// As [`load_persisted_segments_with_checkpoint`].
+pub async fn load_tiered_segments(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    segment_size: IggyByteSize,
+    durable_segments: bool,
+    stats: &PartitionStats,
+    checkpoint: Option<journal::partition_journal::SegmentPosition>,
+) -> Result<RecoveredLog, PartitionRecoveryError> {
+    load_segments(
+        config,
+        namespace,
+        segment_size,
+        durable_segments,
+        stats,
+        checkpoint,
+        SegmentFiles::TieredLogs,
+    )
+    .await
+}
+
+/// Whether the directory of the partition `namespace` holds neither a
+/// `remote.chain` nor any segment `.log`. A missing directory holds neither.
+///
+/// Opening the prepare WAL recreates the `.log` of the segment its frontier
+/// ends in, so only a check made before it tells a partition that kept a log
+/// from one that lost every one.
+///
+/// # Errors
+///
+/// A stat or a listing that failed for another reason than a missing file.
+pub async fn holds_neither_chain_nor_log(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+) -> Result<bool, PartitionRecoveryError> {
+    let partition_path = config.get_partition_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    match fs::metadata(chain_path(&partition_path)).await {
+        Ok(_) => return Ok(false),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            error!(partition_path, error = %source, "failed to stat the segment chain during recovery");
+            return Err(IggyError::CannotReadFileMetadata.into());
+        }
+    }
+    let entries = match segment_dir_entries(&partition_path).await {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(source) => {
+            error!(partition_path, error = %source, "failed to list the partition directory during recovery");
+            return Err(IggyError::CannotReadPartitions.into());
+        }
+    };
+    Ok(!entries.iter().any(|path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some(LOG_EXTENSION)
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.parse::<u64>().is_ok())
+    }))
 }
 
 /// [`load_persisted_segments_with_checkpoint`] for a partition that places
@@ -765,9 +885,22 @@ pub async fn load_placed_segments(
         false,
         stats,
         checkpoint,
-        true,
+        SegmentFiles::PlacedBatches,
     )
     .await
+}
+
+/// What the segment files of a partition hold, which decides how boot reads
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentFiles {
+    /// Messages.
+    Logs,
+    /// Messages of a partition whose evicted segments leave their `.index`
+    /// and `.anchor` behind.
+    TieredLogs,
+    /// Placed batches.
+    PlacedBatches,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -778,8 +911,9 @@ async fn load_segments(
     durable_segments: bool,
     stats: &PartitionStats,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
-    placed: bool,
+    files: SegmentFiles,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
+    let placed = files == SegmentFiles::PlacedBatches;
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -794,13 +928,16 @@ async fn load_segments(
     // every segment whose `.log` left the disk.
     let mut chain = read_partition_chain(identity).await?;
     let remote = chain.as_ref().map_or_default(remote_segments);
+    let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
     // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
     // orphan `.index` files, never a `.log`, so the log stems it already
     // collects ARE the post-sweep start-offset set. Note the error policy is
     // the collect side's (NotFound => empty, anything else => refuse boot); the
     // sweep's silent return would swallow an EACCES that must not be ignored.
-    let mut start_offsets =
-        sweep_scratch_files_and_collect_offsets(&partition_path, &remote).await?;
+    let SweptDirectory {
+        mut start_offsets,
+        stems_without_log,
+    } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems).await?;
     start_offsets.sort_unstable();
     let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
     if let Some(checkpoint) = checkpoint {
@@ -1101,6 +1238,7 @@ async fn load_segments(
     Ok(RecoveredLog {
         segments: recovered,
         chain,
+        stems_without_log,
     })
 }
 
@@ -1532,10 +1670,15 @@ async fn ensure_contiguous_chain(
 /// Sweeps boot-time scratch (`.staging` spill, orphan `.index`) and returns the
 /// start offset parsed out of every remaining zero-padded `.log` file name. A
 /// missing directory means a never-persisted partition.
+///
+/// With `keep_front_stems`, an orphan below the first `.log`, or any orphan
+/// when there is no `.log`, stays, and its start offset comes back beside
+/// them: without a chain it is the only trace of an evicted segment.
 async fn sweep_scratch_files_and_collect_offsets(
     partition_path: &str,
     remote: &BTreeMap<u64, SegmentRecord>,
-) -> Result<Vec<u64>, PartitionRecoveryError> {
+    keep_front_stems: bool,
+) -> Result<SweptDirectory, PartitionRecoveryError> {
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
     let entries = match segment_dir_entries(partition_path)
@@ -1543,7 +1686,9 @@ async fn sweep_scratch_files_and_collect_offsets(
         .note_descriptor_exhaustion(|| format!("listing directory {partition_path}"))
     {
         Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SweptDirectory::default());
+        }
         Err(source) => {
             error!(
                 partition_path,
@@ -1582,17 +1727,24 @@ async fn sweep_scratch_files_and_collect_offsets(
             _ => {}
         }
     }
+    let first_log = start_offsets.iter().min().copied();
+    let mut stems_without_log = BTreeSet::new();
     // A remote segment keeps its `.index` and `.anchor` without a `.log`.
     swept.extend(orphan_candidates.into_iter().filter(|path| {
-        !path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| {
-                log_stems.contains(stem)
-                    || stem
-                        .parse::<u64>()
-                        .is_ok_and(|start_offset| remote.contains_key(&start_offset))
-            })
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return true;
+        };
+        if log_stems.contains(stem) {
+            return false;
+        }
+        let Ok(start_offset) = stem.parse::<u64>() else {
+            return true;
+        };
+        if keep_front_stems && first_log.is_none_or(|first_log| start_offset < first_log) {
+            stems_without_log.insert(start_offset);
+            return false;
+        }
+        !remote.contains_key(&start_offset)
     }));
     for path in swept {
         if let Err(error) = fs::remove_file(&path).await {
@@ -1604,7 +1756,19 @@ async fn sweep_scratch_files_and_collect_offsets(
             );
         }
     }
-    Ok(start_offsets)
+    Ok(SweptDirectory {
+        start_offsets,
+        stems_without_log: stems_without_log.into_iter().collect(),
+    })
+}
+
+/// What the boot sweep leaves of a partition directory.
+#[derive(Default)]
+struct SweptDirectory {
+    /// The start offset of every `.log`.
+    start_offsets: Vec<u64>,
+    /// The start offsets of the orphans it kept, ascending.
+    stems_without_log: Vec<u64>,
 }
 
 /// Byte length of a segment file, a missing file reading as empty.
@@ -2700,430 +2864,6 @@ async fn walk_chain_from_anchor(
     })
 }
 
-/// How far the index has outrun the log, in the terms the refusal reports.
-struct IndexAnchorSearch {
-    /// Entries at or below the highest one the log still proves, that entry
-    /// included; 0 when nothing in the searched window proved.
-    provable_entries: u64,
-    /// Position of that entry, or 0 when nothing proved.
-    provable_position: u64,
-    /// Entries actually probed, capped by
-    /// [`MAX_INDEX_ANCHOR_PROBE_ENTRIES`].
-    searched_entries: u64,
-}
-
-/// Independent sparse-index validation verdicts.
-///
-/// A structural contradiction means the index cannot be writer-produced and
-/// carries no fsync evidence, so recovery drops it immediately. A mapping
-/// mismatch can instead be the ordinary index-ahead-of-log crash shape, so an
-/// fsynced topic must still run the step-back and durable-position gates before
-/// rebuilding it.
-struct IndexValidation {
-    structurally_consistent: bool,
-    mappings_match: bool,
-}
-
-/// Buffered log-header reader used while validating sparse index mappings.
-/// Index positions ascend, so each window moves forward and every log byte is
-/// read at most once even for an index with one entry per batch.
-struct IndexLogScanner<'scan> {
-    identity: PartitionIdentity<'scan>,
-    file: &'scan fs::File,
-    path: &'scan str,
-    file_len: u64,
-    window: &'scan mut Vec<u8>,
-    window_start: u64,
-}
-
-impl<'scan> IndexLogScanner<'scan> {
-    fn new(
-        identity: PartitionIdentity<'scan>,
-        file: &'scan fs::File,
-        path: &'scan str,
-        file_len: u64,
-        window: &'scan mut Vec<u8>,
-    ) -> Self {
-        window.clear();
-        Self {
-            identity,
-            file,
-            path,
-            file_len,
-            window,
-            window_start: 0,
-        }
-    }
-
-    async fn entry_matches(
-        &mut self,
-        offset: u64,
-        timestamp: u64,
-        position: u64,
-    ) -> Result<bool, PartitionRecoveryError> {
-        let Some(header_end) = position.checked_add(COMMAND_HEADER_SIZE as u64) else {
-            return Ok(false);
-        };
-        if header_end > self.file_len {
-            return Ok(false);
-        }
-        let window_end = self.window_start + self.window.len() as u64;
-        if position < self.window_start || header_end > window_end {
-            let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
-                .unwrap_or(SCAN_WINDOW_CAPACITY);
-            self.window.resize(fill, 0);
-            read_scan_window(self.file, self.window, position)
-                .await
-                .map_err(|source| {
-                    error!(
-                        stream_id = self.identity.stream_id,
-                        topic_id = self.identity.topic_id,
-                        partition_id = self.identity.partition_id,
-                        path = %self.path,
-                        position,
-                        error = %source,
-                        "failed to read a segment log header for sparse index validation"
-                    );
-                    PartitionRecoveryError::from(IggyError::CannotReadFile)
-                })?;
-            self.window_start = position;
-        }
-        let at = usize::try_from(position - self.window_start).unwrap_or(0);
-        Ok(
-            BatchHeader::decode(&self.window[at..at + COMMAND_HEADER_SIZE]).is_ok_and(|header| {
-                header.partition_id == self.identity.partition_id as u64
-                    && header.base_offset == offset
-                    && header.base_timestamp == timestamp
-                    && header.message_count > 0
-                    && header.total_size() as u64 <= MAX_RECOVERABLE_BATCH_BYTES
-                    && position.saturating_add(header.total_size() as u64) <= self.file_len
-            }),
-        )
-    }
-}
-
-/// Highest index entry below the last one that the log can still prove,
-/// reported as the number of entries at or below it plus that entry's
-/// position, alongside how deep the search went.
-///
-/// Reached only under `durable_segments`, and only to measure how far the index
-/// has outrun the log: the index is dropped whole either way, so nothing is
-/// anchored on the entry this returns. What the DEPTH decides is whether the
-/// gap is the one chunk a crash can strand or previously durable data the log lost
-/// (see [`MAX_FSYNCED_INDEX_STEP_BACK_ENTRIES`]).
-///
-/// An entry proves when the log holds, at its position, the whole non-empty
-/// batch it describes: decoding, fitting inside the log, carrying this
-/// partition's stamp and the entry's own base offset, and passing its batch
-/// checksum.
-/// Entries are read one at a time from the back rather than
-/// slurped: an index can run to megabytes, and the search stops at the first
-/// entry that proves. The dominant shape costs no LOG read at all -- an
-/// entry pointing past the log end is rejected on arithmetic alone -- so a
-/// torn tail pays one header read for the entry it lands on; the index side
-/// still costs a 24-byte pread per entry stepped over, which is what
-/// [`MAX_INDEX_ANCHOR_PROBE_ENTRIES`] caps.
-///
-/// The log reads are budgeted like the damage probe's: the log span between
-/// one probed entry and the one probed before it is the residue that entry
-/// classifies. An honest index holds one entry per flushed chunk, so a whole
-/// batch fits inside every such span and its verify always fits the residue
-/// multiple; entries packed closer together than the batches they claim
-/// exhaust it and refuse, rather than paying a verify per entry over an index
-/// that never proves. That budget bounds hashed BYTES, so the step count is
-/// capped separately.
-/// Yields once per window of disk reads, like the walks, and additionally
-/// every [`INDEX_SCAN_YIELD_STRIDE`] entries: an entry that overshoots the
-/// log reads nothing from it, so there is no refill to key the yield on, and
-/// an index that outran a truncated log is full of exactly those.
-#[allow(clippy::too_many_lines)]
-async fn find_provable_index_anchor(
-    identity: PartitionIdentity<'_>,
-    index_path: &str,
-    messages_path: &str,
-    scanner: &mut FileScanner<'_>,
-    start_offset: u64,
-    entry_count: u64,
-    messages_size: u64,
-) -> Result<IndexAnchorSearch, PartitionRecoveryError> {
-    // The last entry is the one that just failed to prove out.
-    let Some(mut entry_index) = entry_count.checked_sub(2) else {
-        return Ok(IndexAnchorSearch {
-            provable_entries: 0,
-            provable_position: 0,
-            searched_entries: 0,
-        });
-    };
-    let file = fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index for anchor search during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let mut raw = [0u8; IGGY_INDEX_SIZE];
-    // Lowest log byte a probed entry has already paid for; the next probed
-    // entry is budgeted by the span from its own position up to here.
-    let mut budgeted_down_to = messages_size;
-    let mut searched_entries = 0u64;
-    loop {
-        let (read, bytes) = file
-            .read_exact_at(raw, entry_index * IGGY_INDEX_SIZE as u64)
-            .await
-            .into();
-        raw = bytes;
-        read.map_err(|source| {
-            error!(
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to read a sparse index entry for anchor search during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-        let entry = IggyIndex::new(
-            read_u64_le(&raw, 0),
-            read_u64_le(&raw, 8),
-            read_u64_le(&raw, 16),
-        );
-        searched_entries += 1;
-        if entry.position < messages_size {
-            scanner
-                .budget
-                .grow_for_residue(budgeted_down_to.saturating_sub(entry.position));
-            budgeted_down_to = entry.position;
-            if let Some(header) =
-                header_at(identity, scanner, messages_path, entry.position).await?
-                && header.partition_id == identity.partition_id as u64
-                && header.base_offset == entry.offset
-                && header.message_count > 0
-                && entry.position.saturating_add(header.total_size() as u64) <= messages_size
-            {
-                if !scanner.budget.charge_verify(header.total_size() as u64) {
-                    return Err(unverified_residue(
-                        identity,
-                        scanner,
-                        start_offset,
-                        entry.position,
-                        messages_size,
-                    ));
-                }
-                if batch_verifies(
-                    identity,
-                    scanner,
-                    messages_path,
-                    entry.position,
-                    header.total_size(),
-                )
-                .await?
-                {
-                    return Ok(IndexAnchorSearch {
-                        provable_entries: entry_index + 1,
-                        provable_position: entry.position,
-                        searched_entries,
-                    });
-                }
-            }
-        }
-        if scanner.take_refilled() || entry_index.is_multiple_of(INDEX_SCAN_YIELD_STRIDE) {
-            yield_to_reactor().await;
-        }
-        if searched_entries == MAX_INDEX_ANCHOR_PROBE_ENTRIES {
-            break;
-        }
-        let Some(next) = entry_index.checked_sub(1) else {
-            break;
-        };
-        entry_index = next;
-    }
-    Ok(IndexAnchorSearch {
-        provable_entries: 0,
-        provable_position: 0,
-        searched_entries,
-    })
-}
-
-/// Checks every whole index entry: the first must name the segment's own
-/// start -- its start offset, at byte 0 -- and offsets and positions must
-/// strictly ascend (the writer appends one entry per flushed chunk over a
-/// growing log, and every chunk covers at least one message and one byte).
-/// Every entry must also point at a whole non-empty batch in this partition
-/// whose offset and timestamp exactly match the entry. Monotonic columns alone
-/// are insufficient: an ascending corrupt position can land on a different
-/// valid batch, and an offset poll would then silently skip the requested
-/// range instead of failing to decode.
-/// Every producer of an index mints its first entry there: the writer at
-/// `file_position == 0` on a fresh segment, [`recover_by_walking_log`]'s
-/// rebuild, and the state-transfer install's own walk. A first entry
-/// elsewhere means the file was written mis-strided or over foreign bytes
-/// and describes no log at all -- and the accepted path reads that entry's
-/// timestamp as the SEGMENT's start timestamp, so a head that belongs to
-/// another segment is not merely unused. Logged here, where the entry is
-/// known, and the caller rebuilds the index from the log.
-///
-/// Timestamp MONOTONICITY is deliberately not required: a primary clock rewind
-/// across a restart can legitimately regress persisted `base_timestamp` today,
-/// and the lower-bound searches degrade gracefully on a non-monotone run. Each
-/// individual entry must still equal the batch timestamp it indexes, or a
-/// timestamp lookup can seek to an unrelated valid batch and skip data.
-///
-/// Runs on EVERY clean boot over the whole index, and a window holds tens of
-/// thousands of entries, so the per-read yield the walks rely on is far too
-/// coarse here: yields every [`INDEX_SCAN_YIELD_STRIDE`] entries instead.
-#[allow(clippy::too_many_lines)]
-async fn index_is_consistent(
-    identity: PartitionIdentity<'_>,
-    index_path: &str,
-    messages_path: &str,
-    start_offset: u64,
-    entry_count: u64,
-    messages_size: u64,
-    scratch: &mut ScanScratch,
-) -> Result<IndexValidation, PartitionRecoveryError> {
-    let index_file = fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index for validation during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let messages_file = fs::File::open(messages_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
-        .map_err(|source| {
-            error!(
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %messages_path,
-                error = %source,
-                "failed to open segment log for sparse index validation"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let ScanScratch {
-        window: index_window,
-        spill: log_window,
-        ..
-    } = scratch;
-    let mut log_scanner = IndexLogScanner::new(
-        identity,
-        &messages_file,
-        messages_path,
-        messages_size,
-        log_window,
-    );
-    let per_chunk_entries = SCAN_WINDOW_CAPACITY / IGGY_INDEX_SIZE;
-    let mut previous: Option<(u64, u64)> = None;
-    let mut mappings_match = true;
-    let mut entry_index = 0u64;
-    let mut byte_position = 0u64;
-    while entry_index < entry_count {
-        let chunk_entries = (entry_count - entry_index).min(per_chunk_entries as u64);
-        // Bounded by the window capacity, so the try_from cannot fail.
-        let chunk_bytes =
-            usize::try_from(chunk_entries).unwrap_or(per_chunk_entries) * IGGY_INDEX_SIZE;
-        index_window.resize(chunk_bytes, 0);
-        read_scan_window(&index_file, index_window, byte_position)
-            .await
-            .map_err(|source| {
-                error!(
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    path = %index_path,
-                    error = %source,
-                    "failed to read sparse index entries for validation during recovery"
-                );
-                PartitionRecoveryError::from(IggyError::CannotReadFile)
-            })?;
-        for entry in index_window.as_chunks::<IGGY_INDEX_SIZE>().0 {
-            let entry_offset = read_u64_le(entry, 0);
-            let entry_timestamp = read_u64_le(entry, 8);
-            let entry_position = read_u64_le(entry, 16);
-            if let Some((previous_offset, previous_position)) = previous
-                && (entry_offset <= previous_offset || entry_position <= previous_position)
-            {
-                warn!(
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    start_offset,
-                    entry_index,
-                    "sparse index entry regresses in offset or position; \
-                     discarding the index and rebuilding it from the log"
-                );
-                return Ok(IndexValidation {
-                    structurally_consistent: false,
-                    mappings_match: false,
-                });
-            }
-            if previous.is_none() && (entry_offset != start_offset || entry_position != 0) {
-                warn!(
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    start_offset,
-                    first_entry_offset = entry_offset,
-                    first_entry_position = entry_position,
-                    "sparse index does not start at the segment's own first batch; \
-                     discarding the index and rebuilding it from the log"
-                );
-                return Ok(IndexValidation {
-                    structurally_consistent: false,
-                    mappings_match: false,
-                });
-            }
-
-            if mappings_match
-                && !log_scanner
-                    .entry_matches(entry_offset, entry_timestamp, entry_position)
-                    .await?
-            {
-                warn!(
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    start_offset,
-                    entry_index,
-                    entry_offset,
-                    entry_timestamp,
-                    entry_position,
-                    "sparse index entry does not describe the log batch at its position; \
-                         discarding the index and rebuilding it from the log"
-                );
-                mappings_match = false;
-            }
-            previous = Some((entry_offset, entry_position));
-            entry_index += 1;
-            if entry_index.is_multiple_of(INDEX_SCAN_YIELD_STRIDE) {
-                yield_to_reactor().await;
-            }
-        }
-        byte_position += chunk_bytes as u64;
-    }
-    Ok(IndexValidation {
-        structurally_consistent: true,
-        mappings_match,
-    })
-}
-
 /// Opens a segment's messages file for the recovery walk. Fail-stop on any
 /// failure, mirroring `file_len`: recovery truncates to the bounds the walk
 /// produces, so folding an open failure into "walked nothing" would discard
@@ -3282,277 +3022,6 @@ fn unverified_residue(
         verified_bytes: scanner.budget.verify_spent_bytes,
         verify_budget_bytes: scanner.budget.verify_limit_bytes,
     })
-}
-
-/// Verdict of the damage probe over the residue past the walked prefix.
-/// `NoSurvivor` is the only verdict that permits truncation; running out of
-/// budget is deliberately NOT folded into it, so a residue that is expensive
-/// to scan refuses (keeping the bytes) instead of earning the destructive
-/// outcome.
-enum ProbeOutcome {
-    /// A complete, checksum-verifying batch starts at this position.
-    Survivor { position: u64 },
-    /// The whole residue was scanned and nothing in it verifies.
-    NoSurvivor,
-    /// The scan budget ran out before the residue was classified.
-    BudgetExhausted,
-}
-
-/// Buffered reads over one segment file for the recovery walks, the index
-/// anchor search, and the damage probe. Parsing and checksumming happen
-/// against an in-memory
-/// window so neither pays a syscall per batch -- the probe advances its
-/// candidate one byte at a time, and per-candidate preads would turn one
-/// damaged multi-GiB segment into a boot-length stall.
-///
-/// Window refills use async reads so online partition recovery can share a
-/// shard with request handling, including when the runtime has no blocking pool.
-struct FileScanner<'scan> {
-    file: &'scan fs::File,
-    file_len: u64,
-    window: &'scan mut Vec<u8>,
-    window_start: u64,
-    spill: &'scan mut Vec<u8>,
-    budget: &'scan mut ProbeBudget,
-    refilled: bool,
-}
-
-impl<'scan> FileScanner<'scan> {
-    fn new(file: &'scan fs::File, file_len: u64, scratch: &'scan mut ScanScratch) -> Self {
-        let ScanScratch {
-            window,
-            spill,
-            probe_budget,
-        } = scratch;
-        window.clear();
-        Self {
-            file,
-            file_len,
-            window,
-            window_start: 0,
-            spill,
-            budget: probe_budget,
-            refilled: false,
-        }
-    }
-
-    /// True when the scanner hit disk since the last call. The async scan
-    /// loops yield once per window of CPU work, including when reads complete
-    /// immediately, so recovery cannot monopolize the shard.
-    fn take_refilled(&mut self) -> bool {
-        std::mem::take(&mut self.refilled)
-    }
-
-    /// Bytes `[position, position + len)`, or `None` when they run past the
-    /// end of the file.
-    async fn slice_at(&mut self, position: u64, len: usize) -> io::Result<Option<&[u8]>> {
-        let Some(end) = position.checked_add(len as u64) else {
-            return Ok(None);
-        };
-        if end > self.file_len {
-            return Ok(None);
-        }
-        if len > SCAN_WINDOW_CAPACITY {
-            // A batch larger than the window: one direct read, no windowing.
-            // Callers only pass lengths from headers that already passed the
-            // plausibility cap, which is what bounds this resize.
-            self.spill.resize(len, 0);
-            read_scan_window(self.file, self.spill, position).await?;
-            self.refilled = true;
-            return Ok(Some(&self.spill[..]));
-        }
-        let window_end = self.window_start + self.window.len() as u64;
-        if position < self.window_start || end > window_end {
-            // A forward move anchors the window at `position`, so the walks
-            // and the probe stream ahead through it. A backward move (the
-            // index anchor search stepping down its entries) anchors the
-            // window to END at `end` instead, so the entries below it land in
-            // the same window and the refills stay linear in the file rather
-            // than costing one window per entry.
-            let window_start = if position < self.window_start {
-                end.saturating_sub(SCAN_WINDOW_CAPACITY as u64)
-            } else {
-                position
-            };
-            let fill =
-                usize::try_from((self.file_len - window_start).min(SCAN_WINDOW_CAPACITY as u64))
-                    .unwrap_or(SCAN_WINDOW_CAPACITY);
-            self.window.resize(fill, 0);
-            read_scan_window(self.file, self.window, window_start).await?;
-            self.window_start = window_start;
-            self.refilled = true;
-        }
-        // In-window by the branch above, and the window is capacity-bounded,
-        // so the try_from cannot fail.
-        let start = usize::try_from(position - self.window_start).unwrap_or(0);
-        Ok(Some(&self.window[start..start + len]))
-    }
-
-    /// The batch command header at `position`, or `None` when it does not fit
-    /// the file, does not decode (torn header, garbage bytes), or claims a
-    /// size no legal batch can reach. The size check runs BEFORE any caller
-    /// slices the claimed extent: an oversized claim cannot be a real batch,
-    /// so treating the header as undecodable is verdict-identical to reading
-    /// the claimed bytes and failing the verify, and it keeps one bit-flipped
-    /// length field from driving a claimed-size allocation and read.
-    async fn peek_header(&mut self, position: u64) -> io::Result<Option<BatchHeader>> {
-        let Some(bytes) = self.slice_at(position, COMMAND_HEADER_SIZE).await? else {
-            return Ok(None);
-        };
-        Ok(BatchHeader::decode(bytes)
-            .ok()
-            .filter(|header| header.total_size() as u64 <= MAX_RECOVERABLE_BATCH_BYTES))
-    }
-
-    /// Probes the residue for the first complete, checksum-verifying batch
-    /// starting after `damage_position`.
-    ///
-    /// Batch starts are byte-aligned (appends write exact-sized records with
-    /// no padding) and the damaged region's own lengths cannot be trusted, so
-    /// every byte offset is a candidate. Candidates are scanned inside the
-    /// loaded window and the window advances sequentially -- refilled at the
-    /// first candidate whose header no longer fits, re-reading at most one
-    /// header of overlap -- so each residue byte is read O(1) times instead
-    /// of once per candidate. The header decode pre-filters candidates
-    /// cheaply (204 reserved bytes must be zero), and offset sanity plus
-    /// length bounds run before a verify is paid, so the checksum only runs
-    /// on byte positions that already look like a plausible chain
-    /// continuation.
-    ///
-    /// Each candidate examined is charged one unit against the shared
-    /// enumeration budget -- examining is flat-cost (zeros bail on the
-    /// undersized length, garbage on the first nonzero reserved byte), so
-    /// with that budget sized per residue byte an honest front-to-back scan
-    /// always fits, at any residue width. Each slice handed to a verify is
-    /// charged its byte length against the shared verification budget BEFORE
-    /// it is read: candidates advance one byte at a time, so claimed slices
-    /// overlap and neither the window advance nor the plausibility cap
-    /// bounds their total. Window refills are charged against neither; they
-    /// advance strictly forward and are linear in the residue on their own.
-    /// Exhaustion of either budget returns
-    /// [`ProbeOutcome::BudgetExhausted`], never `NoSurvivor`.
-    async fn probe_for_survivor(
-        &mut self,
-        damage_position: u64,
-        chain_end_offset: Option<u64>,
-        start_offset: u64,
-    ) -> io::Result<ProbeOutcome> {
-        let header_len = COMMAND_HEADER_SIZE as u64;
-        // The bytes AT the damage already failed to decode or verify, so the
-        // first candidate starts one past them.
-        let mut candidate = damage_position.saturating_add(1);
-        while candidate.saturating_add(header_len) <= self.file_len {
-            self.fill_window_at(candidate).await?;
-            let window_end = self.window_start + self.window.len() as u64;
-            while candidate.saturating_add(header_len) <= window_end {
-                if !self.budget.charge_candidate() {
-                    return Ok(ProbeOutcome::BudgetExhausted);
-                }
-                // In-window by the loop bound, and the window is
-                // capacity-bounded, so the try_from cannot fail.
-                let at = usize::try_from(candidate - self.window_start).unwrap_or(0);
-                if let Ok(header) = BatchHeader::decode(&self.window[at..at + COMMAND_HEADER_SIZE])
-                {
-                    let advances_chain = chain_end_offset
-                        .map_or(header.base_offset >= start_offset, |chain_end| {
-                            header.base_offset > chain_end
-                        });
-                    let total_size = header.total_size();
-                    // The plausibility cap, not just the file length: with no
-                    // width gate on the residue, this is what keeps one
-                    // corrupted-upward length claim from driving a
-                    // claimed-size spill allocation and read.
-                    let fits = total_size as u64 <= MAX_RECOVERABLE_BATCH_BYTES
-                        && candidate.saturating_add(total_size as u64) <= self.file_len;
-                    if advances_chain && fits && header.message_count > 0 {
-                        if !self.budget.charge_verify(total_size as u64) {
-                            return Ok(ProbeOutcome::BudgetExhausted);
-                        }
-                        let batch = self.verify_slice(candidate, total_size).await?;
-                        if decode_batch_slice(batch).is_ok() {
-                            return Ok(ProbeOutcome::Survivor {
-                                position: candidate,
-                            });
-                        }
-                        // Yield per spill read, not only per window: N spill
-                        // verifies inside one window would otherwise land in
-                        // one un-preemptible synchronous stretch. `take_refilled`
-                        // is a take, so this and the outer per-window yield
-                        // can never double-fire on the same read.
-                        if self.take_refilled() {
-                            yield_to_reactor().await;
-                        }
-                    }
-                }
-                candidate += 1;
-            }
-            if self.take_refilled() {
-                yield_to_reactor().await;
-            }
-        }
-        Ok(ProbeOutcome::NoSurvivor)
-    }
-
-    /// Anchors the window at `position` unless the header there already sits
-    /// inside it. The probe's outer loop refills through this, so its
-    /// windows advance strictly forward.
-    async fn fill_window_at(&mut self, position: u64) -> io::Result<()> {
-        let window_end = self.window_start + self.window.len() as u64;
-        if position >= self.window_start
-            && position.saturating_add(COMMAND_HEADER_SIZE as u64) <= window_end
-        {
-            return Ok(());
-        }
-        let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
-            .unwrap_or(SCAN_WINDOW_CAPACITY);
-        self.window.resize(fill, 0);
-        read_scan_window(self.file, self.window, position).await?;
-        self.window_start = position;
-        self.refilled = true;
-        Ok(())
-    }
-
-    /// Bytes `[position, position + len)` for one probe verification without
-    /// moving the scan window: an in-window slice costs no read, anything
-    /// else is one direct read into the spill buffer. The caller bounds
-    /// `len` against the file and the plausibility cap before calling, which
-    /// is what bounds the spill's growth.
-    async fn verify_slice(&mut self, position: u64, len: usize) -> io::Result<&[u8]> {
-        let window_end = self.window_start + self.window.len() as u64;
-        let end = position.saturating_add(len as u64);
-        if position >= self.window_start && end <= window_end {
-            // In-window by the branch above, and the window is
-            // capacity-bounded, so the try_from cannot fail.
-            let at = usize::try_from(position - self.window_start).unwrap_or(0);
-            return Ok(&self.window[at..at + len]);
-        }
-        self.spill.resize(len, 0);
-        read_scan_window(self.file, self.spill, position).await?;
-        self.refilled = true;
-        Ok(&self.spill[..])
-    }
-}
-
-fn push_index_entry(rebuilt_index: &mut Vec<u8>, offset: u64, timestamp: u64, position: u64) {
-    rebuilt_index.extend_from_slice(&offset.to_le_bytes());
-    rebuilt_index.extend_from_slice(&timestamp.to_le_bytes());
-    rebuilt_index.extend_from_slice(&position.to_le_bytes());
-}
-
-async fn read_scan_window(file: &fs::File, window: &mut Vec<u8>, position: u64) -> io::Result<()> {
-    let length = window.len();
-    let (result, bytes) = file
-        .read_exact_at(std::mem::take(window).slice(..length), position)
-        .await
-        .into();
-    *window = bytes.into_inner();
-    result
-}
-
-fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
-    let mut raw = [0u8; 8];
-    raw.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(raw)
 }
 
 #[cfg(test)]

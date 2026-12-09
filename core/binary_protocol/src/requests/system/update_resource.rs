@@ -458,6 +458,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_reset_keys_when_iterating_by_reference_should_yield_each_name_in_order() {
+        let keys = reset_keys(&["retention", "max_size"]);
+        let mut names = Vec::new();
+        for name in &keys {
+            names.push(name.as_str());
+        }
+        assert_eq!(names, ["retention", "max_size"]);
+    }
+
     fn reset_keys(names: &[&str]) -> WireResetKeys {
         WireResetKeys::try_from(
             names

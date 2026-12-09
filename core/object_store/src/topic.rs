@@ -36,20 +36,25 @@
 //! compression u8 | max_message_size u64
 //! message_expiry u64 | max_topic_size u64 | geo_mode u8
 //! created_at u64 | published_at u64 | deleted_at u64 | tombstone_grace u64
+//! read_cache_keys u8 | read_cache_size u64 | read_ahead u64
 //! crc32c of every byte before it u32
 //! ```
+//!
+//! `read_cache_keys` has a bit for each size that the topic sets: 1 for
+//! `read_cache_size` and 2 for `read_ahead`. Zero is a value of a size that the
+//! topic sets, so a size that it does not set is zero with its bit clear.
 //!
 //! The magic names the version. A reader refuses a magic it does not know.
 
 use crate::error::ObjectStoreError;
 use crate::layout::{KeyLayout, TopicKey};
-use crate::store::{ObjectStore, PutBody, PutOptions};
+use crate::store::{ObjectStore, PutBody, PutMode, PutOptions};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"IGGYTOP2");
+const MAGIC: u64 = u64::from_le_bytes(*b"IGGYTOP3");
 /// The longest name, in bytes: the most that its one-byte length says.
 pub const MAX_TOPIC_NAME_LEN: usize = u8::MAX as usize;
 /// The bytes of every field but the bytes of the three names.
-const FIXED_LEN: usize = 118;
+const FIXED_LEN: usize = 135;
 const CHECKSUM_LEN: usize = size_of::<u32>();
 /// The most bytes that a topic object takes: three names of the longest
 /// length.
@@ -57,6 +62,10 @@ pub const MAX_TOPIC_OBJECT_LEN: usize = FIXED_LEN + 3 * MAX_TOPIC_NAME_LEN;
 
 const LIVE: u8 = 1;
 const TOMBSTONE: u8 = 2;
+
+/// The bits of `read_cache_keys`.
+const READ_CACHE_SIZE_KEY: u8 = 1;
+const READ_AHEAD_KEY: u8 = 2;
 
 /// Whether the topic still exists in its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +168,13 @@ pub struct TopicObject {
     /// sets none: the `[geo] tombstone_grace` of the sweeping node applies.
     /// Readers in other datacenters do not use it.
     pub tombstone_grace: u64,
+    /// The topic's `read_cache_size` in bytes, `None` when the topic sets
+    /// none and each node that reads it applies its own setting. The shadow
+    /// topics of the topic in other datacenters take it.
+    pub read_cache_size: Option<u64>,
+    /// The topic's `read_ahead` in bytes, `None` when it sets none. The
+    /// shadow topics take it too.
+    pub read_ahead: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -238,6 +254,19 @@ impl TopicObject {
             bytes.extend_from_slice(&timestamp.to_le_bytes());
         }
         bytes.extend_from_slice(&self.tombstone_grace.to_le_bytes());
+        let mut read_cache_keys = 0;
+        for (size, key) in [
+            (self.read_cache_size, READ_CACHE_SIZE_KEY),
+            (self.read_ahead, READ_AHEAD_KEY),
+        ] {
+            if size.is_some() {
+                read_cache_keys |= key;
+            }
+        }
+        bytes.push(read_cache_keys);
+        for size in [self.read_cache_size, self.read_ahead] {
+            bytes.extend_from_slice(&size.unwrap_or(0).to_le_bytes());
+        }
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         Ok(bytes)
@@ -270,6 +299,9 @@ impl TopicObject {
         let published_at = reader.u64()?;
         let deleted_at = reader.u64()?;
         let tombstone_grace = reader.u64()?;
+        let read_cache_keys = reader.u8()?;
+        let read_cache_size = reader.u64()?;
+        let read_ahead = reader.u64()?;
         let body_len = bytes.len() - reader.left();
         if reader.left() != CHECKSUM_LEN {
             return Err(TopicObjectError::WrongLength {
@@ -287,6 +319,9 @@ impl TopicObject {
             (TOMBSTONE, 1..) => TopicState::Tombstone { deleted_at },
             _ => return Err(TopicObjectError::InvalidField("state")),
         };
+        if read_cache_keys & !(READ_CACHE_SIZE_KEY | READ_AHEAD_KEY) != 0 {
+            return Err(TopicObjectError::InvalidField("read_cache_keys"));
+        }
         Ok(Self {
             key: TopicKey {
                 stream_id,
@@ -309,6 +344,16 @@ impl TopicObject {
             published_at,
             state,
             tombstone_grace,
+            read_cache_size: set_size(
+                "read_cache_size",
+                read_cache_keys & READ_CACHE_SIZE_KEY != 0,
+                read_cache_size,
+            )?,
+            read_ahead: set_size(
+                "read_ahead",
+                read_cache_keys & READ_AHEAD_KEY != 0,
+                read_ahead,
+            )?,
         })
     }
 
@@ -359,10 +404,80 @@ impl TopicObject {
         store: &S,
         layout: &KeyLayout,
     ) -> Result<(), ObjectStoreError> {
+        self.put_as(store, layout, PutMode::Overwrite).await
+    }
+
+    /// Store this object under its key in the root of `layout`, with the
+    /// partition count of the object there when that one names the same
+    /// incarnation and counts more. Returns the partition count it stored.
+    ///
+    /// A partition takes messages once the object counts it, so a count must
+    /// never go back. The writer that is behind, as a deposed metadata
+    /// primary whose put lands late, keeps the count that it did not know.
+    /// The put replaces only the object that it read, so a put that lands
+    /// between the read and the write fails and a later pass reads again. A
+    /// store that cannot replace on a condition fails the put, as an
+    /// overwrite could take back a count that another writer stored.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::PreconditionFailed`] when another put replaced the
+    /// object after the read, [`ObjectStoreError::InvalidRequest`] for an
+    /// object that [`Self::encode`] refuses, and any error of the read or the
+    /// put.
+    pub async fn put_keeping_count<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<u32, ObjectStoreError> {
+        let key = layout.topic_key(&self.key);
+        let mut filled_after_read = false;
+        let (mode, stored_count) = loop {
+            match store.get_range(&key, 0..MAX_TOPIC_OBJECT_LEN as u64).await {
+                Ok(range) => {
+                    let stored_count = Self::decode(&range.bytes)
+                        .ok()
+                        .filter(|stored| stored.key == self.key)
+                        .map(|stored| stored.partition_count);
+                    break (PutMode::IfMatch(range.etag), stored_count);
+                }
+                Err(ObjectStoreError::NotFound { .. }) => break (PutMode::IfAbsent, None),
+                // An empty object has no readable range.
+                Err(ObjectStoreError::InvalidRange { .. }) => {
+                    let head = store.head(&key).await?;
+                    if head.size == 0 {
+                        break (PutMode::IfMatch(head.etag), None);
+                    }
+                    // A put filled the object after the read, and its etag
+                    // is the head's, so the count it stored is read first.
+                    // Emptied again, it fails as one more change after the
+                    // read.
+                    if filled_after_read {
+                        return Err(ObjectStoreError::PreconditionFailed { key });
+                    }
+                    filled_after_read = true;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let object = Self {
+            partition_count: self.partition_count.max(stored_count.unwrap_or(0)),
+            ..self.clone()
+        };
+        object.put_as(store, layout, mode).await?;
+        Ok(object.partition_count)
+    }
+
+    async fn put_as<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        mode: PutMode,
+    ) -> Result<(), ObjectStoreError> {
         let body = self
             .encode()
             .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?;
         let options = PutOptions {
+            mode,
             crc32c: Some(crc32c::crc32c(&body)),
             ..PutOptions::default()
         };
@@ -384,6 +499,19 @@ fn put_name(bytes: &mut Vec<u8>, field: &'static str, name: &str) -> Result<(), 
     bytes.push(len);
     bytes.extend_from_slice(name.as_bytes());
     Ok(())
+}
+
+/// The size of a key whose bit is `set`. A size without its bit is zero.
+const fn set_size(
+    field: &'static str,
+    set: bool,
+    size: u64,
+) -> Result<Option<u64>, TopicObjectError> {
+    match (set, size) {
+        (true, size) => Ok(Some(size)),
+        (false, 0) => Ok(None),
+        (false, _) => Err(TopicObjectError::InvalidField(field)),
+    }
 }
 
 fn utf8(field: &'static str, bytes: &[u8]) -> Result<String, TopicObjectError> {
@@ -451,11 +579,15 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::ops::Range;
+
     use bytes::Bytes;
     use futures::executor::block_on;
 
     use super::*;
     use crate::memory::MemoryStore;
+    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
 
     const KEY: TopicKey = TopicKey {
         stream_id: 1,
@@ -484,6 +616,8 @@ mod tests {
             published_at: 1_700_000_000_500_000,
             state: TopicState::Live,
             tombstone_grace: 3_600_000_000,
+            read_cache_size: Some(64 * 1024 * 1024),
+            read_ahead: Some(0),
         }
     }
 
@@ -491,10 +625,13 @@ mod tests {
     fn given_fixed_len_when_counting_the_fields_should_match_the_layout() {
         // magic, state, cluster_uid, three name lengths, three ids, the
         // partition count, compression, three limits, geo_mode, three
-        // timestamps, the tombstone grace and the checksum.
-        let fields = [8, 1, 16, 1, 1, 1, 8, 8, 8, 4, 1, 8, 8, 8, 1, 8, 8, 8, 8, 4];
+        // timestamps, the tombstone grace, the read cache keys and their two
+        // sizes, and the checksum.
+        let fields = [
+            8, 1, 16, 1, 1, 1, 8, 8, 8, 4, 1, 8, 8, 8, 1, 8, 8, 8, 8, 1, 8, 8, 4,
+        ];
         assert_eq!(fields.iter().sum::<usize>(), FIXED_LEN);
-        assert_eq!(MAX_TOPIC_OBJECT_LEN, 883);
+        assert_eq!(MAX_TOPIC_OBJECT_LEN, 900);
     }
 
     #[test]
@@ -519,6 +656,24 @@ mod tests {
         }
         assert!(object().is_live());
         assert!(!object().into_tombstone(1).is_live());
+    }
+
+    #[test]
+    fn given_each_read_cache_a_topic_sets_when_encoding_and_decoding_should_give_it_back() {
+        let sizes = [None, Some(0), Some(32 * 1024 * 1024)];
+        for read_cache_size in sizes {
+            for read_ahead in sizes {
+                let object = TopicObject {
+                    read_cache_size,
+                    read_ahead,
+                    ..object()
+                };
+
+                let encoded = object.encode().unwrap();
+
+                assert_eq!(TopicObject::decode(&encoded), Ok(object));
+            }
+        }
     }
 
     #[test]
@@ -606,15 +761,17 @@ mod tests {
 
     #[test]
     fn given_another_magic_when_decoding_should_report_an_unsupported_version() {
-        let mut encoded = object().encode().unwrap();
-        encoded[..8].copy_from_slice(b"IGGYTOP1");
+        for magic in [*b"IGGYTOP1", *b"IGGYTOP2"] {
+            let mut encoded = object().encode().unwrap();
+            encoded[..8].copy_from_slice(&magic);
 
-        assert_eq!(
-            TopicObject::decode(&encoded),
-            Err(TopicObjectError::UnsupportedVersion(u64::from_le_bytes(
-                *b"IGGYTOP1"
-            )))
-        );
+            assert_eq!(
+                TopicObject::decode(&encoded),
+                Err(TopicObjectError::UnsupportedVersion(u64::from_le_bytes(
+                    magic
+                )))
+            );
+        }
     }
 
     /// The encoding of `object` with the byte at `offset` set to `value` and
@@ -654,6 +811,39 @@ mod tests {
         assert_eq!(
             TopicObject::decode(&with_byte(&object.into_tombstone(1), 8, LIVE)),
             Err(TopicObjectError::InvalidField("state"))
+        );
+    }
+
+    #[test]
+    fn given_an_unknown_read_cache_key_or_a_size_without_its_key_when_decoding_should_refuse_it() {
+        let unset = TopicObject {
+            read_cache_size: None,
+            read_ahead: None,
+            ..object()
+        };
+        let keys = unset.encode().unwrap().len() - CHECKSUM_LEN - 2 * 8 - 1;
+        let read_cache_size = keys + 1;
+        let read_ahead = read_cache_size + 8;
+
+        for (offset, value, field) in [
+            (keys, READ_CACHE_SIZE_KEY | 4, "read_cache_keys"),
+            (keys, 1 << 7, "read_cache_keys"),
+            (read_cache_size, 1, "read_cache_size"),
+            (read_ahead + 7, 1, "read_ahead"),
+        ] {
+            assert_eq!(
+                TopicObject::decode(&with_byte(&unset, offset, value)),
+                Err(TopicObjectError::InvalidField(field)),
+                "byte {offset} set to {value}"
+            );
+        }
+        assert_eq!(
+            TopicObject::decode(&with_byte(&unset, keys, READ_AHEAD_KEY)),
+            Ok(TopicObject {
+                read_ahead: Some(0),
+                ..unset
+            }),
+            "a key's bit alone sets it to zero"
         );
     }
 
@@ -769,5 +959,219 @@ mod tests {
 
         assert!(matches!(result, Err(ObjectStoreError::InvalidRequest(_))));
         assert!(store.is_empty());
+    }
+
+    fn counting(partition_count: u32) -> TopicObject {
+        TopicObject {
+            partition_count,
+            ..object()
+        }
+    }
+
+    #[test]
+    fn given_a_stored_object_that_counts_more_partitions_when_putting_late_should_keep_its_count() {
+        let store = MemoryStore::new();
+        let layout = layout();
+        let read = || block_on(TopicObject::read(&store, &layout, &KEY)).unwrap();
+
+        assert_eq!(
+            block_on(counting(3).put_keeping_count(&store, &layout)).unwrap(),
+            3
+        );
+        assert_eq!(
+            block_on(
+                TopicObject {
+                    stream_name: "renamed".to_owned(),
+                    ..counting(2)
+                }
+                .put_keeping_count(&store, &layout)
+            )
+            .unwrap(),
+            3,
+            "a writer that is behind keeps the count it did not know"
+        );
+        assert_eq!(
+            read(),
+            TopicRead::Found(TopicObject {
+                stream_name: "renamed".to_owned(),
+                ..counting(3)
+            })
+        );
+        block_on(
+            counting(2)
+                .into_tombstone(9)
+                .put_keeping_count(&store, &layout),
+        )
+        .unwrap();
+        assert_eq!(read(), TopicRead::Found(counting(3).into_tombstone(9)));
+        assert_eq!(
+            block_on(counting(4).put_keeping_count(&store, &layout)).unwrap(),
+            4
+        );
+        assert_eq!(read(), TopicRead::Found(counting(4)));
+    }
+
+    #[test]
+    fn given_an_object_of_another_incarnation_or_none_when_putting_should_store_its_own_count() {
+        let store = MemoryStore::new();
+        let layout = layout();
+        put_raw(&store, &KEY, Vec::new());
+
+        assert_eq!(
+            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            2
+        );
+        let foreign = TopicObject {
+            key: TopicKey {
+                created_revision: 1,
+                ..KEY
+            },
+            ..counting(9)
+        };
+        put_raw(&store, &KEY, foreign.encode().unwrap());
+
+        assert_eq!(
+            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            2
+        );
+    }
+
+    /// A store that takes puts of no condition and refuses the others.
+    struct Unconditional(MemoryStore);
+
+    impl ObjectStore for Unconditional {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<(), ObjectStoreError> {
+            if options.mode != PutMode::Overwrite {
+                return Err(ObjectStoreError::Unsupported("a condition".to_owned()));
+            }
+            self.0.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.0.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.0.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.0.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.0.list(request).await
+        }
+    }
+
+    #[test]
+    fn given_a_store_without_conditional_puts_when_putting_should_fail_and_keep_the_object() {
+        let store = Unconditional(MemoryStore::new());
+        let layout = layout();
+        put_raw(&store.0, &KEY, counting(3).encode().unwrap());
+
+        let result = block_on(counting(2).put_keeping_count(&store, &layout));
+
+        assert!(
+            matches!(result, Err(ObjectStoreError::Unsupported(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            block_on(TopicObject::read(&store.0, &layout, &KEY)).unwrap(),
+            TopicRead::Found(counting(3))
+        );
+    }
+
+    /// A store whose object another writer empties for each range read and
+    /// fills again, with the last of `fills`, before the read returns.
+    struct FilledAfterRead {
+        store: MemoryStore,
+        fills: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl ObjectStore for FilledAfterRead {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<(), ObjectStoreError> {
+            self.store.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            let Some(filled) = self.fills.borrow_mut().pop() else {
+                return self.store.get_range(key, range).await;
+            };
+            let options = PutOptions::default();
+            self.store
+                .put(key, PutBody::from_bytes(Bytes::new()), &options)
+                .await?;
+            let empty = self.store.get_range(key, range).await;
+            self.store
+                .put(key, PutBody::from_bytes(Bytes::from(filled)), &options)
+                .await?;
+            empty
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.store.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.store.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.store.list(request).await
+        }
+    }
+
+    #[test]
+    fn given_an_empty_object_filled_after_the_read_when_putting_should_keep_the_count_it_holds() {
+        let layout = layout();
+        let store = FilledAfterRead {
+            store: MemoryStore::new(),
+            fills: RefCell::new(vec![counting(5).encode().unwrap()]),
+        };
+
+        assert_eq!(
+            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            5
+        );
+        assert_eq!(
+            block_on(TopicObject::read(&store.store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(counting(5))
+        );
+
+        let store = FilledAfterRead {
+            fills: RefCell::new(vec![
+                counting(6).encode().unwrap(),
+                counting(5).encode().unwrap(),
+            ]),
+            ..store
+        };
+        let result = block_on(counting(2).put_keeping_count(&store, &layout));
+        assert!(
+            matches!(result, Err(ObjectStoreError::PreconditionFailed { .. })),
+            "emptied again after the second read: {result:?}"
+        );
+        assert_eq!(
+            block_on(TopicObject::read(&store.store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(counting(6))
+        );
     }
 }

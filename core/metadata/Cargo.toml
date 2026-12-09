@@ -39,6 +39,8 @@ simulator = []
 
 [dependencies]
 ahash = { workspace = true }
+bit-set = { workspace = true }
+blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
@@ -48,6 +50,7 @@ iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 journal = { workspace = true }
 left-right = { workspace = true }
+libc = { workspace = true }
 message_bus = { workspace = true }
 paste = { workspace = true }
 rmp = { workspace = true }
@@ -55,9 +58,12 @@ rmp-serde = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 server_common = { workspace = true }
 tracing = { workspace = true }
+twox-hash = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+clock = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
 # Seeds root the way the simulator does, so it needs that feature.

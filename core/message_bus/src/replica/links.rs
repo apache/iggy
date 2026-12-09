@@ -28,9 +28,8 @@ use thiserror::Error;
 
 /// Shard count, links per peer and the shard-0 skip flag of one node.
 ///
-/// Every node of a cluster must run the same link count: the replica
-/// handshake refuses a peer whose count differs. Shard counts may differ,
-/// because each node places links on its own shards.
+/// The handshake requires the same effective link count on both nodes. Nodes
+/// may have different shard counts if they derive or configure the same link count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkLayout {
     shards: u16,
@@ -57,8 +56,8 @@ impl LinkLayout {
     /// # Errors
     ///
     /// Refuses no links, more links than shards, and more links in total
-    /// than [`MAX_INFLIGHT_REPLICA_HANDSHAKES`], which would let a full
-    /// redial of every peer fill the inbound handshake cap.
+    /// than [`MAX_INFLIGHT_REPLICA_HANDSHAKES`] across configured peers.
+    /// Connections to directory peers also share the inbound handshake slots.
     pub fn new(
         shards: u16,
         links: u16,

@@ -17,14 +17,12 @@
 
 use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
-use crate::shards_table::{
-    ShardsTable, calculate_shard_assignment, calculate_shard_from_consensus_ns,
-};
+use crate::shards_table::ShardsTable;
 use crate::{
-    IggyShard, LifecycleFrame, PARTITION_WALKS_PER_TICK_MAX, Receiver, RestorableMetadataStm,
-    ShardFrame,
+    FrameOrigin, IggyShard, LifecycleFrame, PARTITION_WALKS_PER_TICK_MAX, Receiver,
+    RestorableMetadataStm, ShardFrame,
 };
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{MetadataHandle, PartitionsHandle, configuration_installs};
 use crossfire::TrySendError;
 use futures::FutureExt;
 use futures::future::poll_fn;
@@ -53,6 +51,12 @@ use std::task::Poll;
 pub use consensus::TICK_INTERVAL as CONSENSUS_TICK_INTERVAL;
 
 pub const COOPERATIVE_EVENT_BUDGET: usize = 64;
+
+/// How many kept metadata frames the pump hands back per main-lane frame.
+/// More than one: a metadata frame that arrives behind kept ones is kept too,
+/// so one per frame never shortens the queue under a steady stream of them,
+/// and the repair of a gap waits behind it.
+const GATED_METADATA_FRAMES_PER_MAIN_FRAME: usize = 2;
 
 #[derive(Default)]
 pub struct LoopbackRound {
@@ -105,6 +109,23 @@ where
     /// made every frame pay `bytemuck::checked::try_from_bytes` plus the
     /// header's `validate()` twice.
     pub fn dispatch(&self, message: Message<GenericHeader>) {
+        self.route_message(message, None);
+    }
+
+    /// [`Self::dispatch`] of a frame that arrived on the replica link of
+    /// `link_node`. The owning shard checks the frame against the role that
+    /// node holds in the frame's group before any handler runs.
+    pub fn dispatch_from_replica(&self, link_node: u8, message: Message<GenericHeader>) {
+        self.route_message(
+            message,
+            Some(FrameOrigin {
+                link_node,
+                queued_at: configuration_installs(),
+            }),
+        );
+    }
+
+    fn route_message(&self, message: Message<GenericHeader>, origin: Option<FrameOrigin>) {
         let command = message.header().command;
         let bag = match MessageBag::try_from(message) {
             Ok(bag) => bag,
@@ -153,15 +174,22 @@ where
         };
         let (operation, namespace) = bag.routing();
         match bag {
-            MessageBag::Commit(message) => self.route_commit_batch(message, operation),
-            MessageBag::CommitReply(message) => self.route_commit_reply_batch(message, operation),
-            bag => self.route_typed(operation, namespace, bag),
+            MessageBag::Commit(message) => self.route_commit_batch(message, operation, origin),
+            MessageBag::CommitReply(message) => {
+                self.route_commit_reply_batch(message, operation, origin);
+            }
+            bag => self.route_typed(operation, namespace, bag, origin),
         }
     }
 
     /// Send each entry of a Commit batch to the shard that owns its group. A
     /// body that does not match its checksum drops the whole frame.
-    fn route_commit_batch(&self, message: Message<CommitHeader>, operation: Operation) {
+    fn route_commit_batch(
+        &self,
+        message: Message<CommitHeader>,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let header = *message.header();
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitEntry>(&message, header.checksum_body)
@@ -171,21 +199,26 @@ where
         };
         self.metrics.record_commit_batch_received(entries.len());
         if let Some(target) = self.single_target(&entries, |entry| entry.group) {
-            self.try_send_to_target(target, MessageBag::Commit(message), operation);
+            self.try_send_to_target(target, MessageBag::Commit(message), operation, origin);
             return;
         }
         for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_batch(header.cluster, header.replica, &entries)
             {
-                self.try_send_to_target(target, MessageBag::Commit(part), operation);
+                self.try_send_to_target(target, MessageBag::Commit(part), operation, origin);
             }
         }
     }
 
     /// Send each entry of a `CommitReply` batch to the shard that owns its
     /// group. A body that does not match its checksum drops the whole frame.
-    fn route_commit_reply_batch(&self, message: Message<CommitReplyHeader>, operation: Operation) {
+    fn route_commit_reply_batch(
+        &self,
+        message: Message<CommitReplyHeader>,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let header = *message.header();
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(&message, header.checksum_body)
@@ -196,21 +229,21 @@ where
         self.metrics
             .record_commit_reply_batch_received(entries.len());
         if let Some(target) = self.single_target(&entries, |entry| entry.group) {
-            self.try_send_to_target(target, MessageBag::CommitReply(message), operation);
+            self.try_send_to_target(target, MessageBag::CommitReply(message), operation, origin);
             return;
         }
         for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_reply_batch(header.cluster, header.replica, &entries)
             {
-                self.try_send_to_target(target, MessageBag::CommitReply(part), operation);
+                self.try_send_to_target(target, MessageBag::CommitReply(part), operation, origin);
             }
         }
     }
 
     /// The shard that owns every group of `entries`, or `None` when they span
-    /// shards. Nodes with equal shard counts hash a group to the same shard, so
-    /// a batch between them has one owner.
+    /// shards. Nodes with equal shard counts and partition placement hash a
+    /// group to the same shard, so a batch between them has one owner.
     fn single_target<E>(&self, entries: &[E], group: impl Fn(&E) -> u64) -> Option<u16> {
         let (first, rest) = entries.split_first()?;
         let target = self.group_shard(group(first));
@@ -238,7 +271,7 @@ where
         if group == METADATA_GROUP {
             0
         } else {
-            calculate_shard_from_consensus_ns(group, self.shard_count)
+            self.partition_shards.shard_for_consensus_ns(group)
         }
     }
 
@@ -265,17 +298,18 @@ where
     }
 
     /// Route a consensus-control message (`StartViewChange`, `DoViewChange`,
-    /// `StartView`, `Commit`) by hashing its raw `u64` consensus namespace.
-    /// Every node uses the same hash so the shard owning the consensus
-    /// group is deterministic across the cluster.
+    /// `StartView`, `Commit`) by hashing its raw `u64` consensus namespace
+    /// with this node's partition placement, the one the group's partition
+    /// lives under.
     pub(crate) fn route_consensus_control(
         &self,
         message: MessageBag,
         namespace_u64: u64,
         operation: Operation,
+        origin: Option<FrameOrigin>,
     ) {
-        let target = calculate_shard_from_consensus_ns(namespace_u64, self.shard_count);
-        self.try_send_to_target(target, message, operation);
+        let target = self.partition_shards.shard_for_consensus_ns(namespace_u64);
+        self.try_send_to_target(target, message, operation, origin);
     }
 
     /// Branch on operation class to pick the right routing rule. Used by
@@ -292,16 +326,22 @@ where
     ///    - `METADATA_GROUP` -> shard 0.
     ///    - packable `IggyNamespace::inner()` -> the shard owning that
     ///      partition's consensus group.
-    fn route_typed(&self, operation: Operation, namespace_u64: u64, generic: MessageBag) {
+    fn route_typed(
+        &self,
+        operation: Operation,
+        namespace_u64: u64,
+        generic: MessageBag,
+        origin: Option<FrameOrigin>,
+    ) {
         if operation.is_metadata() {
-            self.try_send_to_target(0, generic, operation);
+            self.try_send_to_target(0, generic, operation, origin);
             return;
         }
         if operation.is_partition() {
             let partition_namespace = IggyNamespace::from_raw(namespace_u64);
             // The shards table is a cache of the deterministic hash
             // assignment (every `InsertOwned`/`InsertRouted` row stores
-            // `calculate_shard_assignment`'s result), seeded asynchronously
+            // `PartitionShards::shard_for`'s result), seeded asynchronously
             // by each shard's reconciler. A miss therefore means "not seeded
             // yet", not "unroutable": fall back to the hash so frames arriving
             // during the post-commit convergence window still reach the shard
@@ -321,9 +361,9 @@ where
                         partition = partition_namespace.partition_id(),
                         "namespace not in shards_table; routing by hash assignment"
                     );
-                    calculate_shard_assignment(&partition_namespace, self.shard_count)
+                    self.partition_shards.shard_for(&partition_namespace)
                 });
-            self.try_send_to_target(target, generic, operation);
+            self.try_send_to_target(target, generic, operation, origin);
             return;
         }
         debug_assert!(
@@ -332,10 +372,10 @@ where
              expected is_metadata / is_partition / is_vsr_reserved"
         );
         if namespace_u64 == METADATA_GROUP {
-            self.try_send_to_target(0, generic, operation);
+            self.try_send_to_target(0, generic, operation, origin);
             return;
         }
-        self.route_consensus_control(generic, namespace_u64, operation);
+        self.route_consensus_control(generic, namespace_u64, operation, origin);
     }
 
     /// Send `message` into `senders[target]`. Honors the `io_uring` reactor
@@ -351,7 +391,13 @@ where
     /// a trusted index) is dropped with `reason=unroutable` rather than
     /// panicking. Metadata frames always pass `target = 0` here, since
     /// `is_metadata` operations are owned by shard 0.
-    fn try_send_to_target(&self, target: u16, message: MessageBag, operation: Operation) {
+    fn try_send_to_target(
+        &self,
+        target: u16,
+        message: MessageBag,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let variant = if operation.is_partition() {
             frame_drop_variant::PARTITION
         } else {
@@ -368,7 +414,15 @@ where
             );
             return;
         };
-        match sender.try_send(ShardFrame::consensus(target, message)) {
+        let frame = match origin {
+            Some(origin) => ShardFrame::Replica {
+                target_shard: target,
+                message,
+                origin,
+            },
+            None => ShardFrame::consensus(target, message),
+        };
+        match sender.try_send(frame) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.metrics
@@ -568,6 +622,9 @@ where
                     // a quiet shard until the next inbound frame's tail
                     // drain; parked partition frames then never re-dispatch.
                     self.apply_reconcile_ops();
+                    // After the apply: a build that lands on this tick releases
+                    // the held reads whose hold has not ended.
+                    self.expire_held_reads();
                     self.tick_deferred_polls();
                     self.sweep_readiness_watches();
                     consensus_tick.set(rearm_tick());
@@ -631,9 +688,35 @@ where
                                 self.process_frame(reply).await;
                             }
                             self.process_one_poll_completion(&mut loopback_buf).await;
+                            // A bounded turn per main frame, as the reply lane
+                            // above: the arm below never runs while the main
+                            // lane is busy.
+                            for _ in 0..GATED_METADATA_FRAMES_PER_MAIN_FRAME {
+                                let Some(frame) = self.pop_gated_metadata_frame() else {
+                                    break;
+                                };
+                                self.replay_gated_metadata_frame(frame, &mut loopback_buf).await;
+                            }
                         }
                         Err(_) => break,
                     }
+                }
+                frame = poll_fn(|_| {
+                    self.pop_gated_metadata_frame().map_or(Poll::Pending, Poll::Ready)
+                }).fuse() => {
+                    // Below the main lane, not with the redispatch arm above
+                    // it: a trim can leave a deep queue, and the frames that
+                    // arrive meanwhile, such as the replies to this replica's
+                    // heartbeats, must not wait for all of it.
+                    self.replay_gated_metadata_frame(frame, &mut loopback_buf).await;
+                    // As the redispatch arm does: this arm outranks the reply
+                    // lane and the poll completions too.
+                    if let Ok(reply) = self.reply_inbox.try_recv()
+                        && self.accept_frame_for_self(&reply)
+                    {
+                        self.process_frame(reply).await;
+                    }
+                    self.process_one_poll_completion(&mut loopback_buf).await;
                 }
                 frame = self.reply_inbox.recv().fuse() => {
                     // Reached only while the main lane is quiet (biased order):
@@ -710,6 +793,7 @@ where
         // clients time out, which is what a node stopping on a durability
         // fault owes them.
         self.shutting_down.set(true);
+        self.reject_held_reads();
         let stop_began_micros = self.bus.monotonic_micros();
         if fatal.is_none() {
             fatal = self
@@ -873,6 +957,23 @@ where
         }
     }
 
+    /// Hand the plane one metadata frame that waited for the end of a WAL
+    /// trim, see `Self::defer_gated_metadata_frame`.
+    #[allow(clippy::future_not_send)]
+    async fn replay_gated_metadata_frame(&self, frame: MessageBag, loopback_buf: &mut LoopbackRound)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        self.deliver_message(frame, None).await;
+        self.cooperate().await;
+        self.process_loopback(loopback_buf).await;
+        self.apply_reconcile_ops();
+    }
+
     /// Process queued work after the select loop has stopped. Redispatch keeps
     /// its live-pump rank over the inbox, and every delivered frame gets its
     /// loopback before another frame can run.
@@ -983,7 +1084,9 @@ where
     /// and is logged + dropped in release. Returns `true` when the frame
     /// may be processed, `false` when it must be dropped.
     fn accept_frame_for_self(&self, frame: &ShardFrame) -> bool {
-        let ShardFrame::Consensus { target_shard, .. } = frame else {
+        let (ShardFrame::Consensus { target_shard, .. } | ShardFrame::Replica { target_shard, .. }) =
+            frame
+        else {
             return true;
         };
         if *target_shard == self.id {
@@ -1018,6 +1121,9 @@ where
             ShardFrame::Consensus { message, .. } => {
                 self.on_message(message).await;
             }
+            ShardFrame::Replica {
+                message, origin, ..
+            } => self.on_replica_frame(message, origin).await,
             ShardFrame::Lifecycle(payload) => self.process_lifecycle(payload).await,
         }
         self.cooperate().await;
@@ -1106,6 +1212,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated client fd"
                 );
@@ -1116,6 +1223,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WS client fd (pre-upgrade)"
                 );
@@ -1131,6 +1239,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated TCP-TLS client fd (pre-handshake)"
                 );
@@ -1151,6 +1260,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WSS client fd (pre-handshake)"
                 );
@@ -1211,8 +1321,9 @@ where
                 namespace,
                 read,
                 reply,
+                hold,
             } => {
-                self.on_partition_read(namespace, read, reply).await;
+                self.on_partition_read(namespace, read, reply, hold).await;
             }
             LifecycleFrame::ReadinessWait { wait, reply, watch } => {
                 self.admit_readiness_wait(*wait, &reply, watch);
@@ -1389,6 +1500,7 @@ where
                 committed_up_to,
             } => {
                 self.on_delete_objects(namespace, created_revision, now, committed_up_to);
+                self.on_verify_segments(namespace, created_revision, now);
             }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
@@ -1402,6 +1514,9 @@ where
             }
             LifecycleFrame::ManifestPublishFinished(finished) => {
                 self.on_manifest_publish_finished(&finished);
+            }
+            LifecycleFrame::SegmentVerifyFinished(finished) => {
+                self.on_segment_verify_finished(&finished);
             }
             LifecycleFrame::FreshUploadFinished(finished) => {
                 self.on_fresh_upload_finished(*finished).await;
@@ -1445,6 +1560,12 @@ where
             }
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
+            }
+            LifecycleFrame::PeerCopyPass { now, targets } => {
+                self.on_peer_copy_pass(now, targets);
+            }
+            LifecycleFrame::PeerCopyFinished(finished) => {
+                self.on_peer_copy_finished(*finished);
             }
             LifecycleFrame::RetainRetiredPeer {
                 namespace,
@@ -1603,18 +1724,20 @@ mod tests {
     use crate::host::NoopHost;
     use crate::metrics::ShardMetrics;
     use crate::partition_placement_tests::{PlacementShard, owner};
-    use crate::shards_table::PapayaShardsTable;
+    use crate::shards_table::{PapayaShardsTable, PartitionShards};
     use crate::{
-        PartitionConsensusConfig, ReplicaTopology, ShardIdentity, TaggedSender,
-        build_deny_reply_from_request_header, shard_channel, shard_mesh_channels,
+        PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology,
+        ShardIdentity, TaggedSender, shard_channel, shard_mesh_channels,
     };
-    use consensus::{LocalPipeline, VsrConsensus};
+    use consensus::{LocalPipeline, VsrConsensus, build_deny_reply_from_request_header};
     use iggy_binary_protocol::{
-        Command, ConsensusError, GenericHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
-        ReplyHeader, RoutedRequestHeader, prepare_identity_checksum_bytes,
+        Command, ConsensusError, ConsensusHeader, GenericHeader, HEADER_SIZE, HeartbeatState,
+        PrepareHeader, ReplyHeader, RoutedRequestHeader, StartViewChangeHeader,
+        prepare_identity_checksum_bytes,
     };
     use iggy_common::{IggyByteSize, IggyError, IggyTimestamp, PartitionStats, variadic};
     use message_bus::IggyMessageBus;
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{
         Partition as TopicPartition, Stream, Streams, StreamsInner, Topic,
     };
@@ -1875,6 +1998,63 @@ mod tests {
     }
 
     #[test]
+    fn given_an_empty_routing_table_when_frames_arrive_should_distinguish_partition_zero_from_metadata()
+     {
+        for skip in [false, true] {
+            let (mut shard, _) = owner(0);
+            let (senders, inboxes, _replies) = shard_mesh_channels(4, 4, 1);
+            shard.attach_senders(senders);
+            shard.partition_shards = PartitionShards::new(4, skip);
+            let inboxes: Vec<_> = inboxes.into_iter().map(Option::unwrap).collect();
+            let partition_owner = if skip { 2 } else { 1 };
+            for (group, target, operation) in [
+                (METADATA_GROUP, 0, Operation::CreateStream),
+                (0, partition_owner, Operation::SendMessages),
+            ] {
+                let request = Message::<RoutedRequestHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut RoutedRequestHeader| {
+                        header.command = Command::Request;
+                        header.client = 1;
+                        header.session = 1;
+                        header.request = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.operation = operation;
+                        header.group = group;
+                    },
+                );
+                let control = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut StartViewChangeHeader| {
+                        header.command = Command::StartViewChange;
+                        header.view = 1;
+                        header.replica = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.group = group;
+                        header.seal();
+                    },
+                );
+                shard.dispatch(request.into_generic());
+                shard.dispatch(control.into_generic());
+                let inbox = &inboxes[target];
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::Request(_),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::StartViewChange(_),
+                        ..
+                    })
+                ));
+                assert_eq!(usize::from(shard.group_shard(group)), target);
+            }
+        }
+    }
+
+    #[test]
     fn given_commit_batches_when_dispatched_should_send_each_owner_shard_one_frame_of_its_entries()
     {
         const SHARDS: u16 = 2;
@@ -1884,12 +2064,11 @@ mod tests {
         let (senders, inboxes, _replies) = shard_mesh_channels(SHARDS, INBOX_CAPACITY, 1);
         shard.attach_senders(senders);
         let inboxes: Vec<_> = inboxes.into_iter().map(Option::unwrap).collect();
+        let placement = shard.partition_shards();
         let groups_on = |target| {
             (0..)
                 .map(|id| IggyNamespace::new(1, 1, id).inner())
-                .filter(move |group| {
-                    calculate_shard_from_consensus_ns(*group, u32::from(SHARDS)) == target
-                })
+                .filter(move |group| placement.shard_for_consensus_ns(*group) == target)
         };
         let on_zero = groups_on(0).next().unwrap();
         let on_one: Vec<u64> = groups_on(1).take(2).collect();
@@ -2011,7 +2190,7 @@ mod tests {
         let mut stream = Stream::default();
         stream.topics.insert(topic);
         let mut streams = StreamsInner::default();
-        streams.items.insert(stream);
+        streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let segment_size = IggyByteSize::from(SEGMENT_SIZE_BYTES);
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,
@@ -2053,6 +2232,7 @@ mod tests {
             routes,
             PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus),
             None,
+            true,
             ShardMetrics::for_shard(),
         )
         .expect("valid shard wiring");
@@ -2301,6 +2481,60 @@ mod tests {
             outcome.partitions.push((namespace, commit_min, wal));
         }
         outcome
+    }
+
+    /// No build lands after a stop, so the pump answers the reads that wait
+    /// for one. Committed partitions that the shard never built stand for the
+    /// gap after a create.
+    #[compio::test]
+    async fn given_shutdown_when_reads_are_held_should_answer_all() {
+        const HELD_READS: usize = 2;
+        let root = tempfile::tempdir().unwrap();
+        let (shard, sender) = wired_owner(root.path(), HELD_READS, None);
+        let held: Vec<_> = (0..HELD_READS)
+            .map(|id| {
+                let (reply, replies) = crate::channel(1);
+                sender
+                    .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionRead {
+                        namespace: IggyNamespace::new(0, 0, id),
+                        read: PartitionRead::Primary,
+                        reply,
+                        hold: None,
+                    }))
+                    .unwrap();
+                replies
+            })
+            .collect();
+
+        Box::pin(run_until_stopped(&shard, async {
+            while shard.held_read_count() < HELD_READS {
+                compio::time::sleep(TASK_POLL_INTERVAL).await;
+            }
+        }))
+        .await;
+
+        for replies in &held {
+            assert!(matches!(
+                replies.try_recv(),
+                Ok(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted
+                ))
+            ));
+        }
+        assert_eq!(shard.held_read_count(), 0);
+        let (reply, replies) = crate::channel(1);
+        shard
+            .on_partition_read(
+                IggyNamespace::new(0, 0, 0),
+                PartitionRead::Primary,
+                reply,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(replies.try_recv(), Ok(PartitionReadReply::NotFound)),
+            "a stopped shard holds no new read"
+        );
     }
 
     /// The stop serves the partitions with the oldest first op up to its

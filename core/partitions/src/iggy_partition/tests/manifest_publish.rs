@@ -27,17 +27,18 @@ use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
     MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
-    upload_segment,
+    TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
 };
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PartitionManifest, SegmentKey,
-    SegmentObject, TierJobCancelled,
+    SegmentObject, TierJobCancelled, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
+    TopicRead, TopicState,
 };
 use std::time::Duration;
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(first offset, last offset)`.
-const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
+pub(super) const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
 
 const STORED: ManifestPublishOutcome = Ok(Ok(()));
 
@@ -49,7 +50,7 @@ fn publisher() -> Publisher {
 
 /// A tiered partition whose store holds the first `stored` sealed segments,
 /// as committed floor advances say.
-async fn partition_with_stored(
+pub(super) async fn partition_with_stored(
     stored: usize,
 ) -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
     let (directory, mut partition) =
@@ -667,4 +668,49 @@ async fn given_a_tiered_partition_when_its_publish_fails_should_owe_no_pass() {
     assert_eq!(partition.manifest_pass_due_at(), None);
     assert!(pass(&mut partition, now, &STORED).is_some());
     assert_eq!(partition.manifest_pass_due_at(), None);
+}
+
+#[compio::test]
+async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_it_should_publish_no_manifest()
+ {
+    let (_directory, mut partition) = Box::pin(placing_leader()).await;
+    partition.runtime_options.geo_topic = true;
+    let partition_id = u32::try_from(partition.namespace().partition_id()).unwrap();
+    let now = IggyTimestamp::now();
+    let counting = |key: TopicKey, partition_count: u32| -> TopicObjectOutcome<TopicRead> {
+        Ok(Ok(TopicRead::Found(TopicObject {
+            key,
+            origin: "dc-a".to_owned(),
+            cluster_uid: 7,
+            stream_name: "orders".to_owned(),
+            topic_name: "payments".to_owned(),
+            partition_count,
+            compression: TopicCompression::None,
+            max_message_size: 1024 * 1024,
+            message_expiry: u64::MAX,
+            max_topic_size: u64::MAX,
+            geo_mode: TopicGeoMode::Geo,
+            created_at: now.as_micros(),
+            published_at: now.as_micros(),
+            state: TopicState::Live,
+            tombstone_grace: 0,
+            read_cache_size: None,
+            read_ahead: None,
+        })))
+    };
+
+    assert!(!partition.manifest_awaits_first_pass());
+    assert!(partition.begin_manifest_publish(now).is_none());
+    let (id, key, _scope) = partition.begin_topic_object_check(now).unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id), now);
+    assert!(
+        partition.begin_manifest_publish(now).is_none(),
+        "the object does not count the partition yet"
+    );
+
+    let later = after(now, TOPIC_OBJECT_RETRY);
+    let (id, key, _scope) = partition.begin_topic_object_check(later).unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later);
+    assert!(partition.manifest_awaits_first_pass());
+    assert!(partition.begin_manifest_publish(later).is_some());
 }

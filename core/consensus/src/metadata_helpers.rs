@@ -21,7 +21,7 @@
 
 use crate::client_table::{ClientTable, RequestStatus};
 use crate::{Consensus, Pipeline, PipelineEntry, VsrConsensus};
-use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
+use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
 use iggy_binary_protocol::{
     EvictionHeader, EvictionReason, HEADER_SIZE, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN,
     Operation, PrepareHeader, WireDecode,
@@ -251,7 +251,7 @@ pub fn register_preflight<B, P>(
     user_id: u32,
     verifier_body: &[u8],
     request_checksum: u128,
-    account_is_active: impl FnOnce(u64) -> bool,
+    accepts_credential: impl FnOnce(&CredentialProof) -> bool,
 ) -> PreflightOutcome
 where
     B: MessageBus,
@@ -266,11 +266,16 @@ where
     let Ok(registration) = RegisterRequest::decode_from(verifier_body) else {
         return PreflightOutcome::Reject(IggyError::InvalidCommand.as_code());
     };
-    if !account_is_active(registration.user_created_at) {
+    if !accepts_credential(&registration.credential) {
         return PreflightOutcome::Reject(IggyError::Unauthenticated.as_code());
     }
     let table = client_table.borrow();
-    match table.registered_session(client_id, user_id, registration.bind_verifier) {
+    match table.registered_session(
+        client_id,
+        user_id,
+        registration.bind_verifier,
+        registration.credential.token_id,
+    ) {
         Ok(Some(epoch)) => {
             let header = PrepareHeader {
                 cluster: consensus.cluster(),
@@ -574,7 +579,7 @@ mod tests {
                     client_id,
                     ACTING_USER_ID,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -595,13 +600,13 @@ mod tests {
                     client_id,
                     ACTING_USER_ID,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32],
                     }
                     .to_bytes(),
                     0,
-                    |created_at| {
-                        assert_eq!(created_at, 1);
+                    |credential| {
+                        assert_eq!(*credential, CredentialProof::account(1, 1));
                         false
                     },
                 ),
@@ -987,7 +992,7 @@ mod tests {
                     client_id,
                     IMPOSTOR,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -1006,7 +1011,7 @@ mod tests {
                     client_id,
                     OWNER,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -1083,7 +1088,7 @@ mod tests {
             client_id,
             ACTING_USER_ID,
             &RegisterRequest {
-                user_created_at: 1,
+                credential: CredentialProof::account(1, 1),
                 bind_verifier: [0x5a; 32],
             }
             .to_bytes(),
@@ -1160,7 +1165,7 @@ mod tests {
         consensus.init();
         let client_table = fresh_client_table();
         let body = RegisterRequest {
-            user_created_at: 1,
+            credential: CredentialProof::account(1, 1),
             bind_verifier: [0x5a; 32],
         }
         .to_bytes();
@@ -1201,7 +1206,7 @@ mod tests {
             client_id,
             ACTING_USER_ID,
             &RegisterRequest {
-                user_created_at: 1,
+                credential: CredentialProof::account(1, 1),
                 bind_verifier: [0x5a; 32],
             }
             .to_bytes(),
@@ -1215,6 +1220,127 @@ mod tests {
 
         let sends = consensus.message_bus().client_sends.borrow();
         assert!(sends.is_empty(), "no reply for New client");
+    }
+
+    #[test]
+    fn given_a_login_retry_when_replaying_should_stamp_this_replica_and_echo_the_request() {
+        const VIEW: u32 = 3;
+        const REGISTER_COMMIT: u64 = 17;
+        const REQUEST_CHECKSUM: u128 = 0xABCD;
+        let mut consensus =
+            VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.set_view(VIEW);
+        consensus.init();
+        let client_table = fresh_client_table();
+        let client_id: u128 = 0xBEEF;
+        let registration = synthesize_register_reply(&consensus, client_id, REGISTER_COMMIT);
+        client_table
+            .borrow_mut()
+            .commit_register(client_id, ACTING_USER_ID, [0x5a; 32], registration)
+            .unwrap();
+
+        let PreflightOutcome::Replay(frame) = register_preflight(
+            &consensus,
+            &client_table,
+            client_id,
+            ACTING_USER_ID,
+            &RegisterRequest {
+                credential: CredentialProof::account(1, 1),
+                bind_verifier: [0x5a; 32],
+            }
+            .to_bytes(),
+            REQUEST_CHECKSUM,
+            |_| true,
+        ) else {
+            panic!("a login retry must replay its registration");
+        };
+
+        let header =
+            bytemuck::checked::try_from_bytes::<ReplyHeader>(&frame.as_slice()[..HEADER_SIZE])
+                .expect("valid ReplyHeader");
+        assert_eq!((header.cluster, header.view), (1, VIEW));
+        assert_eq!(header.request_checksum, REQUEST_CHECKSUM);
+        assert_eq!(
+            (header.client, header.commit, header.operation),
+            (client_id, REGISTER_COMMIT, Operation::Register)
+        );
+    }
+
+    #[test]
+    fn given_a_new_client_when_its_register_is_pending_or_the_table_is_full_should_not_dispatch() {
+        const PENDING: u128 = 0xBEEF;
+        const OTHER: u128 = 0xCAFE;
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let body = RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes();
+        let preflight = |table: &RefCell<ClientTable>, client_id| {
+            register_preflight(
+                &consensus,
+                table,
+                client_id,
+                ACTING_USER_ID,
+                &body,
+                0,
+                |_| true,
+            )
+        };
+
+        let full = RefCell::new(ClientTable::new(1));
+        let registration = synthesize_register_reply(&consensus, OTHER, 17);
+        full.borrow_mut()
+            .commit_register(OTHER, ACTING_USER_ID, [0x5a; 32], registration)
+            .unwrap();
+        assert!(matches!(
+            preflight(&full, PENDING),
+            PreflightOutcome::Reject(code) if code == IggyError::TransientNotAccepted.as_code()
+        ));
+
+        let open = fresh_client_table();
+        consensus.with_pipeline_mut(|pipeline| {
+            pipeline.push(PipelineEntry::new(PrepareHeader {
+                command: Command::Prepare,
+                operation: Operation::Register,
+                client: PENDING,
+                op: 1,
+                ..Default::default()
+            }));
+        });
+        assert!(matches!(
+            preflight(&open, PENDING),
+            PreflightOutcome::NotReady
+        ));
+        assert!(matches!(
+            preflight(&open, OTHER),
+            PreflightOutcome::Dispatch
+        ));
+    }
+
+    #[test]
+    fn given_an_unsupported_protocol_when_evicting_should_name_the_accepted_window() {
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let client_id: u128 = 0xBEEF;
+
+        let message = build_incompatible_protocol_eviction_message(
+            EvictionContext::from_consensus(&consensus),
+            client_id,
+        );
+
+        let header = message.header();
+        assert_eq!(header.command, Command::Eviction);
+        assert_eq!(header.reason, EvictionReason::IncompatibleProtocol);
+        assert_eq!((header.cluster, header.client), (1, client_id));
+        assert_eq!(
+            (
+                header.server_protocol_version,
+                header.server_protocol_version_min
+            ),
+            (IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN)
+        );
     }
 
     // Fixture: register reply mirroring `commit_register` storage.

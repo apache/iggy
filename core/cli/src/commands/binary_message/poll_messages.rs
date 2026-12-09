@@ -68,23 +68,13 @@ impl PollMessagesCmd {
         partition_id: Option<u32>,
         message_count: u32,
         auto_commit: bool,
-        offset: Option<u64>,
-        first: bool,
-        last: bool,
-        next: bool,
+        strategy: PollingStrategy,
         consumer: Identifier,
         show_headers: bool,
         output_file: Option<String>,
         consumer_group: Option<String>,
         follow: bool,
     ) -> Self {
-        let strategy = match (offset, first, last, next) {
-            (Some(offset), false, false, false) => PollingStrategy::offset(offset),
-            (None, true, false, false) => PollingStrategy::first(),
-            (None, false, true, false) => PollingStrategy::last(),
-            (None, false, false, true) => PollingStrategy::next(),
-            _ => unreachable!("Either offset or first, last or next must be specified"),
-        };
         let commit = if auto_commit {
             CommitPolicy::OnRead
         } else {

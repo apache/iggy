@@ -52,11 +52,23 @@ export type ConsumerRequest = {
   onError?: (error: ReadError) => void
 };
 
-/** Parameters of `client.consumerGroup`: a member of a consumer group, created when it is missing. */
-export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'>;
+/** Parameters of `client.consumerGroup`: a member of a consumer group. */
+export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'> & {
+  /**
+   * Creates the group when it is missing, true by default. With false only
+   * the join looks for the group, and a missing group fails with 5003
+   * (ConsumerGroupNameNotFound) and nothing is created, as the Rust consumer
+   * does without auto-creation.
+   */
+  createGroup?: boolean
+};
 
 /**
  * Hands over the messages of a topic one at a time, on a `PartitionReader`.
+ * After a loop ends, a later iteration or `consume()` continues with the next
+ * unread message of its batch. A seek drops the unread remainder for that
+ * partition, as does revocation under Manual or Auto. Use one iterator or
+ * handler loop at a time.
  * With `CommitPolicy.Manual` the application commits checkpoints. With
  * `CommitPolicy.OnRead` the server stores the offset of each read and
  * `shutdown()` moves it back to the last message handed over. It does not
@@ -77,8 +89,9 @@ export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'>;
 export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   private uncounted?: { checkpoint: Checkpoint, endsBatch: boolean };
   private stopped = false;
-  /** The batch whose messages the consumer hands over, until a seek of its partition drops the rest. */
+  /** The batch retained across loops while the reader still allows delivery. */
   private current?: PolledBatch;
+  private index = 0;
 
   /** @internal */
   constructor(
@@ -95,13 +108,14 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<ConsumerMessage> {
+    this.countProcessed();
     while (!this.stopped) {
       const batch = await this.nextBatch();
       if (!batch) return;
       this.current = batch;
-      for (let index = 0; index < batch.messages.length && this.current === batch; index += 1) {
+      while (this.index < batch.messages.length && this.current === batch && this.reader.keepsBatch(batch)) {
         if (this.stopped) return;
-        const message = this.hand(batch, index);
+        const message = this.hand(batch, this.index++);
         yield message;
         this.countProcessed();
       }
@@ -115,13 +129,14 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    * handler runs leaves it uncounted too.
    */
   async consume(handler: (message: ConsumerMessage) => Promise<void> | void): Promise<void> {
+    this.countProcessed();
     while (!this.stopped) {
       const batch = await this.nextBatch();
       if (!batch) return;
       this.current = batch;
-      for (let index = 0; index < batch.messages.length && this.current === batch; index += 1) {
+      while (this.index < batch.messages.length && this.current === batch && this.reader.keepsBatch(batch)) {
         if (this.stopped) return;
-        const message = this.hand(batch, index);
+        const message = this.hand(batch, this.index++);
         // A shutdown while the handler runs must not count its message.
         const handled = this.uncounted;
         this.uncounted = undefined;
@@ -150,9 +165,8 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    * does, and drops the rest of the batch of that partition that the consumer
    * hands over.
    */
-  async seek(partitionId: number, start: PollingStrategy): Promise<void> {
-    await this.reader.seek(partitionId, start);
-    if (this.current?.partitionId === partitionId) this.current = undefined;
+  seek(partitionId: number, start: PollingStrategy): Promise<void> {
+    return this.reader.seek(partitionId, start);
   }
 
   /**
@@ -173,7 +187,8 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   /**
    * The messages as an object mode `Readable`, which shuts the consumer down
    * when it is destroyed. It takes the next message only when its own consumer
-   * asks, so a message counts as processed only after that.
+   * asks, so a message counts as processed only after that. If shutdown
+   * fails, the stream emits that error unless it already has an error.
    */
   toReadable(): Readable {
     const messages = this[Symbol.asyncIterator]();
@@ -189,15 +204,25 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
         });
       },
       destroy(error, callback) {
-        shutdown().catch(() => undefined).finally(() => callback(error));
+        shutdown().then(
+          () => callback(error),
+          (failure: unknown) => callback(error ?? (
+            failure instanceof Error ? failure : new Error('Consumer shutdown failed', { cause: failure })
+          ))
+        );
       }
     });
   }
 
   private async nextBatch(): Promise<PolledBatch | undefined> {
+    if (this.current && this.index < this.current.messages.length && this.reader.keepsBatch(this.current))
+      return this.current;
+    this.current = undefined;
     while (true) {
       try {
-        return await this.reader.next();
+        const batch = await this.reader.next();
+        this.index = 0;
+        return batch;
       } catch (error) {
         if (this.stopped && !(error instanceof ReadError)) return undefined;
         if (!(error instanceof ReadError) || error.skip || error.stopsPartition || error.lost) throw error;
@@ -234,13 +259,17 @@ export const openConsumer = (getClient: ClientProvider) =>
 
 /** Opens a member of the consumer group `name`, created when it is missing. */
 export const openConsumerGroup = (getClient: ClientProvider) =>
-  async ({ name, streamId, topicId, start, options, onError }: ConsumerGroupRequest): Promise<IggyConsumer> => {
-    try {
-      await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
-    } catch (error) {
-      // No later step takes this create on, so nobody resolves it.
-      await PartitionReader.abandonUnknown(getClient, error);
-      throw error;
+  async ({
+    name, streamId, topicId, start, options, onError, createGroup = true
+  }: ConsumerGroupRequest): Promise<IggyConsumer> => {
+    if (createGroup) {
+      try {
+        await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
+      } catch (error) {
+        // No later step takes this create on, so nobody resolves it.
+        await PartitionReader.abandonUnknown(getClient, error);
+        throw error;
+      }
     }
     return new IggyConsumer(await PartitionReader.open(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options

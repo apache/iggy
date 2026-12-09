@@ -179,6 +179,17 @@ mod tests {
                 "accepted truncation at {end}"
             );
         }
+        // A count the section cannot hold is refused before the list is reserved.
+        let entries_start = without.to_bytes().len() + 4;
+        for end in entries_start..bytes.len() {
+            assert_eq!(
+                FinalizeSessionRequest::decode_from(&bytes[..end]),
+                Err(WireError::Validation(
+                    "invalid session finalization debt section".into()
+                )),
+                "debt list cut at {end}"
+            );
+        }
         let mut empty_section = without.to_bytes().to_vec();
         empty_section.extend_from_slice(&0_u32.to_le_bytes());
         assert!(FinalizeSessionRequest::decode_from(&empty_section).is_err());

@@ -18,12 +18,17 @@ local_data/
 ├── metadata/                        # Metadata plane (see below)
 │   ├── journal.wal                  # Prepare journal: replicated metadata operations
 │   ├── snapshot.bin                 # MessagePack snapshot of the metadata state machine
+│   ├── streams-{id}.seg             # Segment files that hold the streams of the snapshot
 │   ├── superblock.a                 # Ping-pong superblock pair: checkpoint record,
 │   └── superblock.b                 #   newest slot wins by sequence
 ├── state/
 │   └── log                          # Created at boot; legacy state plumbing
 ├── runtime/                         # Runtime data
 ├── logs/                            # Server log files
+├── storage.identity                 # Cluster, node ID and incarnation of this disk
+├── storage.revision                 # Cluster nodes: last proven metadata op for partition recovery
+├── storage.birth                    # Cluster nodes: first proven metadata op of this disk, written once
+├── join.record                      # Admitted nodes: the admission this disk is bound to
 └── streams/
     └── {stream_id}/
         └── topics/
@@ -129,7 +134,7 @@ Disk reads are verified before they reach a consumer:
 validate_checksum = true
 ```
 
-With `validate_checksum = true` (the default), every batch a disk poll reads is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read, or an ordinary empty poll if none was read. The protocol does not report the checksum failure to the consumer. Repeated polls can therefore wait indefinitely at damaged data. Setting it to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
+With `validate_checksum = true` (the default), every batch a disk poll reads is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read. If none was read, the poll fails with `CannotReadMessage` (4011) and stores no offset, and a retry fails the same way. A poll also fails with it if the index entry that it starts from, in a sealed segment, does not match the batch at its position. Setting `validate_checksum` to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
 
 Binary polls reuse the stored batch layout. A reply may slice a larger stored batch and rewrite its header, and at-rest encryption requires decryption before the reply. HTTP additionally serializes the result as JSON.
 
@@ -167,10 +172,45 @@ Both policies can be active at once. They only ever touch sealed segments. Delet
 Metadata operations (create stream, delete topic, create user, and so on) do not use the partition storage above. They replicate through the metadata consensus group and persist in `local_data/metadata/`:
 
 - **`journal.wal`**: the prepare journal. Each entry is a 256-byte `PrepareHeader` (the consensus header carrying checksums, view, op and commit numbers, operation discriminant, and acting user) followed by the operation's wire-format body, exactly as replicated. This is the write-ahead log: an operation is journaled before it is applied.
-- **`snapshot.bin`**: a **MessagePack** (rmp-serde) snapshot of the whole metadata state machine, written at checkpoints so the journal can be truncated. Recovery loads the snapshot, then replays journal entries newer than it, rebuilding the client session table alongside.
+- **`snapshot.bin`**: a **MessagePack** (rmp-serde) snapshot of the whole metadata state machine, written at checkpoints so the journal can be truncated. Its streams are in the segment files that it lists. A snapshot of format 21 or 22 from an earlier build lists none and holds its streams itself, until the first checkpoint replaces it. Recovery loads the snapshot and those files, then replays journal entries newer than it, rebuilding the client session table alongside.
+- **`streams-{id}.seg`**: an immutable segment file. A checkpoint writes the streams that changed since the last checkpoint to a new one, and a merge in the background combines the newest files, or every file once more than half of their entries are out of date. Boot removes each segment file that the snapshot does not list.
 - **`superblock.a` / `superblock.b`**: a ping-pong pair of checkpoint records, where the newest valid slot wins by sequence number. The superblock records which checkpoint is current and the snapshot's checksum. Boot cross-checks the pairing: a superblock pointing at a checkpoint newer than the on-disk snapshot, or a snapshot whose checksum doesn't match the record, refuses to boot rather than silently rewinding committed state.
 
+Boot stops when a segment file that the snapshot lists is missing or fails its checksum. Boot does not replace such a file, and the node cannot get it from the other replicas, because boot stops before the node joins them. Restore the data directory from a verified, consistent backup of the same disk.
+
+Without a backup, `--fresh` is a remedy only for a configured voter of a cluster, while the other voters hold quorum. It deletes the whole data directory of that node, partition data included, and the node refills by transfer. Use it only when every partition that this node stores has a copy on another member or in a verified backup. A metadata quorum does not show that: a topic with `replication_factor = 1` keeps each partition on one node, and `--fresh` on that node deletes the only copy.
+
+Do not use `--fresh` on an admitted node. It deletes `storage.identity` and `join.record`, and the admission then refuses the disk, see [Clustering configuration](/docs/clustering/configuration). Restore an admitted node from a backup. The loss of a metadata directory is outside the automatic recovery guarantee, so treat each case as a manual recovery.
+
 Partition directories carry the same superblock mechanism for their own consensus state (replica identity, view), which is how a restarted replica proves it is itself rather than a blank impostor.
+
+## Storage identity and revision
+
+`storage.identity` names the cluster, the node ID and a random storage incarnation of the disk. The first boot over a data directory writes it, on every node including a standalone server, and every later boot checks it before metadata recovery reads anything.
+
+Boot refuses a file written for another cluster or another node ID. The node then points at another node's data directory, or its configuration names the wrong cluster or node ID, so fix the path or the configuration.
+
+Boot also refuses a file that does not verify, and never replaces it on its own. Restore it from a backup of the same disk. Without a copy, and only when you know the data directory belongs to this node, delete `storage.identity`: the next boot mints a new identity over the existing data, as the first boot after an upgrade from a build without the file does.
+
+An admitted node then refuses to start because its `join.record` names the old identity, see [Clustering configuration](/docs/clustering/configuration). In a cluster, `--fresh` removes the file with the rest of the data directory, and the node refills by transfer from the other replicas.
+
+`storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
+
+The first proven operation is also kept in `storage.birth`, written once and never moved, so a new or wiped disk gets its own. The birth is written before the revision that names it. A disk that held data before an upgrade from a release without these records gets birth 0 on its first boot, before its identity is minted. Both `storage.birth` and `storage.revision` carry a magic and a checksum. Boot refuses a file that fails verification.
+
+On disks that also have a legacy `storage.epoch`, recovery compares it with the partition creation timestamp using the original ten-second clock skew allowance.
+
+If the error names `storage.birth`, stop the node and restore that file from a verified backup of the same disk. Without a backup, keep a copy of the damaged file and move it out of the system directory. Leave `storage.identity` and `storage.revision` in place. A new peer proof dates the disk at the proven operation. Missing copies created through that operation then count as possible losses, which can make recovery wait for a peer with history.
+
+When a multi-voter partition was created at or before the storage revision cutoff, has no published WAL frontier for its current incarnation, and its initialization record is missing or from an earlier incarnation, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record.
+
+The creation operation and `storage.birth` distinguish a copy this disk never built from a copy an earlier disk may have held. If the disk has no birth yet, the node reports a possible earlier copy. The partition withholds acknowledgements until it has joined a view, installed its history and durably cleared the mark.
+
+The pending value in `storage.revision` is the maximum `u64`. See [Release compatibility](/docs/server/upgrading#release-compatibility) for the restart sequence and refused-copy procedures.
+
+Use an existing valid access token for HTTP `/cluster/metadata` during recovery. This node cannot issue a new token until storage verification finishes. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. HTTP also serves `/ping`.
+
+Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 
 ## Encryption
 

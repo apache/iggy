@@ -42,10 +42,12 @@
 //! message-pump `CleanTopicMessages` path.
 
 use crate::shell::ServerShard;
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, RoutedRequestHeader};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, MaxTopicSize};
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{LONG_TERM_SEGMENT_BYTES, LocalEnvelope};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::Receiver;
 use std::collections::HashSet;
@@ -177,7 +179,8 @@ pub fn stage_owned_partitions(
             // stopped listing what they remove.
             shard.request_publish_manifest(namespace, created_revision, now);
             // Staged whatever the topic's policy is: a truncation a client
-            // asked for leaves objects behind as well.
+            // asked for leaves objects behind as well. The same frame starts
+            // the jobs that verify the stored segments.
             shard.request_delete_objects(namespace, created_revision, now, committed_up_to);
             // Retention of a tiered topic covers its remote segments too, so
             // no replica expires its own: the partition primary decides, and
@@ -212,6 +215,7 @@ pub fn stage_owned_partitions(
         // The long-term passes hold the retention of a partition that
         // places its batches.
         if long_term.is_none() {
+            stage_active_segment_roll(shard, namespace, now, message_expiry);
             shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
         }
     }
@@ -312,6 +316,67 @@ fn local_envelope(age: IggyExpiry, size: MaxTopicSize, partition_count: usize) -
         MaxTopicSize::Unlimited | MaxTopicSize::ServerDefault => None,
     };
     LocalEnvelope { age, size }
+}
+
+fn should_roll_active_segment(
+    shard: &Rc<ServerShard>,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    message_expiry: IggyExpiry,
+) -> Option<u64> {
+    shard
+        .plane
+        .partitions()
+        .with_partition(&namespace, |partition| {
+            (partition.consensus().is_primary()
+                && partition.consensus().is_normal()
+                && partition.retention_roll_needed(now, message_expiry)
+                && !partition.roll_segment_pending())
+            .then_some(partition.created_revision())
+        })
+        .flatten()
+}
+
+fn stage_active_segment_roll(
+    shard: &Rc<ServerShard>,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    message_expiry: IggyExpiry,
+) {
+    let Some(incarnation) = should_roll_active_segment(shard, namespace, now, message_expiry)
+    else {
+        return;
+    };
+    let metadata_op = shard.plane.metadata().applied_frontier().get();
+    // The pending-state check prevents another auto-commit roll from being
+    // staged before this one is consumed.
+    let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
+    let _ = shard.partition_submit(namespace, request);
+}
+
+fn roll_segment_request(
+    namespace: IggyNamespace,
+    metadata_op: u64,
+    incarnation: u64,
+    request_id: u64,
+) -> Message<RoutedRequestHeader> {
+    let size = HEADER_SIZE;
+    let request = Message::<RoutedRequestHeader>::new(size);
+    request.transmute_header(|_, header: &mut RoutedRequestHeader| {
+        *header = RoutedRequestHeader {
+            command: Command::Request,
+            operation: Operation::RollSegment,
+            size: u32::try_from(size).expect("roll request fits u32"),
+            client: message_bus::AUTO_COMMIT_CLIENT_ID,
+            session: 1,
+            request: request_id,
+            group: namespace.inner(),
+            partition_incarnation: incarnation,
+            minimum_metadata_op: metadata_op,
+            metadata_watermark: metadata_op,
+            ..Default::default()
+        };
+    })
 }
 
 /// A topic's enforced per-partition budget, next to the share it was derived

@@ -16,32 +16,74 @@
 // under the License.
 
 use super::*;
+use crate::PollingArgs;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
 use crate::iggy_index_reader::IggyIndexReader;
+use crate::journal::MessageLookup;
 use crate::offset_storage::{OffsetRecord, decode_offset_record, persist_offset};
+use crate::persistence::PersistenceCompletion;
+use crate::poll_plan::DiskReadPlan;
+use crate::poll_plan::DiskSegment;
+use crate::poll_plan::PartitionDirResolution;
+use crate::poll_plan::PollContext;
+
+use crate::poll_plan::PollReadResult;
+use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
+use crate::producer_state::ProducerAdmission;
+use crate::producer_state::StampedBatch;
+
+use crate::state_transfer::PartitionTransferUnavailable;
+use crate::types::COMMIT_WALK_OPS_MAX;
+use crate::types::RepairConclusion;
+use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
+use consensus::AutoCommitRequestContext;
+use consensus::Consensus;
 use consensus::LocalPipeline;
+use consensus::Pipeline;
+use consensus::PipelineEntry;
+use consensus::PlaneKind;
+use consensus::Project;
+use consensus::Sequencer;
+use consensus::build_reply_message;
+use iggy_binary_protocol::AckLevel;
+use iggy_binary_protocol::PrepareOkHeader;
+use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
+
+use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HeartbeatState, ReplyHeader,
     StartViewHeader, WireConsumer, WireEncode, WireName,
 };
 use iggy_common::Aes256GcmEncryptor;
+use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
+
 use journal::DurableAppend;
+use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
+use message_bus::AUTO_COMMIT_CLIENT_ID;
 use message_bus::{BusMessage, SendError};
 use server_common::MESSAGE_ALIGN;
+use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
+use server_common::send_messages::BatchHeader;
+
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[cfg(target_os = "linux")]
@@ -405,6 +447,8 @@ fn recorded_state(offset_frontier: u64, offset_reserved: u64) -> consensus::VsrS
         offset_frontier,
         offset_reserved,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     }
 }
 
@@ -678,11 +722,15 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
 const COMMAND_KIND: u16 = 10;
 
 fn command_prepare(op: u64, parent: u128, kind: u16, value: u64) -> Message<PrepareHeader> {
+    command_prepare_of(op, parent, kind, &value.to_le_bytes())
+}
+
+/// A prepare of the command of `kind` with `payload`.
+fn command_prepare_of(op: u64, parent: u128, kind: u16, payload: &[u8]) -> Message<PrepareHeader> {
     let namespace = IggyNamespace::new(1, 1, 0);
-    let payload = value.to_le_bytes();
     let body = crate::state_machine::MachineCommand {
         kind: crate::state_machine::CommandKind(kind),
-        payload: &payload,
+        payload,
     }
     .encode()
     .unwrap();
@@ -1218,17 +1266,37 @@ pub(super) fn recording_partition_at(
     recording_partition_with_pipeline(replica, replica_count, LocalPipeline::new())
 }
 
-/// The offer `partition` serves once the I/O turn pinned its plan.
+/// The offer `partition` serves once the store answered its check and the I/O
+/// turn pinned its plan.
 async fn serve_offer(
     partition: &mut IggyPartition<IggyMessageBus>,
 ) -> Rc<crate::state_transfer::PartitionStateTransferOffer> {
     let config = repair_config();
-    assert!(matches!(
-        partition.state_transfer_offer(&config).await,
-        Err(PartitionTransferUnavailable::FlushPending)
-    ));
+    let first = after_store_check(partition, &config).await;
+    assert!(
+        matches!(first, Err(PartitionTransferUnavailable::FlushPending)),
+        "{first:?}"
+    );
     settle_partition_io(partition, &config).await;
     partition.state_transfer_offer(&config).await.unwrap()
+}
+
+/// The first offer round of `partition` that does not wait for the store.
+async fn after_store_check(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) -> Result<Rc<crate::state_transfer::PartitionStateTransferOffer>, PartitionTransferUnavailable> {
+    const ROUNDS_MAX: usize = 100;
+    for _ in 0..ROUNDS_MAX {
+        match partition.state_transfer_offer(config).await {
+            // The check runs in a detached task.
+            Err(PartitionTransferUnavailable::StoreCheckPending) => {
+                compio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            round => return round,
+        }
+    }
+    panic!("the store check did not answer in {ROUNDS_MAX} rounds");
 }
 
 /// `count` one-message records. Each call gives its messages new random
@@ -2002,16 +2070,35 @@ async fn backup_with_counter(
     directory: &std::path::Path,
     durability: iggy_common::Durability,
 ) -> Box<IggyPartition<RecordingBus>> {
+    Box::pin(backup_with_machines(
+        config,
+        directory,
+        durability,
+        |backup| {
+            backup
+                .register_state_machine(Box::new(
+                    crate::state_machine::registry::tests::CounterMachine::new(1, &[COMMAND_KIND]),
+                ))
+                .unwrap();
+        },
+    ))
+    .await
+}
+
+/// A backup on disk at `directory` with the machines `register` gives it,
+/// its sends and offsets under `durability`.
+async fn backup_with_machines(
+    config: &PartitionsConfig,
+    directory: &std::path::Path,
+    durability: iggy_common::Durability,
+    register: impl FnOnce(&mut IggyPartition<RecordingBus>),
+) -> Box<IggyPartition<RecordingBus>> {
     const BACKUP: u8 = 2;
     let (backup, _) = recording_partition_at(BACKUP, 3);
     let mut backup = Box::new(backup);
     backup.runtime_options.durability = durability;
     backup.runtime_options.consumer_offset_durability = durability;
-    backup
-        .register_state_machine(Box::new(
-            crate::state_machine::registry::tests::CounterMachine::new(1, &[COMMAND_KIND]),
-        ))
-        .unwrap();
+    register(&mut backup);
     backup.set_partition_dir(directory.to_string_lossy().into_owned());
     set_offset_dirs_under(&mut backup, directory);
     Box::pin(backup.open_persistence()).await.unwrap();
@@ -2027,6 +2114,7 @@ async fn backup_with_counter(
 }
 
 mod age_roll;
+mod auto_commit_merge;
 mod chain_transfer;
 mod checkpoint_policy;
 mod consensus_tests;
@@ -2057,6 +2145,7 @@ mod offset_reservations;
 mod offset_storage;
 mod offsets;
 mod origin_recovery;
+mod peer_copy;
 mod peer_log;
 mod peer_log_merges;
 mod peer_log_skips;
@@ -2072,6 +2161,7 @@ mod repair_protocol;
 mod retention;
 mod segment_chain;
 mod segment_upload;
+mod segment_verify;
 mod session_retirement;
 mod state_machines;
 mod state_transfer_offer;

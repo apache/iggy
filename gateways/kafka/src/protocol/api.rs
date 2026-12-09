@@ -48,10 +48,10 @@ use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
-    delete_topics, describe_cluster, describe_configs, describe_groups, dispatch, fetch,
-    find_coordinator, heartbeat, incremental_alter_configs, init_producer_id, join_group,
-    leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete, offset_fetch,
-    produce, respond_or_close, sync_group,
+    delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
+    dispatch, fetch, find_coordinator, heartbeat, incremental_alter_configs, init_producer_id,
+    join_group, leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete,
+    offset_fetch, produce, respond_or_close, sync_group,
 };
 use crate::protocol::probe_board::ProbeBoard;
 use crate::protocol::sasl::{
@@ -286,6 +286,7 @@ static SUPPORTED_RANGES: &[ApiVersionRange] = &[
     delete_groups::RANGE,
     offset_delete::RANGE,
     describe_cluster::RANGE,
+    describe_log_dirs::RANGE,
 ];
 
 #[must_use]
@@ -952,6 +953,10 @@ pub fn encode_error_for_key(
         API_KEY_DESCRIBE_CLUSTER => {
             describe_cluster::encode_error_response(api_version, error_code)
         }
+        API_KEY_DESCRIBE_LOG_DIRS => {
+            describe_log_dirs::encode_error_response(api_version, error_code)
+        }
+
         // Carries the listener's live advertisement, not a hardcoded `NONE`: answering an
         // illegal-state ApiVersions with a SASL-less key set contradicts the advertisement sent
         // one frame earlier on the same connection.

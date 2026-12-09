@@ -18,9 +18,10 @@
 use clap::builder::{NonEmptyStringValueParser, RangedU64ValueParser};
 use clap::{Args, ValueEnum};
 use iggy::prelude::{
-    NamedPageQuery, OptionKey, PAGE_CURSOR_PREFIX, PageCursor, PageOrder, PageQuery,
+    IggyTimestamp, NamedPageQuery, OptionKey, PAGE_CURSOR_PREFIX, PageCursor, PageOrder, PageQuery,
 };
 use iggy_cli::commands::binary_client::get_clients::GetClientsOutput;
+use iggy_cli::commands::binary_cluster::get_cluster_members::GetClusterMembersOutput;
 use iggy_cli::commands::binary_cluster::get_cluster_metadata::GetClusterMetadataOutput;
 use iggy_cli::commands::binary_consumer_groups::get_consumer_groups::GetConsumerGroupsOutput;
 use iggy_cli::commands::binary_context::get_contexts::GetContextsOutput;
@@ -46,6 +47,15 @@ impl From<ListMode> for GetClusterMetadataOutput {
         match mode {
             ListMode::Table => GetClusterMetadataOutput::Table,
             ListMode::List => GetClusterMetadataOutput::List,
+        }
+    }
+}
+
+impl From<ListMode> for GetClusterMembersOutput {
+    fn from(mode: ListMode) -> Self {
+        match mode {
+            ListMode::Table => GetClusterMembersOutput::Table,
+            ListMode::List => GetClusterMembersOutput::List,
         }
     }
 }
@@ -333,4 +343,16 @@ pub(crate) fn split_reset(names: &[String]) -> (BTreeSet<OptionKey>, BTreeSet<St
         }
     }
     (known, newer)
+}
+
+pub(crate) fn parse_micros(raw: &str) -> Result<IggyTimestamp, String> {
+    let micros = raw
+        .parse()
+        .map_err(|error| format!("expected microseconds since the epoch, got {raw}: {error}"))?;
+    timestamp_from_micros(micros)
+}
+
+pub(crate) fn timestamp_from_micros(micros: u64) -> Result<IggyTimestamp, String> {
+    IggyTimestamp::checked_from_micros(micros)
+        .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }

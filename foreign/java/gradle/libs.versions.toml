@@ -17,7 +17,7 @@
 
 [versions]
 # Flink
-flink = "2.3.0"
+flink = "2.3.1"
 
 # Pinot
 pinot = "1.6.0"
@@ -27,7 +27,7 @@ jackson = "3.3.0"
 jackson2 = "2.23.0"
 
 # Apache Commons
-commons-lang3 = "3.21.0"
+commons-lang3 = "3.22.0"
 
 # Hashing
 hash4j = "0.31.0"
@@ -37,7 +37,7 @@ httpclient5 = "5.6.5"
 
 # Logging
 slf4j = "2.0.20"
-logback = "1.6.6"
+logback = "1.6.8"
 
 # Testing
 junit = "6.1.3"
@@ -45,7 +45,7 @@ assertj = "3.27.7"
 testcontainers = "2.0.5"
 
 # Netty
-netty = "4.2.20.Final"
+netty = "4.2.21.Final"
 
 # Spotbugs
 spotbugs = "4.10.5"
@@ -55,7 +55,7 @@ typesafe-config = "1.4.10"
 picocli = "4.7.7"
 
 # Build plugins
-spotless = "8.11.0"
+spotless = "8.12.0"
 shadow = "9.6.1"
 checkstyle = "12.3.1"
 jacoco = "0.8.15"
@@ -88,6 +88,12 @@ flink-streaming-java = { module = "org.apache.flink:flink-streaming-java", versi
 flink-clients = { module = "org.apache.flink:flink-clients", version.ref = "flink" }
 flink-test-utils = { module = "org.apache.flink:flink-test-utils", version.ref = "flink" }
 flink-runtime-tests = { module = "org.apache.flink:flink-runtime", version.ref = "flink" }
+flink-table-common = { module = "org.apache.flink:flink-table-common", version.ref = "flink" }
+flink-table-api-java-bridge = { module = "org.apache.flink:flink-table-api-java-bridge", version.ref = "flink" }
+flink-table-planner-loader = { module = "org.apache.flink:flink-table-planner-loader", version.ref = "flink" }
+flink-table-runtime = { module = "org.apache.flink:flink-table-runtime", version.ref = "flink" }
+flink-json = { module = "org.apache.flink:flink-json", version.ref = "flink" }
+flink-csv = { module = "org.apache.flink:flink-csv", version.ref = "flink" }
 
 # Testing
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }

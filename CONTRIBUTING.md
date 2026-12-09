@@ -301,7 +301,12 @@ A returning contributor is anyone who has had a commit merged into apache/iggy.
 Some labels move on their own. Opening a non-draft PR, or marking a draft
 ready, sets `S-waiting-on-review`. A "Request changes" review sets
 `S-waiting-on-author`, and so does a `/skill` bot review with findings for the
-author. Closing a PR, or converting it to a draft, clears both.
+author. Closing a PR, or converting it to a draft, clears both. GitHub skips
+the lifecycle workflow on a PR with merge conflicts, so there these labels
+catch up on a schedule instead of straight away. On a PR opened by a
+first-time contributor, GitHub holds the workflows until a maintainer
+approves them. Until then these labels catch up on the same schedule, and a
+review, from anyone, moves no label and does not clear `S-stale`.
 
 When a PR is opened, including a draft, `PR Triage Apply` checks its author once.
 It adds `Prolific Author` if a human author opened PRs in more than 20 visible

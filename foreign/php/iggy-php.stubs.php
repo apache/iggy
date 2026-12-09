@@ -96,8 +96,8 @@ namespace Iggy {
          * empty. The other arguments are those of consumerGroup().
          *
          * @param string $name
-         * @param string $stream
-         * @param string $topic
+         * @param mixed $stream
+         * @param mixed $topic
          * @param array $partitions
          * @param \Iggy\PollingStrategy|null $polling_strategy
          * @param \Iggy\PollOptions|null $poll_options
@@ -109,15 +109,16 @@ namespace Iggy {
          * @param bool $allow_replay
          * @return \Iggy\Consumer
          */
-        public function consumer(string $name, string $stream, string $topic, array $partitions, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
+        public function consumer(string $name, mixed $stream, mixed $topic, array $partitions, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
          * Creates and initializes a consumer group consumer.
          *
-         * The member reads the partitions that the server assigns to it. `polling_strategy` is
-         * the start of a partition without a stored offset, PollingStrategy::next() when null, and
-         * a continuation is refused. `poll_options` defaults to a wait of 5 seconds for up to 1000
-         * messages per request: a consumer that waits 0 polls an idle topic in a busy loop.
+         * `stream` and `topic` are an int id or a string name. The member reads the partitions that
+         * the server assigns to it. `polling_strategy` is the start of a partition without a stored
+         * offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+         * defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
+         * 0 polls an idle topic in a busy loop.
          * The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
          * default, stores nothing: commit checkpoints after processing, or each restart reads the
          * same messages again. With CommitPolicy::onRead() the server stores the offset of each
@@ -125,8 +126,8 @@ namespace Iggy {
          * `prefetch_bytes` and `prefetch_messages` are those of reader().
          *
          * @param string $name
-         * @param string $stream
-         * @param string $topic
+         * @param mixed $stream
+         * @param mixed $topic
          * @param \Iggy\PollingStrategy|null $polling_strategy
          * @param \Iggy\PollOptions|null $poll_options
          * @param mixed $prefetch_bytes
@@ -138,10 +139,21 @@ namespace Iggy {
          * @param bool $allow_replay
          * @return \Iggy\Consumer
          */
-        public function consumerGroup(string $name, string $stream, string $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
+        public function consumerGroup(string $name, mixed $stream, mixed $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
-         * Creates a new stream.
+         * Creates a consumer group and returns its details. consumerGroup() creates a missing group
+         * by itself.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param string $name
+         * @return \Iggy\ConsumerGroupDetails
+         */
+        public function createConsumerGroup(mixed $stream_id, mixed $topic_id, string $name): \Iggy\ConsumerGroupDetails {}
+
+        /**
+         * Creates a new stream and returns its details.
          *
          * `encryption_key` is the stream's own data key: 32 random bytes as canonical padded
          * standard base64, for example `base64_encode(random_bytes(32))`. Raw bytes or any other
@@ -156,12 +168,13 @@ namespace Iggy {
          * @param string $name
          * @param string|null $encryption_key
          * @param array|null $raw
-         * @return void
+         * @return \Iggy\StreamDetails
          */
-        public function createStream(string $name, ?string $encryption_key = null, ?array $raw = null): void {}
+        public function createStream(string $name, ?string $encryption_key = null, ?array $raw = null): \Iggy\StreamDetails {}
 
         /**
-         * Creates a topic.
+         * Creates a topic and returns its details. The counters in this reply are 0, so read them
+         * with getTopic().
          *
          * Every option left null resolves against the server default at admission. The 64-bit
          * sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -192,10 +205,10 @@ namespace Iggy {
          * also become readable in the other datacenters through the object store. A geo topic needs
          * an object store on every node of the cluster: while one is not ready, the server refuses
          * `geo` with `Feature is unavailable`. A geo topic refuses tiered storage and an encrypted
-         * stream, and keeps its name, its partition count and every option but the durations below.
-         * `geo_mode` says how a geo topic writes its messages, `geo` or `geo_tiered`, and null
-         * resolves to `geo` there. The server refuses `geo_tiered` with `Feature is unavailable` for
-         * now, and any mode on a normal topic.
+         * stream, keeps its name and every option but the durations and the read cache settings
+         * below, and can add partitions but never delete one. `geo_mode` says how a geo topic writes
+         * its messages, `geo` or `geo_tiered`, and null resolves to `geo` there. The server refuses
+         * `geo_tiered` with `Feature is unavailable` for now, and any mode on a normal topic.
          *
          * The six durations after `geo_mode` override, for a geo topic, the server settings of the
          * same name on each node: `[tiered_storage] fresh_upload_interval` (at most 10 s) and the
@@ -205,6 +218,17 @@ namespace Iggy {
          * least 1 s). Each takes an int or a decimal string of microseconds. 0 is sent as a value,
          * and null leaves the server setting in force. The server refuses any of them on a normal
          * topic with `Invalid option value`.
+         *
+         * `read_cache_size` and `read_ahead`, after the durations, go on any topic and override the
+         * `[tiered_storage]` settings of the same name on each node. `read_cache_size` is the memory
+         * each node keeps for what the topic's reads fetch from the object store, divided between
+         * its partitions: a limit within the read cache of each partition's shard, not a
+         * reservation. 0 keeps nothing they fetch, otherwise it is at least 512 KiB. `read_ahead` is
+         * the most bytes readahead fetches in front of a sequential reader of the topic. 0 turns
+         * readahead off, otherwise it is at least 128 KiB and at most an eighth of a
+         * `read_cache_size` above 0. Each takes an int or a decimal string of bytes. 0 is sent as a
+         * value, and null leaves the server setting in force. The server refuses a value out of
+         * range with `Invalid option value`.
          *
          * @param mixed $stream
          * @param string $name
@@ -233,9 +257,42 @@ namespace Iggy {
          * @param mixed $tombstone_grace_micros
          * @param mixed $positions_resume_timeout_micros
          * @param mixed $long_term_rewrite_max_interval_micros
+         * @param mixed $read_cache_size
+         * @param mixed $read_ahead
+         * @return \Iggy\TopicDetails
+         */
+        public function createTopic(mixed $stream, string $name, int $partitions_count, ?string $compression_algorithm = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, mixed $segment_size = null, ?\Iggy\Durability $durability = null, ?\Iggy\Durability $consumer_offset_durability = null, mixed $messages_required_to_save = null, mixed $size_of_messages_required_to_save = null, ?bool $preallocate_segments = null, ?string $partition_resize_policy = null, mixed $replication_factor = null, ?array $raw = null, mixed $segment_max_age_micros = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, ?string $topic_type = null, ?string $geo_mode = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): \Iggy\TopicDetails {}
+
+        /**
+         * Creates a user and returns its details.
+         *
+         * `status` is `active` or `inactive`, and null creates an active user. `permissions` are
+         * nested arrays in the shape of `UserInfoDetails::$permissions`, for example
+         * `['global' => ['read_streams' => true], 'streams' => [1 => ['send_messages' => true]]]`.
+         * The `streams` are keyed by stream id, and the `topics` of a stream by topic id. A flag that
+         * they leave out is false, an unknown name is refused, and null gives the user no
+         * permissions. A stream or a topic that they name must exist. `raw` sends string-valued keys
+         * this build does not know, and the server decides whether to accept them. The password and
+         * `raw` are marked `#[\SensitiveParameter]`, so exception traces never hold them.
+         *
+         * @param string $username
+         * @param string $password
+         * @param string|null $status
+         * @param array|null $permissions
+         * @param array|null $raw
+         * @return \Iggy\UserInfoDetails
+         */
+        public function createUser(string $username, string $password, ?string $status = null, ?array $permissions = null, ?array $raw = null): \Iggy\UserInfoDetails {}
+
+        /**
+         * Deletes a consumer group by id or name.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param mixed $group_id
          * @return void
          */
-        public function createTopic(mixed $stream, string $name, int $partitions_count, ?string $compression_algorithm = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, mixed $segment_size = null, ?\Iggy\Durability $durability = null, ?\Iggy\Durability $consumer_offset_durability = null, mixed $messages_required_to_save = null, mixed $size_of_messages_required_to_save = null, ?bool $preallocate_segments = null, ?string $partition_resize_policy = null, mixed $replication_factor = null, ?array $raw = null, mixed $segment_max_age_micros = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, ?string $topic_type = null, ?string $geo_mode = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null): void {}
+        public function deleteConsumerGroup(mixed $stream_id, mixed $topic_id, mixed $group_id): void {}
 
         /**
          * Deletes the offset stored on `partition_id` for a standalone consumer, or for a consumer
@@ -288,6 +345,14 @@ namespace Iggy {
         public function deleteTopic(mixed $stream_id, mixed $topic_id): void {}
 
         /**
+         * Deletes a user by id or username. Its sessions end.
+         *
+         * @param mixed $user_id
+         * @return void
+         */
+        public function deleteUser(mixed $user_id): void {}
+
+        /**
          * The server's option catalog for one resource: each key's kind and whether an update
          * may set or reset it, whether it is secret, read-only or critical.
          *
@@ -326,6 +391,32 @@ namespace Iggy {
          * @return \Iggy\Client
          */
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
+
+        /**
+         * Reads the nodes of the cluster with their addresses, roles and states.
+         *
+         * @return \Iggy\ClusterMetadata
+         */
+        public function getClusterMetadata(): \Iggy\ClusterMetadata {}
+
+        /**
+         * The transport of the client and the address of the server that it talks to now. A client
+         * that connected to a follower moves to the metadata leader, and this is how to see where
+         * it went.
+         *
+         * @return \Iggy\ConnectionInfo
+         */
+        public function getConnectionInfo(): \Iggy\ConnectionInfo {}
+
+        /**
+         * Gets a consumer group with its members by id or name, or null when it does not exist.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param mixed $group_id
+         * @return \Iggy\ConsumerGroupDetails|null
+         */
+        public function getConsumerGroup(mixed $stream_id, mixed $topic_id, mixed $group_id): ?\Iggy\ConsumerGroupDetails {}
 
         /**
          * Reads one page of the consumer groups of a topic. Group ids follow creation, so both
@@ -403,7 +494,18 @@ namespace Iggy {
         public function getStream(mixed $stream_id): ?\Iggy\StreamDetails {}
 
         /**
-         * Reads one page of the streams.
+         * Reads all the streams the caller may read, in id order.
+         *
+         * The list is read page by page, so it is not one consistent read: a stream that someone
+         * creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+         * list one page at a time.
+         *
+         * @return array
+         */
+        public function getStreams(): array {}
+
+        /**
+         * Reads one page of the streams the caller may read.
          *
          * `order` is `Iggy\PageOrder::Id` when null, and `descending` reverses it. `limit` is 1 to
          * 1000, 100 when null. `cursor` is the `next` of the previous page, null for the first
@@ -437,8 +539,20 @@ namespace Iggy {
         public function getTopic(mixed $stream_id, mixed $topic_id): ?\Iggy\TopicDetails {}
 
         /**
-         * Reads one page of the topics of a stream. A missing stream gives an empty page without
-         * `next`. The other arguments are those of getStreamsPage().
+         * Reads all the topics the caller may read in a stream, in id order. A missing stream gives
+         * an empty list. The list is read page by page, as in getStreams().
+         *
+         * @param mixed $stream_id
+         * @return array
+         */
+        public function getTopics(mixed $stream_id): array {}
+
+        /**
+         * Reads one page of the topics the caller may read in a stream. A missing stream, or one the
+         * caller may read no topic of, gives an empty page without `next`. For a caller with a global
+         * read grant, a page read with a cursor throws code 1009 instead, which HTTP reports as code
+         * 20 (ResourceNotFound), because the stream was deleted during the walk. The other arguments are those of
+         * getStreamsPage().
          *
          * @param mixed $stream_id
          * @param \Iggy\PageOrder|null $order
@@ -449,6 +563,15 @@ namespace Iggy {
          * @return \Iggy\TopicsPage
          */
         public function getTopicsPage(mixed $stream_id, ?\Iggy\PageOrder $order = null, bool $descending = false, mixed $limit = null, ?string $cursor = null, ?string $name = null): \Iggy\TopicsPage {}
+
+        /**
+         * Gets a user with its permissions by id or username, or null when it does not exist. A
+         * caller that may not read users can read only itself.
+         *
+         * @param mixed $user_id
+         * @return \Iggy\UserInfoDetails|null
+         */
+        public function getUser(mixed $user_id): ?\Iggy\UserInfoDetails {}
 
         /**
          * Reads one page of the users, and `name` matches the username. The other arguments are
@@ -482,15 +605,23 @@ namespace Iggy {
         public function groupReader(mixed $stream, mixed $topic, mixed $group, ?\Iggy\PollingStrategy $start = null, ?\Iggy\PollOptions $options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null): \Iggy\PartitionReader {}
 
         /**
-         * Logs in the user with the given credentials.
+         * Logs in the user with the given credentials and returns its identity.
          *
          * The password is marked `#[\SensitiveParameter]`, so exception traces never hold it.
          *
          * @param string $username
          * @param string $password
+         * @return \Iggy\IdentityInfo
+         */
+        public function loginUser(string $username, string $password): \Iggy\IdentityInfo {}
+
+        /**
+         * Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+         * a user throw Unauthenticated (40).
+         *
          * @return void
          */
-        public function loginUser(string $username, string $password): void {}
+        public function logoutUser(): void {}
 
         /**
          * Sends a ping request to the server.
@@ -704,10 +835,13 @@ namespace Iggy {
          * tiered topic keeps on local disk after upload, with the same int or decimal string values
          * and the same refusal of 0 as the expiry and the size cap.
          *
-         * The six durations of a geo topic take the values `createTopic()` takes, 0 included. They
-         * are the only options an update can change on a geo topic, a normal topic refuses them with
-         * `Invalid option value`, and they cannot be reset: a `reset` case or a `raw_reset` name of
-         * one is refused with `Option cannot be reset`.
+         * The six durations of a geo topic take the values `createTopic()` takes, 0 included. With
+         * the read cache settings, they are the only options an update can change on a geo topic. A
+         * normal topic refuses them with `Invalid option value`, and they cannot be reset: a `reset`
+         * case or a `raw_reset` name of one is refused with `Option cannot be reset`.
+         *
+         * `read_cache_size` and `read_ahead` take the values `createTopic()` takes, 0 included, and
+         * an update can change them on any topic. They cannot be reset either.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -726,9 +860,88 @@ namespace Iggy {
          * @param mixed $tombstone_grace_micros
          * @param mixed $positions_resume_timeout_micros
          * @param mixed $long_term_rewrite_max_interval_micros
+         * @param mixed $read_cache_size
+         * @param mixed $read_ahead
          * @return void
          */
-        public function updateTopic(mixed $stream, mixed $topic, ?string $name = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, array $reset = [], ?array $raw = null, ?array $raw_reset = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null): void {}
+        public function updateTopic(mixed $stream, mixed $topic, ?string $name = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, array $reset = [], ?array $raw = null, ?array $raw_reset = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): void {}
+
+        /**
+         * Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
+         * in, and its sessions end.
+         *
+         * Null arguments keep the stored values, and an update that changes nothing is refused
+         * before anything is sent. `raw` and `raw_reset` reach keys this build does not know, and the
+         * server decides whether each one may be set or reset. `raw` is marked
+         * `#[\SensitiveParameter]`, because an unknown key may hold a secret.
+         *
+         * @param mixed $user_id
+         * @param string|null $username
+         * @param string|null $status
+         * @param array|null $raw
+         * @param array|null $raw_reset
+         * @return void
+         */
+        public function updateUser(mixed $user_id, ?string $username = null, ?string $status = null, ?array $raw = null, ?array $raw_reset = null): void {}
+    }
+
+    /**
+     * The nodes of a cluster, as the node that the client asked sees them.
+     */
+    class ClusterMetadata {
+        public readonly string $name;
+
+        /**
+         * One `Iggy\ClusterNode` per node.
+         *
+         * The nodes are rebuilt on each getter call, so cache the array in PHP if you read it more
+         * than once.
+         *
+         * @var array
+         */
+        public readonly array $nodes;
+
+        public function __construct() {}
+    }
+
+    /**
+     * One node of a `ClusterMetadata`.
+     */
+    class ClusterNode {
+        public readonly \Iggy\TransportEndpoints $endpoints;
+
+        /**
+         * The address that the node advertises to this client.
+         *
+         * @var string
+         */
+        public readonly string $ip;
+
+        public readonly string $name;
+
+        /**
+         * The id that `Client::sendBinaryRequestToReplica()` takes. The position of the node in
+         * the list is not an id.
+         *
+         * @var int
+         */
+        public readonly int $replica_id;
+
+        /**
+         * `leader` for the metadata leader, or `follower`.
+         *
+         * @var string
+         */
+        public readonly string $role;
+
+        /**
+         * `healthy`, `starting`, `stopping`, `unreachable`, `maintenance` or `unknown`.
+         *
+         * @var string
+         */
+        public readonly string $status;
+
+        public function __construct() {}
     }
 
     /**
@@ -816,6 +1029,28 @@ namespace Iggy {
          * @return \Iggy\CommitPolicy
          */
         public static function onRead(): \Iggy\CommitPolicy {}
+    }
+
+    /**
+     * The transport of a client and the server that it talks to, when the call was made.
+     */
+    class ConnectionInfo {
+        /**
+         * `tcp`, `quic`, `http` or `ws`.
+         *
+         * @var string
+         */
+        public readonly string $protocol;
+
+        /**
+         * The address of the metadata leader once the client knows it, and the configured address
+         * before that. Over HTTP, it is the API URL.
+         *
+         * @var string
+         */
+        public readonly string $server_address;
+
+        public function __construct() {}
     }
 
     /**
@@ -1043,6 +1278,49 @@ namespace Iggy {
     }
 
     /**
+     * A consumer group with its members.
+     */
+    class ConsumerGroupDetails {
+        public readonly int $id;
+
+        /**
+         * One `Iggy\ConsumerGroupMember` per member.
+         *
+         * The members are rebuilt on each getter call, so cache the array in PHP if you read it
+         * more than once.
+         *
+         * @var array
+         */
+        public readonly array $members;
+
+        public readonly int $members_count;
+
+        public readonly string $name;
+
+        public readonly int $partitions_count;
+
+        public function __construct() {}
+    }
+
+    /**
+     * One member of a `ConsumerGroupDetails`.
+     */
+    class ConsumerGroupMember {
+        public readonly int $id;
+
+        /**
+         * The ids of the partitions that the member reads.
+         *
+         * @var array
+         */
+        public readonly array $partitions;
+
+        public readonly int $partitions_count;
+
+        public function __construct() {}
+    }
+
+    /**
      * One page of the consumer groups of a topic, as `Client::getConsumerGroupsPage()` returns it.
      */
     class ConsumerGroupsPage {
@@ -1098,6 +1376,15 @@ namespace Iggy {
     enum Durability: string {
       case Replicated = 'replicated';
       case Persisted = 'persisted';
+    }
+
+    /**
+     * The user that `Client::loginUser()` signed in.
+     */
+    class IdentityInfo {
+        public readonly int $user_id;
+
+        public function __construct() {}
     }
 
     class MessageIterator implements \Iterator {
@@ -1869,7 +2156,7 @@ namespace Iggy {
       case Logout = 'logout';
       case Expired = 'expired';
     /**
-     * The user was deactivated or deleted.
+     * A user delete, deactivation, password change, or delete of the session's token.
      */
       case Revoked = 'revoked';
     }
@@ -1893,6 +2180,14 @@ namespace Iggy {
         public readonly ?array $derived_options;
 
         public readonly string $name;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
 
         /**
          * Options the creating client set, as `StreamDetails::$options` returns them, or null
@@ -2009,6 +2304,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
+
+        /**
          * Options the creating or updating client set, or null when `options_unreadable`.
          *
          * @var array|null
@@ -2081,6 +2384,14 @@ namespace Iggy {
         public readonly ?array $derived_options;
 
         public readonly string $name;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
 
         /**
          * Options the creating or updating client set, or null when `options_unreadable`.
@@ -2167,6 +2478,14 @@ namespace Iggy {
          * @var array|null
          */
         public readonly ?array $derived_options;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
 
         /**
          * Options the creating client set, or null when `options_unreadable`.
@@ -2333,6 +2652,13 @@ namespace Iggy {
      * One partition of a topic.
      */
     class Partition {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
         public readonly int $current_offset;
 
         public readonly int $id;
@@ -2748,6 +3074,14 @@ namespace Iggy {
         public function offset(): int {}
 
         /**
+         * Retrieves when the producer created the message, in microseconds. The server sets it for a
+         * message that it receives over HTTP.
+         *
+         * @return int
+         */
+        public function originTimestamp(): int {}
+
+        /**
          * Retrieves the partition this message belongs to.
          *
          * @return int
@@ -2773,6 +3107,24 @@ namespace Iggy {
          * @return int
          */
         public function timestamp(): int {}
+
+        /**
+         * Retrieves the user headers of the received message.
+         *
+         * The array is empty when the message has none, and when their bytes are not a list of
+         * key-value fields: a field that is cut off, a kind of 0, a field of 0 or more than 255
+         * bytes, or a key without a value. A well-formed list throws InvalidHeaderKind (4040) for a
+         * kind that this build does not know, and InvalidHeaderKey (4018) or InvalidHeaderValue
+         * (4019) for a field whose length does not fit its kind, such as a `uint32` of 3 bytes. The
+         * `key` and `value` of a header throw InvalidUtf8 (81) for a `string` that is not UTF-8,
+         * and InvalidHeaderValue (4019) for a `bool` other than 0 or 1.
+         *
+         * They come in the order of their keys, not in the order of the producer. The headers are
+         * rebuilt on each call, so cache the array in PHP if you read it more than once.
+         *
+         * @return array
+         */
+        public function userHeaders(): array {}
     }
 
     /**
@@ -2790,13 +3142,25 @@ namespace Iggy {
         public readonly string $payload;
 
         /**
+         * The user headers in the order of their keys, rebuilt on each getter call.
+         *
+         * @var array
+         */
+        public readonly array $user_headers;
+
+        /**
          * Constructs a new `SendMessage` instance from a PHP string.
          *
          * PHP strings are byte strings, so this accepts both text and binary payloads.
+         * `user_headers` is a list of `Iggy\UserHeader`, and a key that comes twice is refused.
+         * `id` is an unsigned 128-bit number, as an int or a decimal string. Null and 0 give the
+         * message a random id when it is sent.
          *
          * @param string $data
+         * @param array|null $user_headers
+         * @param mixed $id
          */
-        public function __construct(string $data) {}
+        public function __construct(string $data, ?array $user_headers = null, mixed $id = null) {}
     }
 
     /**
@@ -2847,7 +3211,7 @@ namespace Iggy {
     }
 
     /**
-     * One stream of a `StreamsPage`.
+     * One stream of `Client::getStreams()` or of a `StreamsPage`.
      */
     class Stream {
         /**
@@ -2895,6 +3259,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating client set, as option name to scalar value. Key material is
          * never returned.
          *
@@ -2918,6 +3290,13 @@ namespace Iggy {
     }
 
     class StreamDetails {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
         /**
          * Options the server filled in, including the read-only encryption projections.
          *
@@ -2956,6 +3335,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating client set, as option name to scalar value. Key material is
          * never returned.
          *
@@ -2970,6 +3357,18 @@ namespace Iggy {
          * @var string|null
          */
         public readonly ?string $shadow_origin;
+
+        public readonly int $size_bytes;
+
+        /**
+         * One `Iggy\Topic` per topic of the stream.
+         *
+         * The topics are rebuilt on each getter call, so cache the array in PHP if you read it more
+         * than once.
+         *
+         * @var array
+         */
+        public readonly array $topics;
 
         public readonly int $topics_count;
 
@@ -3018,7 +3417,7 @@ namespace Iggy {
     }
 
     /**
-     * One topic of a `TopicsPage`.
+     * One topic of a `StreamDetails`, of `Client::getTopics()` or of a `TopicsPage`.
      */
     class Topic {
         /**
@@ -3077,6 +3476,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating or updating client set, as option name to scalar value.
          * Integers above `PHP_INT_MAX`, such as never-expire and unlimited
          * (18446744073709551615), are decimal strings.
@@ -3104,6 +3511,24 @@ namespace Iggy {
          * @var mixed
          */
         public readonly mixed $positions_resume_timeout_micros;
+
+        /**
+         * The most that readahead fetches in front of a sequential reader of the topic, in bytes (a
+         * decimal string above `PHP_INT_MAX`). 0 turns readahead off. Null when the topic sets none,
+         * and each node applies its own `[tiered_storage] read_ahead`.
+         *
+         * @var mixed
+         */
+        public readonly mixed $read_ahead;
+
+        /**
+         * The memory each node keeps for what the topic's reads fetch from the object store, in
+         * bytes (a decimal string above `PHP_INT_MAX`). 0 keeps nothing they fetch. Null when the
+         * topic sets none, and each node applies its own `[tiered_storage] read_cache_size`.
+         *
+         * @var mixed
+         */
+        public readonly mixed $read_cache_size;
 
         public readonly int $size_bytes;
 
@@ -3135,6 +3560,13 @@ namespace Iggy {
          * @var mixed
          */
         public readonly mixed $consumer_offset_upload_interval_micros;
+
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
 
         /**
          * Options the server filled in from its catalog defaults.
@@ -3176,6 +3608,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating or updating client set, as option name to scalar value.
          * Integers above `PHP_INT_MAX`, such as never-expire and unlimited
          * (18446744073709551615), are decimal strings.
@@ -3215,6 +3655,26 @@ namespace Iggy {
         public readonly mixed $positions_resume_timeout_micros;
 
         /**
+         * The most that readahead fetches in front of a sequential reader of the topic, in bytes (a
+         * decimal string above `PHP_INT_MAX`). 0 turns readahead off. Null when the topic sets none,
+         * and each node applies its own `[tiered_storage] read_ahead`.
+         *
+         * @var mixed
+         */
+        public readonly mixed $read_ahead;
+
+        /**
+         * The memory each node keeps for what the topic's reads fetch from the object store, in
+         * bytes (a decimal string above `PHP_INT_MAX`). 0 keeps nothing they fetch. Null when the
+         * topic sets none, and each node applies its own `[tiered_storage] read_cache_size`.
+         *
+         * @var mixed
+         */
+        public readonly mixed $read_cache_size;
+
+        public readonly int $size_bytes;
+
+        /**
          * How long the tombstone and the objects of the deleted topic stay in the object store, in
          * microseconds (a decimal string above `PHP_INT_MAX`). Null when the topic sets none, and
          * each node applies its own `[geo] tombstone_grace`.
@@ -3238,7 +3698,8 @@ namespace Iggy {
      *
      * Only `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize` are
      * resettable in this release. The server refuses every other case with its own category. The
-     * durations of a geo topic, from `FreshUploadInterval` on, have no default to return to.
+     * durations of a geo topic, from `FreshUploadInterval` on, and the read cache settings,
+     * `ReadCacheSize` and `ReadAhead`, have no default to return to.
      */
     enum TopicOptionKey: string {
       case Name = 'name';
@@ -3265,6 +3726,8 @@ namespace Iggy {
       case TombstoneGrace = 'tombstone_grace';
       case PositionsResumeTimeout = 'positions_resume_timeout';
       case LongTermRewriteMaxInterval = 'long_term_rewrite_max_interval';
+      case ReadCacheSize = 'read_cache_size';
+      case ReadAhead = 'read_ahead';
     }
 
     /**
@@ -3293,6 +3756,66 @@ namespace Iggy {
     }
 
     /**
+     * The ports of a `ClusterNode`.
+     */
+    class TransportEndpoints {
+        public readonly int $http;
+
+        public readonly int $quic;
+
+        public readonly int $tcp;
+
+        public readonly int $websocket;
+
+        public function __construct() {}
+    }
+
+    /**
+     * One user header of a message: a key and a value, each with its kind.
+     *
+     * Keys of different kinds can hold the same bytes, so the headers of a message are a list. If
+     * every key is a string, `array_column($message->userHeaders(), 'value', 'key')` gives the
+     * values by key.
+     */
+    class UserHeader {
+        /**
+         * The key in the PHP type of its kind, as `value` gives the value.
+         *
+         * @var mixed
+         */
+        public readonly mixed $key;
+
+        public readonly string $key_kind;
+
+        /**
+         * The value in the PHP type of its kind. An integer above `PHP_INT_MAX` and every 128-bit
+         * integer is a decimal string.
+         *
+         * @var mixed
+         */
+        public readonly mixed $value;
+
+        public readonly string $value_kind;
+
+        /**
+         * A null kind is the one of the PHP type: `string`, `int64`, `float64` or `bool`.
+         *
+         * `string` takes a UTF-8 string and `raw` any string, both of 1 to 255 bytes. `bool` takes a
+         * bool. `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16` and `uint32` take an int in their
+         * range. `uint64`, `int128` and `uint128` also take a decimal string, because a PHP int ends
+         * at `PHP_INT_MAX`. `float32` and `float64` take a float or an int. A key or a value that does
+         * not fit its kind throws here. A string of a wrong length throws `InvalidHeaderKey` (4018)
+         * or `InvalidHeaderValue` (4019).
+         *
+         * @param mixed $key
+         * @param mixed $value
+         * @param string|null $key_kind
+         * @param string|null $value_kind
+         */
+        public function __construct(mixed $key, mixed $value, ?string $key_kind = null, ?string $value_kind = null) {}
+    }
+
+    /**
      * One user of a `UsersPage`.
      */
     class UserInfo {
@@ -3313,11 +3836,74 @@ namespace Iggy {
         public readonly int $id;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating client set, as option name to scalar value.
          *
          * @var array
          */
         public readonly array $options;
+
+        /**
+         * `active` or `inactive`.
+         *
+         * @var string
+         */
+        public readonly string $status;
+
+        public readonly string $username;
+
+        public function __construct() {}
+    }
+
+    /**
+     * A user with its permissions.
+     */
+    class UserInfoDetails {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
+        /**
+         * Options the server filled in.
+         *
+         * @var array
+         */
+        public readonly array $derived_options;
+
+        public readonly int $id;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
+         * Options the creating client set, as option name to scalar value.
+         *
+         * @var array
+         */
+        public readonly array $options;
+
+        /**
+         * The permissions in the arrays that `Client::createUser()` takes, with every flag, or null
+         * when the user has none.
+         *
+         * @var array|null
+         */
+        public readonly ?array $permissions;
 
         /**
          * `active` or `inactive`.

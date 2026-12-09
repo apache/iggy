@@ -19,10 +19,11 @@ use crate::shard_allocator::ShardingError;
 use consensus::VsrStateError;
 use iggy_binary_protocol::Operation;
 use metadata::impls::recovery::RecoveryError;
-use partitions::PartitionRecoveryError;
+use partitions::{PartitionRecoveryError, StoreViewRequest};
 use server_common::log::LogError;
 use shard::ShardCtorError;
 use std::error::Error as _;
+use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -32,9 +33,18 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[non_exhaustive]
 pub enum ServerError {
     #[error(
-        "storage at {path} does not match this build's storage format; startup refused without modifying data. No in-place upgrade is supported"
+        "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade of this storage is supported",
+        StorageMarkerText(.found.as_deref()),
+        StorageMarkerText(Some(*.expected))
     )]
-    UnsupportedStorage { path: PathBuf },
+    UnsupportedStorage {
+        path: PathBuf,
+        /// The first bytes of the marker file. `None` for a directory that
+        /// holds files and no marker file.
+        found: Option<Vec<u8>>,
+        /// The marker of this build.
+        expected: &'static [u8],
+    },
     #[error("cannot validate or publish the storage format at {path}: {source}")]
     StorageFormatIo {
         path: PathBuf,
@@ -225,6 +235,12 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot read or write the partition storage revision at {path}: {source}")]
+    PartitionStorageRevisionIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to read or write partition retirement fence at {dir}: {source}")]
     PartitionRetirementFenceIo {
         dir: PathBuf,
@@ -324,6 +340,42 @@ pub enum ServerError {
         partition_id: usize,
         namespace_raw: u64,
     },
+    /// The partition of a tiered topic found no chain file, and something
+    /// below its local front may have left the disk. Boot leaves it unbuilt,
+    /// and the reconciler loads it again with what `request` reads from the
+    /// store.
+    #[error(
+        "partition {stream_id}/{topic_id}/{partition_id} found no segment chain, and the offsets \
+         {} to {} below its local log wait for the object store",
+        request.from,
+        request.front.saturating_sub(1)
+    )]
+    PartitionChainMissing {
+        stream_id: usize,
+        topic_id: usize,
+        partition_id: usize,
+        request: Box<StoreViewRequest>,
+    },
+    /// The loader wrote the chain it rebuilt from the store. Its caller loads
+    /// the partition once more over that chain, so recovery checks it by the
+    /// rules of any other chain.
+    #[error(
+        "partition {stream_id}/{topic_id}/{partition_id} rebuilt its segment chain from the \
+         object store"
+    )]
+    PartitionChainRebuilt {
+        stream_id: usize,
+        topic_id: usize,
+        partition_id: usize,
+    },
+    #[error(
+        "the rebuild of the segment chain at {dir} could not read an anchor or write the chain"
+    )]
+    PartitionChainRebuildIo {
+        dir: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(
         "shard {shard_id} aborted while waiting for shard-0 to broadcast the metadata \
          factory bundle; shard 0 dropped its sender (most likely it failed to recover)"
@@ -349,6 +401,25 @@ pub enum ServerError {
     ClusterReplicaCountTooLarge { count: usize },
     #[error("cluster mode requires --replica-id to identify the current node")]
     MissingReplicaId,
+    #[error(transparent)]
+    Join(Box<crate::join::JoinError>),
+    #[error(transparent)]
+    StorageIdentity(#[from] crate::storage_identity::StorageIdentityError),
+    #[error(transparent)]
+    RetiredNodes(#[from] crate::retired_nodes::RetiredNodesError),
+    #[error("--lost-voter needs cluster.enabled=true")]
+    LostVoterRequiresCluster,
+    #[error("--lost-voter is for a voter of the roster, and node {slot} runs as a learner")]
+    LostVoterFromLearner { slot: u8 },
+    #[error("--lost-voter {node} names no voter of cluster.nodes")]
+    LostVoterOutsideRoster { node: u8 },
+    #[error("--lost-voter {node} names this node")]
+    LostVoterIsSelf { node: u8 },
+    #[error(
+        "--lost-voter names {lost} of {voters} voters, which leaves fewer than a view-change \
+         quorum to elect a primary"
+    )]
+    LostVotersLeaveNoQuorum { lost: u32, voters: usize },
     #[error(
         "committed metadata places partition {namespace_raw} on node {node}, but the cluster \
          has {nodes} nodes; adding or removing nodes is not supported"
@@ -502,6 +573,22 @@ pub enum ServerError {
     },
     #[error("geo peer {origin:?} can never be read: {reason}")]
     GeoPeer { origin: String, reason: String },
+    #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
+    GeoPeerCopy { origin: String, reason: String },
+}
+
+/// A storage format marker as a refusal prints it, `None` for no marker
+/// file. A marker file can hold any bytes, so they print lossy and escaped:
+/// no control byte reaches the terminal of the operator.
+struct StorageMarkerText<'a>(Option<&'a [u8]>);
+
+impl fmt::Display for StorageMarkerText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(marker) => write!(formatter, "{:?}", String::from_utf8_lossy(marker)),
+            None => formatter.write_str("absent"),
+        }
+    }
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]
@@ -565,6 +652,12 @@ fn format_shard_failures(failures: &[ShardJoinFailure]) -> String {
 impl From<iggy_common::IggyError> for ServerError {
     fn from(source: iggy_common::IggyError) -> Self {
         Self::Iggy(Box::new(source))
+    }
+}
+
+impl From<crate::join::JoinError> for ServerError {
+    fn from(source: crate::join::JoinError) -> Self {
+        Self::Join(Box::new(source))
     }
 }
 

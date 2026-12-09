@@ -33,6 +33,7 @@
 use crate::stm::walk::Directed;
 use std::collections::BTreeSet;
 use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 /// Arena addressed by stable `usize` keys, allocating the lowest free key.
 #[derive(Debug, Clone)]
@@ -156,6 +157,17 @@ impl<T> IdSlab<T> {
         Iter { inner }
     }
 
+    /// Every slot from `key` on, ascending by key, `None` for an unoccupied
+    /// one. A walk that must bound the slots it reads uses this:
+    /// [`Self::iter_from`] passes any run of unoccupied slots in one step.
+    pub fn slots_from(&self, key: usize) -> impl Iterator<Item = (usize, Option<&T>)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(key)
+            .map(|(key, slot)| (key, slot.as_ref()))
+    }
+
     /// Occupied keys below `key`, ascending; `.rev()` walks them descending.
     #[must_use]
     pub fn iter_before(&self, key: usize) -> Iter<'_, T> {
@@ -182,6 +194,15 @@ impl<T> IdSlab<T> {
         IterMut {
             inner: self.entries.iter_mut().enumerate(),
         }
+    }
+}
+
+impl<T: Clone> IdSlab<Arc<T>> {
+    /// The value at `key` for writing, copied first when another holder, such
+    /// as a checkpoint capture, shares it. Call it only once the write is
+    /// certain: a write that changes nothing still pays the copy.
+    pub fn make_mut(&mut self, key: usize) -> Option<&mut T> {
+        self.get_mut(key).map(Arc::make_mut)
     }
 }
 
@@ -345,6 +366,30 @@ mod tests {
     }
 
     #[test]
+    fn given_gaps_when_reading_slots_from_a_key_should_yield_unoccupied_slots_too() {
+        let mut slab: IdSlab<char> = IdSlab::new();
+        for value in ['a', 'b', 'c', 'd'] {
+            slab.insert(value);
+        }
+        slab.remove(1);
+        slab.remove(3);
+
+        let slots = |from| {
+            slab.slots_from(from)
+                .map(|(key, slot)| (key, slot.copied()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            slots(0),
+            [(0, Some('a')), (1, None), (2, Some('c')), (3, None)]
+        );
+        assert_eq!(slots(3), [(3, None)]);
+        assert_eq!(slots(4), []);
+        assert_eq!(slots(usize::MAX), []);
+    }
+
+    #[test]
     fn given_gaps_when_walking_after_a_key_should_yield_occupied_keys_past_it_in_both_directions() {
         let mut slab: IdSlab<char> = IdSlab::new();
         for value in ['a', 'b', 'c', 'd', 'e', 'f'] {
@@ -478,5 +523,10 @@ mod tests {
 
         let seen: Vec<(usize, char)> = slab.iter().map(|(key, value)| (key, *value)).collect();
         assert_eq!(seen, vec![(1, 'b'), (3, 'd')]);
+        assert_eq!(
+            slab.into_iter().collect::<Vec<_>>(),
+            [(1, 'b'), (3, 'd')],
+            "an owned walk must yield the same entries"
+        );
     }
 }

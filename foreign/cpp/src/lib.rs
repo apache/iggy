@@ -79,6 +79,7 @@ mod ffi {
         geo_mode: GeoMode,
         /// Each one unset on a normal topic.
         geo_durations: GeoTopicDurations,
+        read_cache: TopicReadCache,
         messages_count: u64,
         partitions_count: u32,
         /// Options the creating client set explicitly. Carried as
@@ -131,6 +132,7 @@ mod ffi {
         geo_mode: GeoMode,
         /// See [`Topic::geo_durations`].
         geo_durations: GeoTopicDurations,
+        read_cache: TopicReadCache,
         messages_count: u64,
         partitions_count: u32,
         partitions: Vec<Partition>,
@@ -205,6 +207,18 @@ mod ffi {
         positions_resume_timeout_micros: u64,
         has_long_term_rewrite_max_interval: bool,
         long_term_rewrite_max_interval_micros: u64,
+    }
+
+    /// The read cache settings of a topic in bytes, each overriding the
+    /// `[tiered_storage]` server setting of the same name on every node. A
+    /// `has_` flag is false when the topic leaves its setting to that node
+    /// setting. Zero is a value that turns the setting off.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct TopicReadCache {
+        has_read_cache_size: bool,
+        read_cache_size: u64,
+        has_read_ahead: bool,
+        read_ahead: u64,
     }
 
     #[repr(u8)]
@@ -414,6 +428,14 @@ mod ffi {
         prefetch_messages: u32,
         /// Hands over again the messages that a seek back reads twice.
         allow_replay: bool,
+        /// A group consumer joins only a group that exists, also when it joins
+        /// again after a session loss, and creates none. A group that the
+        /// lookup before the join does not find fails with
+        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
+        /// between that lookup and the join fails with ConsumerGroupIdNotFound
+        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// either way. A standalone consumer ignores it.
+        do_not_create_group: bool,
     }
 
     /// One message that a consumer handed over.
@@ -626,6 +648,19 @@ mod ffi {
         nodes: Vec<ClusterNode>,
     }
 
+    /// The transport of a client and the address of the metadata primary that
+    /// it knows.
+    struct ConnectionInfo {
+        /// tcp, quic, http or ws.
+        protocol: String,
+        /// The endpoint of the metadata primary as soon as a cluster roster
+        /// names it, also before the client has an open link to that node.
+        /// Before that the endpoint of the first link that answered `connect`,
+        /// and without one the configured address. Over HTTP, the URL of the
+        /// API.
+        server_address: String,
+    }
+
     struct GlobalPermissions {
         manage_servers: bool,
         read_servers: bool,
@@ -782,6 +817,7 @@ mod ffi {
         has_geo_mode: bool,
         geo_mode: String,
         geo_durations: GeoTopicDurations,
+        read_cache: TopicReadCache,
         raw_options: Vec<HeaderEntry>,
     }
 
@@ -806,6 +842,8 @@ mod ffi {
         local_retention_size: String,
         /// Set-only: none of the durations can be reset.
         geo_durations: GeoTopicDurations,
+        /// Set-only, as the durations are.
+        read_cache: TopicReadCache,
         reset: Vec<String>,
         raw_reset: Vec<String>,
         raw_options: Vec<HeaderEntry>,
@@ -1081,7 +1119,7 @@ mod ffi {
             error_info: &mut ErrorInfo,
         ) -> Result<LoginInfo>;
         fn logout_user(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
-        fn connect(self: &Client) -> Result<()>;
+        fn connect(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         fn resolve_operation(
             self: &Client,
             op: u64,
@@ -1101,15 +1139,20 @@ mod ffi {
             options: StreamUpdateOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_streams(self: &Client) -> Result<Vec<Stream>>;
-        /// Reads one page of the streams. An invalid query fails with
-        /// InvalidCommand (3) before anything is sent, as on the other page calls.
+        fn get_streams(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<Stream>>;
+        /// Reads one page of the streams the caller may read. An invalid query fails
+        /// with InvalidCommand (3) before anything is sent, as on the other page calls.
         fn get_streams_page(
             self: &Client,
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<StreamsPage>;
-        fn get_stream(self: &Client, stream_id: Identifier) -> Result<StreamDetails>;
+        /// Empty when the stream does not exist: cxx has no `Option`.
+        fn get_stream(
+            self: &Client,
+            stream_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<StreamDetails>>;
         fn delete_stream(
             self: &Client,
             stream_id: Identifier,
@@ -1122,12 +1165,18 @@ mod ffi {
             options: TopicCreateOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<TopicDetails>;
+        /// Empty when the stream or the topic does not exist.
         fn get_topic(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-        ) -> Result<TopicDetails>;
-        fn get_topics(self: &Client, stream_id: Identifier) -> Result<Vec<Topic>>;
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<TopicDetails>>;
+        fn get_topics(
+            self: &Client,
+            stream_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<Topic>>;
         fn get_topics_page(
             self: &Client,
             stream_id: Identifier,
@@ -1175,16 +1224,20 @@ mod ffi {
             name: String,
             error_info: &mut ErrorInfo,
         ) -> Result<ConsumerGroupDetails>;
+        /// Empty when the consumer group does not exist, and over HTTP also
+        /// when the stream or the topic does not exist.
         fn get_consumer_group(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
             group_id: Identifier,
-        ) -> Result<ConsumerGroupDetails>;
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<ConsumerGroupDetails>>;
         fn get_consumer_groups(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
+            error_info: &mut ErrorInfo,
         ) -> Result<Vec<ConsumerGroup>>;
         fn get_consumer_groups_page(
             self: &Client,
@@ -1232,6 +1285,7 @@ mod ffi {
             partition_id: u32,
             consumer_kind: String,
             consumer_id: Identifier,
+            error_info: &mut ErrorInfo,
         ) -> Result<ConsumerOffsetInfo>;
         fn delete_consumer_offset(
             self: &Client,
@@ -1455,14 +1509,22 @@ mod ffi {
             messages: Vec<IggyMessageToSend>,
             error_info: &mut ErrorInfo,
         ) -> Result<SendMessagesResponse>;
-        fn get_stats(self: &Client) -> Result<Stats>;
-        fn get_me(self: &Client) -> Result<ClientInfoDetails>;
-        fn get_client(self: &Client, client_id: u32) -> Result<ClientInfoDetails>;
-        fn get_clients(self: &Client) -> Result<Vec<ClientInfo>>;
+        fn get_stats(self: &Client, error_info: &mut ErrorInfo) -> Result<Stats>;
+        fn get_me(self: &Client, error_info: &mut ErrorInfo) -> Result<ClientInfoDetails>;
+        fn get_client(
+            self: &Client,
+            client_id: u32,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClientInfoDetails>;
+        fn get_clients(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<ClientInfo>>;
         /// Serves the option catalog of one scope, named "topic", "stream" or
         /// "user". A scope with no keys yet answers with an empty vector, which
         /// is an empty catalog rather than a failure.
-        fn describe_options(self: &Client, scope: String) -> Result<Vec<OptionSpec>>;
+        fn describe_options(
+            self: &Client,
+            scope: String,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<OptionSpec>>;
         /// Reads one page of the metadata change log or of the current state.
         /// Needs root or the global manage_servers permission. An invalid
         /// query fails with InvalidCommand (3) before anything is sent.
@@ -1508,12 +1570,14 @@ mod ffi {
             bytes: &[u8],
             error_info: &mut ErrorInfo,
         ) -> Result<MetadataCurrentItem>;
-        fn ping(self: &Client) -> Result<()>;
+        fn ping(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         fn heartbeat_interval(self: &Client) -> u64;
+        fn get_connection_info(self: &Client) -> ConnectionInfo;
         fn snapshot(
             self: &Client,
             snapshot_compression: String,
             snapshot_types: Vec<String>,
+            error_info: &mut ErrorInfo,
         ) -> Result<Vec<u8>>;
         fn send_binary_request(
             self: &Client,
@@ -1529,8 +1593,8 @@ mod ffi {
             error_info: &mut ErrorInfo,
         ) -> Result<Vec<u8>>;
 
-        fn disconnect(self: &Client) -> Result<()>;
-        fn shutdown(self: &Client) -> Result<()>;
+        fn disconnect(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
+        fn shutdown(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         // fn subscribe_events(self: &Client) -> Result<()>;
         fn delete_segments(
             self: &Client,
@@ -1540,8 +1604,12 @@ mod ffi {
             segments_count: u32,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_user(self: &Client, user_id: Identifier) -> Result<UserInfoDetails>;
-        fn get_users(self: &Client) -> Result<Vec<UserInfo>>;
+        fn get_user(
+            self: &Client,
+            user_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<UserInfoDetails>;
+        fn get_users(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<UserInfo>>;
         fn get_users_page(
             self: &Client,
             query: NamedPageQuery,
@@ -1583,17 +1651,24 @@ mod ffi {
             new_password: String,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_cluster_metadata(self: &Client) -> Result<ClusterMetadata>;
+        fn get_cluster_metadata(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClusterMetadata>;
         /// Retires the geo origin of a datacenter that never returns. Needs
         /// root or the global manage_servers permission.
         fn retire_geo_origin(self: &Client, origin: &str, error_info: &mut ErrorInfo)
         -> Result<()>;
-        fn get_personal_access_tokens(self: &Client) -> Result<Vec<PersonalAccessTokenInfo>>;
+        fn get_personal_access_tokens(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<PersonalAccessTokenInfo>>;
         fn create_personal_access_token(
             self: &Client,
             name: String,
             expiry_kind: String,
             expiry_value: u64,
+            error_info: &mut ErrorInfo,
         ) -> Result<String>;
         fn delete_personal_access_token(
             self: &Client,
@@ -1609,9 +1684,9 @@ mod ffi {
         fn set_numeric(self: &mut Identifier, id: u32) -> Result<()>;
 
         /// Builds and initializes a consumer named `name`. With `group` it is a
-        /// member of the consumer group `name`, which it creates if needed,
-        /// joins here and leaves in `close`. Otherwise it reads the partitions
-        /// of `options`.
+        /// member of the consumer group `name`, which it creates if needed
+        /// unless `options` set `do_not_create_group`, joins here and leaves in
+        /// `close`. Otherwise it reads the partitions of `options`.
         fn consumer(
             self: &Client,
             name: String,

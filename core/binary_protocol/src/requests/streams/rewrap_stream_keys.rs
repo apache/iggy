@@ -159,6 +159,11 @@ mod tests {
         golden.extend_from_slice(&[0x5A; WRAPPED_STREAM_KEY_LENGTH]);
         assert_eq!(bytes.as_ref(), golden.as_slice());
         assert_eq!(single.encoded_size(), golden.len());
+        // The densest body: its count equals the entries the body can hold.
+        assert_eq!(
+            RewrapStreamKeysRequest::decode(&bytes),
+            Ok((single, bytes.len()))
+        );
 
         let several = RewrapStreamKeysRequest {
             entries: vec![entry(1, 2), entry(2, 3), entry(9, 1)],
@@ -185,16 +190,29 @@ mod tests {
         trailing.push(0);
         assert!(RewrapStreamKeysRequest::decode(&trailing).is_err());
 
+        let one_entry = RewrapStreamKeysRequest {
+            entries: vec![entry(1, 1)],
+        }
+        .to_bytes()
+        .to_vec();
         let set_length_at = 4 + 4 + 8 + KEY_FINGERPRINT_LENGTH;
         for invalid in [0u8, 77, 255] {
-            let mut body = RewrapStreamKeysRequest {
-                entries: vec![entry(1, 1)],
-            }
-            .to_bytes()
-            .to_vec();
+            let mut body = one_entry.clone();
             body[set_length_at] = invalid;
-            assert!(RewrapStreamKeysRequest::decode(&body).is_err(), "{invalid}");
+            assert_eq!(
+                RewrapStreamKeysRequest::decode(&body),
+                Err(validation(
+                    "rewrap set length is not one to three envelopes"
+                )),
+                "{invalid}"
+            );
         }
+        let mut overcounted = one_entry;
+        overcounted[..4].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            RewrapStreamKeysRequest::decode(&overcounted),
+            Err(validation("rewrap entry count exceeds the body"))
+        );
         let oversized_count = [0xFF, 0xFF, 0xFF, 0xFF];
         assert!(RewrapStreamKeysRequest::decode(&oversized_count).is_err());
     }
