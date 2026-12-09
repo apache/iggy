@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PollingStrategy;
@@ -27,12 +28,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import static org.apache.iggy.client.async.reader.FakeGeoCatalog.serverError;
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.apache.iggy.client.async.reader.IggyConsumerTest.auto;
@@ -161,6 +164,90 @@ class IggyConsumerRevocationTest {
             FakeTransport.Read read = nextReadOf(transport, 1L);
             assertThat(read.targets().get(1L)).isEqualTo(PollingStrategy.next());
             read.answer(section(1, stored));
+            assertMessage(second, 1, stored);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** Another member can own the partition until the sync after the join grants it, so the reader waits for it. */
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldReadNothingAfterALostMembershipUntilTheSyncGrantsThePartition(PollOptions options) throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, options);
+        try {
+            assignment(transport, 1L);
+            transport.nextRead().answer(section(1, 0));
+            assertMessage(consumer.next(), 1, 0);
+            FakeTransport.Read prefetch = nextReadOf(transport, 1L);
+            CompletableFuture<Optional<ConsumerGroupAssignment>> replacement = loseMembership(transport);
+            CompletableFuture<ReceivedMessage> second = consumer.next();
+
+            prefetch.answer(section(1, 1));
+
+            assertThat(transport.readsNothingFor(RETRY_INTERVAL.multipliedBy(3)))
+                    .as("the reader reads nothing before the sync grants the partition")
+                    .isTrue();
+            assertThat(second).isNotDone();
+            replacement.complete(Optional.of(new ConsumerGroupAssignment(2, List.of(1L))));
+            long stored = options.autoCommit().isPresent() ? 1 : 0;
+            FakeTransport.Read read = nextReadOf(transport, 1L);
+            assertThat(read.targets().get(1L)).isEqualTo(PollingStrategy.next());
+            read.answer(section(1, stored));
+            assertMessage(second, 1, stored);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The partition starts over after a lost membership, so a commit below its earlier first delivery still stores. */
+    @Test
+    void shouldStoreACommitBelowTheFirstDeliveryOfTheLostMembership() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = IggyConsumer.build(PartitionReader.builder(transport)
+                        .start(PollingStrategy.offset(BigInteger.TEN))
+                        .options(MANUAL)
+                        .retryInterval(RETRY_INTERVAL))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            assignment(transport, 1L);
+            transport.nextRead().answer(section(1, 10));
+            assertMessage(consumer.next(), 1, 10);
+            FakeTransport.Read prefetch = nextReadOf(transport, 1L);
+            CompletableFuture<Optional<ConsumerGroupAssignment>> replacement = loseMembership(transport);
+            prefetch.answer(section(1, 11));
+            replacement.complete(Optional.of(new ConsumerGroupAssignment(2, List.of(1L))));
+
+            CompletableFuture<ReceivedMessage> second = consumer.next();
+            nextReadOf(transport, 1L).answer(section(1, 0));
+            ReceivedMessage rejoined = second.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            consumer.commit(rejoined.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.stores).containsExactly(new FakeTransport.Store(1, 0));
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The loss drops the queued error of a stopped partition, so the partition reads again once it is granted. */
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldReadAgainAfterALostMembershipDroppedAQueuedReadError(PollOptions options) throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, options);
+        try {
+            assignment(transport, 1L);
+            transport.nextRead().answer(section(1, 0));
+            assertMessage(consumer.next(), 1, 0);
+            nextReadOf(transport, 1L).reply().completeExceptionally(serverError(IggyErrorCode.INVALID_SIZE_BYTES));
+            CompletableFuture<Optional<ConsumerGroupAssignment>> replacement = loseMembership(transport);
+            replacement.complete(Optional.of(new ConsumerGroupAssignment(2, List.of(1L))));
+
+            CompletableFuture<ReceivedMessage> second = consumer.next();
+            long stored = options.autoCommit().isPresent() ? 1 : 0;
+            nextReadOf(transport, 1L).answer(section(1, stored));
+
             assertMessage(second, 1, stored);
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);

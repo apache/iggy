@@ -81,6 +81,12 @@ final class Partition {
     // The server refused a read with NotPrimary, so the partition reads nothing until the next lookup of the groups
     // ends.
     boolean misrouted;
+    // Under Manual and Auto, the membership was lost, and another member can own the partition. It reads and hands
+    // over nothing until a sync grants it again.
+    boolean ungranted;
+    // After a lost membership, the next delivery starts the delivered, committed and counted positions again. Until
+    // then a checkpoint delivered before the loss still commits.
+    boolean restartsDelivery;
     Checkpoint counted;
     Checkpoint stored;
     long sinceStore;
@@ -96,5 +102,32 @@ final class Partition {
                 && owners.named(checkpoint.context())
                 && checkpoint.offset().compareTo(firstDelivered) >= 0
                 && checkpoint.offset().compareTo(delivered.offset()) <= 0;
+    }
+
+    /**
+     * After a lost membership under {@code Manual} and {@code Auto}, reads and hands over nothing until a sync grants
+     * the partition again. It then reads from the stored offset, and its next delivery starts again.
+     */
+    void awaitGrant() {
+        ungranted = true;
+        position = PollingStrategy.next();
+        fromRead = false;
+        stopped = null;
+        received = null;
+        restartsDelivery = true;
+    }
+
+    /** The first delivery of a generation, or the first after a lost membership, starts the delivered positions. */
+    void startDelivery(BigInteger first) {
+        if (restartsDelivery) {
+            restartsDelivery = false;
+            firstDelivered = null;
+            committed = null;
+            counted = null;
+            sinceStore = 0;
+        }
+        if (firstDelivered == null) {
+            firstDelivered = first;
+        }
     }
 }

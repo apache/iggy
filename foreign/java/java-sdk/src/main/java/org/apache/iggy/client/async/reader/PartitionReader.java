@@ -261,9 +261,7 @@ public final class PartitionReader implements AutoCloseable {
         return call(() -> {
             Partition partition = partitions.get(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
-                if (partition.firstDelivered == null) {
-                    partition.firstDelivered = checkpoint.offset();
-                }
+                partition.startDelivery(checkpoint.offset());
                 partition.delivered = checkpoint;
             }
             return null;
@@ -859,6 +857,7 @@ public final class PartitionReader implements AutoCloseable {
             for (Partition partition : turn.values()) {
                 if (partition.inFlight
                         || partition.misrouted
+                        || partition.ungranted
                         || !partition.seeks.isEmpty()
                         || partition.stopped != null
                         || !due(now, partition.retryAt)) {
@@ -947,6 +946,7 @@ public final class PartitionReader implements AutoCloseable {
             if (partition != null
                     && !partition.inFlight
                     && !partition.misrouted
+                    && !partition.ungranted
                     && partition.seeks.isEmpty()
                     && partition.stopped == null
                     && partition.gapFrom == null
@@ -1629,7 +1629,7 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * After a lost membership, as after a lost session, its owners are gone, and no partition that left can store. The
      * refusals came from the lost membership, so each partition counts them again and reads at once. Under
-     * {@code Manual} and {@code Auto} another member can own it until the next sync, so it reads from the stored offset.
+     * {@code Manual} and {@code Auto} another member can own it until the next sync grants it again.
      */
     private void loseMembership() {
         joinedSinceSync = true;
@@ -1641,10 +1641,8 @@ public final class PartitionReader implements AutoCloseable {
             if (!onRead) {
                 queue.removeIf(entry -> entry.partition == partition.id);
                 partition.generation = ++lastGeneration;
-                assignedGenerations.put(partition.id, partition.generation);
-                partition.position = PollingStrategy.next();
-                partition.received = null;
-                partition.fromRead = false;
+                assignedGenerations.remove(partition.id);
+                partition.awaitGrant();
             }
         });
     }
@@ -1681,9 +1679,13 @@ public final class PartitionReader implements AutoCloseable {
             }
         }
         for (Long id : assigned) {
-            if (!partitions.containsKey(id)) {
+            Partition partition = partitions.get(id);
+            if (partition == null) {
                 addPartition(id);
                 changed = true;
+            } else if (partition.ungranted) {
+                partition.ungranted = false;
+                assignedGenerations.put(id, partition.generation);
             }
         }
         if (changed) {
@@ -1749,9 +1751,7 @@ public final class PartitionReader implements AutoCloseable {
 
     private void delivered(Partition partition, PolledMessages batch) {
         Checkpoint last = batch.checkpoint().orElseThrow();
-        if (partition.firstDelivered == null) {
-            partition.firstDelivered = batch.messages().get(0).header().offset();
-        }
+        partition.startDelivery(batch.messages().get(0).header().offset());
         partition.delivered = last;
         CommitAfter after = autoCommit.map(AutoCommit::after).orElse(CommitAfter.MARKED);
         if (after == CommitAfter.DELIVERY) {
