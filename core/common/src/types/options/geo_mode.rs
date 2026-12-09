@@ -21,8 +21,9 @@ use strum::{AsRefStr, Display, EnumString};
 use super::Durability;
 
 /// How a geo topic writes its messages and how they reach the other
-/// datacenters. Only a geo topic has a mode, and it keeps the mode it was
-/// created with.
+/// datacenters. Only a geo topic has a mode. An update can switch a live
+/// topic between `geo` and `geo_tiered`, see [`GeoMode::may_switch_to`], and
+/// a `geo_link` topic keeps its mode.
 #[derive(
     Debug,
     Clone,
@@ -44,8 +45,10 @@ pub enum GeoMode {
     /// consensus replicates where it sits there, not its messages.
     #[default]
     Geo,
-    /// Replicate first, upload later: the tiered storage write path. Not
-    /// selectable by clients yet.
+    /// Replicate first, upload later: a send commits as a whole batch in the
+    /// partition's replicated log, and the partition's background rewrite
+    /// puts it into the long-term segments that the other datacenters read,
+    /// the same segments a `geo` topic publishes.
     GeoTiered,
     /// Replicate first, as a local log that tiers its sealed segments into
     /// this cluster's own store. Each peer cluster pulls the committed
@@ -103,6 +106,24 @@ impl GeoMode {
     #[must_use]
     pub const fn fixes_tiered_storage(self) -> bool {
         matches!(self, Self::GeoLink)
+    }
+
+    /// Whether an update may switch a live topic from this mode to `target`.
+    ///
+    /// `geo` and `geo_tiered` write the same long-term segments, and each
+    /// batch of a partition says itself whether it was placed, so a
+    /// partition reads and rewrites the batches of both periods in offset
+    /// order. A `geo_link` topic is read by its peers over the link, not from
+    /// those segments, so no switch leads into or out of it. Asking for the
+    /// mode a topic has is no switch, and is allowed.
+    #[must_use]
+    pub const fn may_switch_to(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::Geo, Self::Geo | Self::GeoTiered)
+                | (Self::GeoTiered, Self::Geo | Self::GeoTiered)
+                | (Self::GeoLink, Self::GeoLink)
+        )
     }
 }
 
@@ -180,6 +201,17 @@ mod tests {
             assert_eq!(mode.places_batches(), places_batches, "{mode}");
             assert_eq!(mode.fixes_tiered_storage(), fixes_tiered_storage, "{mode}");
             assert_eq!(mode.is_link(), is_link, "{mode}");
+        }
+    }
+
+    #[test]
+    fn given_each_pair_of_modes_when_asked_for_a_switch_should_allow_only_geo_and_geo_tiered() {
+        let modes = [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink];
+        for from in modes {
+            for to in modes {
+                let allowed = from == to || (!from.is_link() && !to.is_link());
+                assert_eq!(from.may_switch_to(to), allowed, "{from} -> {to}");
+            }
         }
     }
 

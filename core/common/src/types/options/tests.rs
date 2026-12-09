@@ -704,14 +704,95 @@ fn given_a_create_when_admitting_a_geo_topic_should_need_a_ready_cluster_and_the
         (OptionKey::TopicType, "geo"),
         (OptionKey::GeoMode, "geo_tiered"),
     ]);
-    for cluster_ready in [false, true] {
-        for has_origin in [false, true] {
-            assert_eq!(
-                admit_geo_topic(&geo_tiered, cluster(cluster_ready, has_origin)),
-                Err(IggyError::FeatureUnavailable)
-            );
-        }
+    for has_origin in [false, true] {
+        assert_eq!(
+            admit_geo_topic(&geo_tiered, cluster(true, has_origin)),
+            Ok(())
+        );
+        assert_eq!(
+            admit_geo_topic(&geo_tiered, cluster(false, has_origin)),
+            Err(IggyError::FeatureUnavailable)
+        );
     }
+}
+
+fn geo_topic_stored(mode: &str, durability: &str, offsets: &str) -> ResourceOptions {
+    explicit_options(&[
+        (OptionKey::TopicType, "geo"),
+        (OptionKey::GeoMode, mode),
+        (OptionKey::Durability, durability),
+        (OptionKey::ConsumerOffsetDurability, offsets),
+    ])
+}
+
+fn with_mode(stored: &ResourceOptions, mode: &str) -> ResourceOptions {
+    let mut patched = stored.clone();
+    patched.insert(
+        HeaderKey::from(OptionKey::GeoMode),
+        OptionValue::explicit(HeaderValue::try_from(mode).unwrap()),
+    );
+    patched
+}
+
+#[test]
+fn given_a_geo_topic_when_switching_its_mode_should_allow_only_geo_and_geo_tiered() {
+    let refused = |key: &str| Err(IggyError::InvalidOptionValue(key.to_owned()));
+    for (from, to, verdict) in [
+        ("geo", "geo", Ok(())),
+        ("geo", "geo_tiered", Ok(())),
+        ("geo_tiered", "geo", Ok(())),
+        ("geo_tiered", "geo_tiered", Ok(())),
+        ("geo_link", "geo_link", Ok(())),
+        ("geo", "geo_link", refused("geo_mode")),
+        ("geo_tiered", "geo_link", refused("geo_mode")),
+        ("geo_link", "geo", refused("geo_mode")),
+        ("geo_link", "geo_tiered", refused("geo_mode")),
+    ] {
+        let stored = geo_topic_stored(from, "persisted", "persisted");
+        assert_eq!(
+            validate_geo_mode_switch(&stored, &with_mode(&stored, to)),
+            verdict,
+            "{from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn given_a_geo_tiered_topic_without_persisted_when_switching_to_geo_should_name_the_durability() {
+    for (durability, offsets, refused) in [
+        ("replicated", "persisted", Some("durability")),
+        (
+            "persisted",
+            "replicated",
+            Some("consumer_offset_durability"),
+        ),
+        ("replicated", "replicated", Some("durability")),
+        ("persisted", "persisted", None),
+    ] {
+        let stored = geo_topic_stored("geo_tiered", durability, offsets);
+        assert_eq!(
+            validate_geo_mode_switch(&stored, &with_mode(&stored, "geo")),
+            refused.map_or(Ok(()), |key| Err(IggyError::InvalidOptionValue(
+                key.to_owned()
+            ))),
+            "{durability}/{offsets}"
+        );
+        assert_eq!(
+            validate_geo_mode_switch(&stored, &stored),
+            Ok(()),
+            "an update that leaves the mode alone"
+        );
+    }
+}
+
+#[test]
+fn given_a_normal_topic_when_an_update_names_a_geo_mode_should_refuse_it() {
+    let stored = explicit_options(&[(OptionKey::TopicType, "normal")]);
+    assert_eq!(
+        validate_geo_mode_switch(&stored, &with_mode(&stored, "geo_tiered")),
+        Err(IggyError::InvalidOptionValue("geo_mode".to_owned()))
+    );
+    assert_eq!(validate_geo_mode_switch(&stored, &stored), Ok(()));
 }
 
 #[test]

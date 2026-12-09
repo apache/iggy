@@ -193,9 +193,10 @@ impl From<&TopicUpdateArgs> for TopicUpdateOptions {
             tiered_storage: None,
             local_retention_age: None,
             local_retention_size: None,
-            // `--set` carries them, as every other geo topic option, and the
-            // read cache settings of any topic.
+            // `--set` carries them, as every other geo topic option such as
+            // `geo_mode`, and the read cache settings of any topic.
             geo_durations: GeoTopicDurations::default(),
+            geo_mode: None,
             read_cache: TopicReadCache::default(),
             reset,
             raw_reset,
@@ -273,6 +274,23 @@ mod update_tests {
                 raw: BTreeMap::from([("newer_key".to_owned(), "1".to_owned())]),
                 ..TopicUpdateOptions::default()
             }
+        );
+    }
+
+    #[test]
+    fn given_a_geo_mode_set_when_parsing_topic_update_should_send_it_in_the_patch() {
+        let parsed = Update::try_parse_from(["iggy", "1", "2", "--set", "geo_mode=geo_tiered"])
+            .expect("a mode switch parses");
+
+        let patch = TopicUpdateOptions::from(&parsed.args)
+            .to_patch()
+            .expect("the patch encodes");
+        let set = iggy_common::wire_conversions::resource_options_from_wire(&patch.set, false)
+            .expect("the patch decodes");
+        assert_eq!(
+            set.get(&iggy_common::HeaderKey::from(OptionKey::GeoMode))
+                .map(|option| option.value.as_bytes().to_vec()),
+            Some(b"geo_tiered".to_vec())
         );
     }
 }

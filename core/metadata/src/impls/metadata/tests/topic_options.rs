@@ -210,7 +210,7 @@ fn given_a_topic_type_when_preparing_create_topic_should_admit_geo_only_in_a_rea
     for cluster_ready in [false, true] {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(cluster_ready);
-        for geo_mode in [None, Some(GeoMode::Geo)] {
+        for geo_mode in [None, Some(GeoMode::Geo), Some(GeoMode::GeoTiered)] {
             let admitted = prepare_topic_on(&plane, &typed(Some(TopicType::Geo), geo_mode));
             if cluster_ready {
                 assert!(admitted.is_ok(), "mode {geo_mode:?}: {admitted:?}");
@@ -222,15 +222,6 @@ fn given_a_topic_type_when_preparing_create_topic_should_admit_geo_only_in_a_rea
                 );
             }
         }
-        assert_eq!(
-            prepare_topic_on(
-                &plane,
-                &typed(Some(TopicType::Geo), Some(GeoMode::GeoTiered))
-            )
-            .err(),
-            Some(IggyError::FeatureUnavailable),
-            "geo_tiered, ready {cluster_ready}"
-        );
         for (refused, key) in [
             (
                 iggy_common::TopicCreateOptions {

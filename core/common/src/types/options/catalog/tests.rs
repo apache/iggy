@@ -259,33 +259,50 @@ fn given_topic_type_and_geo_mode_when_admitted_should_store_canonical_names() {
 }
 
 #[test]
-fn given_topic_type_and_geo_mode_when_updated_should_refuse_both() {
-    for (key, value) in [(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")] {
-        let descriptor = key.descriptor();
-        assert!(!descriptor.is_updatable());
-        assert!(!descriptor.is_resettable());
-        assert_eq!(descriptor.flags(), OPTION_FLAG_CRITICAL);
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &block(&[(key, HeaderValue::try_from(value).unwrap())]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::OptionNotUpdatable(key.to_string()))
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &WireOptions::empty(),
-                &[key.to_string()],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::OptionNotUpdatable(key.to_string()))
-        );
-    }
+fn given_topic_type_when_updated_should_refuse_it_and_take_a_geo_mode_but_never_reset_it() {
+    let update = |set: &WireOptions, reset: &[String]| {
+        admit(
+            OptionsScope::Topic,
+            OptionOperation::Update,
+            set,
+            reset,
+            &OptionAdmissionContext::default(),
+        )
+        .map(|_| ())
+    };
+    let topic_type = OptionKey::TopicType;
+    assert!(!topic_type.descriptor().is_updatable());
+    assert_eq!(
+        update(
+            &block(&[(topic_type, HeaderValue::try_from("geo").unwrap())]),
+            &[]
+        ),
+        Err(IggyError::OptionNotUpdatable(topic_type.to_string()))
+    );
+    assert_eq!(
+        update(&WireOptions::empty(), &[topic_type.to_string()]),
+        Err(IggyError::OptionNotUpdatable(topic_type.to_string()))
+    );
+
+    let geo_mode = OptionKey::GeoMode;
+    assert!(geo_mode.descriptor().is_updatable());
+    assert!(!geo_mode.descriptor().is_resettable());
+    assert_eq!(
+        update(
+            &block(&[(geo_mode, HeaderValue::try_from("geo_tiered").unwrap())]),
+            &[]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        update(&WireOptions::empty(), &[geo_mode.to_string()]),
+        Err(IggyError::OptionNotResettable(geo_mode.to_string()))
+    );
+    assert_eq!(topic_type.descriptor().flags(), OPTION_FLAG_CRITICAL);
+    assert_eq!(
+        geo_mode.descriptor().flags(),
+        OPTION_FLAG_CRITICAL | OPTION_FLAG_UPDATABLE
+    );
 }
 
 #[test]
@@ -683,6 +700,16 @@ fn given_a_stored_geo_topic_when_admitting_an_update_should_refuse_any_key() {
             update(set, reset, &geo),
             Err(IggyError::OptionNotUpdatable(key.to_string()))
         );
+    }
+    for (key, value) in [
+        (
+            OptionKey::GeoMode,
+            HeaderValue::try_from("geo_tiered").unwrap(),
+        ),
+        (OptionKey::LocalRetentionAge, HeaderValue::from(9u64)),
+        (OptionKey::LocalRetentionSize, HeaderValue::from(4096u64)),
+    ] {
+        assert_eq!(update(&block(&[(key, value)]), &[], &geo), Ok(()), "{key}");
     }
     assert_eq!(update(&expiry, &[], &stored("normal")), Ok(()));
     assert_eq!(
