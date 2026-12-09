@@ -219,8 +219,42 @@ fn given_a_refusal_for_skipped_offsets_when_handled_should_drop_the_held_piece_a
         next_offset: 0,
     });
 
-    assert_eq!(next, NextRead::Now);
+    assert_eq!(next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(0), 0);
+}
+
+#[test]
+fn given_batches_the_partition_denies_when_the_next_read_is_due_should_back_off_longer_each_time_until_a_commit()
+ {
+    let (min, max) = (Duration::from_millis(50), Duration::from_secs(5));
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+
+    follow.on_not_committed();
+
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min);
+    assert_eq!(
+        follow.next_read(NextRead::Now),
+        NextRead::Now,
+        "one denial defers one read"
+    );
+
+    // The origin answers, and the partition denies the same batch again.
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    follow.on_not_committed();
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min * 2);
+    for _ in 0..20 {
+        follow.on_not_committed();
+    }
+    assert_eq!(follow.backoff(min, max), max);
+
+    follow.on_committed();
+
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
+    assert_eq!(follow.backoff(min, max), min);
 }
 
 #[test]

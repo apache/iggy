@@ -727,15 +727,21 @@ impl<L: LinkedLogs> TopicPull<L> {
         if status == Some(0) {
             self.metrics.record_geo_link_pulled(&pulled.label, 1, bytes);
             pulled.last_origin_timestamp = Some(origin_timestamp);
+            pulled.follow.on_committed();
         } else {
             // Not committed: the next read starts at the log's next offset,
-            // and a read in flight from past it is dropped when it returns.
+            // after a backoff, and a read in flight from past it is dropped
+            // when it returns.
             debug!(
                 target: "shard",
                 namespace_raw = pulled.member.namespace.inner(),
                 status = ?status.map(IggyError::from_code_as_string),
                 "the linked shadow partition did not commit a pulled batch"
             );
+            pulled.follow.on_not_committed();
+            if pulled.phase == Phase::Idle {
+                return self.after(partition_id, NextRead::Now);
+            }
         }
         if pulled.phase == (Phase::Waiting { room: true }) && pulled.commits == 0 {
             self.on_wake(partition_id);
@@ -761,7 +767,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
-        let wait = match next {
+        let wait = match pulled.follow.next_read(next) {
             NextRead::Now => {
                 if pulled.pending.is_empty() {
                     pulled.phase = Phase::Idle;

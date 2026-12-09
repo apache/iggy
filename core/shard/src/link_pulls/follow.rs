@@ -176,6 +176,13 @@ pub struct PartitionFollow {
     gap: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
+    /// Handed over batches in a row that the partition did not commit. A
+    /// read that answers does not reset it, so a deny that persists keeps
+    /// the reads apart.
+    denials: u32,
+    /// The partition did not commit a batch since the last read was
+    /// scheduled, so the next read waits.
+    deferred: bool,
     origin_end: Option<u64>,
 }
 
@@ -187,6 +194,8 @@ impl PartitionFollow {
             gap: None,
             state: None,
             failures: 0,
+            denials: 0,
+            deferred: false,
             origin_end: None,
         }
     }
@@ -204,12 +213,39 @@ impl PartitionFollow {
         self.origin_end
     }
 
-    /// How long to wait before the next read after failures in a row,
-    /// doubling from `min` up to `max`.
+    /// How long to wait before the next read after failures or denied
+    /// batches in a row, doubling from `min` up to `max`.
     #[must_use]
     pub fn backoff(&self, min: Duration, max: Duration) -> Duration {
-        let doublings = self.failures.saturating_sub(1).min(16);
+        let doublings = self.failures.max(self.denials).saturating_sub(1).min(16);
         min.saturating_mul(1 << doublings).min(max)
+    }
+
+    /// When to read next instead of `next`: after the backoff, when the
+    /// partition did not commit a batch since the last read was scheduled.
+    /// Reading the origin again at once would bring the same batch back to
+    /// a partition that keeps denying it.
+    pub const fn next_read(&mut self, next: NextRead) -> NextRead {
+        let deferred = self.deferred;
+        self.deferred = false;
+        match next {
+            NextRead::Now if deferred => NextRead::AfterBackoff,
+            next => next,
+        }
+    }
+
+    /// The partition committed a handed over batch, so it takes them again.
+    pub const fn on_committed(&mut self) {
+        self.denials = 0;
+        self.deferred = false;
+    }
+
+    /// The partition did not commit a handed over batch: it denied it, as
+    /// while its free-space reserve holds or after a view change, or its
+    /// reply was lost.
+    pub const fn on_not_committed(&mut self) {
+        self.denials = self.denials.saturating_add(1);
+        self.deferred = true;
     }
 
     /// The offset the next read starts at: after the piece of a batch the
@@ -330,12 +366,12 @@ impl PartitionFollow {
         self.assembler.reset();
         self.gap = None;
         match error {
-            // The log holds those offsets already, or a batch before this one
-            // did not reach it. Either way the next read starts at the log's
-            // next offset.
-            LinkedAppendError::RepeatsOffsets { .. } | LinkedAppendError::SkipsOffsets { .. } => {
-                NextRead::Now
-            }
+            // The log holds those offsets already. The next read starts at
+            // the log's next offset.
+            LinkedAppendError::RepeatsOffsets { .. } => NextRead::Now,
+            // A batch before this one did not reach the log, so the
+            // partition may deny the next batch too.
+            LinkedAppendError::SkipsOffsets { .. } => NextRead::AfterBackoff,
             LinkedAppendError::NotLinked | LinkedAppendError::NotLinkedBatch => NextRead::Never,
         }
     }
