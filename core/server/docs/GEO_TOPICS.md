@@ -1131,18 +1131,23 @@ long-term rewrite has stored every batch the partition wrote in the `geo_tiered`
 leader has stored a manifest that lists them. It starts that rewrite at once, so the wait is
 about one rewrite and one store of the manifest, a second or two. A new leader of a partition
 that still holds such a batch, after a restart or a change of leader, holds them the same way
-until its first store of the manifest, which it makes at once. A send held for 10 s, as while
-the bucket does not answer, or one that would take the held sends of its partition past
-`[tiered_storage] fresh_partition_pending_bytes`, is refused as `TransientNotAccepted`, and
-producers send it again. A partition is then never placed above a batch that no stored manifest
-lists, so an origin recovery brings back each proven message. The manifest that lists the last
-of those batches is the first one that no longer says the partition may hold messages only the
-local disks hold. After a switch to `geo_tiered`, the leader stores a manifest that says so
-again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode) describes, and takes sends
-without waiting for it.
-Messages stay where they were written: the partition holds both kinds, every read serves them in
-offset order, and the long-term rewrite takes both. A node that restarts or a primary that
-changes during the switch reads the committed mode and goes on with it.
+until its first store of the manifest, which it makes at once. A held send is refused as
+`TransientNotAccepted` (58), and producers send it again, for one of three reasons: it was held
+for 10 s, as while the bucket does not answer; holding it would take the held sends of its
+partition past their share, `[tiered_storage] fresh_partition_pending_bytes`; or holding it
+would take the sends that wait on the shard past its cap,
+`[tiered_storage] fresh_pending_bytes`. The later sends of that partition held behind it are
+refused with it in the same step, so none commits ahead of the one sent again. When the
+partition stops placing, as after a switch back to `geo_tiered`, or stops being led here, its
+held sends are refused at once that way. A partition is then never placed above a batch that no
+stored manifest lists, so an origin recovery brings back each proven message. The manifest that
+lists the last of those batches is the first one that no longer says the partition may hold
+messages only the local disks hold. After a switch to `geo_tiered`, the leader stores a manifest
+that says so again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode) describes, and
+takes sends without waiting for it. Messages stay where they were written: the partition holds
+both kinds, every read serves them in offset order, and the long-term rewrite takes both. A node
+that restarts or a primary that changes during the switch reads the committed mode and goes on
+with it.
 
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
@@ -2225,7 +2230,7 @@ These cover the partitions that the shard leads.
 | `partition_long_term_backlog_bytes`        | gauge   | Most bytes of messages one partition committed that no long-term segment holds yet. |
 | `topic_partition_long_term_lag_messages`   | gauge   | Per partition this node leads: committed messages no long-term segment holds yet.   |
 | `topic_partition_long_term_lag_bytes`      | gauge   | Their bytes, absent until the partition counted them.                               |
-| `partition_long_term_delayed_sends`        | counter | Sends held back because their partition's backlog passed `long_term_backlog_limit`. |
+| `partition_long_term_delayed_sends`        | counter | Sends held for the backlog or behind unpublished whole batches, each counted once.  |
 | `partition_long_term_segments`             | gauge   | Most segments in the long-term log of one partition, of the 65,536 a log takes.     |
 | `partition_long_term_merges`               | counter | Merges of small segments that committed.                                            |
 | `partition_long_term_merged_segments`      | counter | Segments that those merges replaced.                                                |
