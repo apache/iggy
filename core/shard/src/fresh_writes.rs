@@ -61,17 +61,20 @@
 //!
 //! A send to a partition whose long-term backlog is past its limit waits a
 //! while before the shard takes it, and the later sends to that partition
-//! wait behind it, so none is overtaken. It is delayed and never refused,
-//! since a producer answered as not accepted sends all its messages again.
-//! Its bytes count as pending, in the cap of the shard and in the share of
-//! its partition, only once the shard takes it, which is when it is checked
-//! against both.
+//! wait behind it, so none is overtaken. It is delayed and not refused for
+//! the backlog, since a producer answered as not accepted sends all its
+//! messages again. Its bytes count as pending, in the cap of the shard and
+//! in the share of its partition, only once the shard takes it, which is
+//! when it is checked against both. It is refused with the sends ahead of
+//! it when the store gives one of them up.
 //!
 //! A send to a partition that holds whole batches no stored manifest lists,
 //! as after a switch to `geo`, waits the same way until the rewrite and the
-//! manifest store publish them, which the shard starts at once. It is
-//! refused only past a bound, or when the held sends would pass the share
-//! of their partition.
+//! manifest store publish them, which the shard starts at once. Its bytes
+//! count against the cap of the shard while it waits, as that wait has no
+//! end the shard sets. It is refused past a bound, or when the held sends
+//! would pass the share of their partition or the cap of the shard. One
+//! asked again keeps its place ahead of the later sends of its partition.
 
 use crate::rewrite_pacing::backlog_delay;
 use crate::send_routes::SendRoutes;
@@ -338,9 +341,13 @@ pub struct FreshWrites {
     /// The partitions whose first waiting send has its object stored and
     /// found no room in the partition.
     awaiting_room: RefCell<BTreeSet<IggyNamespace>>,
-    /// The sends of each partition held back for its rewrite backlog, in
-    /// the order they came. None of their bytes count as pending yet.
+    /// The sends of each partition held back for its rewrite backlog or
+    /// for its unpublished whole batches, in the order they came.
     delayed: RefCell<BTreeMap<IggyNamespace, VecDeque<DelayedSend>>>,
+    /// Bytes of the requests of the [`Self::delayed`] sends that wait for
+    /// unpublished whole batches, the only delayed ones that count against
+    /// the cap of the shard.
+    whole_tail_bytes: Cell<u64>,
     /// Bytes of the messages of every waiting send.
     pending_bytes: Cell<u64>,
     /// [`Self::pending_bytes`] of each partition that has a waiting send.
@@ -404,6 +411,7 @@ impl FreshWrites {
             staged: RefCell::default(),
             awaiting_room: RefCell::default(),
             delayed: RefCell::default(),
+            whole_tail_bytes: Cell::new(0),
             pending_bytes: Cell::new(0),
             partition_pending_bytes: RefCell::default(),
             pending_bytes_max: Cell::new(FRESH_PENDING_BYTES_MAX),
@@ -740,13 +748,15 @@ where
     }
 
     /// Bytes of every send that waits on this shard for the store or for
-    /// its partition, held after a switch or for a backlog included.
+    /// its partition: held after a switch, for a backlog on the way to the
+    /// partition, or for unpublished whole batches included.
     pub(crate) const fn fresh_pending_bytes_total(&self) -> u64 {
         let fresh = &self.fresh_writes;
         fresh
             .pending_bytes
             .get()
             .saturating_add(fresh.routes.held_bytes())
+            .saturating_add(fresh.whole_tail_bytes.get())
     }
 
     /// A send of `namespace` went to its partition with its messages, so
@@ -1275,7 +1285,16 @@ where
     }
 
     fn hold_fresh_send(&self, namespace: IggyNamespace, send: DelayedSend) {
-        self.fresh_writes
+        let fresh = &self.fresh_writes;
+        if send.whole_tail_deadline.is_some() {
+            fresh.whole_tail_bytes.set(
+                fresh
+                    .whole_tail_bytes
+                    .get()
+                    .saturating_add(u64::from(send.request.header().size)),
+            );
+        }
+        fresh
             .delayed
             .borrow_mut()
             .entry(namespace)
@@ -1285,28 +1304,86 @@ where
     }
 
     /// Take the held sends whose delay is over, in the order they came to
-    /// each partition.
+    /// each partition. One held again stays ahead of the sends of its
+    /// partition that were not due, so none of them overtakes it.
     fn release_delayed_fresh_sends(&self, now: u64) {
-        let released = {
-            let mut delayed = self.fresh_writes.delayed.borrow_mut();
-            let mut released = Vec::new();
-            delayed.retain(|_, sends| {
-                while sends.front().is_some_and(|send| send.due_at <= now) {
-                    released.extend(sends.pop_front());
+        let fresh = &self.fresh_writes;
+        let released: Vec<(IggyNamespace, Vec<DelayedSend>, VecDeque<DelayedSend>)> = {
+            let mut delayed = fresh.delayed.borrow_mut();
+            let due: Vec<IggyNamespace> = delayed
+                .iter()
+                .filter(|(_, sends)| sends.front().is_some_and(|send| send.due_at <= now))
+                .map(|(namespace, _)| *namespace)
+                .collect();
+            due.into_iter()
+                .filter_map(|namespace| {
+                    let mut kept = delayed.remove(&namespace)?;
+                    let mut taken = Vec::new();
+                    while kept.front().is_some_and(|send| send.due_at <= now) {
+                        taken.extend(kept.pop_front());
+                    }
+                    Some((namespace, taken, kept))
+                })
+                .collect()
+        };
+        for (namespace, taken, kept) in released {
+            for DelayedSend {
+                request,
+                reply,
+                interval_micros,
+                whole_tail_deadline,
+                ..
+            } in taken
+            {
+                if whole_tail_deadline.is_some() {
+                    fresh.whole_tail_bytes.set(
+                        fresh
+                            .whole_tail_bytes
+                            .get()
+                            .saturating_sub(u64::from(request.header().size)),
+                    );
                 }
-                !sends.is_empty()
-            });
-            released
+                self.admit_fresh_send(request, reply, false, interval_micros, whole_tail_deadline);
+            }
+            if !kept.is_empty() {
+                fresh
+                    .delayed
+                    .borrow_mut()
+                    .entry(namespace)
+                    .or_default()
+                    .extend(kept);
+            }
+        }
+    }
+
+    /// Answer every held send of `namespace` as not accepted: an earlier
+    /// send of the partition was, and its producer sends it again.
+    fn deny_delayed_fresh_sends(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let Some(denied) = fresh.delayed.borrow_mut().remove(&namespace) else {
+            return;
         };
         for DelayedSend {
             request,
             reply,
-            interval_micros,
             whole_tail_deadline,
             ..
-        } in released
+        } in denied
         {
-            self.admit_fresh_send(request, reply, false, interval_micros, whole_tail_deadline);
+            if whole_tail_deadline.is_some() {
+                fresh.whole_tail_bytes.set(
+                    fresh
+                        .whole_tail_bytes
+                        .get()
+                        .saturating_sub(u64::from(request.header().size)),
+                );
+            }
+            self.metrics.record_fresh_send_denied();
+            Self::answer_partition_submit_deny(
+                request.header(),
+                Some(reply),
+                &IggyError::TransientNotAccepted,
+            );
         }
     }
 
@@ -1318,7 +1395,8 @@ where
     /// `geo` the rewrite and the manifest store that lift the hold take a
     /// put or two, while a refusal counts against the producer's retry
     /// budget. `None` once the wait is over, for a bucket that does not
-    /// answer, or when the held sends would pass the partition's share.
+    /// answer, or when the held sends would pass the partition's share or
+    /// the shard's cap.
     fn whole_tail_hold(
         &self,
         namespace: IggyNamespace,
@@ -1336,6 +1414,11 @@ where
         let now = self.bus.monotonic_micros();
         let deadline = deadline.unwrap_or_else(|| now.saturating_add(micros(WHOLE_TAIL_HOLD_MAX)));
         if now >= deadline || self.delayed_over_partition_share(namespace, size) {
+            return None;
+        }
+        let pending = self.fresh_pending_bytes_total();
+        if pending > 0 && pending.saturating_add(size) > self.fresh_writes.pending_bytes_max.get() {
+            self.metrics.record_fresh_send_over_shard_cap();
             return None;
         }
         let due_at = self
@@ -1893,8 +1976,8 @@ where
     }
 
     /// Answer `send` as not accepted, and with it every send of its
-    /// partition that waits behind it for a switch of the mode or for the
-    /// backlog.
+    /// partition that waits behind it for a switch of the mode, for the
+    /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
         self.release_staged_send(namespace, send.bytes);
         self.fresh_writes.forget_claim(namespace);
@@ -1911,6 +1994,24 @@ where
             &IggyError::TransientNotAccepted,
         );
         self.deny_held_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
+    }
+
+    /// The request sizes of the held sends of `namespace`, in the order
+    /// they leave.
+    #[cfg(test)]
+    pub(crate) fn delayed_fresh_send_sizes(&self, namespace: IggyNamespace) -> Vec<u32> {
+        self.fresh_writes
+            .delayed
+            .borrow()
+            .get(&namespace)
+            .map(|sends| {
+                sends
+                    .iter()
+                    .map(|send| send.request.header().size)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Bytes of the messages of the waiting sends of `namespace`, and of
