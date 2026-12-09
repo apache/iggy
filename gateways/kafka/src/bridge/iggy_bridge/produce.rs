@@ -32,7 +32,7 @@ use iggy::prelude::{
 use iggy_common::{binary_operation_deadline, with_binary_deadline};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 
 use super::fetch::LazyClient;
 use super::{
@@ -46,12 +46,9 @@ use crate::observability::ProduceSessionCensus;
 const SEND_FRAME_ROOM: u64 = 4 * 1024;
 
 /// Sessions that connect and sign in at once. A sign-in costs Iggy a password hash on a shard
-/// thread, so a burst of new producers must not start them all together.
+/// thread, so a burst of new producers must not start them all together. The sign-in gate of the
+/// gateway also spaces them, with its other sign-ins, so that at most 80 start in a second.
 const SESSION_OPENS: usize = 4;
-
-/// Each of those slots opens one session in this long, so at most 80 sign in a second. Iggy keeps
-/// a session that ended without a sign-out for 30 s, and refuses new ones once it holds 8192.
-const OPEN_SPACING: Duration = Duration::from_millis(50);
 
 /// How often the free sessions past their idle limit close.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
@@ -253,9 +250,6 @@ impl ProducePool {
     /// A caller that gives up while it waits for a slot started nothing. One that gives up later
     /// leaves the open to end, for the producer's next request: a sign-in cut short leaves Iggy a
     /// session that nobody signs out, at a rate no slot counts.
-    ///
-    /// The slot stays taken until [`OPEN_SPACING`] after the open started, which caps the
-    /// sign-ins a second.
     async fn opening<T: Send + 'static>(
         &self,
         open: impl Future<Output = T> + Send + 'static,
@@ -264,10 +258,8 @@ impl ProducePool {
         let slot = Arc::clone(&self.opens).acquire_owned().await;
         let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
-            let free_at = Instant::now() + OPEN_SPACING;
             // The caller may have stopped waiting.
             let _ = sender.send(open.await);
-            sleep_until(free_at).await;
             drop(slot);
         });
         receiver.await.ok()
@@ -803,23 +795,6 @@ mod tests {
         assert!(
             session.client.held().await.is_none(),
             "the next send connects a new client"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_many_new_sessions_when_they_open_should_cap_how_many_sign_in_a_second() {
-        let pool = pool_of(4);
-        let started = Instant::now();
-
-        for _ in 0..SESSION_OPENS {
-            pool.opening(async {}).await;
-        }
-        assert_eq!(started.elapsed(), Duration::ZERO, "a slot for each");
-        pool.opening(async {}).await;
-        assert_eq!(
-            started.elapsed(),
-            OPEN_SPACING,
-            "the next one waits for a slot, even after every open ended"
         );
     }
 
