@@ -1034,7 +1034,8 @@ key_file = "core/certs/iggy_key.pem"
 # cannot use the link stays on TCP.
 [ipc]
 # `true` opens the link. Linux only: on another system the server refuses to
-# start with `true`.
+# start with `true`. `true` also needs `[tcp] enabled = true`, because a
+# client joins the link through its TCP connection.
 enabled = false
 
 # Replaces the TCP port in the name of the link. ASCII letters, digits, '-'
