@@ -117,10 +117,11 @@ pub enum OriginRecoveryError {
     #[error("the geo topic object {0:?} writes in a mode this build does not recover")]
     GeoMode(TopicKey),
     #[error(
-        "no linked peer answered for the geo_link partition {prefix:?} ({peers}). Only the \
-         shadow topics of the peers hold what it committed past the store's sealed segments, \
-         so the recovery waits for a peer. Set [geo] recover_accept_link_loss to restart it at \
-         the store's end instead"
+        "a linked peer may hold more of the geo_link partition {prefix:?} than the recovery can \
+         take ({peers}). Only the shadow topics of the peers hold what it committed past the \
+         store's sealed segments, and a partition that restarts below what a shadow holds \
+         writes other messages at offsets that shadow took, so the recovery waits until every \
+         peer answers. Set [geo] recover_accept_link_loss to go on without what those peers hold"
     )]
     LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
     #[error("the geo_link partition {prefix:?} cannot be planned: {reason}")]
@@ -199,9 +200,11 @@ pub struct LinkedPartitionReport {
     pub tail_from: Option<String>,
     /// The last offset the rebuilt partition holds: where it goes on.
     pub cutover_through: Option<u64>,
-    /// The peers that answered, and the end each one held.
+    /// Every linked peer, the end each one held, and why one was not used.
     pub peers: Vec<PeerReport>,
-    /// No peer answered, and the partition restarts at the store's end.
+    /// A peer gave no answer, or holds offsets past the cutover that its
+    /// shadow cannot continue the log with, and the operator accepted the
+    /// loss of what it holds.
     pub link_loss_accepted: bool,
 }
 
@@ -491,7 +494,11 @@ impl OriginRecovery {
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
         let (tail, tail_from, link_loss_accepted) =
             match link_tail::choose(&answers, store_end, self.accept_link_loss) {
-                TailChoice::Pull { peer, end } => {
+                TailChoice::Pull {
+                    peer,
+                    end,
+                    loss_accepted,
+                } => {
                     let (origin, answer) = &peers[peer];
                     let PeerAnswer::Holds { incarnation, .. } = answer else {
                         unreachable!("a tail comes only from a peer that holds one");
@@ -499,7 +506,7 @@ impl OriginRecovery {
                     let tail = link_tail::pull(links, origin, &target, end, *incarnation)
                         .await
                         .map_err(|reason| OriginRecoveryError::LinkPlan { prefix, reason })?;
-                    (tail, Some(origin.clone()), false)
+                    (tail, Some(origin.clone()), loss_accepted)
                 }
                 TailChoice::Nothing => (Vec::new(), None, false),
                 TailChoice::AcceptLoss => (Vec::new(), None, true),
@@ -551,12 +558,12 @@ impl LinkedPartitionReport {
                 .map(|(origin, answer)| PeerReport {
                     origin: origin.clone(),
                     end: match answer {
-                        PeerAnswer::Holds { end, .. } => Some(*end),
-                        PeerAnswer::Gap { .. } | PeerAnswer::NoAnswer(_) => None,
+                        PeerAnswer::Holds { end, .. } | PeerAnswer::Gap { end, .. } => Some(*end),
+                        PeerAnswer::NoAnswer(_) => None,
                     },
                     reason: match answer {
                         PeerAnswer::Holds { .. } => None,
-                        PeerAnswer::Gap { first } => Some(format!(
+                        PeerAnswer::Gap { first, .. } => Some(format!(
                             "its shadow goes on at {first}, above the store's end"
                         )),
                         PeerAnswer::NoAnswer(reason) => Some(reason.clone()),
@@ -590,7 +597,9 @@ fn describe_peers(peers: &[(String, PeerAnswer)]) -> String {
         .map(|(origin, answer)| match answer {
             PeerAnswer::NoAnswer(reason) => format!("{origin}: {reason}"),
             PeerAnswer::Holds { end, .. } => format!("{origin}: holds up to {end}"),
-            PeerAnswer::Gap { first } => format!("{origin}: goes on at {first}"),
+            PeerAnswer::Gap { first, end } => {
+                format!("{origin}: holds {first}..{end}, above the store's end")
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -1083,13 +1092,19 @@ fn log_report(report: &RecoveryReport, key: &str) {
             );
         }
         if partition.link_loss_accepted {
-            warn!(
-                stream_id = partition.stream_id,
-                topic_id = partition.topic_id,
-                partition_id = partition.partition_id,
-                "no linked peer answered and recover_accept_link_loss is set; the geo_link \
-                 partition restarts at the store's end, and what it committed past it is lost"
-            );
+            for peer in partition.peers.iter().filter(|peer| peer.reason.is_some()) {
+                warn!(
+                    stream_id = partition.stream_id,
+                    topic_id = partition.topic_id,
+                    partition_id = partition.partition_id,
+                    peer = peer.origin,
+                    end = ?peer.end,
+                    reason = ?peer.reason,
+                    cutover_through = ?partition.cutover_through,
+                    "recover_accept_link_loss is set and the recovery went on without this \
+                     linked peer; what its shadow holds past the cutover is lost"
+                );
+            }
         }
     }
     info!(

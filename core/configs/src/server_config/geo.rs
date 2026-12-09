@@ -98,10 +98,10 @@ pub struct GeoConfig {
     /// offsets their writer expected: at least once instead of at most once.
     #[serde(default = "default_recover_unproven")]
     pub recover_unproven: bool,
-    /// Whether a recovery that no linked peer answers takes the `geo_link`
-    /// topics back without the messages past the sealed segments in the
-    /// store, which only the shadows of the peers hold. False, the default,
-    /// waits for a peer and retries.
+    /// Whether a recovery takes the `geo_link` topics back while a linked
+    /// peer gives no answer, without what that peer's shadow holds past the
+    /// sealed segments in the store. False, the default, waits for every
+    /// peer and retries.
     #[serde(default)]
     pub recover_accept_link_loss: bool,
     /// How often a node lists the manifests of each peer stream that a

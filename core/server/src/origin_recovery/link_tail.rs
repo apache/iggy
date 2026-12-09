@@ -22,10 +22,12 @@
 //! offsets and with its timestamps.
 //!
 //! The recovery asks every linked peer where its shadow of the partition
-//! ends, and reads the tail from the one that holds the most. A peer that
-//! does not answer is left out. Without any answer the recovery waits, or,
-//! when the operator accepts the loss, restarts the partition at the store's
-//! end.
+//! ends, and reads the tail from the one that holds the most. It goes on
+//! only once it knows what every peer holds: a peer that gave no answer can
+//! hold the longest tail, and a partition that restarts below what a shadow
+//! holds writes other messages at offsets that shadow already took. Until
+//! then the recovery waits, unless the operator accepts the loss of what the
+//! unknown peers hold.
 
 use std::time::Duration;
 
@@ -112,47 +114,65 @@ pub(super) enum PeerAnswer {
     /// store's end holds nothing past it.
     Holds { end: u64, incarnation: u64 },
     /// The shadow's first offset past the store's end is `first`, above it,
-    /// so it cannot continue the log.
-    Gap { first: u64 },
-    /// The peer gave no answer, for this reason.
+    /// so it cannot continue the log, and it holds offsets up to `end`,
+    /// exclusive.
+    Gap { first: u64, end: u64 },
+    /// What the peer holds is unknown, for this reason: it could not be
+    /// asked, or its answer did not say.
     NoAnswer(String),
 }
 
 /// Where a recovery takes the tail of a partition from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TailChoice {
-    /// From the peer at this index, up to `end`, exclusive.
-    Pull { peer: usize, end: u64 },
-    /// A peer answered, and none holds anything past the store's end.
+    /// From the peer at this index, up to `end`, exclusive. With
+    /// `loss_accepted`, a peer may hold offsets past `end`, and the operator
+    /// accepts their loss.
+    Pull {
+        peer: usize,
+        end: u64,
+        loss_accepted: bool,
+    },
+    /// Every peer answered, and none holds anything past the store's end.
     Nothing,
-    /// No peer answered, and the operator accepts the loss of the tail.
+    /// No peer gives a tail, a peer may hold offsets past the store's end,
+    /// and the operator accepts their loss.
     AcceptLoss,
-    /// No peer answered: the recovery waits.
+    /// A peer may hold offsets past what the recovery can take: it waits.
     Wait,
 }
 
 /// The peer that holds the most past `store_end`, the first of them in the
-/// order of `answers` on a tie. See [`TailChoice`].
+/// order of `answers` on a tie, once no peer may hold more than it: every
+/// peer answered, and no shadow that cannot continue the log goes on past
+/// it. See [`TailChoice`].
 pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: bool) -> TailChoice {
     let mut best: Option<(usize, u64)> = None;
-    let mut answered = false;
     for (peer, answer) in answers.iter().enumerate() {
-        match answer {
-            PeerAnswer::Holds { end, .. } => {
-                answered = true;
-                if *end > store_end && best.is_none_or(|(_, longest)| *end > longest) {
-                    best = Some((peer, *end));
-                }
-            }
-            PeerAnswer::Gap { .. } => answered = true,
-            PeerAnswer::NoAnswer(_) => {}
+        if let PeerAnswer::Holds { end, .. } = answer
+            && *end > store_end
+            && best.is_none_or(|(_, longest)| *end > longest)
+        {
+            best = Some((peer, *end));
         }
     }
+    let cutover = best.map_or(store_end, |(_, end)| end);
+    // Without a linked peer nothing tells what the shadows hold.
+    let unsettled = answers.is_empty()
+        || answers.iter().any(|answer| match answer {
+            PeerAnswer::Holds { .. } => false,
+            PeerAnswer::Gap { end, .. } => *end > cutover,
+            PeerAnswer::NoAnswer(_) => true,
+        });
     match best {
-        Some((peer, end)) => TailChoice::Pull { peer, end },
-        None if answered => TailChoice::Nothing,
-        None if accept_link_loss => TailChoice::AcceptLoss,
-        None => TailChoice::Wait,
+        _ if unsettled && !accept_link_loss => TailChoice::Wait,
+        Some((peer, end)) => TailChoice::Pull {
+            peer,
+            end,
+            loss_accepted: unsettled,
+        },
+        None if unsettled => TailChoice::AcceptLoss,
+        None => TailChoice::Nothing,
     }
 }
 
@@ -259,7 +279,17 @@ fn answer_of(partition: &FetchedPartition, store_end: u64) -> PeerAnswer {
     if let Err(error) = &partition.status {
         return failed(error, store_end);
     }
+    let end = partition.current_offset.saturating_add(1);
     let Some(first) = partition.batches.first() else {
+        // An empty partition reports its current offset as 0, the same as
+        // one that holds offset 0 only.
+        let empty = store_end == 0 && partition.current_offset == 0;
+        if end > store_end && !empty {
+            return PeerAnswer::NoAnswer(format!(
+                "the peer read nothing at {store_end}, and its shadow goes on to {}",
+                partition.current_offset
+            ));
+        }
         return PeerAnswer::Holds {
             end: store_end,
             incarnation: partition.context.incarnation,
@@ -268,20 +298,21 @@ fn answer_of(partition: &FetchedPartition, store_end: u64) -> PeerAnswer {
     if first.first_offset() != store_end || first.is_head_cut() {
         return PeerAnswer::Gap {
             first: first.first_offset(),
+            end: end.max(first.end_offset()),
         };
     }
     PeerAnswer::Holds {
-        end: partition.current_offset.saturating_add(1).max(store_end),
+        end: end.max(store_end),
         incarnation: partition.context.incarnation,
     }
 }
 
-/// A read that found nothing at the store's end, or a peer that holds no
-/// shadow of the topic, answered that it holds nothing past it. Any other
-/// failure is no answer.
+/// A peer that holds no shadow of the topic answered that it holds nothing
+/// past the store's end. Any other failure leaves what it holds unknown: a
+/// peer leaves out the section of a partition that cannot serve yet, or
+/// that its read quota refused for now, as [`LinkError::NotRead`].
 fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
     let holds_nothing = match error {
-        LinkError::NotRead => true,
         LinkError::Rejected(refusal) => matches!(
             refusal,
             IggyError::StreamIdNotFound(_)
@@ -305,6 +336,7 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 
     const STORE_END: u64 = 100;
 
@@ -320,27 +352,40 @@ mod tests {
     }
 
     #[test]
-    fn given_peers_that_hold_different_tails_when_choosing_should_pull_from_the_longest() {
+    fn given_peers_that_all_answered_when_choosing_should_pull_from_the_longest() {
         let answers = [
             holds(120),
-            no_answer(),
+            holds(STORE_END),
             holds(150),
-            PeerAnswer::Gap { first: 200 },
+            PeerAnswer::Gap {
+                first: 130,
+                end: 140,
+            },
         ];
 
-        assert_eq!(
-            choose(&answers, STORE_END, false),
-            TailChoice::Pull { peer: 2, end: 150 }
-        );
+        for accept_link_loss in [false, true] {
+            assert_eq!(
+                choose(&answers, STORE_END, accept_link_loss),
+                TailChoice::Pull {
+                    peer: 2,
+                    end: 150,
+                    loss_accepted: false
+                }
+            );
+        }
     }
 
     #[test]
     fn given_peers_that_hold_equal_tails_when_choosing_should_pull_from_the_first_configured() {
-        let answers = [no_answer(), holds(150), holds(150)];
+        let answers = [holds(STORE_END), holds(150), holds(150)];
 
         assert_eq!(
             choose(&answers, STORE_END, false),
-            TailChoice::Pull { peer: 1, end: 150 }
+            TailChoice::Pull {
+                peer: 1,
+                end: 150,
+                loss_accepted: false
+            }
         );
     }
 
@@ -348,8 +393,7 @@ mod tests {
     fn given_answers_that_hold_nothing_past_the_store_when_choosing_should_take_no_tail() {
         for answers in [
             vec![holds(STORE_END)],
-            vec![no_answer(), PeerAnswer::Gap { first: 300 }],
-            vec![holds(STORE_END), no_answer()],
+            vec![holds(STORE_END), holds(STORE_END)],
         ] {
             for accept_link_loss in [false, true] {
                 assert_eq!(
@@ -362,10 +406,59 @@ mod tests {
     }
 
     #[test]
-    fn given_no_answer_when_choosing_should_wait_unless_the_operator_accepts_the_loss() {
-        for answers in [vec![], vec![no_answer(), no_answer()]] {
-            assert_eq!(choose(&answers, STORE_END, false), TailChoice::Wait);
-            assert_eq!(choose(&answers, STORE_END, true), TailChoice::AcceptLoss);
+    fn given_a_peer_that_may_hold_more_when_choosing_should_wait_unless_the_operator_accepts_the_loss()
+     {
+        let gap_past_the_store = PeerAnswer::Gap {
+            first: 300,
+            end: 310,
+        };
+        for answers in [
+            vec![],
+            vec![no_answer(), no_answer()],
+            vec![holds(STORE_END), no_answer()],
+            vec![no_answer(), gap_past_the_store.clone()],
+            vec![holds(STORE_END), gap_past_the_store],
+        ] {
+            assert_eq!(
+                choose(&answers, STORE_END, false),
+                TailChoice::Wait,
+                "{answers:?}"
+            );
+            assert_eq!(
+                choose(&answers, STORE_END, true),
+                TailChoice::AcceptLoss,
+                "{answers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_tail_and_a_peer_that_may_hold_more_when_choosing_should_wait_unless_the_operator_accepts_the_loss()
+     {
+        for answers in [
+            vec![holds(120), no_answer()],
+            vec![
+                holds(120),
+                PeerAnswer::Gap {
+                    first: 130,
+                    end: 160,
+                },
+            ],
+        ] {
+            assert_eq!(
+                choose(&answers, STORE_END, false),
+                TailChoice::Wait,
+                "{answers:?}"
+            );
+            assert_eq!(
+                choose(&answers, STORE_END, true),
+                TailChoice::Pull {
+                    peer: 0,
+                    end: 120,
+                    loss_accepted: true
+                },
+                "{answers:?}"
+            );
         }
     }
 
@@ -382,16 +475,11 @@ mod tests {
                 incarnation: 0
             }
         );
-        assert_eq!(
-            failed(&LinkError::NotRead, STORE_END),
-            PeerAnswer::Holds {
-                end: STORE_END,
-                incarnation: 0
-            }
-        );
         for error in [
+            LinkError::NotRead,
             LinkError::Unreachable,
             LinkError::Timeout,
+            LinkError::Transient(IggyError::TransientNotAccepted),
             LinkError::Permission(IggyError::Unauthorized),
             LinkError::Rejected(IggyError::InvalidCommand),
         ] {
@@ -400,5 +488,38 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_read_that_took_nothing_when_judging_should_answer_only_for_a_shadow_that_ends_below()
+    {
+        let read = |current_offset: u64| FetchedPartition {
+            partition_id: 1,
+            status: Ok(()),
+            current_offset,
+            next_offset: STORE_END,
+            messages_count: 0,
+            context: PartitionContext::default(),
+            batches: Vec::new(),
+        };
+
+        assert_eq!(
+            answer_of(&read(STORE_END - 1), STORE_END),
+            PeerAnswer::Holds {
+                end: STORE_END,
+                incarnation: 0
+            }
+        );
+        assert!(matches!(
+            answer_of(&read(STORE_END + 5), STORE_END),
+            PeerAnswer::NoAnswer(_)
+        ));
+        assert_eq!(
+            answer_of(&read(0), 0),
+            PeerAnswer::Holds {
+                end: 0,
+                incarnation: 0
+            }
+        );
     }
 }
