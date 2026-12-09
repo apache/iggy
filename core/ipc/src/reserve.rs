@@ -115,7 +115,8 @@ impl ReserveError {
     }
 }
 
-/// Makes sure that `/dev/shm` has `needed` free bytes before a setup.
+/// Makes sure that `/dev/shm` has `needed` free bytes before a setup. A
+/// file system with no size limit passes.
 ///
 /// The test is not exact, because another process can fill the file system
 /// after it. [`PoolSegment::reserve`] is the step that cannot be overtaken.
@@ -127,9 +128,31 @@ pub fn ensure_free_space(needed: u64) -> Result<(), ReserveError> {
     let stats = statvfs(SHM_DIR).map_err(ReserveError::FreeSpace)?;
     #[allow(
         clippy::useless_conversion,
-        reason = "both values are 32 bits wide on a 32 bit target"
+        reason = "the values are 32 bits wide on a 32 bit target"
     )]
-    let free = u64::from(stats.blocks_available()).saturating_mul(u64::from(stats.fragment_size()));
+    let (blocks, blocks_available, fragment_size) = (
+        u64::from(stats.blocks()),
+        u64::from(stats.blocks_available()),
+        u64::from(stats.fragment_size()),
+    );
+    check_free_space(blocks, blocks_available, fragment_size, needed)
+}
+
+/// The free space test on the counts of `statvfs`.
+///
+/// A tmpfs mounted with `size=0` has no size limit, and it reports zero
+/// blocks in total. Zero available blocks alone do not show it, because a
+/// full file system reports them too.
+const fn check_free_space(
+    blocks: u64,
+    blocks_available: u64,
+    fragment_size: u64,
+    needed: u64,
+) -> Result<(), ReserveError> {
+    if blocks == 0 {
+        return Ok(());
+    }
+    let free = blocks_available.saturating_mul(fragment_size);
     if free < needed {
         return Err(ReserveError::NoSpace { free, needed });
     }
@@ -217,6 +240,24 @@ impl PoolSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRAGMENT_SIZE: u64 = 4096;
+    const BLOCKS: u64 = 16;
+    const NEEDED: u64 = 2 * FRAGMENT_SIZE;
+
+    #[test]
+    fn free_space_test_passes_without_a_size_limit_and_refuses_too_few_free_bytes() {
+        assert!(check_free_space(0, 0, FRAGMENT_SIZE, NEEDED).is_ok());
+        assert!(check_free_space(BLOCKS, 2, FRAGMENT_SIZE, NEEDED).is_ok());
+        for blocks_available in [1, 0] {
+            match check_free_space(BLOCKS, blocks_available, FRAGMENT_SIZE, NEEDED) {
+                Err(ReserveError::NoSpace { free, needed }) => {
+                    assert_eq!((free, needed), (blocks_available * FRAGMENT_SIZE, NEEDED));
+                }
+                other => panic!("{blocks_available} available blocks: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn only_a_lack_of_space_or_a_signal_is_transient() {
