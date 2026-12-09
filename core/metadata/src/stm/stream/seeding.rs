@@ -17,7 +17,12 @@
 
 use crate::stm::ApplyContext;
 use crate::stm::stream::{Streams, StreamsCommand};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+    WireClusterAction, WireMovePartition,
+};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
 };
@@ -260,5 +265,66 @@ impl Streams {
                 ApplyContext::default(),
             ))
             .expect("sim partition seed applies on the metadata writer");
+    }
+
+    /// Start moving the partition that [`Self::seed_namespace_on`] stored on
+    /// static nodes to `target_nodes`, as committed static disk reports and a
+    /// committed `MovePartition` do at ops `first_op` and on. Every node of
+    /// `static_roster` binds disk `0x10 + slot`.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`], or if metadata refuses the move.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_partition_move(
+        &self,
+        namespace: IggyNamespace,
+        static_roster: u32,
+        target_nodes: &[u8],
+        first_op: u64,
+    ) {
+        let server = |metadata_op| ApplyContext {
+            metadata_op,
+            ..ApplyContext::default()
+        };
+        let mut op = first_op;
+        for slot in (0..CLUSTER_NODE_SLOTS).filter(|slot| static_roster & (1 << slot) != 0) {
+            self.inner
+                .try_apply(StreamsCommand::ReportClusterTransition(
+                    ReportClusterTransitionRequest::BindStaticDisk {
+                        slot,
+                        incarnation: 0x10 + u128::from(slot),
+                    },
+                    IggyTimestamp::from(1),
+                    server(op),
+                ))
+                .expect("sim disk seed applies on the metadata writer");
+            op += 1;
+        }
+        let movement = ManageClusterResolvedRequest {
+            static_roster,
+            request: ManageClusterRequest {
+                request_id: u128::from(op),
+                expected_revision: self.read(|inner| inner.cluster.revision),
+                action: WireClusterAction::MovePartition(WireMovePartition {
+                    stream_id: u32::try_from(namespace.stream_id()).expect("sim stream fits u32"),
+                    topic_id: u32::try_from(namespace.topic_id()).expect("sim topic fits u32"),
+                    partition_id: u32::try_from(namespace.partition_id())
+                        .expect("sim partition fits u32"),
+                    target_nodes: target_nodes.to_vec(),
+                    primary_node: target_nodes[0],
+                }),
+            },
+        };
+        self.inner
+            .try_apply(StreamsCommand::ManageClusterResolved(
+                movement,
+                IggyTimestamp::from(1),
+                server(op),
+            ))
+            .expect("sim move seed applies on the metadata writer");
+        assert!(
+            self.requires_epoch_routes(namespace),
+            "metadata refused the seeded move"
+        );
     }
 }

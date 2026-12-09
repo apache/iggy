@@ -54,8 +54,8 @@ use iggy_binary_protocol::requests::users::{LoginRegisterRequest, LoginRegisterW
 use iggy_binary_protocol::{
     ClientVersionInfo, Command, ConsensusHeader, EvictionReason, ForwardLogoutHeader,
     ForwardLogoutOutcome, ForwardLogoutResultHeader, ForwardRegisterHeader, ForwardRegisterOutcome,
-    ForwardRegisterResultHeader, HEADER_SIZE, ProtocolVersion, RoutedRequestHeader, WireDecode,
-    WireEncode, is_protocol_compatible,
+    ForwardRegisterResultHeader, HEADER_SIZE, ProtocolVersion, ROUTES_BY_EPOCH,
+    RoutedRequestHeader, WireDecode, WireEncode, is_protocol_compatible,
 };
 use iggy_common::defaults::{
     MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, MIN_USERNAME_LENGTH,
@@ -252,7 +252,7 @@ where
     let sdk_info = ClientSdkInfo {
         sdk_name: client_version.sdk_name.as_str().to_owned(),
         sdk_version: client_version.sdk_version.as_str().to_owned(),
-        protocol_version: client_version.protocol_version,
+        protocol_version: client_version.protocol_version & !ROUTES_BY_EPOCH,
     };
     // Submit Register and await the commit. The SessionManager is left
     // untouched until the op commits cluster-wide (post-quorum): there is no
@@ -287,9 +287,11 @@ where
     )
     .await
     .map_err(LoginRegisterError::Binding)?;
-    sessions
-        .borrow_mut()
-        .record_sdk_info(transport_client_id, sdk_info);
+    {
+        let mut connections = sessions.borrow_mut();
+        connections.record_sdk_info(transport_client_id, sdk_info);
+        connections.record_protocol_version(transport_client_id, client_version.protocol_version);
+    }
 
     // `session` IS the register's commit op, and on a backup that forwarded
     // the proposal the local applied commit still lags it. Reporting the
@@ -2264,7 +2266,7 @@ mod tests {
         // matters is that nothing left over the interconnect.
         let _ = compio::time::timeout(
             Duration::from_millis(50),
-            submit_register_local_or_forward(
+            Box::pin(submit_register_local_or_forward(
                 &shard,
                 0xCAFE,
                 7,
@@ -2272,7 +2274,7 @@ mod tests {
                     credential: CredentialProof::account(1, 1),
                     bind_verifier: [0x5a; 32],
                 },
-            ),
+            )),
         )
         .await;
         assert!(

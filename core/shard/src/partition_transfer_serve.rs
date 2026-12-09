@@ -20,6 +20,7 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
+use consensus::VsrConsensus;
 
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
@@ -141,10 +142,11 @@ where
     pub(super) async fn on_partition_request_state_transfer(
         &self,
         msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
     ) where
         B: MessageBus,
     {
-        self.serve_partition_transfer_request(*msg.header(), None)
+        self.serve_partition_transfer_request(*msg.header(), requester, None)
             .await;
     }
 
@@ -185,8 +187,12 @@ where
                 continue;
             }
             build_started |= builds;
-            self.serve_partition_transfer_request(request.header, Some(request.waited_ticks))
-                .await;
+            self.serve_partition_transfer_request(
+                request.header,
+                request.requester,
+                Some(request.waited_ticks),
+            )
+            .await;
         }
     }
 
@@ -196,6 +202,7 @@ where
     pub(super) async fn serve_partition_transfer_request(
         &self,
         header: RequestStateTransferHeader,
+        requester: TransferPeer,
         parked_wait: Option<u32>,
     ) where
         B: MessageBus,
@@ -219,21 +226,20 @@ where
         // Before anything keyed by the requester: an unvalidated id makes the
         // offer map 256 entries per served group, each pinning an offer for its
         // full expiry.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            requester,
             "RequestStateTransfer",
         ) {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
         let waited_ticks = parked_wait.unwrap_or_else(|| {
             self.parked_partition_transfer_requests
                 .borrow_mut()
-                .remove(&(header.group, header.replica))
+                .remove(&(header.group, requester))
                 .filter(|parked| parked.header.nonce == header.nonce)
                 .map_or(0, |parked| parked.waited_ticks)
         });
@@ -260,8 +266,7 @@ where
         let admitted =
             cached.is_some() || !serves_transfer || self.admit_partition_transfer(header.group);
         let tail_available = !serves_transfer
-            || (admitted
-                && partition.retain_transfer_tail(header.replica, header.nonce, self.ticks()));
+            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
 
         // One resolve, one send: the three outcomes differ only in the
         // descriptor they produce, and duplicating the send made it possible for
@@ -282,11 +287,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *partition.consensus().members(),
+                    partition.consensus().members(),
                     requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
+                    partition.consensus().configuration_epoch(),
                     TransferDescriptor::unavailable(true, view, commit_max),
                 )
                 .await;
@@ -311,7 +317,7 @@ where
                     .borrow_mut()
                     .insert(header.group, 0);
                 let built = partition.state_transfer_offer(&config).await.and_then(|offer| {
-                    if partition.transfer_tail_available(header.replica, header.nonce, offer.commit_op) {
+                    if partition.transfer_tail_available(requester, header.nonce, offer.commit_op) {
                         Ok(offer)
                     } else {
                         partition.clear_state_transfer_offer_cache();
@@ -354,9 +360,10 @@ where
                         < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
                     {
                         self.parked_partition_transfer_requests.borrow_mut().insert(
-                            (header.group, header.replica),
+                            (header.group, requester),
                             ParkedTransferRequest {
                                 header,
+                                requester,
                                 waited_ticks,
                             },
                         );
@@ -393,11 +400,12 @@ where
                         self.send_state_transfer_target(
                             cluster,
                             self_id,
-                            *partition.consensus().members(),
+                            partition.consensus().members(),
                             requester,
                             header.nonce,
                             header.group,
                             partition.created_revision(),
+                            partition.consensus().configuration_epoch(),
                             TransferDescriptor::unavailable(transient, view, commit_max),
                         )
                         .await;
@@ -420,15 +428,20 @@ where
             .send_state_transfer_target(
                 cluster,
                 self_id,
-                *partition.consensus().members(),
+                partition.consensus().members(),
                 requester,
                 header.nonce,
                 header.group,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
                 TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
             )
             .await;
-        if !offered {
+        if offered {
+            if let TransferPeer::Learner(node) = requester {
+                partition.note_staged(node, offer.commit_op);
+            }
+        } else {
             // Nothing pulls an offer that went out as a refusal. Its entry
             // would hold an admission slot for as long as the requester asks,
             // its lease would keep later writes in repair memory until it
@@ -437,7 +450,7 @@ where
             self.state_transfer_offers
                 .borrow_mut()
                 .remove(&(header.group, requester));
-            partition.release_transfer_tail(header.replica, header.nonce);
+            partition.release_transfer_tail(requester, header.nonce);
             partition.clear_state_transfer_offer_cache();
         }
     }
@@ -446,10 +459,12 @@ where
     pub(super) async fn on_partition_request_state_chunk(
         &self,
         msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
     ) where
         B: MessageBus,
     {
-        self.serve_partition_chunk(*msg.header(), None).await;
+        self.serve_partition_chunk(*msg.header(), requester, None)
+            .await;
     }
 
     /// Serve one partition chunk. Segment payloads are loaded from disk on
@@ -469,6 +484,7 @@ where
     pub(super) async fn serve_partition_chunk(
         &self,
         header: RequestStateChunkHeader,
+        requester: TransferPeer,
         mut loaded: Option<(
             consensus::StateArtifact,
             Result<Vec<u8>, partitions::state_transfer::SegmentLoadError>,
@@ -492,7 +508,7 @@ where
 
         let read_key = ServedReadKey::Chunk {
             group: header.group,
-            requester: header.replica,
+            requester,
         };
         if loaded.is_none() && self.served_reads.reading(read_key) {
             return;
@@ -508,18 +524,13 @@ where
         ) {
             return;
         }
-        // The requester id keys the offer map, whose bound is the group size.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
-            "RequestStateChunk",
-        ) {
+        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
+        {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
-        let members = *partition.consensus().members();
+        let members = partition.consensus().members();
         let serving_view = partition.consensus().view();
         let serving_commit_max = partition.consensus().commit_max();
         let chunk_len_max = self.state_chunk_len_max();
@@ -535,7 +546,7 @@ where
                         transient: true,
                     }));
                 };
-                if !partition.touch_transfer_tail(header.replica, header.nonce, self.ticks()) {
+                if !partition.touch_transfer_tail(requester, header.nonce, self.ticks()) {
                     break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
                         transient: true,
                     }));
@@ -619,6 +630,7 @@ where
                         h.nonce = header.nonce;
                         h.group = header.group;
                         h.partition_incarnation = partition.created_revision();
+                        h.configuration_epoch = partition.consensus().configuration_epoch();
                         h.artifact = header.artifact;
                         h.offset = header.offset;
                         h.size = total_size as u32;
@@ -662,6 +674,7 @@ where
                             };
                             LandedRead::Chunk {
                                 header,
+                                requester,
                                 artifact: entry,
                                 load,
                             }
@@ -713,7 +726,7 @@ where
         };
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
+                if let Some(node) = requester.node(&members) {
                     let _ = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
@@ -732,11 +745,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *partition.consensus().members(),
+                    partition.consensus().members(),
                     requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
+                    partition.consensus().configuration_epoch(),
                     // Usually TRANSIENT -- retention GC'd a served segment, or
                     // the offer aged out between two chunks, and the restarted
                     // session converges -- but a load that failed on a local
@@ -846,6 +860,22 @@ where
             "dropping a partition frame whose source replica is outside its group"
         );
         false
+    }
+
+    /// Whether `requester` is a voter index of `consensus` or one of its
+    /// registered learners, the only peers an offer may be keyed by.
+    fn transfer_requester_is_known(
+        &self,
+        consensus: &VsrConsensus<B>,
+        requester: TransferPeer,
+        frame: &'static str,
+    ) -> bool {
+        match requester {
+            TransferPeer::Member(replica) => {
+                self.member_is_known(consensus.replica_count(), replica, frame)
+            }
+            TransferPeer::Learner(node) => consensus.learners().learner(node).is_some(),
+        }
     }
 
     /// Replace a partition whose applied history the view contradicts with a

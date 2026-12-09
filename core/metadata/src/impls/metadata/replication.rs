@@ -21,12 +21,14 @@ use super::{
     resolve_update_resource,
 };
 use crate::stm::StateMachine;
+use crate::stm::cluster::AdmissionState;
 use crate::stm::shadow::ShadowTopicRequest;
 use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
 };
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
+use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest as WireCreatePartitionsRequest,
     CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest,
@@ -296,7 +298,35 @@ where
             Operation::ManageCluster => {
                 let request = ManageClusterRequest::decode_from(body)
                     .map_err(|_| IggyError::InvalidCommand)?;
-                let body = resolve_manage_cluster(request, consensus.replica_count()).to_bytes();
+                if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
+                    (self.pinned_slots.get(), &request.action)
+                    && self.mux_stm.streams().read(|inner| {
+                        promotion.nodes.iter().any(|node| {
+                            inner
+                                .cluster
+                                .admissions
+                                .values()
+                                .find(|entry| {
+                                    entry.slot.get() == *node
+                                        && entry.state == AdmissionState::Bound
+                                })
+                                .map_or_else(
+                                    || {
+                                        pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0)
+                                            == 0
+                                    },
+                                    |entry| entry.certificate.is_none(),
+                                )
+                        })
+                    })
+                {
+                    return Err(IggyError::ClusterVoterCertificateUnpinned);
+                }
+                let roster = self
+                    .static_roster
+                    .get()
+                    .unwrap_or_else(|| consensus.replica_count());
+                let body = resolve_manage_cluster(request, roster).to_bytes();
                 Ok(build_prepare_message(
                     consensus,
                     &header,

@@ -1202,6 +1202,43 @@ fn given_seven_witnesses_when_a_rack_and_an_extra_node_fail_should_elect_from_th
 }
 
 #[test]
+fn given_five_targets_on_three_racks_when_the_primary_rack_fails_should_need_three_survivors() {
+    let source = [0, 1, 2, 3, 4];
+    let target = [0, 2, 1, 4, 5];
+    let mut spec = Spec::reference("five on three racks", &source, &target, 0);
+    spec.bounds.crashes = 3;
+    spec.retirement_margin = 2;
+    let table = HeaderTable::new(&spec);
+    let model = Model {
+        spec: &spec,
+        table: &table,
+    };
+    let (confirmation, _) = confirm_with(&model, &target);
+    let (witnessed, _) = drive_greedy(
+        &model,
+        &confirmation,
+        |world| model.confirmation_witnessed(world),
+        |action| progress_rank(action, &target),
+        900,
+    )
+    .expect("all five targets witness");
+    let retired = apply(&model, &witnessed, &Action::Retire { node: 3 });
+    for (failed, can_elect) in [(&[0, 1][..], true), (&[0, 1, 5][..], false)] {
+        let world = failed.iter().fold(retired.clone(), |world, node| {
+            apply(&model, &world, &Action::Crash { node: *node })
+        });
+        let view = drive_greedy(
+            &model,
+            &world,
+            |world| target_view_started(&spec, world),
+            |action| progress_rank(action, &target),
+            900,
+        );
+        assert_eq!(view.is_some(), can_elect, "failed rack {failed:?}");
+    }
+}
+
+#[test]
 fn given_seven_targets_when_designated_primary_fails_after_confirm_should_elect_only_with_five() {
     let spec = seven_member();
     let table = HeaderTable::new(&spec);

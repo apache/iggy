@@ -768,6 +768,7 @@ pub const fn operation_as_str(operation: Operation) -> &'static str {
         Operation::ShadowTopic => "shadow_topic",
         Operation::ManageClusterResolved => "manage_cluster_resolved",
         Operation::BindClusterNode => "bind_cluster_node",
+        Operation::ReportClusterTransition => "report_cluster_transition",
         Operation::TransitionPartitionHistory => "transition_partition_history",
         Operation::RetireConsumerGroupOwners => "retire_consumer_group_owners",
         Operation::InstallConsumerGroupOwner => "install_consumer_group_owner",

@@ -67,6 +67,59 @@ where
         if self.refuses_retired_sender(&message, origin.link_node) {
             return;
         }
+        let (_, group) = message.routing();
+        if group == METADATA_GROUP
+            && let Some(consensus) = self.group_consensus(group)
+            && !self.installed_after(Some(consensus), group, origin.queued_at, origin.link_node)
+            && let Some(epoch) = message.sender_epoch()
+        {
+            match &message {
+                MessageBag::RepairRangeReply(reply)
+                    if epoch > consensus.configuration_epoch()
+                        && (reply.header().command == Command::RangeEvicted
+                            || !reply.body().is_empty()) =>
+                {
+                    self.install_metadata_cut_history(reply, origin.link_node)
+                        .await;
+                    return;
+                }
+                MessageBag::RequestPrepares(request)
+                    if epoch < consensus.configuration_epoch()
+                        && request.header().from_op == request.header().to_op =>
+                {
+                    self.serve_metadata_cut_history(request.header(), origin.link_node)
+                        .await;
+                    return;
+                }
+                MessageBag::PrepareProgress(_)
+                | MessageBag::RequestStartView(_)
+                | MessageBag::StartViewChange(_)
+                    if epoch > consensus.configuration_epoch() =>
+                {
+                    self.request_metadata_cut_history(consensus, origin.link_node)
+                        .await;
+                    return;
+                }
+                MessageBag::RequestStartView(_)
+                | MessageBag::StartViewChange(_)
+                | MessageBag::PrepareProgress(_)
+                    if epoch < consensus.configuration_epoch()
+                        && consensus.members().member(origin.link_node).is_none() =>
+                {
+                    let leaving = self.plane.metadata().mux_stm.streams().read(|inner| {
+                        inner
+                            .cluster
+                            .removed_metadata_voter(origin.link_node)
+                            .is_some_and(|record| record.source.epoch == epoch)
+                    });
+                    if leaving {
+                        let probe = consensus.storage_view_probe().into_generic().into_frozen();
+                        let _ = self.bus.send_to_replica(origin.link_node, probe).await;
+                    }
+                }
+                _ => {}
+            }
+        }
         let Some(delivery) = self.bind_replica_frame(&message, origin) else {
             return;
         };
@@ -74,10 +127,8 @@ where
             return;
         };
         match delivery {
-            // Only the metadata group has learners.
             Delivery::LearnerPull => {
-                self.on_metadata_learner_pull(message, origin.link_node)
-                    .await;
+                self.on_learner_pull(message, origin.link_node).await;
             }
             // The binding checked the member index the frame names.
             Delivery::Group => {
@@ -150,6 +201,57 @@ where
         if self.installed_after(Some(consensus), group, origin.queued_at, link_node) {
             return None;
         }
+        if let Some(epoch) = message.sender_epoch() {
+            let local = consensus.configuration_epoch();
+            let metadata = self
+                .plane
+                .metadata()
+                .consensus
+                .as_ref()
+                .is_some_and(|metadata| metadata.group() == group);
+            if metadata
+                && epoch < local
+                && let MessageBag::PrepareProgress(probe) = message
+                && probe.header().kind == PrepareProgressHeader::RECOVERY_PROBE
+                && probe.header().cluster == consensus.cluster()
+                && probe.header().partition_incarnation == consensus.partition_incarnation()
+            {
+                return self.plane.metadata().mux_stm.streams().read(|inner| {
+                    let transition = inner
+                        .cluster
+                        .metadata_transitions
+                        .values()
+                        .rev()
+                        .find(|record| record.source.epoch == epoch)?;
+                    let members = ReplicaSet::new(&transition.source.members).ok()?;
+                    (members.member(link_node) == Some(probe.header().replica)
+                        && members.member(consensus.node_id()).is_some())
+                    .then(|| Delivery::RefusedProbe {
+                        members,
+                        view: consensus.durable_recovery_view().0,
+                    })
+                });
+            }
+            // A node that missed the metadata cut repairs up to it from the
+            // voters that already entered the next epoch.
+            if metadata && epoch < local && is_learner_pull(message) {
+                return consensus
+                    .role_of(link_node)
+                    .is_some()
+                    .then_some(Delivery::LearnerPull);
+            }
+            if metadata
+                && epoch > local
+                && (self.cut_transfer_reply(consensus, message, link_node, epoch)
+                    || (matches!(message, MessageBag::RepairRangeReply(_))
+                        && matches!(consensus.role_of(link_node), Some(GroupRole::Voter { .. }))))
+            {
+                return Some(Delivery::Group);
+            }
+            if !self.epoch_matches(consensus, epoch, link_node, message.command()) {
+                return None;
+            }
+        }
         let delivery = match consensus.role_of(link_node) {
             Some(GroupRole::Voter { member }) => {
                 let bound = match message {
@@ -182,6 +284,45 @@ where
         delivery
     }
 
+    fn cut_transfer_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        message: &MessageBag,
+        link_node: u8,
+        epoch: u64,
+    ) -> bool {
+        if self
+            .metadata_cut_pull
+            .get()
+            .is_none_or(|pull| pull.node != link_node || pull.transfer_epoch != Some(epoch))
+        {
+            return false;
+        }
+        let (cluster, incarnation, nonce) = match message {
+            MessageBag::StateTransferTarget(frame) => (
+                frame.header().cluster,
+                frame.header().partition_incarnation,
+                frame.header().nonce,
+            ),
+            MessageBag::StateChunk(frame) => (
+                frame.header().cluster,
+                frame.header().partition_incarnation,
+                frame.header().nonce,
+            ),
+            _ => return false,
+        };
+        cluster == consensus.cluster()
+            && incarnation == 0
+            && self
+                .metadata_transfer
+                .borrow()
+                .as_ref()
+                .is_some_and(|session| {
+                    session.nonce == nonce
+                        && consensus.members().node(session.peer) == Some(link_node)
+                })
+    }
+
     fn control_frame_is_bound(&self, message: &MessageBag, origin: FrameOrigin) -> Option<bool> {
         let link_node = origin.link_node;
         let (sender, learner_allowed) = match message {
@@ -200,9 +341,13 @@ where
             MessageBag::ForwardLogout(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardRegisterResult(frame) => (frame.header().replica, Some(false)),
             MessageBag::ForwardLogoutResult(frame) => (frame.header().replica, Some(false)),
+            // A learner reports only for itself, which the metadata primary checks.
             MessageBag::ForwardCompletion(frame) => (
                 frame.header().replica,
-                Some(frame.header().operation == Operation::CompleteConsumerGroupRevocation),
+                Some(matches!(
+                    frame.header().operation,
+                    Operation::CompleteConsumerGroupRevocation | Operation::ReportClusterTransition
+                )),
             ),
             MessageBag::ConsumerSessionHeartbeat(frame) => (
                 frame.header().replica,
@@ -312,16 +457,17 @@ where
     }
 
     /// Whether a batch entry from node `sender` names the member index that
-    /// node holds in the entry's group.
+    /// node holds in the entry's group, at the group's configuration epoch.
     pub(crate) fn batch_entry_is_bound(
         &self,
         consensus: &VsrConsensus<B>,
         sender: u8,
         member: u8,
+        epoch: u64,
     ) -> bool {
         let group = consensus.group();
         if consensus.members().member(sender) == Some(member) {
-            return true;
+            return self.epoch_matches(consensus, epoch, sender, Command::Commit);
         }
         self.metrics.record_frame_drop(
             frame_drop_variant::CONSENSUS,
@@ -333,6 +479,37 @@ where
             sender,
             member,
             "Dropped a batch entry of group {group:#x} from node {sender} that names member {member}."
+        );
+        false
+    }
+
+    /// Whether a frame from `sender` names the configuration epoch its group
+    /// holds here. A frame of another epoch counts members by another voter
+    /// set, so its votes and acknowledgements mean nothing here.
+    fn epoch_matches(
+        &self,
+        consensus: &VsrConsensus<B>,
+        epoch: u64,
+        sender: u8,
+        command: Command,
+    ) -> bool {
+        let local = consensus.configuration_epoch();
+        if epoch == local {
+            return true;
+        }
+        let group = consensus.group();
+        self.metrics.record_frame_drop(
+            frame_drop_variant::CONSENSUS,
+            frame_drop_reason::EPOCH_MISMATCH,
+        );
+        tracing::debug!(
+            shard = self.id,
+            group,
+            sender,
+            epoch,
+            local,
+            ?command,
+            "Dropped a {command:?} of group {group:#x} from node {sender} at configuration epoch {epoch}, the group is at epoch {local} here."
         );
         false
     }

@@ -68,6 +68,7 @@ async fn tls_stack() -> Option<TlsStack> {
         tls: IggyTls::default(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     })
     .await

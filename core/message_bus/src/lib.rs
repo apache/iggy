@@ -1236,22 +1236,25 @@ impl IggyMessageBus {
     /// Replace the peers outside the static roster this node links to, on shard 0.
     /// A removed or changed peer has its bundle torn down so the next sweep redials it.
     pub fn set_directory_peers(&self, peers: Vec<DirectoryPeer>) {
-        let (self_id, replica_count) = self
-            .replica_handshake_ctx()
-            .map_or((None, 0), |ctx| (Some(ctx.self_id), ctx.replica_count));
+        self.set_placement_directory(peers, 0);
+    }
+
+    pub fn set_placement_directory(&self, peers: Vec<DirectoryPeer>, released_slots: u32) {
+        let self_id = self.replica_handshake_ctx().map(|ctx| ctx.self_id);
         let admitted = peers.into_iter().filter(|peer| {
-            let admitted = Some(peer.slot) != self_id
-                && peer.slot >= replica_count
-                && peer.storage_incarnation.is_bound();
+            let admitted = Some(peer.slot) != self_id && peer.storage_incarnation.is_bound();
             if !admitted {
                 warn!(
                     replica = peer.slot,
-                    "ignoring directory peer that is this node, a roster member or unbound"
+                    "ignoring directory peer that is this node or unbound"
                 );
             }
             admitted
         });
-        for replica in self.peer_directory().replace(admitted) {
+        for replica in self
+            .peer_directory()
+            .replace_with_releases(admitted, released_slots)
+        {
             info!(
                 replica,
                 "directory peer removed or changed, closing its replica links"
@@ -2512,22 +2515,20 @@ mod tests {
 
     fn directory_peer(slot: u8, incarnation: u128) -> DirectoryPeer {
         DirectoryPeer {
+            certificate: None,
             slot,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot))),
             storage_incarnation: StorageIncarnation::from(incarnation),
         }
     }
 
-    /// Each row breaks one admission rule: the node itself, a static roster
-    /// member and a peer that has no bound storage. Each refused peer gets
-    /// its own warning, the admitted one none.
     #[test]
-    fn given_directory_peers_when_set_should_keep_only_bound_peers_outside_the_roster() {
+    fn given_directory_peers_when_set_should_keep_bound_peers_other_than_self() {
         const SELF_ID: u8 = 4;
         const REPLICA_COUNT: u8 = 3;
         const BOUND: u128 = 9;
-        const REFUSED_MESSAGE: &str =
-            "ignoring directory peer that is this node, a roster member or unbound";
+        const REFUSED_MESSAGE: &str = "ignoring directory peer that is this node or unbound";
+        let roster_peer = directory_peer(REPLICA_COUNT - 1, BOUND);
         let admitted = directory_peer(5, BOUND);
         let bus = IggyMessageBus::new(0);
         bus.set_replica_handshake_ctx(handshake_ctx(SELF_ID, REPLICA_COUNT));
@@ -2535,13 +2536,13 @@ mod tests {
         let events = logged_events(|| {
             bus.set_directory_peers(vec![
                 directory_peer(SELF_ID, BOUND),
-                directory_peer(REPLICA_COUNT - 1, BOUND),
+                roster_peer,
                 directory_peer(6, 0),
                 admitted,
             ]);
         });
 
-        assert_eq!(bus.peer_directory().peers(), [admitted]);
+        assert_eq!(bus.peer_directory().peers(), [roster_peer, admitted]);
         let refused: Vec<_> = events
             .iter()
             .filter(|event| event.field("message") == Some(REFUSED_MESSAGE))
@@ -2549,11 +2550,7 @@ mod tests {
             .collect();
         assert_eq!(
             refused,
-            [
-                (Level::WARN, Some("4")),
-                (Level::WARN, Some("2")),
-                (Level::WARN, Some("6")),
-            ]
+            [(Level::WARN, Some("4")), (Level::WARN, Some("6")),]
         );
     }
 

@@ -33,6 +33,7 @@ use iggy_common::IggyError;
 use mux::MuxLink;
 use quic::QuicLink;
 use std::future::pending;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -101,6 +102,15 @@ impl Link {
         match self {
             Self::Mux(link) => link.no_session_eviction(),
             Self::Quic(link) => link.no_session_eviction(),
+        }
+    }
+
+    /// The address that the connection reached. A name with an address per
+    /// node reaches any of them, so only this tells the replica.
+    pub(crate) fn peer(&self) -> SocketAddr {
+        match self {
+            Self::Mux(link) => link.peer(),
+            Self::Quic(link) => link.peer(),
         }
     }
 

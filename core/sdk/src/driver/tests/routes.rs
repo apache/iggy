@@ -27,7 +27,7 @@ async fn given_a_metadata_commit_above_a_cached_route_when_sending_should_look_u
     f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
         .await
         .unwrap();
-    let current = PartitionRouteResponse {
+    let current = PartitionEpochRouteResponse {
         metadata_op: COMMIT,
         ..ROUTE
     };
@@ -38,7 +38,7 @@ async fn given_a_metadata_commit_above_a_cached_route_when_sending_should_look_u
         .await
         .unwrap();
 
-    let lookups = f.cluster.received(GET_PARTITION_ROUTE_CODE);
+    let lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE);
     let waits: Vec<u64> = lookups
         .iter()
         .map(|lookup| lookup.header.minimum_metadata_op)
@@ -72,7 +72,7 @@ async fn given_many_cached_routes_when_an_unrelated_metadata_write_commits_shoul
             }
         }
     };
-    let lookups = || f.cluster.count(GET_PARTITION_ROUTE_CODE);
+    let lookups = || f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
     send_to_each_partition().await;
     assert_eq!(lookups(), routes);
 
@@ -81,7 +81,7 @@ async fn given_many_cached_routes_when_an_unrelated_metadata_write_commits_shoul
     f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
         .await
         .unwrap();
-    *f.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+    *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
         metadata_op: COMMIT,
         ..ROUTE
     });
@@ -103,14 +103,14 @@ async fn given_a_lagging_backup_when_the_metadata_primary_is_materialising_shoul
     let metadata_primary = fixture.driver.links.metadata_primary().unwrap();
     fixture.cluster.script(
         &endpoint(metadata_primary),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [Answer::Refuse(IggyError::TransientNotAccepted)],
     );
     for replica in 0..REPLICAS {
         if replica != metadata_primary {
             fixture.cluster.script(
                 &endpoint(replica),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 [Answer::Refuse(IggyError::TopicIdNotFound(
                     fixture.topic_id.clone(),
                     fixture.stream_id.clone(),
@@ -124,7 +124,7 @@ async fn given_a_lagging_backup_when_the_metadata_primary_is_materialising_shoul
     let mut queried: Vec<_> = (0..REPLICAS).map(endpoint).collect();
     queried.push(endpoint(metadata_primary));
     assert_eq!(
-        endpoints(&fixture.cluster.received(GET_PARTITION_ROUTE_CODE)),
+        endpoints(&fixture.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
         queried
     );
     assert_eq!(fixture.sends().len(), 1);
@@ -138,7 +138,7 @@ async fn given_a_missing_topic_on_the_metadata_primary_when_looking_up_should_re
     let missing = IggyError::TopicIdNotFound(fixture.topic_id.clone(), fixture.stream_id.clone());
     fixture.cluster.script(
         &endpoint(metadata_primary),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [Answer::Refuse(missing.clone())],
     );
 
@@ -146,7 +146,7 @@ async fn given_a_missing_topic_on_the_metadata_primary_when_looking_up_should_re
 
     assert_eq!(error.as_code(), missing.as_code());
     assert_eq!(
-        endpoints(&fixture.cluster.received(GET_PARTITION_ROUTE_CODE)),
+        endpoints(&fixture.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
         [endpoint(metadata_primary)]
     );
     assert!(fixture.sends().is_empty());
@@ -160,7 +160,7 @@ async fn given_a_namespace_miss_from_a_backup_primary_when_the_metadata_primary_
     f.script_sends([Answer::Refuse(f.missing_topic())]);
     f.cluster.script(
         &endpoint(metadata_primary),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [route_body(ROUTE), Answer::Refuse(IggyError::Unauthorized)],
     );
 
@@ -169,7 +169,7 @@ async fn given_a_namespace_miss_from_a_backup_primary_when_the_metadata_primary_
     assert_eq!(result.unwrap_err(), IggyError::Unauthorized);
     assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
     assert_eq!(
-        endpoints(&f.cluster.received(GET_PARTITION_ROUTE_CODE)),
+        endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
         vec![endpoint(metadata_primary); 2]
     );
 }
@@ -189,7 +189,7 @@ async fn given_a_namespace_miss_from_the_metadata_primary_when_its_roster_still_
 
     assert_eq!(result.unwrap_err(), f.missing_topic());
     assert_eq!(f.sends().len(), 1);
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
     assert!(
         f.cluster
             .codes(&endpoint(metadata_primary))
@@ -200,7 +200,7 @@ async fn given_a_namespace_miss_from_the_metadata_primary_when_its_roster_still_
 #[tokio::test(start_paused = true)]
 async fn given_a_namespace_miss_from_a_deposed_metadata_primary_when_its_roster_names_another_should_ask_another_replica()
  {
-    for code in [GET_PARTITION_ROUTE_CODE, SEND_MESSAGES_CODE] {
+    for code in [GET_PARTITION_EPOCH_ROUTE_CODE, SEND_MESSAGES_CODE] {
         let f = Fixture::new().await;
         let deposed = f.route_to_metadata_primary();
         let elected = PRIMARY;
@@ -215,7 +215,7 @@ async fn given_a_namespace_miss_from_a_deposed_metadata_primary_when_its_roster_
 
         assert_eq!(f.driver.links.metadata_primary(), Some(elected), "{code}");
         assert_eq!(
-            endpoints(&f.cluster.received(GET_PARTITION_ROUTE_CODE)),
+            endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
             [endpoint(deposed), endpoint(elected)],
             "{code}"
         );
@@ -293,7 +293,7 @@ async fn given_a_believed_metadata_primary_without_a_link_when_the_elected_one_m
         for replica in (0..REPLICAS).filter(|replica| *replica != deposed) {
             f.cluster.script(
                 &endpoint(replica),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 repeat_n(Answer::Refuse(f.missing_topic()), ENDLESS),
             );
         }
@@ -316,7 +316,7 @@ async fn given_a_malformed_route_reply_when_looking_up_should_fail_without_a_fra
     let f = Fixture::new().await;
     f.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [Answer::Body(vec![1, 2, 3])],
     );
 
