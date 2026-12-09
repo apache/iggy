@@ -42,7 +42,8 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
     let mut decoder = use_signal(move || codec_decoder.unwrap_or(Decoder::String));
     let mut show_all = use_signal(|| false);
     let mut show_raw = use_signal(|| false);
-    // Decoded once per message and once per decoder choice, not per render.
+    // Decoded once per message and once per decoder or "Show all" choice,
+    // not per render. Until "Show all", only the shown part is kept.
     let payload = use_hook({
         let message = Rc::clone(&message);
         move || Rc::new(STANDARD.decode(&message.payload))
@@ -51,11 +52,12 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
         let payload = Rc::clone(&payload);
         move || {
             let decoder = decoder();
+            let limit = (!show_all()).then_some(SHOWN_TEXT_BYTES);
             payload
                 .as_ref()
                 .as_ref()
                 .ok()
-                .map(|bytes| decoder.decode(bytes))
+                .map(|bytes| decoder.decode(bytes, limit))
         }
     });
 
@@ -67,27 +69,28 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
         (Ok(bytes), _) if bytes.is_empty() => rsx! {
             p { class: "muted", "This message has no payload." }
         },
-        (_, Some(Ok(text))) if text.len() > SHOWN_TEXT_BYTES && !show_all() => {
-            let shown = &text[..text.floor_char_boundary(SHOWN_TEXT_BYTES)];
-            rsx! {
-                pre { class: "payload-text", "{shown}" }
-                p { class: "muted",
-                    "Showing the first {shown.len()} of {text.len()} bytes. "
-                    button {
-                        class: "secondary small",
-                        onclick: move |_| show_all.set(true),
-                        "Show all"
-                    }
+        (_, Some(Ok(shown))) if shown.is_cut() => rsx! {
+            pre { class: "payload-text", "{shown.text}" }
+            p { class: "muted",
+                "Showing the first {shown.text.len()} of {shown.total_len} bytes. "
+                button {
+                    class: "secondary small",
+                    onclick: move |_| show_all.set(true),
+                    "Show all"
                 }
             }
-        }
-        (_, Some(Ok(text))) => rsx! { pre { class: "payload-text", "{text}" } },
+        },
+        (_, Some(Ok(shown))) => rsx! { pre { class: "payload-text", "{shown.text}" } },
         (_, Some(Err(error))) => rsx! { div { class: "error-box", "{error}" } },
         (Ok(_), None) => rsx! {},
     };
 
     rsx! {
-        Modal { title: "Message {header.offset}", on_close, wide: true,
+        Modal {
+            title: "Message {header.offset}",
+            on_close,
+            wide: true,
+            focus_on_open: true,
             div { class: "inspector",
                 dl { class: "details",
                     dt { "ID" }

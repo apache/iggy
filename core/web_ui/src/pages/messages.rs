@@ -193,8 +193,12 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
     };
 
     rsx! {
-        {header}
-        {body}
+        // Inert under the inspector, so the keyboard cannot reach another
+        // row's Inspect or the pager behind it.
+        div { inert: if inspecting.read().is_some() { "true" },
+            {header}
+            {body}
+        }
         if let Some(message) = inspecting() {
             MessageInspector {
                 key: "{message.header.offset}",
