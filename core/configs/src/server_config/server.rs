@@ -602,6 +602,18 @@ mod tests {
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn given_replica_link_env_override_when_loading_should_preserve_explicit_count() {
+        let config =
+            load_with_env_vars(&[("IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER", "1")])
+                .unwrap();
+        assert_eq!(
+            config.cluster.coordinator.replica_connections_per_peer,
+            Some(1)
+        );
+    }
+
     /// The shipped file, like every file written before tiered storage, has
     /// no `[tiered_storage]` table.
     #[test]
