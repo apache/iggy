@@ -40,6 +40,24 @@ fn given_topic_that_places_batches_when_checking_should_report_store_data() {
     assert!(Streams::from(inner).has_topic_with_store_data());
 }
 
+/// A `geo_tiered` topic places nothing and is not tiered, yet its long-term
+/// segments are in the store. A node that restarts and finds the store's
+/// identity missing must not claim the store as empty.
+#[test]
+fn given_only_a_geo_tiered_topic_when_checking_should_report_store_data() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 1);
+    assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
+
+    store_geo_topic(&mut inner, "geo_tiered");
+
+    let topic = &inner.items[0].topics[0];
+    assert!(!topic.resolved.tiered_storage);
+    assert!(!topic.resolved.runtime.places_batches);
+    assert!(Streams::from(inner).has_topic_with_store_data());
+}
+
 #[test]
 fn given_topic_turned_tiered_when_checking_should_report_store_data() {
     let mut inner = StreamsInner::new();
