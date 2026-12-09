@@ -29,6 +29,9 @@ documentation = "https://iggy.apache.org/docs"
 repository = "https://github.com/apache/iggy"
 readme = "README.md"
 
+[package.metadata.docs.rs]
+features = ["ipc"]
+
 [features]
 # Shared memory link to a server on the same host. Linux only.
 ipc = ["dep:iggy_ipc"]
