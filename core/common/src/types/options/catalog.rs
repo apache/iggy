@@ -496,10 +496,10 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              before it commits, and the other datacenters read it there. geo_tiered \
              replicates it first and rewrites it into the same long-term segments later. \
              geo_link replicates it first as a local log that always tiers its sealed \
-             segments, with persisted durability, and each peer cluster pulls the committed \
-             messages over the client protocol. It needs [geo] origin. Only on a geo topic, \
-             where it defaults to geo. An update can switch between geo and geo_tiered, into \
-             geo only with persisted durability and consumer_offset_durability"
+             segments, and each peer cluster pulls the committed messages over the client \
+             protocol. It needs [geo] origin. Every mode runs persisted durability and \
+             consumer_offset_durability, whatever the create names. Only on a geo topic, \
+             where it defaults to geo. An update can switch between geo and geo_tiered"
                 .to_owned()
         },
     },
@@ -924,7 +924,7 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 ///
 /// A geo topic's values differ from the catalog's: its partition resize
 /// policy is `grow_only`, it has the `geo` mode unless `explicit` names one,
-/// its mode can fix both of [`Durability::KEYS`], which
+/// both of [`Durability::KEYS`] are [`GeoMode::DURABILITY`], which
 /// [`drop_options_fixed_by_type`] removed from `explicit`, and the `geo_link`
 /// mode turns `tiered_storage` on.
 ///
@@ -978,10 +978,10 @@ pub fn derived_defaults(
 /// and mode fix, so [`derived_defaults`] stores their fixed values as derived.
 /// Returns whether it removed any.
 ///
-/// A geo topic in the `geo` mode has no durability choice, for its messages
-/// or its consumer offsets. Every client sends both keys on a create,
-/// `replicated` unless told otherwise, so they are ignored rather than
-/// refused.
+/// A geo topic has no durability choice in any mode, for its messages or
+/// its consumer offsets, see [`GeoMode::DURABILITY`]. Every client sends
+/// both keys on a create, `replicated` unless told otherwise, so they are
+/// ignored rather than refused.
 pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
     if TopicCreateOptions::from_resource_options(explicit)
         .fixed_durability()
@@ -997,9 +997,9 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
 }
 
 /// Resolve a topic's stored options, after storing what its mode fixes as
-/// derived entries, which its partitions and every read of it take: the
-/// durability of each of [`Durability::KEYS`], if the mode fixes one, and
-/// `tiered_storage` for a mode that always tiers.
+/// derived entries, which its partitions and every read of it take:
+/// [`GeoMode::DURABILITY`] for each of [`Durability::KEYS`] on a geo topic
+/// and on a shadow topic, and `tiered_storage` for a mode that always tiers.
 ///
 /// A topic created before its mode fixed them holds another value in a
 /// snapshot or in the log, so this runs whenever a topic's options are
@@ -1017,11 +1017,11 @@ pub fn fix_options_by_mode(
 ) -> TopicResolvedOptions {
     let stored = TopicCreateOptions::from_resource_options(options);
     let mode = shadow.or_else(|| stored.resolved_geo_mode());
-    if let Some(durability) = mode.and_then(GeoMode::fixed_durability) {
+    if mode.is_some() {
         for key in Durability::KEYS {
             options.insert(
                 HeaderKey::from(key),
-                OptionValue::derived(HeaderValue::from(durability)),
+                OptionValue::derived(HeaderValue::from(GeoMode::DURABILITY)),
             );
         }
     }

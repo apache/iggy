@@ -740,12 +740,8 @@ fn given_an_adopted_topic_when_adopted_again_should_change_nothing() {
 #[test]
 fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_its_modes_durability()
  {
-    for (geo_mode, durability) in [
-        (GeoMode::Geo, Durability::Persisted),
-        (GeoMode::GeoTiered, Durability::Replicated),
-        (GeoMode::GeoLink, Durability::Persisted),
-    ] {
-        let expected = ([durability; 2], [durability; 2]);
+    for geo_mode in [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink] {
+        let expected = ([Durability::Persisted; 2], [Durability::Persisted; 2]);
         let mut inner = StreamsInner::new();
         let create = ShadowTopicRequest::CreateStream {
             source: source(),

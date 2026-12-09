@@ -59,32 +59,31 @@ pub enum GeoMode {
 
 impl GeoMode {
     /// The durability of the messages and of the consumer offsets of a geo
-    /// topic in this mode, whatever its create names, or `None` when the mode
-    /// leaves both to the topic. It applies to each of [`Durability::KEYS`].
+    /// topic in every mode, whatever its create names. It applies to each of
+    /// [`Durability::KEYS`].
     ///
-    /// A `geo` send already waits for its upload, but the record that places
-    /// its batch is in the local journal, and a replicated acknowledgement
-    /// does not wait for that record to reach disk. A crash of every node at
-    /// once then loses the batch in every datacenter.
+    /// A geo topic exists for the case where a whole cluster goes down, so
+    /// what it acknowledged has to outlive a crash of every node at once. A
+    /// `replicated` acknowledgement does not wait for the disk, and in each
+    /// mode such a crash can then take back an acknowledged message:
+    ///
+    /// - A `geo` send waits for its upload, but the record that places its
+    ///   batch is in the local journal. Without it the batch is lost in every
+    ///   datacenter.
+    /// - A `geo_tiered` message lives only in the local log until the rewrite
+    ///   uploads the segment that holds it.
+    /// - A `geo_link` peer reads a message as soon as it commits, and its
+    ///   shadow would then hold what its origin lost. The shadow topic runs
+    ///   the same durability for the copy it appends.
     ///
     /// A replica that acknowledges an offset store before it is on disk can
     /// restart without it, so after a crash of every node the partition
     /// trusts no replica's log and elects only once every replica is back.
     ///
-    /// A `geo_link` send waits for no upload, and a peer reads a message as
-    /// soon as it commits. With `replicated`, a crash of every node can take
-    /// back a committed message that a peer already copied, and the peer's
-    /// shadow would then hold what its origin lost. `persisted` commits a
-    /// message only once it is on disk on a quorum, so what the link hands
-    /// over survives that crash. The shadow topic runs the same durability
-    /// for the copy it appends.
-    #[must_use]
-    pub const fn fixed_durability(self) -> Option<Durability> {
-        match self {
-            Self::Geo | Self::GeoLink => Some(Durability::Persisted),
-            Self::GeoTiered => None,
-        }
-    }
+    /// With one durability for every mode, a switch between `geo` and
+    /// `geo_tiered` never meets a partition whose durability, which is fixed
+    /// when it opens, differs from what the new mode needs.
+    pub const DURABILITY: Durability = Durability::Persisted;
 
     /// Whether a topic in this mode travels over the link between clusters:
     /// its partitions keep a replicated local log that peers pull from.
@@ -178,16 +177,6 @@ mod tests {
             assert_eq!(text.parse::<GeoMode>(), Ok(mode));
             assert_eq!(text.to_uppercase().parse::<GeoMode>(), Ok(mode));
         }
-    }
-
-    #[test]
-    fn given_each_mode_when_asked_for_its_durability_should_fix_persisted_for_geo_and_geo_link() {
-        assert_eq!(GeoMode::Geo.fixed_durability(), Some(Durability::Persisted));
-        assert_eq!(GeoMode::GeoTiered.fixed_durability(), None);
-        assert_eq!(
-            GeoMode::GeoLink.fixed_durability(),
-            Some(Durability::Persisted)
-        );
     }
 
     #[test]

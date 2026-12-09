@@ -444,13 +444,19 @@ fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_s
 
 #[test]
 fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_derive_persisted() {
-    for named in [Durability::Replicated, Durability::Persisted] {
+    for (named, geo_mode) in [Durability::Replicated, Durability::Persisted]
+        .into_iter()
+        .flat_map(|named| {
+            [None, Some(GeoMode::Geo), Some(GeoMode::GeoTiered)].map(|mode| (named, mode))
+        })
+    {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(true);
         let persisted = prepare_topic_on(
             &plane,
             &iggy_common::TopicCreateOptions {
                 topic_type: Some(TopicType::Geo),
+                geo_mode,
                 durability: named,
                 consumer_offset_durability: named,
                 ..Default::default()
@@ -463,13 +469,16 @@ fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_der
             .expect("derived block decodes");
         for key in Durability::KEYS {
             let key = HeaderKey::from(key);
-            assert!(!explicit.contains_key(&key), "{named} {key:?} is ignored");
+            assert!(
+                !explicit.contains_key(&key),
+                "{geo_mode:?} {named} {key:?} is ignored"
+            );
             assert_eq!(
                 derived.get(&key),
                 Some(&OptionValue::derived(
                     Durability::Persisted.encode().unwrap()
                 )),
-                "{named} {key:?}"
+                "{geo_mode:?} {named} {key:?}"
             );
         }
     }

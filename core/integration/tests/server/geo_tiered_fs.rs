@@ -159,8 +159,8 @@ async fn restart(pair: &mut GeoClusterPair) {
     cluster.start().await.expect("dc-a returns");
 }
 
-/// Creates the stream and the geo topic of `cluster`, both with
-/// `persisted` durabilities so that the topic may switch into `geo`.
+/// Creates the stream and the geo topic of `cluster`. The create names the
+/// SDK's default `replicated` durabilities, which every geo mode ignores.
 async fn create_topic(cluster: &GeoCluster) -> GeoTopic {
     let client = cluster.root_client().await.expect("a client");
     let stream = client
@@ -171,8 +171,8 @@ async fn create_topic(cluster: &GeoCluster) -> GeoTopic {
         partitions_count: Some(PARTITIONS),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(cluster.geo_mode()),
-        durability: Durability::Persisted,
-        consumer_offset_durability: Durability::Persisted,
+        durability: Durability::Replicated,
+        consumer_offset_durability: Durability::Replicated,
         ..TopicCreateOptions::default()
     };
     let deadline = Instant::now() + PUBLISH_TIMEOUT;
@@ -184,6 +184,7 @@ async fn create_topic(cluster: &GeoCluster) -> GeoTopic {
             created => break created.expect("the geo topic"),
         }
     };
+    assert_persisted(&client).await;
     GeoTopic {
         stream_id: stream.id,
         topic_id: topic.id,
@@ -202,6 +203,23 @@ async fn switch_mode(client: &IggyClient, geo_mode: GeoMode) {
         )
         .await
         .unwrap_or_else(|error| panic!("the switch to {geo_mode} failed: {error}"));
+    assert_persisted(client).await;
+}
+
+/// The topic runs both durabilities `persisted`, as every geo mode fixes
+/// them.
+async fn assert_persisted(client: &IggyClient) {
+    let details = client
+        .get_topic(&named(STREAM), &named(TOPIC))
+        .await
+        .expect("get the topic")
+        .expect("the topic exists");
+    let resolved = details.resolved_options();
+    assert_eq!(resolved.runtime.durability, Durability::Persisted);
+    assert_eq!(
+        resolved.runtime.consumer_offset_durability,
+        Durability::Persisted
+    );
 }
 
 /// Sends the messages `indexes` of `origin` to each partition, [`BATCH`] in

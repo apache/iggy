@@ -757,31 +757,28 @@ fn given_a_geo_topic_when_switching_its_mode_should_allow_only_geo_and_geo_tiere
     }
 }
 
+/// Every geo mode runs `persisted`, so a switch has no durability to check,
+/// and a topic stored with `replicated` before its mode fixed the durability
+/// switches too, and comes out `persisted`.
 #[test]
-fn given_a_geo_tiered_topic_without_persisted_when_switching_to_geo_should_name_the_durability() {
-    for (durability, offsets, refused) in [
-        ("replicated", "persisted", Some("durability")),
-        (
-            "persisted",
-            "replicated",
-            Some("consumer_offset_durability"),
-        ),
-        ("replicated", "replicated", Some("durability")),
-        ("persisted", "persisted", None),
-    ] {
-        let stored = geo_topic_stored("geo_tiered", durability, offsets);
-        assert_eq!(
-            validate_geo_mode_switch(&stored, &with_mode(&stored, "geo")),
-            refused.map_or(Ok(()), |key| Err(IggyError::InvalidOptionValue(
-                key.to_owned()
-            ))),
-            "{durability}/{offsets}"
-        );
-        assert_eq!(
-            validate_geo_mode_switch(&stored, &stored),
-            Ok(()),
-            "an update that leaves the mode alone"
-        );
+fn given_a_geo_topic_when_switching_between_geo_and_geo_tiered_should_keep_it_persisted() {
+    for (from, to) in [("geo", "geo_tiered"), ("geo_tiered", "geo")] {
+        for stored_durability in ["persisted", "replicated"] {
+            let stored = geo_topic_stored(from, stored_durability, stored_durability);
+            let mut patched = with_mode(&stored, to);
+            assert_eq!(
+                validate_geo_mode_switch(&stored, &patched),
+                Ok(()),
+                "{from} ({stored_durability}) -> {to}"
+            );
+            let resolved = fix_options_by_mode(&mut patched, None);
+            assert_eq!(resolved.geo_mode, Some(to.parse().unwrap()));
+            assert_eq!(resolved.runtime.durability, Durability::Persisted);
+            assert_eq!(
+                resolved.runtime.consumer_offset_durability,
+                Durability::Persisted
+            );
+        }
     }
 }
 

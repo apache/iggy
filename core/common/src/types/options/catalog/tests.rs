@@ -364,15 +364,25 @@ fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_o
 #[test]
 fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_its_type_and_mode_set()
  {
-    for geo in [
-        derived_for(&[(OptionKey::TopicType, "geo")]),
-        derived_for(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+    for (case, geo) in [
+        ("no mode", derived_for(&[(OptionKey::TopicType, "geo")])),
+        (
+            "geo",
+            derived_for(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+        ),
+        (
+            "geo_tiered",
+            derived_for(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_tiered"),
+            ]),
+        ),
     ] {
         for key in Durability::KEYS {
             assert_eq!(
                 geo.get(&HeaderKey::from(key)).cloned(),
                 derived_entry("persisted"),
-                "{key}"
+                "{case} {key}"
             );
         }
     }
@@ -381,13 +391,6 @@ fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_it
         OptionValue::explicit(HeaderValue::from(true)),
     )]);
     for (case, derived) in [
-        (
-            "geo_tiered",
-            derived_for(&[
-                (OptionKey::TopicType, "geo"),
-                (OptionKey::GeoMode, "geo_tiered"),
-            ]),
-        ),
         ("no type", derived_for(&[])),
         ("normal", derived_for(&[(OptionKey::TopicType, "normal")])),
         (
@@ -428,8 +431,7 @@ fn given_a_geo_create_naming_a_malformed_durability_when_admitted_should_refuse_
 }
 
 #[test]
-fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_geo_topic_in_the_geo_mode()
- {
+fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_on_a_geo_topic_in_any_mode() {
     let admitted = |entries: &[(OptionKey, &str)]| {
         let entries: Vec<(OptionKey, HeaderValue)> = entries
             .iter()
@@ -457,6 +459,14 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
         for geo in [
             with_durabilities(&[(OptionKey::TopicType, "geo")]),
             with_durabilities(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+            with_durabilities(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_tiered"),
+            ]),
+            with_durabilities(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_link"),
+            ]),
         ] {
             let derived = derived_defaults(OptionsScope::Topic, &geo).unwrap();
             for key in Durability::KEYS {
@@ -470,13 +480,6 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
             }
         }
         for (case, kept) in [
-            (
-                "geo_tiered",
-                with_durabilities(&[
-                    (OptionKey::TopicType, "geo"),
-                    (OptionKey::GeoMode, "geo_tiered"),
-                ]),
-            ),
             ("no type", with_durabilities(&[])),
             (
                 "normal",
@@ -497,7 +500,7 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
 }
 
 #[test]
-fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should_replace_them_only_where_the_mode_fixes_them()
+fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should_replace_them_on_every_geo_and_shadow_topic()
  {
     let stored = |entries: &[(OptionKey, &str)]| -> ResourceOptions {
         entries
@@ -527,7 +530,7 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
 
     for (case, mut options, shadow, fixed) in [
         ("geo", geo, None, true),
-        ("geo_tiered", geo_tiered, None, false),
+        ("geo_tiered", geo_tiered, None, true),
         ("geo_link", geo_link, None, true),
         ("normal", normal.clone(), None, false),
         ("shadow of geo", normal.clone(), Some(GeoMode::Geo), true),
@@ -535,7 +538,7 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
             "shadow of geo_tiered",
             normal.clone(),
             Some(GeoMode::GeoTiered),
-            false,
+            true,
         ),
         ("shadow of geo_link", normal, Some(GeoMode::GeoLink), true),
     ] {

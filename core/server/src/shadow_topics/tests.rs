@@ -1434,10 +1434,11 @@ fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of
 #[test]
 fn given_the_shadow_of_a_topic_in_each_mode_when_deriving_its_runtime_options_should_run_the_durability_the_mode_fixes()
  {
-    for (geo_mode, expected) in [
-        (TopicGeoMode::Geo, iggy_common::Durability::Persisted),
-        (TopicGeoMode::GeoTiered, iggy_common::Durability::Replicated),
-        (TopicGeoMode::GeoLink, iggy_common::Durability::Persisted),
+    let expected = iggy_common::Durability::Persisted;
+    for geo_mode in [
+        TopicGeoMode::Geo,
+        TopicGeoMode::GeoTiered,
+        TopicGeoMode::GeoLink,
     ] {
         let (inner, stream_id) = adopted_from(TopicObject {
             geo_mode,

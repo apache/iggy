@@ -1479,8 +1479,10 @@ mod tests {
         assert_eq!(options.read_cache, TopicReadCache::default());
     }
 
+    /// The topic object records no durability, so the restored create names
+    /// the default, and the mode caps it at `persisted` as for any geo topic.
     #[test]
-    fn given_a_geo_tiered_topic_object_when_restoring_should_keep_its_mode() {
+    fn given_a_geo_tiered_topic_object_when_restoring_should_keep_its_mode_and_be_persisted() {
         let mut tiered = object(3, "orders", 10);
         tiered.geo_mode = TopicGeoMode::GeoTiered;
 
@@ -1488,6 +1490,10 @@ mod tests {
 
         let options = TopicCreateOptions::parse_committed(&create.request.options);
         assert_eq!(options.geo_mode, Some(GeoMode::GeoTiered));
+        assert_eq!(
+            options.fixed_durability(),
+            Some(iggy_common::Durability::Persisted)
+        );
     }
 
     /// Nothing in the store counts what a `geo_tiered` topic committed past

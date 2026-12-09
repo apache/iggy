@@ -511,15 +511,8 @@ pub fn admit_geo_topic(
 
 /// Refuse an update that changes the mode of a topic other than as
 /// [`GeoMode::may_switch_to`] allows, given the topic's `stored` options and
-/// the `patched` ones the update would leave.
-///
-/// A switch into `geo` also needs `persisted` for both of
-/// [`Durability::KEYS`], the durability that mode fixes. Both are create-only
-/// and fixed in each partition when it opens: the durability decides how the
-/// partition's log writes a message and which of its replicas may lead after
-/// every one of them stopped, and a partition that acknowledged messages as
-/// `replicated` cannot take that back. So the update is refused rather than
-/// the durability changed under the topic.
+/// the `patched` ones the update would leave. A switch leaves the durability
+/// alone: every geo mode runs [`GeoMode::DURABILITY`].
 ///
 /// The rule reads the two maps alone, so the edge and the apply of the
 /// update give the same verdict.
@@ -527,46 +520,24 @@ pub fn admit_geo_topic(
 /// # Errors
 ///
 /// `InvalidOptionValue` naming `geo_mode` when `patched` names a mode on a
-/// topic that is not geo, or a mode that the stored one may not switch to,
-/// and naming the first key of [`Durability::KEYS`] that `stored` does not
-/// hold as `persisted` for a switch into `geo`.
+/// topic that is not geo, or a mode that the stored one may not switch to.
 pub fn validate_geo_mode_switch(
     stored: &ResourceOptions,
     patched: &ResourceOptions,
 ) -> Result<(), IggyError> {
     let before = TopicCreateOptions::from_resource_options(stored);
     let after = TopicCreateOptions::from_resource_options(patched);
-    let refused = |key: &str| Err(IggyError::InvalidOptionValue(key.to_owned()));
-    let Some(from) = before.resolved_geo_mode() else {
-        return if after.geo_mode.is_some() {
-            refused(topic_option_keys::GEO_MODE)
-        } else {
-            Ok(())
-        };
+    let allowed = match before.resolved_geo_mode() {
+        Some(from) => from.may_switch_to(after.geo_mode.unwrap_or_default()),
+        None => after.geo_mode.is_none(),
     };
-    let to = after.geo_mode.unwrap_or_default();
-    if from == to {
-        return Ok(());
+    if allowed {
+        Ok(())
+    } else {
+        Err(IggyError::InvalidOptionValue(
+            topic_option_keys::GEO_MODE.to_owned(),
+        ))
     }
-    if !from.may_switch_to(to) {
-        return refused(topic_option_keys::GEO_MODE);
-    }
-    if let Some(required) = to.fixed_durability() {
-        let stored_durability = [
-            (topic_option_keys::DURABILITY, before.durability),
-            (
-                topic_option_keys::CONSUMER_OFFSET_DURABILITY,
-                before.consumer_offset_durability,
-            ),
-        ];
-        if let Some((key, _)) = stored_durability
-            .into_iter()
-            .find(|(_, durability)| *durability != required)
-        {
-            return refused(key);
-        }
-    }
-    Ok(())
 }
 
 /// Admit a request that creates a `geo_link` topic only on a node that sets
@@ -1837,12 +1808,16 @@ impl TopicCreateOptions {
         self.is_geo().then(|| self.geo_mode.unwrap_or_default())
     }
 
-    /// The durability the topic's type and mode fix for its messages and its
-    /// consumer offsets, or `None` when the topic's own options decide. See
-    /// [`GeoMode::fixed_durability`].
+    /// The durability a geo topic runs for its messages and its consumer
+    /// offsets, or `None` on a normal topic, whose own options decide. See
+    /// [`GeoMode::DURABILITY`].
     #[must_use]
-    pub fn fixed_durability(&self) -> Option<Durability> {
-        self.resolved_geo_mode().and_then(GeoMode::fixed_durability)
+    pub const fn fixed_durability(&self) -> Option<Durability> {
+        if self.is_geo() {
+            Some(GeoMode::DURABILITY)
+        } else {
+            None
+        }
     }
 
     /// Whether the topic's mode makes it tier its sealed segments, whatever

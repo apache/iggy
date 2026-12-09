@@ -831,14 +831,9 @@ fn make_create_stream_prepare(
     Message::try_from(buffer).unwrap()
 }
 
-fn store_geo_topic(inner: &mut StreamsInner, mode: &str, durability: &str) {
+fn store_geo_topic(inner: &mut StreamsInner, mode: &str) {
     let mut options = ResourceOptions::new();
-    for (key, value) in [
-        (OptionKey::TopicType, "geo"),
-        (OptionKey::GeoMode, mode),
-        (OptionKey::Durability, durability),
-        (OptionKey::ConsumerOffsetDurability, durability),
-    ] {
+    for (key, value) in [(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, mode)] {
         options.insert(
             HeaderKey::from(key),
             OptionValue::explicit(HeaderValue::try_from(value).unwrap()),
@@ -871,13 +866,15 @@ fn geo_mode_patch(mode: &str) -> UpdateTopicResolvedRequest {
 /// The leader of each partition writes the topic's next sends the other way
 /// once its node's reconciler learns of the switch, so the switch records
 /// one change per partition. A patch that names the mode the topic has
-/// records nothing.
+/// records nothing. Every geo mode runs `persisted`, so the topic keeps it
+/// across each switch.
 #[test]
 fn given_a_geo_topic_when_its_mode_switches_should_record_each_partition_once() {
     let mut inner = StreamsInner::new();
     create_stream(&mut inner, "stream");
     create_topic_with_partitions(&mut inner, 2);
-    store_geo_topic(&mut inner, "geo", "persisted");
+    store_geo_topic(&mut inner, "geo");
+    assert_persisted(&inner.items[0].topics[0]);
     let created = inner.revision;
 
     let to_geo_tiered = geo_mode_patch("geo_tiered");
@@ -889,6 +886,7 @@ fn given_a_geo_topic_when_its_mode_switches_should_record_each_partition_once() 
     assert_eq!(topic.resolved.geo_mode, Some(GeoMode::GeoTiered));
     assert!(!topic.resolved.runtime.places_batches);
     assert!(topic.resolved.runtime.geo_topic);
+    assert_persisted(topic);
     let switched = inner.revision;
     assert_eq!(switched, created + 1);
     let change = |partition_id| {
@@ -917,29 +915,46 @@ fn given_a_geo_topic_when_its_mode_switches_should_record_each_partition_once() 
     let topic = &inner.items[0].topics[0];
     assert_eq!(topic.resolved.geo_mode, Some(GeoMode::Geo));
     assert!(topic.resolved.runtime.places_batches);
+    assert_persisted(topic);
     assert_eq!(inner.revision, switched + 1);
+}
+
+fn assert_persisted(topic: &Topic) {
+    let persisted = OptionValue::derived(HeaderValue::try_from("persisted").unwrap());
+    for key in Durability::KEYS {
+        assert_eq!(
+            topic.options.get(&HeaderKey::from(key)),
+            Some(&persisted),
+            "{key}"
+        );
+    }
+    assert_eq!(topic.resolved.runtime.durability, Durability::Persisted);
+    assert_eq!(
+        topic.resolved.runtime.consumer_offset_durability,
+        Durability::Persisted
+    );
 }
 
 /// The apply rules again on what the edge admitted, so a patch admitted
 /// against a stale view changes nothing.
 #[test]
 fn given_a_geo_topic_when_a_patch_asks_for_a_switch_it_may_not_make_should_refuse_it() {
-    for (stored, durability, target) in [
-        ("geo", "persisted", "geo_link"),
-        ("geo_tiered", "persisted", "geo_link"),
-        ("geo_link", "persisted", "geo"),
-        ("geo_tiered", "replicated", "geo"),
+    for (stored, target) in [
+        ("geo", "geo_link"),
+        ("geo_tiered", "geo_link"),
+        ("geo_link", "geo"),
+        ("geo_link", "geo_tiered"),
     ] {
         let mut inner = StreamsInner::new();
         create_stream(&mut inner, "stream");
         create_topic_with_partitions(&mut inner, 1);
-        store_geo_topic(&mut inner, stored, durability);
+        store_geo_topic(&mut inner, stored);
         let before = inner.items[0].topics[0].options.clone();
         let revision = inner.revision;
 
         let reply = StateHandler::apply(&geo_mode_patch(target), &mut inner, IggyTimestamp::now());
 
-        assert_ne!(reply.code, 0, "{stored} ({durability}) -> {target}");
+        assert_ne!(reply.code, 0, "{stored} -> {target}");
         assert_eq!(inner.items[0].topics[0].options, before);
         assert_eq!(inner.revision, revision);
     }
