@@ -634,6 +634,13 @@ where
             .filter(|_| self.manifest_publishes.view == Some(self.consensus().view()))
     }
 
+    /// The floor of the manifest this view last stored, `None` before its
+    /// first one or when it listed no segment.
+    pub(crate) fn stored_manifest_floor(&self) -> Option<u64> {
+        self.stored_manifest_progress()
+            .and_then(|progress| progress.floor)
+    }
+
     /// Whether the manifest this view last stored already leaves out every
     /// segment at or below this replica's trim point, so their objects can go
     /// without a reader finding a listed segment missing.

@@ -1127,8 +1127,11 @@ Sends already on their way finish in the mode they started in, and a send never 
 earlier one of its partition: a send that arrives while sends of the old mode are unanswered
 waits for them. After a switch to `geo`, the leader refuses the sends of a partition as
 `TransientNotAccepted` until the long-term rewrite has stored every batch the partition wrote in
-the `geo_tiered` mode, and producers send them again. A partition is then never placed above a
-batch that only the local disks hold, so an origin recovery brings back each proven message. The
+the `geo_tiered` mode and the leader has stored a manifest that lists them, and producers send
+them again. A new leader of a partition that still holds such a batch, after a restart or a
+change of leader, refuses them the same way until its first store of the manifest, which it
+makes at once. A partition is then never placed above a batch that no stored manifest lists, so
+an origin recovery brings back each proven message. The
 manifest that lists the last of those batches is the first one that no longer says the partition
 may hold messages only the local disks hold. After a switch to `geo_tiered`, the leader stores
 a manifest that says so again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode)

@@ -177,8 +177,10 @@ where
     /// Whether a send may go to the object store for this partition now: the
     /// partition keeps the long-term log, and this replica would not refuse
     /// the request that commits where they sit, which it does while its geo
-    /// topic's object is unread or while it holds a whole batch the
-    /// long-term log does not hold yet. The node's upload path asks before
+    /// topic's object is unread or while it holds a whole batch above the
+    /// floor of the manifest it last stored, see
+    /// [`Self::holds_whole_batches_above_the_stored_floor`]. The node's
+    /// upload path asks before
     /// it stores a send's messages, and again before it hands the request
     /// over.
     ///
@@ -190,7 +192,7 @@ where
         self.keeps_long_term_log()
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
-            && !self.holds_unpublished_whole_batches()
+            && !self.holds_whole_batches_above_the_stored_floor()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -381,10 +383,10 @@ where
                 .await;
                 return;
             }
-            // Behind a whole batch the store does not hold yet, a placed one
+            // Behind a whole batch no stored manifest lists yet, a placed one
             // would be lost with it in an origin recovery. The rewrite
             // publishes the whole batch, and the producer sends again.
-            if placed && self.holds_unpublished_whole_batches() {
+            if placed && self.holds_whole_batches_above_the_stored_floor() {
                 Self::send_partition_deny_or_log(
                     consensus,
                     message.header(),

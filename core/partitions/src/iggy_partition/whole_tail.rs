@@ -21,10 +21,14 @@
 //! An origin recovery takes the proven batches from the floor on without a
 //! gap. A whole batch that the store does not hold yet is such a gap once
 //! the disks are lost, so a placed batch that committed above it would be
-//! dropped although its messages and its proof survive. The primary takes
-//! no placed send while it holds a whole batch above the floor, and the
-//! rewrite publishes those batches first. So every placed batch above the
-//! floor follows the floor without a whole batch between them.
+//! dropped although its messages and its proof survive. The recovery walks
+//! from the floor of the stored manifest, which lags the committed floor by
+//! a store, so the primary takes no placed send while it holds a whole batch
+//! above the floor of the manifest it last stored, and the rewrite publishes
+//! those batches first. So every placed batch above the floor follows the
+//! floor without a whole batch between them. A new view has stored no
+//! manifest yet, so a primary that holds a whole batch takes placed sends
+//! only after its first store.
 //!
 //! The same whole batches are what an origin recovery cannot bring back, so
 //! the manifest marks a partition that may hold them, see
@@ -67,6 +71,24 @@ where
             return false;
         };
         self.long_term_floor().is_none_or(|floor| floor < whole_end)
+    }
+
+    /// Whether this replica holds a whole batch above the floor of the
+    /// manifest it stored last in this view, or holds one and stored none
+    /// yet. The fence of placed sends: an origin recovery walks proofs from
+    /// the stored floor, not the committed one, and the store lags the
+    /// commit of the floor by up to [`crate::MANIFEST_STORE_INTERVAL`], more
+    /// while puts fail. Never for a partition that keeps no long-term log.
+    #[must_use]
+    pub fn holds_whole_batches_above_the_stored_floor(&self) -> bool {
+        if !self.keeps_long_term_log() {
+            return false;
+        }
+        let Some(whole_end) = self.whole_end() else {
+            return false;
+        };
+        self.stored_manifest_floor()
+            .is_none_or(|floor| floor < whole_end)
     }
 
     /// Whether the manifest this replica builds says the partition may hold

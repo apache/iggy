@@ -61,6 +61,13 @@ async fn long_term_primary_of(
     (directory, partition, store, whole)
 }
 
+/// A moment past the store interval from now, when a store of the manifest
+/// is never held back by an earlier one.
+fn later_than_the_store_interval() -> IggyTimestamp {
+    let interval = u64::try_from(crate::MANIFEST_STORE_INTERVAL.as_micros()).unwrap();
+    IggyTimestamp::from(IggyTimestamp::now().as_micros() + interval)
+}
+
 /// Drop every committed entry of the journal, so reads go to the segments.
 fn evict_journal(partition: &mut IggyPartition<IggyMessageBus>) {
     let resident = partition.log.journal().inner.resident_entries().len();
@@ -252,6 +259,7 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
     Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
         .await
         .unwrap();
+    store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
     assert!(partition.takes_placed_sends());
     let head = partition.consensus().sequencer().current_sequence();
     let placed = placed_client_request(&partition, 2, 2);
@@ -273,11 +281,13 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
 /// A placed batch at 0 and a whole one at 1 committed, and the partition
 /// places again. A placed batch at 2 would follow a whole batch that only
 /// the local disks hold, and an origin recovery after their loss would
-/// drop it although its messages and its proof survive. So the primary
-/// refuses placed sends until the long-term log holds the whole batch, and
-/// the next one commits at 2 above a floor of 1.
+/// drop it although its messages and its proof survive. The recovery walks
+/// from the floor of the stored manifest, so the primary refuses placed
+/// sends until a stored manifest lists the whole batch, also after the
+/// rewrite committed it to the long-term log, and the next one commits at 2
+/// above a floor of 1.
 #[compio::test]
-async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refuse_it_until_the_long_term_log_holds_the_whole_batch()
+async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refuse_it_until_a_stored_manifest_lists_the_whole_batch()
  {
     let (_directory, mut partition, store, _whole) =
         Box::pin(long_term_primary_of(&[true, false])).await;
@@ -301,6 +311,12 @@ async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refu
         .unwrap();
     assert_eq!((segment.start_offset, segment.end_offset), (0, 1));
     assert!(!partition.holds_unpublished_whole_batches());
+    assert!(
+        !partition.takes_placed_sends(),
+        "no stored manifest lists it"
+    );
+    let stored = store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
+    assert_eq!(stored.floor, Some(1));
     assert!(partition.takes_placed_sends());
     let head = partition.consensus().sequencer().current_sequence();
     let placed = placed_client_request(&partition, 3, 1);

@@ -132,7 +132,7 @@ async fn given_a_send_waiting_for_its_upload_when_the_partition_stops_placing_sh
 }
 
 /// A placed send at 0 and a direct one at 1, and the partition places
-/// again. Its first placed send waits for the long-term log to hold the
+/// again. Its first placed send waits for a stored manifest to list the
 /// whole batch, and the object of the next one claims where it commits,
 /// 2, not the 1 the shard expected before the direct send took it.
 #[compio::test]
@@ -154,6 +154,15 @@ async fn given_a_direct_send_between_placed_ones_when_the_partition_places_again
         let refused = submit_send(&owner, 3, 100);
         until(&owner, |_| !refused.is_empty()).await;
         rewrite_up_to(&owner, 1).await;
+        // The fence lifts once a stored manifest lists the whole batch.
+        until(&owner, |owner| {
+            let partitions = owner.plane.partitions();
+            partitions
+                .get_by_ns(&namespace())
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
         let last = submit_send(&owner, 4, 100);
         until(&owner, |owner| committed_end(owner) == 3).await;
         (refused, last)
