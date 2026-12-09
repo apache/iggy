@@ -1062,6 +1062,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_an_unanswered_register_when_connect_signs_in_should_return_58() {
+        let cluster = FakeCluster::new(1);
+        cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        let started = Instant::now();
+
+        assert_eq!(client.connect().await, Err(IggyError::TransientNotAccepted));
+
+        assert_eq!(Instant::now(), started + OPERATION_TIMEOUT);
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_stop_during_explicit_login_when_reply_is_pending_should_not_restore_session() {
         for shutdown in [false, true] {
             let cluster = FakeCluster::new(1);
