@@ -236,7 +236,8 @@ async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should
     iggy_binary_protocol::linked::mark_linked(
         &mut linked,
         iggy_binary_protocol::linked::LinkedStart::Next,
-    );
+    )
+    .unwrap();
     let mut changed = origin_batch(0, 1);
     let last = changed.len() - 1;
     changed[last] ^= 1;

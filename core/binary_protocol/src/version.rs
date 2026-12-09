@@ -173,16 +173,17 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// the metadata snapshot and the options of a topic name `geo_link`, and a
 /// `geo_link` topic and its shadow store `tiered_storage` and persisted
 /// durability as derived options. A `SendMessages` prepare of a linked shadow
-/// partition carries a node-internal batch flag: its batch keeps the offsets
-/// and timestamps of the cluster it was pulled from. The partitions added to a
-/// `geo_link` topic or its shadow take the topic's created revision. The
-/// `ShadowTopic` kind 12 moves the shadow streams of a peer to the cluster
-/// that took back the peer's store in an origin recovery, and a partition
-/// that such a recovery restores from a `geo_link` topic installs a plan of
-/// its stored segments and of the tail a linked peer held. An earlier build
-/// cannot decode the mode or kind 12, refuses the flag, stamps such a batch
-/// with offsets of its own, gives those partitions another revision, and
-/// reads no such plan.
+/// partition carries node-internal batch flags: its batch keeps the offsets
+/// and timestamps of the cluster it was pulled from, a batch after a gap
+/// holds the offset where the gap starts at bytes 72..80, and the batch
+/// checksum covers both. The partitions added to a `geo_link` topic or its
+/// shadow take the topic's created revision. The `ShadowTopic` kind 12 moves
+/// the shadow streams of a peer to the cluster that took back the peer's
+/// store in an origin recovery, and a partition that such a recovery restores
+/// from a `geo_link` topic installs a plan of its stored segments and of the
+/// tail a linked peer held. An earlier build cannot decode the mode or kind
+/// 12, refuses the flags, stamps such a batch with offsets of its own, gives
+/// those partitions another revision, and reads no such plan.
 pub const REPLICA_WIRE_REVISION: u32 = 11;
 
 /// Oldest protocol version this build accepts at login.

@@ -59,6 +59,7 @@ fn recovered_batch(offset: u64, producer: Option<BatchProducer>) -> PlacedBatch 
             batch_checksum: 0,
             message_count: 1,
             producer,
+            linked: None,
         },
         Placement::of(0x5eed, offset * 64, &blob, 0),
     )

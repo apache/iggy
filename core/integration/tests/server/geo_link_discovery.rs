@@ -119,7 +119,7 @@ async fn given_a_linked_shadow_topic_when_the_peer_creates_the_topic_again_shoul
 }
 
 #[tokio::test]
-async fn given_a_link_user_that_only_reads_the_stream_when_the_peer_creates_a_geo_link_topic_should_adopt_it()
+async fn given_a_link_user_that_reads_and_manages_the_stream_when_the_peer_creates_a_geo_link_topic_should_adopt_it()
  {
     let pair = started(GeoClusterPair::builder().link_only().link_credentials(
         GeoSide::B,
@@ -134,6 +134,7 @@ async fn given_a_link_user_that_only_reads_the_stream_when_the_peer_creates_a_ge
         .expect("create the stream");
     let read_stream = StreamPermissions {
         read_stream: true,
+        manage_topics: true,
         ..StreamPermissions::default()
     };
     client

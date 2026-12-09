@@ -227,6 +227,7 @@ where
     if let Some(status) = authorize_partition_op(
         shard,
         header.operation,
+        request_body(&request),
         acting_user_id,
         scope.stream_id(),
         scope.topic_id(),

@@ -718,6 +718,7 @@ fn placed_batch(
             batch_checksum: 0,
             message_count: batch.message_count,
             producer,
+            linked: None,
         },
         Placement {
             object_id: object_id.get(),

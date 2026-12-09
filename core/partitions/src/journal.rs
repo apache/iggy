@@ -94,7 +94,7 @@ impl RetainedBatchMeta {
             base_timestamp: batch.header.base_timestamp,
             total_size: batch.body_length,
             message_count,
-            starts_after_gap: batch.linked == Some(LinkedStart::AfterGap),
+            starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
         })
     }
 }
@@ -2702,10 +2702,10 @@ pub fn push_selected_batch_fragments(
     let full_body_selected = selection.start == 0 && selection.end == batch.blob().len();
 
     if full_body_selected && linked::carries_linked_flags(&source[batch_base..]) {
-        // Only the server reads the linked bits. The header written here is
+        // Only the server reads the linked mark. The header written here is
         // the one the batch had in the cluster that wrote it.
         fragments.push(Fragment::whole(send_messages::frozen_batch_header(
-            &batch.header,
+            &batch.header.unlinked(batch.blob()),
         )));
         fragments.push(Fragment::slice(
             source.clone(),
@@ -2720,6 +2720,7 @@ pub fn push_selected_batch_fragments(
         ));
     } else {
         let mut rewritten = batch.header;
+        rewritten.linked = None;
         rewritten.batch_length =
             u64::try_from(COMMAND_HEADER_SIZE + (selection.end - selection.start))
                 .expect("sliced batch length exceeds u64::MAX");

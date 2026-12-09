@@ -1345,11 +1345,12 @@ where
                 });
             }
             // A segment whose first batch is marked to continue the log above
-            // a gap starts above the end of the one before it. The mark is in
-            // the bytes the walk verified, so the donor cannot lose a segment
-            // between two others and still pass.
-            let after_gap =
-                pair[1].starts_after_gap && pair[1].start_offset > pair[0].end_offset + 1;
+            // a gap starts above the end of the one before it, and that end is
+            // just below where the mark says the gap starts. The mark is in the
+            // bytes the walk verified, so the donor cannot lose a segment
+            // between two others, or cut the tail of one, and still pass.
+            let after_gap = pair[1].gap_start == Some(pair[0].end_offset + 1)
+                && pair[1].start_offset > pair[0].end_offset + 1;
             if pair[1].start_offset != pair[0].end_offset + 1 && !after_gap {
                 return Err(PartitionInstallError::SegmentSetHole {
                     previous_end: pair[0].end_offset,
@@ -1363,9 +1364,9 @@ where
             .next_offset
             .max(installed_end.map_or(0, |end| end + 1));
         let first_local = staged.first().map_or(next_offset, |meta| meta.start_offset);
-        let first_local_after_gap = staged.first().is_some_and(|meta| meta.starts_after_gap);
+        let first_local_gap_start = staged.first().and_then(|meta| meta.gap_start);
         let chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_after_gap))
+            .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_gap_start))
             .transpose()?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
@@ -1410,12 +1411,13 @@ where
     /// first offset the install holds locally. A segment follows the one
     /// before it at once, or above a gap when it says that it starts after
     /// one: a remote segment in its record, the first local one in
-    /// `first_local_after_gap`.
+    /// `first_local_gap_start`, which must start the gap where the remote
+    /// segments end.
     fn check_transferred_chain(
         &self,
         bytes: &[u8],
         first_local: u64,
-        first_local_after_gap: bool,
+        first_local_gap_start: Option<u64>,
     ) -> Result<TransferredChain, PartitionInstallError> {
         let chain = decode_chain(bytes)
             .ok()
@@ -1456,7 +1458,7 @@ where
             }
             next_start = segment.end_offset.saturating_add(1);
         }
-        let local_after_gap = first_local_after_gap && first_local > next_start;
+        let local_after_gap = first_local_gap_start == Some(next_start) && first_local > next_start;
         if remote.last().is_some() && next_start != first_local && !local_after_gap {
             return Err(PartitionInstallError::SegmentSetHole {
                 previous_end: next_start.saturating_sub(1),

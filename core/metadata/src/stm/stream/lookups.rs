@@ -23,7 +23,7 @@ use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
 };
-use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, link_group_origin};
+use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_link_group_name, link_group_origin};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 
@@ -411,6 +411,38 @@ impl Streams {
                     })
                 })
                 .collect()
+        })
+    }
+
+    /// Whether `group` names a link group on the topic `(stream_id, topic_id)`:
+    /// a name under [`iggy_common::LINK_GROUP_PREFIX`], or the id of a group
+    /// that has one, on a `geo_link` topic. A name counts before its group
+    /// exists, so that creating one is gated too, and so does the group of an
+    /// origin that [`Self::geo_link_holders`] leaves out, which starts to hold
+    /// once a node names that origin among its peers.
+    #[must_use]
+    pub fn names_link_group(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        group: &WireIdentifier,
+    ) -> bool {
+        self.inner.read(|inner| {
+            let Some(topic) = inner
+                .items
+                .get(stream_id)
+                .and_then(|stream| stream.topics.get(topic_id))
+                .filter(|topic| topic.resolved.runtime.geo_link_origin)
+            else {
+                return false;
+            };
+            match group {
+                WireIdentifier::String(name) => is_link_group_name(name.as_str()),
+                WireIdentifier::Numeric(id) => topic
+                    .consumer_groups
+                    .get(&u64::from(*id))
+                    .is_some_and(|group| is_link_group_name(&group.name)),
+            }
         })
     }
 

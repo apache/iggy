@@ -426,15 +426,17 @@ The account of the link needs these permissions in the peer:
 - To list streams and topics: the global `read_streams` or `manage_streams`, or `read_stream` or
   `manage_stream` on each stream whose `geo_link` topics this cluster takes. Streams outside the
   grants are not listed, and their topics are not adopted.
-- To pull messages and to store the position of the link: `poll_messages` on each of those
-  topics. A read or manage grant of streams or topics, global, on the stream or on the topic,
-  also gives it.
+- To pull messages: `poll_messages` on each of those topics. A read or manage grant of streams or
+  topics, global, on the stream or on the topic, also gives it.
 - To create the group that holds the retention of each topic for this cluster, `__link_<origin>`
-  with the `[geo] origin` of this cluster: a read or manage grant of the topic, of its stream or
-  of all streams or topics. The grant that lists the stream gives it. Without it the link pulls,
-  logs that it could not create the group, and holds nothing on the peer, see
-  [How the link pulls](#how-the-link-pulls). The group also holds nothing while the peer does not
-  name this cluster in its own `[[geo.peers]]`, see
+  with the `[geo] origin` of this cluster, and to store the position of the link as its offset:
+  `manage_topic` on the topic, `manage_topics` or `manage_stream` on its stream, or the global
+  `manage_topics` or `manage_streams`, the grant that deletes the topic's segments. A read grant
+  is not enough, because a group under `__link_` holds the peer's retention, see
+  [The position of the link](#the-position-of-the-link-and-the-retention-of-the-origin).
+  Without it the link pulls, logs that it could not create the group or store its position, and
+  holds nothing on the peer, see [How the link pulls](#how-the-link-pulls). The group also holds
+  nothing while the peer does not name this cluster in its own `[[geo.peers]]`, see
   [The position of the link and the retention of the origin](#the-position-of-the-link-and-the-retention-of-the-origin).
 - To read consumer positions, with `GetGeoPositions` (code 125): `poll_messages` on each topic of
   the peer whose positions this cluster takes. Those are the peer's `geo_link` topics that this
@@ -957,7 +959,11 @@ An empty shadow partition starts at the first offset that the origin still holds
 a topic whose retention already removed its first messages starts above zero. When the origin
 removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
 first offset that the origin holds, logs the range, and counts the offsets in
-`geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow.
+`geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow. The first
+batch after the skip starts a new segment and records, under its checksum, the offset where the
+skip starts. A restart, a state transfer and a rebuild of the segment chain take the skip only
+from a segment that ends just below that offset, so a lost segment or a segment that lost its
+last messages stops the partition from loading instead of passing as a skip.
 
 ##### Catch up from the origin's bucket
 
@@ -1014,6 +1020,11 @@ kept apart from the external offsets and hold nothing.
 Only the group of a peer that the origin names in its `[[geo.peers]]`, with a link or not,
 holds anything. The group of any other origin is kept and holds nothing.
 
+On a `geo_link` topic the prefix is reserved: creating or deleting a group whose name starts with
+`__link_`, and storing or deleting its offsets, takes the permission that deletes the topic's
+segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
+the topic can neither pin its retention with a group of its own nor release the hold of a peer.
+
 A hold is capped by two settings of the origin, which only the primary of each partition reads:
 
 - `[geo] link_hold_max_age`, 7 days by default: the hold keeps a segment at most this long past
@@ -1040,9 +1051,9 @@ While a peer is down:
 
 To release the hold of a peer that is gone for good before the cap does, remove it from the
 origin's peers and restart the origin's nodes, or stop it pulling and delete the consumer group
-`__link_<origin of the peer>` from each `geo_link` topic of the origin. A peer that still pulls
-creates the group again on its next store, from its own position. The origin's retention then
-removes what expired at its next pass.
+`__link_<origin of the peer>` from each `geo_link` topic of the origin, as a user that may manage
+the topic. A peer that still pulls creates the group again on its next store, from its own
+position. The origin's retention then removes what expired at its next pass.
 
 ##### Retention of a linked shadow topic
 
@@ -1915,7 +1926,9 @@ no shadow stream to it under the same rules. Once the link follows the rebuilt c
 moves its shadow streams of that origin to it in one commit. The shadow topics keep their
 ids and what they hold, and pull on from their end, so a peer adopts nothing again. The peer's
 link also creates its `__link_<origin>` group again on the rebuilt cluster with its next store,
-which holds the messages it has not pulled from then on. A link that expects a cluster that the
+which holds the messages it has not pulled from then on. Users are not in the bucket, so create
+the link's account again on the rebuilt cluster with the permissions of
+[Link to a peer](#link-to-a-peer), the manage grant of each `geo_link` topic included. A link that expects a cluster that the
 rebuilt one does not name refuses it as before. A peer that could not reach the origin through
 two recoveries in a row refuses the second rebuilt cluster: a rebuilt cluster names only the
 cluster it recovered, not that cluster's predecessors.

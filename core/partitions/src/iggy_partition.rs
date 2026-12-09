@@ -1365,7 +1365,7 @@ pub fn materialization_batch_meta(
         base_timestamp: batch.header.base_timestamp,
         total_size: batch.body_length,
         message_count,
-        starts_after_gap: batch.linked == Some(LinkedStart::AfterGap),
+        starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
     }))
 }
 

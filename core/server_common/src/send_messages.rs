@@ -516,11 +516,15 @@ fn admit_wire_request(body: &[u8]) -> Result<AdmittedBatch, IggyError> {
     }
 
     let batch_bytes = &body[batch_start..];
+    // Before the checksum, which covers the linked bits: a producer that
+    // sets them is refused for that, whatever checksum it sent.
+    if linked::carries_linked_flags(batch_bytes) {
+        return Err(IggyError::InvalidCommand);
+    }
     let batch = decode_batch_slice(batch_bytes)?;
     if batch.message_count() == 0
         || batch.message_count() != metadata.messages_count
         || batch_bytes.len() != batch.header.total_size()
-        || linked::carries_linked_flags(batch_bytes)
     {
         return Err(IggyError::InvalidCommand);
     }
@@ -674,7 +678,7 @@ fn decode_prepare_batch_inner(
             placement: None,
             body_checksum: batch.header.batch_checksum,
             body_length: batch.header.batch_length,
-            linked: linked::linked_start(body),
+            linked: batch.header.linked,
         });
     }
     let prepare = bytemuck::checked::try_from_bytes::<PrepareHeader>(&bytes[..header_size])
@@ -1622,14 +1626,16 @@ mod tests {
     fn given_a_batch_marked_linked_when_a_producer_sends_it_should_be_refused() {
         let namespace = IggyNamespace::new(1, 1, 3);
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
-        for start in [LinkedStart::Next, LinkedStart::AfterGap] {
+        // A producer's batch has base offset 0, so no gap starts below it:
+        // the bits are set by hand, as a client that forges them would.
+        for bits in [linked::BATCH_LINKED, linked::LINKED_FLAGS] {
             let canonical = canonical_request_with_trailing_bytes(&[]);
             let mut canonical_body =
                 canonical.as_slice()[header_size..canonical.header().size as usize].to_vec();
-            linked::mark_linked(&mut canonical_body, start);
+            canonical_body[batch::BATCH_PRODUCER_OFFSET] |= bits;
             let mut wire_body = wire_send_messages_body(&sample_messages());
             let batch_start = wire_body.len() - (canonical_body.len());
-            linked::mark_linked(&mut wire_body[batch_start..], start);
+            wire_body[batch_start + batch::BATCH_PRODUCER_OFFSET] |= bits;
 
             for mode in [ChecksumMode::Compute, ChecksumMode::Skip] {
                 for body in [&canonical_body, &wire_body] {
@@ -1637,7 +1643,7 @@ mod tests {
                         convert_request_message(namespace, wire_request_message(body), mode);
                     assert!(
                         matches!(result, Err(IggyError::InvalidCommand)),
-                        "a producer's batch marked {start:?} ({mode:?}) must be refused, got {result:?}",
+                        "a producer's batch marked {bits:#x} ({mode:?}) must be refused, got {result:?}",
                     );
                 }
             }
@@ -1658,17 +1664,23 @@ mod tests {
         let stored = decode_prepare_batch(stamped.as_slice()).expect("the stored batch decodes");
         assert_eq!(stored.linked, None);
 
-        for start in [LinkedStart::Next, LinkedStart::AfterGap] {
+        for start in [LinkedStart::Next, LinkedStart::AfterGap { gap_start: 12 }] {
             let mut linked_prepare = Owned::<MESSAGE_ALIGN>::copy_from_slice(stamped.as_slice());
-            linked::mark_linked(&mut linked_prepare.as_mut_slice()[header_size..], start);
+            linked::mark_linked(&mut linked_prepare.as_mut_slice()[header_size..], start)
+                .expect("a stored batch takes the mark");
             let linked_prepare =
                 Message::<PrepareHeader>::try_from(linked_prepare).expect("linked prepare");
 
             let decoded =
                 decode_prepare_batch(linked_prepare.as_slice()).expect("the linked batch decodes");
             assert_eq!(decoded.linked, Some(start));
-            assert_eq!(decoded.header, stored.header);
-            assert_eq!(decoded.body_checksum, stored.body_checksum);
+            assert_eq!(decoded.header.linked, Some(start));
+            let blob = &linked_prepare.as_slice()[header_size + COMMAND_HEADER_SIZE..];
+            assert_eq!(decoded.header.unlinked(blob), stored.header);
+            assert_ne!(
+                decoded.body_checksum, stored.body_checksum,
+                "the checksum covers the mark"
+            );
             assert_eq!(
                 decode_prepare_batch_trusted(linked_prepare.as_slice()),
                 Ok(decoded)
