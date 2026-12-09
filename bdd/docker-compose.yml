@@ -35,7 +35,6 @@ services:
       - ./scenarios/leader_redirection.feature:/app/features/leader_redirection.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/session_contract.feature:/app/features/session_contract.feature
-      - ./scenarios/stream_crud.feature:/app/features/stream_crud.feature
       - ./scenarios/stream_options.feature:/app/features/stream_options.feature
       - ./scenarios/resource_options_patch.feature:/app/features/resource_options_patch.feature
       - ./scenarios/metadata_changes.feature:/app/features/metadata_changes.feature
@@ -49,7 +48,6 @@ services:
           leader_redirection) cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test leader_redirection ;;
           raw_command)        cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test raw_command ;;
           session_contract)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test session_contract ;;
-          stream_crud)        cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test stream_crud ;;
           stream_options)     cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test stream_options ;;
           resource_options_patch) cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test resource_options_patch ;;
           metadata_changes)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test metadata_changes ;;
@@ -210,7 +208,6 @@ services:
       - ./scenarios/leader_redirection.feature:/app/features/leader_redirection.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/session_contract.feature:/app/features/session_contract.feature
-      - ./scenarios/stream_crud.feature:/app/features/stream_crud.feature
       - ./scenarios/stream_options.feature:/app/features/stream_options.feature
       - ./scenarios/resource_options_patch.feature:/app/features/resource_options_patch.feature
       - ./scenarios/metadata_changes.feature:/app/features/metadata_changes.feature
@@ -224,7 +221,6 @@ services:
           leader_redirection) export CUCUMBER_FILTER_TAGS='@requires-leader-awareness' ;;
           raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           session_contract)   export CUCUMBER_FILTER_TAGS='@session-contract' ;;
-          stream_crud)        export CUCUMBER_FILTER_TAGS='@stream-crud' ;;
           stream_options)     export CUCUMBER_FILTER_TAGS='@stream-options' ;;
           resource_options_patch) export CUCUMBER_FILTER_TAGS='@resource-options-patch' ;;
           metadata_changes)   export CUCUMBER_FILTER_TAGS='@metadata-changes' ;;

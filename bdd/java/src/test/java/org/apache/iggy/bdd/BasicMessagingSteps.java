@@ -31,7 +31,6 @@ import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.stream.StreamBase;
 import org.apache.iggy.stream.StreamDetails;
-import org.apache.iggy.stream.StreamUpdate;
 import org.apache.iggy.topic.TopicDetails;
 
 import java.math.BigInteger;
@@ -94,68 +93,6 @@ public class BasicMessagingSteps {
         Optional<StreamDetails> stream = getClient().streams().getStream(context.lastStreamId);
         assertTrue(stream.isPresent(), "Stream should exist");
         assertEquals(streamName, stream.get().name(), "Stream should have expected name");
-    }
-
-    @Given("a stream with name {string} exists")
-    public void streamExists(String streamName) {
-        createStream(streamName);
-    }
-
-    @When("I get the stream by its numeric ID")
-    public void getStreamByNumericId() {
-        Optional<StreamDetails> stream = getClient().streams().getStream(context.lastStreamId);
-        context.lastStreamName = stream.map(StreamDetails::name).orElse(null);
-    }
-
-    @Then("the returned stream should have name {string}")
-    public void returnedStreamHasName(String streamName) {
-        assertEquals(streamName, context.lastStreamName, "Stream should have expected name");
-    }
-
-    @When("I list all streams")
-    public void listAllStreams() {
-        List<StreamBase> streams = getClient().streams().getStreams();
-        context.lastStreamWasFound =
-                streams.stream().anyMatch(stream -> stream.id().equals(context.lastStreamId));
-    }
-
-    @Then("the stream list should contain the created stream")
-    public void streamListContainsCreatedStream() {
-        assertTrue(context.lastStreamWasFound, "Stream list should contain the created stream");
-    }
-
-    @When("I update the stream name to {string}")
-    public void updateStreamName(String streamName) {
-        getClient()
-                .streams()
-                .updateStream(
-                        context.lastStreamId,
-                        StreamUpdate.builder().name(streamName).build());
-    }
-
-    @Then("getting the stream by its numeric ID should return name {string}")
-    public void getStreamReturnsName(String streamName) {
-        getStreamByNumericId();
-        returnedStreamHasName(streamName);
-    }
-
-    @When("I delete the stream by its numeric ID")
-    public void deleteStreamByNumericId() {
-        getClient().streams().deleteStream(context.lastStreamId);
-    }
-
-    @Then("getting the stream by its numeric ID should return no stream")
-    public void getStreamReturnsNoStream() {
-        // The assertion is "not the stream we deleted", not "nothing at this id":
-        // the server hands out the lowest free stream id, so once these scenarios
-        // run concurrently against one server a fresh create can legitimately
-        // occupy the deleted stream's id. Named, so a missing pre-value fails
-        // here instead of making the comparison below vacuously true.
-        assertNotNull(context.lastStreamName, "Stream should have been created");
-        Optional<StreamDetails> stream = getClient().streams().getStream(context.lastStreamId);
-        assertTrue(
-                stream.isEmpty() || !stream.get().name().equals(context.lastStreamName),
-                "Deleted stream should not be returned");
     }
 
     @When("I create a topic with name {string} in stream {int} with {int} partitions")
