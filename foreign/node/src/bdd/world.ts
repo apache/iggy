@@ -20,7 +20,7 @@ import type { ConsumerMessage, IggyConsumer } from '../stream/iggy-consumer.js';
 import type { PartitionReader } from '../stream/partition-reader.js';
 import type { Stream } from '../wire/stream/stream.utils.js';
 import type { Topic } from '../wire/topic/topic.utils.js';
-import type { CreateMessage, Message, PollMessagesResponse } from 'src/wire/index.js';
+import type { PollMessagesResponse } from 'src/wire/index.js';
 import type { Client } from '../client/index.js';
 
 /** How a call that a step started in the background ended, and when. */
@@ -33,8 +33,6 @@ export interface TestWorld {
   client: Client
   stream: Stream,
   topic: Topic,
-  sendMessages: CreateMessage[],
-  polledMessages: Message[],
   rawResponse?: Buffer,
   rawError?: Error,
   /** Consumer group that this client joined on the topic */

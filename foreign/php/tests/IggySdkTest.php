@@ -383,6 +383,34 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    #[TestDox('An empty message polls back with an empty payload and a zero length')]
+    public function testEmptyMessageRoundTrip(): void
+    {
+        $client = new_client();
+        $streamName = unique_name('empty-stream');
+        $topicName = unique_name('empty-topic');
+        $partitionId = 0;
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $client->sendMessages($streamName, $topicName, $partitionId, [new SendMessage('')]);
+
+            $polled = $client->pollMessages(
+                $streamName,
+                $topicName,
+                $partitionId,
+                self::CONSUMER_ID,
+                PollingStrategy::offset(0),
+                new PollOptions(count: 1, commit: CommitPolicy::onRead()),
+            )->messages;
+            assert_count(1, $polled);
+            assert_same('', $polled[0]->payload());
+            assert_same(0, $polled[0]->length());
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
     #[TestDox('Polling strategies return the expected payloads and next advances stored offsets')]
     public function testPollingStrategies(): void
     {

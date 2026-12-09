@@ -508,7 +508,7 @@ components:
       - "ci-infrastructure"
     paths:
       - "bdd/php/**"
-      - "bdd/scenarios/basic_messaging.feature"
+      - "bdd/scenarios/raw_command.feature"
       - "bdd/scenarios/deferred_polling.feature"
     tasks: ["bdd-php"]
 

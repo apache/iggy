@@ -56,7 +56,6 @@ cd /workspace/bdd/cpp || exit 1
 
 tags=()
 case "${BDD_FEATURE:-all}" in
-    basic_messaging) tags=(--tags @basic-messaging) ;;
     raw_command) tags=(--tags @raw-command) ;;
     deferred_polling) tags=(--tags @deferred-polling) ;;
 esac

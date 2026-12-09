@@ -7,7 +7,8 @@ This directory contains cross-SDK Behavior-Driven Development (BDD) tests for Ap
 ```bash
 bdd/
 ├── scenarios/                  # Shared Gherkin feature files
-│   └── basic_messaging.feature
+│   ├── deferred_polling.feature
+│   └── raw_command.feature
 ├── rust/                       # Rust SDK BDD implementation
 │   ├── Dockerfile              # Rust BDD test container
 │   ├── tests/
@@ -51,7 +52,7 @@ bdd/
 ```bash
 # Usage: ../scripts/run-bdd-tests.sh [--coverage] <sdk> [feature]
 #   sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean  (default: all)
-#   feature: basic_messaging | raw_command | deferred_polling | all  (default: all)
+#   feature: raw_command | deferred_polling | all  (default: all)
 
 # Run all features for all SDKs
 ../scripts/run-bdd-tests.sh all
@@ -66,8 +67,8 @@ bdd/
 ../scripts/run-bdd-tests.sh php
 ../scripts/run-bdd-tests.sh swift
 
-# Run only basic_messaging feature for Rust SDK
-../scripts/run-bdd-tests.sh rust basic_messaging
+# Run only deferred_polling feature for Rust SDK
+../scripts/run-bdd-tests.sh rust deferred_polling
 
 # Every suite runs against iggy-server. Build the binaries first:
 #   cargo build --bin iggy-server --bin iggy

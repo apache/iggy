@@ -19,7 +19,7 @@ schema_version: "1.0"
 description: An SDK sends messages to one partition and polls them back in order.
 
 tests:
-  - description: Create a stream and a topic, send ten messages and poll them from offset 0.
+  - description: Create a stream and a topic, send ten messages and poll them from offset 0, then send an empty message to partition 1 and poll it.
     create_entities:
       - client: {id: client0}
     operations:
@@ -83,6 +83,36 @@ tests:
             - {offset: 7, id: "8", payload: test message 7}
             - {offset: 8, id: "9", payload: test message 8}
             - {offset: 9, id: "10", payload: test message 9}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partitioning: {partition_id: 1}
+          messages:
+            - {id: "11", payload: ""}
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 1
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 100
+        expect_result:
+          partition_id: 1
+          current_offset: 0
+          count: 1
+          messages:
+            - {offset: 0, id: "11", payload: "", payload_hex: ""}
+      - object: client0
+        name: get_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+        expect_result:
+          topics_count: 1
+          topics:
+            - {id: {$$ref: topic_id}, name: test-topic, partitions_count: 3}
 
   - description: A text key and a raw key with the same bytes stay two headers.
     create_entities:

@@ -24,15 +24,15 @@ usage(){
   log "Usage: $0 [--coverage] <sdk> [feature]"
   log ""
   log "  sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean (default: all)"
-  log "  feature: basic_messaging | raw_command | deferred_polling | all  (default: all)"
+  log "  feature: raw_command | deferred_polling | all  (default: all)"
   log ""
   log "  Every suite runs against iggy-server, taken from IGGY_SERVER_PATH"
   log "  (default: target/debug/iggy-server) with an iggy CLI at IGGY_CLI_PATH."
   log ""
   log "Examples:"
   log "  $0 rust                         # run all features for Rust"
-  log "  $0 rust basic_messaging         # run only basic_messaging for Rust"
-  log "  $0 --coverage go basic_messaging"
+  log "  $0 rust deferred_polling        # run only deferred_polling for Rust"
+  log "  $0 --coverage go deferred_polling"
 }
 
 COVERAGE=0
@@ -58,7 +58,7 @@ case "$SDK" in
 esac
 
 case "$FEATURE" in
-  basic_messaging|raw_command|deferred_polling|all) ;;
+  raw_command|deferred_polling|all) ;;
   *)
     log "Unknown feature: ${FEATURE}"
     usage

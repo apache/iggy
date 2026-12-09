@@ -16,7 +16,7 @@
 # under the License.
 
 # Single Iggy server test setup.
-# Activated by: ./scripts/run-bdd-tests.sh <sdk> basic_messaging
+# Activated by: ./scripts/run-bdd-tests.sh <sdk> deferred_polling
 #               ./scripts/run-bdd-tests.sh <sdk> all
 #
 # Each run starts from a new container, so `--fresh` would be redundant; root

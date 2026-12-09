@@ -39,7 +39,7 @@ services:
         trap 'cargo llvm-cov report --lcov --output-path /reports/rust-bdd-coverage.lcov' EXIT
         TEST_ARGS=()
         case "$$BDD_FEATURE" in
-          basic_messaging|raw_command|deferred_polling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
+          raw_command|deferred_polling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
         esac
         cargo test --locked -p bdd --features "$$BDD_RUST_FEATURES" "$${TEST_ARGS[@]}"
 
@@ -101,7 +101,6 @@ services:
       - |
         FILTER=""
         case "$$BDD_FEATURE" in
-          basic_messaging)    FILTER='--filter-trait Category=basic-messaging' ;;
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
         esac
         dotnet test $$FILTER --coverage --coverage-output-format cobertura --coverage-output csharp-bdd-coverage.cobertura.xml --results-directory /reports
@@ -114,7 +113,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)    export CUCUMBER_FILTER_TAGS='@basic-messaging' ;;
           raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
         esac

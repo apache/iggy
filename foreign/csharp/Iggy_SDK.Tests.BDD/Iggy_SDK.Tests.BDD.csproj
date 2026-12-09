@@ -58,9 +58,6 @@ under the License.
     </ItemGroup>
 
     <ItemGroup>
-        <ReqnrollFeatureFile Include="..\..\..\bdd\scenarios\basic_messaging.feature">
-            <Link>Features\basic_messaging.feature</Link>
-        </ReqnrollFeatureFile>
         <ReqnrollFeatureFile Include="..\..\..\bdd\scenarios\raw_command.feature">
             <Link>Features\raw_command.feature</Link>
         </ReqnrollFeatureFile>

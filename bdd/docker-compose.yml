@@ -31,7 +31,6 @@ services:
       - RUST_LOG=debug
       - RUSTFLAGS=-C linker=gcc
     volumes:
-      - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
@@ -39,7 +38,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)    cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test basic_messaging ;;
           raw_command)        cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test raw_command ;;
           deferred_polling)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test deferred_polling ;;
           *)                  cargo test -p bdd --features "$$BDD_RUST_FEATURES" ;;
@@ -57,7 +55,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     working_dir: /app
@@ -66,7 +63,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)        TEST_PATH='tests/test_basic_messaging.py' ;;
           raw_command)            TEST_PATH='tests/test_raw_command.py' ;;
           deferred_polling)       TEST_PATH='tests/test_deferred_polling.py' ;;
           *)                      TEST_PATH='tests/' ;;
@@ -84,7 +80,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
@@ -92,7 +87,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)  GROUP='--group basic-messaging' ;;
           raw_command)      GROUP='--group raw-command' ;;
           deferred_polling) GROUP='--group deferred-polling' ;;
           *)                GROUP='' ;;
@@ -129,7 +123,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)        TAGS='--tags @basic-messaging' ;;
           raw_command)            TAGS='--tags @raw-command' ;;
           deferred_polling)       TAGS='--tags @deferred-polling' ;;
           *)                      TAGS='' ;;
@@ -153,7 +146,6 @@ services:
       - |
         FILTER=""
         case "$$BDD_FEATURE" in
-          basic_messaging)    FILTER='--filter-trait Category=basic-messaging' ;;
           raw_command)        FILTER='--filter-trait Category=raw-command' ;;
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
         esac
@@ -171,7 +163,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
@@ -179,7 +170,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          basic_messaging)    export CUCUMBER_FILTER_TAGS='@basic-messaging' ;;
           raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
         esac
@@ -209,7 +199,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     networks:

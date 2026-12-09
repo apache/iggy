@@ -25,7 +25,7 @@ import socket
 from dataclasses import dataclass
 
 import pytest
-from apache_iggy import IggyClient, ReceiveMessage
+from apache_iggy import IggyClient
 from pytest_bdd import given
 
 
@@ -40,8 +40,6 @@ class GlobalContext:
     last_topic_id: int | None = None
     last_topic_name: str | None = None
     last_topic_partitions: int | None = None
-    last_polled_messages: tuple[ReceiveMessage, ...] | None = None
-    last_sent_message: str | None = None  # Store message payload as string
     last_raw_response: bytes | None = None
     last_raw_error: RuntimeError | None = None
 
@@ -53,7 +51,6 @@ def pytest_configure(config: pytest.Config) -> None:
     not the rootdir config, so markers declared there would never load.
     """
     for marker in (
-        "basic-messaging: shared basic messaging scenarios",
         "raw-command: shared raw command scenarios",
         "deferred-polling: shared deferred polling scenarios",
     ):
