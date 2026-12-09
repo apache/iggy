@@ -227,7 +227,7 @@ cargo build --bin iggy-server --bin iggy --bin iggy-conformance
 ./scripts/run-conformance-tests.sh rust
 ```
 
-The cross-SDK BDD suites use a standalone server, and add the node that cannot reach quorum for `session_contract` or `all`. The script packs the debug binaries into the server image and does not build them, so build them first:
+The cross-SDK BDD suites use a standalone server. The script packs the debug binaries into the server image and does not build them, so build them first:
 
 ```bash
 cargo build --bin iggy-server --bin iggy
@@ -235,4 +235,4 @@ cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust basic_messaging
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `raw_command`, `session_contract`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `raw_command`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.

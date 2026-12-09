@@ -25,7 +25,6 @@ public class TestContext
 {
     public IIggyClient IggyClient { get; set; } = null!;
     public string TcpUrl => TestEnvironment.TcpAddress;
-    public string NoQuorumTcpUrl => TestEnvironment.NoQuorumTcpAddress;
     public StreamResponse? CreatedStream { get; set; }
     public TopicResponse? CreatedTopic { get; set; }
     public List<MessageResponse> PolledMessages { get; set; } = new();
@@ -33,5 +32,4 @@ public class TestContext
     public byte[]? LastStreamKey { get; set; }
     public byte[]? LastRawResponse { get; set; }
     public Exception? LastRawError { get; set; }
-    public Exception? LastCallError { get; set; }
 }

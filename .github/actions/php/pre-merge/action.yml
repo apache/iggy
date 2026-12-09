@@ -171,12 +171,51 @@ runs:
         encryption-enabled: "true"
         encryption-key: "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE="
 
+    # Replica 0 of a two-node roster whose replica 1 never starts. It answers pings
+    # but refuses every sign-in at the deadline of the call (error 58).
+    - name: Start Iggy server (no quorum)
+      if: inputs.task == 'test'
+      id: iggy-no-quorum
+      uses: ./.github/actions/utils/server-start
+      with:
+        bin: target/debug/iggy-server
+        replica-id: "0"
+        tcp_address: 127.0.0.1:8093
+        http_address: 127.0.0.1:3003
+        pid-file: ${{ runner.temp }}/iggy-server-no-quorum.pid
+        log-file: ${{ runner.temp }}/iggy-server-no-quorum.log
+      env:
+        IGGY_PATH: ${{ runner.temp }}/iggy-php-no-quorum-data
+        IGGY_QUIC_ADDRESS: 127.0.0.1:8083
+        IGGY_WEBSOCKET_ADDRESS: 127.0.0.1:8073
+        IGGY_CLUSTER_ENABLED: "true"
+        IGGY_CLUSTER_NAME: php-no-quorum
+        IGGY_CLUSTER_NODES_0_NAME: no-quorum-node
+        IGGY_CLUSTER_NODES_0_IP: 127.0.0.1
+        IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"
+        IGGY_CLUSTER_NODES_0_PORTS_TCP: "8093"
+        IGGY_CLUSTER_NODES_0_PORTS_QUIC: "8083"
+        IGGY_CLUSTER_NODES_0_PORTS_HTTP: "3003"
+        IGGY_CLUSTER_NODES_0_PORTS_WEBSOCKET: "8073"
+        IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA: "8193"
+        IGGY_CLUSTER_NODES_1_NAME: absent-node
+        IGGY_CLUSTER_NODES_1_IP: 127.0.0.1
+        IGGY_CLUSTER_NODES_1_REPLICA_ID: "1"
+        IGGY_CLUSTER_NODES_1_PORTS_TCP: "8094"
+        IGGY_CLUSTER_NODES_1_PORTS_QUIC: "8084"
+        IGGY_CLUSTER_NODES_1_PORTS_HTTP: "3004"
+        IGGY_CLUSTER_NODES_1_PORTS_WEBSOCKET: "8074"
+        IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA: "8194"
+        IGGY_CLUSTER_AUTH_ENABLED: "true"
+        IGGY_CLUSTER_AUTH_SHARED_SECRET: php-no-quorum-shared-secret-0123456789
+
     - name: Run PHP SDK tests
       if: inputs.task == 'test'
       shell: bash
       working-directory: foreign/php
       env:
         IGGY_TCP_ADDRESS: 127.0.0.1:8090
+        IGGY_TCP_ADDRESS_NO_QUORUM: ${{ steps.iggy-no-quorum.outputs.tcp_address }}
         IGGY_ROOT_USERNAME: iggy
         IGGY_ROOT_PASSWORD: iggy
       run: |
@@ -189,6 +228,13 @@ runs:
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
+
+    - name: Stop Iggy server (no quorum)
+      if: always() && inputs.task == 'test'
+      uses: ./.github/actions/utils/server-stop
+      with:
+        pid-file: ${{ steps.iggy-no-quorum.outputs.pid_file }}
+        log-file: ${{ steps.iggy-no-quorum.outputs.log_file }}
 
     # No encryption key, the shipped default, so this lane also covers a server
     # that keeps streams plaintext and refuses client stream keys.

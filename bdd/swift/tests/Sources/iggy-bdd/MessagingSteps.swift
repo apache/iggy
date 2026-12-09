@@ -171,38 +171,6 @@ enum RawCommandSteps {
     }
 }
 
-/// `session_contract.feature`.
-enum SessionContractSteps {
-    static func register(into registry: inout StepRegistry) {
-        registry.step("I have a cluster node that cannot reach quorum") { world, _ in
-            world.serverAddress = try Environment.noQuorumAddress()
-        }
-        registry.step("I sign out") { world, _ in
-            try await world.requireClient().logout()
-        }
-        registry.step("I request the stream with ID (\\d+)") { world, groups in
-            let client = try world.requireClient()
-            let streamID = Identifier(numeric: try number(groups[0]))
-            await world.capture { _ = try await client.getStream(streamID) }
-        }
-        registry.step("I sign in to that node as the root user") { world, _ in
-            guard let address = world.serverAddress else {
-                throw StepFailure("the node address was not read; the steps are out of order")
-            }
-            let client = try await world.connect(to: address)
-            let root = try Environment.rootCredentials()
-            await world.capture { _ = try await client.login(username: root.username, password: root.password) }
-        }
-        registry.step("the call should fail with error code (\\d+)") { world, groups in
-            let code: UInt32 = try number(groups[0])
-            guard let error = world.lastError as? IggyError else {
-                throw StepFailure("expected error code \(code), got \(world.lastError.map { "\($0)" } ?? "success")")
-            }
-            try check(error.rawCode == code, "expected error code \(code), got \(error)")
-        }
-    }
-}
-
 extension World {
     /// Runs a call whose failure a later step checks.
     func capture(_ call: () async throws -> Void) async {

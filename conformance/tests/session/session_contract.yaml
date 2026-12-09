@@ -47,6 +47,7 @@ tests:
           username: {$$ref: root_username}
           password: {$$ref: root_password}
         expect_error: {name: transient_not_accepted}
+        within: 60s
 
   - description: A sign-in as root returns the root identity.
     create_entities:

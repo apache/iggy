@@ -45,7 +45,6 @@ export interface TestWorld {
   updateError?: unknown,
   optionSpecs?: OptionSpec[],
   userId?: number,
-  callError?: Error,
   /** Groups the metadata change steps read */
   changeGroups?: MetadataChangeGroup[],
   /** Cursor the metadata change steps follow from */

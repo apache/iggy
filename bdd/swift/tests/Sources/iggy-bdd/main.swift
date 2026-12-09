@@ -24,7 +24,6 @@ import Foundation
 let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
     ("basic_messaging", BasicMessagingSteps.register),
     ("raw_command", RawCommandSteps.register),
-    ("session_contract", SessionContractSteps.register),
     ("stream_options", ResourceOptionsSteps.register),
     (
         "metadata_changes",
