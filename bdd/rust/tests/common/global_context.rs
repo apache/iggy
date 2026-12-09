@@ -18,11 +18,7 @@
 use bytes::Bytes;
 use cucumber::World;
 use iggy::clients::client::IggyClient;
-use iggy::prelude::{
-    IggyConsumer, IggyError, IggyMessage, MetadataChangeCursor, MetadataChangeGroup,
-    MetadataChangeRecord, MetadataCurrentItem, PartitionReader, PolledMessages,
-    StreamEncryptionKey,
-};
+use iggy::prelude::{IggyConsumer, IggyError, IggyMessage, PartitionReader, PolledMessages};
 use std::fmt;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -40,12 +36,6 @@ pub struct GlobalContext {
     pub last_polled_messages: Option<PolledMessages>,
     pub last_sent_message: Option<IggyMessage>,
     pub last_raw_result: Option<Result<Bytes, IggyError>>,
-    pub last_stream_key: Option<StreamEncryptionKey>,
-    pub last_user_id: Option<u32>,
-    pub last_change_cursor: Option<MetadataChangeCursor>,
-    pub last_change_groups: Vec<MetadataChangeGroup>,
-    pub last_changes: Vec<MetadataChangeRecord>,
-    pub last_current_items: Vec<MetadataCurrentItem>,
     pub background_client: Option<Arc<IggyClient>>,
     /// The client of the scenario while a deferred poll runs on it.
     pub polling_client: Option<Arc<IggyClient>>,

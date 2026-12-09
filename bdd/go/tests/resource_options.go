@@ -18,7 +18,6 @@
 package tests
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,12 +34,8 @@ type resourceOptionsCtxKey struct{}
 type resourceOptionsCtx struct {
 	client         iggcon.Client
 	streamId       *uint32
-	streamName     string
-	streamKey      []byte
 	topicId        *uint32
-	userId         *uint32
 	createdStreams []uint32
-	createdUsers   []uint32
 }
 
 func getResourceOptionsCtx(ctx context.Context) *resourceOptionsCtx {
@@ -70,21 +65,6 @@ func (resourceOptionsSteps) givenAuthenticationAsRoot(ctx context.Context) error
 	return nil
 }
 
-func (s resourceOptionsSteps) whenCreateKeyedStream(ctx context.Context, name string, value int) error {
-	state := getResourceOptionsCtx(ctx)
-	key := bytes.Repeat([]byte{byte(value)}, iggcon.StreamEncryptionKeyLength)
-	if err := s.createStream(ctx, name, &iggcon.StreamOptions{EncryptionKey: key}); err != nil {
-		return err
-	}
-	state.streamKey = key
-	return nil
-}
-
-func (s resourceOptionsSteps) whenCreateKeylessStream(ctx context.Context, name string) error {
-	getResourceOptionsCtx(ctx).streamKey = nil
-	return s.createStream(ctx, name, nil)
-}
-
 func (resourceOptionsSteps) createStream(ctx context.Context, name string, options *iggcon.StreamOptions) error {
 	state := getResourceOptionsCtx(ctx)
 	stream, err := state.client.CreateStream(ctx, name, options)
@@ -92,7 +72,6 @@ func (resourceOptionsSteps) createStream(ctx context.Context, name string, optio
 		return fmt.Errorf("create stream %s: %w", name, err)
 	}
 	state.streamId = &stream.Id
-	state.streamName = name
 	state.createdStreams = append(state.createdStreams, stream.Id)
 	return nil
 }
@@ -109,16 +88,8 @@ func (resourceOptionsSteps) whenCreateTopic(ctx context.Context, name string, pa
 	return nil
 }
 
-func (resourceOptionsSteps) whenRenameStream(ctx context.Context, name string) error {
-	state := getResourceOptionsCtx(ctx)
-	if err := state.client.UpdateStream(ctx, streamIdentifier(state), iggcon.StreamUpdate{Name: &name}); err != nil {
-		return fmt.Errorf("rename stream: %w", err)
-	}
-	return nil
-}
-
-// resourceOptionsCleanup deletes the streams and users a scenario created and
-// closes its client.
+// resourceOptionsCleanup deletes the streams a scenario created and closes its
+// client.
 func resourceOptionsCleanup(ctx context.Context, _ *godog.Scenario, scenarioError error) (context.Context, error) {
 	state := getResourceOptionsCtx(ctx)
 	if state.client == nil {
@@ -127,10 +98,6 @@ func resourceOptionsCleanup(ctx context.Context, _ *godog.Scenario, scenarioErro
 	for _, id := range state.createdStreams {
 		streamId, err := iggcon.NewIdentifier(id)
 		scenarioError = errors.Join(scenarioError, err, state.client.DeleteStream(ctx, streamId))
-	}
-	for _, id := range state.createdUsers {
-		userId, err := iggcon.NewIdentifier(id)
-		scenarioError = errors.Join(scenarioError, err, state.client.DeleteUser(ctx, userId))
 	}
 	return ctx, errors.Join(scenarioError, state.client.Close())
 }

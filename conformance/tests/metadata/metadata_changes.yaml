@@ -61,7 +61,7 @@ tests:
             - {kind: stream_updated, stream_id: {$$ref: stream_id}, name: changes-follow-renamed, actor_user_id: 0}
             - {kind: stream_deleted, stream_id: {$$ref: stream_id}, actor_user_id: 0}
 
-  - description: Filter changes by group.
+  - description: Filter changes by group, and check that a topic record carries the creation op of its stream.
     create_entities:
       - client: {id: client0}
     operations:
@@ -84,6 +84,15 @@ tests:
           status: ok
           records:
             - {kind: topic_created, stream_id: {$$ref: stream_id}, name: events}
+      - object: client0
+        name: get_metadata_changes
+        arguments: {start: {after: {$$ref: cursor}}, groups: [streams, topics], limit: 100}
+        eventually: 10s
+        expect_result:
+          status: ok
+          records:
+            - {kind: stream_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$capture: created_op}}
+            - {kind: topic_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$ref: created_op}}
 
   - description: Record a two-phase delete at its completion.
     create_entities:
@@ -110,11 +119,12 @@ tests:
         expect_result:
           status: ok
           records:
-            - {kind: stream_created, stream_id: {$$ref: stream_id}}
+            - {kind: stream_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$capture: created_op}}
             - kind: stream_deleted
               stream_id: {$$ref: stream_id}
+              stream_created_op: {$$ref: created_op}
               op: {$$capture: deleted_op}
-              requested_op: {$$lte: {$$ref: deleted_op}}
+              requested_op: {$$not: {$$any: [null, {$$gte: {$$ref: deleted_op}}]}}
 
   - description: Keyed stream changes carry fingerprints and no key.
     create_entities:

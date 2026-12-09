@@ -585,4 +585,16 @@ mod tests {
             MetadataChangeKind::UserPermissionsUpdated
         );
     }
+
+    #[test]
+    fn given_status_names_when_parsing_should_use_snake_case() {
+        assert_eq!(
+            MetadataChangeStatus::from_str("ok").unwrap(),
+            MetadataChangeStatus::Ok
+        );
+        assert_eq!(
+            MetadataChangeStatus::from_str("expired").unwrap(),
+            MetadataChangeStatus::Expired
+        );
+    }
 }

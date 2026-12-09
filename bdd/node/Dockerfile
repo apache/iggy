@@ -20,7 +20,6 @@ FROM node:26-slim
 COPY ./foreign/node .
 COPY ./bdd/scenarios/basic_messaging.feature ./bdd/
 COPY ./bdd/scenarios/raw_command.feature ./bdd/
-COPY ./bdd/scenarios/metadata_changes.feature ./bdd/
 COPY ./bdd/scenarios/deferred_polling.feature ./bdd/
 
 RUN npm ci

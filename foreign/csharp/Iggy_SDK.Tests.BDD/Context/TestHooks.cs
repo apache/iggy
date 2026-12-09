@@ -33,7 +33,6 @@ public class TestHooks
     public void BeforeScenario()
     {
         _context.CreatedStream = null;
-        _context.LastStreamKey = null;
         _context.LastRawResponse = null;
         _context.LastRawError = null;
     }

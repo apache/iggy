@@ -20,10 +20,7 @@ import type { ConsumerMessage, IggyConsumer } from '../stream/iggy-consumer.js';
 import type { PartitionReader } from '../stream/partition-reader.js';
 import type { Stream } from '../wire/stream/stream.utils.js';
 import type { Topic } from '../wire/topic/topic.utils.js';
-import type {
-  CreateMessage, Message, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord,
-  MetadataCurrentItem, PollMessagesResponse
-} from 'src/wire/index.js';
+import type { CreateMessage, Message, PollMessagesResponse } from 'src/wire/index.js';
 import type { Client } from '../client/index.js';
 
 /** How a call that a step started in the background ended, and when. */
@@ -40,17 +37,6 @@ export interface TestWorld {
   polledMessages: Message[],
   rawResponse?: Buffer,
   rawError?: Error,
-  /** Key the last stream was created with, absent for a keyless stream */
-  streamKey?: Buffer,
-  userId?: number,
-  /** Groups the metadata change steps read */
-  changeGroups?: MetadataChangeGroup[],
-  /** Cursor the metadata change steps follow from */
-  changeCursor?: MetadataChangeCursor,
-  /** Records of the last stream that the follow step returned */
-  followedChanges?: MetadataChangeRecord[],
-  /** Items of the last current state scan */
-  currentItems?: MetadataCurrentItem[],
   /** Consumer group that this client joined on the topic */
   groupName?: string,
   lastSentPartition?: number,

@@ -100,6 +100,7 @@ func TestE2E_MetadataChangesGroupFilter(t *testing.T) {
 		assert.Equal(t, "events", body.Name)
 		assert.Equal(t, partitions, body.PartitionsCount)
 		assert.Equal(t, records[0].Op, body.TopicCreatedOp)
+		require.NoError(t, connected.DeleteStream(ctx, streamId))
 	})
 }
 
