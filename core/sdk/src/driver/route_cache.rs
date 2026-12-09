@@ -16,12 +16,14 @@
 // under the License.
 
 //! The routes of one client. A route has no age limit. It goes stale after
-//! a refusal or a failure, and a stale route keeps its view as the lowest
-//! view that its next lookup accepts. So a lookup never goes back to an
-//! older primary of the same partition history.
+//! a refusal or a failure, and a stale route keeps its epoch and view as the
+//! lowest that its next lookup accepts. So a lookup never goes back to an
+//! older primary of the same partition history. A move starts a new epoch
+//! whose views can be lower than those of the sealed source, so routes of one
+//! history order by epoch, then by view.
 
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
-use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{Identifier, IggyError};
 use std::collections::{BTreeMap, HashMap};
@@ -65,12 +67,12 @@ impl TryFrom<&PartitionKey> for GetPartitionRouteRequest {
 
 #[derive(Debug)]
 struct Entry {
-    route: PartitionRouteResponse,
+    route: PartitionEpochRouteResponse,
     /// The session fence at the lookup. A route serves only that session.
     fence: u64,
     stale: bool,
-    /// The lowest view that the next lookup accepts.
-    floor: u32,
+    /// The lowest epoch and view that the next lookup accepts.
+    floor: (u64, u32),
     /// The replica that the next lookup asks first. The ids after it follow.
     ask_first: Option<u8>,
     /// Orders the entries for eviction.
@@ -131,7 +133,7 @@ impl RouteCache {
         key: &PartitionKey,
         fence: u64,
         watermark: u64,
-    ) -> Option<PartitionRouteResponse> {
+    ) -> Option<PartitionEpochRouteResponse> {
         self.entry(key)
             .filter(|entry| entry.is_usable(fence, watermark))
             .map(|entry| entry.route)
@@ -145,21 +147,22 @@ impl RouteCache {
 
     /// Takes a lookup answer for `key`, unless it is older than the cached
     /// route. Another history wins only with metadata at least as new.
-    /// Within one history, a view below the floor loses, and so does the
-    /// same view with another primary. The metadata facts of the answer
-    /// never replace newer ones.
+    /// Within one history, an epoch and view below the floor lose, and so
+    /// does the same epoch and view with another primary. The metadata facts
+    /// of the answer never replace newer ones.
     pub(crate) fn merge(
         &mut self,
         key: &PartitionKey,
-        answer: PartitionRouteResponse,
+        answer: PartitionEpochRouteResponse,
         fence: u64,
-    ) -> Option<PartitionRouteResponse> {
+    ) -> Option<PartitionEpochRouteResponse> {
         let mut route = answer;
         if let Some(cached) = self.entry(key) {
             let cached_route = cached.route;
             if route.incarnation == cached_route.incarnation {
-                let newer = route.view >= cached.floor
-                    && (route.view > cached_route.view
+                let answered = (route.configuration_epoch, route.view);
+                let newer = answered >= cached.floor
+                    && (answered > (cached_route.configuration_epoch, cached_route.view)
                         || route.primary_replica == cached_route.primary_replica);
                 if !newer {
                     return None;
@@ -168,7 +171,9 @@ impl RouteCache {
                     route.metadata_op = cached_route.metadata_op;
                     route.partitions_count = cached_route.partitions_count;
                 }
-            } else if route.metadata_op < cached_route.metadata_op {
+            } else if route.incarnation < cached_route.incarnation
+                || route.metadata_op < cached_route.metadata_op
+            {
                 return None;
             }
         } else if self.by_lookup.len() >= MAX_CACHED_ROUTES {
@@ -187,7 +192,7 @@ impl RouteCache {
                     route,
                     fence,
                     stale: false,
-                    floor: route.view,
+                    floor: (route.configuration_epoch, route.view),
                     ask_first: None,
                     lookup: self.lookups,
                 },
@@ -201,7 +206,7 @@ impl RouteCache {
 
     /// Marks the history of `route` stale after the history changed or the
     /// owner moved. The next lookup starts at the metadata primary.
-    pub(crate) fn invalidate(&mut self, route: &PartitionRouteResponse, partition_id: u32) {
+    pub(crate) fn invalidate(&mut self, route: &PartitionEpochRouteResponse, partition_id: u32) {
         self.mark_stale(route, partition_id, |entry| entry.ask_first = None);
     }
 
@@ -209,7 +214,7 @@ impl RouteCache {
     /// a request on it. The next lookup starts after that replica.
     pub(crate) fn failed(
         &mut self,
-        route: &PartitionRouteResponse,
+        route: &PartitionEpochRouteResponse,
         partition_id: u32,
         replica: u8,
     ) {
@@ -220,14 +225,15 @@ impl RouteCache {
 
     /// Marks the history of `route` stale after `replica`, its primary,
     /// answered that it is not the primary. That replica knows a later view,
-    /// so the next lookup asks it first and accepts no view up to this one.
+    /// so the next lookup asks it first and accepts no epoch and view up to
+    /// this one.
     pub(crate) fn not_primary(
         &mut self,
-        route: &PartitionRouteResponse,
+        route: &PartitionEpochRouteResponse,
         partition_id: u32,
         replica: u8,
     ) {
-        let floor = route.view.saturating_add(1);
+        let floor = (route.configuration_epoch, route.view.saturating_add(1));
         self.mark_stale(route, partition_id, |entry| {
             entry.floor = entry.floor.max(floor);
             entry.ask_first = Some(replica);
@@ -271,7 +277,7 @@ impl RouteCache {
     /// Every spelling of one partition history shares its staleness.
     fn mark_stale(
         &mut self,
-        route: &PartitionRouteResponse,
+        route: &PartitionEpochRouteResponse,
         partition_id: u32,
         mut update: impl FnMut(&mut Entry),
     ) {
@@ -318,7 +324,7 @@ impl RouteCache {
         stream_id: &Identifier,
         topic_id: &Identifier,
         partition_id: u32,
-    ) -> Option<PartitionRouteResponse> {
+    ) -> Option<PartitionEpochRouteResponse> {
         self.topic(stream_id, topic_id)?
             .get(&partition_id)
             .map(|entry| entry.route)
@@ -353,9 +359,10 @@ mod tests {
         metadata_op: u64,
         view: u32,
         primary: u8,
-    ) -> PartitionRouteResponse {
-        PartitionRouteResponse {
+    ) -> PartitionEpochRouteResponse {
+        PartitionEpochRouteResponse {
             incarnation,
+            configuration_epoch: 0,
             metadata_op,
             view,
             partitions_count: PARTITIONS_COUNT,
@@ -363,7 +370,19 @@ mod tests {
         }
     }
 
-    fn cached(view: u32, primary: u8) -> (RouteCache, PartitionRouteResponse) {
+    /// [`answer`] of the history of [`INCARNATION`] in `configuration_epoch`.
+    fn epoch_answer(
+        configuration_epoch: u64,
+        view: u32,
+        primary: u8,
+    ) -> PartitionEpochRouteResponse {
+        PartitionEpochRouteResponse {
+            configuration_epoch,
+            ..answer(INCARNATION, METADATA_OP, view, primary)
+        }
+    }
+
+    fn cached(view: u32, primary: u8) -> (RouteCache, PartitionEpochRouteResponse) {
         let mut cache = RouteCache::default();
         let route = cache
             .merge(
@@ -393,13 +412,13 @@ mod tests {
 
         let lower_view = answer(INCARNATION, METADATA_OP, 4, 1);
         let conflict = answer(INCARNATION, METADATA_OP, 5, 1);
-        let older_history = answer(INCARNATION - 1, METADATA_OP - 1, 9, 0);
+        let older_history = answer(INCARNATION - 1, METADATA_OP, 9, 0);
         for refused in [lower_view, conflict, older_history] {
             assert_eq!(cache.merge(&partition, refused, FENCE), None, "{refused:?}");
         }
         assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
 
-        let lagging = PartitionRouteResponse {
+        let lagging = PartitionEpochRouteResponse {
             partitions_count: PARTITIONS_COUNT - 1,
             ..answer(INCARNATION, METADATA_OP - 1, 5, 2)
         };
@@ -435,6 +454,64 @@ mod tests {
         let next_view = answer(INCARNATION, METADATA_OP, 6, 0);
         assert!(cache.merge(&partition, next_view, FENCE).is_some());
         assert_eq!(cache.ask_first(&partition), None);
+    }
+
+    /// A sealed source keeps running view changes after its cut, so its
+    /// views can pass those of the voters that replaced it.
+    #[test]
+    fn given_a_moved_partition_when_its_sealed_source_answers_a_higher_view_should_keep_the_new_epoch()
+     {
+        let mut cache = RouteCache::default();
+        let partition = key(PARTITION_ID);
+        let source = epoch_answer(0, 9, 0);
+        let target = epoch_answer(1, 3, 2);
+        cache.merge(&partition, source, FENCE).unwrap();
+
+        assert_eq!(
+            cache.merge(&partition, target, FENCE),
+            Some(target),
+            "a new epoch wins over a higher view of the old one"
+        );
+        assert_eq!(cache.merge(&partition, epoch_answer(0, 10, 1), FENCE), None);
+        let next_view = epoch_answer(1, 4, 0);
+        assert_eq!(cache.merge(&partition, next_view, FENCE), Some(next_view));
+    }
+
+    #[test]
+    fn given_a_new_session_when_a_delayed_answer_of_the_sealed_source_arrives_should_refuse_it() {
+        let mut cache = RouteCache::default();
+        let partition = key(PARTITION_ID);
+        let target = epoch_answer(1, 3, 2);
+        cache.merge(&partition, target, FENCE).unwrap();
+
+        assert_eq!(
+            cache.merge(&partition, epoch_answer(0, 9, 0), FENCE + 1),
+            None,
+            "the floor outlives the session"
+        );
+        assert_eq!(cache.usable(&partition, FENCE + 1, METADATA_OP), None);
+        assert_eq!(cache.merge(&partition, target, FENCE + 1), Some(target));
+        assert_eq!(
+            cache.usable(&partition, FENCE + 1, METADATA_OP),
+            Some(target)
+        );
+    }
+
+    #[test]
+    fn given_a_not_primary_refusal_in_a_new_epoch_when_looking_up_again_should_refuse_the_old_epoch()
+     {
+        let mut cache = RouteCache::default();
+        let partition = key(PARTITION_ID);
+        let target = epoch_answer(1, 3, 2);
+        cache.merge(&partition, target, FENCE).unwrap();
+
+        cache.not_primary(&target, PARTITION_ID, 2);
+
+        for refused in [epoch_answer(0, 9, 0), target] {
+            assert_eq!(cache.merge(&partition, refused, FENCE), None, "{refused:?}");
+        }
+        let next_view = epoch_answer(1, 4, 0);
+        assert_eq!(cache.merge(&partition, next_view, FENCE), Some(next_view));
     }
 
     #[test]
@@ -475,7 +552,7 @@ mod tests {
     #[test]
     fn given_routes_for_one_topic_when_selecting_should_use_the_newest_usable_partition_count() {
         let (mut cache, old) = cached(1, 0);
-        let newest = PartitionRouteResponse {
+        let newest = PartitionEpochRouteResponse {
             partitions_count: PARTITIONS_COUNT + 2,
             metadata_op: METADATA_OP + 1,
             ..old
@@ -505,7 +582,7 @@ mod tests {
     #[test]
     fn given_newer_routes_of_other_topics_when_selecting_should_count_only_the_asked_topic() {
         let (mut cache, route) = cached(1, 0);
-        let newer = PartitionRouteResponse {
+        let newer = PartitionEpochRouteResponse {
             incarnation: INCARNATION + 1,
             partitions_count: PARTITIONS_COUNT + 5,
             metadata_op: METADATA_OP + 1,

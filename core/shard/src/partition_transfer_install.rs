@@ -101,8 +101,9 @@ where
                 target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
+                peer,
                 cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
-                "partition transfer slots exhausted; deferring this arm"
+                "This node has no free partition transfer slot."
             );
             self.defer_partition_transfer_arm(partition, peer);
             return;
@@ -125,6 +126,35 @@ where
         }));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
+    }
+
+    /// Reserve room for what the reuse scan left to pull, `false` when the arm was put off.
+    pub(super) fn reserve_transfer_staging(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+    ) -> bool {
+        let Some(session) = partition.transfer() else {
+            return false;
+        };
+        let buffer_limit = self
+            .partition_artifact_len_max
+            .get()
+            .saturating_add(Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX)
+            .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
+        if session.reserve_missing(buffer_limit) {
+            return true;
+        }
+        let peer = session.peer;
+        tracing::info!(
+            shard = self.id,
+            namespace_raw = namespace,
+            peer,
+            missing_len = session.missing_len(),
+            "The partition transfer awaits staging capacity on this node."
+        );
+        self.defer_partition_transfer_arm(partition, peer);
+        false
     }
 
     /// Put off an arm against `peer` by one retry interval: no session, the
@@ -251,9 +281,13 @@ where
         let missing_suffix = partition_missing_suffix_through(partition);
         // Fetch the adopted suffix even while committed operations lag. Later
         // live prepares can advance the head while an adopted body is missing.
-        let Some(fetch_to_op) = consensus.view_log_repair_op().map(|_| head).or_else(|| {
-            partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
-        }) else {
+        let Some(fetch_to_op) = consensus
+            .view_log_repair_op()
+            .map(|_| head.max(commit_to_op))
+            .or_else(|| {
+                partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
+            })
+        else {
             return false;
         };
         // A resident window may only be waiting for persistence or a bounded commit walk.
@@ -849,6 +883,9 @@ where
                 Ok(spilled) => {
                     let meta = partition.accept_transfer_segment_spill(spilled);
                     if let Some(session) = partition.transfer_mut() {
+                        session
+                            .slot
+                            .staged(meta.size.saturating_add(meta.index_size));
                         session.artifacts[index] = TransferArtifact::Staged(meta);
                     }
                 }
@@ -1048,7 +1085,10 @@ where
                 chain_bytes.as_deref(),
                 peer,
             ) {
-                Ok(()) => return,
+                Ok(()) => {
+                    partition.hold_install_slot(session.slot);
+                    return;
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -1345,7 +1385,7 @@ where
             (
                 consensus.cluster(),
                 consensus.replica(),
-                *consensus.members(),
+                consensus.members(),
             )
         };
         if let Some((nonce, peer, artifact, offset, len)) = request {
@@ -1357,6 +1397,7 @@ where
                 nonce,
                 namespace,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
                 artifact,
                 offset,
                 len,

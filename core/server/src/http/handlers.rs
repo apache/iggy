@@ -124,6 +124,7 @@ use metadata::stm::stream::StreamsInner;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shard::metrics::LongTermLag;
 use shard::{
@@ -891,15 +892,6 @@ pub(in crate::http) async fn get_metadata_changes(
         .map_err(ReadError::Rejected)
 }
 
-/// `GET /cluster/metadata`: report the live cluster topology as the same
-/// `ClusterMetadata` JSON the legacy server returns.
-///
-/// Auth-only: any valid token serves. Unlike the entity reads it bypasses both
-/// the per-op authorization gate and the consistency gate, and serves from the
-/// roster captured at listener start plus the sync consensus getters, so it
-/// never touches the metadata STM, consensus, or a VSR session and stays fully
-/// synchronous. The caller's peer IP picks each node's advertised address from
-/// its per-client-network selectors.
 pub(in crate::http) async fn get_cluster_metadata(
     State(state): State<HttpState>,
     identity: Identity,
@@ -2532,6 +2524,20 @@ pub(in crate::http) async fn cancel_cluster_admission(
         operation_id,
         ..cancellation
     });
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+/// `POST` of one placement or metadata voter action, the body naming it.
+pub(in crate::http) async fn manage_cluster_with<T>(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Json(action): Json<T>,
+) -> Result<Json<ClusterMutation>, WriteError>
+where
+    T: DeserializeOwned + Send + 'static,
+    for<'a> ManageClusterRequest: From<&'a T>,
+{
+    let request = ManageClusterRequest::from(&action);
     SendWrapper::new(manage_cluster(&state, &identity, &request)).await
 }
 

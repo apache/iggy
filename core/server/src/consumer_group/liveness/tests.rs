@@ -558,7 +558,7 @@ async fn given_a_learner_session_when_the_primary_receives_a_heartbeat_should_re
     consensus
         .register_learners(
             consensus::LearnerSet::new(
-                consensus.members(),
+                &consensus.members(),
                 &[consensus::Learner {
                     node,
                     incarnation: iggy_common::StorageIncarnation::from(1),
@@ -1053,7 +1053,7 @@ async fn given_retirement_budget_expires_during_finalization_when_logging_in_sho
     shard.bus.instant_timers.set(false);
 
     metadata.resume_stranded_commits().await;
-    let login = compio::time::timeout(
+    let login = Box::pin(compio::time::timeout(
         LOGIN_TIMEOUT,
         metadata.submit_register_in_process(
             CLIENT + 2,
@@ -1066,7 +1066,7 @@ async fn given_retirement_budget_expires_during_finalization_when_logging_in_sho
                 bind_verifier: [0x6b; 32],
             },
         ),
-    )
+    ))
     .await
     .expect("a retirement deadline must not strand a prepare ahead of the next login")
     .expect("finalization must release capacity for the new login");

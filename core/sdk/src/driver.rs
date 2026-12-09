@@ -31,9 +31,9 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
     DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE,
-    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE,
-    STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE,
+    LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, RequestHeader, operation_for_code};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -48,7 +48,8 @@ use iggy_binary_protocol::requests::messages::{
 use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceRequest};
 use iggy_binary_protocol::requests::users::ChangePasswordRequest;
 use iggy_binary_protocol::responses::messages::{
-    FetchMessagesResponse, FetchMessagesSectionIterator, PartitionRouteResponse,
+    FetchMessagesResponse, FetchMessagesSectionIterator, PartitionEpochRouteResponse,
+    PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
@@ -777,7 +778,7 @@ impl OperationDriver {
                     close_if_detached(&hop.link, &outcome.result, bound);
                     if outcome.committed && call.uncertain {
                         return match outcome.result {
-                            Ok(body) => self.signed_in(call, &hop, body),
+                            Ok(body) => self.signed_in(call, &hop, body).await,
                             Err(error) => Err(Next::Committed(error)),
                         };
                     }
@@ -883,7 +884,7 @@ impl OperationDriver {
         &self,
         call: &mut Call,
         lineage: u64,
-    ) -> Result<Option<PartitionRouteResponse>, Next> {
+    ) -> Result<Option<PartitionEpochRouteResponse>, Next> {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
@@ -943,7 +944,11 @@ impl OperationDriver {
     /// as none. A context without an incarnation takes the route incarnation
     /// once and keeps its owner and metadata op, which the server still
     /// checks, so a frame frozen again names the same history.
-    fn context(&self, call: &mut Call, route: Option<&PartitionRouteResponse>) -> PartitionContext {
+    fn context(
+        &self,
+        call: &mut Call,
+        route: Option<&PartitionEpochRouteResponse>,
+    ) -> PartitionContext {
         let fills = takes_route_incarnation(call.code);
         match (&mut call.partition, route) {
             (Some(partition), Some(route)) => {
@@ -1052,7 +1057,7 @@ impl OperationDriver {
     async fn hop(
         &self,
         call: &mut Call,
-        route: Option<PartitionRouteResponse>,
+        route: Option<PartitionEpochRouteResponse>,
     ) -> Result<Hop, Next> {
         if let Some(replica) = call.replica {
             return self.replica_hop(call, replica).await;
@@ -1069,6 +1074,16 @@ impl OperationDriver {
             (Some(partition), Some(route)) => {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
+                if !self.links.has_replica(route.primary_replica) {
+                    if let Ok(link) = self.links.link(Target::MetadataPrimary) {
+                        self.read_roster(&link, call.deadline).await;
+                    } else {
+                        self.find_metadata_primary(call.deadline).await;
+                    }
+                    if !self.links.has_replica(route.primary_replica) {
+                        return Err(Next::Pause);
+                    }
+                }
             }
             _ => self.find_metadata_primary(call.deadline).await,
         }
@@ -1113,7 +1128,7 @@ impl OperationDriver {
         let error = match result {
             Ok(body) => {
                 self.refused_sections(call, &body);
-                return self.signed_in(call, hop, body);
+                return self.signed_in(call, hop, body).await;
             }
             Err(error) => error,
         };
@@ -1210,7 +1225,7 @@ impl OperationDriver {
 
     /// Binds the session of a successful sign-in to the link that carried it,
     /// at the fence that the sign-in started at.
-    fn signed_in(&self, call: &Call, hop: &Hop, body: Bytes) -> Result<Bytes, Next> {
+    async fn signed_in(&self, call: &Call, hop: &Hop, body: Bytes) -> Result<Bytes, Next> {
         let Some(fence) = call.fence() else {
             return Ok(body);
         };
@@ -1218,9 +1233,15 @@ impl OperationDriver {
             code if is_sign_in(code) => {
                 let registered = LoginRegisterResponse::decode_from(&body)
                     .map_err(|_| Next::Fail(IggyError::InvalidFormat))?;
-                self.links.mark_bound(&hop.link, fence);
-                self.session
-                    .bind_at(fence, registered.session)
+                let declared = call
+                    .payload
+                    .first_chunk::<4>()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .unwrap_or(iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN);
+                self.links
+                    .bind_registered(&hop.link, fence, &registered, declared)
+                    .await
                     .map_err(Next::Fail)?;
             }
             BIND_SESSION_CODE => self.links.mark_bound(&hop.link, fence),
@@ -1325,7 +1346,7 @@ impl OperationDriver {
         partitions: &[u32],
         lineage: u64,
         deadline: Instant,
-    ) -> Result<Vec<PartitionRouteResponse>, IggyError> {
+    ) -> Result<Vec<PartitionEpochRouteResponse>, IggyError> {
         stream::iter(partitions.iter().copied())
             .map(|partition_id| {
                 let key = PartitionKey {
@@ -1346,7 +1367,7 @@ impl OperationDriver {
         key: &PartitionKey,
         lineage: u64,
         deadline: Instant,
-    ) -> Result<PartitionRouteResponse, IggyError> {
+    ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let fence = self.session.fence();
         let cached = self
             .routes()
@@ -1373,7 +1394,7 @@ impl OperationDriver {
         fence: u64,
         lineage: u64,
         deadline: Instant,
-    ) -> Result<PartitionRouteResponse, IggyError> {
+    ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
         let hinted = self.routes().ask_first(key);
         let metadata_primary = self.links.metadata_primary();
@@ -1393,18 +1414,23 @@ impl OperationDriver {
             let Ok(link) = self.links.link(Target::Replica(replica)) else {
                 continue;
             };
+            let legacy = self.session.uses_static_routes();
+            let code = if legacy {
+                GET_PARTITION_ROUTE_CODE
+            } else {
+                GET_PARTITION_EPOCH_ROUTE_CODE
+            };
             let answer = self
-                .read(
-                    &link,
-                    GET_PARTITION_ROUTE_CODE,
-                    body.clone(),
-                    lineage,
-                    deadline,
-                )
+                .read(&link, code, body.clone(), lineage, deadline)
                 .await
                 .and_then(|answer| {
-                    PartitionRouteResponse::decode_from(&answer)
-                        .map_err(|_| IggyError::InvalidFormat)
+                    if legacy {
+                        PartitionRouteResponse::decode_from(&answer)
+                            .map(PartitionEpochRouteResponse::from)
+                    } else {
+                        PartitionEpochRouteResponse::decode_from(&answer)
+                    }
+                    .map_err(|_| IggyError::InvalidFormat)
                 });
             match answer {
                 Ok(answer) if answer.incarnation == 0 => {}
@@ -1593,7 +1619,7 @@ struct PartitionCall {
 struct Hop {
     link: Arc<Link>,
     /// The route that chose the replica, `None` for the metadata primary.
-    route: Option<PartitionRouteResponse>,
+    route: Option<PartitionEpochRouteResponse>,
 }
 
 /// Cancellation discards only the session owned by this explicit attempt.

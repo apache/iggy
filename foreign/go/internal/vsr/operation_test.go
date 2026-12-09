@@ -114,7 +114,7 @@ func TestIsKnownOperation_RejectsUndeclaredDiscriminants(t *testing.T) {
 		assert.True(t, IsKnownOperation(operation), "operation %d", operation)
 	}
 
-	undeclared := []Operation{4, 63, 69, 79, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 255}
+	undeclared := []Operation{4, 63, 69, 80, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 255}
 	for _, operation := range undeclared {
 		assert.False(t, IsKnownOperation(operation), "operation %d", operation)
 	}

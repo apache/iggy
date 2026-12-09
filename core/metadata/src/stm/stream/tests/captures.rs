@@ -1120,7 +1120,11 @@ fn given_a_catalog_when_resolving_a_topic_should_return_its_slabs_partitions_and
     assert_eq!(streams.topic_partition_ids(&missing, &events), None);
     assert_eq!(
         streams.partition_route(IggyNamespace::new(1, 1, 2)),
-        Some((incarnation, 3))
+        Some(CommittedRoute {
+            incarnation,
+            partitions_count: 3,
+            requires_epoch_routes: false
+        })
     );
     assert_eq!(streams.partition_route(IggyNamespace::new(1, 1, 3)), None);
     assert_eq!(
@@ -1294,6 +1298,7 @@ fn given_partition_reports_when_recording_should_take_counters_only_of_committed
     let report = |namespace: IggyNamespace, created_revision| PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision,
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 41,
@@ -1439,6 +1444,7 @@ fn given_a_partition_when_reading_its_route_inputs_should_return_members_created
     let report = |namespace: IggyNamespace, created_revision, view| PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision,
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -1460,16 +1466,28 @@ fn given_a_partition_when_reading_its_route_inputs_should_return_members_created
 
     assert_eq!(
         streams.partition_route_inputs(added),
-        Some((members, 4, Some(6)))
+        Some(PlacementRoute {
+            members,
+            configuration_epoch: 0,
+            view: 6
+        })
     );
     assert_eq!(
         streams.partition_route_inputs(unreported),
-        Some((members, 0, None)),
+        Some(PlacementRoute {
+            members,
+            configuration_epoch: 0,
+            view: 0
+        }),
         "a report of another incarnation"
     );
     assert_eq!(
         streams.partition_route_inputs(IggyNamespace::new(1, 0, 0)),
-        Some((None, 0, None)),
+        Some(PlacementRoute {
+            members: None,
+            configuration_epoch: 0,
+            view: 0
+        }),
         "a partition every node stores"
     );
     for missing in [
@@ -1578,7 +1596,7 @@ fn given_a_replayed_zero_count_delete_when_applying_should_change_nothing() {
 
 #[test]
 fn given_invalid_partition_members_when_restoring_a_snapshot_should_refuse() {
-    const INVALID_MEMBERS: &str = "partition member list is empty, oversized or repeats a node";
+    const INVALID_MEMBERS: &str = "partition member list or configuration is one no group can run";
     let valid = Streams::from(routed_catalog()).to_snapshot();
     let decode = |section: StreamsSnapshot| {
         let mut snapshot = MetadataSnapshot::new(1);

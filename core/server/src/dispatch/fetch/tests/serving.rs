@@ -56,6 +56,7 @@ async fn given_refused_reads_when_serving_should_answer_error_sections_beside_th
     answer(
         3,
         PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0,
         },

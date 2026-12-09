@@ -522,6 +522,7 @@ async fn given_unbuilt_partition_when_reading_primary_should_answer_after_insert
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -892,6 +893,7 @@ async fn given_older_incarnation_here_when_reading_primary_should_answer_after_t
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -939,6 +941,7 @@ async fn given_older_incarnation_in_teardown_when_reading_should_hold_until_the_
     assert!(matches!(
         lookups.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -1009,6 +1012,7 @@ async fn given_fence_of_an_older_incarnation_when_reading_primary_should_answer_
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -1097,6 +1101,7 @@ async fn given_older_incarnation_here_when_looking_up_the_primary_now_should_nam
     assert!(matches!(
         look_up().await,
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })

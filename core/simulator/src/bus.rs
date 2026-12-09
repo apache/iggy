@@ -222,7 +222,7 @@ impl SimOutbox {
         self.clients.insert_in_process(client).is_some()
     }
 
-    pub fn add_replica(&mut self, replica: u8) -> bool {
+    pub fn add_replica(&self, replica: u8) -> bool {
         self.replicas.borrow_mut().insert(replica)
     }
 
@@ -576,6 +576,7 @@ mod tests {
         let timeout = Duration::from_secs(1);
         let grant = PreparedPrimaryTransfer {
             created_revision: 1,
+            configuration_epoch: 0,
             expected_view: 0,
             target: 1,
             expires_at: start + timeout,

@@ -15,7 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::shard_sweeps::sweep_that_cannot_settle;
 use super::*;
+use crate::host::ShardHost;
+use crate::{ListClientsReply, MetadataSubmit};
+use iggy_binary_protocol::GenericHeader;
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 
 /// The whole write path on one shard: a producer's sends are stored and
 /// committed as placed batches, the rewrite passes store them again as
@@ -427,6 +432,206 @@ async fn given_objects_no_placed_batch_names_when_sweeps_run_should_delete_those
     assert_eq!(left.len(), 2);
     assert!(!left.contains(&orphan));
     assert!(left.contains(&foreign));
+}
+
+/// A partition this node no longer stores still places its batches in the
+/// objects the node wrote, so they stay past the grace. A retired node whose
+/// objects passed to this one leaves an orphan, which goes.
+#[compio::test]
+async fn given_a_released_placing_partition_and_an_inherited_namespace_when_sweeps_run_past_the_grace_should_keep_the_moved_objects_and_delete_the_orphan()
+ {
+    const RETIRED: u8 = 1;
+    let moved = IggyNamespace::new(0, 0, 1);
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let topic = &mut inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .expect("stream")
+            .topics[0];
+        topic.resolved.runtime.places_batches = true;
+        topic.partitions[1].members = Some(ReplicaSet::new(&[2]).expect("moved voters"));
+        let incarnation = iggy_common::StorageIncarnation::from(0x11);
+        inner.cluster.static_bindings.insert(RETIRED, incarnation);
+        inner.cluster.store.releases.insert(
+            RETIRED,
+            StoreRelease {
+                incarnation,
+                successor: Some(0),
+            },
+        );
+    });
+    let owner = Box::pin(placing(owner, directory.path())).await;
+    let (owner, executor) = with_swept_store(owner);
+    owner
+        .plane
+        .partitions()
+        .remove(&moved)
+        .expect("release source");
+    let store = executor.0.store();
+    let written = [
+        FreshObjectId::new(RETIRED, 0, 1, 0).unwrap(),
+        FreshObjectId::new(RETIRED, 0, 1, 1).unwrap(),
+    ];
+    for (object_id, created_revision) in written.into_iter().zip([1, 99]) {
+        let sealed = SealedFreshObject::seal(
+            FreshObjectHeader {
+                object_id,
+                cluster_uid: 1,
+                sealed_at: 1,
+            },
+            &[FreshPartition {
+                namespace: moved.inner(),
+                created_revision,
+                view: 0,
+                claimed_first_offset: 0,
+                proven_below: 0,
+                batches: vec![FreshBatch {
+                    blob: b"retained".as_slice(),
+                    message_count: 1,
+                    origin_timestamp: 0,
+                    blob_checksum: iggy_common::calculate_checksum(b"retained"),
+                    producer: None,
+                }],
+                proofs: Vec::new(),
+            }],
+        )
+        .expect("encoded batch object");
+        store
+            .put(
+                &layout().fresh_key(object_id.get()),
+                PutBody::from_bytes(sealed.bytes),
+                &PutOptions::default(),
+            )
+            .await
+            .expect("stored batch");
+    }
+    let now = IggyTimestamp::now();
+    pumped(&owner, async {
+        sweep(&owner, now).await;
+        sweep(&owner, now).await;
+        let frontier = owner.plane.metadata().applied_frontier();
+        frontier.begin_storage_verification();
+        sweep_that_cannot_settle(&owner, past_grace(now)).await;
+        assert_eq!(
+            fresh_objects(store).len(),
+            2,
+            "a rolled-back disk has no deletion authority"
+        );
+        frontier.finish_storage_verification();
+        sweep(&owner, past_grace(now)).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+    assert_eq!(fresh_objects(store), [written[0].get()]);
+    assert_eq!(owner.metrics().fresh_objects_deleted_value(), 1);
+}
+
+/// A retired node whose objects passed to this one keeps it sweeping until
+/// a listing from the first key finds none, which ends the duty in metadata.
+#[compio::test]
+async fn given_an_inherited_namespace_when_a_sweep_finds_it_empty_should_report_the_duty_ended() {
+    const RETIRED: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        inner
+            .items
+            .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+            .expect("stream")
+            .topics[0]
+            .resolved
+            .runtime
+            .places_batches = true;
+        let incarnation = iggy_common::StorageIncarnation::from(0x11);
+        inner.cluster.static_bindings.insert(RETIRED, incarnation);
+        inner.cluster.store.releases.insert(
+            RETIRED,
+            StoreRelease {
+                incarnation,
+                successor: Some(0),
+            },
+        );
+    });
+    let owner = Box::pin(placing(owner, directory.path())).await;
+    let (mut owner, executor) = with_swept_store(owner);
+    let reports = Rc::new(ReportRecorder::default());
+    owner.host = reports.clone();
+    let store = executor.0.store();
+    let orphan = FreshObjectId::new(RETIRED, 0, 1, 0).unwrap();
+    let sealed = SealedFreshObject::seal(
+        FreshObjectHeader {
+            object_id: orphan,
+            cluster_uid: 1,
+            sealed_at: 1,
+        },
+        &[FreshPartition {
+            namespace: IggyNamespace::new(0, 0, 1).inner(),
+            created_revision: 99,
+            view: 0,
+            claimed_first_offset: 0,
+            proven_below: 0,
+            batches: vec![FreshBatch {
+                blob: b"orphan".as_slice(),
+                message_count: 1,
+                origin_timestamp: 0,
+                blob_checksum: iggy_common::calculate_checksum(b"orphan"),
+                producer: None,
+            }],
+            proofs: Vec::new(),
+        }],
+    )
+    .expect("encoded batch object");
+    store
+        .put(
+            &layout().fresh_key(orphan.get()),
+            PutBody::from_bytes(sealed.bytes),
+            &PutOptions::default(),
+        )
+        .await
+        .expect("stored batch");
+    let now = IggyTimestamp::now();
+    let ended = ReportClusterTransitionRequest::StoreDuty {
+        node: 0,
+        duty: WireStoreDuty::NamespaceSwept { replica: RETIRED },
+    };
+    pumped(&owner, async {
+        sweep(&owner, now).await;
+        sweep(&owner, now).await;
+        assert_eq!(reports.taken(), [], "the orphan is still stored");
+        sweep(&owner, past_grace(now)).await;
+        sweep(&owner, past_grace(now)).await;
+        assert_eq!(fresh_objects(store), Vec::<u128>::new());
+        sweep(&owner, past_grace(now)).await;
+        sweep(&owner, past_grace(now)).await;
+    })
+    .await;
+    assert_eq!(reports.taken(), [ended]);
+}
+
+/// Keeps the cluster transition reports shard 0 hands its host.
+#[derive(Default)]
+struct ReportRecorder(RefCell<Vec<ReportClusterTransitionRequest>>);
+
+impl ReportRecorder {
+    fn taken(&self) -> Vec<ReportClusterTransitionRequest> {
+        self.0.take()
+    }
+}
+
+impl ShardHost for ReportRecorder {
+    fn on_replica_message(&self, _replica_id: u8, _message: Message<GenericHeader>) {}
+
+    fn on_client_request(&self, _client_id: u128, _message: Message<GenericHeader>) {}
+
+    fn on_metadata_submit(&self, submit: MetadataSubmit) {
+        if let MetadataSubmit::ReportClusterTransition(report) = submit {
+            self.0.borrow_mut().push(report);
+        }
+    }
+
+    fn on_list_clients(&self, _reply: ListClientsReply) {}
 }
 
 /// Stores the object, and then holds the answer back until told.

@@ -92,13 +92,22 @@ impl ObjectStore for MemoryStore {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        self.put_with_etag(key, body, options).await.map(drop)
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
-        self.objects
-            .borrow_mut()
-            .insert(key, bytes, crc32c, options, SystemTime::now())
+        let mut objects = self.objects.borrow_mut();
+        objects.insert(key, bytes, crc32c, options, SystemTime::now())?;
+        Ok(objects.etag(key))
     }
 
     async fn get_range(
@@ -215,23 +224,16 @@ impl Objects {
     ) -> Result<(), ObjectStoreError> {
         // No wildcard: a new mode must decide here, and never falls back to
         // an overwrite.
-        match &options.mode {
-            PutMode::IfAbsent if self.objects.contains_key(key) => {
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            PutMode::IfMatch(etag)
-                if self
-                    .objects
-                    .get(key)
-                    .is_none_or(|object| object.etag != *etag) =>
-            {
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            PutMode::Overwrite | PutMode::IfAbsent | PutMode::IfMatch(_) => {}
+        let current = self.objects.get(key);
+        let allowed = match &options.mode {
+            PutMode::Overwrite => true,
+            PutMode::IfAbsent => current.is_none(),
+            PutMode::IfMatch(etag) => current.is_some_and(|object| object.etag == *etag),
+        };
+        if !allowed {
+            return Err(ObjectStoreError::PreconditionFailed {
+                key: key.to_owned(),
+            });
         }
         self.puts += 1;
         self.objects.insert(
@@ -245,6 +247,10 @@ impl Objects {
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn etag(&self, key: &str) -> Option<String> {
+        self.objects.get(key).map(|object| object.etag.clone())
     }
 
     /// # Errors

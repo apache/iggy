@@ -72,6 +72,8 @@ pub const POLL_MESSAGES_DEFERRED_CODE: u32 = 106;
 pub const CANCEL_DEFERRED_REQUEST_CODE: u32 = 108;
 /// Waits on many partitions of one topic and reads them into one reply.
 pub const FETCH_MESSAGES_CODE: u32 = 109;
+/// Reads a partition route with its configuration epoch.
+pub const GET_PARTITION_EPOCH_ROUTE_CODE: u32 = 110;
 
 // -- Consumer Offsets --
 pub const GET_CONSUMER_OFFSET_CODE: u32 = 120;
@@ -165,6 +167,7 @@ mod tests {
         POLL_MESSAGES_DEFERRED_CODE,
         CANCEL_DEFERRED_REQUEST_CODE,
         FETCH_MESSAGES_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         SEND_MESSAGES_CODE,
         GET_CONSUMER_OFFSET_CODE,
         STORE_CONSUMER_OFFSET_CODE,

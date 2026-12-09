@@ -57,11 +57,11 @@ pub use consumer_session::{
 };
 pub use error::ConsensusError;
 pub use header::{
-    CHECKSUM_UNSEALED, CommitHeader, CommitReplyHeader, ConsensusHeader, DVC_HEADERS_MAX,
-    DoViewChangeHeader, EvictionHeader, EvictionReason, ForwardCompletionHeader,
-    ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader, ForwardRegisterHeader,
-    ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE,
-    LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
+    CHECKSUM_UNSEALED, CONFIGURATION_EPOCH_OFFSET, CommitHeader, CommitReplyHeader,
+    ConsensusHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader, EvictionReason,
+    ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader,
+    ForwardRegisterHeader, ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader,
+    HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
     PrepareHeader, PrepareOkHeader, PrepareProgressHeader, RESERVED_COMMAND_LEN,
     RepairPrepareHeader, RepairRangeReplyHeader, ReplyHeader, RequestHeader, RequestPreparesHeader,
     RequestStartViewHeader, RequestStateChunkHeader, RequestStateTransferHeader,
