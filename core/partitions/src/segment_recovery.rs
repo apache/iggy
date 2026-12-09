@@ -1715,7 +1715,7 @@ async fn ensure_contiguous_chain(
 
 /// Where the gap before the segment logged at `messages_path` starts.
 ///
-/// It reads the first batch as [`first_batch_gap_start`] does, for a caller
+/// It reads the first batch as `first_batch_gap_start` does, for a caller
 /// past recovery that holds no scanner: chain rebuild reads it for the first
 /// local segment.
 ///
