@@ -50,9 +50,8 @@ import static org.apache.iggy.system.OptionKey.MAX_NAME_LENGTH;
  * reset. On a geo topic an update changes only these eight, the two local retention limits and
  * {@code geoMode}.
  *
- * <p>{@code geoMode} switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, into
- * {@link GeoMode#GEO} only when both durability keys of the topic are {@code persisted}. The server refuses
- * every other change of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}. A mode cannot
+ * <p>{@code geoMode} switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, and the
+ * topic stays {@code persisted}. The server refuses every other change of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}. A mode cannot
  * be reset.
  *
  * <p>An update the server would refuse for its shape is refused before anything is sent, with the server's
@@ -471,9 +470,8 @@ public record TopicUpdate(
         }
 
         /**
-         * Switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, into {@link GeoMode#GEO}
-         * only when both durability keys of the topic are {@code persisted}. The server refuses every other change
-         * of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}.
+         * Switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, and the topic stays
+         * {@code persisted}. The server refuses every other change of mode, and a mode on a normal topic, with {@code INVALID_OPTION_VALUE}.
          */
         public Builder geoMode(GeoMode mode) {
             this.geoMode = Optional.of(mode);

@@ -246,14 +246,13 @@ public final class TopicOptions {
          * datacenters pull the committed messages over a link between the clusters. It needs a cluster with a
          * {@code [geo] origin}.
          *
-         * <p>A {@link GeoMode#GEO_LINK} topic has {@code tiered_storage} fixed to {@code true} and both
-         * durability keys fixed to {@code persisted}: the server refuses {@code tieredStorage(false)} with
-         * {@code INVALID_OPTION_VALUE} and ignores the durability a create asks for. The other modes fix
-         * {@code tiered_storage} to {@code false}.
+         * <p>A {@link GeoMode#GEO_LINK} topic has {@code tiered_storage} fixed to {@code true}: the server
+         * refuses {@code tieredStorage(false)} with {@code INVALID_OPTION_VALUE}. The other modes fix
+         * {@code tiered_storage} to {@code false}. Every mode fixes both durability keys to {@code persisted},
+         * and the server ignores the durability a create asks for.
          *
-         * <p>A topic update switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}, into
-         * {@link GeoMode#GEO} only with both durability keys {@code persisted}. Every other change of mode is
-         * refused with {@code INVALID_OPTION_VALUE}. A normal topic has no mode, so the server refuses one there
+         * <p>A topic update switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}.
+         * Every other change of mode is refused with {@code INVALID_OPTION_VALUE}. A normal topic has no mode, so the server refuses one there
          * with {@code INVALID_OPTION_VALUE}.
          */
         public Builder geoMode(GeoMode mode) {

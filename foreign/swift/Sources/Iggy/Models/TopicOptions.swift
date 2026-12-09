@@ -168,18 +168,17 @@ public struct TopicCreateOptions: Sendable, Hashable {
     /// delete one. Its ``GeoMode`` fixes `tieredStorage`.
     public var topicType: TopicType?
     /// Nil gives a geo topic ``GeoMode/geo``. A topic update switches a geo
-    /// topic between ``GeoMode/geo`` and ``GeoMode/geoTiered``, into
-    /// ``GeoMode/geo`` only with both durabilities ``Durability/persisted``.
-    /// The server refuses any mode on a normal topic with
+    /// topic between ``GeoMode/geo`` and ``GeoMode/geoTiered``. The server
+    /// refuses any mode on a normal topic with
     /// ``IggyErrorCode/invalidOptionValue``.
     ///
     /// ``GeoMode/geoLink`` needs a cluster that sets `[geo] origin`. It fixes
     /// `tieredStorage` to `true`, and ``GeoMode/geo`` and
     /// ``GeoMode/geoTiered`` fix it to `false`: the server refuses the other
-    /// value with ``IggyErrorCode/invalidOptionValue``. ``GeoMode/geo`` and
-    /// ``GeoMode/geoLink`` also fix `durability` and
-    /// `consumerOffsetDurability` to ``Durability/persisted``, and the server
-    /// ignores the ones a create sends.
+    /// value with ``IggyErrorCode/invalidOptionValue``. Every mode also fixes
+    /// `durability` and `consumerOffsetDurability` to
+    /// ``Durability/persisted``, and the server ignores the ones a create
+    /// sends.
     public var geoMode: GeoMode?
     /// The longest time a send waits for the upload of its fresh object to
     /// start, at most 10 seconds.
@@ -396,11 +395,10 @@ public struct TopicUpdateOptions: Sendable, Hashable {
     public var positionsResumeTimeout: Duration?
     public var longTermRewriteMaxInterval: Duration?
     /// The mode to switch a geo topic to. Nil keeps its mode. The server
-    /// switches only between ``GeoMode/geo`` and ``GeoMode/geoTiered``, into
-    /// ``GeoMode/geo`` only when both durabilities of the topic are
-    /// ``Durability/persisted``. It refuses any other change, and a mode on a
-    /// normal topic, with ``IggyErrorCode/invalidOptionValue``. A mode cannot
-    /// be reset.
+    /// switches only between ``GeoMode/geo`` and ``GeoMode/geoTiered``, and
+    /// the topic stays ``Durability/persisted``. It refuses any other change,
+    /// and a mode on a normal topic, with ``IggyErrorCode/invalidOptionValue``.
+    /// A mode cannot be reset.
     public var geoMode: GeoMode?
     /// The read cache settings, see ``TopicCreateOptions``, on any topic.
     /// Nil keeps the stored value and zero is sent as a value. Neither can

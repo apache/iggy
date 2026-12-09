@@ -3908,11 +3908,10 @@ class TopicCreateOptions final {
      *        clusters.
      * @return Reference to this options object.
      * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
-     *       tiered storage to on and both durability policies to
-     *       Durability::Persisted. A topic update switches a geo topic
-     *       between GeoMode::Geo and GeoMode::GeoTiered, into GeoMode::Geo
-     *       only with both durability policies Durability::Persisted. The
-     *       server refuses any mode on a normal topic.
+     *       tiered storage to on. Every mode fixes both durability policies
+     *       to Durability::Persisted. A topic update switches a geo topic
+     *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
+     *       any mode on a normal topic.
      */
     TopicCreateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
         geo_mode_ = geo_mode;
@@ -4481,9 +4480,8 @@ class TopicUpdateOptions final {
      * @param geo_mode Mode to switch to.
      * @return Reference to this options object.
      * @note The server switches only between GeoMode::Geo and
-     *       GeoMode::GeoTiered, into GeoMode::Geo only when both durability
-     *       policies of the topic are Durability::Persisted. It refuses any
-     *       other change of mode, and a mode on a normal topic, with
+     *       GeoMode::GeoTiered, and the topic stays Durability::Persisted.
+     *       It refuses any other change of mode, and a mode on a normal topic, with
      *       InvalidOptionValue. A mode cannot be reset.
      */
     TopicUpdateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {

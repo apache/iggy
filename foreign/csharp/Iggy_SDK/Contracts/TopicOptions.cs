@@ -158,11 +158,10 @@ public sealed class TopicOptions
     ///     <see cref="Enums.GeoMode.Geo" />.
     /// </summary>
     /// <remarks>
-    ///     <see cref="Enums.GeoMode.GeoLink" /> needs a cluster with a <c>[geo] origin</c>. It fixes
-    ///     <see cref="TieredStorage" /> to on and both durabilities to persisted, and the server ignores a
-    ///     durability the topic sets. A topic update switches a geo topic between
-    ///     <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />, into
-    ///     <see cref="Enums.GeoMode.Geo" /> only with both durabilities persisted. Only a geo topic takes a
+    ///     <see cref="Enums.GeoMode.GeoLink" /> needs a cluster with a <c>[geo] origin</c>, and fixes
+    ///     <see cref="TieredStorage" /> to on. Every mode fixes both durabilities to persisted, and the server
+    ///     ignores a durability the topic sets. A topic update switches a geo topic between
+    ///     <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />. Only a geo topic takes a
     ///     mode: the server refuses one on a normal topic, and any other change of mode, with error code 4042,
     ///     <c>invalid_option_value</c>.
     /// </remarks>

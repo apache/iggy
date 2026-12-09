@@ -194,8 +194,7 @@ type TopicUpdate struct {
 	PositionsResumeTimeout       *Duration
 	LongTermRewriteMaxInterval   *Duration
 	// GeoMode switches a geo topic's mode. The server switches only between
-	// GeoModeGeo and GeoModeGeoTiered, and into GeoModeGeo only when the
-	// topic's Durability and ConsumerOffsetDurability are both
+	// GeoModeGeo and GeoModeGeoTiered, and the topic stays
 	// DurabilityPersisted. It refuses any other change, and a mode on a
 	// normal topic, with InvalidOptionValue. The mode cannot be reset.
 	GeoMode *GeoMode
@@ -329,16 +328,15 @@ const (
 )
 
 // GeoModeOption sets a geo topic's mode. A topic update switches a geo topic
-// between GeoModeGeo and GeoModeGeoTiered, into GeoModeGeo only with both
-// durabilities DurabilityPersisted. GeoModeGeoLink needs a
-// cluster that sets a geo origin. A normal topic takes no mode, so the server
-// refuses one there with InvalidOptionValue.
+// between GeoModeGeo and GeoModeGeoTiered. GeoModeGeoLink needs a cluster that
+// sets a geo origin. A normal topic takes no mode, so the server refuses one
+// there with InvalidOptionValue.
 //
 // The mode fixes tiered storage: true for GeoModeGeoLink, false for the other
 // modes. The server refuses a TieredStorage that says otherwise with
-// InvalidOptionValue. GeoModeGeoLink also fixes Durability and
-// ConsumerOffsetDurability to DurabilityPersisted and ignores what the create
-// names for them.
+// InvalidOptionValue. Every mode fixes Durability and ConsumerOffsetDurability
+// to DurabilityPersisted, and the server ignores what the create names for
+// them.
 func GeoModeOption(value GeoMode) HeaderEntry {
 	return stringOption(TopicOptionGeoMode, string(value))
 }

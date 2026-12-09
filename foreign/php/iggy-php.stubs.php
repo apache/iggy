@@ -210,9 +210,9 @@ namespace Iggy {
          * but never delete one.
          * `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
          * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-         * fixes `tiered_storage` to true and both durabilities to `persisted`. A topic update
-         * switches a geo topic between `geo` and `geo_tiered`, into `geo` only with both
-         * durabilities `persisted`. The server refuses any mode on a normal topic.
+         * fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+         * topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
+         * mode on a normal topic.
          *
          * The six durations after `geo_mode` override, for a geo topic, the server settings of the
          * same name on each node: `[tiered_storage] fresh_upload_interval` (at most 10 s) and the
@@ -856,9 +856,9 @@ namespace Iggy {
          * `read_cache_size` and `read_ahead` take the values `createTopic()` takes, 0 included, and
          * an update can change them on any topic. They cannot be reset either.
          *
-         * `geo_mode` switches a geo topic between `geo` and `geo_tiered`, into `geo` only when both
-         * durabilities of the topic are `persisted`. The server refuses any other change of mode,
-         * and a mode on a normal topic, with `Invalid option value`. A mode cannot be reset either.
+         * `geo_mode` switches a geo topic between `geo` and `geo_tiered`, and the topic stays
+         * `persisted`. The server refuses any other change of mode, and a mode on a normal topic,
+         * with `Invalid option value`. A mode cannot be reset either.
          *
          * @param mixed $stream
          * @param mixed $topic

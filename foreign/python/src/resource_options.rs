@@ -340,11 +340,10 @@ impl TopicOptions {
     ///     geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
     ///         `None` resolves to `GeoMode.Geo` on a geo topic.
     ///         `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
-    ///         fixes `tiered_storage` to on and both durability policies to
-    ///         `Durability.PERSISTED`. A topic update switches a geo topic
-    ///         between `GeoMode.Geo` and `GeoMode.GeoTiered`, into `GeoMode.Geo`
-    ///         only with both durabilities `Durability.PERSISTED`. The server
-    ///         refuses any mode on a normal topic.
+    ///         fixes `tiered_storage` to on. Every mode fixes both durability
+    ///         policies to `Durability.PERSISTED`. A topic update switches a
+    ///         geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
+    ///         server refuses any mode on a normal topic.
     ///     fresh_upload_interval: Longest time a send waits for the upload of
     ///         its fresh object to start, at most 10 seconds. One object
     ///         carries the sends of every partition a shard leads.

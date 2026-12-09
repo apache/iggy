@@ -71,9 +71,9 @@ export type UpdateTopic = GeoTopicDurations & TopicReadCache & {
   localRetentionSize?: bigint,
   /**
    * The mode to switch a geo topic to. The server switches only between `geo`
-   * and `geo_tiered`, into `geo` only when both durabilities are
-   * `persisted`, and refuses any other change, and a mode on a normal topic,
-   * with error 4042, invalid option value. The mode cannot be reset.
+   * and `geo_tiered`, and the topic stays `persisted`. It refuses any other
+   * change, and a mode on a normal topic, with error 4042, invalid option
+   * value. The mode cannot be reset.
    */
   geoMode?: GeoMode,
   /**

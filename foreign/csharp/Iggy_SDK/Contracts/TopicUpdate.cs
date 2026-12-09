@@ -108,8 +108,7 @@ public sealed class TopicUpdate
     /// <summary>The mode to switch a geo topic to. Null keeps its mode.</summary>
     /// <remarks>
     ///     The server switches only between <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />,
-    ///     into <see cref="Enums.GeoMode.Geo" /> only when both durabilities of the topic are persisted. It refuses
-    ///     every other change of mode, and a mode on a normal topic, with error code 4042,
+    ///     and the topic stays persisted. It refuses every other change of mode, and a mode on a normal topic, with error code 4042,
     ///     <c>invalid_option_value</c>. A mode has no default, so a reset of it is refused.
     /// </remarks>
     public GeoMode? GeoMode { get; init; }
