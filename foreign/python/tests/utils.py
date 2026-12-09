@@ -303,6 +303,17 @@ def create_personal_access_token(
     return jwt, personal_access_token
 
 
+def get_personal_access_tokens_over_http(api: str, jwt: str) -> list[dict]:
+    """List the tokens of the JWT's user over HTTP, as the server's JSON."""
+    list_req = urllib.request.Request(  # noqa: S310
+        f"{api}/personal-access-tokens",
+        headers={"Authorization": f"Bearer {jwt}"},
+        method="GET",
+    )
+    with urllib.request.urlopen(list_req, timeout=10) as response:  # noqa: S310
+        return json.loads(response.read())
+
+
 async def login_fresh_client(username: str, password: str) -> IggyClient:
     """Connect a new client to the configured server and log in."""
     host, port = get_server_config()

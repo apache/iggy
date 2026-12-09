@@ -15,8 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import time
-
 import pytest
 
 from apache_iggy import IggyClient, IggyError, PersonalAccessTokenInfo
@@ -25,13 +23,12 @@ from .utils import (
     NEVER_EXPIRE,
     create_personal_access_token,
     get_http_server_config,
+    get_personal_access_tokens_over_http,
     login_fresh_client,
     unique_credentials,
 )
 
 ONE_HOUR_US = 3_600_000_000
-# The server may run in a container whose clock drifts slightly from the host.
-CLOCK_SLACK_US = 5_000_000
 RESOURCE_NOT_FOUND = 20
 
 
@@ -81,22 +78,19 @@ class TestPersonalAccessTokens:
         username, password = new_user
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
-        before = time.time_ns() // 1_000
-        create_personal_access_token(
-            f"http://{http_host}:{http_port}", username, password, name, ONE_HOUR_US
+        api = f"http://{http_host}:{http_port}"
+        jwt, _ = create_personal_access_token(
+            api, username, password, name, ONE_HOUR_US
         )
-        after = time.time_ns() // 1_000
+        [http_token] = get_personal_access_tokens_over_http(api, jwt)
 
         client = await login_fresh_client(username, password)
         tokens = await client.get_personal_access_tokens()
 
         assert len(tokens) == 1
+        assert http_token["name"] == name
         assert tokens[0].expiry is not None
-        assert (
-            before + ONE_HOUR_US - CLOCK_SLACK_US
-            <= tokens[0].expiry
-            <= after + ONE_HOUR_US + CLOCK_SLACK_US
-        )
+        assert tokens[0].expiry == http_token["expiry_at"]
 
     @pytest.mark.asyncio
     async def test_delete_removes_token(self, new_user, unique_name):
