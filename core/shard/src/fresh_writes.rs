@@ -68,13 +68,14 @@
 //! against both.
 
 use crate::rewrite_pacing::backlog_delay;
+use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame};
 use bytes::Bytes;
 use consensus::PartitionsHandle;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{self, Placement};
-use iggy_binary_protocol::{GenericHeader, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_binary_protocol::{GenericHeader, PrepareHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 use iggy_object_store::{
     ErrorClass, FRESH_OBJECT_BATCHES_MAX, FRESH_OBJECT_DATA_BYTES_MAX, FRESH_OBJECT_PROOFS_MAX,
@@ -84,6 +85,7 @@ use iggy_object_store::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::{
     FreshObjectUploader, FreshProofs, FreshUploadOutcome, IggyPartition, RebuiltProofs,
 };
@@ -364,6 +366,9 @@ pub struct FreshWrites {
     /// When a partition whose walk left rows missing may walk again, on the
     /// bus's monotonic clock.
     proof_walk_retry_at: RefCell<BTreeMap<IggyNamespace, u64>>,
+    /// The sends that wait for the way of their partition to clear after a
+    /// switch of its mode, and the sends that went the other way.
+    pub(crate) routes: SendRoutes,
 }
 
 impl FreshWrites {
@@ -398,6 +403,7 @@ impl FreshWrites {
             proof_walks_wanted: RefCell::default(),
             proof_walks: Rc::default(),
             proof_walk_retry_at: RefCell::default(),
+            routes: SendRoutes::default(),
         }
     }
 }
@@ -683,31 +689,38 @@ where
             .set(partition_bytes);
     }
 
-    /// Whether `request` is a send that goes to the object store before its
-    /// partition: a `SendMessages` for a partition here that places its
-    /// batches and that this replica leads. A backup answers such a send
-    /// itself, with where the primary is.
-    ///
-    /// A partition whose topic switched to `geo_tiered` takes whole batches
-    /// from then on, but its sends that wait here would commit after the
-    /// ones that skip the store. So its sends go on through the store until
-    /// none of its sends waits here, and none is overtaken.
-    pub(crate) fn places_send(&self, request: &RoutedRequestHeader) -> bool {
-        let namespace = IggyNamespace::from_raw(request.group);
-        request.operation == Operation::SendMessages
-            && self
-                .plane
-                .partitions()
-                .get_by_ns(&namespace)
-                .is_some_and(|partition| {
-                    partition.consensus().is_primary()
-                        && (partition.places_batches() || self.holds_fresh_sends_of(namespace))
-                })
+    /// [`Self::offer_fresh_send`] with the `fresh_upload_interval` of the
+    /// send's topic.
+    pub(crate) fn offer_routed_fresh_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+    ) where
+        M: StreamsFrontend,
+    {
+        let upload_interval = self
+            .geo_durations(IggyNamespace::from_raw(request.header().group))
+            .fresh_upload_interval
+            .map(|interval| interval.get_duration());
+        self.offer_fresh_send(request, reply, upload_interval);
+    }
+
+    /// The share of the shard's pending bytes that the waiting sends of one
+    /// partition hold.
+    pub(crate) const fn fresh_partition_pending_bytes_max(&self) -> u64 {
+        self.fresh_writes.partition_pending_bytes_max.get()
+    }
+
+    /// A send of `namespace` went to its partition with its messages, so
+    /// the batches sealed after it no longer commit where they were
+    /// expected to.
+    pub(crate) fn forget_fresh_claim(&self, namespace: IggyNamespace) {
+        self.fresh_writes.forget_claim(namespace);
     }
 
     /// Whether a send of `namespace` waits on this shard: staged for an
     /// object, or held back for its partition's rewrite backlog.
-    fn holds_fresh_sends_of(&self, namespace: IggyNamespace) -> bool {
+    pub(crate) fn holds_fresh_sends_of(&self, namespace: IggyNamespace) -> bool {
         let fresh = &self.fresh_writes;
         fresh
             .staged

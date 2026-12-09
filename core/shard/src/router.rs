@@ -772,6 +772,8 @@ where
             // After every event too: a commit frees the room that the sends
             // of a stored fresh object wait for, and it can come in any arm.
             self.feed_fresh_sends_awaiting_room().await;
+            // And here, as the sends a switch of mode held wait for those.
+            self.release_held_sends().await;
         }
 
         self.poll_completions.close();

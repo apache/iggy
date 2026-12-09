@@ -41,6 +41,7 @@ use partitions::{
 mod caps;
 mod manifests;
 mod merges;
+mod mode_switches;
 mod placing_backups;
 mod shard_sweeps;
 mod sweeps;
