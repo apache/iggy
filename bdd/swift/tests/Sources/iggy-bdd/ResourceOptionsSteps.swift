@@ -18,17 +18,14 @@
 import Foundation
 import Iggy
 
-/// `stream_options.feature`, whose stream and topic steps
-/// `metadata_changes.feature` shares.
+/// The stream and topic steps that `metadata_changes.feature` uses, and the
+/// helpers its steps share.
 enum ResourceOptionsSteps {
-    /// The partition every message of these scenarios goes to.
-    static let partitionID: UInt32 = 0
     /// Option keys no read may ever return.
     static let hiddenKeys = ["encryption_key", "encryption_key_wrapped", "critical_keys"]
 
     static func register(into registry: inout StepRegistry) {
         registerStreams(into: &registry)
-        registerMessages(into: &registry)
         registerTopics(into: &registry)
     }
 
@@ -43,82 +40,9 @@ enum ResourceOptionsSteps {
             try await createStream(world, name: groups[0], options: StreamCreateOptions())
         }
         registry.step("I create a stream named \"([^\"]+)\" with an encryption key of 32 bytes valued (\\d+)", keyed)
-        registry.step("a stream named \"([^\"]+)\" with an encryption key of 32 bytes valued (\\d+) exists", keyed)
         registry.step("I create a stream named \"([^\"]+)\" without an encryption key", keyless)
-        registry.step("the stream should report encryption key source \"([^\"]+)\"") { world, groups in
-            let stream = try await fetchStream(world)
-            try check(
-                stream.encryptionKeySource?.rawValue == groups[0],
-                "encryption key source is \(stream.encryptionKeySource.map { $0.rawValue } ?? "unreported"), want \(groups[0])")
-        }
-        registry.step("the stream encryption key fingerprint should match the key") { world, _ in
-            let stream = try await fetchStream(world)
-            let expected = try EncryptionKey.fingerprint(try streamKey(world))
-            try check(
-                stream.encryptionKeyFingerprint == expected,
-                "encryption key fingerprint is \(stream.encryptionKeyFingerprint ?? "unreported"), want \(expected)")
-        }
-        registry.step("the stream should report an encryption key fingerprint") { world, _ in
-            let fingerprint = try await fetchStream(world).encryptionKeyFingerprint
-            try check(fingerprint?.count == 16, "encryption key fingerprint is \(fingerprint ?? "unreported"), want 16 hex characters")
-        }
-        registry.step("the stream should report at least one KEK fingerprint") { world, _ in
-            try check(!(try await fetchStream(world).encryptionKekFingerprints.isEmpty), "the stream reports no KEK fingerprint")
-        }
-        registry.step("the stream should expose no encryption key material") { world, _ in
-            try checkNoKeyMaterial(try await fetchStream(world).options, key: world.streamKey, label: "the stream")
-        }
         registry.step("I rename the stream to \"([^\"]+)\"") { world, groups in
             try await world.requireClient().updateStream(try world.requireStream(), options: StreamUpdateOptions(name: groups[0]))
-        }
-        registry.step("the stream name should be \"([^\"]+)\"") { world, groups in
-            let name = try await fetchStream(world).name
-            try check(name == groups[0], "stream name is \(name), want \(groups[0])")
-        }
-        registry.step("I request a reset of the stream option \"([^\"]+)\"") { world, groups in
-            let client = try world.requireClient()
-            let streamID = try world.requireStream()
-            let options = StreamOptionKey(rawValue: groups[0]).map { StreamUpdateOptions(reset: [$0]) } ?? StreamUpdateOptions(rawReset: [groups[0]])
-            await world.capture { try await client.updateStream(streamID, options: options) }
-        }
-        registry.step("the stream update should be rejected") { world, _ in
-            try check(world.lastError != nil, "the update must fail")
-        }
-        registry.step("I describe the stream options") { world, _ in
-            world.optionSpecs = try await world.requireClient().describeOptions(scope: .stream)
-        }
-        registry.step("the stream option \"([^\"]+)\" should be updatable and not secret") { world, groups in
-            let flags = try optionFlags(world, groups[0])
-            try check(flags.contains(.updatable) && !flags.contains(.secret) && !flags.contains(.readOnly), "\(groups[0]) has flags \(flags.rawValue)")
-        }
-        registry.step("the stream option \"([^\"]+)\" should be create only and secret") { world, groups in
-            let flags = try optionFlags(world, groups[0])
-            try check(
-                flags.contains(.secret) && !flags.contains(.updatable) && !flags.contains(.resettable) && !flags.contains(.readOnly),
-                "\(groups[0]) has flags \(flags.rawValue)")
-        }
-        registry.step("the stream option \"([^\"]+)\" should be read only") { world, groups in
-            let flags = try optionFlags(world, groups[0])
-            try check(flags.contains(.readOnly) && !flags.contains(.updatable) && !flags.contains(.secret), "\(groups[0]) has flags \(flags.rawValue)")
-        }
-    }
-
-    private static func registerMessages(into registry: inout StepRegistry) {
-        registry.step("I send a message with payload \"([^\"]+)\" to the topic") { world, groups in
-            try await send(world, try IggyMessage(groups[0]))
-        }
-        registry.step("I send a message with payload \"([^\"]+)\" and header \"([^\"]+)\" set to \"([^\"]+)\" to the topic") { world, groups in
-            try await send(world, try IggyMessage(groups[0], userHeaders: [try HeaderKey(groups[1]): try HeaderValue.string(groups[2])]))
-        }
-        registry.step("polling the topic should return the payload \"([^\"]+)\"") { world, groups in
-            let message = try await pollFirst(world)
-            try check(message.payloadString == groups[0], "polled payload \(message.payloadString), want \(groups[0])")
-        }
-        registry.step("polling the topic should return the payload \"([^\"]+)\" and header \"([^\"]+)\" set to \"([^\"]+)\"") { world, groups in
-            let message = try await pollFirst(world)
-            try check(message.payloadString == groups[0], "polled payload \(message.payloadString), want \(groups[0])")
-            let value = message.userHeaders?[try HeaderKey(groups[1])]
-            try check(value == (try HeaderValue.string(groups[2])), "polled headers \(message.userHeaders ?? [:]) do not carry \(groups[1])=\(groups[2])")
         }
     }
 
@@ -171,35 +95,5 @@ enum ResourceOptionsSteps {
             return false
         }
         return (0...(bytes.count - needle.count)).contains { start in bytes[start..<(start + needle.count)].elementsEqual(needle) }
-    }
-
-    private static func send(_ world: World, _ message: IggyMessage) async throws {
-        var messages = [message]
-        try await world.requireClient().sendMessages(
-            streamID: try world.requireStream(), topicID: try world.requireTopic(), partitioning: .partition(partitionID), messages: &messages)
-    }
-
-    private static func pollFirst(_ world: World) async throws -> IggyMessage {
-        let polled = try await world.requireClient().pollMessages(
-            streamID: try world.requireStream(), topicID: try world.requireTopic(), partitionID: partitionID, strategy: .offset(0),
-            options: PollOptions(count: 1))
-        guard let message = polled.messages.first else {
-            throw StepFailure("the poll returned no message")
-        }
-        return message
-    }
-
-    private static func optionFlags(_ world: World, _ key: String) throws -> OptionFlags {
-        guard let spec = world.optionSpecs.first(where: { $0.key == key }) else {
-            throw StepFailure("the catalog does not describe \(key)")
-        }
-        return spec.flags
-    }
-
-    private static func fetchStream(_ world: World) async throws -> StreamDetails {
-        guard let stream = try await world.requireClient().getStream(try world.requireStream()) else {
-            throw StepFailure("the stream is gone")
-        }
-        return stream
     }
 }

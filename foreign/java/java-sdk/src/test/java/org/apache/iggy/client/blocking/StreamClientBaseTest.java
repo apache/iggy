@@ -139,7 +139,7 @@ public abstract class StreamClientBaseTest extends IntegrationTest {
         for (StreamDetails stream : List.of(created, fetched)) {
             assertThat(stream.encryptionKeySource()).contains(EncryptionKeySource.STREAM);
             assertThat(stream.encryptionKeyFingerprint()).contains(fingerprint);
-            assertThat(stream.encryptionKekFingerprints()).isNotEmpty();
+            assertThat(stream.encryptionKekFingerprints()).isNotEmpty().allMatch(kek -> kek.matches("[0-9a-f]{16}"));
             assertNoKeyMaterial(key, stream.options(), stream.derivedOptions());
         }
         assertThat(listed.encryptionKeySource()).contains(EncryptionKeySource.STREAM);
@@ -159,9 +159,10 @@ public abstract class StreamClientBaseTest extends IntegrationTest {
         assertThat(fetched.encryptionKeySource()).contains(EncryptionKeySource.SERVER);
         assertThat(fetched.encryptionKeyFingerprint())
                 .hasValueSatisfying(fingerprint -> assertThat(fingerprint).matches("[0-9a-f]{16}"));
-        assertThat(fetched.encryptionKekFingerprints()).isNotEmpty();
+        assertThat(fetched.encryptionKekFingerprints()).isNotEmpty().allMatch(kek -> kek.matches("[0-9a-f]{16}"));
         assertThat(created.encryptionKeyFingerprint()).isEqualTo(fetched.encryptionKeyFingerprint());
         assertThat(fetched.derivedOptions()).doesNotContainKeys(SECRET_KEYS.toArray(String[]::new));
+        assertThat(fetched.options()).doesNotContainKeys(SECRET_KEYS.toArray(String[]::new));
     }
 
     @Test

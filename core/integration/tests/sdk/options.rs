@@ -1012,6 +1012,20 @@ async fn given_stream_or_user_reset_when_updating_should_reject_without_changes(
             IggyError::OptionNotResettable(OptionKey::Name.to_string()),
         );
     }
+    let error = client
+        .update_stream(
+            &stream,
+            &StreamUpdateOptions {
+                reset: BTreeSet::from([OptionKey::EncryptionKey]),
+                ..StreamUpdateOptions::default()
+            },
+        )
+        .await
+        .expect_err("a stream key is create only");
+    assert_policy_error(
+        error,
+        IggyError::OptionNotUpdatable(OptionKey::EncryptionKey.to_string()),
+    );
     for key in [OptionKey::Username, OptionKey::Status] {
         for patch in [
             UserUpdateOptions {

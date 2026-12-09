@@ -20,7 +20,7 @@ use cucumber::World;
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{
     IggyConsumer, IggyError, IggyMessage, MetadataChangeCursor, MetadataChangeGroup,
-    MetadataChangeRecord, MetadataCurrentItem, OptionSpec, PartitionReader, PolledMessages,
+    MetadataChangeRecord, MetadataCurrentItem, PartitionReader, PolledMessages,
     StreamEncryptionKey,
 };
 use std::fmt;
@@ -41,8 +41,6 @@ pub struct GlobalContext {
     pub last_sent_message: Option<IggyMessage>,
     pub last_raw_result: Option<Result<Bytes, IggyError>>,
     pub last_stream_key: Option<StreamEncryptionKey>,
-    pub last_update_error: Option<IggyError>,
-    pub last_option_specs: Vec<OptionSpec>,
     pub last_user_id: Option<u32>,
     pub last_change_cursor: Option<MetadataChangeCursor>,
     pub last_change_groups: Vec<MetadataChangeGroup>,

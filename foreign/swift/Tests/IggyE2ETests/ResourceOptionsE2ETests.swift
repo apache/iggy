@@ -334,7 +334,7 @@ struct ResourceOptionsE2ETests {
         #expect(neverReturnedKeys.isDisjoint(with: options.keys), sourceLocation: sourceLocation)
         let encoded = [key.base64EncodedString(), key.map { String(format: "%02x", $0) }.joined()]
         for (name, option) in options {
-            #expect(option.value.bytes != Array(key), "\(name)", sourceLocation: sourceLocation)
+            #expect(Data(option.value.bytes).range(of: key) == nil, "\(name)", sourceLocation: sourceLocation)
             #expect(!encoded.contains { option.value.description.contains($0) }, "\(name)", sourceLocation: sourceLocation)
         }
     }
