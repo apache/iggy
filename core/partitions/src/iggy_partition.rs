@@ -184,6 +184,9 @@ where
     /// How much of the partition stays on local disk, as the segment cleaner
     /// last resolved it from the topic. `None` until it has.
     local_envelope: Option<LocalEnvelope>,
+    /// The local copies this partition removed of segments its long-term
+    /// log still holds.
+    evicted_copies: EvictedCopies,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
     segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
@@ -1642,6 +1645,26 @@ pub struct LocalEnvelope {
     /// Uploaded segments leave the disk, oldest first, until the sealed
     /// segments still local fit in this many bytes.
     pub size: Option<u64>,
+}
+
+/// The local copies of segments that local retention removed while the
+/// long-term log holds their messages. A poll still reads those messages from
+/// the long-term segments, so they stay in the partition's message and byte
+/// counts until a trim of the long-term log passes them.
+#[derive(Debug, Default)]
+struct EvictedCopies {
+    /// Oldest first.
+    copies: VecDeque<EvictedCopy>,
+    /// The copies a boot or an install found gone are counted. Their counts
+    /// start from the segments on disk, which no longer hold them.
+    counted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EvictedCopy {
+    end_offset: u64,
+    messages: u64,
+    bytes: u64,
 }
 
 /// Counter shortfalls from removing one segment, reported with its offset range.

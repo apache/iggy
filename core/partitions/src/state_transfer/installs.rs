@@ -1098,6 +1098,7 @@ where
             );
         }
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(
             u32::try_from(self.log.segments().len()).expect("manifest segment count fits u32"),
         );
@@ -1180,6 +1181,7 @@ where
             && install.offsets_wire.next_offset > 0)
             .then_some(install.offsets_wire.next_offset);
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(1);
         self.stats.set_current_offset(end);
         self.set_repair(None);

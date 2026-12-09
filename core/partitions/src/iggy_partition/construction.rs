@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
-    LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
+    BatchRetirement, EvictedCopies, IggyPartition, InstalledConsumerGroupOwner,
+    InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
     checkpoint_policy::CheckpointPolicy,
 };
 
@@ -106,6 +106,7 @@ where
             long_term_merges: Box::default(),
             long_term_rewrite_jobs: 0,
             long_term_backlog: Box::default(),
+            evicted_copies: EvictedCopies::default(),
             fresh_proofs: None,
             manifest_publish_jobs: 0,
             segment_verifies: None,

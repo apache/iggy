@@ -508,3 +508,112 @@ async fn given_a_damaged_index_entry_that_points_at_a_later_batch_when_polling_t
         (0, None)
     );
 }
+
+/// `(messages, bytes, segments)` the partition counts.
+fn counts(partition: &IggyPartition<IggyMessageBus>) -> (u64, u64, u32) {
+    (
+        partition.stats.messages_count_inconsistent(),
+        partition.stats.size_bytes_inconsistent(),
+        partition.stats.segments_count_inconsistent(),
+    )
+}
+
+/// A primary of the batches of [`MIXED_SHAPES`] whose long-term log holds
+/// offsets `0..=1` and `2..=3` as two segments, and whose consumer stopped
+/// at offset 0.
+async fn long_term_primary_with_a_stalled_consumer() -> (
+    tempfile::TempDir,
+    IggyPartition<IggyMessageBus>,
+    Vec<Vec<u8>>,
+) {
+    let (directory, mut partition, store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+    for (request, up_to) in (1..).zip([1, 3]) {
+        let segment = Box::pin(store_segment_up_to(&mut partition, &store, up_to)).await;
+        let command = partition
+            .publish_segment_request(&segment, request)
+            .unwrap();
+        Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+    }
+    partition.consumer_offsets.borrow_mut().insert(
+        1,
+        ConsumerOffset::new(ConsumerKind::Consumer, 1, 0, String::new()),
+    );
+    (directory, partition, whole)
+}
+
+const KEEP_NOTHING: crate::LocalEnvelope = crate::LocalEnvelope {
+    age: IggyExpiry::NeverExpire,
+    size: Some(0),
+};
+
+/// Local retention removes only copies: a consumer that stopped below them
+/// reads them from the long-term log, so it holds none of them, and the
+/// partition keeps counting their messages and bytes until a trim of the
+/// long-term log deletes them.
+#[compio::test]
+async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_remove_them_and_keep_their_counts_until_a_trim()
+ {
+    let (_directory, mut partition, whole) =
+        Box::pin(long_term_primary_with_a_stalled_consumer()).await;
+    let expected = Box::pin(polls_of_whole_batches(&whole)).await;
+    let config = repair_config();
+    let (messages, bytes, segments) = counts(&partition);
+    let first_bytes = partition.log.segments()[0].size.as_bytes_u64();
+
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(
+        segment_shapes(partition.log.segments()),
+        [MIXED_SEGMENTS[2]]
+    );
+    assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
+
+    let trim = partition.trim_segments_request(1, 10).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+
+    assert_eq!(
+        counts(&partition),
+        (messages - 2, bytes - first_bytes, segments - 2)
+    );
+}
+
+/// After a boot or an install the counts start from the segments on disk,
+/// so the offsets whose local copies left before are counted again, from
+/// the long-term segments that hold them.
+#[compio::test]
+async fn given_copies_removed_before_a_restart_when_retention_runs_should_count_their_messages_again()
+ {
+    let (_directory, mut partition, _whole) =
+        Box::pin(long_term_primary_with_a_stalled_consumer()).await;
+    let config = repair_config();
+    let (messages, _, _) = counts(&partition);
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let local = &partition.log.segments()[0];
+    let local_bytes = local.size.as_bytes_u64();
+    let long_term_bytes: u64 = partition
+        .long_term_segments()
+        .iter()
+        .map(|segment| segment.size)
+        .sum();
+    partition.stats.zero_out_all();
+    partition.forget_evicted_copies();
+    partition.stats.increment_messages_count(1);
+    partition.stats.increment_size_bytes(local_bytes);
+    partition.stats.increment_segments_count(1);
+
+    Box::pin(partition.remove_trimmed_segments()).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+
+    assert_eq!(
+        counts(&partition),
+        (messages, local_bytes + long_term_bytes, 1)
+    );
+}
