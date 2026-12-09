@@ -32,8 +32,8 @@ use crate::next_repair_peer;
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
-    Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, Status, VsrAction,
-    VsrConsensus,
+    Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, StateTransferStage,
+    Status, VsrAction, VsrConsensus,
 };
 
 use crate::PARKED_VOTE_EXPIRY_TICKS;
@@ -1117,7 +1117,7 @@ where
 
             // Scheduled transfer re-arm: count the backoff down and fire
             // once nothing else recovered the partition in the meantime (a
-            // live session or a non-Idle stage owns the slot; the pending
+            // live session or an install owns the slot, so the pending
             // entry is then dropped as superseded). A journal that holds every
             // op through `commit_max` is recovered as well, by the live stream
             // or by repair, and the commit walk owns the rest. That re-arm
@@ -1139,15 +1139,7 @@ where
                     Some(pending) => {
                         let peer = pending.peer;
                         partition.transfer_rearm = None;
-                        if partition.transfer().is_none()
-                            && partition.consensus().state_transfer_stage()
-                                == consensus::StateTransferStage::Idle
-                            && !journal_recovered
-                        {
-                            Some(peer)
-                        } else {
-                            None
-                        }
+                        (partition.transfer().is_none() && !journal_recovered).then_some(peer)
                     }
                     None => None,
                 }
@@ -1156,7 +1148,12 @@ where
                 let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                     continue;
                 };
-                partition.consensus().begin_state_transfer_await();
+                let consensus = partition.consensus();
+                match consensus.state_transfer_stage() {
+                    StateTransferStage::Idle => consensus.begin_state_transfer_await(),
+                    StateTransferStage::AwaitingTarget if consensus.is_learner() => {}
+                    _ => continue,
+                }
                 self.arm_partition_transfer(partition, peer).await;
             }
         }
