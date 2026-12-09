@@ -25,7 +25,7 @@
 //! `NotConnected`.
 
 use super::connect::{
-    ConnectCoordinator, accepts_state, is_same_address, is_same_spelling, node_address,
+    ConnectCoordinator, accepts_state, is_same_socket, is_same_spelling, node_address, replica_at,
     transport_port,
 };
 use super::{
@@ -49,6 +49,7 @@ use iggy_common::{
     decode_session_binding, rust_sdk_version_info, sign_in_request,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -1085,23 +1086,24 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The replica that the bootstrap link reaches. With one replica in the
-    /// roster, that replica, because no other one serves this transport.
+    /// The replica that the bootstrap link reaches, told by the address of
+    /// its socket. With one replica in the roster, that replica, because no
+    /// other one serves this transport.
     async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
-        let (link, endpoint) = {
-            let table = self.table();
-            let bootstrap = table.bootstrap.as_ref()?;
-            (Arc::clone(&bootstrap.link.link), bootstrap.endpoint.clone())
-        };
+        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
         if wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
-        for (id, replica) in wanted {
-            if is_same_address(&endpoint, replica).await {
-                return Some((link, *id));
-            }
-        }
-        None
+        let peer = link.peer();
+        let Some(id) = replica_at(peer, wanted).await else {
+            info!(
+                "The bootstrap link reached {peer}, which the client could not match to a \
+                 single replica of the roster."
+            );
+            return None;
+        };
+        info!("The bootstrap link reached replica {id} at {peer}.");
+        Some((link, id))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -1243,6 +1245,8 @@ impl LinksShared {
             link: Arc::clone(&link),
             bound_fence,
         });
+        let peer = link.peer();
+        let replicas = table.replicas_linked_to(peer);
         let retired = if table.metadata_primary == Some(id) {
             table.retire_bootstrap()
         } else {
@@ -1260,6 +1264,16 @@ impl LinksShared {
         drop(retired);
         self.wake_requests();
         info!("The link to replica {id} is ready.");
+        // No reply names the replica that answered, so the link stays. Which
+        // of these links reached its own replica is unknown, and refusing the
+        // newest one could keep the right replica down.
+        if replicas.len() > 1 {
+            warn!(
+                "The links to replicas {replicas:?} reach one address, {peer}. Unless a proxy \
+                 there routes each link to its own node, one node answers for all of them, and \
+                 the requests for all but one reach the wrong replica."
+            );
+        }
         Some(link)
     }
 
@@ -1391,6 +1405,21 @@ impl Table {
         self.links().count()
     }
 
+    /// The replicas whose links reach `peer`, in id order. The bootstrap link
+    /// does not count: a slot dials its own link to the node that the
+    /// bootstrap link reached when the roster did not tell its replica.
+    fn replicas_linked_to(&self, peer: SocketAddr) -> Vec<u8> {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| {
+                slot.link
+                    .as_ref()
+                    .is_some_and(|ready| is_same_socket(ready.link.peer(), peer))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
         self.bootstrap
             .as_ref()
@@ -1503,10 +1532,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
+    use tracing::{Event, Level, Metadata, Subscriber};
 
     /// A load balancer in front of the cluster, outside its roster.
     const BALANCER: &str = "10.0.9.9:8090";
+    /// A name with an address for each replica.
+    const CLUSTER_NAME: &str = "cluster.invalid:8090";
 
     fn slot_endpoints(links: &ReplicaLinks) -> Vec<(u8, String)> {
         links
@@ -1648,6 +1679,64 @@ mod tests {
             cluster.open_connections(BALANCER) == 0
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_name_of_every_replica_when_it_reaches_a_follower_should_adopt_the_link_for_that_follower()
+     {
+        let cluster = FakeCluster::new(3);
+        cluster
+            .aliases
+            .lock()
+            .unwrap()
+            .insert(CLUSTER_NAME.to_owned(), endpoint(1));
+        let links = links(&cluster, CLUSTER_NAME, policy());
+
+        links.connect().await.unwrap();
+        eventually("every slot is ready", || {
+            links.ready_replicas() == [0, 1, 2]
+        })
+        .await;
+
+        assert!(cluster.dials_to(&endpoint(1)).is_empty(), "slot 1 adopted");
+        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
+        assert_eq!(cluster.codes(&endpoint(0)), [BIND_SESSION_CODE]);
+        let primary = links.link(Target::MetadataPrimary).unwrap();
+        assert_eq!(primary.peer().to_string(), endpoint(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_two_replicas_that_advertise_one_address_when_both_links_are_ready_should_warn_that_they_reach_one_node()
+     {
+        let cluster = FakeCluster::new(3);
+        // Two spellings of one socket reach one node, as two names that
+        // resolve to it do, and the roster match needs no name lookup.
+        cluster.nodes.lock().unwrap()[0].ip = format!("::ffff:{}", ip(1));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let _capture = tracing::subscriber::set_default(CaptureWarnings(Arc::clone(&warnings)));
+        tracing::callsite::rebuild_interest_cache();
+        let links = links(&cluster, &endpoint(1), policy());
+
+        links.connect().await.unwrap();
+        eventually("every slot is ready", || {
+            links.ready_replicas() == [0, 1, 2]
+        })
+        .await;
+
+        let reached = |target| {
+            let peer = links.link(target).unwrap().peer();
+            (peer.ip().to_canonical(), peer.port())
+        };
+        assert_eq!(
+            reached(Target::MetadataPrimary),
+            reached(Target::Replica(1))
+        );
+        let warnings = warnings.lock().unwrap();
+        let shared = warnings
+            .iter()
+            .filter(|warning| warning.starts_with("The links to replicas [0, 1] reach one address"))
+            .count();
+        assert_eq!(shared, 1, "warnings: {warnings:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2362,6 +2451,35 @@ mod tests {
                 self.0 = format!("{value:?}");
             }
         }
+    }
+
+    /// Keeps the message of each warning.
+    struct CaptureWarnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for CaptureWarnings {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut message = LogMessage::default();
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
     }
 
     #[tokio::test(start_paused = true)]

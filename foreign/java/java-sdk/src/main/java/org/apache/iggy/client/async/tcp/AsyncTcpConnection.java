@@ -66,6 +66,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLException;
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
@@ -134,6 +135,7 @@ public class AsyncTcpConnection {
     private final VsrRequestEncoder vsrEncoder;
     private final ConsensusSession consensusSession;
     private volatile boolean sharedSession;
+    private volatile InetSocketAddress reachedAddress;
     private final TransientFailoverHandler transientFailoverHandler;
     private final IntConsumer sessionResetListener;
     private final BiConsumer<AsyncTcpConnection, Throwable> connectionFailureListener;
@@ -237,7 +239,8 @@ public class AsyncTcpConnection {
                         consensusSession,
                         maxVsrFrameSize,
                         this::onSessionEvicted,
-                        channels::add),
+                        channels::add,
+                        address -> reachedAddress = address),
                 ChannelHealthChecker.ACTIVE,
                 FixedChannelPool.AcquireTimeoutAction.FAIL,
                 poolConfig.getAcquireTimeoutMillis(),
@@ -411,6 +414,11 @@ public class AsyncTcpConnection {
 
     boolean isAuthenticated() {
         return authenticated;
+    }
+
+    /** The address that the last channel of this connection connected to, kept after the channel closes. */
+    Optional<InetSocketAddress> reachedAddress() {
+        return Optional.ofNullable(reachedAddress);
     }
 
     /** Whether a channel of this connection is open. The group drops a channel once it closes. */
