@@ -977,3 +977,70 @@ fn given_a_geo_topic_when_a_patch_asks_for_a_switch_it_may_not_make_should_refus
         assert_eq!(inner.revision, revision);
     }
 }
+
+/// A reset reaches the apply as the key's catalog default in the derived
+/// block. A geo topic takes one for each key an update may change on it, so
+/// a client that resets a local retention limit it set gets the default
+/// back, and a reset of any other key is still refused.
+#[test]
+fn given_a_geo_topic_with_local_retention_when_a_patch_resets_it_should_store_the_default() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 1);
+    store_geo_topic(&mut inner, "geo_tiered");
+    let patch = |explicit: &ResourceOptions, derived: &ResourceOptions| {
+        UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(explicit, OptionsProvenance::All).unwrap(),
+            derived_options: resource_options_to_wire(derived, OptionsProvenance::All).unwrap(),
+        }
+    };
+    let defaults = |keys: &[OptionKey]| -> ResourceOptions {
+        keys.iter()
+            .map(|key| {
+                let default = key.descriptor().default_value().unwrap().unwrap();
+                (HeaderKey::from(*key), OptionValue::derived(default))
+            })
+            .collect()
+    };
+    let limits = ResourceOptions::from([
+        (
+            HeaderKey::from(OptionKey::LocalRetentionAge),
+            OptionValue::explicit(HeaderValue::from(3_600_000_000u64)),
+        ),
+        (
+            HeaderKey::from(OptionKey::LocalRetentionSize),
+            OptionValue::explicit(HeaderValue::from(1_048_576u64)),
+        ),
+    ]);
+    let set = patch(&limits, &ResourceOptions::new());
+    assert_eq!(
+        StateHandler::apply(&set, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let retention_keys = [OptionKey::LocalRetentionAge, OptionKey::LocalRetentionSize];
+
+    let reset = patch(&ResourceOptions::new(), &defaults(&retention_keys));
+    assert_eq!(
+        StateHandler::apply(&reset, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+
+    let options = &inner.items[0].topics[0].options;
+    for (key, default) in defaults(&retention_keys) {
+        assert_eq!(options.get(&key), Some(&default), "{key:?}");
+    }
+    let before = options.clone();
+    let not_updatable = IggyError::OptionNotUpdatable(String::new()).as_code();
+    let reset_expiry = patch(
+        &ResourceOptions::new(),
+        &defaults(&[OptionKey::MessageExpiry]),
+    );
+    assert_eq!(
+        StateHandler::apply(&reset_expiry, &mut inner, IggyTimestamp::now()).code,
+        not_updatable
+    );
+    assert_eq!(inner.items[0].topics[0].options, before);
+}

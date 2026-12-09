@@ -684,14 +684,15 @@ impl StateHandler for UpdateTopicResolvedRequest {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
         // A geo topic keeps the name and the options it was created with, all
-        // but its durations and its read cache settings, and only a geo topic
-        // has durations. The edge refuses such a patch by key when it can read
-        // the topic, and this refuses one that reached the primary without
-        // that read.
+        // but the ones `is_geo_updatable` names, and only a geo topic has
+        // durations. A reset of one of those reaches here as its catalog
+        // default in the derived block. The edge refuses such a patch by key
+        // when it can read the topic, and this refuses one that reached the
+        // primary without that read.
         if topic.resolved.topic_type == TopicType::Geo {
             if self.name.is_some()
-                || !self.derived_options.is_empty()
                 || !sets_only_geo_updatable(&self.explicit_options)
+                || !sets_only_geo_updatable(&self.derived_options)
             {
                 return ApplyReply::err(UpdateTopicResult::OptionNotUpdatable);
             }
@@ -886,12 +887,12 @@ pub enum PatchError {
     TooLarge,
 }
 
-/// Whether every key that `explicit` sets names one that an update can change
+/// Whether every key that `block` sets names one that an update can change
 /// on a geo topic. The names alone decide, so every build gives the same
 /// verdict for them. The primary adds the `critical_keys` marker to a patch
-/// that sets `geo_mode`, a critical key, so the marker passes too.
-fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
-    explicit.into_iter().all(|entry| {
+/// that sets or resets `geo_mode`, a critical key, so the marker passes too.
+fn sets_only_geo_updatable(block: &WireOptions) -> bool {
+    block.into_iter().all(|entry| {
         names_a(entry.key, |key| {
             key == OptionKey::CriticalKeys || key.is_geo_updatable()
         })
