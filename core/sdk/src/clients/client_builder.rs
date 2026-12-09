@@ -267,8 +267,8 @@ impl TcpClientBuilder {
     /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
     /// the process never changes. If the kernel refuses that call, for example
     /// under the default seccomp profile of Docker, the connection stays on TCP.
-    pub fn with_ipc(mut self, ipc: bool) -> Self {
-        self.config = self.config.with_ipc(ipc);
+    pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config = self.config.with_ipc_enabled(ipc_enabled);
         self
     }
 
@@ -634,7 +634,7 @@ mod tests {
     fn should_fail_with_invalid_ipc_name() {
         let client = IggyClientBuilder::new()
             .with_tcp()
-            .with_ipc(true)
+            .with_ipc_enabled(true)
             .with_ipc_name("a/b".to_owned())
             .build();
         assert!(matches!(client, Err(IggyError::InvalidConfiguration)));
@@ -652,11 +652,11 @@ mod tests {
         let tcp_builder = || {
             IggyClientBuilder::new()
                 .with_tcp()
-                .with_ipc(true)
+                .with_ipc_enabled(true)
                 .with_ipc_name("replica_1-A".to_owned())
         };
         let config = tcp_builder().config.build().unwrap();
-        assert!(config.ipc);
+        assert!(config.ipc_enabled);
         assert_eq!(config.ipc_name, "replica_1-A");
         assert!(tcp_builder().build().is_ok());
 

@@ -142,8 +142,8 @@ impl TcpClientConfigBuilder {
     /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
     /// the process never changes. If the kernel refuses that call, for example
     /// under the default seccomp profile of Docker, the connection stays on TCP.
-    pub fn with_ipc(mut self, ipc: bool) -> Self {
-        self.config.ipc = ipc;
+    pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config.ipc_enabled = ipc_enabled;
         self
     }
 
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn untouched_ipc_settings_should_stay_off_and_unnamed() {
         let config = TcpClientConfigBuilder::new().build().unwrap();
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
         assert_eq!(config.ipc_name, "");
     }
 
@@ -266,19 +266,19 @@ mod tests {
         let longest_name = "a".repeat(64);
         for name in ["", "replica_1-A", longest_name.as_str()] {
             let config = TcpClientConfigBuilder::new()
-                .with_ipc(true)
+                .with_ipc_enabled(true)
                 .with_ipc_name(name.to_owned())
                 .build()
                 .unwrap();
-            assert!(config.ipc, "{name}");
+            assert!(config.ipc_enabled, "{name}");
             assert_eq!(config.ipc_name, name);
         }
         let config = TcpClientConfigBuilder::new()
-            .with_ipc(true)
-            .with_ipc(false)
+            .with_ipc_enabled(true)
+            .with_ipc_enabled(false)
             .build()
             .unwrap();
-        assert!(!config.ipc);
+        assert!(!config.ipc_enabled);
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
             // The name is checked also while the link is off, as on the server.
             for ipc in [true, false] {
                 let builder = TcpClientConfigBuilder::new()
-                    .with_ipc(ipc)
+                    .with_ipc_enabled(ipc)
                     .with_ipc_name(name.to_owned());
                 assert!(
                     matches!(builder.build(), Err(IggyError::InvalidConfiguration)),

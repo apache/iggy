@@ -216,7 +216,7 @@ impl ClientConfig {
         TcpClientConfig {
             server_address: server_address.to_string(),
             nodelay: self.tcp_nodelay,
-            ipc: self.ipc,
+            ipc_enabled: self.ipc,
             ipc_name: self.ipc_name.clone().unwrap_or_default(),
             tls_enabled: self.tls_enabled,
             tls_domain: self.tls_domain.clone().unwrap_or_default(),
@@ -258,7 +258,7 @@ mod tests {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let tcp = ClientConfig::tcp().tcp_client_config(address);
         assert_eq!(tcp.server_address, address.to_string());
-        assert!(!tcp.ipc);
+        assert!(!tcp.ipc_enabled);
         assert_eq!(tcp.ipc_name, "");
         assert!(tcp.reconnection.enabled);
 
@@ -266,7 +266,7 @@ mod tests {
             .with_ipc()
             .with_ipc_name("node-1")
             .tcp_client_config(address);
-        assert!(ipc.ipc);
+        assert!(ipc.ipc_enabled);
         assert_eq!(ipc.ipc_name, "node-1");
 
         let once = ClientConfig::tcp()

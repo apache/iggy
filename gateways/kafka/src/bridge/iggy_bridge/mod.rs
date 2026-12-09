@@ -852,7 +852,7 @@ async fn connect_client_to(
         .with_no_delay()
         .with_auto_sign_in(AutoLogin::Enabled(credentials))
         .with_reconnection_max_retries(Some(RECONNECTION_RETRIES))
-        .with_ipc(config.ipc)
+        .with_ipc_enabled(config.ipc)
         .with_ipc_name(config.ipc_name.clone());
     if config.tls.enabled {
         builder = builder.with_tls_enabled(true);

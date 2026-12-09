@@ -159,7 +159,7 @@ A TCP client can move its connections to a server on the same host to shared mem
 cargo add iggy --features ipc
 ```
 
-Turn the link on with the connection string key `ipc`, or with `with_ipc(true)` on the TCP builder:
+Turn the link on with the connection string key `ipc`, or with `with_ipc_enabled(true)` on the TCP builder:
 
 ```rust
 use iggy::prelude::*;
@@ -170,7 +170,7 @@ let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090
 let client = IggyClientBuilder::new()
     .with_tcp()
     .with_server_address("127.0.0.1:8090".to_string())
-    .with_ipc(true)
+    .with_ipc_enabled(true)
     .build()?;
 ```
 

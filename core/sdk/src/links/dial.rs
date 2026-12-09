@@ -158,7 +158,7 @@ impl Dialer {
     pub(crate) fn ipc_name(&self) -> Option<&str> {
         match self {
             #[cfg(all(feature = "ipc", target_os = "linux"))]
-            Self::Tcp(config) if config.ipc => Some(&config.ipc_name),
+            Self::Tcp(config) if config.ipc_enabled => Some(&config.ipc_name),
             #[cfg(test)]
             Self::Scripted(dialer) if dialer.offers_upgrade() => {
                 Some(test_support::SCRIPTED_IPC_NAME)

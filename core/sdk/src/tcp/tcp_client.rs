@@ -119,7 +119,7 @@ impl TcpClient {
             );
         }
         #[cfg(not(all(feature = "ipc", target_os = "linux")))]
-        if config.ipc {
+        if config.ipc_enabled {
             warn!(
                 "This build has no shared memory link, so the client uses TCP. \
                  The link needs the ipc feature on Linux."
