@@ -32,7 +32,6 @@ services:
       - RUSTFLAGS=-C linker=gcc
     volumes:
       - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
-      - ./scenarios/leader_redirection.feature:/app/features/leader_redirection.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/session_contract.feature:/app/features/session_contract.feature
       - ./scenarios/stream_options.feature:/app/features/stream_options.feature
@@ -44,7 +43,6 @@ services:
       - |
         case "$$BDD_FEATURE" in
           basic_messaging)    cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test basic_messaging ;;
-          leader_redirection) cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test leader_redirection ;;
           raw_command)        cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test raw_command ;;
           session_contract)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test session_contract ;;
           stream_options)     cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test stream_options ;;
@@ -177,7 +175,6 @@ services:
         FILTER=""
         case "$$BDD_FEATURE" in
           basic_messaging)    FILTER='--filter-trait Category=basic-messaging' ;;
-          leader_redirection) FILTER='--filter-trait Category=requires-leader-awareness' ;;
           raw_command)        FILTER='--filter-trait Category=raw-command' ;;
           stream_options)     FILTER='--filter-trait Category=stream-options' ;;
           metadata_changes)   FILTER='--filter-trait Category=metadata-changes' ;;
@@ -199,7 +196,6 @@ services:
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
       - ./scenarios/basic_messaging.feature:/app/features/basic_messaging.feature
-      - ./scenarios/leader_redirection.feature:/app/features/leader_redirection.feature
       - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/session_contract.feature:/app/features/session_contract.feature
       - ./scenarios/stream_options.feature:/app/features/stream_options.feature
@@ -211,7 +207,6 @@ services:
       - |
         case "$$BDD_FEATURE" in
           basic_messaging)    export CUCUMBER_FILTER_TAGS='@basic-messaging' ;;
-          leader_redirection) export CUCUMBER_FILTER_TAGS='@requires-leader-awareness' ;;
           raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           session_contract)   export CUCUMBER_FILTER_TAGS='@session-contract' ;;
           stream_options)     export CUCUMBER_FILTER_TAGS='@stream-options' ;;

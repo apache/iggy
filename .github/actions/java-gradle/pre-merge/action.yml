@@ -204,6 +204,8 @@ runs:
       working-directory: foreign/java
       env:
         USE_EXTERNAL_SERVER: true
+        # Node 1 follows node 0, so LeaderRedirectionTcpClientTest dials it.
+        EXTERNAL_FOLLOWER_TCP_PORT: "8091"
       run: |
         TIMEFORMAT='Java tests against a two-node cluster: %3R seconds'
         time ./gradlew :iggy:test --rerun

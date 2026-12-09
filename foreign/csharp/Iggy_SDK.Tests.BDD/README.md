@@ -8,7 +8,6 @@ the bdd test suite has no defaults and fails when any of these is missing:
 
 - `IGGY_TCP_ADDRESS="host:port"` - server address
 - `IGGY_ROOT_USERNAME` / `IGGY_ROOT_PASSWORD` - root credentials
-- `IGGY_TCP_ADDRESS_LEADER` / `IGGY_TCP_ADDRESS_FOLLOWER` - cluster addresses, leader redirection scenarios only
 
 ## Run (recommended)
 
@@ -18,10 +17,9 @@ from the repository root run
 ./scripts/run-bdd-tests.sh csharp
 ```
 
-the script starts the server, brings up the leader and follower for the cluster
-scenarios, and sets every variable above, so none of them have to be exported by
-hand. see [/bdd/README.md](../../../bdd/README.md) for the sdk and feature
-matrix.
+the script starts the server and sets every variable above, so none of them have
+to be exported by hand. see [/bdd/README.md](../../../bdd/README.md) for the sdk
+and feature matrix.
 
 ## Run locally
 

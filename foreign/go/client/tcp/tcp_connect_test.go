@@ -335,6 +335,32 @@ func TestConnect_RedirectsToTheLeaderAfterSigningIn(t *testing.T) {
 		"the leader resumes the original session")
 }
 
+func TestLoginUser_ReportsTheLeaderOnReturnAndClosesCleanly(t *testing.T) {
+	var leader *testListener
+	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
+	follower := listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.code() == uint32(command.BindSessionCode):
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 512)
+		default:
+			return replyFrame(vsr.OperationNonReplicated, nil)
+		}
+	})
+
+	client := newDialingClient(t, follower.address())
+	require.NoError(t, client.Connect(context.Background()))
+	_, err := client.LoginUser(context.Background(), "iggy", "iggy")
+	require.NoError(t, err)
+
+	assert.Equal(t, leader.address(), client.GetConnectionInfo().ServerAddress)
+	require.Eventually(t, func() bool { return client.links.replica(1) != nil }, time.Second, time.Millisecond)
+	require.NoError(t, client.Close())
+}
+
 func TestConnect_KeepsTheConnectionWhenTheRosterHasOneNode(t *testing.T) {
 	var server *testListener
 	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
