@@ -154,6 +154,11 @@ func TestE2E_TopicReset(t *testing.T) {
 		topicId, err := iggcon.NewIdentifier(topic.Id)
 		require.NoError(t, err)
 
+		before, err := connected.GetTopic(ctx, streamId, topicId)
+		require.NoError(t, err)
+		assert.Equal(t, maxTopicSize, before.MaxTopicSize)
+		assert.Contains(t, before.Options, string(iggcon.TopicOptionMaxTopicSize))
+
 		newExpiry := iggcon.Duration(7_200_000_000)
 		require.NoError(t, connected.UpdateTopic(ctx, streamId, topicId, iggcon.TopicUpdate{
 			MessageExpiry: &newExpiry,

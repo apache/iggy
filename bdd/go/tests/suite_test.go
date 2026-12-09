@@ -87,17 +87,6 @@ func TestFeatures(t *testing.T) {
 			},
 		})
 	}
-	if feature == "all" || feature == "resource_options_patch" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initResourceOptionsScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/resource_options_patch.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
 
 	if feature == "all" || feature == "metadata_changes" {
 		suites = append(suites, godog.TestSuite{
