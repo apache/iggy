@@ -47,7 +47,8 @@ use crate::IggyPartition;
 use crate::placed_read::{PlacedReadPlan, WalkedProofs};
 
 /// The committed placed batches of a partition whose proof may not be in a
-/// stored object yet, ascending and contiguous.
+/// stored object yet, ascending. A whole batch between two placed ones
+/// leaves a gap in the rows, see [`Self::pass`].
 #[derive(Debug, Default)]
 pub struct FreshProofs {
     rows: VecDeque<FreshProofRow>,
@@ -110,6 +111,18 @@ impl FreshProofs {
     pub fn rows_from(&self, offset: u64) -> impl Iterator<Item = &FreshProofRow> {
         let first = self.rows.partition_point(|row| row.base_offset < offset);
         self.rows.range(first..)
+    }
+
+    /// [`Self::rows_from`] up to the first gap, which a whole batch left.
+    /// One object carries the rows of a partition without a gap, so the
+    /// rows past it go in the next one.
+    pub fn run_from(&self, offset: u64) -> impl Iterator<Item = &FreshProofRow> {
+        let mut next = None;
+        self.rows_from(offset).take_while(move |row| {
+            let follows = next.is_none_or(|next| next == row.base_offset);
+            next = Some(end_of(row));
+            follows
+        })
     }
 
     /// Where a writer that knows nothing of the stored proofs starts: the
@@ -394,6 +407,27 @@ mod tests {
 
         assert_eq!(offsets(&proofs), [10]);
         assert_eq!(proofs.next_offset(), Some(11));
+    }
+
+    /// A placed batch at 0, a whole one at 1 and a placed one at 2: the
+    /// rows of 0 and 2 go in separate objects, as the encoder takes no gap.
+    #[test]
+    fn given_a_whole_batch_between_two_placed_ones_when_taking_a_run_should_stop_at_the_gap() {
+        let mut proofs = FreshProofs::default();
+        proofs.commit(row(0, 1), 0, None);
+        proofs.pass(1, 2);
+        proofs.commit(row(2, 1), 0, None);
+
+        assert_eq!(offsets(&proofs), [0, 2]);
+        let run = |offset| {
+            proofs
+                .run_from(offset)
+                .map(|row| row.base_offset)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), [0]);
+        assert_eq!(run(1), [2]);
+        assert_eq!(run(3), Vec::<u64>::new());
     }
 
     #[test]

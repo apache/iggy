@@ -1029,7 +1029,7 @@ where
             .filter(|_| partition.proves_placed_batches())
             .map_or_else(Vec::new, |proofs| {
                 proofs
-                    .rows_from(cursor.next_to_seal)
+                    .run_from(cursor.next_to_seal)
                     .take(proofs_room)
                     .copied()
                     .collect()
