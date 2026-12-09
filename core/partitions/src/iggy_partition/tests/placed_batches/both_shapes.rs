@@ -452,6 +452,17 @@ async fn given_segments_of_both_shapes_when_the_sweep_asks_should_name_the_objec
     assert_eq!(in_use, Ok(BTreeSet::new()));
 }
 
+/// A partition that never placed a batch above its long-term floor has
+/// nothing to prove, so it never reads its records for proof rows.
+#[compio::test]
+async fn given_only_whole_batches_above_the_floor_when_asked_for_a_proof_walk_should_need_none() {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[false, false, false])).await;
+
+    assert!(!partition.needs_proof_walk());
+    assert!(partition.begin_proof_walk().is_none());
+}
+
 /// A whole batch needs no proof row, and the rows of the placed batches on
 /// either side of it stay one run.
 #[compio::test]
