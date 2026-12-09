@@ -56,5 +56,5 @@ reason = "GetStream returns ErrStreamIdNotFound (1009) for a missing stream, whe
 sdk = "python"
 test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
 capability = "cluster_metadata"
-issue = "https://github.com/apache/iggy/issues/5120"
+issue = "https://github.com/apache/iggy/issues/4420"
 reason = "The Python SDK has no get_cluster_metadata"
