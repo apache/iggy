@@ -139,7 +139,7 @@ Each shard serves at most 256 connections over the link at one time.
 
 ### Files
 
-The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A process that dies without a clean stop leaves its files behind.
+The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A server that dies without a clean stop leaves its files behind. A client process leaves files behind at each exit, also at a clean one.
 
 - At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
 - While the link is on, the server looks for dead client processes once a second and removes what they left.
