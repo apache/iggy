@@ -410,6 +410,7 @@ impl<S: Service> LinkReceiver<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::ChunkHeader;
     use crate::config::{ClientService, ServerService, config, node};
     use crate::nodes::remove_prefix_files;
     use crate::wake::WakeListener;
@@ -417,6 +418,45 @@ mod tests {
 
     const SHARD_WAKE_NAME: &str = "link/shard-wake";
     const SLOT: usize = 17;
+
+    #[test]
+    fn given_a_peer_that_floods_reports_with_no_credit_when_taking_should_return_the_fault() {
+        let prefix = format!("iggyt_{}_flood_", std::process::id());
+        let mut config = config();
+        config.global.prefix = FileName::new(prefix.as_bytes()).unwrap();
+        let down = StreamLimits::new(4096, 4, 4).unwrap();
+        let names = ConnectionNames::new(7);
+        {
+            let server = node::<ServerService>(&config).unwrap();
+            let client = node::<ClientService>(&config).unwrap();
+            let shard_wake = WakeLimits::SHARD.create(&server, SHARD_WAKE_NAME).unwrap();
+            let _shard_listener = WakeListener::new(&shard_wake).unwrap();
+            let client_wake = WakeLimits::CLIENT.create(&client, &names.wake()).unwrap();
+            let _client_listener = WakeListener::new(&client_wake).unwrap();
+            let (_server_tx, mut server_rx, pool) = serve(&server, &names, down).unwrap();
+            pool.reserve().unwrap();
+            let (client_tx, _client_rx) =
+                join(&client, &names, down, SHARD_WAKE_NAME, SLOT).unwrap();
+
+            // The most chunks that the buffer of the server holds. A peer
+            // that goes on sends the next ones while the server takes these.
+            for _ in 0..down.buffer() {
+                send_chunk(&client_tx.publisher, ChunkHeader::default(), 0, []).unwrap();
+            }
+
+            let taken = server_rx.take();
+            assert!(
+                matches!(
+                    taken,
+                    Err(LinkFault::Credit(CreditFault::NothingReturned {
+                        reported: 0
+                    }))
+                ),
+                "{taken:?}"
+            );
+        }
+        remove_prefix_files(&prefix).unwrap();
+    }
 
     #[test]
     fn given_a_join_that_fails_after_the_server_saw_its_publisher_should_wake_the_server() {
