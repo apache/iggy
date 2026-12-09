@@ -32,6 +32,7 @@ pub struct BindClusterNodeRequest {
     pub operation_id: u64,
     /// Storage incarnation of the joining node's disk.
     pub storage_incarnation: u128,
+    /// Certificate fingerprint presented by the joining node, when available.
     pub certificate: Option<[u8; 32]>,
 }
 

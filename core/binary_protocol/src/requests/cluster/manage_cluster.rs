@@ -68,23 +68,35 @@ pub enum WireClusterAction {
         /// Id of the admission operation to cancel.
         operation_id: u64,
     },
+    /// Install a new ordered voter set for one partition.
     MovePartition(WireMovePartition),
+    /// Move partition copies off a node.
     EvacuateNode {
+        /// Slot of the node the operation acts on.
         node: u8,
     },
+    /// Redistribute partition copies across the named nodes.
     RedistributeNodes {
+        /// Node slots participating in the redistribution.
         nodes: Vec<u8>,
     },
     /// Each copy keeps its member position.
     ReplaceNode {
+        /// Slot of the node the operation acts on.
         node: u8,
+        /// Spare node that takes over the copies.
         spare: u8,
     },
+    /// Prepare a node for a maintenance window.
     MaintainNode {
+        /// Slot of the node the operation acts on.
         node: u8,
     },
+    /// Promote bound learners to voters in the metadata group.
     PromoteMetadataVoters(WirePromoteMetadataVoters),
+    /// Remove one voter from the metadata group.
     RemoveMetadataVoter {
+        /// Slot of the node the operation acts on.
         node: u8,
         /// The voter that leads the new configuration.
         primary_node: u8,
@@ -111,8 +123,11 @@ pub struct WireAdmitNode {
 /// Move the consensus group of one partition to another ordered voter set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMovePartition {
+    /// Stream containing the partition.
     pub stream_id: u32,
+    /// Topic containing the partition.
     pub topic_id: u32,
+    /// Partition whose voter set changes.
     pub partition_id: u32,
     /// The new voters in member order, as many as the partition has now.
     pub target_nodes: Vec<u8>,
@@ -124,6 +139,7 @@ pub struct WireMovePartition {
 /// take member slots after the current voters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePromoteMetadataVoters {
+    /// Learner slots in the order they join the voters.
     pub nodes: Vec<u8>,
     /// The voter that leads the new configuration.
     pub primary_node: u8,

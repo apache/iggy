@@ -768,7 +768,7 @@ async fn replace(
                     Err(error) => return Err(error),
                 };
                 let mut prefix = Vec::new();
-                file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
+                let _: usize = file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
                 let header = Header::try_from(prefix.as_slice())
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 if header.etag.to_string() != expected {
@@ -779,11 +779,19 @@ async fn replace(
             })
             .await
         }
-        _ => compio::fs::rename(scratch, target).await.map(|()| true),
+        PutMode::Overwrite | PutMode::IfAbsent => {
+            compio::fs::rename(scratch, target).await.map(|()| true)
+        }
     }
-    .map_err(|error| match error.kind() {
-        io::ErrorKind::IsADirectory | io::ErrorKind::DirectoryNotEmpty => clash(key),
-        _ => io_error(key, "renaming", &error),
+    .map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::IsADirectory | io::ErrorKind::DirectoryNotEmpty
+        ) {
+            clash(key)
+        } else {
+            io_error(key, "renaming", &error)
+        }
     })?;
     if !replaced {
         return Err(ObjectStoreError::PreconditionFailed {

@@ -90,6 +90,7 @@ pub enum JoinDecision {
 /// A committed binding: the joiner's slot and the directory it joins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinAcceptance {
+    /// Committed metadata voters to follow when the roster has been reconfigured.
     pub configuration: Option<JoinVoters>,
     /// The slot the joiner is bound to.
     pub slot: u8,
@@ -104,16 +105,21 @@ pub struct JoinAcceptance {
 /// The committed group a newly admitted disk follows without a vote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinVoters {
+    /// Encoded formation record for the active metadata configuration.
     pub formation: Vec<u8>,
+    /// Configuration epoch of the metadata voters.
     pub epoch: u64,
+    /// Voter identities and their replica endpoints in member order.
     pub members: Vec<DirectoryPeer>,
 }
 
 impl JoinVoters {
     const MEMBER_BYTES: usize = MEMBER_LEN + 1 + 32;
+    /// Maximum encoded length of the voter directory and formation record.
     pub const MAX_LEN: usize =
         9 + MAX_JOIN_MEMBERS * Self::MEMBER_BYTES + iggy_binary_protocol::MAX_RECORD_SIZE;
 
+    /// Append the voter configuration to a join answer.
     pub fn encode(&self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&self.epoch.to_le_bytes());
         bytes.push(u8::try_from(self.members.len()).unwrap_or(u8::MAX));
@@ -327,6 +333,7 @@ impl JoinHello {
 /// Why a join frame or block does not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum JoinWireError {
+    /// The answer contains a malformed metadata voter configuration.
     #[error("invalid metadata voter configuration in a join answer")]
     Configuration,
     /// A body or field has the wrong length.

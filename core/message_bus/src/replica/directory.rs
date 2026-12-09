@@ -29,6 +29,7 @@ pub struct DirectoryPeer {
     pub slot: u8,
     /// Replica address of the peer that the lower id of a pair dials.
     pub endpoint: SocketAddr,
+    /// SHA-256 fingerprint pinned to this replica slot when TLS pinning is enabled.
     pub certificate: Option<[u8; 32]>,
     /// Storage incarnation that every link with the peer binds.
     pub storage_incarnation: StorageIncarnation,

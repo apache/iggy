@@ -176,7 +176,8 @@ pub struct LearnerSet {
 }
 
 impl LearnerSet {
-    pub(crate) const EMPTY: Self = Self {
+    /// An installed configuration without any learners.
+    pub const EMPTY: Self = Self {
         learners: Vec::new(),
     };
 
@@ -243,8 +244,9 @@ impl LearnerSet {
         &self.learners
     }
 
+    /// The learner bound to this node, when present.
     #[must_use]
-    pub(crate) fn learner(&self, node: u8) -> Option<&Learner> {
+    pub fn learner(&self, node: u8) -> Option<&Learner> {
         self.learners.iter().find(|learner| learner.node == node)
     }
 
@@ -343,6 +345,7 @@ impl RecordedConfiguration {
 /// another copy of itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupAuthority {
+    /// Namespace of the group this authority describes.
     pub group: u64,
     /// Partition incarnation of the group, zero for metadata.
     pub partition_incarnation: u64,
@@ -355,6 +358,7 @@ pub struct GroupAuthority {
 /// A transition of one group that metadata authorized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorizedTransition {
+    /// Configuration the group is authorized to enter.
     pub target: GroupConfiguration,
     /// Whether metadata holds the proof that the source committed its cut.
     pub cut_committed: bool,
@@ -632,14 +636,20 @@ pub enum ConfigurationMismatch {
     },
     /// Two configurations of one epoch bind different disks to `node`.
     Incarnation {
+        /// Slot whose storage binding differs.
         node: u8,
+        /// Disk bound by the expected configuration.
         expected: StorageIncarnation,
+        /// Disk named by the recorded configuration.
         recorded: StorageIncarnation,
     },
     /// The configuration binds another disk to this node than the one it runs on.
     ForeignDisk {
+        /// Slot whose storage binding differs.
         node: u8,
+        /// Disk bound by the expected configuration.
         expected: StorageIncarnation,
+        /// Disk on which the node is running.
         found: StorageIncarnation,
     },
 }

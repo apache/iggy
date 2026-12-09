@@ -25,6 +25,7 @@ pub mod get_cluster_members;
 pub mod get_cluster_metadata;
 /// `iggy cluster operation`: one cluster operation and its partition groups.
 pub mod get_cluster_operation;
+/// Commands that change partition placements and metadata voters.
 pub mod place_cluster_partitions;
 
 use crate::commands::cli_command::PRINT_TARGET;

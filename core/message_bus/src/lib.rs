@@ -1267,6 +1267,7 @@ impl IggyMessageBus {
         self.set_placement_directory(peers, 0);
     }
 
+    /// Replace the peer directory and close links for changed peers and released slots.
     pub fn set_placement_directory(&self, peers: Vec<DirectoryPeer>, released_slots: u32) {
         let self_id = self.replica_handshake_ctx().map(|ctx| ctx.self_id);
         let admitted = peers.into_iter().filter(|peer| {

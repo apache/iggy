@@ -78,7 +78,7 @@ pub struct PrimaryRebalanceHeader {
     pub command: Command,
     /// Id of the sending node. Ingress must authenticate it.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero: `validate` refuses a nonzero byte.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero: `validate` refuses a nonzero byte.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster. The
     /// partition kinds name the epoch of the probed partition's group.

@@ -27,6 +27,7 @@ pub mod manage_cluster;
 /// `ManageClusterResolved`, operation 77: a `ManageCluster` request with the static roster
 /// that the metadata primary knew. No client sends it.
 pub mod manage_cluster_resolved;
+/// Replica reports used to advance a cluster operation.
 pub mod report_cluster_transition;
 
 pub use bind_cluster_node::BindClusterNodeRequest;

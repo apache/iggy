@@ -1899,13 +1899,31 @@ struct InstalledConfiguration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryError {
     /// This node is not a voter of the target.
-    NotInGroup { node: u8 },
+    NotInGroup {
+        /// Local node slot.
+        node: u8,
+    },
     /// The target does not follow the installed epoch.
-    Epoch { installed: u64, target: u64 },
+    Epoch {
+        /// Epoch of the installed configuration.
+        installed: u64,
+        /// Epoch the node attempted to enter.
+        target: u64,
+    },
     /// Ops above the commit point remain, which the source's cut forbids.
-    Uncommitted { commit: u64, op: u64 },
+    Uncommitted {
+        /// Highest committed op.
+        commit: u64,
+        /// Head op of the source log.
+        op: u64,
+    },
     /// The target's first view does not follow the current view.
-    View { current: u32, target: u32 },
+    View {
+        /// Current view of the group.
+        current: u32,
+        /// Requested entry view.
+        target: u32,
+    },
 }
 
 /// Why a learner configuration cannot be installed on a replica.

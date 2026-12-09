@@ -130,6 +130,10 @@ pub trait ObjectStore {
         options: &PutOptions,
     ) -> impl Future<Output = Result<(), ObjectStoreError>>;
 
+    /// Store the body and return the committed etag if the provider supplies one.
+    ///
+    /// # Errors
+    /// Returns the same validation, precondition and storage errors as [`Self::put`].
     fn put_with_etag(
         &self,
         key: &str,

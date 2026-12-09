@@ -95,7 +95,10 @@ const _: () = assert!(size_of::<CommitEntry>() == 48);
 impl CommitEntry {
     /// Build an entry with zero reserved bytes. `heartbeat_state` is stored as its raw byte.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the wire entry"
+    )]
     pub const fn new(
         group: u64,
         partition_incarnation: u64,

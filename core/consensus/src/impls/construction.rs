@@ -166,7 +166,11 @@ where
     /// so holders of a shared reference see the entered group. The
     /// destructuring names every field, so a new one fails to compile here
     /// until it is carried over.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        unused_results,
+        reason = "adopting a group exhaustively replaces its fields and discards their previous values"
+    )]
     fn adopt(&self, entered: Self) {
         let Self {
             cluster,
@@ -452,7 +456,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not a voter of `configuration`, or a learner is.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the voter constructor binds a complete group configuration and its runtime dependencies"
+    )]
     pub fn restored_voter(
         cluster: u128,
         self_node: u8,
@@ -717,7 +724,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not a voter of `configuration`, or a learner is.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the voter constructor binds a complete group configuration and its runtime dependencies"
+    )]
     pub fn voter(
         cluster: u128,
         self_node: u8,

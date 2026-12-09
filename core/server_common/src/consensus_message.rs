@@ -1016,7 +1016,7 @@ impl MessageBag {
             .map(|generic| generic.header().configuration_epoch)
     }
 
-    fn member_frame(&self) -> Option<&Message<GenericHeader>> {
+    const fn member_frame(&self) -> Option<&Message<GenericHeader>> {
         let generic = match self {
             Self::Prepare(message) => message.as_generic(),
             Self::PrepareOk(message) => message.as_generic(),

@@ -114,10 +114,15 @@ impl WireDecode for PartitionRouteResponse {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionEpochRouteResponse {
+    /// Creation revision of the partition at the reported metadata op.
     pub incarnation: u64,
+    /// Configuration epoch of the partition group.
     pub configuration_epoch: u64,
+    /// Metadata op applied by the replica that supplied this route.
     pub metadata_op: u64,
+    /// View of the partition group on the reporting replica.
     pub view: u32,
+    /// Number of partitions in the topic at the reported metadata op or later.
     pub partitions_count: u32,
     /// Configured replica id of the primary of `view`, as `GetClusterMetadata`
     /// reports it, never a roster position.
@@ -125,6 +130,7 @@ pub struct PartitionEpochRouteResponse {
 }
 
 impl PartitionEpochRouteResponse {
+    /// Encoded length of the epoch route in bytes.
     pub const ENCODED_SIZE: usize = 3 * size_of::<u64>() + 2 * size_of::<u32>() + size_of::<u8>();
 
     /// The context a request routed by this reply carries, as

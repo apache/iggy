@@ -86,8 +86,9 @@ pub struct ClusterOperationResponse {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireMetadataTransitionStatus {
-    /// Staging, cut committed or confirmed.
+    /// Current phase of the configuration change.
     pub phase: WireGroupMovePhase,
+    /// Configuration epoch the change installs.
     pub target_epoch: u64,
     /// Bit `n` for each voter before the change.
     pub source_voters: u32,
@@ -115,6 +116,7 @@ pub struct WireMetadataTransitionStatus {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WirePlacementStatus {
+    /// Current phase of the placement operation.
     pub phase: WirePlacementPhase,
     /// The metadata op of the record's last change. Every coordinator step
     /// names it.
@@ -127,9 +129,13 @@ pub struct WirePlacementStatus {
     /// Groups that still hold a copy the operation must move, counted from
     /// committed state.
     pub groups_remaining: u64,
+    /// Started moves that have yet to finish.
     pub moves_in_flight: u32,
+    /// Total moves this placement operation started.
     pub moves_started: u64,
+    /// Started moves that completed.
     pub moves_completed: u64,
+    /// Started moves abandoned before completion.
     pub moves_abandoned: u64,
     /// The metadata op of the last step the operation took.
     pub last_progress_op: u64,
@@ -142,6 +148,7 @@ pub struct WirePlacementStatus {
     /// Whether a cancellation still stops work the operation has not
     /// started.
     pub cancellable: bool,
+    /// Stop verdict for the node affected by the operation.
     pub stop: WireNodeStop,
 }
 
@@ -153,7 +160,9 @@ pub struct WirePlacementStatus {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireNodeStop {
+    /// Basis of the verdict, or `None` when no verdict is available.
     pub kind: WireNodeStopKind,
+    /// Slot of the assessed or removed node, or [`NO_NODE`].
     pub node: u8,
     /// A removal is always safe. An assessment is safe only for the
     /// observation the response names.
@@ -192,15 +201,18 @@ pub struct ClusterGroupProgressResponse {
     /// The metadata primary found no copy newer than its stale cutoff, so the report lists no
     /// member in sync until the primary reports again.
     pub stale: bool,
+    /// Progress of the partition group's move.
     pub movement: WireGroupMovement,
 }
 
 /// The move of one group, all zero for a group that is not moving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireGroupMovement {
+    /// Current phase of the configuration change.
     pub phase: WireGroupMovePhase,
     /// The move's operation id, 0 before it starts.
     pub operation_id: u64,
+    /// Configuration epoch the change installs.
     pub target_epoch: u64,
     /// Bit `n` for each target node.
     pub target_nodes: u32,
@@ -218,10 +230,12 @@ pub struct WireGroupMovement {
     pub missing_nodes: u32,
     /// Bit `n` for each source-only node that released its copy.
     pub released_nodes: u32,
+    /// Node and store check preventing the group from moving, when present.
     pub store_blocker: Option<(u8, PartitionStoreBlocker)>,
 }
 
 impl WireGroupMovement {
+    /// Progress reported for a partition without a move.
     pub const NONE: Self = Self {
         phase: WireGroupMovePhase::None,
         operation_id: 0,
@@ -239,6 +253,7 @@ impl WireGroupMovement {
 }
 
 impl WireNodeStop {
+    /// An operation with no stop verdict.
     pub const NONE: Self = Self {
         kind: WireNodeStopKind::None,
         node: NO_NODE,
@@ -511,6 +526,7 @@ impl WireDecode for ClusterOperationResponse {
 }
 
 impl ClusterOperationResponse {
+    /// Encode the negotiated layout, returning `None` if it cannot represent this operation.
     #[must_use]
     pub fn to_bytes_for_protocol(&self, version: u32) -> Option<Bytes> {
         let extended = version & !ROUTES_BY_EPOCH >= pack_protocol_version(0, 12, 4);
@@ -593,12 +609,12 @@ impl ClusterOperationResponse {
         let blocker = WireClusterBlocker::from_code(read_u8(buf, 75)?)?;
         let (observation, _) = WireClusterObservation::decode(buf.get(76..).unwrap_or_default())?;
         let mut position = HEAD_SIZE;
-        let read_flag_at = |position: &mut usize| -> Result<bool, WireError> {
+        let read_flag_at = |cursor: &mut usize| -> Result<bool, WireError> {
             if !extended {
                 return Ok(false);
             }
-            let flag = read_flag(buf, *position)?;
-            *position += 1;
+            let flag = read_flag(buf, *cursor)?;
+            *cursor += 1;
             Ok(flag)
         };
         let placement = if read_flag_at(&mut position)? {

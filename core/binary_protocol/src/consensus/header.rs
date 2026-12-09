@@ -264,7 +264,7 @@ pub struct GenericHeader {
     pub command: Command,
     /// Byte 61. The command determines whether this holds a group member index, node id or zero.
     pub replica: u8,
-    /// Bytes 62..120, the rest of the shared frame prefix. Zero. Some commands refuse a frame with
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero. Some commands refuse a frame with
     /// a nonzero byte here.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
@@ -1223,7 +1223,7 @@ pub struct PrepareHeader {
     pub command: Command,
     /// Group member index of the primary.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero: the identity covers it, and `validate`
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero: the identity covers it, and `validate`
     /// refuses a nonzero byte.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
@@ -1522,7 +1522,7 @@ pub struct PrepareOkHeader {
     pub command: Command,
     /// Group member index of the backup.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -1821,7 +1821,7 @@ pub struct PrepareProgressHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2001,7 +2001,7 @@ pub struct StartViewChangeHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2085,7 +2085,7 @@ pub struct DoViewChangeHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2369,7 +2369,7 @@ pub struct StartViewHeader {
     pub command: Command,
     /// Group member index of the new primary.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2503,7 +2503,7 @@ pub struct RequestStartViewHeader {
     pub command: Command,
     /// Group member index of the requester.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2607,7 +2607,7 @@ pub struct RequestPreparesHeader {
     pub command: Command,
     /// Group member index of the requester.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2703,7 +2703,7 @@ pub struct RepairRangeReplyHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2804,7 +2804,7 @@ pub struct RequestStateTransferHeader {
     pub command: Command,
     /// Group member index of the requester.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -2910,7 +2910,7 @@ pub struct StateTransferTargetHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -3068,7 +3068,7 @@ pub struct RequestStateChunkHeader {
     pub command: Command,
     /// Group member index of the requester.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
@@ -3180,7 +3180,7 @@ pub struct StateChunkHeader {
     pub command: Command,
     /// Group member index of the sender.
     pub replica: u8,
-    /// Rest of the shared frame prefix, bytes 62..120. Zero.
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,

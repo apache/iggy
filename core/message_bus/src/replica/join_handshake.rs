@@ -232,7 +232,21 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
     )
     .await?;
     let request = decode_bind_request(join, &body)?;
-    let decision = if ctx.tls.as_deref().is_some_and(|tls| {
+    let decision = decide_join(ctx, authority, certificate, &request);
+    let answer = encode_decision(&decision)?;
+    write_join_frame(stream, auth, &transcript, JoinFrameSender::Seed, &answer)
+        .await
+        .map_err(JoinServeError::Write)?;
+    Ok((request, decision))
+}
+
+fn decide_join(
+    ctx: &ReplicaHandshakeCtx,
+    authority: Option<&dyn JoinAuthority>,
+    certificate: Option<[u8; 32]>,
+    request: &JoinRequest,
+) -> JoinDecision {
+    if ctx.tls.as_deref().is_some_and(|tls| {
         !tls.voter_certificates.is_empty()
             && certificate.is_none_or(|presented| {
                 tls.voter_certificates
@@ -245,14 +259,9 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
     } else {
         authority.map_or(
             JoinDecision::Refused(JoinRefusal::Unavailable),
-            |authority| authority.decide(&request, certificate),
+            |authority| authority.decide(request, certificate),
         )
-    };
-    let answer = encode_decision(&decision)?;
-    write_join_frame(stream, auth, &transcript, JoinFrameSender::Seed, &answer)
-        .await
-        .map_err(JoinServeError::Write)?;
-    Ok((request, decision))
+    }
 }
 
 /// Send `status` as a reject challenge and close.

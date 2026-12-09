@@ -271,7 +271,7 @@ impl GcsStore {
             encode(key)
         );
         if let Some(generation) = put_generation(&options.mode)? {
-            let _ = write!(url, "&ifGenerationMatch={generation}");
+            let _: Option<()> = write!(url, "&ifGenerationMatch={generation}").ok();
         }
         let metadata = UploadMetadata {
             name: key,
@@ -554,7 +554,7 @@ impl GcsStore {
     ) -> Result<ObjectResource, ObjectStoreError> {
         let mut url = format!("{}/compose", self.object_url(destination));
         if let Some(generation) = put_generation(mode)? {
-            let _ = write!(url, "?ifGenerationMatch={generation}");
+            let _: Option<()> = write!(url, "?ifGenerationMatch={generation}").ok();
         }
         let body = compose_request(sources, metadata, crc32c);
         let headers = [("content-type", "application/json".to_owned())];
@@ -643,7 +643,9 @@ impl ObjectStore for GcsStore {
         // connection serve the next request.
         let bytes = response.bytes().await.ok();
         Ok(bytes
-            .and_then(|body| serde_json::from_slice::<json::ObjectResource>(&body).ok())
+            .and_then(|response_body| {
+                serde_json::from_slice::<json::ObjectResource>(&response_body).ok()
+            })
             .map(|object| object.generation.to_string()))
     }
 

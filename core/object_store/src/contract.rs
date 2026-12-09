@@ -1138,6 +1138,7 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
     race_puts(store, &key, if_absent()).await;
 }
 
+/// Concurrent writers matching the same etag must produce exactly one replacement.
 pub async fn given_racing_puts_when_matching_one_etag_should_replace_it_once(
     store: &impl ObjectStore,
     root: &str,

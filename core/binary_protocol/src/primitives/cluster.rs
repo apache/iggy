@@ -35,11 +35,17 @@ pub const NO_ANSWER_AGE: u64 = u64::MAX;
 /// The node of a placement blocker or stop verdict that names none.
 pub const NO_NODE: u8 = u8::MAX;
 
+/// Reason a partition store check could not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionStoreBlocker {
+    /// The node has yet to verify the store root.
     UnverifiedRoot,
-    UnreadableSegment { start_offset: u64 },
+    /// A segment required for the move could not be read.
+    UnreadableSegment {
+        /// Starting offset of the unreadable segment.
+        start_offset: u64,
+    },
 }
 
 impl PartitionStoreBlocker {
@@ -118,10 +124,15 @@ wire_code_enum! {
     WireClusterOperationKind {
         /// Code 1: admission of a new node, started by a `ManageCluster` `AdmitNode` action.
         Admission = 1,
+        /// Move one partition to a new voter set.
         PartitionMove = 8,
+        /// Move copies off a node.
         Evacuation = 9,
+        /// Redistribute copies among the selected nodes.
         Redistribution = 10,
+        /// Move a node's copies to a spare.
         Replacement = 11,
+        /// Prepare a node to stop for maintenance.
         Maintenance = 12,
         /// A change of the metadata group's own voters.
         MetadataMembership = 16,
@@ -141,6 +152,7 @@ wire_code_enum! {
         Expired = 4,
         /// A move or a placement operation still changes the cluster.
         InProgress = 8,
+        /// The operation completed.
         Completed = 9,
         /// The partition was deleted before its move completed.
         Abandoned = 10,
@@ -182,6 +194,7 @@ wire_code_enum! {
         UniqueRepairSource = 18,
         /// The named node still claims the store root or keeps objects in it.
         StoreDuty = 19,
+        /// The configuration epoch cannot be incremented.
         ConfigurationEpochExhausted = 20,
     }
 }
@@ -193,12 +206,19 @@ wire_code_enum! {
         AdmitNode = 1,
         /// Code 2: cancel a pending admission, named by its operation id.
         CancelAdmission = 2,
+        /// Change one partition's voters.
         MovePartition = 3,
+        /// Move partition copies away from a node.
         EvacuateNode = 8,
+        /// Redistribute partition copies among the named nodes.
         RedistributeNodes = 9,
+        /// Replace a node with a spare.
         ReplaceNode = 10,
+        /// Open a maintenance window for a node.
         MaintainNode = 11,
+        /// Promote learners to metadata voters.
         PromoteMetadataVoters = 16,
+        /// Remove a voter from the metadata group.
         RemoveMetadataVoter = 17,
     }
 }
@@ -206,16 +226,27 @@ wire_code_enum! {
 wire_code_enum! {
     /// The step of a cluster operation that a `ReportClusterTransition` records.
     WireClusterTransitionKind {
+        /// Bind the disk of a static roster node.
         BindStaticDisk = 1,
+        /// The last source op committed.
         CutCommitted = 2,
+        /// The first target op committed.
         Confirmed = 3,
+        /// A former source node released its copy.
         Released = 4,
+        /// The source served history to incoming nodes.
         Staged = 5,
+        /// Report the result of a partition store check.
         PartitionStoreChecked = 6,
+        /// Apply one step of the placement plan.
         AdvancePlacement = 8,
+        /// A promoted node stored the metadata authorization.
         MetadataStaged = 16,
+        /// The last op of the source metadata configuration committed.
         MetadataCut = 17,
+        /// The first op of the target metadata configuration committed.
         MetadataConfirmed = 18,
+        /// A node's store responsibilities changed.
         StoreDuty = 24,
     }
 }
@@ -225,8 +256,11 @@ wire_code_enum! {
     WirePlacementPhase {
         /// Waiting for the metadata voters to reach a target set.
         AwaitingMetadataMembership = 1,
+        /// The coordinator is moving partition copies.
         Moving = 2,
+        /// The operation completed.
         Completed = 3,
+        /// The placement operation was cancelled.
         Cancelled = 4,
         /// A maintenance window, open until cancelled.
         Maintaining = 5,
@@ -240,10 +274,15 @@ wire_code_enum! {
         None = 0,
         /// Waiting for the operation to start its move.
         Planned = 1,
+        /// The incoming nodes are being prepared.
         Staging = 2,
+        /// The last source op committed.
         CutCommitted = 3,
+        /// The first target op committed.
         Confirmed = 4,
+        /// The operation completed.
         Completed = 5,
+        /// The group move ended before completion.
         Abandoned = 6,
     }
 }
@@ -262,10 +301,15 @@ wire_code_enum! {
 
 /// Bits of the choices an operator has on a cluster operation.
 pub mod choices {
+    /// Cancel the pending operation.
     pub const CANCEL: u8 = 1;
+    /// Wait for the operation to make progress.
     pub const WAIT: u8 = 1 << 1;
+    /// Add a node to provide another eligible destination.
     pub const ADD_NODE: u8 = 1 << 2;
+    /// Restore the unavailable node.
     pub const RESTORE_NODE: u8 = 1 << 3;
+    /// Mask of all defined operator choices.
     pub const ALL: u8 = CANCEL | WAIT | ADD_NODE | RESTORE_NODE;
 }
 

@@ -1417,7 +1417,10 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "malformed cases share one forward-completion validation fixture"
+)]
 fn given_forward_completion_when_malformed_should_fail_validation() {
     let mut header = forward_completion(Operation::CompleteLifecycle);
     header.command = Command::ForwardLogout;
