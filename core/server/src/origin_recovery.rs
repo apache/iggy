@@ -26,12 +26,19 @@
 //!
 //! 1. Reads the retired cluster's live geo topic objects, its manifests and
 //!    the indexes of its self-describing fresh objects, and plans each
-//!    partition, see [`partitions::plan_partition`]. Nothing is written
-//!    before every partition is planned, and a topic object under the root
-//!    that does not decode stops the recovery.
-//! 2. Stores each plan, the report of what it took and dropped, and the
+//!    partition, see [`partitions::plan_partition`]. For a `geo_link`
+//!    partition it walks the store's segments and asks every linked peer
+//!    where its shadow ends. Nothing is written before every partition is
+//!    planned and every linked peer answered, and a topic object under the
+//!    root that does not decode stops the recovery.
+//! 2. Pulls the tail of each `geo_link` partition and stores it in pages
+//!    with its plan, one partition after the other, so it holds one page of
+//!    one tail at a time. A plan that an earlier attempt stored for the same
+//!    segments and cutover is taken as it is. Then it stores each other
+//!    plan, the report of what it took and dropped, and the
 //!    [`RecoveryRecord`] that retires the cluster with a cutover per
-//!    partition.
+//!    partition. No node reads a plan before that record names this
+//!    cluster.
 //! 3. Restores the streams and geo topics into metadata, at their ids and
 //!    revision, through the `ShadowTopic` operation. A topic of more
 //!    partitions than one create takes gets the rest in batches.
@@ -76,15 +83,15 @@ use metadata::stm::shadow::{
 use metadata::stm::stream::StreamsInner;
 use partitions::{
     DropReason, FreshScan, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError, SkipReason,
-    StopReason, StoreWalk, list_topic_keys, plan_partition, scan_fresh_objects,
-    walk_stored_segments,
+    StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys, plan_partition,
+    scan_fresh_objects, walk_stored_segments,
 };
 use serde::Serialize;
 use shard::peer_links::PeerLinks;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
-use link_tail::{PeerAnswer, TailChoice, TailTarget};
+use link_tail::{PeerAnswer, PullError, TailChoice, TailTarget};
 
 mod link_tail;
 
@@ -219,6 +226,16 @@ pub struct PeerReport {
     pub reason: Option<String>,
 }
 
+/// What the probe of a `geo_link` partition found: the store's segments,
+/// what each linked peer holds past them, and where the tail comes from.
+struct ProbedPartition {
+    prefix: ObjectPrefix,
+    walk: StoreWalk,
+    target: TailTarget,
+    peers: Vec<(String, PeerAnswer)>,
+    choice: TailChoice,
+}
+
 /// The plan of one partition of a `geo_link` topic and how it came about.
 struct LinkedRecovery {
     plan: LinkRecoveryPlan,
@@ -302,13 +319,13 @@ impl OriginRecovery {
         let scan = scan_fresh_objects(store, layout, retired).await?;
         let links = shard.peer_links();
         let mut recoveries = Vec::new();
-        let mut linked = Vec::new();
+        let mut probed = Vec::new();
         for topic in &topics {
             for partition_id in 0..u64::from(topic.partition_count) {
                 let prefix = topic.key.partition_prefix(partition_id);
                 if topic.geo_mode == TopicGeoMode::GeoLink {
-                    linked.push(
-                        self.plan_linked(store, layout, &links, topic, prefix)
+                    probed.push(
+                        self.probe_linked(store, layout, &links, topic, prefix)
                             .await?,
                     );
                     continue;
@@ -320,12 +337,11 @@ impl OriginRecovery {
                 recoveries.push(recovery);
             }
         }
-        for recovery in &recoveries {
-            if recovery.plan.holds_anything() {
-                recovery.plan.store(store, layout).await?;
-            }
+        let mut linked = Vec::with_capacity(probed.len());
+        for partition in probed {
+            linked.push(self.take_linked(store, layout, &links, partition).await?);
         }
-        for recovery in &linked {
+        for recovery in &recoveries {
             if recovery.plan.holds_anything() {
                 recovery.plan.store(store, layout).await?;
             }
@@ -464,16 +480,19 @@ impl OriginRecovery {
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic`, and read the tail past them from the linked peer that holds
-    /// the most.
-    async fn plan_linked<S: ObjectStore>(
+    /// `topic`, and ask every linked peer what its shadow holds past them.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
+    /// more than the recovery can take, see [`link_tail::choose`].
+    async fn probe_linked<S: ObjectStore>(
         &self,
         store: &S,
         layout: &KeyLayout,
         links: &PeerLinks,
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
-    ) -> Result<LinkedRecovery, OriginRecoveryError> {
+    ) -> Result<ProbedPartition, OriginRecoveryError> {
         let walk = walk_stored_segments(store, layout, prefix).await?;
         let store_end = walk.end();
         let partition_id = u32::try_from(prefix.partition_id)
@@ -492,36 +511,100 @@ impl OriginRecovery {
             peers.push((origin.to_owned(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
-        let (tail, tail_from, link_loss_accepted) =
-            match link_tail::choose(&answers, store_end, self.accept_link_loss) {
-                TailChoice::Pull {
-                    peer,
-                    end,
-                    loss_accepted,
-                } => {
-                    let (origin, answer) = &peers[peer];
-                    let PeerAnswer::Holds { incarnation, .. } = answer else {
-                        unreachable!("a tail comes only from a peer that holds one");
-                    };
-                    let tail = link_tail::pull(links, origin, &target, end, *incarnation)
-                        .await
-                        .map_err(|reason| OriginRecoveryError::LinkPlan { prefix, reason })?;
-                    (tail, Some(origin.clone()), loss_accepted)
-                }
-                TailChoice::Nothing => (Vec::new(), None, false),
-                TailChoice::AcceptLoss => (Vec::new(), None, true),
-                TailChoice::Wait => {
-                    return Err(OriginRecoveryError::LinkTailUnavailable {
-                        prefix,
-                        peers: describe_peers(&peers),
-                    });
-                }
-            };
-        let plan = LinkRecoveryPlan {
-            retired_cluster_uid: self.retired_cluster_uid,
+        let choice = link_tail::choose(&answers, store_end, self.accept_link_loss);
+        if choice == TailChoice::Wait {
+            return Err(OriginRecoveryError::LinkTailUnavailable {
+                prefix,
+                peers: describe_peers(&peers),
+            });
+        }
+        Ok(ProbedPartition {
             prefix,
-            segments: walk.segments.clone(),
-            tail,
+            walk,
+            target,
+            peers,
+            choice,
+        })
+    }
+
+    /// Take the tail that `probed` chose, stored in pages, and store the
+    /// plan of its partition. A plan that an earlier attempt stored of the
+    /// same segments up to the same cutover holds that tail already.
+    async fn take_linked<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        links: &PeerLinks,
+        probed: ProbedPartition,
+    ) -> Result<LinkedRecovery, OriginRecoveryError> {
+        let ProbedPartition {
+            prefix,
+            walk,
+            target,
+            peers,
+            choice,
+        } = probed;
+        let retired = self.retired_cluster_uid;
+        let (source, link_loss_accepted) = match choice {
+            TailChoice::Pull {
+                peer,
+                end,
+                loss_accepted,
+            } => (Some((peer, end)), loss_accepted),
+            TailChoice::Nothing => (None, false),
+            TailChoice::AcceptLoss => (None, true),
+            TailChoice::Wait => unreachable!("a probe that waits plans nothing"),
+        };
+        let cutover = source.map_or(target.store_end, |(_, end)| end);
+        // A plan that does not decode, as one of an older format, is
+        // replaced.
+        let stored = match StoredRecoveryPlan::read(store, layout, retired, &prefix).await {
+            Ok(Some(StoredRecoveryPlan::Linked(plan))) => Some(plan),
+            Ok(Some(StoredRecoveryPlan::Placed(_)) | None)
+            | Err(ObjectStoreError::Malformed(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let tail_from = source.map(|(peer, _)| peers[peer].0.clone());
+        let plan = match stored {
+            Some(plan) if plan.segments == walk.segments && plan.cutover() == cutover => plan,
+            stale => {
+                let tail = match source {
+                    Some((peer, end)) => {
+                        let (origin, answer) = &peers[peer];
+                        let PeerAnswer::Holds { incarnation, .. } = answer else {
+                            unreachable!("a tail comes only from a peer that holds one");
+                        };
+                        let pages = TailPageWriter::new(retired, prefix, target.store_end);
+                        link_tail::pull(
+                            links,
+                            (origin, &target),
+                            (end, *incarnation),
+                            (store, layout),
+                            pages,
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            PullError::Peer(reason) => {
+                                OriginRecoveryError::LinkPlan { prefix, reason }
+                            }
+                            PullError::Store(error) => OriginRecoveryError::Store(error),
+                        })?
+                    }
+                    None => Vec::new(),
+                };
+                let plan = LinkRecoveryPlan {
+                    retired_cluster_uid: retired,
+                    prefix,
+                    segments: walk.segments.clone(),
+                    tail,
+                };
+                if plan.holds_anything() {
+                    plan.store(store, layout).await?;
+                } else if stale.is_some() {
+                    delete_plan(store, layout, retired, &prefix).await?;
+                }
+                plan
+            }
         };
         Ok(LinkedRecovery {
             plan,
@@ -530,6 +613,22 @@ impl OriginRecovery {
             tail_from,
             link_loss_accepted,
         })
+    }
+}
+
+/// Delete the plan that an earlier attempt stored for `prefix`, which this
+/// attempt takes nothing of.
+async fn delete_plan<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    retired_cluster_uid: u128,
+    prefix: &ObjectPrefix,
+) -> Result<(), OriginRecoveryError> {
+    let key = layout.recovery_plan_key(retired_cluster_uid, prefix);
+    let outcome = store.delete(std::slice::from_ref(&key)).await?;
+    match outcome.failed.into_iter().next() {
+        None => Ok(()),
+        Some(failure) => Err(failure.error.into()),
     }
 }
 

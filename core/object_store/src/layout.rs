@@ -591,6 +591,27 @@ impl KeyLayout {
         )
     }
 
+    /// The key of the tail page `page` of the plan under
+    /// [`Self::recovery_plan_key`]. Its ids and the page index, a `u32` at
+    /// most, are in hex, so that the key is no longer than a long-term
+    /// segment's.
+    #[must_use]
+    pub fn recovery_tail_key(
+        &self,
+        retired_cluster_uid: u128,
+        prefix: &ObjectPrefix,
+        page: usize,
+    ) -> String {
+        format!(
+            "{}{:x}-{:x}-{:x}-{:x}.tail-{page:08x}",
+            self.recovery_prefix(retired_cluster_uid),
+            prefix.stream_id,
+            prefix.topic_id,
+            prefix.partition_id,
+            prefix.created_revision
+        )
+    }
+
     /// The key of the summary that the recovery of `retired_cluster_uid`
     /// wrote for operators.
     #[must_use]
@@ -1348,7 +1369,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 5] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1365,6 +1386,7 @@ mod tests {
             layout.manifest_key(&WIDEST),
             topic,
             layout.recovery_plan_key(u128::MAX, &WIDEST),
+            layout.recovery_tail_key(u128::MAX, &WIDEST, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
         ]
     }

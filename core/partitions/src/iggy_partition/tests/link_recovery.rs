@@ -24,8 +24,12 @@ use super::linked_gap_tiered::{LOCAL, REMOTE, bounds_and_flags, locations, tiere
 use super::remote_poll::{attach, layout};
 use super::segment_chain::PREFIX;
 use super::*;
-use crate::link_recovery::{LinkRecoveryPlan, walk_stored_segments};
+use crate::link_recovery::{
+    LinkRecoveryPlan, TailPage, TailPageWriter, cut_into_segments, page_batches,
+    walk_stored_segments,
+};
 use crate::segment_chain::object_prefix;
+use bytes::Bytes;
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     DeleteOutcome, KeyLayout, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
@@ -35,7 +39,7 @@ use std::cell::Cell;
 use std::ops::Range;
 
 #[compio::test]
-async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_plan_should_read_the_whole_log_and_go_on_after_it()
+async fn given_stored_segments_and_a_tail_in_pages_when_an_empty_partition_installs_the_plan_should_read_the_whole_log_and_go_on_after_it()
  {
     let store = Rc::new(MemoryStore::new());
     let origin_root = tempfile::tempdir().unwrap();
@@ -56,10 +60,15 @@ async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_p
         object_prefix(partition.namespace(), partition.created_revision()),
         PREFIX
     );
-    let mut tail = origin_batch(202, 3);
-    tail.extend_from_slice(&origin_batch(205, 2));
+    let batches = [
+        origin_batch(202, 3),
+        origin_batch(205, 2),
+        origin_batch(207, 1),
+    ];
+    let tail = Box::pin(tail_in_pages(&store, 202, &batches, batches[0].len())).await;
+    assert_eq!(tail.len(), 3, "one page per batch");
     let plan = LinkRecoveryPlan {
-        retired_cluster_uid: 0x0a0a,
+        retired_cluster_uid: RETIRED,
         prefix: PREFIX,
         segments: walk.segments,
         tail,
@@ -68,8 +77,9 @@ async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_p
         LinkRecoveryPlan::decode(&plan.encode().unwrap()),
         Ok(plan.clone())
     );
+    assert_eq!(plan.cutover(), 208);
 
-    Box::pin(partition.install_link_recovery_plan(&config, &plan))
+    Box::pin(partition.install_link_recovery_plan(&config, &plan, page_reader(&store, &plan)))
         .await
         .unwrap();
     Box::pin(settle_partition_io(&mut partition, &config)).await;
@@ -77,18 +87,68 @@ async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_p
     assert!(partition.fatal().is_none());
     assert_eq!(
         bounds_and_flags(&partition),
-        [(100, 104, true), (200, 201, true), (202, 206, false)]
+        [
+            (100, 104, true),
+            (200, 201, true),
+            (202, 204, false),
+            (205, 206, false),
+            (207, 207, false)
+        ]
     );
-    assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
+    assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL, LOCAL, LOCAL]);
     assert_eq!(partition.tiered_floor(), Some(201));
-    assert_eq!(partition.offset.load(Ordering::Acquire), 206);
+    assert_eq!(partition.offset.load(Ordering::Acquire), 207);
     assert_eq!(
         poll_from(&mut partition, PollingStrategy::offset(0)).await,
-        (Some(206), 12)
+        (Some(207), 13)
     );
     assert_eq!(
         poll_from(&mut partition, PollingStrategy::offset(204)).await,
-        (Some(206), 3)
+        (Some(207), 4)
+    );
+}
+
+#[compio::test]
+async fn given_a_tail_page_that_changed_in_the_store_when_installing_should_refuse_the_plan() {
+    let store = Rc::new(MemoryStore::new());
+    let tail = Box::pin(tail_in_pages(&store, 0, &[origin_batch(0, 2)], usize::MAX)).await;
+    let plan = LinkRecoveryPlan {
+        retired_cluster_uid: RETIRED,
+        prefix: PREFIX,
+        segments: Vec::new(),
+        tail,
+    };
+    let key = layout().recovery_tail_key(RETIRED, &PREFIX, 0);
+    let mut changed = store
+        .get_range(&key, 0..plan.tail[0].len)
+        .await
+        .unwrap()
+        .bytes
+        .to_vec();
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    store
+        .put(
+            &key,
+            PutBody::from_bytes(Bytes::from(changed)),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    partition.set_linked(false);
+
+    let refused =
+        Box::pin(partition.install_link_recovery_plan(&config, &plan, page_reader(&store, &plan)))
+            .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(crate::origin_recovery::RecoveryInstallError::LinkPlan(_))
+        ),
+        "{refused:?}"
     );
 }
 
@@ -122,16 +182,21 @@ async fn given_a_plan_of_another_partition_when_installed_should_refuse_it() {
     let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
     partition.set_linked(false);
     let plan = LinkRecoveryPlan {
-        retired_cluster_uid: 0x0a0a,
+        retired_cluster_uid: RETIRED,
         prefix: iggy_object_store::ObjectPrefix {
             partition_id: PREFIX.partition_id + 1,
             ..PREFIX
         },
         segments: Vec::new(),
-        tail: origin_batch(0, 1),
+        tail: Vec::new(),
     };
 
-    let refused = Box::pin(partition.install_link_recovery_plan(&config, &plan)).await;
+    let refused = Box::pin(
+        partition.install_link_recovery_plan(&config, &plan, |_| async {
+            Err::<Bytes, String>("no page is read".to_owned())
+        }),
+    )
+    .await;
 
     assert!(matches!(
         refused,
@@ -139,35 +204,34 @@ async fn given_a_plan_of_another_partition_when_installed_should_refuse_it() {
     ));
 }
 
-fn tail_plan(tail: Vec<u8>) -> LinkRecoveryPlan {
-    LinkRecoveryPlan {
-        retired_cluster_uid: 0x0a0a,
-        prefix: PREFIX,
-        segments: Vec::new(),
-        tail,
-    }
-}
-
 #[test]
-fn given_a_tail_of_batches_when_cut_into_segments_should_cut_only_between_batches() {
+fn given_a_page_of_batches_when_cut_into_segments_should_cut_only_between_batches() {
     let batches = [origin_batch(0, 2), origin_batch(2, 1), origin_batch(3, 4)];
-    let tail = batches.concat();
-    let plan = tail_plan(tail.clone());
+    let bytes = batches.concat();
+    let page = TailPage {
+        first_offset: 0,
+        end_offset: 7,
+        len: bytes.len() as u64,
+        crc32c: crc32c::crc32c(&bytes),
+    };
+    let read = page_batches(&bytes, &page, PREFIX.partition_id).unwrap();
     let two = batches[0].len() + batches[1].len();
 
-    let cut = plan.tail_segments(two as u64).unwrap();
-
-    assert_eq!(cut, [(0, &tail[..two]), (3, &tail[two..])]);
-    assert_eq!(plan.tail_segments(1).unwrap().len(), 3);
     assert_eq!(
-        plan.tail_segments(u64::MAX).unwrap(),
-        [(0, tail.as_slice())]
+        cut_into_segments(&read, two as u64),
+        [(0, (0, two)), (3, (two, bytes.len()))]
     );
-    assert_eq!(plan.cutover(), 7);
+    assert_eq!(cut_into_segments(&read, 1).len(), 3);
+    assert_eq!(cut_into_segments(&read, u64::MAX), [(0, (0, bytes.len()))]);
+    let short = TailPage {
+        end_offset: 8,
+        ..page
+    };
+    assert!(page_batches(&bytes, &short, PREFIX.partition_id).is_err());
 }
 
-#[test]
-fn given_a_tail_that_does_not_continue_the_log_when_encoding_should_refuse_the_plan() {
+#[compio::test]
+async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should_refuse_it() {
     let mut linked = origin_batch(0, 1);
     iggy_binary_protocol::linked::mark_linked(
         &mut linked,
@@ -176,30 +240,79 @@ fn given_a_tail_that_does_not_continue_the_log_when_encoding_should_refuse_the_p
     let mut changed = origin_batch(0, 1);
     let last = changed.len() - 1;
     changed[last] ^= 1;
-    for (case, tail) in [
-        ("above the store's end", origin_batch(1, 1)),
+    let store = MemoryStore::new();
+    for (case, batches) in [
+        ("above the store's end", vec![origin_batch(1, 1)]),
         (
             "a gap between batches",
-            [origin_batch(0, 1), origin_batch(2, 1)].concat(),
+            vec![origin_batch(0, 1), origin_batch(2, 1)],
         ),
-        ("a linked batch", linked),
-        ("a changed byte", changed),
-        ("a cut batch", origin_batch(0, 2)[..300].to_vec()),
+        ("a linked batch", vec![linked]),
+        ("a changed byte", vec![changed]),
+        ("a cut batch", vec![origin_batch(0, 2)[..300].to_vec()]),
     ] {
+        let mut pages = TailPageWriter::new(RETIRED, PREFIX, 0);
+        let (last, before) = batches.split_last().unwrap();
+        for batch in before {
+            pages.push(&store, &layout(), batch).await.unwrap();
+        }
         assert!(
             matches!(
-                tail_plan(tail).encode(),
-                Err(crate::link_recovery::LinkRecoveryPlanError::Tail { .. })
+                pages.push(&store, &layout(), last).await,
+                Err(ObjectStoreError::InvalidRequest(_))
             ),
             "{case}"
         );
     }
-    let mut of_another = tail_plan(origin_batch(0, 1));
-    of_another.prefix.partition_id += 1;
-    assert!(matches!(
-        of_another.encode(),
-        Err(crate::link_recovery::LinkRecoveryPlanError::Tail { .. })
-    ));
+    let mut of_another = TailPageWriter::new(
+        RETIRED,
+        iggy_object_store::ObjectPrefix {
+            partition_id: PREFIX.partition_id + 1,
+            ..PREFIX
+        },
+        0,
+    );
+    assert!(
+        of_another
+            .push(&store, &layout(), &origin_batch(0, 1))
+            .await
+            .is_err()
+    );
+}
+
+const RETIRED: u128 = 0x0a0a;
+
+/// The pages of a tail of `batches` from `store_end` on, of at most
+/// `page_bytes` each, stored in `store`.
+async fn tail_in_pages(
+    store: &Rc<MemoryStore>,
+    store_end: u64,
+    batches: &[Vec<u8>],
+    page_bytes: usize,
+) -> Vec<TailPage> {
+    let mut pages = TailPageWriter::new(RETIRED, PREFIX, store_end).with_page_bytes(page_bytes);
+    for batch in batches {
+        pages.push(&**store, &layout(), batch).await.unwrap();
+    }
+    pages.finish(&**store, &layout()).await.unwrap()
+}
+
+fn page_reader(
+    store: &Rc<MemoryStore>,
+    plan: &LinkRecoveryPlan,
+) -> impl FnMut(usize) -> futures::future::LocalBoxFuture<'static, Result<Bytes, String>> + use<> {
+    let store = Rc::clone(store);
+    let pages = plan.tail.clone();
+    let (retired, prefix) = (plan.retired_cluster_uid, plan.prefix);
+    move |index| {
+        let store = Rc::clone(&store);
+        let page = pages[index];
+        Box::pin(async move {
+            page.read(&*store, &layout(), (retired, &prefix, index))
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 fn segment_log_key(layout: &KeyLayout, start: u64) -> String {

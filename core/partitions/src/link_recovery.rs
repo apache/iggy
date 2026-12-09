@@ -24,13 +24,16 @@
 //! and stops at the first that does not: the store's end. The shadow topics
 //! of the linked peers hold what the retired cluster committed past it, the
 //! tail, with the origin's offsets and timestamps. The recovery reads the
-//! tail from the peer that holds the most and keeps it in the plan.
+//! tail from the peer that holds the most and stores it next to the plan in
+//! pages, so neither the recovery nor an install holds more than one page of
+//! it, whatever its size.
 //!
 //! Every replica installs the same plan at op 0: the walked segments as
 //! remote segments of the chain, the tiered floor at the store's end, and
 //! the tail as local segments, so the group starts from one state.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -50,7 +53,7 @@ use crate::IggyPartition;
 use crate::chain_rebuild::{StoredLog, head_log};
 use crate::object_delete::{ListedSegment, list_incarnation};
 use crate::origin_recovery::{RecoveryInstallError, RecoveryPlan};
-use crate::producer_state::{ProducerEntry, ProducerTable, StampedBatch};
+use crate::producer_state::{ProducerTable, StampedBatch};
 use crate::segment_chain::{
     Chain, ChainRecord, HashSource, RECORD_SIZE, SegmentRecord, object_prefix,
 };
@@ -58,14 +61,16 @@ use crate::state_machine::StateMachineSnapshot;
 use crate::tiered_floor::TIERED_FLOOR_MACHINE;
 use crate::types::PartitionsConfig;
 
-/// The most tail bytes one plan holds. The recovery reads no more of a
-/// peer, and the rest of the tail stays lost.
-pub const LINK_RECOVERY_TAIL_BYTES_MAX: u64 = 512 * 1024 * 1024;
+/// The most bytes of one tail page, but for a page of one larger batch.
+pub const LINK_RECOVERY_TAIL_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most tail pages one plan lists: 16 TiB of tail.
+pub const LINK_RECOVERY_TAIL_PAGES_MAX: usize = 1024 * 1024;
 
 /// The most segments one plan lists.
 pub const LINK_RECOVERY_SEGMENTS_MAX: usize = 1024 * 1024;
 
-const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP1");
+const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP2");
 const LINK_PLAN_HEADER_LEN: usize = 8 + 16 + 4 * 8 + 4;
 const LINK_PLAN_CHECKSUM_LEN: usize = 4;
 
@@ -88,9 +93,10 @@ pub struct LinkRecoveryPlan {
     pub prefix: ObjectPrefix,
     /// The segments the store holds, in offset order.
     pub segments: Vec<SegmentRecord>,
-    /// The batches from the store's end on, back to back, as the retired
-    /// cluster committed them.
-    pub tail: Vec<u8>,
+    /// The pages of the batches from the store's end on, back to back, as
+    /// the retired cluster committed them. Each page is an object of its own
+    /// next to the plan, see [`KeyLayout::recovery_tail_key`].
+    pub tail: Vec<TailPage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -103,8 +109,8 @@ pub enum LinkRecoveryPlanError {
     ChecksumMismatch { stored: u32, computed: u32 },
     #[error("the plan lists {0} segments, more than a plan takes")]
     TooManySegments(usize),
-    #[error("the plan's tail is {0} bytes, more than a plan takes")]
-    TailTooLarge(u64),
+    #[error("the plan lists {0} tail pages, more than a plan takes")]
+    TooManyPages(usize),
     #[error("the plan's segment at offset {0} is not one the walk takes")]
     Segment(u64),
     #[error("the plan's tail batch at offset {offset} does not continue the log: {reason}")]
@@ -364,11 +370,62 @@ fn walked_segment(
     })
 }
 
-/// One batch of a tail: where its bytes are and the offsets it holds.
+/// One page of a tail: the whole batches it holds, back to back, from
+/// `first_offset` up to `end_offset`, exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TailBatch {
-    header: BatchHeader,
-    bytes: (usize, usize),
+pub struct TailPage {
+    pub first_offset: u64,
+    pub end_offset: u64,
+    /// The bytes of the page object.
+    pub len: u64,
+    pub crc32c: u32,
+}
+
+impl TailPage {
+    /// `first_offset u64 | end_offset u64 | len u64 | crc32c u32`.
+    const RECORD_LEN: usize = 8 * 3 + 4;
+
+    /// The bytes of this page, the page `index` of the plan of `prefix`
+    /// that the recovery of `retired_cluster_uid` stored, checked against
+    /// what the plan names of it.
+    ///
+    /// # Errors
+    /// The store's error, and a page of another size or checksum as
+    /// [`ObjectStoreError::Malformed`].
+    pub async fn read<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        (retired_cluster_uid, prefix, index): (u128, &ObjectPrefix, usize),
+    ) -> Result<Bytes, ObjectStoreError> {
+        let key = layout.recovery_tail_key(retired_cluster_uid, prefix, index);
+        let read = store.get_range(&key, 0..self.len).await?;
+        let crc32c = crc32c::crc32c(&read.bytes);
+        if read.size != self.len || read.bytes.len() as u64 != self.len || crc32c != self.crc32c {
+            return Err(ObjectStoreError::Malformed(format!(
+                "the tail page under {key} is {} bytes that hash to {crc32c:#010x}, and its \
+                 plan names {} bytes that hash to {:#010x}",
+                read.size, self.len, self.crc32c
+            )));
+        }
+        Ok(read.bytes)
+    }
+
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        for value in [self.first_offset, self.end_offset, self.len] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.crc32c.to_le_bytes());
+    }
+
+    fn decode(fields: &mut Fields<'_>) -> Option<Self> {
+        Some(Self {
+            first_offset: fields.u64()?,
+            end_offset: fields.u64()?,
+            len: fields.u64()?,
+            crc32c: fields.u32()?,
+        })
+    }
 }
 
 impl LinkRecoveryPlan {
@@ -382,14 +439,12 @@ impl LinkRecoveryPlan {
     }
 
     /// One past the last offset the plan takes: where the rebuilt
-    /// partition's next batch starts. The store's end for a tail that does
-    /// not decode, which [`Self::decode`] refuses.
+    /// partition's next batch starts.
     #[must_use]
     pub fn cutover(&self) -> u64 {
-        self.tail_batches()
-            .ok()
-            .and_then(|batches| batches.last().map(|batch| batch_end(&batch.header)))
-            .unwrap_or_else(|| self.store_end())
+        self.tail
+            .last()
+            .map_or_else(|| self.store_end(), |page| page.end_offset)
     }
 
     /// Whether the plan gives the partition anything: a segment or a batch.
@@ -398,10 +453,10 @@ impl LinkRecoveryPlan {
         !self.segments.is_empty() || !self.tail.is_empty()
     }
 
-    /// `magic u64 "IGGYLRP1" | retired_cluster_uid u128 | stream_id u64 |
+    /// `magic u64 "IGGYLRP2" | retired_cluster_uid u128 | stream_id u64 |
     /// topic_id u64 | partition_id u64 | created_revision u64 | segment count
-    /// u32 | remote chain records | tail length u64 | tail | crc32c u32`,
-    /// little-endian.
+    /// u32 | remote chain records | page count u32 | tail pages | crc32c
+    /// u32`, little-endian.
     ///
     /// # Errors
     /// What [`Self::decode`] would refuse of these fields.
@@ -409,11 +464,13 @@ impl LinkRecoveryPlan {
         self.check()?;
         let count = u32::try_from(self.segments.len())
             .map_err(|_| LinkRecoveryPlanError::TooManySegments(self.segments.len()))?;
+        let pages = u32::try_from(self.tail.len())
+            .map_err(|_| LinkRecoveryPlanError::TooManyPages(self.tail.len()))?;
         let mut bytes = Vec::with_capacity(
             LINK_PLAN_HEADER_LEN
                 + self.segments.len() * RECORD_SIZE
-                + 8
-                + self.tail.len()
+                + 4
+                + self.tail.len() * TailPage::RECORD_LEN
                 + LINK_PLAN_CHECKSUM_LEN,
         );
         bytes.extend_from_slice(&LINK_PLAN_MAGIC.to_le_bytes());
@@ -430,8 +487,10 @@ impl LinkRecoveryPlan {
         for segment in &self.segments {
             bytes.extend_from_slice(&ChainRecord::Remote(*segment).encode());
         }
-        bytes.extend_from_slice(&(self.tail.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&self.tail);
+        bytes.extend_from_slice(&pages.to_le_bytes());
+        for page in &self.tail {
+            page.encode(&mut bytes);
+        }
         let checksum = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         Ok(bytes)
@@ -480,14 +539,14 @@ impl LinkRecoveryPlan {
             };
             segments.push(segment);
         }
-        let tail_len = fields.u64().ok_or_else(truncated)?;
-        if tail_len > LINK_RECOVERY_TAIL_BYTES_MAX {
-            return Err(LinkRecoveryPlanError::TailTooLarge(tail_len));
+        let pages = usize::try_from(fields.u32().ok_or_else(truncated)?).unwrap_or(usize::MAX);
+        if pages > LINK_RECOVERY_TAIL_PAGES_MAX {
+            return Err(LinkRecoveryPlanError::TooManyPages(pages));
         }
-        let tail = fields
-            .take(usize::try_from(tail_len).unwrap_or(usize::MAX))
-            .ok_or_else(truncated)?
-            .to_vec();
+        let mut tail = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            tail.push(TailPage::decode(&mut fields).ok_or_else(truncated)?);
+        }
         if !fields.0.is_empty() {
             return Err(truncated());
         }
@@ -501,7 +560,8 @@ impl LinkRecoveryPlan {
         Ok(plan)
     }
 
-    /// Store the plan under its key, over any object there.
+    /// Store the plan under its key, over any object there. Its tail pages
+    /// must be stored before it, see [`TailPageWriter`].
     ///
     /// # Errors
     /// The refusals of [`Self::encode`] as
@@ -514,27 +574,20 @@ impl LinkRecoveryPlan {
         let bytes = self
             .encode()
             .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?;
-        let options = PutOptions {
-            mode: PutMode::Overwrite,
-            metadata: UserMetadata::default(),
-            crc32c: Some(crc32c::crc32c(&bytes)),
-            ..PutOptions::default()
-        };
-        store
-            .put(
-                &layout.recovery_plan_key(self.retired_cluster_uid, &self.prefix),
-                PutBody::from_bytes(Bytes::from(bytes)),
-                &options,
-            )
-            .await
+        put_overwrite(
+            store,
+            &layout.recovery_plan_key(self.retired_cluster_uid, &self.prefix),
+            bytes,
+        )
+        .await
     }
 
     fn check(&self) -> Result<(), LinkRecoveryPlanError> {
         if self.segments.len() > LINK_RECOVERY_SEGMENTS_MAX {
             return Err(LinkRecoveryPlanError::TooManySegments(self.segments.len()));
         }
-        if self.tail.len() as u64 > LINK_RECOVERY_TAIL_BYTES_MAX {
-            return Err(LinkRecoveryPlanError::TailTooLarge(self.tail.len() as u64));
+        if self.tail.len() > LINK_RECOVERY_TAIL_PAGES_MAX {
+            return Err(LinkRecoveryPlanError::TooManyPages(self.tail.len()));
         }
         let mut previous: Option<&SegmentRecord> = None;
         for segment in &self.segments {
@@ -550,72 +603,23 @@ impl LinkRecoveryPlan {
             }
             previous = Some(segment);
         }
-        self.tail_batches().map(drop)
-    }
-
-    /// The batches of the tail, each verified and starting where the one
-    /// before it ends, the first at the store's end.
-    fn tail_batches(&self) -> Result<Vec<TailBatch>, LinkRecoveryPlanError> {
-        let mut batches = Vec::new();
         let mut next = self.store_end();
-        let mut position = 0;
-        while position < self.tail.len() {
-            let rest = &self.tail[position..];
-            let refused = |reason: String| LinkRecoveryPlanError::Tail {
-                offset: next,
-                reason,
-            };
-            let batch = decode_batch_slice(rest).map_err(|error| refused(error.to_string()))?;
-            let header = batch.header;
-            let len = usize::try_from(header.batch_length).unwrap_or(usize::MAX);
-            if len < BATCH_HEADER_SIZE || len > rest.len() {
-                return Err(refused("its length runs past the tail".to_owned()));
+        for page in &self.tail {
+            if page.first_offset != next
+                || page.end_offset <= page.first_offset
+                || page.len < BATCH_HEADER_SIZE as u64
+            {
+                return Err(LinkRecoveryPlanError::Tail {
+                    offset: next,
+                    reason: format!(
+                        "a page holds offsets {}..{} in {} bytes",
+                        page.first_offset, page.end_offset, page.len
+                    ),
+                });
             }
-            if header.partition_id != self.prefix.partition_id {
-                return Err(refused(format!(
-                    "it is of partition {}",
-                    header.partition_id
-                )));
-            }
-            if header.message_count == 0 || header.base_offset != next {
-                return Err(refused(format!(
-                    "it starts at {} with {} messages",
-                    header.base_offset, header.message_count
-                )));
-            }
-            if carries_linked_flags(&rest[..len]) {
-                return Err(refused("it carries the flags of a linked batch".to_owned()));
-            }
-            next = batch_end(&header);
-            batches.push(TailBatch {
-                header,
-                bytes: (position, position + len),
-            });
-            position += len;
+            next = page.end_offset;
         }
-        Ok(batches)
-    }
-
-    /// The tail cut at batch boundaries into segments of at most
-    /// `segment_size` bytes, a batch larger than that in a segment of its
-    /// own, each with its first offset.
-    pub(crate) fn tail_segments(
-        &self,
-        segment_size: u64,
-    ) -> Result<Vec<(u64, &[u8])>, LinkRecoveryPlanError> {
-        let mut segments: Vec<(u64, (usize, usize))> = Vec::new();
-        for batch in self.tail_batches()? {
-            match segments.last_mut() {
-                Some((_, (start, end))) if ((batch.bytes.1 - *start) as u64) <= segment_size => {
-                    *end = batch.bytes.1;
-                }
-                _ => segments.push((batch.header.base_offset, batch.bytes)),
-            }
-        }
-        Ok(segments
-            .into_iter()
-            .map(|(first, (start, end))| (first, &self.tail[start..end]))
-            .collect())
+        Ok(())
     }
 
     /// The chain whose remote segments are the store's, `None` without one.
@@ -644,25 +648,221 @@ impl LinkRecoveryPlan {
             &[(TIERED_FLOOR_MACHINE, &floor.to_le_bytes())],
         ))
     }
+}
 
-    /// The producer table that committing the tail in order leaves.
-    fn producers(&self) -> Result<Vec<(u64, ProducerEntry)>, LinkRecoveryPlanError> {
-        let mut table = ProducerTable::from_entries(std::iter::empty());
-        for batch in self.tail_batches()? {
-            if let Some(producer) = batch.header.producer {
-                table.record(&StampedBatch {
-                    producer,
-                    message_count: batch.header.message_count,
-                    base_offset: batch.header.base_offset,
-                    timestamp: batch.header.base_timestamp,
-                });
-            }
+/// Writes the tail of one partition to the store in pages of at most
+/// [`LINK_RECOVERY_TAIL_PAGE_BYTES`], so a recovery holds one page of it at
+/// a time, whatever the tail's size.
+pub struct TailPageWriter {
+    retired_cluster_uid: u128,
+    prefix: ObjectPrefix,
+    page_bytes: usize,
+    next: u64,
+    page: Vec<u8>,
+    page_first: u64,
+    pages: Vec<TailPage>,
+}
+
+impl TailPageWriter {
+    /// A tail of the partition `prefix` that starts at `store_end`.
+    #[must_use]
+    pub const fn new(retired_cluster_uid: u128, prefix: ObjectPrefix, store_end: u64) -> Self {
+        Self {
+            retired_cluster_uid,
+            prefix,
+            page_bytes: LINK_RECOVERY_TAIL_PAGE_BYTES,
+            next: store_end,
+            page: Vec::new(),
+            page_first: store_end,
+            pages: Vec::new(),
         }
-        Ok(table
-            .entries()
-            .map(|(producer_id, entry)| (producer_id, *entry))
-            .collect())
     }
+
+    /// The same writer with pages of at most `page_bytes`.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_page_bytes(mut self, page_bytes: usize) -> Self {
+        self.page_bytes = page_bytes;
+        self
+    }
+
+    /// One past the last offset of the batches taken so far.
+    #[must_use]
+    pub const fn next_offset(&self) -> u64 {
+        self.next
+    }
+
+    /// Take `batch`, whole, which must continue the tail, and store the page
+    /// that it fills.
+    ///
+    /// # Errors
+    /// A batch that does not continue the tail as
+    /// [`ObjectStoreError::InvalidRequest`], and any error of the put.
+    pub async fn push<S: ObjectStore>(
+        &mut self,
+        store: &S,
+        layout: &KeyLayout,
+        batch: &[u8],
+    ) -> Result<(), ObjectStoreError> {
+        let header = tail_batch(batch, self.next, self.prefix.partition_id)
+            .map_err(|reason| ObjectStoreError::InvalidRequest(reason.to_string()))?;
+        if usize::try_from(header.batch_length).ok() != Some(batch.len()) {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "the batch at {} is not whole",
+                self.next
+            )));
+        }
+        if !self.page.is_empty() && self.page.len() + batch.len() > self.page_bytes {
+            self.flush(store, layout).await?;
+        }
+        self.page.extend_from_slice(batch);
+        self.next = batch_end(&header);
+        Ok(())
+    }
+
+    /// Store the last page, and return every page in order.
+    ///
+    /// # Errors
+    /// Any error of the put.
+    pub async fn finish<S: ObjectStore>(
+        mut self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<Vec<TailPage>, ObjectStoreError> {
+        if !self.page.is_empty() {
+            self.flush(store, layout).await?;
+        }
+        Ok(self.pages)
+    }
+
+    async fn flush<S: ObjectStore>(
+        &mut self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<(), ObjectStoreError> {
+        if self.pages.len() == LINK_RECOVERY_TAIL_PAGES_MAX {
+            return Err(ObjectStoreError::InvalidRequest(
+                LinkRecoveryPlanError::TooManyPages(self.pages.len() + 1).to_string(),
+            ));
+        }
+        let bytes = std::mem::take(&mut self.page);
+        let page = TailPage {
+            first_offset: self.page_first,
+            end_offset: self.next,
+            len: bytes.len() as u64,
+            crc32c: crc32c::crc32c(&bytes),
+        };
+        let key =
+            layout.recovery_tail_key(self.retired_cluster_uid, &self.prefix, self.pages.len());
+        put_overwrite(store, &key, bytes).await?;
+        self.pages.push(page);
+        self.page_first = self.next;
+        Ok(())
+    }
+}
+
+async fn put_overwrite<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<(), ObjectStoreError> {
+    let options = PutOptions {
+        mode: PutMode::Overwrite,
+        metadata: UserMetadata::default(),
+        crc32c: Some(crc32c::crc32c(&bytes)),
+        ..PutOptions::default()
+    };
+    store
+        .put(key, PutBody::from_bytes(Bytes::from(bytes)), &options)
+        .await
+}
+
+/// The header of the batch that `bytes` start with, which must be a batch
+/// of the partition `partition_id` that starts at `next`, of the retired
+/// cluster's own.
+fn tail_batch(
+    bytes: &[u8],
+    next: u64,
+    partition_id: u64,
+) -> Result<BatchHeader, LinkRecoveryPlanError> {
+    let refused = |reason: String| LinkRecoveryPlanError::Tail {
+        offset: next,
+        reason,
+    };
+    let batch = decode_batch_slice(bytes).map_err(|error| refused(error.to_string()))?;
+    let header = batch.header;
+    let len = usize::try_from(header.batch_length).unwrap_or(usize::MAX);
+    if len < BATCH_HEADER_SIZE || len > bytes.len() {
+        return Err(refused("its length runs past the tail".to_owned()));
+    }
+    if header.partition_id != partition_id {
+        return Err(refused(format!(
+            "it is of partition {}",
+            header.partition_id
+        )));
+    }
+    if header.message_count == 0 || header.base_offset != next {
+        return Err(refused(format!(
+            "it starts at {} with {} messages",
+            header.base_offset, header.message_count
+        )));
+    }
+    if carries_linked_flags(&bytes[..len]) {
+        return Err(refused("it carries the flags of a linked batch".to_owned()));
+    }
+    Ok(header)
+}
+
+/// One batch of a tail page: its header and where its bytes are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBatch {
+    pub header: BatchHeader,
+    pub bytes: (usize, usize),
+}
+
+/// The batches of one tail page that starts at `page.first_offset`, each
+/// verified and starting where the one before it ends, the last ending at
+/// `page.end_offset`.
+pub fn page_batches(
+    bytes: &[u8],
+    page: &TailPage,
+    partition_id: u64,
+) -> Result<Vec<PageBatch>, LinkRecoveryPlanError> {
+    let mut batches = Vec::new();
+    let mut next = page.first_offset;
+    let mut position = 0;
+    while position < bytes.len() {
+        let header = tail_batch(&bytes[position..], next, partition_id)?;
+        let len = usize::try_from(header.batch_length).unwrap_or(usize::MAX);
+        next = batch_end(&header);
+        batches.push(PageBatch {
+            header,
+            bytes: (position, position + len),
+        });
+        position += len;
+    }
+    if next != page.end_offset {
+        return Err(LinkRecoveryPlanError::Tail {
+            offset: next,
+            reason: format!("the page ends here, and the plan names {}", page.end_offset),
+        });
+    }
+    Ok(batches)
+}
+
+/// The byte ranges of `batches` cut at batch boundaries into segments of at
+/// most `segment_size` bytes, a batch larger than that in a segment of its
+/// own, each with its first offset.
+pub fn cut_into_segments(batches: &[PageBatch], segment_size: u64) -> Vec<(u64, (usize, usize))> {
+    let mut segments: Vec<(u64, (usize, usize))> = Vec::new();
+    for batch in batches {
+        let (from, to) = batch.bytes;
+        match segments.last_mut() {
+            Some((_, (start, end))) if ((to - *start) as u64) <= segment_size => *end = to,
+            _ => segments.push((batch.header.base_offset, (from, to))),
+        }
+    }
+    segments
 }
 
 const fn batch_end(header: &BatchHeader) -> u64 {
@@ -706,13 +906,21 @@ where
     /// segments, the producers the tail names, and the next offset at the
     /// plan's cutover.
     ///
+    /// `read_page` reads the tail page of an index, see [`TailPage::read`].
+    /// The install holds one page at a time.
+    ///
     /// # Errors
     /// See [`RecoveryInstallError`].
-    pub async fn install_link_recovery_plan(
+    pub async fn install_link_recovery_plan<R, F>(
         &mut self,
         config: &PartitionsConfig,
         plan: &LinkRecoveryPlan,
-    ) -> Result<(), RecoveryInstallError> {
+        mut read_page: R,
+    ) -> Result<(), RecoveryInstallError>
+    where
+        R: FnMut(usize) -> F,
+        F: Future<Output = Result<Bytes, String>>,
+    {
         let own = object_prefix(self.namespace(), self.created_revision());
         if plan.prefix != own {
             return Err(RecoveryInstallError::OtherPartition {
@@ -734,23 +942,45 @@ where
             .map_err(RecoveryInstallError::Snapshot)?;
         offsets.next_offset = plan.cutover();
         offsets.machines = plan.floor_snapshot();
-        offsets.producers = plan
-            .producers()
-            .map_err(|error| RecoveryInstallError::LinkPlan(error.to_string()))?;
         let segment_size = self.effective_segment_size().as_bytes_u64();
-        let pieces = plan
-            .tail_segments(segment_size)
-            .map_err(|error| RecoveryInstallError::LinkPlan(error.to_string()))?;
-        let mut staged = Vec::with_capacity(pieces.len());
-        for (first_offset, bytes) in pieces {
-            let artifact =
-                StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, first_offset, bytes);
-            staged.push(
-                self.spill_transfer_segment(&artifact, bytes.to_vec(), None)
-                    .await
-                    .map_err(RecoveryInstallError::Stage)?,
-            );
+        let mut producers = ProducerTable::from_entries(std::iter::empty());
+        let mut staged = Vec::new();
+        for (index, page) in plan.tail.iter().enumerate() {
+            let bytes = read_page(index)
+                .await
+                .map_err(RecoveryInstallError::LinkPlan)?;
+            if bytes.len() as u64 != page.len || crc32c::crc32c(&bytes) != page.crc32c {
+                return Err(RecoveryInstallError::LinkPlan(format!(
+                    "tail page {index} is not the page the plan names"
+                )));
+            }
+            let batches = page_batches(&bytes, page, plan.prefix.partition_id)
+                .map_err(|error| RecoveryInstallError::LinkPlan(error.to_string()))?;
+            for PageBatch { header, .. } in &batches {
+                if let Some(producer) = header.producer {
+                    producers.record(&StampedBatch {
+                        producer,
+                        message_count: header.message_count,
+                        base_offset: header.base_offset,
+                        timestamp: header.base_timestamp,
+                    });
+                }
+            }
+            for (first_offset, (from, to)) in cut_into_segments(&batches, segment_size) {
+                let piece = &bytes[from..to];
+                let artifact =
+                    StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, first_offset, piece);
+                staged.push(
+                    self.spill_transfer_segment(&artifact, piece.to_vec(), None)
+                        .await
+                        .map_err(RecoveryInstallError::Stage)?,
+                );
+            }
         }
+        offsets.producers = producers
+            .entries()
+            .map(|(producer_id, entry)| (producer_id, *entry))
+            .collect();
         let chain = plan.chain().map(|chain| chain.encode());
         self.install_state_transfer_with_chain(
             config,

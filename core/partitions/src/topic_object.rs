@@ -31,6 +31,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use consensus::Consensus;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -45,7 +46,7 @@ use message_bus::MessageBus;
 use tracing::{debug, warn};
 
 use crate::IggyPartition;
-use crate::link_recovery::StoredRecoveryPlan;
+use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
 
 /// How long the primary of a geo topic's partition waits after a read that
@@ -100,6 +101,18 @@ pub trait TopicObjects {
         prefix: ObjectPrefix,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>>;
+
+    /// Read `page`, the page `index` of the tail of the `geo_link` plan
+    /// that the recovery of `retired_cluster_uid` stored for `prefix`, see
+    /// [`TailPage::read`].
+    fn read_recovery_tail_page(
+        &self,
+        retired_cluster_uid: u128,
+        prefix: ObjectPrefix,
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
     /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
     /// `key`, over any object there.
@@ -214,6 +227,24 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
         self.executor
             .submit(request, move |store| async move {
                 StoredRecoveryPlan::read(&*store, &layout, retired_cluster_uid, &prefix).await
+            })
+            .boxed_local()
+    }
+
+    fn read_recovery_tail_page(
+        &self,
+        retired_cluster_uid: u128,
+        prefix: ObjectPrefix,
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::DemandFetch, scope).with_bytes(page.len);
+        self.executor
+            .submit(request, move |store| async move {
+                page.read(&*store, &layout, (retired_cluster_uid, &prefix, index))
+                    .await
             })
             .boxed_local()
     }

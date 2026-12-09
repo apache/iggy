@@ -228,3 +228,34 @@ fn given_segments_of_another_incarnation_or_with_a_hole_when_encoding_should_ref
         Err(LinkRecoveryPlanError::Segment(21))
     );
 }
+
+#[test]
+fn given_tail_pages_that_do_not_continue_the_store_when_encoding_should_refuse_the_plan() {
+    let logs = BTreeMap::from([(10, found(10, 19, false))]);
+    let page = |first_offset, end_offset| TailPage {
+        first_offset,
+        end_offset,
+        len: 1000,
+        crc32c: 7,
+    };
+    let mut paged = plan(walk_store(&listed(&[10]), &logs, REVISION).segments);
+    paged.tail = vec![page(20, 25), page(25, 30)];
+    assert_eq!(
+        LinkRecoveryPlan::decode(&paged.encode().unwrap()),
+        Ok(paged.clone())
+    );
+    assert_eq!(paged.cutover(), 30);
+
+    for (case, tail) in [
+        ("above the store's end", vec![page(21, 25)]),
+        ("a gap between pages", vec![page(20, 25), page(26, 30)]),
+        ("an empty page", vec![page(20, 20)]),
+    ] {
+        let mut refused = paged.clone();
+        refused.tail = tail;
+        assert!(
+            matches!(refused.encode(), Err(LinkRecoveryPlanError::Tail { .. })),
+            "{case}"
+        );
+    }
+}

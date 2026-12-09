@@ -207,10 +207,12 @@ use crate::shadow_topics::peer_log_of;
 use crate::shell::{ServerShard, ShellBus, ShellShard};
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
+use bytes::Bytes;
 use configs::server::ServerConfig;
 use consensus::Consensus;
 use consensus::{MetadataHandle, PartitionsHandle, ReplicaSet, quorum_view_change};
 use futures::FutureExt;
+use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
 use iggy_common::{
@@ -230,9 +232,9 @@ use metadata::stm::lifecycle::{
 };
 use metadata::stm::stream::{Partition, PartitionChangeKind, StatsRegistry};
 use partitions::{
-    IggyPartition, IggyPartitions, Segment, StoreView, StoreViewOutcome, StoreViewRequest,
-    StoredRecoveryPlan, StreamKeyIdentity, delete_partitions_from_disk, object_prefix,
-    read_created_revision,
+    IggyPartition, IggyPartitions, LinkRecoveryPlan, Segment, StoreView, StoreViewOutcome,
+    StoreViewRequest, StoredRecoveryPlan, StreamKeyIdentity, delete_partitions_from_disk,
+    object_prefix, read_created_revision,
 };
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, ShardId};
@@ -2032,7 +2034,12 @@ async fn reconcile_target(
                     Box::pin(partition.install_recovery_plan(partitions.config(), plan)).await
                 }
                 Some(StoredRecoveryPlan::Linked(plan)) => {
-                    Box::pin(partition.install_link_recovery_plan(partitions.config(), plan)).await
+                    Box::pin(partition.install_link_recovery_plan(
+                        partitions.config(),
+                        plan,
+                        tail_page_reader(ctx, plan),
+                    ))
+                    .await
                 }
             };
             if let Err(error) = installed {
@@ -2336,6 +2343,38 @@ async fn recovery_plan_of(
         Ok(Ok(plan)) => Ok(plan),
         Ok(Err(error)) => Err(error.to_string()),
         Err(TierJobCancelled) => Err("the read of the plan was cancelled".to_owned()),
+    }
+}
+
+/// Reads the tail pages of the `geo_link` plan `plan` through the shard's
+/// topic objects, one at a time, as its install asks for them.
+fn tail_page_reader(
+    ctx: &ReconcilerCtx,
+    plan: &LinkRecoveryPlan,
+) -> impl FnMut(usize) -> LocalBoxFuture<'static, Result<Bytes, String>> + use<> {
+    let objects = ctx.shard.topic_objects();
+    let retired_cluster_uid = plan.retired_cluster_uid;
+    let prefix = plan.prefix;
+    let pages = plan.tail.clone();
+    move |index| {
+        let objects = objects.clone();
+        let page = pages.get(index).copied();
+        Box::pin(async move {
+            let objects = objects
+                .ok_or_else(|| "the node does not pass its store identity check".to_owned())?;
+            let page = page.ok_or_else(|| format!("the plan has no tail page {index}"))?;
+            let scope = TierScope::new();
+            match objects
+                .read_recovery_tail_page(retired_cluster_uid, prefix, index, page, scope.token())
+                .await
+            {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(TierJobCancelled) => {
+                    Err(format!("the read of tail page {index} was cancelled"))
+                }
+            }
+        })
     }
 }
 

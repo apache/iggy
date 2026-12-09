@@ -1772,7 +1772,10 @@ For each partition of each `geo_link` topic that the lost cluster held:
   it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
   comes back byte for byte, at the origin's offsets and with its timestamps and producers. A
   peer that answers without a shadow, or with one that ends at the segments' end, holds
-  nothing more. The recovery takes at most 512 MiB of tail for one partition.
+  nothing more. The recovery takes the whole tail, whatever its size: it stores it in the
+  bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
+  page in memory at a time, and each replica installs it page by page too. A tail that the
+  peer gives only in part stops the recovery, which asks again at the next check.
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
@@ -1851,11 +1854,12 @@ way, unless `recover_accept_link_loss` is set.
 
 Under `<prefix>/meta/recovery/<cluster_uid>/`, before it claims the bucket:
 
-| Object                                            | Content                                                                                                                                                                                                                               |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. |
-| `record`                                          | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.                                                                                        |
-| `report.json`                                     | What each partition took and dropped, for operators.                                                                                                                                                                                  |
+| Object                                                        | Content                                                                                                                                                                                                                               |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<stream>-<topic>-<partition>-<created_revision>`             | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. |
+| `<stream>-<topic>-<partition>-<created_revision>.tail-<page>` | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Its ids and page are in hex.                                                                                                     |
+| `record`                                                      | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.                                                                                        |
+| `report.json`                                                 | What each partition took and dropped, for operators.                                                                                                                                                                                  |
 
 Then it replaces `<prefix>/meta/identity` with the rebuilt cluster's own. A node of the lost
 cluster that comes back finds another cluster there at its next check, within a minute, and
@@ -2244,8 +2248,7 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **A `geo_link` recovery waits for every linked peer.** A
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
-  takes at most 512 MiB of tail for one partition, and does not compare the shadow's incarnation
-  with the bucket's.
+  does not compare the shadow's incarnation with the bucket's.
 - **A restored topic takes the node's segment size**, not the one the lost cluster gave it.
 - **A peer follows one recovery at a time.** The rebuilt cluster names only the cluster it
   recovered, so a peer that missed a recovery refuses the cluster after it.

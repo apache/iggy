@@ -108,9 +108,9 @@ pub use fresh_sweep::{
 };
 mod link_recovery;
 pub use link_recovery::{
-    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_BYTES_MAX, LinkRecoveryPlan,
-    LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, walk_store,
-    walk_stored_segments,
+    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_PAGE_BYTES, LINK_RECOVERY_TAIL_PAGES_MAX,
+    LinkRecoveryPlan, LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, TailPage,
+    TailPageWriter, walk_store, walk_stored_segments,
 };
 mod origin_recovery;
 mod placed_read;

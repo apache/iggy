@@ -34,8 +34,9 @@ use std::time::Duration;
 use iggy_binary_protocol::linked::carries_linked_flags;
 use iggy_binary_protocol::{WireConsumer, WireIdentifier};
 use iggy_common::IggyError;
+use iggy_object_store::{KeyLayout, ObjectStore, ObjectStoreError};
 use metadata::stm::shadow::shadow_stream_name;
-use partitions::LINK_RECOVERY_TAIL_BYTES_MAX;
+use partitions::{TailPage, TailPageWriter};
 use peer_link::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError,
 };
@@ -203,65 +204,79 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
     }
 }
 
+/// Why a pull gave no tail.
+#[derive(Debug)]
+pub(super) enum PullError {
+    /// The peer gave no tail it can be trusted for.
+    Peer(String),
+    /// A page of the tail could not be stored.
+    Store(ObjectStoreError),
+}
+
 /// Read the batches of the shadow of `target` in the peer `origin` from the
-/// store's end up to `end`, whole and verified, back to back. Stops early
-/// at [`LINK_RECOVERY_TAIL_BYTES_MAX`] bytes.
+/// store's end up to `end`, whole and verified, back to back, and store them
+/// in the pages of `pages`, one page in memory at a time. Returns the pages,
+/// which hold every offset up to `end` at least.
 ///
 /// # Errors
-/// Why the peer gave no tail it can be trusted for.
-pub(super) async fn pull(
+/// See [`PullError`]. A shadow that gives less than `end` gives no tail: it
+/// held up to `end` when the probe asked, and a partition that restarts
+/// below it writes other messages at offsets that shadow holds.
+pub(super) async fn pull<S: ObjectStore>(
     links: &PeerLinks,
-    origin: &str,
-    target: &TailTarget,
-    end: u64,
-    incarnation: u64,
-) -> Result<Vec<u8>, String> {
+    (origin, target): (&str, &TailTarget),
+    (end, incarnation): (u64, u64),
+    (store, layout): (&S, &KeyLayout),
+    mut pages: TailPageWriter,
+) -> Result<Vec<TailPage>, PullError> {
     let verified = links
         .verified(origin)
         .await
-        .map_err(|unusable| unusable.to_string())?;
-    let mut tail = Vec::new();
-    let mut next = target.store_end;
+        .map_err(|unusable| PullError::Peer(unusable.to_string()))?;
     let mut read_at = target.store_end;
     let mut assembler = BatchAssembler::new();
-    while next < end {
-        let request = target.request(read_at, Some(incarnation), READ_BYTES)?;
+    while pages.next_offset() < end {
+        let request = target
+            .request(read_at, Some(incarnation), READ_BYTES)
+            .map_err(PullError::Peer)?;
         let mut partitions = verified.link().fetch(&request).await.map_err(|error| {
             links.note_failure(origin, &error);
-            error.to_string()
+            PullError::Peer(error.to_string())
         })?;
         let partition = partitions
             .pop()
-            .ok_or_else(|| "the peer answered for no partition".to_owned())?;
+            .ok_or_else(|| PullError::Peer("the peer answered for no partition".to_owned()))?;
         if let Err(error) = &partition.status {
-            return Err(error.to_string());
+            return Err(PullError::Peer(error.to_string()));
         }
         let reached_end = partition.reached_end();
         let read_to = partition.next_offset;
         let mut whole = Vec::new();
         assembler
             .push(partition, &mut whole)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PullError::Peer(error.to_string()))?;
         for batch in whole {
+            let next = pages.next_offset();
             if batch.first_offset() != next || batch.is_head_cut() {
-                return Err(format!(
+                return Err(PullError::Peer(format!(
                     "the peer's batch starts at {}, and the tail goes on at {next}",
                     batch.first_offset()
-                ));
+                )));
             }
             if u64::from(target.partition_id) != batch.header().partition_id
                 || carries_linked_flags(batch.bytes())
             {
-                return Err(format!(
+                return Err(PullError::Peer(format!(
                     "the peer's batch at {next} is not one of the partition"
-                ));
+                )));
             }
-            batch.verify().map_err(|error| error.to_string())?;
-            if (tail.len() + batch.bytes().len()) as u64 > LINK_RECOVERY_TAIL_BYTES_MAX {
-                return Ok(tail);
-            }
-            tail.extend_from_slice(batch.bytes());
-            next = batch.end_offset();
+            batch
+                .verify()
+                .map_err(|error| PullError::Peer(error.to_string()))?;
+            pages
+                .push(store, layout, batch.bytes())
+                .await
+                .map_err(PullError::Store)?;
         }
         if reached_end || read_to <= read_at {
             break;
@@ -269,9 +284,17 @@ pub(super) async fn pull(
         read_at = read_to;
     }
     if !verified.is_current() {
-        return Err("the link changed its session during the read".to_owned());
+        return Err(PullError::Peer(
+            "the link changed its session during the read".to_owned(),
+        ));
     }
-    Ok(tail)
+    if pages.next_offset() < end {
+        return Err(PullError::Peer(format!(
+            "the peer's shadow gave the tail up to {}, and it held up to {end} when asked",
+            pages.next_offset()
+        )));
+    }
+    pages.finish(store, layout).await.map_err(PullError::Store)
 }
 
 /// What the read of one partition says of the shadow from `store_end` on.
