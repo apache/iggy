@@ -18,8 +18,8 @@
 //! Fake replicas over in-memory streams, for the tests of the links and the
 //! driver.
 
-use super::dial::test_support::ScriptedDialer;
-use super::test_support::{DUPLEX_CAPACITY, read_request_header, refusal, reply};
+use super::dial::test_support::{Accepted, ScriptedDialer};
+use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
@@ -110,6 +110,9 @@ pub(crate) struct FakeCluster {
     pub(crate) silent: Mutex<HashSet<String>>,
     /// Endpoints that close the connection on a Register.
     pub(crate) hang_up_on_register: Mutex<HashSet<String>>,
+    /// Names that a dial resolves to the endpoint of a replica, as DNS would.
+    /// The dial counts under the name, and its requests under the replica.
+    pub(crate) aliases: Mutex<HashMap<String, String>>,
     /// Usernames whose Register registers a session at once, but whose reply
     /// waits until the name leaves the set.
     pub(crate) held_registers: Mutex<HashSet<String>>,
@@ -284,11 +287,19 @@ impl FakeCluster {
             .collect()
     }
 
-    async fn accept(self: Arc<Self>, endpoint: String) -> Result<DuplexStream, IggyError> {
+    async fn accept(self: Arc<Self>, dialed: String) -> Result<Accepted, IggyError> {
         self.dials
             .lock()
             .unwrap()
-            .push((endpoint.clone(), Instant::now()));
+            .push((dialed.clone(), Instant::now()));
+        let endpoint = self
+            .aliases
+            .lock()
+            .unwrap()
+            .get(&dialed)
+            .cloned()
+            .unwrap_or(dialed);
+        let peer = endpoint.parse().unwrap_or(LOCALHOST);
         if self.silent.lock().unwrap().contains(&endpoint) {
             let _open = OpenDial::new(&self);
             return std::future::pending().await;
@@ -302,7 +313,7 @@ impl FakeCluster {
             .lock()
             .unwrap()
             .push((endpoint, served.abort_handle()));
-        Ok(client)
+        Ok((client, peer))
     }
 
     async fn serve(self: Arc<Self>, endpoint: String, stream: DuplexStream) {
