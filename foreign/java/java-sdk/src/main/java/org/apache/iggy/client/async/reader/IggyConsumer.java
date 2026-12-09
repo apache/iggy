@@ -53,7 +53,7 @@ import java.util.function.Function;
  * </ul>
  *
  * <p>When a partition leaves the assignment, the consumer drops its held messages under {@code Manual} and
- * {@code Auto}. Under {@code OnRead} it still hands them over.
+ * {@code Auto}, as it does after a lost membership. Under {@code OnRead} it still hands them over.
  *
  * <p>One caller at a time calls {@link #next()} or runs {@link #consume}.
  */

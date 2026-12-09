@@ -443,6 +443,14 @@ final class ReaderSupport {
         }
     }
 
+    static void failSeeks(Partition partition, RuntimeException error) {
+        for (PartitionReader.Seek seek : partition.seeks) {
+            seek.applied().accept(false);
+            seek.sought().completeExceptionally(error);
+        }
+        partition.seeks.clear();
+    }
+
     static IggyValidationException invalid(String reason) {
         return new IggyValidationException(
                 IggyErrorCode.INVALID_COMMAND,

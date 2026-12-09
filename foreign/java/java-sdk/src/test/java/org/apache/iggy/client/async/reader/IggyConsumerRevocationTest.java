@@ -19,13 +19,16 @@
 
 package org.apache.iggy.client.async.reader;
 
+import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PollOptions;
+import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -134,6 +137,80 @@ class IggyConsumerRevocationTest {
         }
     }
 
+    /** The server can end the membership before a sync. Another member can own the partition until the next one. */
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldDropHeldMessagesOnceTheMembershipIsLost(PollOptions options) throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, options);
+        try {
+            assignment(transport, 1L);
+            transport.nextRead().answer(section(1, 0, 1));
+            assertMessage(consumer.next(), 1, 0);
+            FakeTransport.Read prefetch = nextReadOf(transport, 1L);
+            CompletableFuture<Optional<ConsumerGroupAssignment>> replacement = loseMembership(transport);
+
+            assertThat(consumer.poll()).isEmpty();
+            CompletableFuture<ReceivedMessage> second = consumer.next();
+            assertThat(second).isNotDone();
+
+            // The reply of the read from before the loss arrives late, and the reader drops it.
+            prefetch.answer(section(1, 2));
+            replacement.complete(Optional.of(new ConsumerGroupAssignment(2, List.of(1L))));
+            long stored = options.autoCommit().isPresent() ? 1 : 0;
+            FakeTransport.Read read = nextReadOf(transport, 1L);
+            assertThat(read.targets().get(1L)).isEqualTo(PollingStrategy.next());
+            read.answer(section(1, stored));
+            assertMessage(second, 1, stored);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldPollNothingFromThePartiallyConsumedBatchOfARevokedPartition(PollOptions options) throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, options);
+        try {
+            assignment(transport, 1L);
+            CompletableFuture<Void> arrival = consumer.awaitHeld();
+            transport.nextRead().answer(section(1, 0, 1));
+            arrival.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertPolled(consumer, 1, 0);
+            reassign(transport, consumer, 2L);
+
+            assertThat(consumer.poll()).isEmpty();
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldAwaitADeliverableBatchAfterARevocation(PollOptions options) throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        transport.starts.put(2L, 10L);
+        IggyConsumer consumer = member(transport, options);
+        try {
+            assignment(transport, 1L);
+            CompletableFuture<Void> first = consumer.awaitHeld();
+            transport.nextRead().answer(section(1, 0, 1));
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertPolled(consumer, 1, 0);
+            reassign(transport, consumer, 2L);
+
+            CompletableFuture<Void> second = consumer.awaitHeld();
+            assertThat(second).isNotDone();
+            nextReadOf(transport, 2L).answer(section(2, 10));
+
+            second.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertPolled(consumer, 2, 10);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
     private static IggyConsumer member(FakeTransport transport, PollOptions options) throws Exception {
         return IggyConsumer.build(
                         PartitionReader.builder(transport).options(options).retryInterval(RETRY_INTERVAL))
@@ -143,6 +220,26 @@ class IggyConsumerRevocationTest {
     private static void reassign(FakeTransport transport, IggyConsumer consumer, long partition) throws Exception {
         assignment(transport, partition);
         await(() -> consumer.partitions().equals(List.of(partition)));
+    }
+
+    /** Answers the sync that finds the membership lost, and returns the sync after the join, without its reply. */
+    private static CompletableFuture<Optional<ConsumerGroupAssignment>> loseMembership(FakeTransport transport)
+            throws Exception {
+        CompletableFuture<Optional<ConsumerGroupAssignment>> sync =
+                transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(sync).as("the reader reads its assignment").isNotNull();
+        sync.complete(Optional.empty());
+        CompletableFuture<Optional<ConsumerGroupAssignment>> replacement =
+                transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(replacement).as("the reader syncs again after its join").isNotNull();
+        return replacement;
+    }
+
+    private static void assertPolled(IggyConsumer consumer, long partition, long offset) {
+        assertThat(consumer.poll()).hasValueSatisfying(message -> {
+            assertThat(message.partitionId()).isEqualTo(partition);
+            assertThat(message.checkpoint().offset().longValue()).isEqualTo(offset);
+        });
     }
 
     private static void assertMessage(CompletableFuture<ReceivedMessage> next, long partition, long offset)

@@ -77,6 +77,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.closedError;
 import static org.apache.iggy.client.async.reader.ReaderSupport.complete;
 import static org.apache.iggy.client.async.reader.ReaderSupport.completeSeek;
 import static org.apache.iggy.client.async.reader.ReaderSupport.due;
+import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
 import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
@@ -1627,7 +1628,8 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * After a lost membership, as after a lost session, its owners are gone, and no partition that left can store. The
-     * refusals came from the lost membership, so each partition counts them again and reads at once.
+     * refusals came from the lost membership, so each partition counts them again and reads at once. Under
+     * {@code Manual} and {@code Auto} another member can own it until the next sync, so it reads from the stored offset.
      */
     private void loseMembership() {
         joinedSinceSync = true;
@@ -1636,6 +1638,14 @@ public final class PartitionReader implements AutoCloseable {
             loseOwner(partition);
             partition.lastingRefusals = 0;
             partition.retryAt = 0;
+            if (!onRead) {
+                queue.removeIf(entry -> entry.partition == partition.id);
+                partition.generation = ++lastGeneration;
+                assignedGenerations.put(partition.id, partition.generation);
+                partition.position = PollingStrategy.next();
+                partition.received = null;
+                partition.fromRead = false;
+            }
         });
     }
 
@@ -1972,14 +1982,6 @@ public final class PartitionReader implements AutoCloseable {
         if (from != null && (partition.lost == null || from.compareTo(partition.lost.from()) < 0)) {
             partition.lost = new Lost(from, context);
         }
-    }
-
-    private static void failSeeks(Partition partition, RuntimeException error) {
-        for (Seek seek : partition.seeks) {
-            seek.applied().accept(false);
-            seek.sought().completeExceptionally(error);
-        }
-        partition.seeks.clear();
     }
 
     record Entry(long partition, long generation, PolledMessages batch, ReadException error) {}
