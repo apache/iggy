@@ -61,19 +61,21 @@ describe('e2e -> raw', async () => {
   it('e2e -> raw::replicatedCommandToAReplicaRejectedClientSide', async () => {
     await assert.rejects(
       () => c.sendBinaryRequestToReplica(COMMAND_CODE.CreateStream, Buffer.alloc(0), 0),
-      /code: 3/
+      /code: 3, message: Invalid command/
     );
   });
 
   it('e2e -> raw::sessionControlCodeRejectedClientSide', async () => {
     await assert.rejects(
-      () => c.sendBinaryRequest(COMMAND_CODE.LoginUser, Buffer.alloc(0))
+      () => c.sendBinaryRequest(COMMAND_CODE.LoginUser, Buffer.alloc(0)),
+      /code: 3, message: Invalid command/
     );
   });
 
   it('e2e -> raw::vendorCodeRejectedByServer', async () => {
     await assert.rejects(
-      () => c.sendBinaryRequest(VENDOR_CODE, Buffer.alloc(0))
+      () => c.sendBinaryRequest(VENDOR_CODE, Buffer.alloc(0)),
+      /code: 3, message: Invalid command/
     );
 
     // The rejection is request-level, so the connection stays usable.

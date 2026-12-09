@@ -80,6 +80,8 @@ final class RawCommandTest extends TestCase
         $throwable = assert_throws(static fn () => $client->sendBinaryRequest($code, ''));
 
         assert_instance_of(IggyException::class, $throwable);
+        assert_same(self::INVALID_COMMAND_CODE, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     #[TestDox('An unknown command code is rejected by the server')]
@@ -129,6 +131,7 @@ final class RawCommandTest extends TestCase
 
         assert_instance_of(IggyException::class, $throwable);
         assert_same(3, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     public static function sessionControlCodes(): array
