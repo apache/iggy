@@ -988,15 +988,14 @@ fn given_a_geo_topic_with_local_retention_when_a_patch_resets_it_should_store_th
     create_stream(&mut inner, "stream");
     create_topic_with_partitions(&mut inner, 1);
     store_geo_topic(&mut inner, "geo_tiered");
-    let patch = |explicit: &ResourceOptions, derived: &ResourceOptions| {
-        UpdateTopicResolvedRequest {
+    let patch =
+        |explicit: &ResourceOptions, derived: &ResourceOptions| UpdateTopicResolvedRequest {
             stream_id: WireIdentifier::numeric(0),
             topic_id: WireIdentifier::numeric(0),
             name: None,
             explicit_options: resource_options_to_wire(explicit, OptionsProvenance::All).unwrap(),
             derived_options: resource_options_to_wire(derived, OptionsProvenance::All).unwrap(),
-        }
-    };
+        };
     let defaults = |keys: &[OptionKey]| -> ResourceOptions {
         keys.iter()
             .map(|key| {
