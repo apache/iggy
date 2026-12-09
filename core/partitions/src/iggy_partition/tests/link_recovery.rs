@@ -27,7 +27,12 @@ use super::*;
 use crate::link_recovery::{LinkRecoveryPlan, walk_stored_segments};
 use crate::segment_chain::object_prefix;
 use iggy_common::PollingStrategy;
-use iggy_object_store::MemoryStore;
+use iggy_object_store::{
+    DeleteOutcome, KeyLayout, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, SegmentKey, SegmentObject,
+};
+use std::cell::Cell;
+use std::ops::Range;
 
 #[compio::test]
 async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_plan_should_read_the_whole_log_and_go_on_after_it()
@@ -84,6 +89,30 @@ async fn given_stored_segments_and_a_tail_when_an_empty_partition_installs_the_p
     assert_eq!(
         poll_from(&mut partition, PollingStrategy::offset(204)).await,
         (Some(206), 3)
+    );
+}
+
+#[compio::test]
+async fn given_a_head_the_store_throttles_when_walking_should_ask_again_and_never_take_the_store_as_ending_there()
+ {
+    let store = Rc::new(MemoryStore::new());
+    let origin_root = tempfile::tempdir().unwrap();
+    let (_, origin) = Box::pin(tiered_origin(origin_root.path(), &store, 2)).await;
+    drop(origin);
+    let second = segment_log_key(&layout(), 200);
+
+    let recovers = ThrottledHeads::new(store.clone(), second.clone(), 2);
+    let walk = Box::pin(walk_stored_segments(&recovers, &layout(), PREFIX))
+        .await
+        .unwrap();
+    assert_eq!(walk.end(), 202);
+    assert_eq!(walk.stopped_at, None);
+
+    let stays_throttled = ThrottledHeads::new(store, second, u32::MAX);
+    let failed = Box::pin(walk_stored_segments(&stays_throttled, &layout(), PREFIX)).await;
+    assert!(
+        matches!(failed, Err(ObjectStoreError::Throttled(_))),
+        "{failed:?}"
     );
 }
 
@@ -171,4 +200,65 @@ fn given_a_tail_that_does_not_continue_the_log_when_encoding_should_refuse_the_p
         of_another.encode(),
         Err(crate::link_recovery::LinkRecoveryPlanError::Tail { .. })
     ));
+}
+
+fn segment_log_key(layout: &KeyLayout, start: u64) -> String {
+    layout.segment_key(&SegmentKey {
+        prefix: PREFIX,
+        start_offset: start,
+        object: SegmentObject::Log,
+    })
+}
+
+/// A store that throttles the first `throttled` HEADs of `key`.
+struct ThrottledHeads {
+    store: Rc<MemoryStore>,
+    key: String,
+    throttled: Cell<u32>,
+}
+
+impl ThrottledHeads {
+    const fn new(store: Rc<MemoryStore>, key: String, throttled: u32) -> Self {
+        Self {
+            store,
+            key,
+            throttled: Cell::new(throttled),
+        }
+    }
+}
+
+impl ObjectStore for ThrottledHeads {
+    async fn put(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<(), ObjectStoreError> {
+        ObjectStore::put(&*self.store, key, body, options).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        ObjectStore::get_range(&*self.store, key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+        let left = self.throttled.get();
+        if key == self.key && left > 0 {
+            self.throttled.set(left - 1);
+            return Err(ObjectStoreError::Throttled("slow down".to_owned()));
+        }
+        ObjectStore::head(&*self.store, key).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        ObjectStore::delete(&*self.store, keys).await
+    }
+
+    async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+        ObjectStore::list(&*self.store, request).await
+    }
 }

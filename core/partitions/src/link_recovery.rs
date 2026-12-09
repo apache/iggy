@@ -31,6 +31,7 @@
 //! the tail as local segments, so the group starts from one state.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bytes::Bytes;
 use consensus::StateArtifact;
@@ -40,7 +41,7 @@ use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, decode_batch_s
 use iggy_binary_protocol::linked::carries_linked_flags;
 use iggy_object_store::{
     KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody, PutMode, PutOptions,
-    UserMetadata,
+    SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -70,6 +71,14 @@ const LINK_PLAN_CHECKSUM_LEN: usize = 4;
 
 /// HEADs of `.log` objects one walk has in flight at once.
 const STORE_WALK_HEADS: usize = 16;
+
+/// How often a walk sends the HEAD of a segment it needs, the first one
+/// included, before the walk fails.
+const STORE_WALK_HEAD_ATTEMPTS: u32 = 4;
+
+/// The pause before the second HEAD of a segment, doubled before each one
+/// after it.
+const STORE_WALK_HEAD_BACKOFF: Duration = Duration::from_millis(100);
 
 /// What one replica installs into its empty `geo_link` partition: see the
 /// module docs.
@@ -207,9 +216,14 @@ impl StoredRecoveryPlan {
 
 /// Walk the segments the store holds of `prefix`: see the module docs.
 ///
+/// A failed HEAD says nothing of the store, so it never ends the walk: the
+/// walk sends the HEAD of a segment it needs again after a backoff, and
+/// fails once [`STORE_WALK_HEAD_ATTEMPTS`] of them failed. Taking the store
+/// as ending there would drop every segment above it for good.
+///
 /// # Errors
-/// The store's error for the listing. A HEAD that failed stops the walk at
-/// its segment.
+/// The store's error for the listing, and for the last HEAD of a segment
+/// the walk needs that failed every attempt.
 pub async fn walk_stored_segments<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -221,12 +235,52 @@ pub async fn walk_stored_segments<S: ObjectStore>(
         .filter(|(_, segment)| segment.log_size.is_some() && segment.index_size.is_some())
         .map(|(start, _)| *start)
         .collect();
-    let logs: BTreeMap<u64, StoredLog> = stream::iter(complete)
+    let mut logs: BTreeMap<u64, StoredLog> = stream::iter(complete)
         .map(|start| head_log(store, layout, prefix, start))
         .buffered(STORE_WALK_HEADS)
         .collect()
         .await;
-    Ok(walk_store(&listed, &logs, prefix.created_revision))
+    loop {
+        let walk = walk_store(&listed, &logs, prefix.created_revision);
+        let Some((start, StopReason::Unreadable(_))) = walk.stopped_at else {
+            return Ok(walk);
+        };
+        let log = head_again(store, layout, prefix, start).await?;
+        logs.insert(start, log);
+    }
+}
+
+/// The HEAD of the `.log` object of the segment keyed `start`, whose first
+/// HEAD failed, sent again after a backoff until one gets an answer.
+async fn head_again<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    prefix: ObjectPrefix,
+    start: u64,
+) -> Result<StoredLog, ObjectStoreError> {
+    let key = layout.segment_key(&SegmentKey {
+        prefix,
+        start_offset: start,
+        object: SegmentObject::Log,
+    });
+    let mut backoff = STORE_WALK_HEAD_BACKOFF;
+    let mut attempt = 1;
+    loop {
+        compio::time::sleep(backoff).await;
+        attempt += 1;
+        match store.head(&key).await {
+            Ok(meta) => {
+                return Ok(StoredLog::Found {
+                    size: meta.size,
+                    crc32c: meta.crc32c,
+                    metadata: SegmentMetadata::try_from(&meta.metadata),
+                });
+            }
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredLog::Gone),
+            Err(error) if attempt >= STORE_WALK_HEAD_ATTEMPTS => return Err(error),
+            Err(_) => backoff = backoff.saturating_mul(2),
+        }
+    }
 }
 
 /// The walk of [`walk_stored_segments`] over what the store listed and what
