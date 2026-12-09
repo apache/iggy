@@ -32,7 +32,7 @@ Notes:
   - validate requires helm.
   - smoke requires helm, kubectl, curl, docker, and kind, plus the kind cluster HELM_SMOKE_KIND_NAME with Gateway API CRDs and Envoy Gateway installed (scripts/ci/setup-helm-smoke-cluster.sh).
   - smoke builds the Kafka gateway image from this checkout and loads it into kind. Set HELM_SMOKE_KAFKA_GATEWAY_IMAGE=name:tag to load that local image instead.
-  - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.0), since the iggy chart's server can lag the gateway's SDK.
+  - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.1-edge.2, a build that takes protocol 0.12.3 of the gateway SDK), since the iggy chart's server can lag that SDK.
   - pass --cleanup with smoke to remove the Helm smoke namespace after a successful run.
   - cleanup-smoke requires kubectl and optionally helm.
   - collect-smoke-diagnostics is best-effort and does not fail on missing resources.
@@ -64,7 +64,7 @@ HELM_SMOKE_KAFKA_GATEWAY_REPLICAS="${HELM_SMOKE_KAFKA_GATEWAY_REPLICAS:-2}"
 HELM_SMOKE_KAFKA_GATEWAY_PF_PORT="${HELM_SMOKE_KAFKA_GATEWAY_PF_PORT:-19096}"
 HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE:-${HELM_SMOKE_RELEASE}-kafka}"
 # Must speak the protocol of the SDK in this checkout.
-HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-0.10.0}"
+HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-0.10.1-edge.2}"
 # A well-formed 32-byte AES-256-GCM key, base64 encoded. Render-only: it never
 # reaches a running server.
 HELM_TEST_ENCRYPTION_KEY="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
