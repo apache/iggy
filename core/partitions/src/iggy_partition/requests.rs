@@ -177,15 +177,20 @@ where
     /// Whether a send may go to the object store for this partition now: the
     /// partition keeps the long-term log, and this replica would not refuse
     /// the request that commits where they sit, which it does while its geo
-    /// topic's object is unread. The node's upload path asks before it
-    /// stores a send's messages, and again before it hands the request over.
+    /// topic's object is unread or while it holds a whole batch the
+    /// long-term log does not hold yet. The node's upload path asks before
+    /// it stores a send's messages, and again before it hands the request
+    /// over.
     ///
     /// It does not ask whether the partition places its next send: a send
     /// that was uploading when the partition stopped placing still commits
     /// as placed.
     #[must_use]
     pub fn takes_placed_sends(&self) -> bool {
-        self.keeps_long_term_log() && !self.refuses_requests() && self.takes_messages_of_its_topic()
+        self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && !self.holds_unpublished_whole_batches()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -371,6 +376,20 @@ where
                     message.header(),
                     IggyError::FeatureUnavailable.as_code(),
                     refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
+            // Behind a whole batch the store does not hold yet, a placed one
+            // would be lost with it in an origin recovery. The rewrite
+            // publishes the whole batch, and the producer sends again.
+            if placed && self.holds_unpublished_whole_batches() {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
+                    "placed send behind an unpublished whole batch reply send failed",
                     reply.take(),
                 )
                 .await;

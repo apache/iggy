@@ -107,6 +107,7 @@ where
             long_term_rewrite_jobs: 0,
             long_term_backlog: Box::default(),
             fresh_proofs: None,
+            whole_end: Cell::default(),
             manifest_publish_jobs: 0,
             segment_verifies: None,
             segment_verify_jobs: 0,

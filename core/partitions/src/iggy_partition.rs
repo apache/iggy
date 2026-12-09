@@ -91,6 +91,7 @@ mod persistence_state;
 mod poll_plans;
 mod polls;
 mod settings;
+mod whole_tail;
 
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
@@ -237,6 +238,9 @@ where
     /// The proof rows of the placed batches it committed, `None` until it
     /// commits one.
     pub(crate) fresh_proofs: Option<Box<crate::fresh_proofs::FreshProofs>>,
+    /// The highest whole batch this replica journaled, which a placed send
+    /// waits behind until the long-term log holds it.
+    pub(crate) whole_end: Cell<whole_tail::WholeEnd>,
     /// Number of the last manifest publish this partition started. It
     /// outlives the view, so the late result of an earlier view's publish is
     /// never taken for the one in flight.

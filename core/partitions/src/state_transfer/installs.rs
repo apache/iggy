@@ -1066,6 +1066,7 @@ where
         *self.segment_checksum_cache.borrow_mut() = memos;
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
+        self.forget_whole_end();
     }
 
     /// Keep the transferred chain, and count every installed segment, the
@@ -1137,6 +1138,7 @@ where
         self.set_repair(None);
         self.forget_recovered_commit();
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     fn recover_install_tail(&self, install: &PendingInstall, checkpoint: u64) {
@@ -1184,6 +1186,7 @@ where
         self.stats.set_current_offset(end);
         self.set_repair(None);
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     #[allow(clippy::too_many_lines)]

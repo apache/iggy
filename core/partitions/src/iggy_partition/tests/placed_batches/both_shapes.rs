@@ -170,6 +170,36 @@ async fn given_segments_of_both_shapes_when_booting_should_read_the_shape_of_eac
     assert_eq!(bounds, expected);
 }
 
+/// A booted replica finds the whole batches its segments hold, so it holds
+/// placed sends back behind the ones the long-term log lacks.
+#[compio::test]
+async fn given_whole_segments_above_the_floor_when_booting_should_hold_placed_sends_back() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(long_term_partition_on_disk(root.path())).await;
+    drop(partition);
+    let recovered = Box::pin(crate::load_long_term_segments(
+        &config,
+        IggyNamespace::new(1, 1, 0),
+        IggyByteSize::from(1024 * 1024u64),
+        false,
+        &PartitionStats::default(),
+        None,
+    ))
+    .await
+    .unwrap();
+    let directory = config.get_partition_path(1, 1, 0);
+    let mut booted = test_partition_with_replicas(3);
+    booted.set_places_batches(true);
+    booted.set_partition_dir(directory.clone());
+    booted.log.retire_front().unwrap();
+    crate::partition_storage::hydrate_partition_log(&mut booted, &directory, 1, 1, 0, recovered)
+        .await
+        .unwrap();
+
+    assert_eq!(segment_shapes(booted.log.segments()), MIXED_SEGMENTS);
+    assert!(booted.holds_unpublished_whole_batches());
+}
+
 #[compio::test]
 async fn given_segments_of_both_shapes_when_walking_them_for_a_transfer_should_take_each_shape() {
     let root = tempfile::tempdir().unwrap();
@@ -195,11 +225,13 @@ async fn given_segments_of_both_shapes_when_walking_them_for_a_transfer_should_t
 
 /// A long-term primary takes a send with its messages whatever its mode, and
 /// a send that was uploading when the partition stopped placing still
-/// commits as placed.
+/// commits as placed, once the long-term log holds the whole batch before
+/// it.
 #[compio::test]
 async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_commit_each_in_its_own_segment()
  {
-    let (_directory, mut partition) = Box::pin(placing_primary()).await;
+    let store = Box::pin(store_with(bytes::Bytes::new())).await;
+    let (_directory, mut partition) = Box::pin(placing_primary_with(&[], &store)).await;
     let config = repair_config();
     let whole = super::super::free_space::send_request(&partition);
 
@@ -209,11 +241,18 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
     Box::pin(settle_partition_io(&mut partition, &config)).await;
     partition.set_places_batches(false);
     assert!(partition.keeps_long_term_log());
+    Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
     assert!(partition.takes_placed_sends());
+    let head = partition.consensus().sequencer().current_sequence();
     let placed = placed_client_request(&partition, 2, 2);
     Box::pin(partition.on_placed_request(placed, None)).await;
-    assert_eq!(partition.consensus().sequencer().current_sequence(), 2);
-    partition.consensus().advance_commit_max(2);
+    assert_eq!(
+        partition.consensus().sequencer().current_sequence(),
+        head + 1
+    );
+    partition.consensus().advance_commit_max(head + 1);
     Box::pin(settle_partition_io(&mut partition, &config)).await;
 
     assert_eq!(partition.offset.load(Ordering::Acquire), 2);
@@ -221,6 +260,68 @@ async fn given_a_long_term_primary_when_it_takes_sends_of_both_shapes_should_com
         segment_shapes(partition.log.segments()),
         [(0, 0, false), (1, 2, true)]
     );
+}
+
+/// A placed batch at 0 and a whole one at 1 committed, and the partition
+/// places again. A placed batch at 2 would follow a whole batch that only
+/// the local disks hold, and an origin recovery after their loss would
+/// drop it although its messages and its proof survive. So the primary
+/// refuses placed sends until the long-term log holds the whole batch, and
+/// the next one commits at 2 above a floor of 1.
+#[compio::test]
+async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refuse_it_until_the_long_term_log_holds_the_whole_batch()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&[true, false])).await;
+    let config = repair_config();
+    assert!(partition.places_batches());
+    assert!(partition.holds_unpublished_whole_batches());
+    assert!(!partition.takes_placed_sends());
+    let head = partition.consensus().sequencer().current_sequence();
+
+    let (sender, refusal) = consensus::oneshot_channel();
+    let refused = placed_client_request(&partition, 2, 1);
+    Box::pin(partition.on_placed_request(refused, Some(sender))).await;
+
+    assert_eq!(partition.consensus().sequencer().current_sequence(), head);
+    assert_eq!(
+        refusal.await.unwrap().header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    let segment = Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
+    assert_eq!((segment.start_offset, segment.end_offset), (0, 1));
+    assert!(!partition.holds_unpublished_whole_batches());
+    assert!(partition.takes_placed_sends());
+    let head = partition.consensus().sequencer().current_sequence();
+    let placed = placed_client_request(&partition, 3, 1);
+    Box::pin(partition.on_placed_request(placed, None)).await;
+    assert_eq!(
+        partition.consensus().sequencer().current_sequence(),
+        head + 1
+    );
+    partition.consensus().advance_commit_max(head + 1);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.offset.load(Ordering::Acquire), 2);
+    assert_eq!(partition.long_term_floor(), Some(1));
+}
+
+/// A whole batch above the floor that a view change took back with the
+/// uncommitted tail no longer holds placed sends back.
+#[compio::test]
+async fn given_an_uncommitted_whole_batch_when_it_is_truncated_should_take_placed_sends_again() {
+    let (_directory, mut partition) = Box::pin(placing_primary()).await;
+    let whole = super::super::free_space::send_request(&partition);
+    Box::pin(partition.on_request(whole, None)).await;
+    assert!(partition.holds_unpublished_whole_batches());
+
+    Box::pin(partition.truncate_uncommitted_from(1))
+        .await
+        .unwrap();
+
+    assert!(!partition.holds_unpublished_whole_batches());
 }
 
 #[compio::test]

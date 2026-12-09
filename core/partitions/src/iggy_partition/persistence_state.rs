@@ -420,6 +420,7 @@ where
         if persistence.holds_commands() {
             self.log.journal().inner.retain_commands_from(checkpoint);
         }
+        self.forget_whole_end();
         if head > 0 {
             if self.consensus.replica_count() == 1 {
                 commit = head;
