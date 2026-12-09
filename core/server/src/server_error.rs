@@ -535,12 +535,14 @@ pub enum ServerError {
         source: iggy_object_store::ObjectStoreError,
     },
     #[error(
-        "tiered storage cannot start: the object store took a create-only put over the \
-         existing store identity object {key:?}, so it ignores conditional creates, which \
-         uploads rely on. Point tiered_storage.backend ({backend}) and tiered_storage.endpoint \
-         at a store that refuses a create over an existing object"
+        "tiered storage cannot start: the object store ignores a conditional put over the \
+         existing store identity object {key:?} ({source}), and uploads and partition \
+         manifests rely on both conditions. Point tiered_storage.backend ({backend}) and \
+         tiered_storage.endpoint at a store that refuses a create over an existing object \
+         and a replace of an object whose etag changed: If-None-Match and If-Match on s3, \
+         ifGenerationMatch on gcs"
     )]
-    TieredStorageConditionalCreate {
+    TieredStorageConditionalWrites {
         key: String,
         backend: configs::tiered_storage::TieredStorageBackend,
         #[source]

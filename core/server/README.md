@@ -817,7 +817,8 @@ bucket goes in the URL path or in the host name.
 The `gcs` backend keeps the objects in a Google Cloud Storage bucket, which
 `[tiered_storage.gcs]` names. It talks to the JSON API of GCS, never to its
 S3 interoperability endpoint: GCS takes a create-only put as its own
-`ifGenerationMatch=0` precondition, and the server relies on create-only puts.
+`ifGenerationMatch=0` precondition and a replace of one object version as
+`ifGenerationMatch` with its generation, and the server relies on both.
 An empty `endpoint` is Google Cloud Storage. An emulator, such as
 fake-gcs-server, takes its own URL and `auth = "none"`. On any endpoint but an
 `https` one of Google, every object goes up whole, because an emulator
@@ -978,7 +979,7 @@ on the bucket.
 
 At boot the server reads the store identity object `<prefix>/meta/identity`
 once. Only a missing bucket, rejected credentials or a store that ignores
-create-only puts stop the boot. If the store does not answer within
+conditional puts stop the boot. If the store does not answer within
 `request_timeout`, or 5 seconds at most, the server starts with the
 `object_store_unreachable` gauge at 1. The store identity check judges any
 other answer.
@@ -986,13 +987,26 @@ other answer.
 Fresh objects, segment uploads, the store identity object and recovery records
 are all written create-only, so of two writers that race on one key only one
 wins. A store that takes `If-None-Match` and overwrites anyway breaks that for
-all of them. So once the identity object holds this cluster's id, each node
-puts the same bytes once more, create-only, before its first upload, and the
-store must refuse that put. A store that takes it fails the check: the node
-runs no uploads or object deletes, and logs the settings to fix. At boot the
-probe sends the same put when the object is already there, and a store that
-takes it stops the boot. Either way the put writes the bytes that the object
-already holds.
+all of them. The manifest of each partition is replaced with `If-Match` on the
+etag its primary read, as described above, and a store that takes `If-Match`
+over another etag lets a deposed primary replace a newer manifest. Some
+S3-compatible stores decide `If-None-Match` and ignore `If-Match`. So the
+bucket must decide both: refuse a create-only put over an existing object,
+refuse a put with `If-Match` on an etag that the object does not have, and take
+one on the etag that it has. On S3 that is `If-None-Match: *` and `If-Match`,
+on GCS `ifGenerationMatch`, and the `fs` backend decides both itself.
+
+Once the identity object holds this cluster's id, each node puts the same
+bytes once more before its first upload: create-only, which the store must
+refuse, then with `If-Match` on an etag that differs from the object's in its
+last character, which the store must refuse, and with `If-Match` on the
+object's own etag, which the store must take. A store that does otherwise
+fails the check: the node runs no uploads or object deletes, and logs the
+settings to fix. The rule is the same for tiered and geo topics, because both
+publish their manifests the same way. At boot the probe sends the same puts
+when the object is already there, and a store that does otherwise stops the
+boot. Every one of these puts writes the bytes that the object already
+holds.
 
 The store identity object claims the prefix for one cluster. While replica 0 is
 the caught-up metadata primary and no topic keeps data in the store, it writes

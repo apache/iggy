@@ -201,6 +201,15 @@ the other datacenters pull its committed messages over a link, see
   `[tiered_storage.mock_s3]`, for benchmarks only: a restart loses every message of its geo topics,
   and no peer can read it. Create the bucket before the first start: a missing bucket stops the
   boot.
+- **The bucket decides conditional writes.** It must refuse a create-only put over an object
+  that exists, refuse a put with `If-Match` on an etag that the object does not have, and take
+  one on the etag that it has: `If-None-Match: *` and `If-Match` on S3, `ifGenerationMatch` on
+  GCS. Fresh objects and long-term segments are created only once, and each primary of a
+  partition replaces the manifest only over the one it read, so a deposed primary cannot replace
+  a newer one. Some S3-compatible stores decide `If-None-Match` and ignore `If-Match`. A node
+  puts its store identity object with each condition before its first upload, and a store that
+  does not decide them stops the boot or runs no uploads, see
+  [Tiered storage](../README.md#tiered-storage).
 - **The bucket must not share fate with the cluster that writes to it.** A geo topic is exactly
   as durable as its bucket: the messages are only there, and the replicas hold only where they
   sit. Use a store that outlives the site, such as a regional cloud object store. The server

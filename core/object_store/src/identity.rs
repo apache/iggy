@@ -120,6 +120,78 @@ impl StoreIdentity {
         Ok(())
     }
 
+    /// Check that `store` decides both conditions that writers which can
+    /// race rely on: [`Self::check_conditional_create`], then
+    /// [`Self::check_conditional_replace`]. Call it only once the object
+    /// under the identity key of `layout` holds this identity.
+    ///
+    /// # Errors
+    /// The error of the first check that fails.
+    pub async fn check_conditional_writes<S: ObjectStore>(
+        self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<(), ObjectStoreError> {
+        self.check_conditional_create(store, layout).await?;
+        self.check_conditional_replace(store, layout).await
+    }
+
+    /// Check that `store` honors [`PutMode::IfMatch`], by putting this
+    /// identity under the identity key of `layout` twice more: over an etag
+    /// that the object does not have, which the store must refuse, and over
+    /// the one it has, which it must take. Call it only once the object there
+    /// holds this identity: both puts write the same bytes again.
+    ///
+    /// The primary of a partition replaces its manifest this way, so a store
+    /// that ignores the condition lets a deposed primary replace a newer
+    /// manifest. Some S3-compatible stores take `If-None-Match` and ignore
+    /// `If-Match`.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the store took the put over the
+    /// wrong etag or refused the one over the right etag, and any other error
+    /// of a read or a put.
+    pub async fn check_conditional_replace<S: ObjectStore>(
+        self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<(), ObjectStoreError> {
+        let key = layout.identity_key();
+        let etag = store.get_range(&key, 0..MAX_IDENTITY_LEN).await?.etag;
+        let body = self.to_string();
+        let put_if_match = |etag: String| {
+            let options = PutOptions {
+                mode: PutMode::IfMatch(etag),
+                metadata: UserMetadata::default(),
+                crc32c: Some(crc32c::crc32c(body.as_bytes())),
+                ..PutOptions::default()
+            };
+            let body = PutBody::from_bytes(body.clone());
+            let key = key.clone();
+            async move { store.put(&key, body, &options).await }
+        };
+        match put_if_match(another_etag(&etag)).await {
+            Ok(_) => {
+                return Err(ObjectStoreError::Unsupported(format!(
+                    "conditional replaces: a put over {key:?} with an etag the object does not \
+                     have succeeded, so the store ignores If-Match"
+                )));
+            }
+            Err(ObjectStoreError::PreconditionFailed { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        match put_if_match(etag.clone()).await {
+            Ok(_) => Ok(()),
+            Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                Err(ObjectStoreError::Unsupported(format!(
+                    "conditional replaces: a put over {key:?} with the etag {etag:?} that a read \
+                     reported was refused, so the store does not take its own etags"
+                )))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Write this identity under the identity key of `layout`, over the
     /// object of the cluster that owned the root before.
     ///
@@ -190,6 +262,16 @@ impl IdentityRead {
     }
 }
 
+/// An etag of the same form as `etag` that differs from it in its last
+/// character, so a provider that parses an etag, as GCS parses a
+/// generation, takes it.
+fn another_etag(etag: &str) -> String {
+    let mut another = etag.to_owned();
+    let last = if another.pop() == Some('0') { '1' } else { '0' };
+    another.push(last);
+    another
+}
+
 impl fmt::Display for StoreIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{HEADER}")?;
@@ -234,8 +316,21 @@ mod tests {
     use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, PutOutcome};
 
     /// A store that takes every put as an overwrite, as a store does that
-    /// ignores `If-None-Match`.
-    struct IgnoresCondition(MemoryStore);
+    /// ignores `If-None-Match`, or with `honors_if_absent` only every put of
+    /// `If-Match`, as some S3-compatible stores do.
+    struct IgnoresCondition {
+        store: MemoryStore,
+        honors_if_absent: bool,
+    }
+
+    impl IgnoresCondition {
+        fn new(honors_if_absent: bool) -> Self {
+            Self {
+                store: MemoryStore::new(),
+                honors_if_absent,
+            }
+        }
+    }
 
     impl ObjectStore for IgnoresCondition {
         async fn put(
@@ -244,11 +339,14 @@ mod tests {
             body: PutBody,
             options: &PutOptions,
         ) -> Result<PutOutcome, ObjectStoreError> {
+            if self.honors_if_absent && options.mode == PutMode::IfAbsent {
+                return self.store.put(key, body, options).await;
+            }
             let overwrite = PutOptions {
                 mode: PutMode::Overwrite,
                 ..options.clone()
             };
-            self.0.put(key, body, &overwrite).await
+            self.store.put(key, body, &overwrite).await
         }
 
         async fn get_range(
@@ -256,19 +354,19 @@ mod tests {
             key: &str,
             range: Range<u64>,
         ) -> Result<ObjectRange, ObjectStoreError> {
-            self.0.get_range(key, range).await
+            self.store.get_range(key, range).await
         }
 
         async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
-            self.0.head(key).await
+            self.store.head(key).await
         }
 
         async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
-            self.0.delete(keys).await
+            self.store.delete(keys).await
         }
 
         async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
-            self.0.list(request).await
+            self.store.list(request).await
         }
     }
 
@@ -369,8 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn given_stores_that_decide_conditional_creates_when_checking_should_pass_and_keep_the_object()
-    {
+    fn given_stores_that_decide_conditional_writes_when_checking_should_pass_and_keep_the_object() {
         let directory = tempfile::tempdir().unwrap();
         let memory = MemoryStore::new();
         let mock_s3 = MockS3Store::new(MockS3Latency::default());
@@ -388,6 +485,15 @@ mod tests {
                 .await
                 .unwrap();
             OURS.check_conditional_create(&fs, &layout()).await.unwrap();
+            OURS.check_conditional_replace(&memory, &layout())
+                .await
+                .unwrap();
+            OURS.check_conditional_replace(&mock_s3, &layout())
+                .await
+                .unwrap();
+            OURS.check_conditional_replace(&fs, &layout())
+                .await
+                .unwrap();
 
             assert_eq!(
                 StoreIdentity::read(&fs, &layout()).await.unwrap(),
@@ -400,7 +506,7 @@ mod tests {
 
     #[test]
     fn given_store_that_ignores_the_condition_when_checking_should_refuse_as_unsupported() {
-        let store = IgnoresCondition(MemoryStore::new());
+        let store = IgnoresCondition::new(false);
         assert!(block_on(OURS.claim(&store, &layout())).unwrap());
 
         let result = block_on(OURS.check_conditional_create(&store, &layout()));
@@ -414,6 +520,48 @@ mod tests {
             IdentityRead::Found(OURS),
             "the put wrote the same bytes again"
         );
+    }
+
+    /// A store that honors `If-None-Match` and ignores `If-Match` passes the
+    /// check of conditional creates and fails the one of conditional
+    /// replaces. One that ignores both fails both.
+    #[test]
+    fn given_stores_that_ignore_if_match_when_checking_replaces_should_refuse_as_unsupported() {
+        for honors_if_absent in [true, false] {
+            let store = IgnoresCondition::new(honors_if_absent);
+            assert!(block_on(OURS.claim(&store, &layout())).unwrap());
+
+            let create = block_on(OURS.check_conditional_create(&store, &layout()));
+            let replace = block_on(OURS.check_conditional_replace(&store, &layout()));
+
+            assert_eq!(create.is_ok(), honors_if_absent, "{create:?}");
+            assert!(
+                matches!(&replace, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("ignores If-Match")),
+                "{replace:?}"
+            );
+            assert_eq!(
+                block_on(StoreIdentity::read(&store, &layout())).unwrap(),
+                IdentityRead::Found(OURS),
+                "the puts wrote the same bytes again"
+            );
+        }
+    }
+
+    /// The wrong etag of the check has the form of the right one, so a
+    /// provider that parses an etag sends it.
+    #[test]
+    fn given_etags_when_making_another_should_differ_in_the_last_character_only() {
+        for (etag, another) in [
+            ("1700000000000042", "1700000000000040"),
+            ("1700000000000040", "1700000000000041"),
+            (
+                "9b2cf535f27731c974343645a3985328",
+                "9b2cf535f27731c974343645a3985320",
+            ),
+            ("", "0"),
+        ] {
+            assert_eq!(another_etag(etag), another);
+        }
     }
 
     #[test]
