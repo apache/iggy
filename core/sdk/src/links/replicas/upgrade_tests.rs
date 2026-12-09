@@ -1015,6 +1015,35 @@ async fn given_a_link_that_lived_for_reestablish_after_when_later_links_close_sh
     assert_eq!(attempts(&links, 1).len(), LIVES.len());
 }
 
+/// A sign-in on slot 0 closes the link of slot 1, which carries the old
+/// session. No link and no server failed, so these closes never reach the
+/// cap.
+#[tokio::test(start_paused = true)]
+async fn given_both_slots_on_shared_memory_when_new_sessions_close_the_other_link_past_the_cap_should_move_it_again()
+ {
+    const SESSION_CHANGES: usize = MAX_FAILURES + 1;
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link; SESSION_CHANGES + 1]);
+    links.connect().await.unwrap();
+    eventually("both slots move to shared memory", || {
+        is_shared_memory(&links, 0) && is_shared_memory(&links, 1)
+    })
+    .await;
+    let sign_in_link = slot_link(&links, 0).unwrap();
+
+    for change in 1..=SESSION_CHANGES {
+        links.shared.session.reset().unwrap();
+        links.shared.sign_in(&sign_in_link).await.unwrap();
+
+        eventually(
+            &format!("slot 1 moves again after session change {change}"),
+            || attempts(&links, 1).len() == change + 1 && is_shared_memory(&links, 1),
+        )
+        .await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_slot_that_stays_on_tcp_when_it_redials_should_stay_until_the_client_connects_again()
  {
