@@ -1090,7 +1090,8 @@ cluster's local log is its only copy, see [Create a geo topic](#create-a-geo-top
 The partition keeps its local segments until the rewrite covers them. Past that point
 `local_retention_age` and `local_retention_size` remove whole local segments, as on a tiered
 topic, and a poll below what the disk holds reads the long-term segments from the bucket. A
-segment above the rewrite is never removed.
+segment above the rewrite is never removed. The same limits apply to a topic in the `geo` mode,
+whose local segments the rewrite covers in the same way.
 
 The partition's manifest also says that the partition may hold messages that only the local
 disks hold, which an [origin recovery](#recover-an-origin-that-lost-its-disks) cannot bring
