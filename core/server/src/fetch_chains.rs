@@ -37,6 +37,11 @@ use std::fmt;
 /// waits on. A read after a forgotten chain reads from its own offset.
 const MAX_CHAINS_PER_CONNECTION: usize = 4096;
 
+/// How many new partitions a connection whose chains all wait on reads
+/// leaves without a chain before it looks for settled ones again, so that
+/// a full map costs no scan on every link.
+const LINKS_BETWEEN_PRUNES: usize = MAX_CHAINS_PER_CONNECTION / 16;
+
 /// Where a read of a chain ends, which is where the read after it starts.
 #[derive(Clone)]
 pub struct ChainEnd(Shared<oneshot::Receiver<Settled>>);
@@ -74,8 +79,15 @@ impl ChainEnd {
         }
     }
 
+    /// What the read settled to, once its ticket sent it. `Shared::peek`
+    /// sees a value only after some clone polled the future, and nothing
+    /// polls the last read of a chain while it waits in the map.
+    fn settled(&self) -> Option<Result<Settled, oneshot::Canceled>> {
+        self.0.clone().now_or_never()
+    }
+
     fn is_settled(&self) -> bool {
-        self.0.peek().is_some()
+        self.settled().is_some()
     }
 }
 
@@ -86,19 +98,18 @@ fn settled_after(floor: u64, previous: ChainEnd) -> Settled {
     let mut floor = floor;
     let mut previous = previous;
     loop {
-        let next = match previous.0.peek() {
+        match previous.settled() {
             None => return Settled::After { floor, previous },
             Some(Err(_)) => return Settled::At(floor),
-            Some(Ok(Settled::At(end))) => return Settled::At((*end).max(floor)),
+            Some(Ok(Settled::At(end))) => return Settled::At(end.max(floor)),
             Some(Ok(Settled::After {
                 floor: earlier,
-                previous,
+                previous: before,
             })) => {
-                floor = floor.max(*earlier);
-                previous.clone()
+                floor = floor.max(earlier);
+                previous = before;
             }
-        };
-        previous = next;
+        }
     }
 }
 
@@ -106,12 +117,16 @@ fn settled_after(floor: u64, previous: ChainEnd) -> Settled {
 #[derive(Default, Clone)]
 pub struct FetchChains {
     tails: AHashMap<IggyNamespace, ChainEnd>,
+    /// New partitions to leave without a chain before the next look for
+    /// settled chains.
+    unchained_left: usize,
 }
 
 impl fmt::Debug for FetchChains {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchChains")
             .field("chains", &self.tails.len())
+            .field("unchained_left", &self.unchained_left)
             .finish()
     }
 }
@@ -119,17 +134,40 @@ impl fmt::Debug for FetchChains {
 impl FetchChains {
     /// Make a read of `namespace` the last of its chain. With `after`, it
     /// continues the chain and gets the end of the read before it, if any.
+    /// A partition that finds every chain of a full map waiting on a read
+    /// gets no chain: its reads start at their own offsets.
     pub fn link(&mut self, namespace: IggyNamespace, after: bool) -> ChainLink {
-        if self.tails.len() >= MAX_CHAINS_PER_CONNECTION && !self.tails.contains_key(&namespace) {
-            self.tails.retain(|_, tail| !tail.is_settled());
-        }
         let (sender, receiver) = oneshot::channel();
-        let tail = ChainEnd(receiver.shared());
-        let previous = self.tails.insert(namespace, tail);
+        let unchained = ChainLink {
+            previous: None,
+            sender: Some(sender),
+        };
+        if !self.tails.contains_key(&namespace) && !self.make_room() {
+            return unchained;
+        }
+        let previous = self.tails.insert(namespace, ChainEnd(receiver.shared()));
         ChainLink {
             previous: previous.filter(|_| after),
-            sender: Some(sender),
+            ..unchained
         }
+    }
+
+    /// Whether the map takes one more chain, after it forgets the settled
+    /// ones when it is full.
+    fn make_room(&mut self) -> bool {
+        if self.tails.len() < MAX_CHAINS_PER_CONNECTION {
+            return true;
+        }
+        if self.unchained_left > 0 {
+            self.unchained_left -= 1;
+            return false;
+        }
+        self.tails.retain(|_, tail| !tail.is_settled());
+        if self.tails.len() < MAX_CHAINS_PER_CONNECTION {
+            return true;
+        }
+        self.unchained_left = LINKS_BETWEEN_PRUNES;
+        false
     }
 }
 
@@ -271,6 +309,51 @@ mod tests {
             .previous()
             .expect("the second read follows the first");
         assert_eq!(block_on(previous.resolve(8)), 10);
+    }
+
+    fn fill(chains: &mut FetchChains, count: usize) -> Vec<ChainTicket> {
+        (0..count)
+            .map(|index| {
+                let namespace = IggyNamespace::from_raw(1_000 + index as u64);
+                let mut ticket = ChainTicket::new(1, 0, chains.link(namespace, false));
+                ticket.start = Some(0);
+                ticket
+            })
+            .collect()
+    }
+
+    #[test]
+    fn given_a_full_map_of_settled_chains_nobody_polled_when_a_new_partition_links_should_forget_them()
+     {
+        let mut chains = FetchChains::default();
+        let mut tickets = fill(&mut chains, MAX_CHAINS_PER_CONNECTION);
+        for ticket in &mut tickets {
+            ticket.settle(Some(5));
+        }
+
+        let _new = ticket(&mut chains, false, 10);
+
+        assert_eq!(chains.tails.len(), 1);
+        assert!(chains.tails.contains_key(&namespace()));
+    }
+
+    #[test]
+    fn given_a_full_map_of_waiting_chains_when_new_partitions_link_should_stay_bounded_and_chain_none_of_them()
+     {
+        let mut chains = FetchChains::default();
+        let _waiting = fill(&mut chains, MAX_CHAINS_PER_CONNECTION);
+
+        let first = ticket(&mut chains, false, 10);
+        let second = ticket(&mut chains, true, 10);
+        let more: Vec<ChainLink> = (0..LINKS_BETWEEN_PRUNES * 2)
+            .map(|index| chains.link(IggyNamespace::from_raw(100_000 + index as u64), true))
+            .collect();
+
+        assert_eq!(chains.tails.len(), MAX_CHAINS_PER_CONNECTION);
+        assert!(!chains.tails.contains_key(&namespace()));
+        assert!(second.previous().is_none());
+        assert!(more.iter().all(|link| link.previous.is_none()));
+        drop(first);
     }
 
     #[test]
