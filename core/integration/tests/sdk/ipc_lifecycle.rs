@@ -63,7 +63,7 @@ const USERNAME: &str = "link-user";
 const CLIENT_LOG_FILE: &str = "test_stdout.log";
 const LINK_READY: &str = "The shared memory link to replica 0 is ready.";
 const NO_SERVER_WITH_THE_KEY: &str =
-    "Replica 0 stays on TCP: no server with this key has a shared memory link on this host";
+    "Replica 0 stays on TCP: no server with a shared memory link on this host has the key";
 const REFUSED_AS_WRONG_SERVER: &str =
     "Replica 0 stays on TCP: the server refused the connection: WrongServer";
 const IPC_ENABLED_KEY: &str = "ipc.enabled";

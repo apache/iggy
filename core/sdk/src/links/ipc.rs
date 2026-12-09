@@ -98,9 +98,10 @@ static WATCH: StdMutex<Watch> = StdMutex::new(Watch::new());
 /// Why an upgrade gave no link. Its text is for the log line of the slot.
 #[derive(Debug)]
 pub(crate) enum Reason {
-    /// No connect service has the key of the server: the server runs on
-    /// another host, has the link off, or was built with another key.
-    NotOnThisHost,
+    /// No connect service has this key, which the client built for the
+    /// server: the server runs on another host, has the link off, or was
+    /// built with another key.
+    NotOnThisHost(ServerKey),
     Name(NameError),
     Node(NodeCreationFailure),
     Connect(ConnectServiceError),
@@ -131,7 +132,7 @@ impl Reason {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::NoAnswer(_) => true,
-            Self::NotOnThisHost
+            Self::NotOnThisHost(_)
             | Self::Name(_)
             | Self::Node(_)
             | Self::Request(_)
@@ -170,9 +171,10 @@ impl Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotOnThisHost => {
-                f.write_str("no server with this key has a shared memory link on this host")
-            }
+            Self::NotOnThisHost(key) => write!(
+                f,
+                "no server with a shared memory link on this host has the key {key}"
+            ),
             Self::Name(error) => error.fmt(f),
             Self::Node(error) => write!(f, "cannot create the node of this process: {error}"),
             Self::Connect(error) => error.fmt(f),
@@ -246,7 +248,7 @@ async fn upgrade_with(
         // The files of the node outlive the process, and only a server on
         // this host removes them. So a host without the server gets none.
         if !connect::exists::<ClientService>(&config, &handshake.key).map_err(Reason::Connect)? {
-            return Err(Reason::NotOnThisHost);
+            return Err(Reason::NotOnThisHost(handshake.key));
         }
         // The pool size comes with the reply, and the join tests the space
         // for it. This test covers the node, the ports and the services
@@ -397,7 +399,7 @@ impl Handshake {
             // this open.
             let service = connect::open(&node, &self.key).map_err(|error| match error {
                 ConnectServiceError::Open(RequestResponseOpenError::DoesNotExist) => {
-                    Reason::NotOnThisHost
+                    Reason::NotOnThisHost(self.key.clone())
                 }
                 other => Reason::Connect(other),
             })?;

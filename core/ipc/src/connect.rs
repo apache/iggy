@@ -69,7 +69,9 @@ pub enum ConnectServiceError {
     Open(RequestResponseOpenError),
     /// iceoryx2 refuses the server port. A second live server with the same
     /// key is such a case.
-    #[error("cannot create the server port of the connect service: {0}")]
+    #[error(
+        "cannot create the server port of the connect service: {0}. Another server on this host can hold the same key, and a different ipc.name gives this server its own key."
+    )]
     Server(ServerCreateError),
     /// iceoryx2 refuses a client port. A full client limit is such a case,
     /// and it ends when another handshake ends.
