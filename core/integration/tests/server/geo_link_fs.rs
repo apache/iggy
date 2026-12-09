@@ -156,21 +156,16 @@ async fn given_a_geo_link_topic_when_created_should_report_a_tiered_persisted_to
     )
     .await
     .expect("a geo_link topic that names the tiered storage it has anyway");
-    let geo_tiered = tcp
-        .create_topic(
-            &stream,
-            "geo-tiered",
-            &TopicCreateOptions {
-                geo_mode: Some(GeoMode::GeoTiered),
-                ..geo_link_options()
-            },
-        )
-        .await
-        .expect_err("the geo_tiered mode was accepted");
-    assert!(
-        matches!(geo_tiered, IggyError::FeatureUnavailable),
-        "{geo_tiered}"
-    );
+    tcp.create_topic(
+        &stream,
+        "geo-tiered",
+        &TopicCreateOptions {
+            geo_mode: Some(GeoMode::GeoTiered),
+            ..geo_link_options()
+        },
+    )
+    .await
+    .expect("a geo_tiered topic beside the geo_link ones");
 }
 
 /// A cluster that dials another one checks this answer against the peer it

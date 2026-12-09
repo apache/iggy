@@ -404,11 +404,11 @@ async fn given_a_geo_topic_when_changing_it_should_take_new_partitions_and_keep_
         .expect("the topic keeps its name");
     assert_eq!(details.partitions_count, 2);
 
-    // The cluster can hold geo topics now, and still refuses the mode
-    // clients cannot pick yet.
+    // The cluster can hold geo topics now, in every mode it has no other
+    // condition for.
     assert_eq!(
         create_geo_topic(&client, &stream, "geo-tiered", Some(GeoMode::GeoTiered)).await,
-        Err(IggyError::FeatureUnavailable)
+        Ok(())
     );
 }
 
