@@ -364,6 +364,11 @@ async fn connect_bridge(
              in the clear; set IGGY_KAFKA_IGGY_TLS_ENABLED=true to encrypt it"
         );
     }
+    info!(
+        ipc = config.ipc,
+        ipc_name = %config.ipc_name,
+        "shared memory link of the bridge clients (IGGY_KAFKA_IGGY_IPC_ENABLED)"
+    );
     let bridge = retry_until("connect the Iggy bridge", give_up, || {
         IggyBridge::connect(config.clone())
     })

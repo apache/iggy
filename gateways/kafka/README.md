@@ -656,6 +656,15 @@ see these lines in the gateway log, set `RUST_LOG=info,iggy::links=info`. The li
 encrypt. With `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, the bridge stays on TLS unless you also set
 `IGGY_KAFKA_IGGY_IPC_ENABLED=true`. The SASL credential check always uses TCP.
 
+Each bridge client on the link takes a pool in `/dev/shm`: 768 KiB on the side of the gateway and
+960 KiB on the side of the server, at the default `ipc.chunk_size` of the server (64 KiB). The
+gateway opens one client for each producer session (`IGGY_KAFKA_PRODUCE_SESSIONS`), one for each
+fetch slot (`IGGY_KAFKA_FETCH_SLOTS`) and a few shared clients. With the defaults and all clients
+open, the pools take about 440 MiB of `/dev/shm`. The kernel counts each pool toward the memory
+limit of the process that owns it. For other chunk sizes and for the free space that a setup
+needs, see the Memory section of [`networking.mdx`](../../docs/server/networking.mdx). At start,
+the gateway logs the value of `IGGY_KAFKA_IGGY_IPC_ENABLED` that it uses.
+
 Client side, for example with `kcat`:
 
 ```bash
