@@ -46,6 +46,7 @@ use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, RoutedRequestHeader};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, MaxTopicSize};
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::stream::Streams;
 use partitions::{LONG_TERM_SEGMENT_BYTES, LocalEnvelope};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -148,7 +149,8 @@ pub fn stage_owned_partitions(
         let max_bytes = budget.map(|budget| budget.max_bytes);
         if let Some(created_revision) = long_term {
             let retention = (message_expiry, max_bytes);
-            stage_long_term_passes(shard, namespace, created_revision, now, retention);
+            let local = long_term_local_envelope(streams, namespace, partition_count);
+            stage_long_term_passes(shard, namespace, created_revision, now, retention, local);
         }
 
         if let Some((age, size)) =
@@ -286,7 +288,8 @@ fn report_floored_budget(
 /// (its expiry and the partition's byte budget), publishes what it stored,
 /// and deletes the objects of the segments its long-term log stopped listing.
 /// A replica that is not the partition's primary only follows the trim: it
-/// removes its own segments of placed batches below it.
+/// removes its own segments below it, and those below the long-term floor
+/// that left `local`.
 ///
 /// The retention pass is staged whatever the policy, so a replica follows a
 /// trim that committed before the policy was taken away.
@@ -296,13 +299,44 @@ fn stage_long_term_passes(
     created_revision: u64,
     now: IggyTimestamp,
     retention: (IggyExpiry, Option<u64>),
+    local: Option<LocalEnvelope>,
 ) {
-    let (message_expiry, max_bytes) = retention;
     shard.request_rewrite_segments(namespace, created_revision);
-    shard.request_retain_long_term(namespace, created_revision, now, message_expiry, max_bytes);
+    if let Some(local) = local {
+        shard.request_retain_long_term_within(namespace, created_revision, now, retention, local);
+    } else {
+        let (message_expiry, max_bytes) = retention;
+        shard.request_retain_long_term(namespace, created_revision, now, message_expiry, max_bytes);
+    }
     shard.request_publish_manifest(namespace, created_revision, now);
     // The long-term log alone bounds these deletes, so no watermark.
     shard.request_delete_objects(namespace, created_revision, now, 0);
+}
+
+/// What one partition of a topic that keeps the long-term log keeps on local
+/// disk of its segments at or below the long-term floor: the topic's
+/// `local_retention_age` and its share of `local_retention_size`. `None`
+/// when the topic keeps them all.
+fn long_term_local_envelope(
+    streams: &Streams,
+    namespace: IggyNamespace,
+    partition_count: usize,
+) -> Option<LocalEnvelope> {
+    let (age, size) = streams.read(|inner| {
+        let resolved = &inner
+            .items
+            .get(namespace.stream_id())?
+            .topics
+            .get(namespace.topic_id())?
+            .resolved;
+        Some((resolved.local_retention_age, resolved.local_retention_size))
+    })?;
+    let envelope = local_envelope(age, size, partition_count);
+    let keeps_all = matches!(
+        envelope.age,
+        IggyExpiry::NeverExpire | IggyExpiry::ServerDefault
+    ) && envelope.size.is_none();
+    (!keeps_all).then_some(envelope)
 }
 
 /// What one partition of a tiered topic keeps on local disk. The topic's

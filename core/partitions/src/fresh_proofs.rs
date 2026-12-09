@@ -84,6 +84,14 @@ impl FreshProofs {
         self.prune(long_term_floor);
     }
 
+    /// Note that the whole batch from `base_offset` to before `end_offset`
+    /// committed. It needs no row, and the next placed row follows it.
+    pub fn pass(&mut self, base_offset: u64, end_offset: u64) {
+        if self.next_offset == Some(base_offset) {
+            self.next_offset = Some(end_offset);
+        }
+    }
+
     /// Drop the rows no reader needs a proof for: those below the highest
     /// claim and those that `long_term_floor` covers.
     pub fn prune(&mut self, long_term_floor: Option<u64>) {
@@ -513,5 +521,19 @@ mod tests {
         proofs.unwant();
         assert!(proofs.take_wanted(2), "asked again after leading stopped");
         assert!(!FreshProofs::default().take_wanted(3), "no rows held");
+    }
+
+    #[test]
+    fn given_a_whole_batch_between_placed_ones_when_committing_should_keep_the_rows_as_one_run() {
+        let mut proofs = FreshProofs::default();
+        proofs.commit(row(0, 2), 0, None);
+        proofs.pass(2, 4);
+        proofs.commit(row(4, 1), 0, None);
+
+        assert_eq!(offsets(&proofs), [0, 4]);
+        assert_eq!(proofs.next_offset(), Some(5));
+        assert!(proofs.covers(5, None));
+        proofs.pass(5, 6);
+        assert!(proofs.covers(6, None));
     }
 }

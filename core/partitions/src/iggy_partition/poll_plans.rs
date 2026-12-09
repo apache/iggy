@@ -24,10 +24,13 @@ use crate::poll_plan::{
 use crate::remote_segments::RemoteRange;
 use crate::segment::{Segment, SegmentLocation};
 use crate::{Partition, PollQueryResult, PollingArgs, PollingConsumer};
+use iggy_binary_protocol::placement;
+use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::PollingKind;
 use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::send_messages::decode_prepare_batch_trusted;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -220,7 +223,7 @@ where
             }
         }
 
-        if self.places_batches() {
+        if self.keeps_long_term_log() && !self.polls_whole_tail(&query) {
             return PollPlan {
                 commit_offset,
                 context,
@@ -392,6 +395,42 @@ where
         self.log.journal().inner.get_sync(query)
     }
 
+    /// Whether an offset poll of a long-term partition starts in its local
+    /// segments and above every placed batch it holds, so the disk and
+    /// journal tier read it with their cached handles. Placed batches only
+    /// the placed read puts back together.
+    fn polls_whole_tail(&self, query: &MessageLookup) -> bool {
+        let MessageLookup::Offset { offset, .. } = *query else {
+            return false;
+        };
+        let segments = self.log.segments();
+        if segments.first().is_none_or(|first| {
+            first.location != SegmentLocation::Local || first.start_offset > offset
+        }) {
+            return false;
+        }
+        let placed_segment_reaches = segments.iter().any(|segment| {
+            segment.holds_placed && segment.size.as_bytes_u64() > 0 && segment.end_offset >= offset
+        });
+        if placed_segment_reaches {
+            return false;
+        }
+        self.log.journal().inner.with_entries(|entries| {
+            let newest_placed = entries.iter().rev().find(|entry| {
+                super::peek_operation(entry) == Operation::SendMessages
+                    && entry
+                        .as_slice()
+                        .get(size_of::<PrepareHeader>()..)
+                        .is_some_and(placement::is_placed)
+            });
+            newest_placed.is_none_or(|entry| {
+                decode_prepare_batch_trusted(entry.as_slice()).is_ok_and(|batch| {
+                    batch.header.base_offset + u64::from(batch.header.message_count) <= offset
+                })
+            })
+        })
+    }
+
     /// What a poll of this partition reads when it places its batches: its
     /// segments that hold a batch, and the placed batches still in its
     /// journal. Taken under the partition borrow, so the read runs without.
@@ -429,6 +468,7 @@ where
                 end_offset: segment.end_offset,
                 max_timestamp: segment.max_timestamp,
                 size: segment.size.as_bytes_u64(),
+                holds_placed: segment.holds_placed,
             })
             .collect();
         crate::placed_read::PlacedReadPlan {

@@ -1566,6 +1566,9 @@ pub enum LifecycleFrame {
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
+        /// What the partition keeps of its segments at or below the
+        /// long-term floor. `None` keeps them until the trim point passes.
+        local: Option<partitions::LocalEnvelope>,
     },
 }
 

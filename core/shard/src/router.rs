@@ -1618,13 +1618,14 @@ where
                 now,
                 message_expiry,
                 max_bytes,
+                local,
             } => {
                 self.on_retain_long_term(
                     namespace,
                     created_revision,
                     now,
-                    message_expiry,
-                    max_bytes,
+                    (message_expiry, max_bytes),
+                    local,
                 )
                 .await;
             }

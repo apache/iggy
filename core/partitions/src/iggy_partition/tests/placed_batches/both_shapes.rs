@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use iggy_common::PollingStrategy;
+use std::collections::BTreeSet;
 
 /// Which of the five one-message batches of [`mixed_records`] are placed.
 const MIXED_SHAPES: [bool; 5] = [true, true, false, false, true];
@@ -26,13 +28,60 @@ const MIXED_SEGMENTS: [(u64, u64, bool); 3] = [(0, 1, true), (2, 3, false), (4, 
 
 /// Five one-message batches, placed or whole as [`MIXED_SHAPES`] says.
 pub(super) fn mixed_records() -> (Vec<Vec<u8>>, bytes::Bytes) {
-    let (whole, placed, object) = whole_and_placed(MIXED_SHAPES.len() as u64);
-    let records = MIXED_SHAPES
-        .iter()
-        .zip(whole.into_iter().zip(placed))
-        .map(|(&is_placed, (whole, placed))| if is_placed { placed } else { whole })
-        .collect();
+    let (records, _, object) = shaped_records(&MIXED_SHAPES);
     (records, object)
+}
+
+/// One one-message batch for each of `shapes`, placed where it says so and
+/// whole elsewhere, the same batches all whole, and the fresh object of the
+/// placed ones.
+fn shaped_records(shapes: &[bool]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
+    let (whole, placed, object) = whole_and_placed(shapes.len() as u64);
+    let records = shapes
+        .iter()
+        .zip(whole.iter().zip(placed))
+        .map(|(&is_placed, (whole, placed))| if is_placed { placed } else { whole.clone() })
+        .collect();
+    (records, whole, object)
+}
+
+/// A primary alone in its group that committed the batches of `shapes`,
+/// with the store that holds their fresh object and the same batches whole.
+async fn long_term_primary_of(
+    shapes: &[bool],
+) -> (
+    tempfile::TempDir,
+    IggyPartition<IggyMessageBus>,
+    Rc<iggy_object_store::MemoryStore>,
+    Vec<Vec<u8>>,
+) {
+    let (records, whole, object) = shaped_records(shapes);
+    let store = Box::pin(store_with(object)).await;
+    let (directory, partition) = Box::pin(placing_primary_with(&records, &store)).await;
+    (directory, partition, store, whole)
+}
+
+/// Drop every committed entry of the journal, so reads go to the segments.
+fn evict_journal(partition: &mut IggyPartition<IggyMessageBus>) {
+    let resident = partition.log.journal().inner.resident_entries().len();
+    partition.evict_committed_prefix(resident);
+    assert!(
+        partition
+            .log
+            .journal()
+            .inner
+            .resident_message_entries()
+            .is_empty()
+    );
+}
+
+fn is_placed_tier(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) -> bool {
+    let args = PollingArgs::new(strategy, 10, false);
+    let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    matches!(plan.tier, crate::poll_plan::PollTier::Placed { .. })
 }
 
 /// A partition that keeps the long-term log under `root`, where boot
@@ -189,4 +238,164 @@ async fn given_a_long_term_backup_when_batches_of_both_shapes_arrive_should_jour
         .unwrap();
 
     assert_eq!(partition.dirty_offset.load(Ordering::Relaxed), 1);
+}
+
+#[compio::test]
+async fn given_segments_of_both_shapes_and_the_journal_when_polling_should_read_what_whole_batches_give()
+ {
+    let (_directory, mut partition, _store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+    let expected = Box::pin(polls_of_whole_batches(&whole)).await;
+    // A topic switched to whole batches reads its placed ones all the same.
+    partition.set_places_batches(false);
+
+    assert_eq!(segment_shapes(partition.log.segments()), MIXED_SEGMENTS);
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
+    evict_journal(&mut partition);
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
+}
+
+#[compio::test]
+async fn given_whole_batches_after_the_last_placed_one_when_polling_them_by_offset_should_read_them_as_any_partition()
+ {
+    let (_directory, mut partition, _store, whole) =
+        Box::pin(long_term_primary_of(&[true, false, false, false, false])).await;
+    let expected = Box::pin(polls_of_whole_batches(&whole)).await;
+
+    assert!(is_placed_tier(&mut partition, PollingStrategy::offset(0)));
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(1)));
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(3)));
+    assert!(is_placed_tier(
+        &mut partition,
+        PollingStrategy::timestamp(IggyTimestamp::from(0))
+    ));
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
+}
+
+/// The long-term segment a rewrite stores for the batches of
+/// [`MIXED_SHAPES`], read from the journal or, with `from_segments`, from the
+/// local segments alone, and the segment whole batches give.
+async fn rewritten_mixed_log(from_segments: bool) -> (Vec<u8>, Vec<u8>) {
+    let (_directory, mut partition, store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+    let expected_log = Box::pin(log_of_whole_batches(&whole)).await;
+    if from_segments {
+        evict_journal(&mut partition);
+    }
+
+    let segment = Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
+
+    assert_eq!((segment.start_offset, segment.end_offset), (0, 4));
+    let log = Box::pin(object_bytes(
+        &store,
+        &long_term_key(0, 4, iggy_object_store::SegmentObject::Log),
+    ))
+    .await;
+    (log, expected_log)
+}
+
+#[compio::test]
+async fn given_batches_of_both_shapes_when_rewriting_should_store_the_segment_whole_batches_give() {
+    let (log, expected_log) = Box::pin(rewritten_mixed_log(false)).await;
+    assert_eq!(log, expected_log);
+    let (log, expected_log) = Box::pin(rewritten_mixed_log(true)).await;
+    assert_eq!(log, expected_log);
+}
+
+#[compio::test]
+async fn given_batches_of_both_shapes_when_counting_the_backlog_should_count_every_batch() {
+    let (_directory, mut partition, _store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+
+    let (id, walk) = partition.begin_backlog_walk().unwrap();
+    partition.finish_backlog_walk(id, walk.run().await);
+
+    let all: u64 = whole.iter().map(|record| record.len() as u64).sum();
+    assert_eq!(partition.long_term_backlog(), Some(all));
+}
+
+#[compio::test]
+async fn given_segments_of_both_shapes_when_the_sweep_asks_should_name_the_objects_of_the_placed_batches_above_the_floor()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+
+    let in_use = partition.fresh_objects_in_use().unwrap().read().await;
+    assert_eq!(in_use, Ok(BTreeSet::from([FRESH_OBJECT])));
+
+    Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
+    let in_use = partition.fresh_objects_in_use().unwrap().read().await;
+    assert_eq!(in_use, Ok(BTreeSet::new()));
+}
+
+/// A whole batch needs no proof row, and the rows of the placed batches on
+/// either side of it stay one run.
+#[compio::test]
+async fn given_whole_batches_between_placed_ones_when_proving_should_keep_a_row_for_each_placed_one_only()
+ {
+    let (_directory, partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+
+    assert!(!partition.needs_proof_walk());
+    let walked = partition
+        .placed_read_plan(None)
+        .proof_rows(0, 4)
+        .await
+        .unwrap();
+    let rows: Vec<_> = walked.rows.iter().map(|row| row.base_offset).collect();
+    assert_eq!(rows, [0, 1, 4]);
+    assert_eq!((walked.from, walked.end), (0, 5));
+}
+
+/// Local retention removes only what the long-term log holds, and a poll
+/// below the floor reads the long-term segment.
+#[compio::test]
+async fn given_local_retention_when_removing_should_remove_only_the_segments_at_or_below_the_floor()
+{
+    let (_directory, mut partition, store, whole) =
+        Box::pin(long_term_primary_of(&MIXED_SHAPES)).await;
+    let expected = Box::pin(polls_of_whole_batches(&whole)).await;
+    let config = repair_config();
+    let keep_nothing = crate::LocalEnvelope {
+        age: IggyExpiry::NeverExpire,
+        size: Some(0),
+    };
+    let now = IggyTimestamp::now();
+
+    // Without a floor the long-term log holds none of them.
+    assert_eq!(partition.local_retention_end(now, keep_nothing), None);
+    let segment = Box::pin(store_segment_up_to(&mut partition, &store, 3)).await;
+    let command = partition.publish_segment_request(&segment, 1).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+    assert_eq!(partition.long_term_floor(), Some(3));
+    let keep_all = crate::LocalEnvelope {
+        age: IggyExpiry::NeverExpire,
+        size: None,
+    };
+    assert_eq!(partition.local_retention_end(now, keep_all), None);
+
+    Box::pin(partition.remove_local_segments(now, keep_nothing)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(
+        segment_shapes(partition.log.segments()),
+        [MIXED_SEGMENTS[2]]
+    );
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        expected
+    );
 }

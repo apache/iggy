@@ -630,6 +630,51 @@ where
         }
     }
 
+    /// Remove the leading sealed segments at or below the long-term floor
+    /// that left `envelope`, on any replica: their messages stay readable
+    /// from the long-term segments. Nothing above the floor leaves.
+    ///
+    /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
+    pub async fn remove_local_segments(
+        &mut self,
+        now: IggyTimestamp,
+        envelope: LocalEnvelope,
+    ) -> SegmentRemoval {
+        match self.local_retention_end(now, envelope) {
+            Some(through) => self.remove_sealed_segments_up_to(through).await,
+            None => SegmentRemoval::default(),
+        }
+    }
+
+    /// The end offset of the last segment [`Self::remove_local_segments`]
+    /// removes: the run of leading sealed segments at or below the long-term
+    /// floor, up to the last one that is older than the envelope's age or
+    /// that leaves the sealed local bytes after it above the envelope's
+    /// size.
+    #[must_use]
+    pub fn local_retention_end(&self, now: IggyTimestamp, envelope: LocalEnvelope) -> Option<u64> {
+        if !self.keeps_long_term_log() {
+            return None;
+        }
+        let floor = self.long_term_floor()?;
+        let sealed = self.log.segments().split_last()?.1;
+        let mut local: u64 = sealed
+            .iter()
+            .map(|segment| segment.size.as_bytes_u64())
+            .sum();
+        let mut through = None;
+        for segment in sealed {
+            let outside = segment.is_expired(now, envelope.age)
+                || envelope.size.is_some_and(|size| local > size);
+            if !segment.sealed || segment.end_offset > floor || !outside {
+                break;
+            }
+            local -= segment.size.as_bytes_u64();
+            through = Some(segment.end_offset);
+        }
+        through
+    }
+
     /// Remove the oldest sealed segments whose `end_offset <= up_to_offset`,
     /// never the active segment and never past the consumer barrier (the
     /// minimum committed consumer/group offset). Unlinks the messages and

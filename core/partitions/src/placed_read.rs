@@ -50,7 +50,9 @@ use iggy_object_store::{
     FreshObjectId, FreshProofRow, ManifestSegment, ObjectPrefix, SegmentKey, SegmentObject,
 };
 use server_common::iobuf::{Frozen, Owned};
-use server_common::send_messages::{decode_batch_slice, decode_prepare_batch_trusted};
+use server_common::send_messages::{
+    decode_batch_slice, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
+};
 
 use crate::RemoteSegments;
 use crate::iggy_index::IGGY_INDEX_SIZE;
@@ -102,7 +104,7 @@ pub enum BatchPiece<'a> {
     Messages(&'a [u8]),
 }
 
-/// A local segment of placed batches as a poll plan snapshots it.
+/// A local segment of a long-term partition as a poll plan snapshots it.
 #[derive(Debug, Clone, Copy)]
 pub struct PlacedSegment {
     pub start_offset: u64,
@@ -110,6 +112,46 @@ pub struct PlacedSegment {
     pub max_timestamp: u64,
     /// Bytes the partition counts as stored, all of them committed.
     pub size: u64,
+    /// The segment holds placed batches, not whole ones.
+    pub holds_placed: bool,
+}
+
+/// One batch of a long-term partition's log, of either shape.
+#[derive(Debug, Clone)]
+pub enum LogBatch {
+    Placed(PlacedBatch),
+    /// A whole batch with its messages, as the prepare that holds it.
+    Whole {
+        header: BatchHeader,
+        prepare: Frozen<4096>,
+    },
+    /// A whole batch of a local segment, read for its header only: the
+    /// batch starts `position` bytes into the segment from `segment` on.
+    Stored {
+        header: BatchHeader,
+        segment: u64,
+        position: u64,
+    },
+}
+
+impl LogBatch {
+    pub(crate) const fn header(&self) -> &BatchHeader {
+        match self {
+            Self::Placed(placed) => &placed.header,
+            Self::Whole { header, .. } | Self::Stored { header, .. } => header,
+        }
+    }
+
+    /// Bytes of the prepare that holds the batch once the read has it whole.
+    fn held_bytes(&self) -> usize {
+        match self {
+            Self::Placed(placed) => held_bytes(placed),
+            Self::Whole { prepare, .. } => prepare.as_slice().len(),
+            Self::Stored { header, .. } => usize::try_from(header.batch_length)
+                .unwrap_or(usize::MAX)
+                .saturating_add(PREPARE_HEADER_SIZE),
+        }
+    }
 }
 
 /// What a poll of a placing partition reads, captured under the partition
@@ -180,34 +222,65 @@ impl PlacedReadPlan {
             }
             wanted.skip_through(floor);
         }
-        let placed = self.collect_placed(&mut wanted).await?;
-        let same_object = |one: &PlacedBatch, other: &PlacedBatch| {
-            one.placement.object_id == other.placement.object_id
-        };
-        batches.reserve(placed.len());
-        for run in placed.chunk_by(same_object) {
-            let fetched = self.fetch_blobs(run).await?;
-            for placed in run {
-                batches.push(self.assemble(placed, &fetched).await?);
+        let collected = self.collect_log(&mut wanted, true).await?;
+        batches.reserve(collected.len());
+        let mut run: Vec<PlacedBatch> = Vec::new();
+        for batch in collected {
+            match batch {
+                LogBatch::Placed(placed) => {
+                    if run
+                        .last()
+                        .is_some_and(|last| last.placement.object_id != placed.placement.object_id)
+                    {
+                        self.assemble_run(&run, &mut batches).await?;
+                        run.clear();
+                    }
+                    run.push(placed);
+                }
+                LogBatch::Whole { prepare, .. } => {
+                    self.assemble_run(&run, &mut batches).await?;
+                    run.clear();
+                    batches.push(prepare);
+                }
+                LogBatch::Stored { .. } => return Err(DiskFault::Unreadable),
             }
         }
+        self.assemble_run(&run, &mut batches).await?;
         Ok(PlacedRead {
             batches,
             truncated: wanted.limited,
         })
     }
 
-    /// The placed batches that answer `query`, in offset order and without
-    /// their messages: what the segments hold, then what the journal does.
-    /// They stop as [`Self::read`] does. The long-term segments are not
-    /// read, so this is for a read that starts above the long-term floor.
+    /// The batches that answer `query`, in offset order and without the
+    /// messages of a placed batch or of a whole one on local disk: what the
+    /// segments hold, then what the journal does. They stop as
+    /// [`Self::read`] does. The long-term segments are not read, so this is
+    /// for a read that starts above the long-term floor.
     pub(crate) async fn placed_batches(
         &self,
         query: MessageLookup,
         max_bytes: usize,
-    ) -> Result<Vec<PlacedBatch>, DiskFault> {
-        self.collect_placed(&mut Wanted::new(query, usize::MAX, max_bytes))
+    ) -> Result<Vec<LogBatch>, DiskFault> {
+        self.collect_log(&mut Wanted::new(query, usize::MAX, max_bytes), false)
             .await
+    }
+
+    /// Put each batch of `run`, placed batches of one fresh object, back
+    /// together into `batches`.
+    async fn assemble_run(
+        &self,
+        run: &[PlacedBatch],
+        batches: &mut Vec<Frozen<4096>>,
+    ) -> Result<(), DiskFault> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        let fetched = self.fetch_blobs(run).await?;
+        for placed in run {
+            batches.push(self.assemble(placed, &fetched).await?);
+        }
+        Ok(())
     }
 
     /// Hand `take` each batch of `placed` in order, as [`BatchPiece`]s: its
@@ -226,10 +299,59 @@ impl PlacedReadPlan {
     /// shard every stride of [`RewriteShare::room`], inside a batch too,
     /// since a segment's worth of messages takes tens of milliseconds to go
     /// through. It keeps to `share` as it does.
+    ///
+    /// A whole batch is handed as it is, from memory or from its local
+    /// segment, and passes its checksums first.
     pub(crate) async fn read_blobs(
         &self,
-        placed: &[PlacedBatch],
+        batches: &[LogBatch],
         mut take: impl FnMut(BatchPiece<'_>),
+        share: &mut RewriteShare,
+    ) -> Result<(), DiskFault> {
+        let mut at = 0;
+        while let Some(first) = batches.get(at) {
+            let same_shape =
+                |batch: &LogBatch| std::mem::discriminant(batch) == std::mem::discriminant(first);
+            let run_len = batches[at..]
+                .iter()
+                .position(|batch| !same_shape(batch))
+                .unwrap_or(batches.len() - at);
+            let run = &batches[at..at + run_len];
+            match first {
+                LogBatch::Placed(_) => {
+                    let placed: Vec<PlacedBatch> = run
+                        .iter()
+                        .filter_map(|batch| match batch {
+                            LogBatch::Placed(placed) => Some(*placed),
+                            _ => None,
+                        })
+                        .collect();
+                    self.read_placed_blobs(&placed, &mut take, share).await?;
+                }
+                LogBatch::Whole { .. } => {
+                    for batch in run {
+                        if let LogBatch::Whole { prepare, .. } = batch {
+                            // The journal checked the batch when it took it.
+                            let whole = decode_prepare_slice_trusted(prepare.as_slice())
+                                .map_err(|_| DiskFault::Unreadable)?;
+                            hand_over(&whole.header, whole.blob(), &mut take, share).await;
+                        }
+                    }
+                }
+                LogBatch::Stored { .. } => {
+                    self.read_stored_blobs(run, &mut take, share).await?;
+                }
+            }
+            at += run_len;
+        }
+        Ok(())
+    }
+
+    /// [`Self::read_blobs`] of a run of placed batches.
+    async fn read_placed_blobs(
+        &self,
+        placed: &[PlacedBatch],
+        take: &mut impl FnMut(BatchPiece<'_>),
         share: &mut RewriteShare,
     ) -> Result<(), DiskFault> {
         // A shard that has not connected its store yet cannot read the
@@ -266,20 +388,73 @@ impl PlacedReadPlan {
                     }
                     share.took(took);
                 }
-                take(BatchPiece::Header(&whole.header()?));
-                share.took(BATCH_HEADER_SIZE);
-                let mut messages = blob;
-                loop {
-                    let room = share.room().await;
-                    if messages.is_empty() {
-                        break;
-                    }
-                    let (piece, rest) = messages.split_at(messages.len().min(room));
-                    take(BatchPiece::Messages(piece));
-                    share.took(piece.len());
-                    messages = rest;
-                }
+                hand_over(&whole.header()?, blob, take, share).await;
             }
+        }
+        Ok(())
+    }
+
+    /// [`Self::read_blobs`] of a run of whole batches on local disk, read a
+    /// chunk of [`LONG_TERM_READ_BYTES`] at a time, or one batch when it is
+    /// larger.
+    async fn read_stored_blobs(
+        &self,
+        run: &[LogBatch],
+        take: &mut impl FnMut(BatchPiece<'_>),
+        share: &mut RewriteShare,
+    ) -> Result<(), DiskFault> {
+        let PartitionDirResolution::Resolved(directory) = &self.partition_dir else {
+            return Err(DiskFault::Retryable);
+        };
+        let mut open: Option<(u64, File)> = None;
+        let mut at = 0;
+        while at < run.len() {
+            let LogBatch::Stored {
+                segment, position, ..
+            } = &run[at]
+            else {
+                return Err(DiskFault::Unreadable);
+            };
+            let (segment, start) = (*segment, *position);
+            // The batches that follow each other in the segment, in one read.
+            let mut end = start;
+            let mut chunk_end = at;
+            while let Some(LogBatch::Stored {
+                header,
+                segment: next_segment,
+                position: next_position,
+            }) = run.get(chunk_end)
+            {
+                let next_end = next_position.saturating_add(header.batch_length);
+                if *next_segment != segment
+                    || *next_position != end
+                    || (chunk_end > at && next_end - start > LONG_TERM_READ_BYTES)
+                {
+                    break;
+                }
+                end = next_end;
+                chunk_end += 1;
+            }
+            if open.as_ref().is_none_or(|(opened, _)| *opened != segment) {
+                let path = format!("{directory}/{segment:0>20}.log");
+                let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
+                open = Some((segment, file));
+            }
+            let Some((_, file)) = &open else {
+                return Err(DiskFault::Retryable);
+            };
+            let len = usize::try_from(end - start).map_err(|_| DiskFault::Unreadable)?;
+            let compio::BufResult(read, chunk) = file.read_exact_at(vec![0; len], start).await;
+            read.map_err(|_| DiskFault::Retryable)?;
+            let mut rest = chunk.as_slice();
+            for batch in &run[at..chunk_end] {
+                let total = usize::try_from(batch.header().batch_length)
+                    .map_err(|_| DiskFault::Unreadable)?;
+                let (bytes, after) = rest.split_at_checked(total).ok_or(DiskFault::Unreadable)?;
+                hand_over_whole(bytes, take, share).await?;
+                rest = after;
+            }
+            at = chunk_end;
         }
         Ok(())
     }
@@ -301,19 +476,24 @@ impl PlacedReadPlan {
             PartitionDirResolution::Unresolvable => return Err(DiskFault::Retryable),
         }
         for entry in &self.resident {
-            if let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice())
-                && batch.placement.is_some()
-            {
+            if let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice()) {
                 counted.take(&batch.header);
             }
         }
         Ok(counted.bytes)
     }
 
-    /// The placed batches `wanted` takes from the segments and the journal.
-    async fn collect_placed(&self, wanted: &mut Wanted) -> Result<Vec<PlacedBatch>, DiskFault> {
-        let mut placed = Vec::new();
-        self.collect_from_segments(wanted, &mut placed).await?;
+    /// The batches `wanted` takes from the segments and the journal. A whole
+    /// batch of a local segment comes with its messages when
+    /// `with_messages` is set, and as [`LogBatch::Stored`] otherwise.
+    async fn collect_log(
+        &self,
+        wanted: &mut Wanted,
+        with_messages: bool,
+    ) -> Result<Vec<LogBatch>, DiskFault> {
+        let mut taken = Vec::new();
+        self.collect_from_segments(wanted, &mut taken, with_messages)
+            .await?;
         for entry in &self.resident {
             if wanted.is_full() {
                 break;
@@ -321,11 +501,16 @@ impl PlacedReadPlan {
             let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice()) else {
                 continue;
             };
-            if let Some(placement) = batch.placement {
-                wanted.take(PlacedBatch::new(batch.header, placement), &mut placed);
-            }
+            let batch = batch.placement.map_or_else(
+                || LogBatch::Whole {
+                    header: batch.header,
+                    prepare: entry.clone(),
+                },
+                |placement| LogBatch::Placed(PlacedBatch::new(batch.header, placement)),
+            );
+            wanted.take(batch, &mut taken);
         }
-        Ok(placed)
+        Ok(taken)
     }
 
     /// The batches the poll wants from the long-term segments, whole as the
@@ -422,7 +607,8 @@ impl PlacedReadPlan {
     async fn collect_from_segments(
         &self,
         wanted: &mut Wanted,
-        placed: &mut Vec<PlacedBatch>,
+        taken: &mut Vec<LogBatch>,
+        with_messages: bool,
     ) -> Result<(), DiskFault> {
         let directory = match &self.partition_dir {
             PartitionDirResolution::Resolved(directory) => directory,
@@ -440,6 +626,33 @@ impl PlacedReadPlan {
             ) {
                 continue;
             }
+            if !segment.holds_placed {
+                let index = read_local_index(directory, segment).await;
+                let position = wanted.first_position(&index, segment.size);
+                walk_whole_segment(directory, segment, position, |position, bytes| {
+                    if wanted.is_full() {
+                        return Ok(false);
+                    }
+                    let batch = if with_messages {
+                        let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
+                        LogBatch::Whole {
+                            header: batch.header,
+                            prepare: whole_prepare(&batch.header, batch.blob())?,
+                        }
+                    } else {
+                        LogBatch::Stored {
+                            header: BatchHeader::decode(bytes)
+                                .map_err(|_| DiskFault::Unreadable)?,
+                            segment: segment.start_offset,
+                            position,
+                        }
+                    };
+                    wanted.take(batch, taken);
+                    Ok(!wanted.is_full())
+                })
+                .await?;
+                continue;
+            }
             let path = format!("{directory}/{:0>20}.log", segment.start_offset);
             let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
             let count = segment.size / PLACED_BATCH_SIZE as u64;
@@ -447,7 +660,7 @@ impl PlacedReadPlan {
             while index < count && !wanted.is_full() {
                 let batches = PLACED_PER_READ.min(count - index);
                 for batch in read_placed(&file, index, batches).await? {
-                    wanted.take(batch, placed);
+                    wanted.take(LogBatch::Placed(batch), taken);
                 }
                 index += batches;
             }
@@ -474,7 +687,8 @@ impl PlacedReadPlan {
             PartitionDirResolution::NoFiles => None,
             PartitionDirResolution::Unresolvable => return Err(DiskFault::Retryable),
         };
-        for segment in &self.segments {
+        // A whole batch names no fresh object.
+        for segment in self.segments.iter().filter(|segment| segment.holds_placed) {
             if segment.end_offset < first {
                 continue;
             }
@@ -539,6 +753,18 @@ impl PlacedReadPlan {
             let Some(directory) = directory else {
                 break;
             };
+            if !segment.holds_placed {
+                let from_start = Wanted::reading_from(start, up_to);
+                let index = read_local_index(directory, segment).await;
+                let position = from_start.first_position(&index, segment.size);
+                walk_whole_segment(directory, segment, position, |_, bytes| {
+                    let header = BatchHeader::decode(bytes).map_err(|_| DiskFault::Unreadable)?;
+                    walked.pass(&header);
+                    Ok(header.base_offset <= up_to)
+                })
+                .await?;
+                continue;
+            }
             let path = format!("{directory}/{:0>20}.log", segment.start_offset);
             let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
             let count = segment.size / PLACED_BATCH_SIZE as u64;
@@ -555,11 +781,12 @@ impl PlacedReadPlan {
             let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice()) else {
                 return Err(DiskFault::Unreadable);
             };
-            if let Some(placement) = batch.placement {
-                walked.take(
+            match batch.placement {
+                Some(placement) => walked.take(
                     &PlacedBatch::new(batch.header, placement),
                     batch.body_checksum,
-                );
+                ),
+                None => walked.pass(&batch.header),
             }
         }
         if walked.broken {
@@ -582,11 +809,9 @@ impl PlacedReadPlan {
         let PartitionDirResolution::Resolved(directory) = &self.partition_dir else {
             return Ok(0);
         };
-        let newest = self
-            .segments
-            .iter()
-            .rev()
-            .find(|segment| segment.start_offset <= up_to && segment.size > 0);
+        let newest = self.segments.iter().rev().find(|segment| {
+            segment.holds_placed && segment.start_offset <= up_to && segment.size > 0
+        });
         let Some(segment) = newest else {
             return Ok(0);
         };
@@ -607,20 +832,23 @@ impl PlacedReadPlan {
         counted: &mut CountedBatches,
     ) -> Result<(), DiskFault> {
         let (from, up_to) = (counted.next_offset, counted.up_to);
-        let start = Wanted::new(
-            MessageLookup::Offset {
-                offset: from,
-                count: u32::MAX,
-                ceiling: up_to,
-            },
-            usize::MAX,
-            usize::MAX,
-        );
+        let start = Wanted::reading_from(from, up_to);
         let segments = self
             .segments
             .iter()
             .filter(|segment| segment.end_offset >= from && segment.start_offset <= up_to);
         for segment in segments {
+            if !segment.holds_placed {
+                let index = read_local_index(directory, segment).await;
+                let position = start.first_position(&index, segment.size);
+                walk_whole_segment(directory, segment, position, |_, bytes| {
+                    let header = BatchHeader::decode(bytes).map_err(|_| DiskFault::Unreadable)?;
+                    counted.take(&header);
+                    Ok(header.base_offset <= up_to)
+                })
+                .await?;
+                continue;
+            }
             let path = format!("{directory}/{:0>20}.log", segment.start_offset);
             let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
             let count = segment.size / PLACED_BATCH_SIZE as u64;
@@ -984,6 +1212,19 @@ impl Wanted {
         }
     }
 
+    /// A walk of every batch from `offset` to `ceiling`, with no limit.
+    const fn reading_from(offset: u64, ceiling: u64) -> Self {
+        Self::new(
+            MessageLookup::Offset {
+                offset,
+                count: u32::MAX,
+                ceiling,
+            },
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
     fn is_full(&self) -> bool {
         self.limited || self.messages >= u64::from(self.query.count())
     }
@@ -1046,9 +1287,9 @@ impl Wanted {
     }
 
     /// Take `batch` when the poll has not passed it and may still use it.
-    fn take(&mut self, batch: PlacedBatch, placed: &mut Vec<PlacedBatch>) {
-        if self.admit(&batch.header, held_bytes(&batch)) {
-            placed.push(batch);
+    fn take(&mut self, batch: LogBatch, taken: &mut Vec<LogBatch>) {
+        if self.admit(batch.header(), batch.held_bytes()) {
+            taken.push(batch);
         }
     }
 
@@ -1194,6 +1435,8 @@ pub struct WalkedProofs {
     pub(crate) highest_claim: u64,
     /// A batch did not follow the one before it.
     broken: bool,
+    /// A batch of either shape was taken.
+    walked_any: bool,
 }
 
 impl WalkedProofs {
@@ -1221,25 +1464,41 @@ impl WalkedProofs {
             rows: Vec::new(),
             highest_claim: claim,
             broken: false,
+            walked_any: false,
         }
+    }
+
+    /// Whether the batch of `header` is the next one the walk takes, and
+    /// note it as taken. A batch that does not follow breaks the walk.
+    fn follows(&mut self, header: &BatchHeader) -> bool {
+        if header.base_offset < self.end || header.base_offset > self.up_to {
+            return false;
+        }
+        if !self.walked_any {
+            self.from = header.base_offset;
+        } else if header.base_offset != self.end {
+            self.broken = true;
+            return false;
+        }
+        self.walked_any = true;
+        self.end = header
+            .base_offset
+            .saturating_add(u64::from(header.message_count));
+        true
+    }
+
+    /// Pass the whole batch of `header`, which needs no proof row.
+    fn pass(&mut self, header: &BatchHeader) {
+        self.follows(header);
     }
 
     /// Take `batch`, whose placed record carries `checksum`, when it is in
     /// the walk's range and not taken already from another source.
     fn take(&mut self, batch: &PlacedBatch, checksum: u64) {
         let header = &batch.header;
-        if header.base_offset < self.end || header.base_offset > self.up_to {
+        if !self.follows(header) {
             return;
         }
-        if self.rows.is_empty() {
-            self.from = header.base_offset;
-        } else if header.base_offset != self.end {
-            self.broken = true;
-            return;
-        }
-        self.end = header
-            .base_offset
-            .saturating_add(u64::from(header.message_count));
         self.highest_claim = self.highest_claim.max(batch.placement.proven_below);
         self.rows.push(FreshProofRow {
             object_id: FreshObjectId::from_raw(batch.placement.object_id),
@@ -1250,6 +1509,98 @@ impl WalkedProofs {
             placed_checksum: checksum,
         });
     }
+}
+
+/// Hand `take` the header of a whole batch and then its `messages`, a stride
+/// of `share` at a time.
+async fn hand_over(
+    header: &BatchHeader,
+    mut messages: &[u8],
+    take: &mut impl FnMut(BatchPiece<'_>),
+    share: &mut RewriteShare,
+) {
+    take(BatchPiece::Header(header));
+    share.took(BATCH_HEADER_SIZE);
+    loop {
+        let room = share.room().await;
+        if messages.is_empty() {
+            break;
+        }
+        let (piece, rest) = messages.split_at(messages.len().min(room));
+        take(BatchPiece::Messages(piece));
+        share.took(piece.len());
+        messages = rest;
+    }
+}
+
+/// [`hand_over`] for the bytes of a whole batch, once they pass their
+/// checksums.
+async fn hand_over_whole(
+    bytes: &[u8],
+    take: &mut impl FnMut(BatchPiece<'_>),
+    share: &mut RewriteShare,
+) -> Result<(), DiskFault> {
+    let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
+    share.took(bytes.len());
+    hand_over(&batch.header, batch.blob(), take, share).await;
+    Ok(())
+}
+
+/// The `.index` of the local `segment` in `directory`. Empty when it cannot
+/// be read, so a walk starts at the segment's first batch.
+async fn read_local_index(directory: &str, segment: &PlacedSegment) -> Vec<u8> {
+    let path = format!("{directory}/{:0>20}.index", segment.start_offset);
+    compio::fs::read(&path).await.unwrap_or_default()
+}
+
+/// Hand `visit` each whole batch of the local `segment` in `directory` from
+/// `position` on, with where it starts, until it returns false. A batch
+/// larger than [`LONG_TERM_READ_BYTES`] is read in one piece.
+async fn walk_whole_segment(
+    directory: &str,
+    segment: &PlacedSegment,
+    mut position: u64,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<bool, DiskFault>,
+) -> Result<(), DiskFault> {
+    let path = format!("{directory}/{:0>20}.log", segment.start_offset);
+    let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
+    let mut len = LONG_TERM_READ_BYTES;
+    while position < segment.size {
+        let end = segment.size.min(position.saturating_add(len));
+        let read = usize::try_from(end - position).map_err(|_| DiskFault::Unreadable)?;
+        let compio::BufResult(result, chunk) = file.read_exact_at(vec![0; read], position).await;
+        result.map_err(|_| DiskFault::Retryable)?;
+        let mut at = 0;
+        let mut needs = None;
+        while chunk.len() - at >= BATCH_HEADER_SIZE {
+            let rest = &chunk[at..];
+            let header = BatchHeader::decode(rest).map_err(|_| DiskFault::Unreadable)?;
+            let total = usize::try_from(header.batch_length).map_err(|_| DiskFault::Unreadable)?;
+            if total < BATCH_HEADER_SIZE {
+                return Err(DiskFault::Unreadable);
+            }
+            if total > rest.len() {
+                needs = Some(total as u64);
+                break;
+            }
+            if !visit(position + at as u64, &rest[..total])? {
+                return Ok(());
+            }
+            at += total;
+        }
+        if at == 0 {
+            match needs {
+                Some(needs) if needs > len && position.saturating_add(needs) <= segment.size => {
+                    len = needs;
+                    continue;
+                }
+                _ => return Err(DiskFault::Unreadable),
+            }
+        }
+        position += at as u64;
+        len = LONG_TERM_READ_BYTES;
+    }
+    Ok(())
 }
 
 /// Bytes of the buffer that holds `batch` once [`PlacedReadPlan::assemble`]
@@ -1427,6 +1778,10 @@ mod tests {
         (Bytes::from(object), placed)
     }
 
+    fn log_of(placed: &[PlacedBatch]) -> Vec<LogBatch> {
+        placed.iter().copied().map(LogBatch::Placed).collect()
+    }
+
     /// The offsets and the messages [`PlacedReadPlan::read_blobs`] hands
     /// over for `placed`.
     async fn blobs_of(
@@ -1435,7 +1790,7 @@ mod tests {
     ) -> Result<Vec<(u64, Vec<u8>)>, DiskFault> {
         let mut taken: Vec<(BatchHeader, Vec<u8>)> = Vec::new();
         plan.read_blobs(
-            placed,
+            &log_of(placed),
             |piece| match piece {
                 BatchPiece::Header(header) => taken.push((*header, Vec::new())),
                 BatchPiece::Messages(messages) => taken.last_mut().unwrap().1.extend(messages),
@@ -1457,8 +1812,9 @@ mod tests {
     async fn stretches_of(plan: &PlacedReadPlan, placed: &[PlacedBatch]) -> Vec<usize> {
         let handed = Cell::new(0);
         let mut share = RewriteShare::unpaced();
+        let batches = log_of(placed);
         let mut reading = std::pin::pin!(plan.read_blobs(
-            placed,
+            &batches,
             |piece| {
                 let len = match piece {
                     BatchPiece::Header(_) => BATCH_HEADER_SIZE,
@@ -1800,7 +2156,7 @@ mod tests {
 
         let stretches = stretches_of(&plan, &[placed]).await;
         plan.read_blobs(
-            &[placed],
+            &[LogBatch::Placed(placed)],
             |piece| match piece {
                 BatchPiece::Header(handed) => header = Some(*handed),
                 BatchPiece::Messages(messages) => batch.extend_from_slice(messages),
@@ -1842,7 +2198,7 @@ mod tests {
         let mut handed = 0;
 
         plan.read_blobs(
-            &placed,
+            &log_of(&placed),
             |piece| {
                 let len = match piece {
                     BatchPiece::Header(_) => BATCH_HEADER_SIZE,
@@ -1911,6 +2267,7 @@ mod tests {
                 end_offset: 3,
                 max_timestamp: 0,
                 size: log.len() as u64,
+                holds_placed: true,
             }],
             resident: placed[3..].iter().map(journal_entry).collect(),
             ..plan(&store)
