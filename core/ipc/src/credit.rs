@@ -87,6 +87,14 @@ pub enum CreditFault {
         /// Count of taken chunks in this header.
         reported: u64,
     },
+    /// The peer sent a report that returns no credit. A peer sends a report
+    /// only for chunks that it took after its last header, so the count of
+    /// a report is above the count of every earlier header.
+    #[error("the peer sent a report for {reported} taken chunks, which an earlier header reported")]
+    NothingReturned {
+        /// Count of taken chunks in this header.
+        reported: u64,
+    },
 }
 
 /// Credit state of one side of a link.
@@ -157,7 +165,8 @@ impl Credits {
     /// # Errors
     ///
     /// Returns an error if the header reports fewer chunks than an earlier
-    /// header, or more chunks than this side sent. The link must close.
+    /// header, or more chunks than this side sent. A report that does not
+    /// raise the count is an error too. The link must close.
     pub const fn accept(
         &mut self,
         header: ChunkHeader,
@@ -166,6 +175,13 @@ impl Credits {
         if header.taken < self.peer_taken {
             return Err(CreditFault::Regressed {
                 last: self.peer_taken,
+                reported: header.taken,
+            });
+        }
+        // Each report that passes raises the count, and the count stops at
+        // `sent`. So a peer cannot keep a reader busy with reports alone.
+        if payload_len == 0 && header.taken == self.peer_taken {
+            return Err(CreditFault::NothingReturned {
                 reported: header.taken,
             });
         }
@@ -345,9 +361,27 @@ mod tests {
     }
 
     #[test]
+    fn report_that_returns_no_credit_is_a_fault() {
+        // A new link, whose peer took no chunk yet.
+        assert_eq!(
+            credits(4).accept(ChunkHeader::default(), 0),
+            Err(CreditFault::NothingReturned { reported: 0 })
+        );
+
+        let mut credits = credits(4);
+        credits.mark_sent();
+        credits.accept(ChunkHeader { taken: 1 }, 0).unwrap();
+        assert_eq!(
+            credits.accept(ChunkHeader { taken: 1 }, 0),
+            Err(CreditFault::NothingReturned { reported: 1 })
+        );
+    }
+
+    #[test]
     fn empty_chunk_does_not_count_as_taken() {
         let mut credits = credits(2);
-        credits.accept(ChunkHeader::default(), 0).unwrap();
+        credits.mark_sent();
+        credits.accept(ChunkHeader { taken: 1 }, 0).unwrap();
 
         assert_eq!(credits.stamp(), ChunkHeader { taken: 0 });
     }
