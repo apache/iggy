@@ -135,7 +135,7 @@ A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space 
 
 The check and the setup are two steps, and another process can use the free space between them. iceoryx2 writes the small objects of a connection, under 100 KiB, as it creates them, and it cannot reserve their memory first. If `/dev/shm` is full at such a write, the kernel stops the writing process, server or client, with `SIGBUS`. So keep spare room in `/dev/shm` above the sum of the pools, also for many clients that connect at the same time.
 
-Each shard serves at most 256 connections over the link at one time.
+Each shard serves at most 256 connections over the link at one time. One link counts as 15 connections in `message_bus.connections_max`, because the server holds 15 file descriptors for each link.
 
 ### Files
 

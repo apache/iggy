@@ -464,7 +464,7 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 | `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
 | `peer_queue_capacity` | `4096` | Per-peer message queue capacity. `cluster.repair_chunk_max` must stay below it. |
 | `replica_read_buffer_size` | `"32 KiB"` | Replica socket read buffer for batching small frames. |
-| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. |
+| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. One shared memory link counts as 15 connections, because the server holds 15 file descriptors for each link. |
 | `client_queue_capacity` | `256` | Queue capacity for client traffic. |
 | `client_write_stall_timeout` | `"30 s"` | Deadline for a stalled client write. |
 | `client_request_queue_bytes_max` | `"256 MiB"` | Byte budget for queued client requests. |
