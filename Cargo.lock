@@ -7194,6 +7194,7 @@ dependencies = [
  "iggy_binary_protocol",
  "iggy_common",
  "libc",
+ "prometheus-client",
  "rcgen",
  "ring",
  "rustls",

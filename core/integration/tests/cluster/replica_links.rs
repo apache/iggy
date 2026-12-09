@@ -31,14 +31,13 @@ use integration::iggy_harness;
 use serial_test::parallel;
 use std::collections::HashMap;
 use std::iter;
+use std::thread::available_parallelism;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 use crate::server::http_client::{HttpClient, node_url};
 
 const NODES: usize = 3;
-const SHARDS: &str = "4";
-const LINKS: &str = "2";
 const PEERS: u64 = 2;
 const STREAM: &str = "replica-links-stream";
 const TOPIC: &str = "replica-links-topic";
@@ -108,12 +107,25 @@ async fn given_a_link_per_shard_when_replicating_should_read_on_every_shard(harn
 #[parallel]
 async fn given_two_links_per_peer_when_one_connection_drops_should_reform_only_that_bundle() {
     let overrides = HashMap::from([
-        ("sharding.cpu_allocation".to_owned(), SHARDS.to_owned()),
+        ("sharding.cpu_allocation".to_owned(), "2".to_owned()),
         (
             "cluster.coordinator.replica_connections_per_peer".to_owned(),
-            LINKS.to_owned(),
+            "2".to_owned(),
         ),
     ]);
+    check_bundle_recovery(overrides, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_automatic_links_when_one_connection_drops_should_restore_the_selected_count() {
+    let shards = available_parallelism().unwrap().get().min(8);
+    let overrides = HashMap::from([("sharding.cpu_allocation".to_owned(), shards.to_string())]);
+    let expected_links = if shards == 8 { 2 } else { 1 };
+    check_bundle_recovery(overrides, expected_links).await;
+}
+
+async fn check_bundle_recovery(overrides: HashMap<String, String>, links_per_peer: u64) {
     let extra_envs = resolve_config_paths(&overrides).expect("valid server config paths");
     let mut harness = TestHarness::builder()
         .server(TestServerConfig::builder().extra_envs(extra_envs).build())
@@ -124,17 +136,23 @@ async fn given_two_links_per_peer_when_one_connection_drops_should_reform_only_t
     harness.start().await.expect("start the cluster");
     let mut before = Vec::with_capacity(NODES);
     for node in 0..NODES {
-        before.push(wait_for_links(&harness, node, |links| links.bundles_up == PEERS).await);
+        before.push(
+            wait_for_links(&harness, node, |links| {
+                links.bundles_up == PEERS && links.installed == links_per_peer * PEERS
+            })
+            .await,
+        );
     }
 
-    // Node 0 closes the other link of the bundle, then node 1 sees both
-    // close. The bundles of node 2 never change.
+    // A disconnect tears down the whole bundle between nodes 0 and 1.
     harness
         .drop_peer_connection(0, 1)
         .expect("drop one link from node 0 to node 1");
     for node in [0, 1] {
         wait_for_links(&harness, node, |links| {
-            links.teardowns > before[node].teardowns && links.bundles_up == PEERS
+            links.teardowns > before[node].teardowns
+                && links.bundles_up == PEERS
+                && links.installed == links_per_peer * PEERS
         })
         .await;
     }
@@ -176,6 +194,7 @@ async fn given_two_links_per_peer_when_a_node_restarts_should_reform_every_bundl
 /// Shard metrics of one node for the replica links.
 #[derive(Debug, Default)]
 struct Links {
+    installed: u64,
     bundles_up: u64,
     teardowns: u64,
     reads: HashMap<u16, u64>,
@@ -201,6 +220,7 @@ impl Links {
                 continue;
             };
             match name {
+                "replica_links_installed" => links.installed += value,
                 "replica_bundles_up" if shard == SHARD_ZERO => links.bundles_up = value,
                 "replica_bundle_teardowns_total" if shard == SHARD_ZERO => {
                     links.teardowns = value;
