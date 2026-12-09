@@ -535,6 +535,35 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
 }
 
 #[test]
+fn given_a_peer_whose_store_is_read_when_its_link_reaches_a_successor_should_move_the_shadows_only_once_the_store_names_it()
+ {
+    let (inner, _) = adopted_over_the_link();
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER]);
+    for view in links.values_mut() {
+        view.share = Share::Linked { with_store: true };
+    }
+    let mut stores = store_view_beside_a_link([]);
+    let follows = |stores: &BTreeMap<String, PeerView>| {
+        matches!(
+            proposal(&inner, stores, &links, NOW),
+            Some(ShadowTopicRequest::FollowSuccessor { .. })
+        )
+    };
+
+    assert!(!follows(&NO_VIEWS), "no store view proves the successor");
+    for store_cluster in [None, Some(PEER_CLUSTER)] {
+        for view in stores.values_mut() {
+            view.cluster_uid = store_cluster;
+        }
+        assert!(!follows(&stores), "{store_cluster:?}");
+    }
+    for view in stores.values_mut() {
+        view.cluster_uid = Some(OTHER_CLUSTER);
+    }
+    assert!(follows(&stores));
+}
+
+#[test]
 fn given_a_link_that_reaches_a_cluster_naming_other_predecessors_when_planning_should_move_nothing()
 {
     let (inner, _) = adopted_over_the_link();

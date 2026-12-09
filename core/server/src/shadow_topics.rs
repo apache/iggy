@@ -1200,8 +1200,8 @@ fn plan<'a>(
     let followed = views
         .each()
         .filter(|(origin, ..)| !inner.retired_origins.contains_key(*origin));
-    for (origin, view, _) in followed.clone() {
-        if let Some(proposal) = follow_successor(inner, origin, view) {
+    for (origin, view, sibling) in followed.clone() {
+        if let Some(proposal) = follow_successor(inner, origin, view, sibling) {
             plan.proposal = Some(proposal);
             return plan;
         }
@@ -1538,15 +1538,26 @@ impl Lineage {
 /// reaches, when that cluster names the one they came from its
 /// predecessor: it took back that cluster's store in an origin recovery,
 /// and goes on with the logs the shadows follow.
+///
+/// Of a peer whose store the node reads, `store` is the view of that store,
+/// and the move waits until it names the successor too: its identity checks
+/// accept a successor only through the recovery record under the peer's
+/// root, which a cluster recovered from a copy of the store cannot write.
 fn follow_successor(
     inner: &StreamsInner,
     origin: &str,
     view: &PeerView,
+    store: Option<&PeerView>,
 ) -> Option<ShadowTopicRequest> {
     if !view.share.is_link() || view.stale {
         return None;
     }
     let successor = view.cluster_uid?;
+    if matches!(view.share, Share::Linked { with_store: true })
+        && store.and_then(|store| store.cluster_uid) != Some(successor)
+    {
+        return None;
+    }
     let predecessor = inner
         .recorded_cluster_uids(origin)
         .into_iter()

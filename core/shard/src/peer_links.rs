@@ -62,6 +62,7 @@ use peer_link::{LinkError, PeerLink, PeerLinkSettings, PeerSession, PeerTlsSetti
 use tracing::{info, warn};
 
 use crate::metrics::ShardMetrics;
+use crate::peers::SharedPeerStatus;
 
 /// How often one call of [`PeerLinks::verified`] asks the peer which cluster
 /// it is, when the link changes its session while the answer is on its way.
@@ -378,6 +379,11 @@ pub enum LinkUnusable {
          when this node first reached it"
     )]
     WrongCluster { expected: u128, found: u128 },
+    #[error(
+        "the cluster that the link reached, {successor:032x}, names itself the successor of \
+         {predecessor:032x}, and the identity checks of the peer's store did not prove it yet"
+    )]
+    SuccessorUnproven { predecessor: u128, successor: u128 },
     #[error(transparent)]
     Link(#[from] LinkError),
 }
@@ -388,7 +394,7 @@ impl LinkUnusable {
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::NoAddress | Self::NotReady => true,
+            Self::NoAddress | Self::NotReady | Self::SuccessorUnproven { .. } => true,
             Self::NotConfigured | Self::WrongOrigin { .. } | Self::WrongCluster { .. } => false,
             Self::Link(error) => error.is_retryable(),
         }
@@ -443,6 +449,12 @@ pub struct PeerLinkEntry {
     pub dial: Option<LinkDial>,
     pub addresses: SharedLinkAddresses,
     pub status: SharedLinkStatus,
+    /// What the identity checks of the peer's store found, `None` for a peer
+    /// whose store the node does not read. The link takes a successor of
+    /// the peer's cluster only once these checks verified it: they follow
+    /// the recovery record in the peer's store, which a cluster recovered
+    /// from a copy of that store cannot write.
+    pub store_status: Option<SharedPeerStatus>,
 }
 
 /// The links of one shard to the node's geo peers.
@@ -457,6 +469,7 @@ struct LinkedPeer {
     dial: Option<LinkDial>,
     addresses: SharedLinkAddresses,
     status: SharedLinkStatus,
+    store_status: Option<SharedPeerStatus>,
     built: RefCell<Option<Built>>,
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
@@ -490,6 +503,7 @@ impl PeerLinks {
                     dial: peer.dial,
                     addresses: peer.addresses,
                     status: peer.status,
+                    store_status: peer.store_status,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
                     predecessors: RefCell::new(Rc::from([])),
@@ -669,6 +683,18 @@ impl PeerLinks {
                 cluster_uid: found,
                 predecessor,
             } => {
+                if let Some(store) = &peer.store_status
+                    && store.get().identity.readable() != Some(found)
+                {
+                    store.request_check();
+                    let unproven = LinkUnusable::SuccessorUnproven {
+                        predecessor,
+                        successor: found,
+                    };
+                    peer.checked.set(None);
+                    self.transition(peer, LinkState::Connecting, &unproven.to_string());
+                    return Err(unproven);
+                }
                 let cluster_uid = peer.status.follow_successor(predecessor, found);
                 if cluster_uid == found {
                     info!(
@@ -831,6 +857,7 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peers::{PeerIdentity, PeerStatus};
     use secrecy::SecretString;
 
     const PEER_UID: u128 = 0x0b0b;
@@ -958,7 +985,57 @@ mod tests {
             },
             dial,
             addresses: SharedLinkAddresses::new(addresses, ResolverWake::default()),
+            store_status: None,
         }
+    }
+
+    #[test]
+    fn given_a_peer_whose_store_is_read_when_a_successor_answers_should_take_it_only_once_the_store_checks_verified_it()
+     {
+        let store = SharedPeerStatus::default();
+        let links = PeerLinks::new(
+            vec![PeerLinkEntry {
+                store_status: Some(store.clone()),
+                ..entry("dc-b", Some(dial()), &["127.0.0.1:8090"])
+            }],
+            ShardMetrics::for_shard(),
+        );
+        let peer = links.peer("dc-b").expect("the peer");
+        let admit = |answer: &ClusterIdentityResponse| {
+            links.admit_identity(peer, peer.status.get().cluster_uid, answer)
+        };
+        assert_eq!(
+            admit(&identity("dc-b", Some(PEER_UID))).ok(),
+            Some(PEER_UID)
+        );
+        let verified = |cluster_uid| PeerStatus {
+            identity: PeerIdentity::Verified { cluster_uid },
+            ..PeerStatus::default()
+        };
+
+        for store_found in [None, Some(PEER_UID)] {
+            store.set(store_found.map_or_else(PeerStatus::default, verified));
+            let refused = admit(&successor(OTHER_UID, &[PEER_UID]));
+            assert!(
+                matches!(
+                    &refused,
+                    Err(error @ LinkUnusable::SuccessorUnproven {
+                        predecessor: PEER_UID,
+                        successor: OTHER_UID
+                    }) if error.is_retryable()
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(peer.status.get().cluster_uid, Some(PEER_UID));
+            assert!(store.take_check_request(), "the store is checked at once");
+        }
+
+        store.set(verified(OTHER_UID));
+        assert_eq!(
+            admit(&successor(OTHER_UID, &[PEER_UID])).ok(),
+            Some(OTHER_UID)
+        );
+        assert_eq!(peer.status.get().cluster_uid, Some(OTHER_UID));
     }
 
     #[test]

@@ -56,6 +56,7 @@ use shard::peer_links::{
     LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
     SharedLinkAddresses, SharedLinkStatus,
 };
+use shard::peers::PeerStores;
 use tracing::{info, warn};
 
 use crate::server_error::ServerError;
@@ -300,8 +301,9 @@ impl NodeLinks {
         &self.positions
     }
 
-    /// The entries of a shard's [`PeerLinks`].
-    fn entries(&self) -> Vec<PeerLinkEntry> {
+    /// The entries of a shard's [`PeerLinks`], each with the identity
+    /// checks of the peer's store when `stores` holds one.
+    fn entries<B>(&self, stores: &PeerStores<B>) -> Vec<PeerLinkEntry> {
         self.peers
             .iter()
             .map(|peer| PeerLinkEntry {
@@ -309,6 +311,9 @@ impl NodeLinks {
                 dial: peer.dial.clone(),
                 addresses: peer.addresses.clone(),
                 status: peer.status.clone(),
+                store_status: stores
+                    .get(&peer.origin)
+                    .map(|store| store.shared_status().clone()),
             })
             .collect()
     }
@@ -321,7 +326,9 @@ pub fn start(shard: &Rc<ServerShard>, links: &NodeLinks) {
     if links.peers.is_empty() {
         return;
     }
-    shard.set_peer_links(PeerLinks::new(links.entries(), shard.metrics().clone()));
+    // The stores come first, see `geo_peers::start`.
+    let entries = links.entries(&shard.peer_stores());
+    shard.set_peer_links(PeerLinks::new(entries, shard.metrics().clone()));
     shard.peer_links().build();
     if shard.id != 0 {
         return;
@@ -737,8 +744,9 @@ mod tests {
 
         let links = node_links(&config).expect("links");
 
-        let entries = links.entries();
+        let entries = links.entries(&PeerStores::<()>::default());
         assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.store_status.is_none()));
         assert!(entries[0].dial.is_some());
         assert_eq!(entries[0].status.get().state, LinkState::Connecting);
         assert_eq!(
