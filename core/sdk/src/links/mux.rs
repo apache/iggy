@@ -507,6 +507,7 @@ impl MuxShared {
                         body: Bytes::new(),
                     });
                 }
+                spanning.buffer.reserve(size);
                 break;
             }
             let body = message.split_to(size).slice(HEADER_SIZE..);
@@ -531,6 +532,7 @@ impl MuxShared {
                         body: Bytes::new(),
                     });
                 }
+                spanning.buffer.reserve(size - spanning.buffer.len());
                 break;
             }
             let body = spanning.buffer.split_to(size).freeze().slice(HEADER_SIZE..);
@@ -1583,6 +1585,10 @@ mod tests {
             .deliver_message(&mut spanning, Bytes::copy_from_slice(&late[..header_cut]))
             .unwrap();
         assert_eq!(spanning.buffer.len(), header_cut, "a request waits");
+        assert!(
+            spanning.buffer.capacity() >= late.len(),
+            "the buffer has room for the whole reply"
+        );
         drop(late_entry);
         link.shared
             .deliver_message(
@@ -1602,6 +1608,41 @@ mod tests {
         assert_eq!(next.await.unwrap().unwrap().body[..], 2u64.to_le_bytes());
         assert!(spanning.buffer.is_empty());
         assert_eq!(spanning.skip, 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_reply_whose_header_spans_messages_should_size_the_buffer_for_the_whole_reply()
+    {
+        let (link, _peer) = tcp_link();
+        let spanned = reply(1, &reply_body(1));
+        let (waiter, delivered) = oneshot::channel();
+        let _entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let header_cut = HEADER_SIZE / 2;
+        let body_cut = HEADER_SIZE + 1;
+        let mut spanning = Spanning::default();
+
+        link.shared
+            .deliver_message(
+                &mut spanning,
+                Bytes::copy_from_slice(&spanned[..header_cut]),
+            )
+            .unwrap();
+        link.shared
+            .deliver_message(
+                &mut spanning,
+                Bytes::copy_from_slice(&spanned[header_cut..body_cut]),
+            )
+            .unwrap();
+        assert!(
+            spanning.buffer.capacity() >= spanned.len(),
+            "the buffer has room for the whole reply"
+        );
+        link.shared
+            .deliver_message(&mut spanning, Bytes::copy_from_slice(&spanned[body_cut..]))
+            .unwrap();
+
+        assert_eq!(delivered.await.unwrap().unwrap().body, reply_body(1));
+        assert!(spanning.buffer.is_empty());
     }
 
     #[tokio::test]
