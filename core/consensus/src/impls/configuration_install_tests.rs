@@ -367,6 +367,52 @@ fn given_a_static_voter_when_registering_learners_should_hold_them_beside_its_ro
     assert_eq!(consensus.installed_at(), 0, "the voters did not change");
 }
 
+#[test]
+fn given_a_primary_with_learners_when_its_commit_advances_should_owe_them_each_commit_once() {
+    let primary = voter(0, &[0, 1, 2]);
+    primary.init();
+    primary.commit_max.set(4);
+    primary.commit_min.set(4);
+    assert_eq!(primary.take_learner_commit(), None, "no learners");
+
+    primary
+        .register_learners(learners(&primary.members()))
+        .expect("registers");
+    let owed = primary
+        .take_learner_commit()
+        .expect("the learners lack commit 4");
+    assert_eq!(
+        (owed.group, owed.view, owed.commit, owed.replica),
+        (METADATA_GROUP, 0, 4, 0)
+    );
+    assert_eq!(primary.take_learner_commit(), None, "commit 4 was sent");
+    primary.commit_max.set(6);
+    primary.commit_min.set(6);
+    assert_eq!(
+        primary.take_learner_commit().map(|entry| entry.commit),
+        Some(6)
+    );
+    assert_eq!(primary.take_learner_commit(), None);
+
+    primary
+        .register_learners(learners(&primary.members()))
+        .expect("registers again");
+    assert_eq!(
+        primary.take_learner_commit().map(|entry| entry.commit),
+        Some(6),
+        "a newly registered set learns the current commit"
+    );
+
+    let backup = voter(1, &[0, 1, 2]);
+    backup.init();
+    backup
+        .register_learners(learners(&backup.members()))
+        .expect("registers");
+    backup.commit_max.set(4);
+    backup.commit_min.set(4);
+    assert_eq!(backup.take_learner_commit(), None, "only the primary sends");
+}
+
 /// Each install takes the next value of the process-wide counter, so a
 /// router can tell work queued before an install from work queued after.
 #[test]

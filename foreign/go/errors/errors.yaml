@@ -367,6 +367,10 @@
   code: 98
   format: "the partition moved to another voter set, so this client must route by epoch"
   fields: []
+- name: ReplyNeedsNewerProtocol
+  code: 99
+  format: "the reply needs a newer binary protocol than this connection negotiated"
+  fields: []
 - name: ClientNotFound
   code: 100
   format: "client with id: %d was not found."

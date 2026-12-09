@@ -93,23 +93,42 @@ fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
         cut_view: 1,
         target_view: 3,
     };
-    // (phase, node, learner, epoch, left behind)
+    // (phase, learner, epoch, committed voter epoch, left behind)
     let cases = [
-        (MovePhase::Staging, INCOMING, true, 0, false),
-        (cut, INCOMING, true, 0, true),
-        (confirmed(), 0, false, 0, true),
-        (confirmed(), 0, false, 1, false),
-        (cut, 0, false, 0, false),
-        (confirmed(), SOURCE_ONLY, false, 0, false),
+        (MovePhase::Staging, true, 0, None, false),
+        (cut, true, 0, None, true),
+        (confirmed(), false, 0, Some(1), true),
+        (confirmed(), false, 1, Some(1), false),
+        (cut, false, 0, Some(0), false),
+        (confirmed(), false, 0, None, false),
     ];
-    for (phase, node, learner, epoch, expected) in cases {
+    for (phase, learner, epoch, committed, expected) in cases {
         let record = moved([0, 1, 2], [0, 1, 3], phase);
         assert_eq!(
-            left_behind_copy(&record, node, learner, epoch),
+            left_behind_copy(Some(&record), learner, epoch, committed),
             expected,
-            "{phase:?} node {node} learner {learner} epoch {epoch}"
+            "{phase:?} learner {learner} epoch {epoch} committed {committed:?}"
         );
     }
+}
+
+#[test]
+fn given_a_voter_below_the_committed_epoch_when_no_move_covers_it_should_name_it_left_behind() {
+    let later = moved([1, 0, 2], [1, 0, 3], MovePhase::Staging);
+    let mut source = later.source.clone();
+    source.epoch = 1;
+    let later = MoveRecord { source, ..later };
+
+    assert!(
+        left_behind_copy(None, false, 0, Some(1)),
+        "a member cut off across a completed reorder"
+    );
+    assert!(
+        left_behind_copy(Some(&later), false, 0, Some(1)),
+        "a member still below the source of the next move"
+    );
+    assert!(!left_behind_copy(None, false, 1, Some(1)));
+    assert!(left_behind_copy(None, true, 0, None));
 }
 
 fn confirmed() -> MovePhase {

@@ -51,8 +51,9 @@
 //! the sweep it belongs to and nothing else. The next sweep lists again.
 
 use crate::shards_table::ShardsTable;
-use crate::{IggyShard, LifecycleFrame, ShardFrame};
+use crate::{IggyShard, LifecycleFrame, MetadataSubmit, ShardFrame};
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_common::IggyTimestamp;
 use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
@@ -380,6 +381,28 @@ where
             return;
         };
         let replica = sweep.replica;
+        let own = self.partition_consensus.self_replica_id;
+        if replica != own
+            && sweeps
+                .state
+                .borrow_mut()
+                .entry(replica)
+                .or_default()
+                .found_nothing(&listing)
+        {
+            // Sent on each sweep that finds it so, until metadata drops the
+            // replica from this node's sweeps.
+            tracing::debug!(
+                replica,
+                "No fresh object of retired node {replica} is left, reporting the sweep duty ended"
+            );
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: own,
+                    duty: WireStoreDuty::NamespaceSwept { replica },
+                },
+            ));
+        }
         if listing.scopes.iter().all(|scope| scope.objects.is_empty())
             && sweeps
                 .state

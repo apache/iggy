@@ -128,6 +128,35 @@ where
             .await;
     }
 
+    /// Reserve room for what the reuse scan left to pull, `false` when the arm was put off.
+    pub(super) fn reserve_transfer_staging(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+    ) -> bool {
+        let Some(session) = partition.transfer() else {
+            return false;
+        };
+        let buffer_limit = self
+            .partition_artifact_len_max
+            .get()
+            .saturating_add(Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX)
+            .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
+        if session.reserve_missing(buffer_limit) {
+            return true;
+        }
+        let peer = session.peer;
+        tracing::info!(
+            shard = self.id,
+            namespace_raw = namespace,
+            peer,
+            missing_len = session.missing_len(),
+            "The partition transfer awaits staging capacity on this node."
+        );
+        self.defer_partition_transfer_arm(partition, peer);
+        false
+    }
+
     /// Put off an arm against `peer` by one retry interval: no session, the
     /// stage back to Idle and a re-arm the tick sweep fires. No failure is
     /// charged, since the peer did nothing wrong.
@@ -696,36 +725,6 @@ where
             // A crossed stall-retry descriptor: first-wins already served the
             // same offer, and re-accepting would discard in-flight progress
             // and re-run the staging scan for nothing.
-            return;
-        }
-        let mut segment = 0;
-        let mut tables = 0u64;
-        for entry in &entries {
-            if entry.kind == consensus::artifact_kind::SEGMENT_LOG {
-                segment = segment.max(entry.len);
-            } else {
-                tables = tables.saturating_add(entry.len);
-            }
-        }
-        let buffer_limit = self
-            .partition_artifact_len_max
-            .get()
-            .saturating_add(Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX)
-            .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
-        // Installing also rebuilds indexes and checkpoints beside the staged files.
-        let disk = total_len.saturating_mul(2);
-        if !partition.transfer().is_some_and(|session| {
-            session
-                .slot
-                .reserve(disk, segment.saturating_add(tables), buffer_limit)
-        }) {
-            tracing::info!(
-                shard = self.id,
-                namespace_raw = header.group,
-                disk,
-                "The partition transfer awaits staging capacity on this node."
-            );
-            self.defer_partition_transfer_arm(partition, header.replica);
             return;
         }
         let scan = partition.begin_reuse_scan(&entries);

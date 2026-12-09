@@ -236,6 +236,11 @@ pub enum IggyError {
     /// Sign in with epoch-aware routing to access a partition whose voters changed.
     #[error("The partition moved to another voter set, so this client must route by epoch")]
     EpochRoutesRequired = 98,
+    /// The reply needs fields that the binary protocol of this connection
+    /// cannot carry, such as a cluster operation other than an admission read
+    /// with protocol 0.12.3. A client on a newer protocol reads it.
+    #[error("The reply needs a newer binary protocol than this connection negotiated")]
+    ReplyNeedsNewerProtocol = 99,
     #[error("Client with ID: {0} was not found.")]
     ClientNotFound(u32) = 100,
     #[error("Invalid client ID")]

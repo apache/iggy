@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use consensus::{
     ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
-    Sequencer, target_view_after,
+    Sequencer,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
@@ -215,11 +215,6 @@ pub enum HandoverEntryError {
         installed: ConfigurationEpoch,
         source: ConfigurationEpoch,
     },
-    /// The target's first view is not the one the cut names.
-    TargetView {
-        cut_view: u32,
-        requested: u32,
-    },
     Consensus(EntryError),
 }
 
@@ -236,13 +231,6 @@ impl fmt::Display for HandoverEntryError {
             Self::NotInSource { installed, source } => write!(
                 f,
                 "replica runs configuration epoch {installed}, the cut ends epoch {source}"
-            ),
-            Self::TargetView {
-                cut_view,
-                requested,
-            } => write!(
-                f,
-                "requested view {requested} is invalid after cut view {cut_view}"
             ),
             Self::Consensus(error) => write!(f, "{error:?}"),
         }
@@ -418,6 +406,24 @@ where
         let applied = self.handover()?.last_cut()?;
         let header = self.log.journal().inner.header_by_op(applied.op)?;
         Some((applied, header))
+    }
+
+    /// Advance the commit point to `cut_op` unless an op this copy journaled
+    /// above it fails to chain down from the cut that metadata recorded, so a
+    /// divergent suffix never applies. Holes stay for repair to fill. Returns
+    /// whether it advanced.
+    pub fn commit_through_cut(&self, cut_op: u64, cut_checksum: u128) -> bool {
+        let journal = &self.log.journal().inner;
+        let mut expected = Some(cut_checksum);
+        for op in (self.consensus().commit_max().saturating_add(1)..=cut_op).rev() {
+            expected = match journal.header_by_op(op) {
+                Some(header) if expected == Some(header.checksum) => Some(header.parent),
+                Some(_) => return false,
+                None => None,
+            };
+        }
+        self.consensus().advance_commit_max(cut_op);
+        true
     }
 
     /// Why the primary refuses `message` while its group moves, if it does.
@@ -611,8 +617,8 @@ where
     /// any view change.
     ///
     /// # Errors
-    /// If no cut is open, this replica already left the source, the view is
-    /// not the cut's first target view, or consensus refuses the entry.
+    /// If no cut is open, this replica already left the source, or consensus
+    /// refuses the entry.
     pub fn enter_cut_target(&mut self, target_view: u32) -> Result<GroupCut, HandoverEntryError> {
         let open = self
             .handover()
@@ -623,18 +629,6 @@ where
             return Err(HandoverEntryError::NotInSource {
                 installed,
                 source: open.cut.source_epoch,
-            });
-        }
-        if let Some(header) = self.log.journal().inner.header_by_op(open.op)
-            && target_view_after(
-                header.view,
-                open.cut.target.members().nodes(),
-                open.cut.designated_node(),
-            ) != Some(target_view)
-        {
-            return Err(HandoverEntryError::TargetView {
-                cut_view: header.view,
-                requested: target_view,
             });
         }
         self.consensus_mut()

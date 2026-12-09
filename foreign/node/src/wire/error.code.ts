@@ -94,6 +94,7 @@ export const translateErrorCode = (code: number): string => {
     case '96': return "Tiered data cannot be read from the object store; a retry does not help";
     case '97': return "The reply is larger than the reply size limit";
     case '98': return "The partition moved to another voter set, so this client must route by epoch";
+    case '99': return "The reply needs a newer binary protocol than this connection negotiated";
 
     case '100': return "Client with ID: {0} was not found.";
     case '101': return "Invalid client ID";

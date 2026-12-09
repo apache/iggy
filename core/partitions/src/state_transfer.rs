@@ -194,6 +194,37 @@ pub struct PartitionTransferSession {
     pub slot: TransferSlot,
 }
 
+impl PartitionTransferSession {
+    /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
+    #[must_use]
+    pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
+        let mut segment = 0;
+        let mut tables = 0u64;
+        for progress in self.artifacts.iter().filter_map(TransferArtifact::pending) {
+            if progress.entry.kind == consensus::artifact_kind::SEGMENT_LOG {
+                segment = segment.max(progress.entry.len);
+            } else {
+                tables = tables.saturating_add(progress.entry.len);
+            }
+        }
+        // Installing also rebuilds indexes and checkpoints beside the staged files.
+        let disk = self.missing_len().saturating_mul(2);
+        self.slot
+            .reserve(disk, segment.saturating_add(tables), buffer_limit)
+    }
+
+    /// The bytes of the artifacts still to pull.
+    #[must_use]
+    pub fn missing_len(&self) -> u64 {
+        self.artifacts
+            .iter()
+            .filter_map(TransferArtifact::pending)
+            .fold(0, |total, progress| {
+                total.saturating_add(progress.entry.len)
+            })
+    }
+}
+
 /// The local copy of the leading bytes of one offered segment artifact.
 ///
 /// A lagging replica holds a prefix of the segment the primary is still

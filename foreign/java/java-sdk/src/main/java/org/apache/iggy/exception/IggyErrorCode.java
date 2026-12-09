@@ -93,6 +93,7 @@ public enum IggyErrorCode {
      */
     REPLY_TOO_LARGE(97),
     EPOCH_ROUTES_REQUIRED(98),
+    REPLY_NEEDS_NEWER_PROTOCOL(99),
 
     // Client errors
     CLIENT_NOT_FOUND(100),

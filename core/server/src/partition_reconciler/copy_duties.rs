@@ -56,13 +56,18 @@ pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
     ) && record.target.members.contains(&node)
 }
 
-/// A confirmed target can rebuild a lagging source copy after its donors have gone.
+/// Whether a move left this copy behind: a learner past its staging, or a
+/// voter of the committed configuration at an epoch below it, with or
+/// without the move that passed it.
 #[must_use]
-pub fn left_behind_copy(record: &MoveRecord, node: u8, learner: bool, epoch: u64) -> bool {
+pub fn left_behind_copy(
+    record: Option<&MoveRecord>,
+    learner: bool,
+    epoch: u64,
+    committed_voter_epoch: Option<u64>,
+) -> bool {
     if learner {
-        return record.phase != MovePhase::Staging;
+        return record.is_none_or(|record| record.phase != MovePhase::Staging);
     }
-    matches!(record.phase, MovePhase::Confirmed { .. })
-        && epoch == record.source.epoch
-        && record.target.members.contains(&node)
+    committed_voter_epoch.is_some_and(|committed| epoch < committed)
 }

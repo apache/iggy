@@ -88,7 +88,7 @@ GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
 ```
 
-With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
+With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. Any other operation, or an admission state or blocker that layout cannot carry, is refused with `ReplyNeedsNewerProtocol` (99), so the client must read it with protocol 0.12.4. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
 
 An absent blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
 

@@ -46,8 +46,8 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    /// Hand a landed reuse scan to its session and log what it staged.
-    /// Returns `true` while the scan runs, because the pull waits for it.
+    /// Hand a landed reuse scan to its session and reserve room for the rest.
+    /// Returns `true` while the scan runs or the transfer waits for room.
     pub(super) fn drive_reuse_scan(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -90,7 +90,7 @@ where
                 "reused segments that this node already holds"
             );
         }
-        false
+        !self.reserve_transfer_staging(partition, namespace)
     }
 
     /// Drop serving-side state-transfer offers that stopped being pulled.

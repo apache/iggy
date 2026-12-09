@@ -95,9 +95,21 @@ where
     let request =
         GetClusterOperationRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
     let evidence = evidence_from_owner(shard, user_id, rule).await?;
-    operation_from_shard(shard, &evidence, &request)?
+    operation_reply(
+        &operation_from_shard(shard, &evidence, &request)?,
+        protocol_version,
+    )
+}
+
+/// The operation in the layout of `protocol_version`, which before 0.12.4
+/// carries only an admission.
+fn operation_reply(
+    response: &ClusterOperationResponse,
+    protocol_version: u32,
+) -> Result<Bytes, IggyError> {
+    response
         .to_bytes_for_protocol(protocol_version)
-        .ok_or(IggyError::FeatureUnavailable)
+        .ok_or(IggyError::ReplyNeedsNewerProtocol)
 }
 
 pub fn members_from_shard<B, MJ, S, SB>(
@@ -782,6 +794,7 @@ mod tests {
         ManageClusterRequest, ManageClusterResolvedRequest, WireAdmitNode, WireClusterAction,
     };
     use iggy_binary_protocol::responses::cluster::WireMetadataTransitionStatus;
+    use iggy_binary_protocol::version::{IGGY_PROTOCOL_VERSION, pack_protocol_version};
     use iggy_common::{IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
     use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
@@ -1065,6 +1078,37 @@ mod tests {
             ),
             Err(IggyError::InvalidCommand)
         ));
+    }
+
+    #[test]
+    fn given_a_legacy_protocol_when_reading_a_voter_change_should_refuse_as_needing_a_newer_protocol()
+     {
+        let mut inner = StreamsInner::new();
+        inner.cluster = admitted_cluster();
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let backup = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Backup, &[], now);
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(30),
+            page: WirePageQuery::default(),
+        };
+        let admission =
+            operation_response(&inner, &backup, &directory, &request, None, (NOW_US, now))
+                .expect("pending admission");
+        let voter_change = ClusterOperationResponse {
+            kind: WireClusterOperationKind::MetadataMembership,
+            state: WireClusterOperationState::InProgress,
+            blocker: WireClusterBlocker::None,
+            ..admission.clone()
+        };
+        let legacy = pack_protocol_version(0, 12, 3);
+
+        assert!(operation_reply(&admission, legacy).is_ok());
+        assert!(matches!(
+            operation_reply(&voter_change, legacy),
+            Err(IggyError::ReplyNeedsNewerProtocol)
+        ));
+        assert!(operation_reply(&voter_change, IGGY_PROTOCOL_VERSION).is_ok());
     }
 
     #[test]

@@ -806,6 +806,17 @@ func (e EpochRoutesRequired) Is(target error) bool {
 	return ok
 }
 
+type ReplyNeedsNewerProtocol struct{}
+
+func (e ReplyNeedsNewerProtocol) Error() string {
+	return "the reply needs a newer binary protocol than this connection negotiated"
+}
+func (e ReplyNeedsNewerProtocol) Code() Code { return 99 }
+func (e ReplyNeedsNewerProtocol) Is(target error) bool {
+	_, ok := target.(ReplyNeedsNewerProtocol)
+	return ok
+}
+
 type ClientNotFound struct {
 	ID uint32
 }
@@ -3344,6 +3355,7 @@ var (
 	ErrTieredReadFailed                           = TieredReadFailed{}
 	ErrReplyTooLarge                              = ReplyTooLarge{}
 	ErrEpochRoutesRequired                        = EpochRoutesRequired{}
+	ErrReplyNeedsNewerProtocol                    = ReplyNeedsNewerProtocol{}
 	ErrClientNotFound                             = ClientNotFound{}
 	ErrInvalidClientId                            = InvalidClientId{}
 	ErrConnectionClosed                           = ConnectionClosed{}
@@ -3644,6 +3656,7 @@ const (
 	TieredReadFailedCode                           Code = 96
 	ReplyTooLargeCode                              Code = 97
 	EpochRoutesRequiredCode                        Code = 98
+	ReplyNeedsNewerProtocolCode                    Code = 99
 	ClientNotFoundCode                             Code = 100
 	InvalidClientIdCode                            Code = 101
 	ConnectionClosedCode                           Code = 206
@@ -4019,6 +4032,8 @@ func (c Code) String() string {
 		return "ReplyTooLarge"
 	case EpochRoutesRequiredCode:
 		return "EpochRoutesRequired"
+	case ReplyNeedsNewerProtocolCode:
+		return "ReplyNeedsNewerProtocol"
 	case ClientNotFoundCode:
 		return "ClientNotFound"
 	case InvalidClientIdCode:
@@ -4616,6 +4631,8 @@ func FromCode(code Code) IggyError {
 		return ErrReplyTooLarge
 	case EpochRoutesRequiredCode:
 		return ErrEpochRoutesRequired
+	case ReplyNeedsNewerProtocolCode:
+		return ErrReplyNeedsNewerProtocol
 	case ClientNotFoundCode:
 		return ErrClientNotFound
 	case InvalidClientIdCode:

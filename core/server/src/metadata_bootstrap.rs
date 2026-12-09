@@ -17,9 +17,10 @@
 
 use crate::storage_identity::publish_file;
 use compio::io::AsyncReadAtExt;
-use configs::cluster::ClusterNodeConfig;
+use configs::cluster::{AdvertisedAddressSelector, ClusterNodeConfig, TransportPorts};
 use consensus::{BootstrapPhase, MetadataBootstrap, MetadataBootstrapError};
 use iggy_common::{StorageIncarnation, calculate_checksum};
+use serde::{Deserialize, Serialize};
 use server_common::fatal::NoteDescriptorExhaustion;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,102 @@ pub enum MetadataBootstrapFileError {
 }
 
 const FORMATION: &str = "metadata.formation";
+const FORMATION_VERSION: u16 = 1;
+
+/// The formed roster, in its own types so a later node config change still reads it.
+#[derive(Serialize, Deserialize)]
+struct FormationRecord {
+    version: u16,
+    cluster: u128,
+    node: u8,
+    disk: StorageIncarnation,
+    nodes: Vec<FormationNode>,
+}
+
+#[derive(Deserialize)]
+struct FormationVersion {
+    version: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FormationNode {
+    name: String,
+    ip: String,
+    advertised_address: Option<String>,
+    advertised_addresses: Vec<FormationAddress>,
+    replica_id: u8,
+    ports: FormationPorts,
+    rack: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FormationAddress {
+    client_cidr: String,
+    address: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FormationPorts {
+    tcp: Option<u16>,
+    quic: Option<u16>,
+    http: Option<u16>,
+    websocket: Option<u16>,
+    tcp_replica: Option<u16>,
+}
+
+impl From<&ClusterNodeConfig> for FormationNode {
+    fn from(node: &ClusterNodeConfig) -> Self {
+        Self {
+            name: node.name.clone(),
+            ip: node.ip.clone(),
+            advertised_address: node.advertised_address.clone(),
+            advertised_addresses: node
+                .advertised_addresses
+                .iter()
+                .map(|selector| FormationAddress {
+                    client_cidr: selector.client_cidr.clone(),
+                    address: selector.address.clone(),
+                })
+                .collect(),
+            replica_id: node.replica_id,
+            ports: FormationPorts {
+                tcp: node.ports.tcp,
+                quic: node.ports.quic,
+                http: node.ports.http,
+                websocket: node.ports.websocket,
+                tcp_replica: node.ports.tcp_replica,
+            },
+            rack: node.rack.clone(),
+        }
+    }
+}
+
+impl From<FormationNode> for ClusterNodeConfig {
+    fn from(node: FormationNode) -> Self {
+        Self {
+            name: node.name,
+            ip: node.ip,
+            advertised_address: node.advertised_address,
+            advertised_addresses: node
+                .advertised_addresses
+                .into_iter()
+                .map(|selector| AdvertisedAddressSelector {
+                    client_cidr: selector.client_cidr,
+                    address: selector.address,
+                })
+                .collect(),
+            replica_id: node.replica_id,
+            ports: TransportPorts {
+                tcp: node.ports.tcp,
+                quic: node.ports.quic,
+                http: node.ports.http,
+                websocket: node.ports.websocket,
+                tcp_replica: node.ports.tcp_replica,
+            },
+            rack: node.rack,
+        }
+    }
+}
 
 pub(crate) async fn record_formation(
     directory: &Path,
@@ -65,12 +162,18 @@ pub(crate) async fn record_formation(
     nodes: &[ClusterNodeConfig],
 ) -> Result<(), MetadataBootstrapFileError> {
     let path = directory.join(FORMATION);
-    let mut bytes = serde_json::to_vec(&(cluster, node, disk, nodes)).map_err(|error| {
-        MetadataBootstrapFileError::Io {
+    let record = FormationRecord {
+        version: FORMATION_VERSION,
+        cluster,
+        node,
+        disk,
+        nodes: nodes.iter().map(FormationNode::from).collect(),
+    };
+    let mut bytes =
+        serde_json::to_vec(&record).map_err(|error| MetadataBootstrapFileError::Io {
             path: path.clone(),
             source: error.into(),
-        }
-    })?;
+        })?;
     bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
     publish_file(directory, FORMATION, "metadata.formation.tmp", bytes)
         .await
@@ -98,12 +201,24 @@ pub(crate) fn formation(
     if checksum != calculate_checksum(body).to_le_bytes() {
         return Err(corrupt());
     }
-    let (owner, slot, storage, nodes): (u128, u8, StorageIncarnation, Vec<ClusterNodeConfig>) =
-        serde_json::from_slice(body).map_err(|_| corrupt())?;
-    if (owner, slot, storage) != (cluster, node, disk) || !disk.is_bound() {
+    let version = serde_json::from_slice::<FormationVersion>(body)
+        .map_err(|_| corrupt())?
+        .version;
+    if version != FORMATION_VERSION {
+        return Err(MetadataBootstrapFileError::Refused {
+            path: path.clone(),
+            reason: MetadataBootstrapError::UnsupportedVersion { version },
+        });
+    }
+    let record: FormationRecord = serde_json::from_slice(body).map_err(|_| corrupt())?;
+    if (record.cluster, record.node, record.disk) != (cluster, node, disk) || !disk.is_bound() {
         return Err(corrupt());
     }
-    Ok(nodes)
+    Ok(record
+        .nodes
+        .into_iter()
+        .map(ClusterNodeConfig::from)
+        .collect())
 }
 
 /// The bootstrap record on this node's disk, `None` when no transition of
@@ -254,6 +369,51 @@ mod tests {
             .unwrap();
         file.set_len(7).unwrap();
         assert!(formation(directory.path(), CLUSTER, NODE, disk).is_err());
+    }
+
+    #[compio::test]
+    async fn given_a_formation_record_with_a_node_field_this_release_dropped_when_reading_should_restore_the_roster()
+     {
+        let directory = tempdir().expect("temporary directory");
+        let config: configs::server::ServerConfig =
+            toml::from_str(include_str!("../config.toml")).expect("default config");
+        let disk = StorageIncarnation::from(77);
+        record_formation(directory.path(), CLUSTER, NODE, disk, &config.cluster.nodes)
+            .await
+            .expect("recorded formation");
+        rewrite_formation(directory.path(), add_dropped_node_field);
+
+        let restored = formation(directory.path(), CLUSTER, NODE, disk).expect("restored roster");
+
+        assert_eq!(
+            serde_json::to_vec(&restored).expect("roster json"),
+            serde_json::to_vec(&config.cluster.nodes).expect("roster json")
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_formation_record_of_a_later_version_when_reading_should_refuse_it_as_unsupported()
+     {
+        let directory = tempdir().expect("temporary directory");
+        let config: configs::server::ServerConfig =
+            toml::from_str(include_str!("../config.toml")).expect("default config");
+        let disk = StorageIncarnation::from(77);
+        record_formation(directory.path(), CLUSTER, NODE, disk, &config.cluster.nodes)
+            .await
+            .expect("recorded formation");
+        rewrite_formation(directory.path(), |record| {
+            record["version"] = serde_json::Value::from(FORMATION_VERSION + 1);
+        });
+
+        let refused = formation(directory.path(), CLUSTER, NODE, disk);
+
+        assert!(matches!(
+            refused,
+            Err(MetadataBootstrapFileError::Refused {
+                reason: MetadataBootstrapError::UnsupportedVersion { version },
+                ..
+            }) if version == FORMATION_VERSION + 1
+        ));
     }
 
     #[compio::test]
@@ -452,5 +612,29 @@ mod tests {
             &incarnations,
         )
         .expect("valid configuration")
+    }
+
+    fn rewrite_formation(directory: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let path = directory.join(FORMATION);
+        let bytes = std::fs::read(&path).expect("formation record");
+        let body = &bytes[..bytes.len() - 8];
+        let mut record: serde_json::Value = serde_json::from_slice(body).expect("formation json");
+        edit(&mut record);
+        let mut body = serde_json::to_vec(&record).expect("formation json");
+        body.extend_from_slice(&calculate_checksum(&body).to_le_bytes());
+        std::fs::write(&path, body).expect("rewritten formation record");
+    }
+
+    fn add_dropped_node_field(record: &mut serde_json::Value) {
+        match record {
+            serde_json::Value::Object(fields) => {
+                if fields.contains_key("replica_id") {
+                    fields.insert("dropped_option".to_owned(), serde_json::Value::Bool(true));
+                }
+                fields.values_mut().for_each(add_dropped_node_field);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(add_dropped_node_field),
+            _ => {}
+        }
     }
 }

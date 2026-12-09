@@ -725,6 +725,7 @@
     "96": "tiered_read_failed",
     "97": "reply_too_large",
     "98": "epoch_routes_required",
+    "99": "reply_needs_newer_protocol",
     "100": "client_not_found",
     "101": "invalid_client_id",
     "206": "connection_closed",

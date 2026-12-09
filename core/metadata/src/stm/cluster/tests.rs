@@ -18,6 +18,7 @@
 use super::*;
 use crate::placement_plan::group_movement;
 use crate::stm::lifecycle::apply_with_lifecycle_completion;
+use crate::stm::placement_operation::PlacementKind;
 use crate::stm::shadow::{ShadowRetention, ShadowTopic};
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
 use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex};
@@ -659,6 +660,80 @@ fn given_a_history_past_either_limit_when_validating_should_refuse_it_as_above_t
             "{rule}"
         );
     }
+}
+
+#[test]
+fn given_every_history_full_with_the_most_requests_each_record_takes_when_validating_should_accept_it()
+ {
+    const MOVES: u64 = 10_000;
+    const TRANSITIONS: u64 = 20_000;
+    const PLACEMENTS: u64 = 30_000;
+    let mut state = full_history();
+    let name = |state: &mut ClusterState, operation_id: u64, requests: u128| {
+        for request in 0..requests {
+            state.requests.insert(
+                u128::from(operation_id) << 64 | request,
+                RequestRecord {
+                    fingerprint: [0; 32],
+                    operation_id,
+                },
+            );
+        }
+    };
+    for index in 0..MAX_CLUSTER_OPERATIONS as u64 {
+        let move_id = MOVES + index;
+        let namespace = IggyNamespace::new(9, 0, usize::try_from(index).expect("index fits"));
+        let staging = stored_move(move_id, namespace, 1, MovePhase::Staging);
+        state.moves.insert(move_id, staging);
+        name(&mut state, move_id, 1);
+        let transition_id = TRANSITIONS + index;
+        let transition = MetadataTransitionRecord {
+            operation_id: transition_id,
+            request_id: u128::from(transition_id) << 64,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: disks(&[0x10, 0x11, 0x12, 0x13]),
+            },
+            primary_node: 0,
+            staged_nodes: 0b1000,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: transition_id,
+                target_view: 1,
+                confirm_op: transition_id + 1,
+            },
+            created_at_us: START_US,
+            updated_op: transition_id + 1,
+        };
+        state.metadata_transitions.insert(transition_id, transition);
+        name(&mut state, transition_id, 1);
+        let placement_id = PLACEMENTS + index;
+        let placement = PlacementRecord {
+            operation_id: placement_id,
+            request_id: u128::from(placement_id) << 64,
+            static_roster: STATIC_ROSTER,
+            kind: PlacementKind::Maintain { node: 0 },
+            phase: PlacementPhase::Cancelled,
+            revision: placement_id,
+            inflight: BTreeSet::new(),
+            moves_started: 0,
+            moves_completed: 0,
+            moves_abandoned: 0,
+            created_at_us: START_US,
+        };
+        state.placements.insert(placement_id, placement);
+        name(&mut state, placement_id, 2);
+    }
+    state.revision = PLACEMENTS + MAX_CLUSTER_OPERATIONS as u64;
+    assert_eq!(state.requests.len(), 6 * MAX_CLUSTER_OPERATIONS);
+    state
+        .validate()
+        .expect("full histories with every cancellation recorded restore");
 }
 
 #[test]
@@ -1621,6 +1696,77 @@ fn given_a_dynamic_metadata_group_when_removing_a_middle_voter_should_keep_the_o
         ManageClusterResult::MetadataGroupTooSmall,
     );
     assert_eq!(solo.cluster, before);
+}
+
+#[test]
+fn given_a_move_when_asking_whether_it_waits_for_a_node_should_name_a_pending_ack_or_a_last_release()
+ {
+    let confirmed = MovePhase::Confirmed {
+        cut_op: 5,
+        cut_checksum: 1,
+        target_view: 1,
+        confirm_op: 6,
+    };
+    let cut = MovePhase::CutCommitted {
+        cut_op: 5,
+        cut_checksum: 1,
+        cut_view: 0,
+        target_view: 1,
+    };
+    let all_targets = node_mask(&[0, 1, 3]);
+    // (phase, acked, released, node, waits)
+    let cases = [
+        (confirmed, node_mask(&[0, 1]), 0, 3, true),
+        (confirmed, all_targets, 0, 3, false),
+        (confirmed, node_mask(&[0, 1]), 0, 2, false),
+        (confirmed, all_targets, 0, 2, true),
+        (confirmed, all_targets, node_mask(&[2]), 2, false),
+        (confirmed, all_targets, 0, 4, false),
+        (cut, node_mask(&[0]), 0, 3, false),
+    ];
+    for (phase, acked_nodes, released_nodes, node, expected) in cases {
+        let movement = MoveRecord {
+            acked_nodes,
+            released_nodes,
+            ..stored_move(
+                20,
+                IggyNamespace::new(0, 0, 0),
+                PARTITION_INCARNATION,
+                phase,
+            )
+        };
+        assert_eq!(
+            movement.waits_for(node),
+            expected,
+            "{phase:?} acked {acked_nodes:#b} released {released_nodes:#b} node {node}"
+        );
+    }
+}
+
+#[test]
+fn given_a_static_node_without_a_bound_disk_when_first_changing_the_metadata_voters_should_refuse_until_it_binds()
+ {
+    let mut inner = StreamsInner::new();
+    for slot in 0..2 {
+        let bind = ReportClusterTransitionRequest::BindStaticDisk {
+            slot,
+            incarnation: 0x10 + u128::from(slot),
+        };
+        assert_eq!(report(&mut inner, bind, 12 + u64::from(slot)).code, 0);
+    }
+    let before = inner.cluster.clone();
+    assert_refused(
+        &remove_voter(&mut inner, 20, 2, 0),
+        ManageClusterResult::NodeStorageUnknown,
+    );
+    assert_eq!(inner.cluster, before);
+
+    let bind = ReportClusterTransitionRequest::BindStaticDisk {
+        slot: 2,
+        incarnation: 0x12,
+    };
+    assert_eq!(report(&mut inner, bind, 21).code, 0);
+    reply(&remove_voter(&mut inner, 22, 2, 0));
 }
 
 #[test]

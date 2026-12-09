@@ -37,13 +37,13 @@ Destinations are ranked by rack, by the copies a node stores and receives, by th
 
 The failure budget uses the quorums the cluster runs with: the write quorum W, the election quorum E and the nack quorum N of each group of n voters. The margin is f = min(n - E, W - 1). The source of a move must keep max(W, E, N) voters up, and the target must have E + f witnesses up. When a check fails the operation names the limiting group and node instead of moving.
 
-Scale out and scale in follow a fixed order. A redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies, and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
+Scale out and scale in follow a fixed order. A redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies, and only then removes the node's metadata vote. When the evacuated or replaced node stops answering, its moves do not wait for it: once the move committed its target, the metadata primary stops waiting for that node to store the target, and once every other target node stored it, for that node to release its copy. Evacuating or replacing a node whose disk is lost completes this way. Replacing a voter first promotes the spare and removes the replaced node's vote last.
 
 The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 
 ## Read the status
 
-`get_cluster_operation` returns a placement operation with its `placement` status:
+`get_cluster_operation` returns a placement operation with its `placement` status. A client on binary protocol 0.12.3 gets `ReplyNeedsNewerProtocol` (99) instead, since that protocol carries only admissions:
 
 - the phase, the operation revision and the metadata op of the last step,
 - the subject nodes, and the metadata voters it waits for,

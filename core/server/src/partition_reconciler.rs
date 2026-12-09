@@ -1230,6 +1230,14 @@ async fn persist_retirements(ctx: &ReconcilerCtx) {
     }
     match retired_nodes::record(directory, &next).await {
         Ok(()) => {
+            // The cluster may have moved a slot to another disk during the write.
+            let occupants = ctx
+                .shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
             let enforced = next.enforced(&occupants);
             ctx.shard.bus.set_retired_nodes(enforced);
             let node = ctx.self_replica_id;
@@ -2817,18 +2825,22 @@ async fn reconcile_left_behind(
                 consensus.configuration_epoch(),
                 consensus.node_id(),
             )
+        })?;
+    let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    let committed_voter_epoch = streams
+        .with_committed_partition(ns, |partition| {
+            partition
+                .replica_set(ctx.replica_count)
+                .member(node)
+                .map(|_| partition.configuration_epoch)
         })
-        .unwrap_or((false, 0, 0));
-    let left_behind = ctx
-        .shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .partition_move(ns)
-        .map_or(learner, |record| {
-            left_behind_copy(&record, node, learner, epoch)
-        });
+        .flatten();
+    let left_behind = left_behind_copy(
+        streams.partition_move(ns).as_ref(),
+        learner,
+        epoch,
+        committed_voter_epoch,
+    );
     if !left_behind {
         ctx.stranded_copies.borrow_mut().remove(&ns);
         return learner.then_some(Convergence::Pending);

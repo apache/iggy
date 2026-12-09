@@ -25,7 +25,7 @@ use crate::{
     StoredDvc, ViewChangeLogEvent, ViewChangeReason, dvc_quorum_array_empty, dvc_record,
     emit_sim_event,
 };
-use iggy_binary_protocol::{HeartbeatState, PrepareHeader};
+use iggy_binary_protocol::{CommitEntry, HeartbeatState, PrepareHeader};
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Ref;
@@ -1004,6 +1004,35 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.commit_announcements.borrow_mut().eager = self.commit_min.get();
             self.eager_commit.set(true);
         }
+    }
+
+    /// The `Commit` the learners are owed: `commit_min` once it passed the
+    /// last one they were sent, recorded as sent. Learners get no prepares,
+    /// so without it they learn each commit a heartbeat late. It carries the
+    /// counter of the last heartbeat, so the heartbeat accounting of the
+    /// members stays as it was.
+    #[must_use]
+    pub fn take_learner_commit(&self) -> Option<CommitEntry> {
+        if !self.is_acting_primary() || self.has_observed_newer_view() || self.learners().is_empty()
+        {
+            return None;
+        }
+        let commit = self.commit_min.get();
+        let mut announcements = self.commit_announcements.borrow_mut();
+        if commit <= announcements.learners {
+            return None;
+        }
+        announcements.learners = commit;
+        Some(CommitEntry::new(
+            self.group,
+            self.partition_incarnation(),
+            self.view.get(),
+            commit,
+            self.heartbeat_watermark.get().1,
+            HeartbeatState::Eager,
+            self.replica.get(),
+            self.configuration_epoch(),
+        ))
     }
 
     /// The `Commit`s owed since [`Self::request_eager_commit`], unless the

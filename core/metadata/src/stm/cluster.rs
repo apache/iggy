@@ -55,9 +55,10 @@ use std::ops::Bound::{Excluded, Unbounded};
 /// operations. A full history drops its oldest finished record with its
 /// request identities, or refuses when none can go.
 pub const MAX_CLUSTER_OPERATIONS: usize = 1024;
-/// An admission and at most one cancellation name each admission, one
-/// request each move, a start and at most one cancellation each placement.
-const MAX_CLUSTER_REQUESTS: usize = 5 * MAX_CLUSTER_OPERATIONS;
+/// An admission and at most one cancellation name each admission, a start
+/// and at most one cancellation each placement, one request each move and
+/// each metadata voter change.
+const MAX_CLUSTER_REQUESTS: usize = 6 * MAX_CLUSTER_OPERATIONS;
 const REQUEST_FINGERPRINT_CONTEXT: &str = "apache.iggy cluster request v1";
 
 /// The replicated cluster membership. Every map is ordered, so equal states
@@ -1149,6 +1150,15 @@ impl ClusterState {
         if !members.contains(&primary_node) {
             return Err(ManageClusterResult::MetadataPrimaryNotInTarget);
         }
+        // The bound static disks count the roster the cluster formed with.
+        if source.epoch == 0
+            && source
+                .members
+                .iter()
+                .any(|node| self.static_binding(*node).is_none())
+        {
+            return Err(ManageClusterResult::NodeStorageUnknown);
+        }
         let incarnations = members
             .iter()
             .map(|node| self.metadata_voter_incarnation(*node, &source))
@@ -1391,6 +1401,22 @@ impl MoveRecord {
     #[must_use]
     pub fn source_only_nodes(&self) -> u32 {
         node_mask(&self.source.members) & !node_mask(&self.target.members)
+    }
+
+    /// Whether this confirmed move still waits for `node`: its target ack,
+    /// or, once every other target node acked, its source release.
+    #[must_use]
+    pub fn waits_for(&self, node: u8) -> bool {
+        if !matches!(self.phase, MovePhase::Confirmed { .. }) {
+            return false;
+        }
+        let bit = node_mask(&[node]);
+        let target_nodes = node_mask(&self.target.members);
+        if target_nodes & bit != 0 {
+            return self.acked_nodes & bit == 0;
+        }
+        self.source_only_nodes() & !self.released_nodes & bit != 0
+            && self.acked_nodes == target_nodes
     }
 
     /// Bit `n` for each node the target adds.
@@ -1888,6 +1914,45 @@ impl StreamsInner {
             target_view,
             (!completed).then_some(operation_id),
         );
+        Ok(())
+    }
+
+    /// Count leaving node `node`, which no longer answers, as having acked
+    /// the target of move `operation_id` or released its source copy. Its
+    /// disk leaves the cluster, so the move need not wait for it.
+    pub(crate) fn waive_leaving_node(
+        &mut self,
+        operation_id: u64,
+        node: u8,
+        metadata_op: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let record = self
+            .cluster
+            .moves
+            .get_mut(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        if !record.waits_for(node) {
+            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+        }
+        let bit = node_mask(&[node]);
+        if record.target.members.contains(&node) {
+            record.acked_nodes |= bit;
+        } else {
+            record.released_nodes |= bit;
+        }
+        let completed = record.released_nodes == record.source_only_nodes();
+        if completed {
+            record.phase = MovePhase::Completed;
+        }
+        record.updated_op = metadata_op;
+        let partition = (
+            IggyNamespace::from_raw(record.namespace),
+            record.partition_incarnation,
+        );
+        self.cluster.revision = metadata_op;
+        if completed {
+            self.set_partition_transition(partition.0, partition.1, None);
+        }
         Ok(())
     }
 

@@ -787,6 +787,17 @@ impl StreamsInner {
                 };
                 record.revision = metadata_op;
             }
+            WirePlacementStep::WaiveLeavingNode { move_id, node } => {
+                if record.kind.leaving_node() != Some(node) {
+                    return Err(ReportClusterTransitionResult::PlacementRefused);
+                }
+                self.waive_leaving_node(move_id, node, metadata_op)
+                    .map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
+                let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
+                    return Err(ReportClusterTransitionResult::OperationNotFound);
+                };
+                record.revision = metadata_op;
+            }
         }
         self.cluster.revision = metadata_op;
         Ok(())
@@ -907,6 +918,7 @@ impl StreamsInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};
     use crate::stm::cluster::BootstrapPhase;
     use crate::stm::cluster::tests::{
         START_US, STATIC_ROSTER, apply_at, assert_refused, client, learner_fixture, movable,
@@ -944,6 +956,82 @@ mod tests {
         assert_refused(
             &manage_with(&mut inner, 22, 99, revision, evacuate(1)),
             ManageClusterResult::RevisionChanged,
+        );
+    }
+
+    #[test]
+    fn given_an_evacuated_node_that_stopped_when_its_confirmed_move_waits_for_it_should_waive_it_once_every_target_acked()
+     {
+        let mut inner = movable();
+        let revision = inner.cluster.revision;
+        reply(&manage(&mut inner, 20, revision, evacuate(2)));
+        assert_eq!(
+            advance(&mut inner, 21, 20, 20, move_step(0, 2, 3, 0)).code,
+            0
+        );
+        let movement = inner.cluster.moves.get_mut(&21).expect("the started move");
+        movement.phase = MovePhase::Confirmed {
+            cut_op: 5,
+            cut_checksum: 1,
+            target_view: 1,
+            confirm_op: 6,
+        };
+        movement.acked_nodes = node_mask(&[0, 1]);
+        let target = movement.target.clone();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        inner.reconfigure_partition(namespace, 1, &target, 1, Some(21));
+        let planned = |inner: &StreamsInner, available: &[u8]| {
+            let context = PlacementContext {
+                available: node_mask(available),
+                racks: Vec::new(),
+                primaries: [0; CLUSTER_NODE_SLOTS as usize],
+                metadata_primary: Some(0),
+            };
+            let record = inner.cluster.placement(20).expect("the evacuation");
+            plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
+        };
+        let waive = |node| WirePlacementStep::WaiveLeavingNode { move_id: 21, node };
+        let refused = ReportClusterTransitionResult::PlacementRefused;
+
+        assert_ne!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+        assert_refused(&advance(&mut inner, 22, 20, 21, waive(2)), refused);
+        assert_refused(&advance(&mut inner, 22, 20, 21, waive(3)), refused);
+        inner
+            .cluster
+            .moves
+            .get_mut(&21)
+            .expect("the move")
+            .acked_nodes = node_mask(&[0, 1, 3]);
+        assert_ne!(
+            planned(&inner, &[0, 1, 2, 3]),
+            PlacementPlan::Step(waive(2))
+        );
+        assert_eq!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+
+        assert_eq!(advance(&mut inner, 22, 20, 21, waive(2)).code, 0);
+        let movement = &inner.cluster.moves[&21];
+        assert_eq!(movement.phase, MovePhase::Completed);
+        assert_eq!(movement.released_nodes, node_mask(&[2]));
+        assert_eq!(inner.partition_transition(namespace, 1), None);
+        assert_eq!(
+            inner
+                .cluster
+                .placement(20)
+                .expect("the evacuation")
+                .revision,
+            22
+        );
+        assert_eq!(
+            advance(&mut inner, 23, 20, 22, WirePlacementStep::Settle).code,
+            0
+        );
+        assert_eq!(
+            inner
+                .cluster
+                .placement(20)
+                .expect("the evacuation")
+                .moves_completed,
+            1
         );
     }
 

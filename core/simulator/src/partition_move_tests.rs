@@ -50,10 +50,12 @@ const COPIES: u32 = 3;
 const RACKS: [u8; 6] = [0, 1, 2, 2, 3, 4];
 const SHARED_SEED: u64 = 0x5EED_B010;
 const DISJOINT_SEED: u64 = 0x5EED_B020;
+const REORDER_SEED: u64 = 0x5EED_B030;
 const MOVE_STEPS: usize = 60_000;
 const REPLY_STEPS: usize = 300;
 const SETUP_STEPS: usize = 5_000;
 const DOWN_STEPS: usize = 1_500;
+const REBUILD_STEPS: usize = 200_000;
 const SENDS_BEFORE: usize = 3;
 const SENDS_AFTER: usize = 3;
 
@@ -130,6 +132,68 @@ fn given_a_partition_moving_to_disjoint_nodes_when_each_fault_hits_should_comple
             idle.iter().copied().take(3).collect()
         });
     }
+}
+
+#[test]
+fn given_a_reorder_when_a_member_misses_the_cut_should_rebuild_its_copy_in_the_target() {
+    let mut moving = placed(REORDER_SEED, 3, &|source, _| {
+        let mut target = source.to_vec();
+        target.swap(0, 1);
+        target
+    });
+    moving.send_until_acked();
+    let operation_id = moving.admit();
+    let mut isolated = None;
+    let mut record = moving.record(operation_id);
+    for step in 0..MOVE_STEPS {
+        record = moving.record(operation_id);
+        if record.phase == MovePhase::Completed {
+            break;
+        }
+        if isolated.is_none()
+            && let Some(primary) = moving.source_primary(&record)
+        {
+            let node = *moving
+                .source
+                .iter()
+                .find(|node| **node != primary && **node != moving.primary_node)
+                .expect("a third member");
+            moving.isolate(node, true);
+            isolated = Some(node);
+        }
+        if step % 200 == 0 {
+            moving.try_send();
+        }
+        moving.sim.step();
+    }
+    assert_eq!(
+        record.phase,
+        MovePhase::Completed,
+        "the reorder completes on its target quorum: {:?}",
+        moving.states()
+    );
+    let node = isolated.expect("a member was cut off before the cut");
+    assert_eq!(
+        moving.state(node).map(|(_, _, epoch)| epoch),
+        Some(record.source.epoch),
+        "the cut off member missed the cut"
+    );
+    moving.isolate(node, false);
+    let rebuilt = (0..REBUILD_STEPS).any(|_| {
+        moving.sim.step();
+        moving.state(node).is_some_and(|(status, _, epoch)| {
+            status == Status::Normal && epoch == record.target.epoch
+        })
+    });
+    assert!(
+        rebuilt,
+        "node {node} stays at epoch {:?} below the committed epoch {}: {:?}",
+        moving.state(node),
+        record.target.epoch,
+        moving.states()
+    );
+    moving.send_until_acked();
+    moving.settle(Fault::None);
 }
 
 fn run_move(seed: u64, nodes: u8, fault: Fault, choose: impl Fn(&[u8], &[u8]) -> Vec<u8>) {
@@ -272,7 +336,8 @@ fn placed(seed: u64, nodes: u8, choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>) -> Mo
     let primary_node = *target
         .iter()
         .find(|node| !source.contains(node))
-        .expect("the target adds a node");
+        .or_else(|| target.first())
+        .expect("the target names a node");
     MOVED_GROUP.set(namespace.inner());
     DONATED_CUT.set(false);
     sim.init_partition(namespace);

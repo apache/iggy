@@ -139,9 +139,6 @@ where
         let segments = ReusedSegments::new(&session.artifacts, &reused);
         session.scan = None;
         for (index, meta) in reused {
-            session
-                .slot
-                .staged(meta.size.saturating_add(meta.index_size));
             session.artifacts[index as usize] = TransferArtifact::Staged(meta);
         }
         let seed = self

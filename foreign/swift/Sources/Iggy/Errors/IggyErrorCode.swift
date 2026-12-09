@@ -105,6 +105,7 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case tieredReadFailed = 96
     case replyTooLarge = 97
     case epochRoutesRequired = 98
+    case replyNeedsNewerProtocol = 99
     case clientNotFound = 100
     case invalidClientId = 101
     case connectionClosed = 206
@@ -415,6 +416,7 @@ extension IggyErrorCode {
         case .tieredReadFailed: "tiered_read_failed"
         case .replyTooLarge: "reply_too_large"
         case .epochRoutesRequired: "epoch_routes_required"
+        case .replyNeedsNewerProtocol: "reply_needs_newer_protocol"
         case .clientNotFound: "client_not_found"
         case .invalidClientId: "invalid_client_id"
         case .connectionClosed: "connection_closed"

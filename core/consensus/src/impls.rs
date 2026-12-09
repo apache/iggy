@@ -1336,6 +1336,8 @@ struct CommitAnnouncements {
     /// Commit point the planes asked the backups to learn without waiting for
     /// the heartbeat; see [`VsrConsensus::request_eager_commit`].
     eager: u64,
+    /// Highest commit point sent to the learners, which hold no replica id.
+    learners: u64,
     /// Indexed by replica id. Reset on every view change.
     replicas: Vec<ReplicaCommitProgress>,
 }
@@ -1364,12 +1366,14 @@ impl CommitAnnouncements {
     fn new(replica_count: u8) -> Self {
         Self {
             eager: 0,
+            learners: 0,
             replicas: vec![ReplicaCommitProgress::default(); usize::from(replica_count)],
         }
     }
 
     fn reset(&mut self) {
         self.eager = 0;
+        self.learners = 0;
         self.replicas.fill(ReplicaCommitProgress::default());
     }
 

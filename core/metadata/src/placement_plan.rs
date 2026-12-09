@@ -117,6 +117,20 @@ pub fn plan_slice(
     if inner.placement_settlement(record).is_some() {
         return PlacementPlan::Step(WirePlacementStep::Settle);
     }
+    // A leaving node that no longer answers holds no confirmed move back.
+    if let Some(node) = record
+        .kind
+        .leaving_node()
+        .filter(|node| context.available & node_mask(&[*node]) == 0)
+        && let Some(move_id) = inner
+            .cluster
+            .moves
+            .values()
+            .find(|movement| movement.waits_for(node))
+            .map(|movement| movement.operation_id)
+    {
+        return PlacementPlan::Step(WirePlacementStep::WaiveLeavingNode { move_id, node });
+    }
     match record.phase {
         PlacementPhase::AwaitingMetadataMembership { include, exclude } => {
             let voters = inner.cluster.metadata_voters(record.static_roster);

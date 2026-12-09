@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, target_view_after};
 use iggy_common::{IggyError, StorageIncarnation};
+use journal::Journal;
 use message_bus::MessageBus;
+use server_common::iobuf::Frozen;
 
 use super::{
     AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupConfirm, GroupCut, HANDOVER_MACHINE, Handover,
@@ -240,6 +242,32 @@ fn confirmed(mut handover: Handover, cut: &GroupCut) -> Handover {
     handover
 }
 
+/// The checksum and entry of each op a primary journals for a floor advance
+/// by `hash` at op 1 and the cut `first` at op 2.
+async fn journal_floor_then_cut(hash: [u8; 32], first: &GroupCut) -> [(u128, Frozen<4096>); 2] {
+    let mut source = with_handover(test_partition_on_shared_bus(3));
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash,
+    };
+    let write = source
+        .advance_tiered_floor_request(&advance, 1)
+        .expect("advance request");
+    Box::pin(source.on_request(write, None)).await;
+    commit_all(&mut source).await;
+    source.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = source.cut_request(first, 2).expect("cut request");
+    Box::pin(source.on_request(request, None)).await;
+    let journal = &source.log.journal().inner;
+    [1, 2].map(|op| {
+        (
+            journal.header_by_op(op).expect("journaled").checksum,
+            journal.repair_entry(op).expect("journaled"),
+        )
+    })
+}
+
 #[compio::test]
 async fn given_a_committed_cut_when_the_copy_stays_in_the_source_should_seal_it_for_reads() {
     let mut partition = with_handover(test_partition_with_replicas(1));
@@ -286,6 +314,82 @@ async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_
         refusal(&mut partition, write).await,
         IggyError::TransientNotAccepted.as_code()
     );
+}
+
+#[compio::test]
+async fn given_a_cut_journaled_in_an_earlier_view_when_entering_at_the_recorded_target_view_should_enter_it()
+ {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let members = first.target.members();
+    let (nodes, designated) = (members.nodes(), first.designated_node());
+    let journaled = target_view_after(partition.consensus().view(), nodes, designated);
+    // Another replica journaled the cut restamped in view 3 and reported first.
+    let recorded = target_view_after(3, nodes, designated).expect("target view");
+    assert_ne!(journaled, Some(recorded));
+
+    partition
+        .enter_cut_target(recorded)
+        .expect("enters the target");
+
+    assert_eq!(partition.consensus().view(), recorded);
+    assert_eq!(partition.consensus().configuration_epoch(), 1);
+}
+
+#[compio::test]
+async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_commit_only_over_a_suffix_chained_to_it()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([7; 32], &first).await;
+    let divergent = journal_floor_then_cut([8; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    assert_ne!(canonical[0].0, divergent[0].0);
+
+    let holes = test_partition_on_shared_bus(3);
+    assert!(
+        holes.commit_through_cut(2, cut_checksum),
+        "repair fills the holes from the source"
+    );
+    assert_eq!(holes.consensus().commit_max(), 2);
+
+    let chained = test_partition_on_shared_bus(3);
+    for (_, entry) in &canonical {
+        chained
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(!chained.commit_through_cut(2, cut_checksum ^ 1));
+    assert!(
+        !chained.commit_through_cut(3, cut_checksum),
+        "an op journaled below a hole is unproven"
+    );
+    assert_eq!(chained.consensus().commit_max(), 0);
+    assert!(chained.commit_through_cut(2, cut_checksum));
+    assert_eq!(chained.consensus().commit_max(), 2);
+
+    let forked = test_partition_on_shared_bus(3);
+    for (_, entry) in [&divergent[0], &canonical[1]] {
+        forked
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(
+        !forked.commit_through_cut(2, cut_checksum),
+        "the suffix forks below the cut"
+    );
+    assert_eq!(forked.consensus().commit_max(), 0);
 }
 
 #[test]

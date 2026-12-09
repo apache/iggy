@@ -134,6 +134,9 @@ pub enum WireStoreDuty {
     ClaimReleased,
     /// The node settled its store objects, handing what is left to `successor`.
     ObjectsSettled { successor: Option<u8> },
+    /// The node found no object left in the namespace that retired node
+    /// `replica` handed to it.
+    NamespaceSwept { replica: u8 },
 }
 
 /// One step of a placement operation.
@@ -153,17 +156,23 @@ pub enum WirePlacementStep {
     /// Promote the nodes the operation waits to see voting, or remove the
     /// node it waits to see leave, with `primary` leading the metadata target.
     MetadataVoters { primary: u8 },
+    /// Count the leaving node `node`, which no longer answers, as having
+    /// stored the target of confirmed move `move_id` or dropped its source
+    /// copy.
+    WaiveLeavingNode { move_id: u64, node: u8 },
 }
 
 const SETTLE_STEP: u8 = 0;
 const MOVE_STEP: u8 = 1;
 const METADATA_VOTERS_STEP: u8 = 2;
+const WAIVE_LEAVING_NODE_STEP: u8 = 3;
 const ADVANCE_PLACEMENT_HEAD_SIZE: usize = 8 + 8 + 1;
 const MOVE_STEP_SIZE: usize = 8 + 8 + 1 + 1 + 1;
 const CLAIMED_DUTY: u8 = 1;
 const TRANSFER_CLAIM_DUTY: u8 = 2;
 const CLAIM_RELEASED_DUTY: u8 = 3;
 const OBJECTS_SETTLED_DUTY: u8 = 4;
+const NAMESPACE_SWEPT_DUTY: u8 = 5;
 const NO_SUCCESSOR: u8 = u8::MAX;
 
 const KIND_SIZE: usize = 1;
@@ -264,6 +273,10 @@ impl ReportClusterTransitionRequest {
                 step: WirePlacementStep::MetadataVoters { .. },
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 1,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::WaiveLeavingNode { .. },
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 1,
             Self::MetadataStaged { .. } => METADATA_STAGED_SIZE,
             Self::MetadataCut { .. } => METADATA_CUT_SIZE,
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
@@ -282,6 +295,9 @@ fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> 
                 NO_SUCCESSOR => None,
                 node => Some(check_node_id(node, at + 1)?),
             },
+        }),
+        NAMESPACE_SWEPT_DUTY => Ok(WireStoreDuty::NamespaceSwept {
+            replica: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WireStoreDuty",
@@ -303,6 +319,10 @@ fn decode_placement_step(buf: &[u8], at: usize) -> Result<WirePlacementStep, Wir
         }),
         METADATA_VOTERS_STEP => Ok(WirePlacementStep::MetadataVoters {
             primary: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
+        }),
+        WAIVE_LEAVING_NODE_STEP => Ok(WirePlacementStep::WaiveLeavingNode {
+            move_id: read_u64_le(buf, at + 1)?,
+            node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WirePlacementStep",
@@ -420,6 +440,7 @@ impl WireStoreDuty {
             Self::TransferClaim => (TRANSFER_CLAIM_DUTY, None),
             Self::ClaimReleased => (CLAIM_RELEASED_DUTY, None),
             Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
+            Self::NamespaceSwept { replica } => (NAMESPACE_SWEPT_DUTY, Some(replica)),
         };
         buf.put_u8(code);
         buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
@@ -446,6 +467,11 @@ fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
         WirePlacementStep::MetadataVoters { primary } => {
             buf.put_u8(METADATA_VOTERS_STEP);
             buf.put_u8(primary);
+        }
+        WirePlacementStep::WaiveLeavingNode { move_id, node } => {
+            buf.put_u8(WAIVE_LEAVING_NODE_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(node);
         }
     }
 }
@@ -542,7 +568,7 @@ impl WireDecode for ReportClusterTransitionRequest {
 mod tests {
     use super::*;
 
-    fn reports() -> [ReportClusterTransitionRequest; 12] {
+    fn reports() -> [ReportClusterTransitionRequest; 14] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -616,6 +642,18 @@ mod tests {
             ReportClusterTransitionRequest::StoreDuty {
                 node: 1,
                 duty: WireStoreDuty::TransferClaim,
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 0,
+                duty: WireStoreDuty::NamespaceSwept { replica: 3 },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::WaiveLeavingNode {
+                    move_id: 44,
+                    node: 2,
+                },
             },
         ]
     }

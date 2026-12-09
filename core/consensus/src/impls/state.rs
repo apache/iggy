@@ -440,6 +440,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.is_learner() && learners.learner(node).is_none() {
             return Err(ConfigurationInstallError::NotInGroup { node });
         }
+        self.commit_announcements.borrow_mut().learners = 0;
         let mut installed = self.installed.borrow_mut();
         match installed.as_mut() {
             Some(installed) => installed.learners = learners,

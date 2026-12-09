@@ -159,6 +159,29 @@ pub fn queue_commits<B, P>(
     });
 }
 
+/// Queue for each learner of `consensus` the `Commit` they are owed. A
+/// learner holds no member index, so its send records no member reachability.
+pub fn queue_learner_commit<B, P>(outbox: &CommitOutbox, consensus: &VsrConsensus<B, P>)
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let Some(entry) = consensus.take_learner_commit() else {
+        return;
+    };
+    for learner in consensus.learners().learners() {
+        outbox.push(
+            consensus.cluster(),
+            consensus.node_id(),
+            learner.node,
+            QueuedCommit {
+                entry,
+                member: u8::MAX,
+            },
+        );
+    }
+}
+
 /// Queue the reply that `consensus` owes for the accepted `commit`.
 pub fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,

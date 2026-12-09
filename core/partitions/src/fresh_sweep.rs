@@ -586,6 +586,18 @@ impl FreshSweep {
         }
     }
 
+    /// Whether `listing`, planned from this state, went over every key of
+    /// each scope from the first to the last and found no object.
+    #[must_use]
+    pub fn found_nothing(&self, listing: &FreshListing) -> bool {
+        self.cursors.is_empty()
+            && !listing.scopes.is_empty()
+            && listing
+                .scopes
+                .iter()
+                .all(|scope| scope.end == FreshListEnd::Complete && scope.objects.is_empty())
+    }
+
     /// Objects that nothing names and that are still in the store as far as
     /// the sweeps know.
     #[must_use]
@@ -1182,6 +1194,39 @@ mod tests {
         assert_eq!(
             due(&mut sweep, &FreshListing::default(), at(700)),
             vec![first]
+        );
+    }
+
+    #[test]
+    fn given_a_listing_when_asking_whether_it_found_nothing_should_need_every_key_from_the_first() {
+        let fresh = FreshSweep::default();
+        let object = id(REPLICA, 1);
+        let replica = FreshListScope::Replica;
+        let cases = [
+            (listing(&[]), true),
+            (listing(&[object]), false),
+            (listing_of(replica, None, &[], truncated()), false),
+            (listing_of(replica, None, &[], FreshListEnd::Failed), false),
+            (FreshListing::default(), false),
+        ];
+        for (listed, expected) in cases {
+            assert_eq!(fresh.found_nothing(&listed), expected, "{listed:?}");
+        }
+
+        let mut resumed = FreshSweep::default();
+        due(
+            &mut resumed,
+            &listing_of(replica, None, &[object], truncated()),
+            at(100),
+        );
+        assert!(
+            !resumed.found_nothing(&listing_of(
+                replica,
+                Some(object),
+                &[],
+                FreshListEnd::Complete
+            )),
+            "a listing that went on after an earlier one"
         );
     }
 

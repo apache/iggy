@@ -1536,7 +1536,7 @@ impl Simulator {
                 }
             }
             release_moved_copies(replica, node, &moves, now);
-            rebuild_stranded_copies(replica, now);
+            rebuild_stranded_copies(replica, self.initial_voters, now);
             for ((shard, reports), cleanup) in replica
                 .shards
                 .iter()
@@ -2552,7 +2552,7 @@ fn release_moved_copies(replica: &SimReplica, node: u8, moves: &[MoveRecord], no
 
 /// Rebuilds a copy its move left behind, after the server's grace, so it
 /// comes back as a copy of the target.
-fn rebuild_stranded_copies(replica: &SimReplica, now: u64) {
+fn rebuild_stranded_copies(replica: &SimReplica, static_nodes: u8, now: u64) {
     let streams = replica.shards[0].plane.metadata().mux_stm.streams();
     let mut left_behind = BTreeSet::new();
     for shard in &replica.shards {
@@ -2560,17 +2560,20 @@ fn rebuild_stranded_copies(replica: &SimReplica, now: u64) {
         left_behind.extend(partitions.namespaces().copied().filter(|namespace| {
             partitions.peek_by_ns(namespace).is_some_and(|partition| {
                 let consensus = partition.consensus();
-                let learner = consensus.is_learner();
-                streams
-                    .partition_move(*namespace)
-                    .map_or(learner, |record| {
-                        server::left_behind_copy(
-                            &record,
-                            consensus.node_id(),
-                            learner,
-                            consensus.configuration_epoch(),
-                        )
+                let committed_voter_epoch = streams
+                    .with_committed_partition(*namespace, |committed| {
+                        committed
+                            .replica_set(static_nodes)
+                            .member(consensus.node_id())
+                            .map(|_| committed.configuration_epoch)
                     })
+                    .flatten();
+                server::left_behind_copy(
+                    streams.partition_move(*namespace).as_ref(),
+                    consensus.is_learner(),
+                    consensus.configuration_epoch(),
+                    committed_voter_epoch,
+                )
             })
         }));
     }

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::commit_batch;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm};
 use consensus::{
@@ -40,7 +41,8 @@ use tracing::{debug, info, warn};
 const HANDOVER_PASS_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const STEP_RESEND_INTERVAL: Duration = Duration::from_millis(500);
-/// The drain stops new writes while learners catch up.
+/// How far a learner may trail the commit point for the drain to begin. The
+/// drain stops new writes while the learners catch up the rest.
 const STAGED_LAG_OPS: u64 = 64;
 /// A learner that misses the cut can repair from a retained source.
 const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
@@ -145,12 +147,11 @@ impl Handovers {
             };
             return Some(report_once(self, record, Step::StoreCheck, now, report));
         }
-        let targets_ready = record.phase != MovePhase::Staging
-            || record
-                .target
-                .members
-                .iter()
-                .all(|member| record.store_checks.get(member) == Some(&None));
+        let targets_ready = record
+            .target
+            .members
+            .iter()
+            .all(|member| record.store_checks.get(member) == Some(&None));
         (blocker.is_some() || !targets_ready).then_some(HandoverAction::Idle)
     }
 
@@ -220,7 +221,9 @@ where
         };
         moves.into_iter().filter_map(move |record| {
             self.stage_learners(&record);
-            match self.handover_action(&record, now) {
+            let action = self.handover_action(&record, now);
+            self.push_learner_commit(&record);
+            match action {
                 HandoverAction::Idle => None,
                 HandoverAction::Report(report) => {
                     self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
@@ -229,6 +232,18 @@ where
                 HandoverAction::Submit(request) => Some(request),
             }
         })
+    }
+
+    /// While the source drains, its learners learn each commit at once
+    /// instead of a heartbeat later, so the lag that holds the cut closes.
+    fn push_learner_commit(&self, record: &MoveRecord) {
+        let namespace = IggyNamespace::from_raw(record.namespace);
+        let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+            return;
+        };
+        if partition.handover_drain_deadline().is_some() {
+            commit_batch::queue_learner_commit(&self.commit_outbox, partition.consensus());
+        }
     }
 
     fn stage_learners(&self, record: &MoveRecord) {
@@ -324,7 +339,7 @@ where
         }
         let mut handovers = self.handovers.borrow_mut();
         let installed = partition.consensus().configuration_epoch();
-        if partition.is_tiered() || partition.places_batches() {
+        if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
             let verified = self
                 .plane
                 .metadata()
@@ -439,53 +454,67 @@ where
     if let Some(report) = staged_report(record, staged) {
         return report_once(handovers, record, Step::Staged, now, report);
     }
-    if let Some(blocker) = cut_blocker(record, staged) {
-        partition.end_handover_drain();
-        if handovers.blocked.insert(record.operation_id) {
-            warn!(
-                operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
-                "Move {} of partition {} waits: {blocker}.",
-                record.operation_id,
-                namespace.inner()
-            );
-        }
-        return HandoverAction::Idle;
+    let blocker = cut_blocker(record, staged);
+    if blocker.is_none() {
+        handovers.blocked.remove(&record.operation_id);
     }
-    handovers.blocked.remove(&record.operation_id);
-    let Some(deadline) = partition.handover_drain_deadline() else {
-        if handovers
-            .drain_retry_at
-            .get(&namespace)
-            .is_some_and(|retry_at| now < *retry_at)
-        {
+    let deadline = partition.handover_drain_deadline();
+    match drain_step(
+        blocker.is_none(),
+        deadline,
+        partition.handover_drained(),
+        now,
+    ) {
+        DrainStep::Wait => {
+            if let Some(blocker) = blocker
+                && handovers.blocked.insert(record.operation_id)
+            {
+                warn!(
+                    operation_id = record.operation_id,
+                    namespace_raw = namespace.inner(),
+                    "Move {} of partition {} waits: {blocker}.",
+                    record.operation_id,
+                    namespace.inner()
+                );
+            }
             return HandoverAction::Idle;
         }
-        partition.begin_handover_drain(now + HANDOVER_DRAIN_DEADLINE);
-        info!(
-            operation_id = record.operation_id,
-            namespace_raw = namespace.inner(),
-            "Partition {} drains for move {}.",
-            namespace.inner(),
-            record.operation_id
-        );
-        return HandoverAction::Idle;
-    };
-    if now >= deadline {
-        partition.end_handover_drain();
-        handovers
-            .drain_retry_at
-            .insert(namespace, now + DRAIN_RETRY_BACKOFF);
-        debug!(
-            operation_id = record.operation_id,
-            namespace_raw = namespace.inner(),
-            "Partition {} did not drain in time for move {}, admission reopens.",
-            namespace.inner(),
-            record.operation_id
-        );
-        return HandoverAction::Idle;
+        DrainStep::Begin => {
+            if handovers
+                .drain_retry_at
+                .get(&namespace)
+                .is_some_and(|retry_at| now < *retry_at)
+            {
+                return HandoverAction::Idle;
+            }
+            partition.begin_handover_drain(now + HANDOVER_DRAIN_DEADLINE);
+            info!(
+                operation_id = record.operation_id,
+                namespace_raw = namespace.inner(),
+                "Partition {} drains for move {}.",
+                namespace.inner(),
+                record.operation_id
+            );
+            return HandoverAction::Idle;
+        }
+        DrainStep::Expire => {
+            partition.end_handover_drain();
+            handovers
+                .drain_retry_at
+                .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+            debug!(
+                operation_id = record.operation_id,
+                namespace_raw = namespace.inner(),
+                "Partition {} did not drain in time for move {}, admission reopens.",
+                namespace.inner(),
+                record.operation_id
+            );
+            return HandoverAction::Idle;
+        }
+        DrainStep::Hold => return HandoverAction::Idle,
+        DrainStep::Cut => {}
     }
-    if !partition.handover_drained() || !handovers.step_due(record.operation_id, Step::Cut, now) {
+    if !handovers.step_due(record.operation_id, Step::Cut, now) {
         return HandoverAction::Idle;
     }
     let request = handovers.next_request();
@@ -520,9 +549,10 @@ fn enter_target<B, SB>(
     if !record.target.members.contains(&node) {
         return;
     }
-    // Metadata proves the committed frontier even after the learner loses its source primary.
-    if partition.consensus().is_learner() {
-        partition.consensus().advance_commit_max(cut_op);
+    // Metadata proves the committed frontier even after the learner loses its source primary,
+    // but a suffix it journaled must chain to the recorded cut, so a divergent one never applies.
+    if partition.consensus().is_learner() && !partition.commit_through_cut(cut_op, cut_checksum) {
+        return;
     }
     let Some((applied, header)) = partition.committed_cut() else {
         return;
@@ -629,6 +659,11 @@ where
     })
 }
 
+/// Only the cut needs the store. After it the source is sealed, so entry never waits on it.
+const fn store_gates(phase: &MovePhase) -> bool {
+    matches!(phase, MovePhase::Staging)
+}
+
 fn report_once(
     handovers: &mut Handovers,
     record: &MoveRecord,
@@ -656,6 +691,31 @@ fn group_cut(record: &MoveRecord) -> Option<GroupCut> {
         target,
         designated: u8::try_from(designated).ok()?,
     })
+}
+
+/// What a pass does about the source's drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainStep {
+    /// The learners lag, so writes stay open.
+    Wait,
+    Begin,
+    /// The drain outlived its deadline, so writes reopen.
+    Expire,
+    /// The drain waits for the pipeline and the learners until its deadline.
+    Hold,
+    Cut,
+}
+
+/// A begun drain ends only at its deadline: a learner the drained pipeline
+/// passed catches up while writes stay stopped.
+fn drain_step(staged: bool, deadline: Option<Instant>, drained: bool, now: Instant) -> DrainStep {
+    match deadline {
+        None if staged => DrainStep::Begin,
+        None => DrainStep::Wait,
+        Some(deadline) if now >= deadline => DrainStep::Expire,
+        Some(_) if staged && drained => DrainStep::Cut,
+        Some(_) => DrainStep::Hold,
+    }
 }
 
 /// The designated primary must stage before the target can start.
@@ -799,6 +859,48 @@ mod tests {
         assert_eq!(cut.target.epoch(), ConfigurationEpoch::from(1));
         assert_eq!(cut.target.members().nodes(), &[3, 1, 4]);
         assert_eq!(cut.designated, 2);
+    }
+
+    #[test]
+    fn given_a_begun_drain_when_a_learner_falls_behind_should_hold_it_until_its_deadline() {
+        let now = Instant::now();
+        let deadline = now + HANDOVER_DRAIN_DEADLINE;
+
+        assert_eq!(drain_step(false, None, true, now), DrainStep::Wait);
+        assert_eq!(drain_step(true, None, true, now), DrainStep::Begin);
+        assert_eq!(
+            drain_step(false, Some(deadline), true, now),
+            DrainStep::Hold
+        );
+        assert_eq!(
+            drain_step(true, Some(deadline), false, now),
+            DrainStep::Hold
+        );
+        assert_eq!(drain_step(true, Some(deadline), true, now), DrainStep::Cut);
+        assert_eq!(
+            drain_step(false, Some(deadline), true, deadline),
+            DrainStep::Expire
+        );
+    }
+
+    #[test]
+    fn given_a_move_past_its_cut_when_the_store_is_unreadable_should_not_gate_its_entry() {
+        let cut_committed = MovePhase::CutCommitted {
+            cut_op: 7,
+            cut_checksum: 9,
+            cut_view: 0,
+            target_view: 3,
+        };
+        let confirmed = MovePhase::Confirmed {
+            cut_op: 7,
+            cut_checksum: 9,
+            target_view: 3,
+            confirm_op: 8,
+        };
+
+        assert!(store_gates(&MovePhase::Staging));
+        assert!(!store_gates(&cut_committed));
+        assert!(!store_gates(&confirmed));
     }
 
     #[test]

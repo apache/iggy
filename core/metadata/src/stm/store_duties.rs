@@ -147,6 +147,17 @@ impl ClusterState {
                     },
                 );
             }
+            (WireStoreDuty::NamespaceSwept { replica }, _)
+                if self.inherits_objects(node, replica) =>
+            {
+                self.end_namespace_duty(replica);
+            }
+            (WireStoreDuty::NamespaceSwept { replica }, _)
+                if self
+                    .store
+                    .releases
+                    .get(&replica)
+                    .is_some_and(|release| release.successor.is_none()) => {}
             (WireStoreDuty::TransferClaim | WireStoreDuty::ClaimReleased, None) => {
                 return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
             }
@@ -246,6 +257,36 @@ impl ClusterState {
         swept
     }
 
+    /// Whether `node` took over the objects `replica` left, directly or
+    /// through other nodes that settled theirs.
+    fn inherits_objects(&self, node: u8, replica: u8) -> bool {
+        let releases = &self.store.releases;
+        let mut heir = releases.get(&replica).and_then(|release| release.successor);
+        // Bounded, so a cycle of releases names no heir.
+        for _ in 0..releases.len() {
+            match heir {
+                Some(next) if next == node => return true,
+                Some(next) => heir = releases.get(&next).and_then(|release| release.successor),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// No object of `replica` is left, so its heir is done with them and the
+    /// nodes that handed theirs to `replica` hand them to that heir.
+    fn end_namespace_duty(&mut self, replica: u8) {
+        let Some(release) = self.store.releases.get_mut(&replica) else {
+            return;
+        };
+        let heir = release.successor.take();
+        for release in self.store.releases.values_mut() {
+            if release.successor == Some(replica) {
+                release.successor = heir;
+            }
+        }
+    }
+
     /// The node whose check may claim the store root: the committed owner
     /// unless a transfer is pending, the lowest static node before any record.
     #[must_use]
@@ -325,7 +366,7 @@ mod tests {
     use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
     use iggy_common::StorageIncarnation;
     use server_common::sharding::IggyNamespace;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const STATIC_ROSTER: u32 = 0b0111;
 
@@ -637,5 +678,53 @@ mod tests {
                 "voters {voters:?}, node {node}"
             );
         }
+    }
+
+    #[test]
+    fn given_an_heir_that_swept_a_retired_namespace_empty_when_reported_should_end_its_duty_and_pass_on_the_chain()
+     {
+        let release = |disk: u128, successor| StoreRelease {
+            incarnation: StorageIncarnation::from(disk),
+            successor,
+        };
+        let mut inner = movable();
+        inner
+            .cluster
+            .metadata_configuration
+            .as_mut()
+            .expect("a metadata configuration")
+            .members = vec![0, 1];
+        inner.cluster.store.releases =
+            BTreeMap::from([(2, release(0x12, Some(1))), (3, release(0x13, Some(2)))]);
+        let mut op = 100;
+        let mut swept = |inner: &mut StreamsInner, node, replica| {
+            op += 1;
+            report(
+                inner,
+                ReportClusterTransitionRequest::StoreDuty {
+                    node,
+                    duty: WireStoreDuty::NamespaceSwept { replica },
+                },
+                op,
+            )
+            .code
+        };
+        let mismatch = u32::from(ReportClusterTransitionResult::TransitionMismatch);
+        assert_eq!(swept(&mut inner, 0, 2), mismatch, "not an heir of node 2");
+        assert_eq!(swept(&mut inner, 1, 0), mismatch, "node 0 released nothing");
+
+        assert_eq!(swept(&mut inner, 1, 2), 0);
+        let passed_on = BTreeMap::from([(2, release(0x12, None)), (3, release(0x13, Some(1)))]);
+        assert_eq!(inner.cluster.store.releases, passed_on);
+        assert_eq!(inner.cluster.swept_replicas(1, MOVABLE_ROSTER), [1, 3]);
+        assert_eq!(swept(&mut inner, 1, 2), 0, "a retried report");
+        assert_eq!(inner.cluster.store.releases, passed_on);
+
+        assert_eq!(swept(&mut inner, 1, 3), 0);
+        assert_eq!(
+            inner.cluster.store.releases,
+            BTreeMap::from([(2, release(0x12, None)), (3, release(0x13, None))])
+        );
+        assert_eq!(inner.cluster.swept_replicas(1, MOVABLE_ROSTER), [1]);
     }
 }
