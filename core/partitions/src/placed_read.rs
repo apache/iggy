@@ -53,11 +53,12 @@ use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages::{
     decode_batch_slice, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
 };
+use tracing::error;
 
 use crate::RemoteSegments;
-use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
 use crate::journal::MessageLookup;
-use crate::poll_plan::{DiskFault, PartitionDirResolution};
+use crate::poll_plan::{DiskFault, PartitionDirResolution, entry_names_batch};
 use crate::remote_segments::{
     FRESH_READ_BYTES_MAX, FRESH_READ_GAP_BYTES, FreshReads, ReadPolicy, RemoteRange,
 };
@@ -550,7 +551,8 @@ impl PlacedReadPlan {
                     ),
                 )
                 .await?;
-            let mut position = wanted.first_position(&index, segment.size);
+            let mut unproven = wanted.first_entry(&index, segment.size);
+            let mut position = unproven.map_or(0, |entry| entry.position);
             let mut len = LONG_TERM_READ_BYTES;
             while position < segment.size && !wanted.is_full() {
                 let end = segment.size.min(position.saturating_add(len));
@@ -568,7 +570,15 @@ impl PlacedReadPlan {
                         ),
                     )
                     .await?;
-                let fault = match take_whole_batches(chunk.as_slice(), wanted, batches) {
+                let named = unproven
+                    .take()
+                    .is_none_or(|entry| entry_names_batch(&entry, chunk.as_slice()));
+                let taken = if named {
+                    take_whole_batches(chunk.as_slice(), wanted, batches)
+                } else {
+                    Err(DiskFault::Tiered)
+                };
+                let fault = match taken {
                     Ok(Read::Batches(bytes)) => {
                         position += bytes;
                         len = LONG_TERM_READ_BYTES;
@@ -628,8 +638,8 @@ impl PlacedReadPlan {
             }
             if !segment.holds_placed {
                 let index = read_local_index(directory, segment).await;
-                let position = wanted.first_position(&index, segment.size);
-                walk_whole_segment(directory, segment, position, |position, bytes| {
+                let start = wanted.first_entry(&index, segment.size);
+                walk_whole_segment(directory, segment, start, |position, bytes| {
                     if wanted.is_full() {
                         return Ok(false);
                     }
@@ -756,8 +766,8 @@ impl PlacedReadPlan {
             if !segment.holds_placed {
                 let from_start = Wanted::reading_from(start, up_to);
                 let index = read_local_index(directory, segment).await;
-                let position = from_start.first_position(&index, segment.size);
-                walk_whole_segment(directory, segment, position, |_, bytes| {
+                let start = from_start.first_entry(&index, segment.size);
+                walk_whole_segment(directory, segment, start, |_, bytes| {
                     let header = BatchHeader::decode(bytes).map_err(|_| DiskFault::Unreadable)?;
                     walked.pass(&header);
                     Ok(header.base_offset <= up_to)
@@ -840,8 +850,8 @@ impl PlacedReadPlan {
         for segment in segments {
             if !segment.holds_placed {
                 let index = read_local_index(directory, segment).await;
-                let position = start.first_position(&index, segment.size);
-                walk_whole_segment(directory, segment, position, |_, bytes| {
+                let entry = start.first_entry(&index, segment.size);
+                walk_whole_segment(directory, segment, entry, |_, bytes| {
                     let header = BatchHeader::decode(bytes).map_err(|_| DiskFault::Unreadable)?;
                     counted.take(&header);
                     Ok(header.base_offset <= up_to)
@@ -1357,10 +1367,15 @@ impl Wanted {
         Ok(low.saturating_sub(1))
     }
 
-    /// Where in a long-term segment of `size` bytes the walk starts: the
-    /// position its index gives for the last entry at or before the poll's
-    /// start. The start of the segment when the index says nothing.
-    fn first_position(&self, index: &[u8], size: u64) -> u64 {
+    /// The entry of the index of a segment of `size` bytes that the walk
+    /// starts from: the last one at or before the poll's start. `None`, for
+    /// the start of the segment, when the index says nothing.
+    ///
+    /// The index can be damaged after it was written, so the walk proves the
+    /// entry against the batch at its position before it takes anything. An
+    /// entry that names a later batch would skip messages the poll asked
+    /// for, and an auto-commit past them.
+    fn first_entry(&self, index: &[u8], size: u64) -> Option<IggyIndex> {
         let entries = index.as_chunks::<IGGY_INDEX_SIZE>().0;
         let field = |entry: &[u8; IGGY_INDEX_SIZE], slot: usize| {
             let mut bytes = [0; size_of::<u64>()];
@@ -1372,11 +1387,13 @@ impl Wanted {
             MessageLookup::Offset { offset, .. } => field(entry, 0) <= offset,
             MessageLookup::Timestamp { timestamp, .. } => field(entry, 1) < timestamp,
         });
-        before
-            .checked_sub(1)
-            .map(|last| field(&entries[last], 2))
-            .filter(|position| *position < size)
-            .unwrap_or(0)
+        let last = &entries[before.checked_sub(1)?];
+        Some(IggyIndex::new(
+            field(last, 0),
+            field(last, 1),
+            field(last, 2),
+        ))
+        .filter(|entry| entry.position < size)
     }
 }
 
@@ -1554,14 +1571,19 @@ async fn read_local_index(directory: &str, segment: &PlacedSegment) -> Vec<u8> {
 }
 
 /// Hand `visit` each whole batch of the local `segment` in `directory` from
-/// `position` on, with where it starts, until it returns false. A batch
-/// larger than [`LONG_TERM_READ_BYTES`] is read in one piece.
+/// the position of the index entry `start` on, or from its first batch, with
+/// where it starts, until it returns false. A batch larger than
+/// [`LONG_TERM_READ_BYTES`] is read in one piece.
+///
+/// The batch at the entry's position has to be the one the entry names.
 async fn walk_whole_segment(
     directory: &str,
     segment: &PlacedSegment,
-    mut position: u64,
+    start: Option<IggyIndex>,
     mut visit: impl FnMut(u64, &[u8]) -> Result<bool, DiskFault>,
 ) -> Result<(), DiskFault> {
+    let mut position = start.map_or(0, |entry| entry.position);
+    let mut unproven = start;
     let path = format!("{directory}/{:0>20}.log", segment.start_offset);
     let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
     let mut len = LONG_TERM_READ_BYTES;
@@ -1570,6 +1592,19 @@ async fn walk_whole_segment(
         let read = usize::try_from(end - position).map_err(|_| DiskFault::Unreadable)?;
         let compio::BufResult(result, chunk) = file.read_exact_at(vec![0; read], position).await;
         result.map_err(|_| DiskFault::Retryable)?;
+        if let Some(entry) = unproven.take()
+            && !entry_names_batch(&entry, &chunk)
+        {
+            error!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                segment = segment.start_offset,
+                offset = entry.offset,
+                position = entry.position,
+                "long-term poll: an index entry does not name the batch at its position"
+            );
+            return Err(DiskFault::Unreadable);
+        }
         let mut at = 0;
         let mut needs = None;
         while chunk.len() - at >= BATCH_HEADER_SIZE {

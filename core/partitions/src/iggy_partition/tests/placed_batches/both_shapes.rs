@@ -447,3 +447,64 @@ async fn given_a_local_segment_that_straddles_the_trim_point_when_polling_from_t
         (2, Some(4))
     );
 }
+
+/// `(offset, timestamp, position)` of each batch the segment file `bytes`
+/// holds, as the entries of a full index of it.
+fn index_entries_of(bytes: &[u8]) -> Vec<[u64; 3]> {
+    let mut entries = Vec::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let header = BatchHeader::decode(&bytes[position..]).unwrap();
+        entries.push([header.base_offset, header.base_timestamp, position as u64]);
+        position += header.total_size();
+    }
+    entries
+}
+
+fn write_index(path: &Path, entries: &[[u64; 3]]) {
+    let bytes: Vec<u8> = entries
+        .iter()
+        .flatten()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A whole segment before a placed one is read by the placed walk, which
+/// takes its start from the segment's index. An entry damaged to point at a
+/// later batch fails the poll, so it neither skips the message it asked for
+/// nor hands an auto-commit an offset past it.
+#[compio::test]
+async fn given_a_damaged_index_entry_that_points_at_a_later_batch_when_polling_through_both_shapes_should_fail_without_skipping()
+ {
+    let (directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[false, false, false, false, true])).await;
+    evict_journal(&mut partition);
+    assert_eq!(
+        segment_shapes(partition.log.segments()),
+        [(0, 3, false), (4, 4, true)]
+    );
+    let index = directory.path().join(format!("{:0>20}.index", 0));
+    let entries = index_entries_of(&segment_file_bytes(directory.path())[0]);
+    assert!(is_placed_tier(&mut partition, PollingStrategy::offset(2)));
+
+    write_index(&index, &[entries[0], entries[2]]);
+    assert_eq!(
+        Box::pin(polled_span(&mut partition, PollingStrategy::offset(2))).await,
+        (3, Some(4))
+    );
+
+    let [offset, timestamp, _] = entries[2];
+    let [_, _, later] = entries[3];
+    write_index(&index, &[entries[0], [offset, timestamp, later]]);
+    let args = PollingArgs::new(PollingStrategy::offset(2), 10, true);
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute()
+        .await;
+    assert!(result.read_error.is_some());
+    assert_eq!(
+        (result.message_count, result.last_matching_offset),
+        (0, None)
+    );
+}
