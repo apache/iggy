@@ -2797,6 +2797,9 @@ fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
     {
         partition.set_places_batches(places_batches);
         info!(
+            stream_id = ns.stream_id(),
+            topic_id = ns.topic_id(),
+            partition_id = ns.partition_id(),
             ns_raw = ns.inner(),
             %geo_mode,
             "geo topic partition writes its next sends in its new mode"

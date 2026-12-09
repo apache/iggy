@@ -1105,13 +1105,26 @@ iggy topic update my-stream orders --set geo_mode=geo_tiered
 iggy topic update my-stream orders --set geo_mode=geo
 ```
 
-The switch is one metadata operation. Once it commits, the leader of each partition writes the
-next sends in the new mode. Sends already on their way finish in the mode they started in, and a
-send never overtakes an earlier one of its partition. Messages stay where they were written: the
-partition holds both kinds, every read serves them in offset order, and the long-term rewrite
-takes both. A node that restarts or a primary that changes during the switch reads the
-committed mode and goes on with it. Each node logs `geo topic partition writes its next sends in
-its new mode` for each partition it holds.
+The switch is one metadata operation, and the update returns once it commits. Each node then
+applies the mode to the partitions it holds in its next reconciler pass, which a commit starts
+at once and which runs at the latest after `[sharding] reconcile_periodic_interval` (1 s by
+default). Until the leader of a partition applies it, that partition writes its sends in the
+old mode: a send that the client makes right after a switch to `geo` can still commit as a
+`geo_tiered` send, without an upload first, and one made right after a switch to `geo_tiered`
+can still go through the store. The node logs `geo topic partition writes its next sends in its
+new mode`, with the `stream_id`, `topic_id`, `partition_id` and `geo_mode`, when a partition it
+holds takes the mode. From the line on the partition's leader on, every send of that partition
+is written in the new mode.
+
+Sends already on their way finish in the mode they started in, and a send never overtakes an
+earlier one of its partition: a send that arrives while sends of the old mode are unanswered
+waits for them. After a switch to `geo`, the leader refuses the sends of a partition as
+`TransientNotAccepted` until the long-term rewrite has stored every batch the partition wrote in
+the `geo_tiered` mode, and producers send them again. A partition is then never placed above a
+batch that only the local disks hold, so an origin recovery brings back each proven message.
+Messages stay where they were written: the partition holds both kinds, every read serves them in
+offset order, and the long-term rewrite takes both. A node that restarts or a primary that
+changes during the switch reads the committed mode and goes on with it.
 
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
