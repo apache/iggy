@@ -756,6 +756,7 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
         | LinkError::ConnectionLost
         | LinkError::Timeout
         | LinkError::Transient(_)
+        | LinkError::NotCommitted
         | LinkError::NotPrimary => Some(LinkState::Unreachable),
         LinkError::Permission(_) => Some(LinkState::Refused),
         LinkError::Fenced

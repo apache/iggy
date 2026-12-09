@@ -327,7 +327,7 @@ async fn given_transient_refusals_when_called_should_retry_until_the_peer_takes_
             return Some(Answer::Committed(9, b"created".to_vec()));
         }
         refusals.set(refusals.get() - 1);
-        Some(Answer::Rejected(IggyError::TransientNotCommitted))
+        Some(Answer::Rejected(IggyError::TransientNotAccepted))
     })
     .await;
     let link = link_to(&peer);
@@ -338,11 +338,91 @@ async fn given_transient_refusals_when_called_should_retry_until_the_peer_takes_
     assert_eq!(created, text("created"));
     let attempts = peer.with_operation(Operation::CreateStream);
     assert_eq!(attempts.len(), 3);
-    assert!(attempts[2].header.request > attempts[0].header.request);
     assert_eq!(attempts[0].header.minimum_metadata_op, 0);
     // The read after the write names the commit the write returned.
     let reads = peer.with_code(GET_STREAMS_CODE);
     assert_eq!(reads[0].header.minimum_metadata_op, 9);
+}
+
+#[compio::test]
+async fn given_a_write_the_peer_did_not_commit_when_retried_should_replay_it_under_its_request_id()
+{
+    let refusals = Cell::new(2);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        if refusals.get() == 0 {
+            return Some(Answer::Committed(9, b"created".to_vec()));
+        }
+        refusals.set(refusals.get() - 1);
+        Some(Answer::Rejected(IggyError::TransientNotCommitted))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let created: Text = link.call(CREATE_STREAM_CODE, &text("s")).await.unwrap();
+
+    assert_eq!(created, text("created"));
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert_eq!(attempts.len(), 3);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.header.request == attempts[0].header.request),
+        "a replay under a new request id is a second write"
+    );
+    assert!(attempts.iter().all(|attempt| attempt.header.session == 100));
+}
+
+#[compio::test]
+async fn given_a_write_the_peer_never_commits_when_the_timeout_ends_should_report_it_in_doubt() {
+    let peer = FakePeer::start(|request| {
+        (request.header.operation == Operation::CreateStream)
+            .then_some(Answer::Rejected(IggyError::TransientNotCommitted))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let error = link.send(CREATE_STREAM_CODE, &text("s")).await.unwrap_err();
+
+    assert!(matches!(error, LinkError::NotCommitted));
+    assert!(error.outcome_unknown());
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert!(attempts.len() > 1);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.header.request == attempts[0].header.request)
+    );
+}
+
+#[compio::test]
+async fn given_a_write_in_doubt_when_the_peer_drops_the_session_should_not_send_it_in_another() {
+    let answers = RefCell::new(vec![
+        Answer::Status(IggyError::Unauthenticated),
+        Answer::Rejected(IggyError::TransientNotCommitted),
+    ]);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        Some(
+            answers
+                .borrow_mut()
+                .pop()
+                .unwrap_or(Answer::Committed(9, Vec::new())),
+        )
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let error = link.send(CREATE_STREAM_CODE, &text("s")).await.unwrap_err();
+
+    assert!(matches!(error, LinkError::NotCommitted));
+    let attempts = peer.with_operation(Operation::CreateStream);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].header.request, attempts[1].header.request);
 }
 
 #[compio::test]

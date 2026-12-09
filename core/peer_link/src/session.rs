@@ -31,8 +31,9 @@ const BINDS_BEHIND_BEFORE_NEW_SESSION: u32 = 3;
 ///
 /// Every connection of the link binds the same session, so the peer sees one
 /// client whatever node a request reaches. Request ids come from one counter
-/// and are never used twice, also across a new session, because the peer
-/// drops a request whose id it has already seen from this client.
+/// and never name two requests, also across a new session, because the peer
+/// answers a request whose id it has already seen from this client with the
+/// outcome of the first. Only the attempts of one write share an id.
 pub struct Session {
     client_id: u128,
     bind_secret: BindSecret,
