@@ -933,28 +933,6 @@ where
                 .await;
                 return;
             }
-            // An origin recovery cannot bring back a whole batch that only
-            // the disks hold, so the store must say the partition may hold
-            // one before this primary takes it. The next manifest store sets
-            // the mark, and the producer sends again. Below the dedup lookup
-            // for the reason the reserve is.
-            if message.header().operation == Operation::SendMessages
-                && !placed
-                && self.keeps_long_term_log()
-                && !self.store_marks_unpublished_whole_batches()
-            {
-                Self::send_partition_deny_or_log(
-                    consensus,
-                    message.header(),
-                    IggyError::TransientNotAccepted.as_code(),
-                    "the store does not say yet that the partition may hold unpublished whole \
-                     batches",
-                    reply.take(),
-                )
-                .await;
-                return;
-            }
-
             // A group's offsets wait for its installation, or they would land
             // behind the install under the old owner token. The latch names only
             // the last install, so after a view change every group waits for the

@@ -273,11 +273,13 @@ pub struct PartitionReport {
     /// that never reached the store: whole batches it wrote in the
     /// `geo_tiered` mode and had not rewritten yet. Nothing in the store
     /// counts them, and the recovery gives the next message the offset
-    /// after the cutover. The partition's last manifest says so: its
-    /// primary took no whole batch before a manifest that said so was
-    /// stored, and stored one that does not only once the listed segments
-    /// held every whole batch. `false` without a manifest, which no
-    /// partition that took a whole batch lacks.
+    /// after the cutover. Set for every partition of a `geo_tiered` topic,
+    /// and for one whose last manifest says so: its primary stores one that
+    /// does not only once the listed segments hold every whole batch. A
+    /// primary takes whole sends before the manifest that says so is
+    /// stored, so a loss of every disk right after a switch to
+    /// `geo_tiered` that the topic object does not name yet is not
+    /// flagged.
     pub unuploaded_tail_lost: bool,
 }
 
@@ -758,10 +760,11 @@ impl PartitionReport {
                 TopicGeoMode::GeoTiered => "geo_tiered",
                 TopicGeoMode::GeoLink => "geo_link",
             },
-            unuploaded_tail_lost: plan
-                .manifest
-                .as_ref()
-                .is_some_and(|manifest| manifest.may_hold_unpublished_whole_batches),
+            unuploaded_tail_lost: geo_mode == TopicGeoMode::GeoTiered
+                || plan
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|manifest| manifest.may_hold_unpublished_whole_batches),
         }
     }
 }
@@ -1196,8 +1199,8 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 topic_id = partition.topic_id,
                 partition_id = partition.partition_id,
                 cutover_through = ?partition.cutover_through,
-                "the retired cluster's last manifest of this partition says it may have \
-                 committed whole batches that only its disks held, in the geo_tiered mode or \
+                "the topic is geo_tiered, or the retired cluster's last manifest of this \
+                 partition says it may have committed whole batches that only its disks held \
                  before a switch to geo; what it committed past the cutover and had not yet \
                  written to the store is lost, and the store does not record how much"
             );
@@ -1505,15 +1508,17 @@ mod tests {
     }
 
     /// Nothing in the store counts what a partition committed past its last
-    /// rewrite in the `geo_tiered` mode, so the report flags the tail of a
-    /// partition whose last manifest says it may hold such batches, whatever
-    /// mode its topic object names, and no other. The four partitions: a
-    /// `geo` topic that never ran `geo_tiered`, a `geo_tiered` one, one
-    /// switched back to `geo` after its rewrite published every whole batch,
-    /// and one switched back before. A partition that stored no manifest
-    /// took no whole batch.
+    /// rewrite in the `geo_tiered` mode, so the report flags the tail of
+    /// every `geo_tiered` partition and of a `geo` one whose last manifest
+    /// says it may hold such batches. The partitions: a `geo` topic that
+    /// never ran `geo_tiered`, a `geo_tiered` one, one switched back to
+    /// `geo` after its rewrite published every whole batch, one switched
+    /// back before, a `geo` one that stored no manifest, and `geo_tiered`
+    /// ones whose manifest without the mark, or none at all, was stored
+    /// before they took a whole send.
     #[test]
-    fn given_partitions_of_both_modes_when_reporting_should_flag_the_tail_their_manifest_marks() {
+    fn given_partitions_of_both_modes_when_reporting_should_flag_geo_tiered_ones_and_the_tail_their_manifest_marks()
+     {
         let recovery = OriginRecovery {
             retired_cluster_uid: RETIRED,
             adopt_unproven: false,
@@ -1526,6 +1531,8 @@ mod tests {
             (5, TopicGeoMode::Geo, Some(false)),
             (6, TopicGeoMode::Geo, Some(true)),
             (7, TopicGeoMode::Geo, None),
+            (8, TopicGeoMode::GeoTiered, Some(false)),
+            (9, TopicGeoMode::GeoTiered, None),
         ];
         let topics: Vec<RetiredTopic> = cases
             .iter()
@@ -1575,6 +1582,8 @@ mod tests {
                 (5, "geo", false),
                 (6, "geo", true),
                 (7, "geo", false),
+                (8, "geo_tiered", true),
+                (9, "geo_tiered", true),
             ]
         );
     }

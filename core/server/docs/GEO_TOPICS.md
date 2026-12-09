@@ -1094,14 +1094,10 @@ segment above the rewrite is never removed.
 
 The partition's manifest also says that the partition may hold messages that only the local
 disks hold, which an [origin recovery](#recover-an-origin-that-lost-its-disks) cannot bring
-back. The leader of a partition takes no send of the topic before it has stored a manifest that
-says so. It stores one at once when it starts to lead the partition, in a new topic, after a
-restart or after a change of leader, and when the partition takes the `geo_tiered` mode. That
-store does not wait for the 1 s between two stores of the manifest. Until it ends, the leader
-refuses the sends of the partition as `TransientNotAccepted`, and producers send them again.
-The pause lasts one put of the manifest to the bucket, or two when a store of the manifest was
-already on its way. While the bucket refuses the put, it lasts until a retry succeeds: the
-leader tries again after 1 s, and doubles the wait after each failure in a row, up to 1 minute.
+back. The leader stores a manifest that says so at once when it starts to lead the partition,
+in a new topic, after a restart or after a change of leader, and when the partition takes the
+`geo_tiered` mode, without waiting for the 1 s between two stores of the manifest. Sends do not
+wait for that store: a `geo_tiered` partition never waits on the bucket to take a send.
 
 ```bash
 iggy topic create my-stream orders 3 none --set topic_type=geo --set geo_mode=geo_tiered
@@ -1134,9 +1130,9 @@ waits for them. After a switch to `geo`, the leader refuses the sends of a parti
 the `geo_tiered` mode, and producers send them again. A partition is then never placed above a
 batch that only the local disks hold, so an origin recovery brings back each proven message. The
 manifest that lists the last of those batches is the first one that no longer says the partition
-may hold messages only the local disks hold. After a switch to `geo_tiered`, sends pause until
-the leader stores a manifest that says so again, as [The `geo_tiered` mode](#the-geo_tiered-mode)
-describes.
+may hold messages only the local disks hold. After a switch to `geo_tiered`, the leader stores
+a manifest that says so again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode)
+describes, and takes sends without waiting for it.
 Messages stay where they were written: the partition holds both kinds, every read serves them in
 offset order, and the long-term rewrite takes both. A node that restarts or a primary that
 changes during the switch reads the committed mode and goes on with it.
@@ -1856,15 +1852,18 @@ mode past the last long-term rewrite lived only on the lost disks, and nothing i
 says how much of it there was. The recovery takes the long-term segments and any proven batches
 that follow them without a gap, and gives the next message the offset after the cutover.
 
-The partition's last manifest says whether such a tail can exist. The leader took no
-`geo_tiered` send before it had stored a manifest that says the partition may hold messages
-only its disks hold, and stored one that no longer says so only once the long-term segments it
-lists held every such message, in the `geo` mode. The recovery flags each partition whose last
-manifest says so with `unuploaded_tail_lost` in its report, and logs a warning that names the
-partition. That is every partition of a `geo_tiered` topic, and every partition of a `geo` topic
-that was switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that
-mode. A partition of a `geo` topic that never ran `geo_tiered`, or whose rewrite stored all of
-it, is not flagged.
+The recovery flags such a partition with `unuploaded_tail_lost` in its report, and logs a
+warning that names the partition. That is every partition of a topic whose object names
+`geo_tiered`, and every partition whose last manifest says it may hold messages only its disks
+hold. The leader stores a manifest that no longer says so only once the long-term segments it
+lists hold every such message, in the `geo` mode. So a partition of a `geo` topic that was
+switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that mode is
+flagged, and one that never ran `geo_tiered`, or whose rewrite stored all of it, is not.
+
+One case can be under-reported. Right after a switch to `geo_tiered`, the leader takes sends
+before it has stored the manifest that says so, and the topic object in the bucket names the
+new mode only after the next pass of the metadata leader. A loss of every disk in that window
+can leave a partition with sends past its last rewrite and no flag.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can

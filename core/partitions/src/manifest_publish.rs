@@ -40,14 +40,15 @@
 //!
 //! The manifest of a partition that keeps the long-term log also says
 //! whether the partition may hold whole batches above its segments, which
-//! only the disks of this cluster hold. The primary takes a whole send only
-//! while a manifest of its view that says so is stored and no publish of its
-//! view that says otherwise may land after it, so the mark reaches the store
-//! before any such batch is acknowledged. A store that sets the mark does not
-//! wait for the interval. The mark clears only in a manifest built from a
-//! state in which the partition places its batches, holds no whole batch
-//! above its floor and has no whole send queued, so the segments that
-//! manifest lists hold every whole batch the partition acknowledged.
+//! only the disks of this cluster hold. A store that sets the mark does not
+//! wait for the interval, but whole sends do not wait for that store: a
+//! `geo_tiered` partition never waits on the bucket to take a send. So the
+//! mark may reach the store after a whole batch is acknowledged, and an
+//! origin recovery also counts the topic's mode, see the server's recovery
+//! report. The mark clears only in a manifest built from a state in which
+//! the partition places its batches, holds no whole batch above its floor
+//! and has no whole send queued, so the segments that manifest lists hold
+//! every whole batch the partition acknowledged.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -392,8 +393,8 @@ where
     /// Whether the store holds a manifest of this view that says the
     /// partition may hold unpublished whole batches, and no publish of this
     /// view that says otherwise is in flight or failed after it. A publish
-    /// that failed may still have stored its manifest. The primary of a
-    /// partition that keeps the long-term log takes a whole send only then.
+    /// that failed may still have stored its manifest. While not, the next
+    /// store that carries the mark skips [`MANIFEST_STORE_INTERVAL`].
     #[must_use]
     pub fn store_marks_unpublished_whole_batches(&self) -> bool {
         self.manifest_publishes.view == Some(self.consensus().view())
