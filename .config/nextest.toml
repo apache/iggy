@@ -124,10 +124,10 @@ filter = 'package(integration) and test(/external_auth::serialized/)'
 threads-required = "num-cpus"
 
 # Each process with the shared memory link removes the files of dead
-# processes. This test checks that a boot removes the files of the server
-# it killed, so no other test may remove them first.
+# processes. These tests check that the server removes the files of a
+# process that they killed, so no other test may remove them first.
 [[profile.default.overrides]]
-filter = 'package(integration) and test(/sdk::ipc_lifecycle::given_a_killed_server_when_it_boots_again/)'
+filter = 'package(integration) and test(/sdk::ipc_lifecycle::given_a_killed_(server_when_it_boots_again|client_when_the_server_sweeps)/)'
 threads-required = "num-cpus"
 
 # The chaos monkey runs a five-node cluster for minutes (IGGY_TEST_CHAOS_DURATION_SECS, 120 by
