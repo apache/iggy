@@ -148,7 +148,7 @@ async fn answer(request: HeldConnectRequest<ServerService>, on_request: IpcConne
     let nonce = request.payload().nonce;
     let Ok(reply) = compio::time::timeout(IPC_CONNECT_TIMEOUT, on_request(request.payload())).await
     else {
-        debug!(nonce, "connect request got no reply in time");
+        warn!(nonce, "connect request got no reply in time");
         return;
     };
     // A reply to a client that left is no error, so this is the only sign.
