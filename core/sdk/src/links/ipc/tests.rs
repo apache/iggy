@@ -286,7 +286,7 @@ fn given_no_connect_service_of_the_key_when_upgrading_should_stay_on_tcp() {
             let failure = dial_to(Arc::clone(&process), target).await.err();
 
             assert!(
-                matches!(failure, Some(Reason::NotOnThisHost)),
+                matches!(failure, Some(Reason::NotOnThisHost(_))),
                 "{failure:?}"
             );
         }
@@ -316,9 +316,11 @@ fn given_no_server_of_the_key_on_this_host_when_upgrading_should_stay_on_tcp_wit
         .err();
 
     assert!(
-        matches!(failure, Some(Reason::NotOnThisHost)),
+        matches!(&failure, Some(Reason::NotOnThisHost(named)) if *named == key()),
         "{failure:?}"
     );
+    let message = failure.map(|reason| reason.to_string()).unwrap_or_default();
+    assert!(message.contains(&key().to_string()), "{message}");
     assert_eq!(
         sweep_dead_nodes::<ClientService>(&prefix.client).unwrap(),
         NodeSweep::default()
@@ -347,7 +349,7 @@ fn given_a_server_that_leaves_before_the_open_when_upgrading_should_stay_on_tcp(
 
         let failure = outcome.err();
         assert!(
-            matches!(failure, Some(Reason::NotOnThisHost)),
+            matches!(&failure, Some(Reason::NotOnThisHost(named)) if *named == key()),
             "{failure:?}"
         );
     });
@@ -612,7 +614,7 @@ fn given_a_setup_error_when_classified_should_retry_only_what_a_later_attempt_ca
         ))),
     ];
     let stay = [
-        Reason::NotOnThisHost,
+        Reason::NotOnThisHost(key()),
         Reason::Name(NameError::EmptyClusterName),
         Reason::Connect(ConnectServiceError::Open(
             RequestResponseOpenError::DoesNotExist,
