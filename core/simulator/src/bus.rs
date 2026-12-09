@@ -20,7 +20,9 @@ use crate::executor::{PendingSpawns, TimerHandle};
 use clock::Clock;
 #[cfg(test)]
 use futures::channel::oneshot;
-use iggy_binary_protocol::GenericHeader;
+use iggy_binary_protocol::{
+    Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, GenericHeader,
+};
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::ClientConnMeta;
@@ -34,7 +36,8 @@ use server_common::{
     MESSAGE_ALIGN, Message,
     iobuf::{Frozen, Owned},
 };
-use std::cell::RefCell;
+use shard::commit_batch;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
@@ -48,6 +51,51 @@ use std::time::{Duration, Instant};
 fn frozen_to_message(frozen: &Frozen<MESSAGE_ALIGN>) -> Message<GenericHeader> {
     Message::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(frozen.as_slice()))
         .expect("simulator bus must receive a valid generic message")
+}
+
+/// The frames that go on the simulated wire for `message`. A `Commit` or a
+/// `CommitReply` batch becomes one frame per entry, so the network drops,
+/// delays and reorders each entry alone. Each other frame stays as it is.
+fn split_commit_batch(message: Message<GenericHeader>) -> Vec<Message<GenericHeader>> {
+    let header = *message.header();
+    let parts = match header.command {
+        Command::Commit => message
+            .try_as_typed::<CommitHeader>()
+            .ok()
+            .and_then(|batch| {
+                let entries: Vec<CommitEntry> =
+                    commit_batch::verified_entries(batch, batch.header().checksum_body)?;
+                entries
+                    .iter()
+                    .map(|entry| {
+                        commit_batch::encode_commit_batch(header.cluster, header.replica, &[*entry])
+                            .map(Message::into_generic)
+                    })
+                    .collect()
+            }),
+        Command::CommitReply => {
+            message
+                .try_as_typed::<CommitReplyHeader>()
+                .ok()
+                .and_then(|batch| {
+                    let entries: Vec<CommitReplyEntry> =
+                        commit_batch::verified_entries(batch, batch.header().checksum_body)?;
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            commit_batch::encode_commit_reply_batch(
+                                header.cluster,
+                                header.replica,
+                                &[*entry],
+                            )
+                            .map(Message::into_generic)
+                        })
+                        .collect()
+                })
+        }
+        _ => None,
+    };
+    parts.unwrap_or_else(|| vec![message])
 }
 
 /// Message envelope for tracking sender/recipient
@@ -95,6 +143,11 @@ pub struct SimOutbox {
     /// fires it via `notify_client_connection_lost` to drive the real
     /// session-removal + logout path when it models a client disconnect.
     client_lost_fn: RefCell<Option<ClientConnectionLostFn>>,
+    /// The voters this replica durably retired as lost. The outbox outlives a
+    /// restart, as the file a server keeps them in does.
+    retired_nodes: Cell<u32>,
+    /// Replicas whose process is down, so no link to them is up.
+    down_replicas: Cell<u32>,
     #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -129,6 +182,8 @@ impl SimOutbox {
             spawns,
             client_metas: RefCell::new(HashMap::new()),
             client_lost_fn: RefCell::new(None),
+            retired_nodes: Cell::new(0),
+            down_replicas: Cell::new(0),
             #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
@@ -140,6 +195,22 @@ impl SimOutbox {
         let (resume, wait) = oneshot::channel();
         assert!(self.next_replica_send.borrow_mut().replace(wait).is_none());
         resume
+    }
+
+    /// Persist and publish the voters this replica retired as lost.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired_nodes.set(nodes);
+    }
+
+    /// Mark `replica`'s process down or back up.
+    pub fn set_replica_down(&self, replica: u8, down: bool) {
+        let bit = 1u32 << replica;
+        let replicas = self.down_replicas.get();
+        self.down_replicas.set(if down {
+            replicas | bit
+        } else {
+            replicas & !bit
+        });
     }
 
     /// Drain all staged messages from this outbox.
@@ -243,12 +314,15 @@ impl MessageBus for SimOutbox {
             }
         }
 
-        self.pending_messages.borrow_mut().push_back(Envelope {
-            from_replica: Some(self.self_id),
-            to_replica: Some(replica),
-            to_client: None,
-            payload: EnvelopePayload::Replica(frozen_to_message(&data)),
-        });
+        let mut pending = self.pending_messages.borrow_mut();
+        for message in split_commit_batch(frozen_to_message(&data)) {
+            pending.push_back(Envelope {
+                from_replica: Some(self.self_id),
+                to_replica: Some(replica),
+                to_client: None,
+                payload: EnvelopePayload::Replica(message),
+            });
+        }
 
         Ok(())
     }
@@ -278,6 +352,14 @@ impl MessageBus for SimOutbox {
     fn monotonic_micros(&self) -> u64 {
         u64::try_from(Duration::from_nanos(self.timer.now().as_nanos()).as_micros())
             .unwrap_or(u64::MAX)
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.down_replicas.get() & 1u32.checked_shl(u32::from(replica)).unwrap_or(0) == 0
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.retired_nodes.get()
     }
 }
 
@@ -344,6 +426,14 @@ impl MessageBus for SharedSimOutbox {
 
     fn monotonic_micros(&self) -> u64 {
         self.0.monotonic_micros()
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.0.replica_is_up(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.0.retired_nodes()
     }
 }
 

@@ -194,7 +194,7 @@ pub struct MessageBusConfig {
     pub handshake_grace: Duration,
 
     /// `TCP_USER_TIMEOUT` of every replica link, from
-    /// `cluster.heartbeat_timeout`: sent data or keepalive probes that stay
+    /// `cluster.commit_busy_heartbeat_timeout`: sent data or keepalive probes that stay
     /// unacknowledged this long close the link. Linux only; see
     /// `socket_opts::apply_replica_socket_options`.
     pub replica_user_timeout: Duration,
@@ -250,7 +250,7 @@ impl From<&ServerConfig> for MessageBusConfig {
             close_peer_timeout: bus.close_peer_timeout.get_duration(),
             close_grace: bus.close_grace.get_duration(),
             handshake_grace: bus.handshake_grace.get_duration(),
-            replica_user_timeout: cfg.cluster.heartbeat_timeout.get_duration(),
+            replica_user_timeout: cfg.cluster.commit_busy_heartbeat_timeout.get_duration(),
             ws_config: build_ws_config(&cfg.websocket),
             quic: build_quic_tuning(&cfg.quic),
         }
@@ -385,5 +385,57 @@ mod tests {
         );
         assert_eq!(schema_quic.keep_alive_interval, literal.keep_alive_interval);
         assert_eq!(schema_quic.max_idle_timeout, literal.max_idle_timeout);
+    }
+
+    /// The `[quic]` and `[websocket]` values an operator sets reach the bus.
+    /// Each differs from its default, so a dropped value shows.
+    #[test]
+    fn given_operator_quic_and_websocket_values_when_converted_should_carry_each_value() {
+        const STREAMS: u32 = 17;
+        const MTU: u16 = 1400;
+        const SEND_WINDOW: u64 = 3 * 1024 * 1024;
+        const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+        const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+        const KEEP_ALIVE: Duration = Duration::from_secs(4);
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+        const READ_BUFFER: u32 = 64 * 1024;
+        const WRITE_BUFFER: u32 = 32 * 1024;
+        const MAX_WRITE_BUFFER: u32 = 512 * 1024;
+        const MAX_MESSAGE: u32 = 8 * 1024 * 1024;
+        const MAX_FRAME: u32 = 4 * 1024 * 1024;
+        let bytes = |value: u32| iggy_common::IggyByteSize::new(u64::from(value));
+        let mut cfg = ServerConfig::default();
+        cfg.quic.max_concurrent_bidi_streams = u64::from(STREAMS);
+        cfg.quic.initial_mtu = bytes(u32::from(MTU));
+        cfg.quic.send_window = iggy_common::IggyByteSize::new(SEND_WINDOW);
+        cfg.quic.receive_window = bytes(RECEIVE_WINDOW);
+        cfg.quic.stream_receive_window = bytes(STREAM_RECEIVE_WINDOW);
+        cfg.quic.keep_alive_interval = iggy_common::IggyDuration::new(KEEP_ALIVE);
+        cfg.quic.max_idle_timeout = iggy_common::IggyDuration::new(IDLE_TIMEOUT);
+        cfg.websocket.read_buffer_size = Some(bytes(READ_BUFFER));
+        cfg.websocket.write_buffer_size = Some(bytes(WRITE_BUFFER));
+        cfg.websocket.max_write_buffer_size = Some(bytes(MAX_WRITE_BUFFER));
+        cfg.websocket.max_message_size = Some(bytes(MAX_MESSAGE));
+        cfg.websocket.max_frame_size = Some(bytes(MAX_FRAME));
+        cfg.websocket.accept_unmasked_frames = true;
+
+        let converted = MessageBusConfig::from(&cfg);
+
+        let quic = converted.quic;
+        assert_eq!(quic.max_concurrent_bidi_streams, STREAMS);
+        assert_eq!(quic.initial_mtu, MTU);
+        assert_eq!(quic.send_window, SEND_WINDOW);
+        assert_eq!(quic.receive_window, RECEIVE_WINDOW);
+        assert_eq!(quic.stream_receive_window, STREAM_RECEIVE_WINDOW);
+        assert_eq!(quic.keep_alive_interval, KEEP_ALIVE);
+        assert_eq!(quic.max_idle_timeout, IDLE_TIMEOUT);
+        let ws = converted.ws_config;
+        let size = |value: u32| usize::try_from(value).expect("u32 fits usize");
+        assert_eq!(ws.read_buffer_size, size(READ_BUFFER));
+        assert_eq!(ws.write_buffer_size, size(WRITE_BUFFER));
+        assert_eq!(ws.max_write_buffer_size, size(MAX_WRITE_BUFFER));
+        assert_eq!(ws.max_message_size, Some(size(MAX_MESSAGE)));
+        assert_eq!(ws.max_frame_size, Some(size(MAX_FRAME)));
+        assert!(ws.accept_unmasked_frames);
     }
 }

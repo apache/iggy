@@ -78,8 +78,8 @@ pub struct ConsumerSessionHeartbeatHeader {
     /// 1 if any local shard failed to report its clients, otherwise 0.
     pub incomplete: u8,
     pub reserved: [u8; 119],
-    /// Namespace revision swept by retirement reports; zero for heartbeats.
-    pub namespace_revision: u64,
+    /// Watermark of the retirement walk a report covers; zero for heartbeats.
+    pub retired_through: u64,
 }
 
 const _: () = assert!(size_of::<ConsumerSessionHeartbeatHeader>() == HEADER_SIZE);
@@ -148,9 +148,9 @@ impl ConsensusHeader for ConsumerSessionHeartbeatHeader {
                 "consumer session heartbeat release must be zero".into(),
             ));
         }
-        if self.command == Command::ConsumerSessionHeartbeat && self.namespace_revision != 0 {
+        if (self.command == Command::ConsumerSessionHeartbeat) != (self.retired_through == 0) {
             return Err(ConsensusError::InvalidField(
-                "consumer session heartbeat namespace revision must be zero".into(),
+                "only a retirement report carries a retirement watermark".into(),
             ));
         }
         if self.reserved_frame != [0; 66] || self.reserved != [0; 119] {
@@ -184,9 +184,8 @@ mod tests {
         assert!(ConsumerSession::decode(&[0; ConsumerSession::ENCODED_SIZE]).is_err());
     }
 
-    #[test]
-    fn heartbeat_rejects_unbounded_or_partial_batches() {
-        let mut header = ConsumerSessionHeartbeatHeader {
+    fn heartbeat() -> ConsumerSessionHeartbeatHeader {
+        ConsumerSessionHeartbeatHeader {
             checksum: 0,
             checksum_body: 0,
             cluster: 1,
@@ -198,8 +197,51 @@ mod tests {
             reserved_frame: [0; 66],
             incomplete: 0,
             reserved: [0; 119],
-            namespace_revision: 0,
-        };
+            retired_through: 0,
+        }
+    }
+
+    #[test]
+    fn given_one_zero_identity_field_when_decoding_a_session_should_refuse() {
+        for (client_id, session) in [(0, 1), (1, 0)] {
+            let encoded = ConsumerSession { client_id, session }.to_bytes();
+            assert!(
+                matches!(
+                    ConsumerSession::decode(&encoded),
+                    Err(WireError::Validation(_))
+                ),
+                "client {client_id} session {session}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_heartbeat_header_when_read_as_a_consensus_header_should_report_its_own_frame() {
+        let mut header = heartbeat();
+        header.size = u32::try_from(HEADER_SIZE + 2 * ConsumerSession::ENCODED_SIZE).unwrap();
+        assert_eq!(header.command(), Command::ConsumerSessionHeartbeat);
+        assert_eq!(header.size(), 304);
+
+        for command in [
+            Command::ConsumerSessionHeartbeat,
+            Command::SessionRetirementProgress,
+        ] {
+            assert!(
+                ConsumerSessionHeartbeatHeader::accepts(command),
+                "{command:?}"
+            );
+        }
+        header.command = Command::Commit;
+        assert!(!ConsumerSessionHeartbeatHeader::accepts(header.command));
+        assert!(matches!(
+            header.validate(),
+            Err(ConsensusError::InvalidCommand { .. })
+        ));
+    }
+
+    #[test]
+    fn heartbeat_rejects_unbounded_or_partial_batches() {
+        let mut header = heartbeat();
         for count in [0, 1, MAX_CONSUMER_SESSIONS_PER_HEARTBEAT] {
             header.size =
                 u32::try_from(HEADER_SIZE + count * ConsumerSession::ENCODED_SIZE).unwrap();
@@ -230,13 +272,15 @@ mod tests {
         header.reserved_frame[0] = 1;
         assert!(header.validate().is_err());
         header.reserved_frame[0] = 0;
-        header.namespace_revision = 1;
+        header.retired_through = 1;
         assert!(header.validate().is_err());
         header.command = Command::SessionRetirementProgress;
         assert!(header.validate().is_ok());
         header.seal();
         assert!(header.verify_frame().is_ok());
-        header.namespace_revision += 1;
+        header.retired_through += 1;
         assert!(header.verify_frame().is_err());
+        header.retired_through = 0;
+        assert!(header.validate().is_err());
     }
 }

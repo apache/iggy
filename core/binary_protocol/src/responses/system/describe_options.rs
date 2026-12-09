@@ -225,4 +225,34 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn given_the_smallest_descriptor_when_encoding_should_take_the_size_the_count_bound_assumes() {
+        let smallest = OptionDescriptor {
+            key: WireName::new("k").unwrap(),
+            kind: 2,
+            flags: 0,
+            default_value: Bytes::new(),
+            description: String::new(),
+        };
+        assert_eq!(smallest.to_bytes().len(), MIN_DESCRIPTOR_SIZE);
+    }
+
+    #[test]
+    fn given_a_descriptor_cut_after_its_default_when_decoding_should_report_the_description_length()
+    {
+        let descriptor = sample().entries.swap_remove(0);
+        let bytes = descriptor.to_bytes();
+        // "partitions_count" with its length byte, kind, flags, then the
+        // default length and its four bytes.
+        let default_end = 17 + 1 + 1 + 4 + 4;
+        assert_eq!(
+            OptionDescriptor::decode(&bytes[..default_end]),
+            Err(WireError::UnexpectedEof {
+                offset: default_end,
+                need: 4,
+                have: 0
+            })
+        );
+    }
 }

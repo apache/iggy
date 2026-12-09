@@ -52,10 +52,12 @@ internal static class VsrError
     internal const int NOT_PRIMARY = 89;
     internal const int DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
     internal const int TIERED_READ_FAILED = 96;
+    internal const int REPLY_TOO_LARGE = 97;
     internal const int EMPTY_RESPONSE = 304;
     internal const int STREAM_ID_NOT_FOUND = 1009;
     internal const int STREAM_NAME_NOT_FOUND = 1010;
     internal const int INVALID_STREAM_NAME = 1013;
+    internal const int SHADOW_STREAM_READ_ONLY = 1021;
     internal const int TOPIC_ID_NOT_FOUND = 2010;
     internal const int TOPIC_NAME_NOT_FOUND = 2011;
     internal const int INVALID_TOPIC_NAME = 2014;
@@ -65,6 +67,7 @@ internal static class VsrError
     internal const int CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
     internal const int TOO_MANY_CONSUMER_GROUPS = 5010;
     internal const int INVALID_MESSAGES_COUNT = 4009;
+    internal const int CANNOT_READ_MESSAGE = 4011;
     internal const int UNSUPPORTED_OPTION_KEY = 4041;
     internal const int INVALID_OFFSET = 4100;
     internal const int OPTION_NOT_UPDATABLE = 4103;

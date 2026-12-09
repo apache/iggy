@@ -29,6 +29,9 @@ pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
 pub mod superblock;
+#[cfg(test)]
+mod test_process;
+mod write_back;
 
 pub trait Journal {
     type Header;
@@ -46,6 +49,12 @@ pub trait Journal {
     /// Number of entries that can be appended before the journal would need
     /// to evict un-snapshotted slots. Returns `None` for journals that don't persist to disk.
     fn remaining_capacity(&self) -> Option<usize> {
+        None
+    }
+
+    /// Number of slots the journal holds, the bound of
+    /// [`Self::remaining_capacity`]. `None` for journals without one.
+    fn slot_count(&self) -> Option<usize> {
         None
     }
 
@@ -73,8 +82,8 @@ pub trait Journal {
     /// looking for a suffix ABOVE some op has no bound to probe up to.
     fn last_op(&self) -> Option<u64>;
 
-    /// Remove entries with ops in `ops` from the journal,
-    /// returning the removed entries sorted by op.
+    /// Remove entries with ops in `ops` from the journal without reading
+    /// them, returning how many were removed.
     ///
     /// Implementations that persist to disk should rewrite the underlying
     /// storage to reclaim space. The default is a no-op for journals that
@@ -82,11 +91,8 @@ pub trait Journal {
     ///
     /// # Errors
     /// Returns an I/O error if the drain fails.
-    fn drain(
-        &self,
-        _ops: RangeInclusive<u64>,
-    ) -> impl Future<Output = io::Result<Vec<Self::Entry>>> {
-        async { Ok(Vec::new()) }
+    fn drain(&self, _ops: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>> {
+        async { Ok(0) }
     }
 
     /// Snapshot watermark: entries at or below it are evictable. `0` for
@@ -121,5 +127,53 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
 
     fn handle(&self) -> &Self::Target {
         (**self).handle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Journal;
+    use std::future::ready;
+    use std::io;
+    use std::ops::RangeInclusive;
+
+    /// A journal that keeps every default of the trait.
+    struct DefaultJournal;
+
+    impl Journal for DefaultJournal {
+        type Header = u64;
+        type Entry = u64;
+        type HeaderRef<'a> = &'a u64;
+
+        fn header(&self, _: usize) -> Option<&u64> {
+            None
+        }
+        fn previous_header(&self, _: &u64) -> Option<&u64> {
+            None
+        }
+        fn append(&self, _: u64) -> impl Future<Output = io::Result<()>> {
+            ready(Ok(()))
+        }
+        fn entry(&self, _: &u64) -> impl Future<Output = Option<u64>> {
+            ready(None)
+        }
+        fn remove_range(&self, _: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>> {
+            ready(Ok(0))
+        }
+        fn last_op(&self) -> Option<u64> {
+            None
+        }
+        fn snapshot_op(&self) -> u64 {
+            0
+        }
+        fn set_snapshot_op(&self, _: u64) {}
+    }
+
+    /// A bound of 0 or 1 would read as a full journal and stall the appends
+    /// of a journal that never fills.
+    #[test]
+    fn given_a_journal_without_slots_when_asking_for_capacity_should_report_no_bound() {
+        assert_eq!(DefaultJournal.slot_count(), None);
+        assert_eq!(DefaultJournal.remaining_capacity(), None);
     }
 }

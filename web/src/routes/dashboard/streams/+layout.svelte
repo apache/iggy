@@ -79,8 +79,10 @@ under the License.
               class={twMerge(
                 'font-semibold text-base truncate',
                 isActive ? 'text-black dark:text-white' : 'text-shade-l1000  dark:text-shade-d100 '
-              )}>{name}</span
+              )}
             >
+              {name}
+            </span>
             <div class="grid grid-cols-2 w-full">
               <div class="flex flex-col items-start">
                 <span class="text-xs">

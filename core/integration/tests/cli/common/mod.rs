@@ -19,6 +19,7 @@ pub(crate) mod command;
 pub(crate) mod help;
 pub(crate) mod json_output;
 pub(crate) mod keyring;
+pub(crate) mod list_runs;
 pub(crate) use crate::cli::common::command::IggyCmdCommand;
 pub(crate) use crate::cli::common::help::{CLAP_INDENT, TestHelpCmd, USAGE_PREFIX};
 pub(crate) use crate::cli::common::keyring::clear_session_entry;
@@ -164,6 +165,20 @@ impl IggyCmdTest {
     pub(crate) fn with_server(config: TestServerConfig) -> Self {
         let harness = TestHarnessBuilder::default()
             .server(config)
+            .build()
+            .unwrap();
+
+        Self {
+            harness,
+            start_server: true,
+        }
+    }
+
+    /// A cluster of `count` nodes whatever `IGGY_TEST_CLUSTER_NODES` says.
+    pub(crate) fn with_cluster(config: TestServerConfig, count: usize) -> Self {
+        let harness = TestHarnessBuilder::default()
+            .server(config)
+            .cluster_nodes(count)
             .build()
             .unwrap();
 

@@ -50,12 +50,27 @@ it('translates the tiered read failure', () => {
   assert.equal(translateErrorCode(96), 'Tiered data cannot be read from the object store; a retry does not help');
 });
 
+it('translates the reply size refusal', () => {
+  assert.equal(translateErrorCode(97), 'The reply is larger than the reply size limit');
+});
+
+it('translates the shadow stream write refusal', () => {
+  assert.equal(
+    translateErrorCode(1021),
+    "The stream is a shadow of another cluster's stream and takes no writes"
+  );
+});
+
 it('translates the consumer-offset capacity error', () => {
   assert.equal(translateErrorCode(3024), 'Consumer offset limit reached for partition, raise [partition] consumer_offsets_max');
 });
 
 it('translates a partition history change', () => {
   assert.equal(translateErrorCode(3014), 'Partition history changed after the request was resolved');
+});
+
+it('translates the message payload read error', () => {
+  assert.equal(translateErrorCode(4021), 'Cannot read message payload');
 });
 
 it('translates the consumer-group error range', () => {
@@ -107,4 +122,19 @@ it('translates the local lane and read recovery codes', () => {
   assert.equal(translateErrorCode(14007), 'Lane blocked by operation {0} with an unknown outcome');
   assert.equal(translateErrorCode(14009), 'Lane of partition {0} blocked by operation {1} with an unknown outcome');
   assert.equal(translateErrorCode(14010), 'Read {0} has unknown progress and requires explicit abandonment');
+});
+
+it('translates the cluster membership error range', () => {
+  assert.equal(translateErrorCode(15000), 'Cluster membership changed since the revision the request expected');
+  assert.equal(translateErrorCode(15001), 'Cluster request identity was used with other parameters');
+  assert.equal(translateErrorCode(15002), 'Another cluster operation is in progress');
+  assert.equal(translateErrorCode(15003), 'Cluster operation not found');
+  assert.equal(
+    translateErrorCode(15004),
+    'Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node'
+  );
+  assert.equal(translateErrorCode(15005), 'Cluster operation history is full');
+  assert.equal(translateErrorCode(15006), 'Joining a cluster requires replica authentication');
+  assert.equal(translateErrorCode(15007), 'Cluster admission refused');
+  assert.equal(translateErrorCode(15008), 'Cluster admission expiry is outside the allowed TTL window');
 });

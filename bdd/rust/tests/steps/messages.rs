@@ -24,6 +24,10 @@ use iggy::prelude::{
     PollingStrategy,
 };
 
+/// Differs from the IDs `create_test_messages` gives, so a match proves the
+/// poll returned the empty message.
+const EMPTY_MESSAGE_ID: u128 = u128::MAX;
+
 #[when(regex = r"^I send (\d+) messages to stream (\d+), topic (\d+), partition (\d+)$")]
 pub async fn when_send_messages(
     world: &mut GlobalContext,
@@ -53,6 +57,37 @@ pub async fn when_send_messages(
         )
         .await
         .expect("Should be able to send messages");
+}
+
+#[when(regex = r"^I send an empty message to stream (\d+), topic (\d+), partition (\d+)$")]
+pub async fn when_send_empty_message(
+    world: &mut GlobalContext,
+    stream_id: u32,
+    topic_id: u32,
+    partition_id: u32,
+) {
+    let client = world.client.as_ref().expect("Client should be available");
+    let mut messages = vec![empty_message()];
+
+    client
+        .send_messages(
+            &Identifier::numeric(stream_id).unwrap(),
+            &Identifier::numeric(topic_id).unwrap(),
+            &Partitioning::partition_id(partition_id),
+            &mut messages,
+        )
+        .await
+        .expect("Should be able to send an empty message");
+
+    world.last_sent_message = Some(empty_message());
+}
+
+fn empty_message() -> IggyMessage {
+    IggyMessage::builder()
+        .id(EMPTY_MESSAGE_ID)
+        .payload(Bytes::new())
+        .build()
+        .expect("An empty payload is valid")
 }
 
 #[when(
@@ -176,5 +211,26 @@ pub async fn then_last_polled_message_matches_sent(world: &mut GlobalContext) {
     assert_eq!(
         last_polled.payload, sent_message.payload,
         "Message payloads should match"
+    );
+}
+
+#[then("the last polled message should have an empty payload")]
+pub async fn then_last_polled_message_has_empty_payload(world: &mut GlobalContext) {
+    let polled_messages = world
+        .last_polled_messages
+        .as_ref()
+        .expect("Should have polled messages");
+    let last_polled = polled_messages
+        .messages
+        .last()
+        .expect("Should have at least one polled message");
+
+    assert!(
+        last_polled.payload.is_empty(),
+        "Last message payload should be empty"
+    );
+    assert_eq!(
+        last_polled.header.payload_length, 0,
+        "Last message payload length should be 0"
     );
 }

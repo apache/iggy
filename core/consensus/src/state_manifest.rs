@@ -27,11 +27,12 @@
 //! address the `RequestStateChunk`/`StateChunk` frames pull by, and the
 //! per-artifact checksum is the integrity stamp (chunks carry none).
 //!
-//! Plane-agnostic by construction: the metadata plane ships two entries
-//! (snapshot + client table); the partition plane ships N (segment logs,
-//! consumer offsets, ...) through the same frames by appending [`kind`]
-//! values. Entries carry their own length on the wire (`entry_len`), so new
-//! per-entry fields can be appended without breaking old decoders.
+//! Plane-agnostic by construction. The metadata plane ships its snapshot, its
+//! client table and one entry for each segment file that the snapshot lists.
+//! The partition plane ships N (segment logs, consumer offsets, ...) through
+//! the same frames by appending [`kind`] values. Entries carry their own
+//! length on the wire (`entry_len`), so new per-entry fields can be appended
+//! without breaking old decoders.
 //!
 //! [`kind`]: StateArtifact::kind
 
@@ -41,7 +42,9 @@ use twox_hash::XxHash3_64;
 
 /// Artifact kinds. Wire-pinned: never reorder or reuse.
 pub mod artifact_kind {
-    /// Metadata plane: `snapshot.bin` bytes verbatim.
+    /// Metadata plane: the payload of `snapshot.bin`, with its integrity
+    /// trailer verified and removed. `frontier` = the sequence number of the
+    /// snapshot.
     pub const METADATA_SNAPSHOT: u8 = 0;
     /// Metadata plane: [`crate::ClientTable::encode`] bytes.
     pub const CLIENT_TABLE: u8 = 1;
@@ -56,6 +59,10 @@ pub mod artifact_kind {
     /// trim point and the latest record of every segment; `frontier` = the
     /// offer's `commit_op`.
     pub const SEGMENT_CHAIN: u8 = 4;
+    /// Metadata plane: the payload of one segment file that the snapshot
+    /// lists, with its integrity trailer verified and removed. `frontier` =
+    /// the id of the segment in the snapshot of the serving peer.
+    pub const METADATA_STREAM_SEGMENT: u8 = 5;
 }
 
 /// One artifact a serving peer offers: what it is, where its receiver-side
@@ -181,6 +188,26 @@ pub const STATE_MANIFEST_ENTRY_LEN: u8 = 25;
 /// its retained segments plus a handful of trailers; 65k is a corruption
 /// guard, not a target.
 pub const STATE_MANIFEST_ENTRIES_MAX: u32 = 1 << 16;
+
+/// Most bytes of one artifact that a metadata plane receiver takes.
+///
+/// The receiver reserves the buffer of an artifact from the length in the
+/// manifest, so a corrupt length field must not OOM the shard. Far above any
+/// real metadata snapshot or client table.
+///
+/// A receiver ignores a manifest past this limit or past
+/// [`METADATA_MANIFEST_TOTAL_LEN_MAX`], so a sender refuses to offer one.
+pub const METADATA_ARTIFACT_LEN_MAX: u64 = 1 << 30;
+
+/// Most bytes across the WHOLE manifest that a metadata plane receiver takes.
+///
+/// The per-artifact limit alone does not bound the total:
+/// [`STATE_MANIFEST_ENTRIES_MAX`] allows 65k entries, and the receiver
+/// reserves its buffers eagerly, so per-artifact limits would still admit a
+/// 64 TiB reservation and abort the process. The manifest checksum only
+/// proves it arrived intact, not that the peer computed it sanely, so this
+/// bounds what a receiver is willing to reserve.
+pub const METADATA_MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
 
 /// Encode a manifest.
 ///
@@ -340,5 +367,41 @@ mod tests {
             decode_state_manifest(&out),
             Err(StateManifestError::EntryTooShort { .. })
         ));
+    }
+
+    #[test]
+    fn given_bytes_fed_in_chunks_when_hashing_should_match_the_one_shot_stamp() {
+        // XXH3-64 with seed 0 of b"snapshot-bytes", computed outside this crate.
+        const STAMP: u64 = 0x298e_ac84_0308_9f0b;
+        let mut hasher = StateArtifactHasher::new();
+        hasher.update(b"snap");
+        hasher.update(b"");
+        hasher.update(b"shot-bytes");
+        assert_eq!(hasher.finish(), STAMP);
+        assert_eq!(state_artifact_checksum(b"snapshot-bytes"), STAMP);
+    }
+
+    #[test]
+    fn given_an_entry_count_at_and_past_the_ceiling_when_decoding_should_refuse_only_past_it() {
+        let sealed_header = |count: u32| {
+            let mut out = STATE_MANIFEST_MAGIC.to_vec();
+            out.extend_from_slice(&count.to_le_bytes());
+            out.push(STATE_MANIFEST_ENTRY_LEN);
+            let trailer = state_artifact_checksum(&out);
+            out.extend_from_slice(&trailer.to_le_bytes());
+            out
+        };
+        // At the ceiling the count passes, and the missing entries are what fails.
+        assert!(matches!(
+            decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX)),
+            Err(StateManifestError::Truncated)
+        ));
+        let error = decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX + 1))
+            .expect_err("a count past the ceiling is corruption");
+        assert!(matches!(
+            error,
+            StateManifestError::TooManyEntries { count: 65_537 }
+        ));
+        assert!(error.to_string().contains("65537"), "{error}");
     }
 }

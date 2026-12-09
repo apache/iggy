@@ -86,6 +86,12 @@ public enum IggyErrorCode {
      * request again.
      */
     TIERED_READ_FAILED(96),
+    /**
+     * The server sent this error in place of a reply above the reply size limit: a GetClients reply, or a reply to a
+     * read of streams, topics, partitions, consumer groups, users, tokens, options, stats or cluster metadata. The
+     * connection stays open. For a list, the page methods return the same items in smaller replies.
+     */
+    REPLY_TOO_LARGE(97),
 
     // Client errors
     CLIENT_NOT_FOUND(100),
@@ -98,6 +104,7 @@ public enum IggyErrorCode {
     INVALID_STREAM_NAME(1013),
     INVALID_STREAM_ID(1014),
     TOO_MANY_STREAMS(1020),
+    SHADOW_STREAM_READ_ONLY(1021),
 
     // Topic errors
     CANNOT_CREATE_TOPIC_DIRECTORY(2001),
@@ -127,8 +134,11 @@ public enum IggyErrorCode {
     CANNOT_CREATE_SEGMENT_LOG_FILE(4003),
 
     // Message errors
+    /** The read found damaged data, which a retry does not change. */
+    CANNOT_READ_MESSAGE(4011),
     TOO_BIG_MESSAGE_PAYLOAD(4022),
     TOO_MANY_MESSAGES(4023),
+    /** Obsolete: nothing raises it, because an empty payload is valid. */
     EMPTY_MESSAGE_PAYLOAD(4024),
     INVALID_MESSAGE_CHECKSUM(4027),
     INVALID_OFFSET(4100),
@@ -163,6 +173,17 @@ public enum IggyErrorCode {
     OPERATION_NOT_RETAINED(14008),
     PARTITION_LANE_BLOCKED(14009),
     FETCH_PROGRESS_UNCERTAIN(14010),
+
+    // Cluster membership errors
+    CLUSTER_REVISION_CHANGED(15000),
+    CLUSTER_REQUEST_MISMATCH(15001),
+    CLUSTER_OPERATION_ACTIVE(15002),
+    CLUSTER_OPERATION_NOT_FOUND(15003),
+    CLUSTER_NODE_CONFLICT(15004),
+    CLUSTER_HISTORY_FULL(15005),
+    CLUSTER_JOIN_REQUIRES_AUTH(15006),
+    CLUSTER_ADMISSION_REFUSED(15007),
+    CLUSTER_INVALID_ADMISSION_EXPIRY(15008),
 
     // Unknown error code
     UNKNOWN(-1);

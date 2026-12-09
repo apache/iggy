@@ -49,6 +49,15 @@ struct Recorded {
     stale: bool,
 }
 
+/// One held report with its provenance, for the reads of group progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportProgress {
+    /// With its in-sync nodes narrowed like every other read.
+    pub report: PartitionStatusEntry,
+    pub received_at: Instant,
+    pub stale: bool,
+}
+
 /// The order in which reports last changed what a route or an in-sync list
 /// reads, so a node hears a new primary first rather than after a whole
 /// cycle through every partition.
@@ -283,6 +292,32 @@ impl PartitionDirectory {
         (batch, last)
     }
 
+    /// Up to `limit` reports in namespace order after `after`, without
+    /// wrapping, with the namespace to continue after while more follow.
+    #[must_use]
+    pub fn progress_after(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> (Vec<ReportProgress>, Option<u64>) {
+        let entries = self.lock();
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut reports = entries.range((start, Bound::Unbounded));
+        let mut page = Vec::new();
+        let mut last = None;
+        for (namespace, recorded) in reports.by_ref().take(limit) {
+            last = Some(*namespace);
+            page.push(ReportProgress {
+                report: self.narrowed(recorded),
+                received_at: recorded.received_at,
+                stale: recorded.stale,
+            });
+        }
+        let next = last.filter(|_| reports.next().is_some());
+        drop(entries);
+        (page, next)
+    }
+
     /// Drop the reports `keep` rejects among at most `limit` after `after`.
     /// Returns where the next chunk starts, `None` once the sweep reached the
     /// end, so repeated calls eventually visit every report.
@@ -432,6 +467,26 @@ mod tests {
     }
 
     #[test]
+    fn given_a_cursor_when_reading_progress_should_page_in_namespace_order() {
+        let directory = PartitionDirectory::default();
+        let received = Instant::now();
+        directory.record((1..=3).map(|namespace| report(namespace, 1, 0)), received);
+        let (first, next) = directory.progress_after(None, 2);
+        assert_eq!(
+            first
+                .iter()
+                .map(|progress| progress.report.namespace)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(first[0].received_at, received);
+        assert_eq!(next, Some(2));
+        let (last, next) = directory.progress_after(next, 2);
+        assert_eq!(last.len(), 1);
+        assert_eq!(next, None, "nothing follows the last report");
+    }
+
+    #[test]
     fn given_a_cursor_when_batching_should_cycle_through_every_report() {
         let directory = PartitionDirectory::default();
         directory.record(
@@ -448,6 +503,21 @@ mod tests {
         assert_eq!(namespaces(directory.batch(Some(2), 2)), [3, 4]);
         assert_eq!(namespaces(directory.batch(Some(4), 2)), [5, 1]);
         assert_eq!(namespaces(directory.batch(Some(5), 10)), [1, 2, 3, 4, 5]);
+    }
+
+    /// A retired report must take its change along, or the change log grows
+    /// with every partition ever deleted and a cursor moves past changes that
+    /// no held report backs.
+    #[test]
+    fn given_the_newest_change_retired_when_reading_changes_should_stop_at_the_last_held_report() {
+        let directory = PartitionDirectory::default();
+        directory.record([report(1, 1, 0), report(2, 1, 0)], Instant::now());
+        directory.retain_chunk(None, 8, |entry| entry.namespace != 2);
+        assert_eq!(directory.report_count(), 1);
+        assert_eq!(
+            directory.changed_after(0, 8, |_| true),
+            (vec![report(1, 1, 0)], 1)
+        );
     }
 
     #[test]
