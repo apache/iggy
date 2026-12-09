@@ -371,4 +371,25 @@ mod tests {
         assert_eq!(ResponseFrame::encoded_size(256), Some(272));
         assert_eq!(ResponseFrame::encoded_size(usize::MAX), None);
     }
+
+    /// The encoders reserve the frame once before writing it, and not much
+    /// more than the frame: a 64 MB payload must not reserve a multiple of it.
+    #[test]
+    fn given_a_payload_longer_than_the_header_when_encoding_should_reserve_about_the_frame() {
+        let payload = [7u8; 100];
+        let mut request = BytesMut::new();
+        RequestFrame::encode(42, 7, &payload, &mut request).unwrap();
+        let mut response = BytesMut::new();
+        ResponseFrame::encode_ok(7, &payload, &mut response).unwrap();
+
+        for frame in [&request, &response] {
+            assert_eq!(frame.len(), 116);
+            assert_eq!(&frame[16..], payload.as_slice());
+            assert!(
+                frame.capacity() < 2 * frame.len(),
+                "capacity {}",
+                frame.capacity()
+            );
+        }
+    }
 }

@@ -57,14 +57,20 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 ## Coordinator placement
 
-These settings live under `[cluster.coordinator]` and apply when the server has more than one shard:
+These settings live under `[cluster.coordinator]`.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `skip_shard_zero_for_replicas` | `true` | Places replica connections on peer shards instead of shard 0 |
-| `replica_connections_per_peer` | `1` | Replica links per peer. Every node must use the same value. |
+| `replica_connections_per_peer` | Automatic | TCP links per peer. Every node must use the same effective count. |
 | `skip_shard_zero_for_clients` | `false` | When enabled, excludes shard 0 from client connection placement |
 | `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a stall of the metadata plane there cannot stop the heartbeats of partition groups. Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
+
+With `replica_connections_per_peer` omitted, Iggy divides the allocated shard count by the larger of four and the configured roster size, rounds down, and uses one to eight links per peer within the handshake limit. Three nodes with 32 shards each use eight links per peer. Five nodes with 32 shards each use six. If nodes derive different counts, configure a common value that fits the smallest node.
+
+To select one link, set `replica_connections_per_peer = 1`. The environment variable `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER` overrides the file. The count must be at least one and at most the allocated shard count. The count multiplied by the number of configured peers must be at most 256. To restore automatic sizing, comment out or remove the setting and unset the environment variable. Restart the cluster together when changing the effective count.
+
+TCP, WebSocket and their TLS variants delegate new sockets round-robin across the eligible shards. The `client_sockets_delegated` gauge counts delegated TCP and WebSocket sockets per shard, including queued handoffs and TLS handshakes. HTTP and QUIC connections stay on shard 0 and are excluded from this gauge. The `replica_links_installed` gauge counts installed replica links per shard.
 
 ## Node roster
 

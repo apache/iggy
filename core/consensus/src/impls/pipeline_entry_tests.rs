@@ -132,3 +132,31 @@ fn given_prepare_queue_depth_above_default_when_verify_should_not_panic() {
     // Would panic on the old `len() <= PIPELINE_PREPARE_QUEUE_MAX` assert.
     pipeline.verify();
 }
+
+/// The deepest pipeline the config ceiling admits still fits the suffix a
+/// `DoViewChange` addresses. One deeper is refused at boot.
+#[test]
+fn given_the_prepare_queue_ceiling_when_building_a_pipeline_should_accept_it_and_refuse_one_more() {
+    let pipeline = LocalPipeline::with_capacities(PREPARE_QUEUE_CEILING, 1);
+    assert_eq!(
+        Pipeline::prepare_queue_max(&pipeline),
+        PREPARE_QUEUE_CEILING
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            LocalPipeline::with_capacities(PREPARE_QUEUE_CEILING + 1, 1)
+        })
+        .is_err()
+    );
+}
+
+/// A replica's ack counts once however often it arrives.
+#[test]
+fn given_repeated_acks_when_counting_should_count_each_replica_once() {
+    let mut entry = PipelineEntry::new(PrepareHeader::default());
+    assert_eq!(entry.ack_count(), 0);
+    for replica in [2, 0, 2] {
+        entry.add_ack(replica);
+    }
+    assert_eq!(entry.ack_count(), 2);
+}

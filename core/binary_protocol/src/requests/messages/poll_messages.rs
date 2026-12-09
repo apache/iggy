@@ -339,8 +339,39 @@ mod tests {
         }
     }
     #[test]
-    fn deferred_preserves_legacy_prefix_and_validates_limits() {
-        let request = DeferredPollMessagesRequest {
+    fn given_requests_when_peeking_progress_should_return_strategy_and_auto_commit() {
+        // Each row's auto-commit flag differs from the partition flag and from
+        // the fifth strategy value byte, so a misplaced read cannot match.
+        for request in [
+            PollMessagesRequest {
+                consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+                stream_id: WireIdentifier::numeric(10),
+                topic_id: WireIdentifier::numeric(20),
+                partition_id: Some(5),
+                strategy: WirePollingStrategy::offset(0x0102_0304_0506_0708),
+                count: 50,
+                auto_commit: false,
+            },
+            PollMessagesRequest {
+                consumer: WireConsumer::consumer_group(WireIdentifier::named("group").unwrap()),
+                stream_id: WireIdentifier::named("stream-1").unwrap(),
+                topic_id: WireIdentifier::named("topic-1").unwrap(),
+                partition_id: None,
+                strategy: WirePollingStrategy::offset(100),
+                count: 1,
+                auto_commit: true,
+            },
+        ] {
+            assert_eq!(
+                PollMessagesRequest::peek_progress(&request.to_bytes()).unwrap(),
+                (request.strategy.clone(), request.auto_commit),
+                "{request:?}"
+            );
+        }
+    }
+
+    fn deferred_request() -> DeferredPollMessagesRequest {
+        DeferredPollMessagesRequest {
             poll: PollMessagesRequest {
                 consumer: WireConsumer::consumer_group(WireIdentifier::named("group").unwrap()),
                 stream_id: WireIdentifier::named("stream").unwrap(),
@@ -354,7 +385,12 @@ mod tests {
             min_count: 1,
             max_bytes: 1024,
             request_timeout_us: MAX_DEFERRED_POLL_TIMEOUT_US,
-        };
+        }
+    }
+
+    #[test]
+    fn deferred_preserves_legacy_prefix_and_validates_limits() {
+        let request = deferred_request();
         for wait_us in [0, 1, MAX_DEFERRED_POLL_WAIT_US] {
             let request = DeferredPollMessagesRequest {
                 wait_us,
@@ -434,6 +470,58 @@ mod tests {
                 DeferredPollMessagesRequest::decode(&valid.to_bytes()).is_ok(),
                 "rejected {valid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn given_deferred_limits_at_their_protocol_bounds_when_decoding_should_split_exactly_there() {
+        // The protocol pins a 630 s timeout ceiling and a 344-byte least limit:
+        // a 40-byte reply header, a 256-byte batch header and a 48-byte message header.
+        let request = deferred_request();
+        for (row, valid) in [
+            (
+                DeferredPollMessagesRequest {
+                    min_count: request.poll.count,
+                    ..request.clone()
+                },
+                true,
+            ),
+            (
+                DeferredPollMessagesRequest {
+                    request_timeout_us: 630_000_000,
+                    ..request.clone()
+                },
+                true,
+            ),
+            (
+                DeferredPollMessagesRequest {
+                    request_timeout_us: 630_000_001,
+                    ..request.clone()
+                },
+                false,
+            ),
+            (
+                DeferredPollMessagesRequest {
+                    max_bytes: 344,
+                    ..request.clone()
+                },
+                true,
+            ),
+            (
+                DeferredPollMessagesRequest {
+                    max_bytes: 343,
+                    ..request
+                },
+                false,
+            ),
+        ] {
+            let bytes = row.to_bytes();
+            let decoded = DeferredPollMessagesRequest::decode(&bytes);
+            if valid {
+                assert_eq!(decoded, Ok((row, bytes.len())));
+            } else {
+                assert!(decoded.is_err(), "accepted {row:?}");
+            }
         }
     }
 }

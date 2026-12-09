@@ -28,9 +28,7 @@
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorConfig {
     /// When `total_shards > 1`, exclude shard 0 from client placement.
-    /// Default false: shard 0 continues to serve client traffic because
-    /// client connections are short-lived and benefit from shard-0
-    /// parallelism more than replicas do.
+    /// By default every shard is eligible for delegated sockets.
     pub skip_shard_zero_for_clients: bool,
 }
 

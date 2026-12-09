@@ -826,11 +826,11 @@ async fn given_create_past_token_cap_when_wire_or_queue_submits_should_reply_52_
 
 /// Clients the cap tests register, above those `placement_metadata`
 /// registers as root.
-const FIRST_CLIENT: u128 = 11;
+pub(super) const FIRST_CLIENT: u128 = 11;
 
 /// A primary of three replicas, so its prepares wait in the pipeline, over
 /// `users` and `streams`, with `clients` registered as `user_id`.
-fn primary_with_clients<B: MessageBus>(
+pub(super) fn primary_with_clients<B: MessageBus>(
     bus: B,
     users: Users,
     streams: StreamsInner,
@@ -868,7 +868,7 @@ fn token_delete() -> DeletePersonalAccessTokenRequest {
 }
 
 /// `TOKEN_OWNER` holding `TOKEN_NAME`, which fills `TOKEN_CAP`.
-fn users_holding_token() -> UsersInner {
+pub(super) fn users_holding_token() -> UsersInner {
     let mut users = UsersInner::new();
     let created = StateHandler::apply(&token_create(TOKEN_NAME), &mut users, IggyTimestamp::now());
     assert_eq!(created.code, 0, "the fixture token must be created");
@@ -876,7 +876,7 @@ fn users_holding_token() -> UsersInner {
 }
 
 /// A plane over `users` that caps each user at `TOKEN_CAP` tokens.
-fn metadata_capped_over(
+pub(super) fn metadata_capped_over(
     users: UsersInner,
 ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
     let mut metadata = metadata_plane();

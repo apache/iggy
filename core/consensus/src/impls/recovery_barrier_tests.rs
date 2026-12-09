@@ -129,3 +129,39 @@ fn given_a_zero_head_when_redeciding_should_leave_the_barrier_armed() {
         "a zero head must not disarm the gate"
     );
 }
+
+/// Storage verification waits for `commit_min` to reach the head a storage
+/// recovery ended at. A view that cut the log below it lowers it while the
+/// replica has not applied it, and no view raises it.
+#[test]
+fn given_a_storage_recovery_head_when_a_view_redecides_the_log_should_lower_only_an_unapplied_one()
+{
+    const RECOVERED: u64 = 120;
+    const APPLIED: u64 = 100;
+    for (commit_min, head, expected) in [
+        (APPLIED, 105, 105),
+        (APPLIED, 125, RECOVERED),
+        (RECOVERED, 105, RECOVERED),
+    ] {
+        let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+        consensus.restore_commit_state(commit_min, commit_min);
+        consensus.begin_storage_recovery();
+        consensus.finish_storage_recovery(RECOVERED);
+
+        consensus.redecide_recovery_barrier(head);
+
+        assert_eq!(
+            consensus.storage_recovery_head(),
+            Some(expected),
+            "commit_min {commit_min}, head {head}"
+        );
+    }
+}
+
+#[test]
+fn given_a_recovery_deadline_when_set_should_read_it_back() {
+    const DEADLINE: Duration = Duration::from_secs(42);
+    let consensus = recovered_with_gated_suffix();
+    consensus.set_recovery_deadline(DEADLINE);
+    assert_eq!(consensus.recovery_deadline(), DEADLINE);
+}

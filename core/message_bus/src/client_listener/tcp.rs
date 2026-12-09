@@ -45,7 +45,7 @@ use tracing::{debug, error, info};
 /// [`IggyError::IoError`] if listener configuration fails.
 pub fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
     // `SO_REUSEPORT` intentionally not set: only shard 0 binds the client
-    // listener. The shard-0 coordinator round-robins accepts to owning
+    // listener. The shard-0 coordinator delegates accepts to owning
     // shards via `shard::LifecycleFrame::ClientConnectionSetup`.
     bind_nodelay_listener(addr)
 }

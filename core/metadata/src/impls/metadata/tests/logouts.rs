@@ -569,6 +569,48 @@ async fn given_finalization_with_debt_when_applied_should_record_it_for_the_name
     );
 }
 
+/// A replay that may not touch the client table reads the session from the
+/// group itself, so a logout ends the memberships of its own session only.
+#[compio::test]
+async fn given_a_logout_replayed_without_table_mutations_when_applied_should_end_only_its_session_memberships()
+ {
+    const CLIENT: u128 = 1;
+    let (_dir, metadata) = metadata_with_group_member(CLIENT).await;
+    let session = metadata.client_table.borrow().get_epoch(CLIENT).unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    for (logout_session, memberships) in [(session + 1, 1), (session, 0)] {
+        let logout = build_prepare_message(
+            consensus,
+            &RoutedRequestHeader {
+                client: CLIENT,
+                session: logout_session,
+                user_id: GROUP_MEMBER_USER,
+                ..RoutedRequestHeader::default()
+            },
+            Operation::Logout,
+            &[],
+        );
+
+        apply_committed_prepare(
+            metadata.mux_stm.as_ref(),
+            &metadata.client_table,
+            false,
+            |_| {},
+            logout,
+        );
+
+        assert_eq!(
+            metadata
+                .mux_stm
+                .streams()
+                .consumer_group_memberships(CLIENT)
+                .len(),
+            memberships,
+            "logout of session {logout_session}"
+        );
+    }
+}
+
 #[compio::test]
 async fn stale_logout_preserves_a_newer_session_and_its_membership() {
     const CLIENT: u128 = 1;
@@ -1185,7 +1227,7 @@ fn given_rejected_or_older_user_deletion_when_applying_should_preserve_newer_ses
 }
 
 /// The user of every session that [`join_group_member`] registers.
-const GROUP_MEMBER_USER: u32 = 7;
+pub(super) const GROUP_MEMBER_USER: u32 = 7;
 
 #[allow(clippy::future_not_send)]
 async fn metadata_with_group_member(
