@@ -201,7 +201,9 @@ impl Pulled {
         match self.phase {
             Phase::Idle => true,
             Phase::HandingOver | Phase::Waiting { room: true } => {
-                self.then == NextRead::Now && self.pipeline.resumes_at().is_some()
+                self.then == NextRead::Now
+                    && !self.follow.holds_reads()
+                    && self.pipeline.resumes_at().is_some()
             }
             Phase::Reading | Phase::Waiting { room: false } => false,
         }
@@ -212,7 +214,8 @@ impl Pulled {
     /// out only where the pipeline knows its start: behind the reads out, or
     /// at the end of the answer handed over, and only where an idle
     /// partition would read the link too. None goes out when the answer
-    /// wants a pause after its batches.
+    /// wants a pause after its batches, or once the partition denied a
+    /// batch, until the end of the handover sets the backoff.
     fn read_on(
         &mut self,
         seq: u64,
@@ -220,7 +223,7 @@ impl Pulled {
         now: Instant,
         manifest_interval: Duration,
     ) -> Option<FetchStart> {
-        if self.then != NextRead::Now {
+        if self.then != NextRead::Now || self.follow.holds_reads() {
             return None;
         }
         if let Some(next) = self.pipeline.resumes_at()
@@ -648,6 +651,12 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             if pulled.phase != Phase::Idle {
                 return;
+            }
+            if pulled.follow.holds_reads() {
+                // The partition denied a batch while it handed over or
+                // waited, so the reads out come back to a partition that
+                // denies them, and no read goes out before the backoff.
+                return self.after(partition_id, NextRead::Now);
             }
             let Some(taken) = pulled.pipeline.take() else {
                 return;

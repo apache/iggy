@@ -264,6 +264,29 @@ fn given_batches_the_partition_denies_when_the_next_read_is_due_should_back_off_
 }
 
 #[test]
+fn given_a_batch_the_partition_denies_during_a_handover_when_reads_are_planned_should_hold_them_until_the_backoff_is_set()
+ {
+    let mut follow = PartitionFollow::new();
+    assert!(!follow.holds_reads());
+
+    follow.on_not_committed();
+    follow.on_not_committed();
+
+    assert!(follow.holds_reads(), "a pipeline sends no read behind it");
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::AfterBackoff);
+    assert!(
+        !follow.holds_reads(),
+        "the backoff now keeps the reads apart"
+    );
+
+    follow.on_not_committed();
+    follow.on_committed();
+
+    assert!(!follow.holds_reads());
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
+}
+
+#[test]
 fn given_an_empty_shadow_when_the_origin_starts_above_zero_should_start_there_without_a_skip() {
     let mut follow = PartitionFollow::new();
 

@@ -254,6 +254,14 @@ impl PartitionFollow {
         }
     }
 
+    /// Whether the partition denied a batch since its next read was last
+    /// decided, so that no read goes out before [`Self::next_read`] sets
+    /// the backoff, however many reads its pipeline allows.
+    #[must_use]
+    pub const fn holds_reads(&self) -> bool {
+        self.deferred
+    }
+
     /// The partition committed a handed over batch, so it takes them again.
     pub const fn on_committed(&mut self) {
         self.denials = 0;
