@@ -95,14 +95,17 @@ pub enum ReserveError {
 
 impl ReserveError {
     /// Whether a later attempt can pass. Other processes can free space in
-    /// `/dev/shm` before it.
+    /// `/dev/shm` or memory before it.
     #[must_use]
     pub const fn is_transient(&self) -> bool {
         match self {
             Self::NoSpace { .. } => true,
-            // Only a full file system or a signal passes with time. Any other
-            // error, for example a file system without `fallocate`, stays.
-            Self::Reserve { source, .. } => matches!(source, Errno::ENOSPC | Errno::EINTR),
+            // Only a full file system, a lack of memory or a signal passes
+            // with time. Any other error, for example a file system without
+            // `fallocate`, stays.
+            Self::Reserve { source, .. } => {
+                matches!(source, Errno::ENOSPC | Errno::ENOMEM | Errno::EINTR)
+            }
             // The shared memory directory or the name of the data segment is
             // not what this build expects, or another process put a file with
             // a matching name there. A later attempt can find the same.
@@ -260,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_lack_of_space_or_a_signal_is_transient() {
+    fn only_a_lack_of_space_or_memory_or_a_signal_is_transient() {
         let path = PathBuf::from(SHM_DIR).join("segment");
         let reserve = |source| ReserveError::Reserve {
             path: path.clone(),
@@ -270,6 +273,7 @@ mod tests {
         let transient = [
             ReserveError::NoSpace { free: 0, needed: 1 },
             reserve(Errno::ENOSPC),
+            reserve(Errno::ENOMEM),
             reserve(Errno::EINTR),
         ];
         let lasting = [
