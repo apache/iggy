@@ -82,16 +82,19 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
+import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probed;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
 import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
+import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
 import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
+import static org.apache.iggy.client.async.reader.ReaderSupport.unsettled;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
@@ -169,8 +172,8 @@ public final class PartitionReader implements AutoCloseable {
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
-    // The partitions that left the assignment under Manual or Auto, until they come back or the membership is lost. The
-    // server takes the stores of the old owner until the handoff, so a message delivered before the leave still counts.
+    // The partitions that left the assignment under Manual or Auto with a delivery that no store covers yet. The server
+    // takes the stores of the old owner until the handoff, so a message delivered before the leave still counts.
     private final Map<Long, Partition> left = new HashMap<>();
     private final Map<Long, Long> seekGenerations = new HashMap<>();
     private volatile List<Long> partitionIds = List.of();
@@ -187,7 +190,6 @@ public final class PartitionReader implements AutoCloseable {
     private final Set<CompletableFuture<List<FetchedMessages>>> sends = new HashSet<>();
     // The committing reads of each partition, of any generation, until the client released them. A seek waits for them.
     private final Map<Long, Integer> unreleased = new HashMap<>();
-    private final List<Retired> retiring = new ArrayList<>();
     private List<List<Long>> groups = List.of();
     private boolean regroup = true;
     private boolean grouping;
@@ -1628,10 +1630,10 @@ public final class PartitionReader implements AutoCloseable {
      */
     private void loseMembership() {
         joinedSinceSync = true;
-        retiring.clear();
         left.clear();
         partitions.values().forEach(partition -> {
             loseOwner(partition);
+            partition.deliveredAtLoss = partition.delivered == null ? null : partition.delivered.offset();
             partition.lastingRefusals = 0;
             partition.retryAt = 0;
         });
@@ -1653,17 +1655,14 @@ public final class PartitionReader implements AutoCloseable {
                 Partition revoked = partitions.remove(id);
                 failSeeks(revoked, invalid("Partition " + id + " left the assignment of this reader"));
                 if (!onRead) {
-                    left.put(id, revoked);
                     queue.removeIf(entry -> entry.partition == id);
+                    if (unsettled(revoked)) {
+                        left.put(id, revoked);
+                    }
                 } else if (revoked.gapFrom != null) {
                     // Another member owns the partition now, so what the lost read stored is gone for this one.
                     loseGapBefore(revoked, revoked.gapEnd);
                     closeGap(revoked);
-                }
-                boolean counted = revoked.counted != null && revoked.counted != revoked.stored;
-                if (counted && !revoked.owners.lost(revoked.context)) {
-                    // The partition goes to another member, so its owner stores its counted position first.
-                    retiring.add(new Retired(revoked, revoked.counted));
                 }
                 changed = true;
             }
@@ -1677,7 +1676,7 @@ public final class PartitionReader implements AutoCloseable {
         if (changed) {
             regroup = true;
             publishPartitions();
-            if (!retiring.isEmpty()) {
+            if (left.values().stream().anyMatch(ReaderSupport::storable)) {
                 flush();
             }
         }
@@ -1771,9 +1770,9 @@ public final class PartitionReader implements AutoCloseable {
             partition.counted = checkpoint;
         }
         if (left.get(partition.id) == partition) {
-            // The handoff waits for this store, so it does not wait for the interval or the event of the policy.
+            // The handoff waits for this store, so it does not wait for the interval or the event of the policy. A
+            // flush in flight stores only the latest counted position after it.
             if (advances) {
-                retiring.add(new Retired(partition, checkpoint));
                 flush();
             }
             return;
@@ -1802,15 +1801,20 @@ public final class PartitionReader implements AutoCloseable {
                     if (flushAgain && closed == null) {
                         flushAgain = false;
                         flush();
+                    } else if (error != null && left.values().stream().anyMatch(ReaderSupport::storable)) {
+                        // The handoff waits for these stores, so they go again without waiting for the policy.
+                        loop.schedule(() -> run(this::flush), retryIntervalNanos, TimeUnit.NANOSECONDS);
                     }
                 },
                 loop);
     }
 
-    /** Stores the retired positions, then each counted position ahead of its last store, one at a time. */
+    /** Stores the counted positions of the partitions that left, then of the assigned ones, one at a time. */
     private CompletableFuture<Void> storeCounted(BooleanSupplier retries) {
-        List<Retired> stores = new ArrayList<>(retiring);
-        retiring.clear();
+        List<Retired> stores = new ArrayList<>();
+        left.values().stream()
+                .filter(ReaderSupport::storable)
+                .forEach(partition -> stores.add(new Retired(partition, partition.counted)));
         for (Partition partition : partitions.values()) {
             if (partition.counted != null && partition.counted != partition.stored) {
                 stores.add(new Retired(partition, partition.counted));
@@ -1830,13 +1834,18 @@ public final class PartitionReader implements AutoCloseable {
                     .handleAsync(
                             (stored, error) -> {
                                 if (error != null) {
+                                    if (notOwned(error)) {
+                                        // The server handed the partition over, so no later store of it can succeed.
+                                        left.remove(store.partition.id, store.partition);
+                                    }
                                     failures.add(unwrap(error));
                                     return null;
                                 }
-                                Partition partition = partitions.get(store.partition.id);
-                                if (partition != null && partition.delivered(checkpoint)) {
+                                Partition partition = store.partition;
+                                if (assignedOrLeft(partition.id) == partition && partition.delivered(checkpoint)) {
                                     partition.stored = checkpoint;
                                     partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
+                                    settle(left, partition);
                                 }
                                 return null;
                             },
@@ -1907,6 +1916,7 @@ public final class PartitionReader implements AutoCloseable {
                 && partition.generation == generation
                 && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
             partition.committed = checkpoint.offset();
+            settle(left, partition);
         }
     }
 

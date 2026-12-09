@@ -37,15 +37,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.refused;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
+import static org.apache.iggy.client.async.reader.PartitionReaderCancelTest.loop;
 import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTest.await;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
@@ -55,6 +59,7 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.assignment
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.closeGroupReader;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.member;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.offsets;
+import static org.apache.iggy.client.async.reader.PartitionReaderTest.serverError;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -171,6 +176,115 @@ class PartitionReaderLeaveTest {
                     .hasCauseInstanceOf(IggyServerException.class);
 
             assertThat(transport.stores).isEmpty();
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /**
+     * A refused read loses the owner of the partition, but not the membership. So a mark that the policy deferred
+     * before the leave is stored with the owner that read its message.
+     */
+    @Test
+    void shouldStoreADeferredMarkAfterARefusedReadAndTheLeave() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED));
+        try {
+            Checkpoint delivered = deliver(transport, reader);
+            refuseNextRead(transport);
+            reader.mark(delivered).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).isEmpty();
+
+            leave(transport, reader);
+
+            await(() -> !transport.stores.isEmpty());
+            assertThat(transport.stores).containsExactly(new Store(1, 1));
+            assertThat(transport.written).containsExactly(FakeTransport.CONTEXT);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    @Test
+    void shouldStoreAgainAfterATransientRefusalOfAPartitionThatLeft() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED));
+        try {
+            Checkpoint delivered = deliver(transport, reader);
+            leave(transport, reader);
+            transport.storeFailures.add(serverError(IggyErrorCode.TRANSIENT_NOT_ACCEPTED));
+
+            reader.mark(delivered).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            await(() -> !transport.stores.isEmpty());
+            assertThat(transport.sent).containsExactly(new Store(1, 1), new Store(1, 1));
+            assertThat(transport.stores).containsExactly(new Store(1, 1));
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    @Test
+    void shouldFailTheCloseWhileTheStoreOfAPartitionThatLeftFails() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED));
+        Checkpoint delivered = deliver(transport, reader);
+        leave(transport, reader);
+        for (int refusal = 0; refusal < 1000; refusal++) {
+            transport.storeFailures.add(serverError(IggyErrorCode.TRANSIENT_NOT_ACCEPTED));
+        }
+        reader.mark(delivered).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        await(() -> !transport.sent.isEmpty());
+
+        assertThatThrownBy(() -> closeGroupReader(reader, transport)).hasCauseInstanceOf(IggyServerException.class);
+        assertThat(transport.stores).isEmpty();
+    }
+
+    /** The handoff can end at any time, so the marks during a store in flight store only the last one after it. */
+    @Test
+    void shouldStoreOnlyTheLastMarkThatCameDuringAStoreOfAPartitionThatLeft() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED));
+        try {
+            assignment(transport, 1L);
+            CompletableFuture<PolledMessages> next = reader.next();
+            transport.nextRead().answer(section(1, 0, 1, 2, 3, 4));
+            PolledMessages batch = next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            leave(transport, reader);
+            CompletableFuture<Void> reply = new CompletableFuture<>();
+            transport.storeReply = reply;
+
+            for (int index = 0; index < 5; index++) {
+                reader.mark(batch.checkpointAt(index).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            reply.complete(null);
+
+            await(() -> transport.stores.contains(new Store(1, 4)));
+            assertThat(transport.sent).containsExactly(new Store(1, 0), new Store(1, 4));
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /** Only a partition with a delivery that no store covers keeps its state after it left, and only until stored. */
+    @Test
+    void shouldKeepTheStateOfAPartitionThatLeftOnlyWhileItCanStore() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        try {
+            assignment(transport, 1L, 2L);
+            CompletableFuture<PolledMessages> next = reader.next();
+            transport.nextRead().answer(section(1, 0, 1));
+            Checkpoint delivered = next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                    .checkpoint()
+                    .orElseThrow();
+            assignment(transport, 3L);
+            await(() -> reader.partitions().equals(List.of(3L)));
+            assertThat(leftPartitions(reader)).containsExactly(1L);
+
+            reader.commit(delivered).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(leftPartitions(reader)).isEmpty();
         } finally {
             closeGroupReader(reader, transport);
         }
@@ -339,6 +453,16 @@ class PartitionReaderLeaveTest {
     private static void leave(FakeTransport transport, PartitionReader reader) throws Exception {
         assignment(transport, 2L);
         await(() -> reader.partitions().equals(List.of(2L)));
+    }
+
+    /** The partitions that the reader keeps after they left, read on its loop, which owns them. */
+    @SuppressWarnings("unchecked")
+    private static Set<Long> leftPartitions(PartitionReader reader) throws Exception {
+        Field left = PartitionReader.class.getDeclaredField("left");
+        left.setAccessible(true);
+        return loop(reader)
+                .submit(() -> Set.copyOf(((Map<Long, ?>) left.get(reader)).keySet()))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     /** Refuses the next read as the server does during a handoff, and waits until the reader took the refusal. */

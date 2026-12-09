@@ -27,6 +27,7 @@ import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.AutoCommit;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
@@ -388,6 +389,34 @@ final class ReaderSupport {
             seek.sought().completeExceptionally(error);
         }
         partition.seeks.clear();
+    }
+
+    /** Whether {@code partition} delivered a message that no store or commit covers yet, and that its owner can store. */
+    static boolean unsettled(Partition partition) {
+        Checkpoint delivered = partition.delivered;
+        if (delivered == null || beforeLoss(partition, delivered)) {
+            return false;
+        }
+        return (partition.committed == null || partition.committed.compareTo(delivered.offset()) < 0)
+                && (partition.stored == null || partition.stored.offset().compareTo(delivered.offset()) < 0);
+    }
+
+    /** Whether the counted position of {@code partition} is ahead of its last store, and its owner can store it. */
+    static boolean storable(Partition partition) {
+        return partition.counted != null
+                && partition.counted != partition.stored
+                && !beforeLoss(partition, partition.counted);
+    }
+
+    /** Drops {@code partition} from {@code left} once nothing of it waits for a store. */
+    static void settle(Map<Long, Partition> left, Partition partition) {
+        if (left.get(partition.id) == partition && !unsettled(partition)) {
+            left.remove(partition.id);
+        }
+    }
+
+    private static boolean beforeLoss(Partition partition, Checkpoint checkpoint) {
+        return partition.deliveredAtLoss != null && checkpoint.offset().compareTo(partition.deliveredAtLoss) <= 0;
     }
 
     /** Whether the event of {@code auto} makes a store due after {@code sinceStore} counted messages. */
