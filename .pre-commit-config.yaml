@@ -311,7 +311,7 @@ repos:
     hooks:
       - id: csharp-dotnet-format
         name: csharp dotnet format
-        entry: bash -c 'dotnet format foreign/csharp/Iggy_SDK.sln --verify-no-changes && dotnet format examples/csharp/Iggy_SDK.Examples.sln --verify-no-changes && dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes'
+        entry: bash -c 'dotnet format foreign/csharp/Iggy_SDK.slnx --verify-no-changes && dotnet format examples/csharp/Iggy_SDK.Examples.slnx --verify-no-changes && dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes'
         language: system
         files: ^(foreign|examples|conformance/agents)/csharp/.*\.cs$
         pass_filenames: false
