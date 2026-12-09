@@ -19,7 +19,7 @@
 //! boots again, while the client signs in as another user, with a server
 //! that names its link, and with another server that has the same key.
 //! Also the files of the link that a stopped or killed server leaves on
-//! the host.
+//! the host, and what the server does for a killed client process.
 
 use super::ipc_link::{
     MOVE_TIMEOUT, PARTITION_ID, connected_client, holds_within, link_client, moves_to_the_link,
@@ -28,17 +28,20 @@ use super::ipc_link::{
 use iggy::prelude::*;
 use integration::harness::handle::common::SIGTERM_TIMEOUT;
 use integration::harness::{
-    ClientConfig, ServerHandle, TestBinary, TestHarness, TestServerConfig, create_user, login_user,
-    resolve_config_paths,
+    ClientConfig, ClientHandle, ServerHandle, TestBinary, TestHarness, TestServerConfig,
+    create_user, login_user, resolve_config_paths,
 };
 use integration::iggy_harness;
 use serial_test::serial;
 use std::collections::{BTreeSet, HashMap};
+use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Child, Command, Stdio};
 use std::time::Duration;
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout, timeout_at};
 
 /// The client reads the state of the server node of each link every
@@ -72,6 +75,19 @@ const DEAD_PROCESSES_CLEANED: &str = "removed the shared memory objects of dead 
 /// The server writes its log on another thread, so a line can reach the
 /// file a moment after the boot.
 const SERVER_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// The server looks for dead client processes once a second.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// One pass removes the files of a dead process and tells its shard, which
+/// then closes the connection. The other passes are the margin for a busy
+/// host.
+const SWEEP_PASSES: u32 = 10;
+const CLEANUP_TIMEOUT: Duration = SWEEP_INTERVAL.saturating_mul(SWEEP_PASSES);
+const CLIENT_PROCESS_TEST: &str = "sdk::ipc_lifecycle::killed_client_process";
+const SERVER_ADDRESS_ENV: &str = "IGGY_TEST_LINK_SERVER_ADDRESS";
+const CLIENT_PROCESS_READY: &str = "the client uses the link";
+const CLIENT_ACCEPTED: &str = "shared memory client accepted";
+const SHARD_FIELD: &str = "target=";
+const SLOT_FIELD: &str = "slot=";
 /// Where iceoryx2 keeps its files, as the Iggy configuration leaves it.
 const ICEORYX2_ROOT: &str = "/tmp/iceoryx2";
 const SHM_DIR: &str = "/dev/shm";
@@ -401,6 +417,82 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
     );
 }
 
+/// Each process with the link removes the files of dead processes too.
+/// So the clients live in other processes, this test has none, and nextest
+/// runs it alone. A slot belongs to one shard, so every client goes to
+/// shard 1. The pass over the dead processes runs on shard 0, so its
+/// message must also reach another shard.
+#[iggy_harness(
+    serial,
+    cluster_nodes = 1,
+    server(
+        ipc.enabled = true,
+        sharding.cpu_allocation = "0..2",
+        cluster.coordinator.skip_shard_zero_for_clients = true
+    )
+)]
+async fn given_a_killed_client_when_the_server_sweeps_should_remove_its_files_and_free_its_slot(
+    harness: &TestHarness,
+) {
+    let server = harness.server();
+    let server_pid = server.pid().expect("the server runs");
+    let address = server.tcp_addr().expect("the server listens on TCP");
+    // The server has no connection yet, so it keeps what these ids name.
+    let kept = ipc_ids_of(server_pid);
+
+    let killed = ClientProcess::start(address);
+    kill_and_await_cleanup(killed, server_pid, &kept).await;
+
+    let next = ClientProcess::start(address);
+    let logged_both = || matches!(accepted_clients(server).as_slice(), [_, _]);
+    assert!(
+        holds_within(SERVER_LOG_TIMEOUT, logged_both).await,
+        "the server did not log one accepted client for each process: {:?}",
+        accepted_clients(server)
+    );
+    let accepted = accepted_clients(server);
+    let ((killed_shard, killed_slot), (next_shard, next_slot)) = (&accepted[0], &accepted[1]);
+    assert_eq!(
+        next_shard, killed_shard,
+        "the two clients are on different shards, so their slots cannot be compared"
+    );
+    assert_eq!(
+        next_slot, killed_slot,
+        "the server did not give the slot of the killed client to the next client"
+    );
+
+    // The server stops with the test, so it removes the files of this
+    // client before that.
+    kill_and_await_cleanup(next, server_pid, &kept).await;
+}
+
+/// The body of the client processes of the test above. That test runs it
+/// with `--ignored`. Without the address variable, it returns at once.
+#[tokio::test]
+#[ignore = "a client process of given_a_killed_client_when_the_server_sweeps"]
+async fn killed_client_process() {
+    let Ok(address) = env::var(SERVER_ADDRESS_ENV) else {
+        return;
+    };
+    let address = address
+        .parse()
+        .expect("the variable holds a socket address");
+    let mut client = ClientHandle::new(ClientConfig::root_tcp().with_ipc(), address);
+    client.connect().await.unwrap();
+    assert!(
+        moves_to_the_link(tcp_client(&client)).await,
+        "the client did not move to the link within {MOVE_TIMEOUT:?}"
+    );
+    println!("{CLIENT_PROCESS_READY}");
+
+    // The test holds the other end of the pipe until it kills this process.
+    // If the test dies first, the read ends and this process stops. A
+    // process that stayed would remove files of dead processes on the host
+    // forever. The read is on another thread, because the tasks of the
+    // link need this one.
+    let _ = spawn_blocking(|| io::stdin().read_line(&mut String::new())).await;
+}
+
 /// A single node with the link on, under `name`.
 fn named_link_harness(name: &str) -> TestHarness {
     let overrides = HashMap::from([
@@ -457,6 +549,91 @@ fn client_log_count(harness: &TestHarness, line: &str) -> usize {
         .unwrap_or_default()
         .matches(line)
         .count()
+}
+
+/// A process with one client on the link. The drop kills it with SIGKILL
+/// and reaps it, so a failed assertion leaves no process.
+struct ClientProcess(Child);
+
+impl ClientProcess {
+    /// Starts the process and waits until its client uses the link of the
+    /// server at `server`.
+    fn start(server: SocketAddr) -> Self {
+        let child = Command::new(env::current_exe().expect("the test binary has a path"))
+            .args([CLIENT_PROCESS_TEST, "--exact", "--nocapture", "--ignored"])
+            .env(SERVER_ADDRESS_ENV, server.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the client process starts");
+        let mut process = Self(child);
+        let output = BufReader::new(process.0.stdout.as_mut().expect("stdout is a pipe"));
+        // A client that cannot move to the link ends its process, so this
+        // read ends too. The test harness writes its own text before the
+        // line on the same row.
+        let ready = output
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.trim_end().ends_with(CLIENT_PROCESS_READY));
+        assert!(
+            ready,
+            "the client process ended before its client used the link"
+        );
+        process
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        // Both calls fail only for a process that is reaped already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Kills `client`, then waits until the server removed the files of that
+/// process and of its connection. `kept` holds the ids of the server with
+/// no connection.
+async fn kill_and_await_cleanup(client: ClientProcess, server_pid: u32, kept: &BTreeSet<String>) {
+    // The connection has ids in the server too. No process but the server
+    // can remove the files that those name.
+    let ids: BTreeSet<String> = ipc_ids_of(client.pid())
+        .union(&ipc_ids_of(server_pid))
+        .filter(|id| !kept.contains(*id))
+        .cloned()
+        .collect();
+    assert_in_both_places(&files_named_by(&ids));
+
+    // The drop sends SIGKILL.
+    drop(client);
+
+    assert!(
+        holds_within(CLEANUP_TIMEOUT, || files_named_by(&ids).is_empty()).await,
+        "{CLEANUP_TIMEOUT:?} after the kill the server still has files of the client: {:#?}",
+        files_named_by(&ids)
+    );
+}
+
+/// The shard and the slot of each client that the server accepted on the
+/// link, in the order of its log.
+fn accepted_clients(server: &ServerHandle) -> Vec<(String, String)> {
+    server
+        .stdout_plain()
+        .lines()
+        .filter(|line| line.contains(CLIENT_ACCEPTED))
+        .map(|line| (log_field(line, SHARD_FIELD), log_field(line, SLOT_FIELD)))
+        .collect()
+}
+
+fn log_field(line: &str, key: &str) -> String {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .unwrap_or_else(|| panic!("the log line has no {key} field: {line}"))
+        .to_owned()
 }
 
 /// The ids in the names of the iceoryx2 files of process `pid`: of its
@@ -541,7 +718,7 @@ fn assert_in_both_places(files: &BTreeSet<PathBuf>) {
     assert!(
         files.iter().any(|file| file.starts_with(SHM_DIR))
             && files.iter().any(|file| file.starts_with(ICEORYX2_ROOT)),
-        "found no files of the server in both {SHM_DIR} and {ICEORYX2_ROOT}: {files:#?}"
+        "found no files in both {SHM_DIR} and {ICEORYX2_ROOT}: {files:#?}"
     );
 }
 
