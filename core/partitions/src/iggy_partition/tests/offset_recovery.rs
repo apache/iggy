@@ -1383,3 +1383,18 @@ async fn shutdown_fences_a_failed_flush_already_requested_by_transfer() {
     settle_partition_io(&mut partition, &config).await;
     assert!(partition.shutdown_io_complete());
 }
+
+#[test]
+fn given_a_draining_partition_when_auto_commit_completes_should_leave_the_offset_and_log_unchanged()
+{
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.begin_handover_drain(std::time::Instant::now() + std::time::Duration::from_secs(10));
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let read = poll_read_result(&partition, consumer, true, Some(9));
+    assert_eq!(
+        partition.complete_poll(read).unwrap_err(),
+        IggyError::TransientNotAccepted
+    );
+    assert_eq!(partition.get_consumer_offset(consumer), None);
+    assert_eq!(partition.consensus.pipeline_len(), 0);
+}

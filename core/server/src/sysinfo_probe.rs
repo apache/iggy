@@ -107,15 +107,21 @@ pub fn init_stats_data_path(path: PathBuf) {
 /// ten seconds or printer interval.
 /// Sampling time extends these intervals; readers always get the last completed sample.
 /// Call before [`start_system_stats_sampler`], whose first sample decides
-/// whether the node boots short. A reserve of 0 installs nothing.
+/// whether the node boots short. Transfers share the sample even with a zero reserve.
 pub fn init_free_space_reserve(reserve_bytes: u64) {
-    if reserve_bytes > 0 {
-        let _ = FREE_SPACE_RESERVE.set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)));
-    }
+    let _ = FREE_SPACE_RESERVE.set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)));
 }
 
 /// The reserve every partition of this node checks, or `None` when disabled.
 pub fn free_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
+    FREE_SPACE_RESERVE
+        .get()
+        .filter(|reserve| reserve.reserve_bytes() != 0)
+        .cloned()
+}
+
+#[must_use]
+pub fn transfer_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
     FREE_SPACE_RESERVE.get().cloned()
 }
 

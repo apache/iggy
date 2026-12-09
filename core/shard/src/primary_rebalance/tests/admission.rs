@@ -79,7 +79,7 @@ async fn given_three_or_five_replicas_when_a_quorum_answers_not_ready_should_cre
         assert!(!frontier.partition_requests_allowed(deadline));
         assert_eq!(
             shard.primary_rebalance.borrow().quorum_evidence(
-                consensus.members(),
+                &consensus.members(),
                 consensus.replica(),
                 consensus.quorum_replication(),
                 shard.bus.monotonic_now()
@@ -396,6 +396,29 @@ async fn given_a_held_probe_when_the_view_changes_before_its_commit_is_applied_s
     shard.tick_primary_rebalance().await;
 
     assert!(!frontier.partition_requests_allowed(epoch));
+}
+
+#[compio::test]
+async fn given_a_backup_entering_a_configuration_when_probed_should_require_its_cut_in_the_entry_view()
+ {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::all(3),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    consensus.enter_configuration_in_place(target, 3).unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 0), None);
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 1), Some(false));
+    frontier.advance(1);
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 1), Some(true));
+    assert_eq!(shard.applied_probe_commit(consensus, 4, 1), None);
 }
 
 #[compio::test]

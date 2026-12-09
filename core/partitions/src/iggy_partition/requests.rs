@@ -336,6 +336,17 @@ where
                 .await;
                 return;
             }
+            if let Some(refusal) = self.handover_refusal(&message) {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
+                    refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
             if self.refuses_requests() || committed_history_pending {
                 emit_partition_diag(
                     tracing::Level::WARN,
@@ -1145,6 +1156,10 @@ where
             return;
         }
 
+        if self.handover_drain.is_some() || self.open_cut().is_some() {
+            self.deny_queued_requests("partition handover").await;
+            return;
+        }
         self.resynchronize_consumer_offset_reservations();
         let mut promoted = 0;
         let mut consecutive_denials = 0usize;

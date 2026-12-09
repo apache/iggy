@@ -22,6 +22,7 @@ pub mod change_log;
 pub mod cluster_evidence;
 pub mod impls;
 pub mod permissioner;
+pub mod placement_plan;
 pub mod stm;
 
 // The node-wide read frontier the read gates park on; minted by the bootstrap

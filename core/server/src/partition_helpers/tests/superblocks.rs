@@ -117,11 +117,12 @@ async fn given_a_configured_record_when_a_crash_hits_each_publish_boundary_shoul
     assert!(matches!(
         validate_recorded_group(
             &dir,
-            recovered.as_ref().expect("recovered"),
+            recovered.as_ref(),
             namespace,
             0,
             REPLICA,
-            ReplicaSet::all(REPLICAS),
+            None,
+            &GroupPlacement::from(ReplicaSet::all(REPLICAS)),
         ),
         Err(ServerError::PartitionSuperblockIdentityMismatch {
             field: IdentityField::ConfigurationEpoch,

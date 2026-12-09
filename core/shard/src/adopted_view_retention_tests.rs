@@ -530,6 +530,7 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
                 0,
                 iggy_binary_protocol::HeartbeatState::Busy,
                 old_primary.replica(),
+                0,
             ));
             next_primary.advance_commit_min(COMMITTED);
             let replacement = original.clone();

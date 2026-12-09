@@ -59,6 +59,20 @@ impl ObjectStore for Backend {
         }
     }
 
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
+        match self {
+            Self::Fs(store) => store.put_with_etag(key, body, options).await,
+            Self::S3(store) => store.put_with_etag(key, body, options).await,
+            Self::Gcs(store) => store.put_with_etag(key, body, options).await,
+            Self::MockS3(store) => store.put_with_etag(key, body, options).await,
+        }
+    }
+
     async fn get_range(
         &self,
         key: &str,

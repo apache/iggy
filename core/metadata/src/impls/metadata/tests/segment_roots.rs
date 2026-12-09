@@ -101,7 +101,7 @@ async fn given_a_loaded_root_when_encoding_it_should_write_a_self_contained_snap
 #[compio::test]
 async fn given_a_stream_that_breaks_a_rule_when_loading_should_refuse_it_inline_or_in_a_segment_file()
  {
-    const REPEATED_MEMBER: &str = "partition member list is empty, oversized or repeats a node";
+    const REPEATED_MEMBER: &str = "partition member list or configuration is one no group can run";
     let mut checkpoint = SegmentedCheckpoint::write().await;
     let root = checkpoint.root_path();
     let streams = checkpoint.inline.snapshot.streams.as_mut().unwrap();

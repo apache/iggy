@@ -91,8 +91,19 @@ async fn connect_all(
     connect_timeout: Duration,
 ) {
     let directory = bus.peer_directory().peers();
-    let directory = directory.iter().map(|peer| (peer.slot, peer.endpoint));
-    let peers: Vec<(u8, SocketAddr)> = peers.iter().copied().chain(directory).collect();
+    let released = bus.peer_directory().released_slots();
+    let mut peers: Vec<_> = peers
+        .iter()
+        .copied()
+        .filter(|(slot, _)| released & (1 << slot) == 0)
+        .collect();
+    for peer in directory {
+        if let Some((_, address)) = peers.iter_mut().find(|(slot, _)| *slot == peer.slot) {
+            *address = peer.endpoint;
+        } else {
+            peers.push((peer.slot, peer.endpoint));
+        }
+    }
     for &(peer_id, _) in &peers {
         bus.refresh_replica_bundle(peer_id);
     }

@@ -41,6 +41,7 @@ use consensus::{
 use iggy_binary_protocol::primitives::partition_status::{
     PartitionStatusEntry, encode_status_entries,
 };
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrimaryRebalanceHeader,
     PrimaryRebalanceKind, StartViewChangeHeader,
@@ -105,8 +106,8 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 #[derive(Debug, Default)]
 pub struct PartitionStatusOutbox {
     entries: RefCell<BTreeMap<u64, OutboxEntry>>,
-    /// Namespaces whose incarnation, view or in-sync nodes changed since a
-    /// reply last carried them, oldest first, each once.
+    /// Namespaces whose incarnation, epoch, view or in-sync nodes changed
+    /// since a reply last carried them, oldest first, each once.
     changes: RefCell<VecDeque<u64>>,
     cursor: Cell<Option<u64>>,
 }
@@ -137,9 +138,15 @@ impl PartitionStatusOutbox {
                 .and_modify(|held| {
                     moved = (
                         held.status.created_revision,
+                        held.status.configuration_epoch,
                         held.status.view,
                         held.status.in_sync_nodes,
-                    ) != (status.created_revision, status.view, status.in_sync_nodes);
+                    ) != (
+                        status.created_revision,
+                        status.configuration_epoch,
+                        status.view,
+                        status.in_sync_nodes,
+                    );
                 })
                 .or_insert(OutboxEntry {
                     status: *status,
@@ -466,8 +473,7 @@ impl PrimaryRebalance {
         self.replication
     }
 
-    /// Whether `header` answers the outstanding probe of a voter. A learner's
-    /// answer is recorded for health and answers no voter probe.
+    /// Whether this reply answers the outstanding probe for its disk.
     fn observe_peer(
         &mut self,
         members: &ReplicaSet,
@@ -503,7 +509,7 @@ impl PrimaryRebalance {
         peer.live_at = Some(now);
         peer.heard = true;
         peer.replied = true;
-        member.is_some()
+        true
     }
 
     /// Voters in member order, then learners.
@@ -894,7 +900,7 @@ where
         let now = self.bus.monotonic_now();
         {
             let mut state = self.primary_rebalance.borrow_mut();
-            let members = *consensus.members();
+            let members = consensus.members();
             let replicas = usize::from(consensus.replica_count());
             // Placement, liveness and backoffs are read by node id.
             let node_slots = members
@@ -1064,13 +1070,28 @@ where
             // is unheard in this view or whose report aged out counts against
             // the whole cluster. Published every tick because this node's own
             // flag can change without any peer's report changing.
+            let stores_data = |peer: &Peer| {
+                peer.tiered_storage_ready_at
+                    .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
+            };
             let tiered_storage_ready = readiness_known
                 && metadata.applied_frontier().tiered_storage_ready()
                 && state.peers.iter().enumerate().all(|(index, peer)| {
-                    index == usize::from(consensus.replica())
-                        || peer
-                            .tiered_storage_ready_at
-                            .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
+                    index == usize::from(consensus.replica()) || stores_data(peer)
+                })
+                && state
+                    .learners
+                    .iter()
+                    .all(|learner| stores_data(&learner.peer))
+                && metadata.mux_stm.streams().read(|inner| {
+                    inner.cluster.bound_nodes().all(|bound| {
+                        let node = bound.slot.get();
+                        members.member(node).is_some()
+                            || inner.cluster.removed_metadata_voter(node).is_some()
+                            || registered.iter().any(|entry| {
+                                entry.node == node && entry.incarnation == bound.bound_incarnation
+                            })
+                    })
                 });
             metadata.observe_tiered_storage_readiness(tiered_storage_ready);
             if live_nodes != state.live_nodes {
@@ -1211,6 +1232,8 @@ where
                     probe.kind = PrimaryRebalanceKind::SourceProbe;
                     probe.namespace = plan.namespace.inner();
                     probe.created_revision = plan.created_revision;
+                    // The partition kinds name the probed group's epoch.
+                    probe.configuration_epoch = plan.configuration_epoch;
                     probe.partition_view = plan.view;
                     state.cursor = Some(plan.namespace);
                     inflight.insert(plan.namespace, plan);
@@ -1258,6 +1281,43 @@ where
         }
     }
 
+    #[must_use]
+    pub fn store_heir_ready(&self, report: &ReportClusterTransitionRequest) -> bool {
+        let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty: WireStoreDuty::ObjectsSettled { successor },
+        } = report
+        else {
+            return true;
+        };
+        let metadata = self.plane.metadata();
+        let Some(group) = metadata.consensus.as_ref() else {
+            return false;
+        };
+        let Some(heir) = successor.filter(|heir| heir != node) else {
+            return false;
+        };
+        let Some(member) = group.members().member(heir) else {
+            return false;
+        };
+        if !group.is_primary() || !metadata.applied_frontier().storage_verified() {
+            return false;
+        }
+        if member == group.replica() {
+            return metadata.applied_frontier().tiered_storage_ready();
+        }
+        let state = self.primary_rebalance.borrow();
+        state.view == Some(group.view())
+            && state.installed_at == group.installed_at()
+            && state
+                .peers
+                .get(usize::from(member))
+                .and_then(|peer| peer.tiered_storage_ready_at)
+                .is_some_and(|verified| {
+                    self.bus.monotonic_now().saturating_duration_since(verified) <= PROBE_TIMEOUT
+                })
+    }
+
     /// What shard 0 of the metadata primary observes of every node of the
     /// group in its current view, voters in member order and then learners.
     #[must_use]
@@ -1274,7 +1334,7 @@ where
         }
         state
             .observations(
-                consensus.members(),
+                &consensus.members(),
                 consensus.replica(),
                 self.bus.monotonic_now(),
             )
@@ -1480,11 +1540,11 @@ where
                 if consensus.is_primary() && consensus_ready(consensus) {
                     let (answered, evidence) = {
                         let mut state = self.primary_rebalance.borrow_mut();
-                        let answered = state.observe_peer(consensus.members(), &header, now);
+                        let answered = state.observe_peer(&consensus.members(), &header, now);
                         (
                             answered,
                             state.quorum_evidence(
-                                consensus.members(),
+                                &consensus.members(),
                                 consensus.replica(),
                                 consensus.quorum_replication(),
                                 now,
@@ -1500,13 +1560,14 @@ where
                     }
                     // Only a reply to the outstanding probe carries reports
                     // newer than what the directory already holds.
-                    if answered {
+                    if answered && consensus.members().member(header.replica).is_some() {
                         self.record_partition_statuses(&statuses);
                         let views: Vec<_> = statuses
                             .iter()
                             .map(|status| metadata::impls::metadata::PartitionPlacementView {
                                 namespace: IggyNamespace::from_raw(status.namespace),
                                 created_revision: status.created_revision,
+                                configuration_epoch: status.configuration_epoch,
                                 view: status.view,
                             })
                             .collect();
@@ -1604,6 +1665,7 @@ where
                         namespace: IggyNamespace::from_raw(header.namespace),
                         request: PreparedPrimaryTransfer {
                             created_revision: header.created_revision,
+                            configuration_epoch: header.configuration_epoch,
                             expected_view: header.partition_view,
                             target: header.target,
                             expires_at: now + GRANT_TIMEOUT,
@@ -1779,6 +1841,7 @@ where
             let expires_at = now + GRANT_TIMEOUT;
             let request = PreparedPrimaryTransfer {
                 created_revision: partition.created_revision(),
+                configuration_epoch: consensus.configuration_epoch(),
                 expected_view: consensus.view(),
                 target,
                 expires_at,
@@ -1928,11 +1991,7 @@ where
         view: u32,
         commit: u64,
     ) -> Option<bool> {
-        let floor = match consensus.adopted_view_head() {
-            Some((adopted, head)) if adopted == view => head,
-            None if view == 0 => 0,
-            _ => return None,
-        };
+        let floor = consensus.probe_commit_floor(view)?;
         (commit >= floor).then(|| self.plane.metadata().applied_frontier().get() >= commit)
     }
 
@@ -2007,7 +2066,7 @@ where
                     .filter(|peer| peer.replied)
                     .and_then(|_| {
                         state.quorum_evidence(
-                            consensus.members(),
+                            &consensus.members(),
                             consensus.replica(),
                             consensus.quorum_replication(),
                             self.bus.monotonic_now(),
@@ -2129,6 +2188,7 @@ fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(
     probe: &PrimaryRebalanceHeader,
 ) -> bool {
     partition.created_revision() == probe.created_revision
+        && partition.consensus().configuration_epoch() == probe.configuration_epoch
         && partition.consensus().view() == probe.partition_view
         && consensus_ready(partition.consensus())
         && partition.fatal().is_none()
@@ -2153,7 +2213,8 @@ fn probe_header<B: MessageBus>(consensus: &VsrConsensus<B>, nonce: u128) -> Prim
         release: 0,
         command: Command::PrimaryRebalance,
         replica: consensus.node_id(),
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: consensus.configuration_epoch(),
         nonce,
         namespace: 0,
         created_revision: 0,
