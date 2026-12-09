@@ -1308,24 +1308,19 @@ where
     /// partition that were not due, so none of them overtakes it.
     fn release_delayed_fresh_sends(&self, now: u64) {
         let fresh = &self.fresh_writes;
-        let released: Vec<(IggyNamespace, Vec<DelayedSend>, VecDeque<DelayedSend>)> = {
-            let mut delayed = fresh.delayed.borrow_mut();
-            let due: Vec<IggyNamespace> = delayed
-                .iter()
-                .filter(|(_, sends)| sends.front().is_some_and(|send| send.due_at <= now))
-                .map(|(namespace, _)| *namespace)
-                .collect();
-            due.into_iter()
-                .filter_map(|namespace| {
-                    let mut kept = delayed.remove(&namespace)?;
-                    let mut taken = Vec::new();
-                    while kept.front().is_some_and(|send| send.due_at <= now) {
-                        taken.extend(kept.pop_front());
-                    }
-                    Some((namespace, taken, kept))
-                })
-                .collect()
-        };
+        let mut released = Vec::new();
+        fresh.delayed.borrow_mut().retain(|namespace, sends| {
+            if sends.front().is_none_or(|send| send.due_at > now) {
+                return true;
+            }
+            let mut kept = std::mem::take(sends);
+            let mut taken = Vec::new();
+            while kept.front().is_some_and(|send| send.due_at <= now) {
+                taken.extend(kept.pop_front());
+            }
+            released.push((*namespace, taken, kept));
+            false
+        });
         for (namespace, taken, kept) in released {
             for DelayedSend {
                 request,
@@ -2005,13 +2000,12 @@ where
             .delayed
             .borrow()
             .get(&namespace)
-            .map(|sends| {
+            .map_or_else(Vec::new, |sends| {
                 sends
                     .iter()
                     .map(|send| send.request.header().size)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Bytes of the messages of the waiting sends of `namespace`, and of
