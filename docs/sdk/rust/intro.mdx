@@ -231,6 +231,8 @@ iggy://iggy:iggy@127.0.0.1:8090?ipc=true&ipc_name=replica_1-A
 
 For each connection on the link, the client owns a pool of 12 chunks in `/dev/shm` for the direction from client to server. The pool takes 768 KiB at the default chunk size of 64 KiB. The server decides the chunk size. See [Memory](/docs/server/networking#memory).
 
+The payload of a polled message can point into the shared memory of the server. While the application holds such a payload, the server pool of that connection stays in memory, also after the link closes and the server removes its files. To keep a payload for a long time, copy it.
+
 Each client process has one iceoryx2 node. The client creates it at the first attempt that finds a server with the link on the same host. From then on, the process holds a shared BSD lock (`flock`) on `/tmp/iceoryx2`. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A client on a host without such a server writes nothing to `/dev/shm` or `/tmp/iceoryx2`. A process that exits leaves its files behind. A server that served the process over the link removes them within a few seconds.
 
 ### Umask of the process
