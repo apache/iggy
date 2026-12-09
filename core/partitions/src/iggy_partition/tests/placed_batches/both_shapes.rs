@@ -399,3 +399,51 @@ async fn given_local_retention_when_removing_should_remove_only_the_segments_at_
         expected
     );
 }
+
+/// What a poll of `strategy` for up to ten messages returns: how many, and
+/// the offset of the last one.
+async fn polled_span(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) -> (u32, Option<u64>) {
+    let args = PollingArgs::new(strategy, 10, false);
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute()
+        .await;
+    assert_eq!(result.read_error, None);
+    (result.message_count, result.last_matching_offset)
+}
+
+/// A trim of the long-term log deletes its offsets even where the local
+/// segment that holds them reaches past the trim point and stays on disk.
+#[compio::test]
+async fn given_a_local_segment_that_straddles_the_trim_point_when_polling_from_the_start_should_skip_the_trimmed_offsets()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&[false; 5])).await;
+    for (request, up_to) in (1..).zip([1, 3]) {
+        let segment = Box::pin(store_segment_up_to(&mut partition, &store, up_to)).await;
+        let command = partition
+            .publish_segment_request(&segment, request)
+            .unwrap();
+        Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+    }
+    let trim = partition.trim_segments_request(1, 10).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    evict_journal(&mut partition);
+
+    assert_eq!(partition.long_term_trim_point(), Some(1));
+    assert_eq!(segment_shapes(partition.log.segments()), [(0, 4, false)]);
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(0)));
+    for strategy in [PollingStrategy::offset(0), PollingStrategy::first()] {
+        assert_eq!(
+            Box::pin(polled_span(&mut partition, strategy)).await,
+            (3, Some(4))
+        );
+    }
+    assert_eq!(
+        Box::pin(polled_span(&mut partition, PollingStrategy::offset(3))).await,
+        (2, Some(4))
+    );
+}

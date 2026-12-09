@@ -194,6 +194,10 @@ where
                         .map_or(0, |offset| offset + 1),
                     PollingKind::Timestamp => unreachable!(),
                 };
+                // A trim of the long-term log deletes the offsets up to its
+                // trim point, and the local segment it ends in still holds
+                // them on disk until a later trim passes its end.
+                let start_offset = start_offset.max(self.first_retained_offset());
                 if start_offset > commit_offset {
                     return PollPlan {
                         commit_offset,
@@ -393,6 +397,17 @@ where
     /// safe under a partition borrow.
     pub(crate) fn journal_get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
         self.log.journal().inner.get_sync(query)
+    }
+
+    /// The first offset a poll may read: past the trim point of the
+    /// long-term log on a partition that keeps one, the first offset
+    /// otherwise.
+    fn first_retained_offset(&self) -> u64 {
+        if !self.keeps_long_term_log() {
+            return 0;
+        }
+        self.long_term_trim_point()
+            .map_or(0, |trim_point| trim_point.saturating_add(1))
     }
 
     /// Whether an offset poll of a long-term partition starts in its local
