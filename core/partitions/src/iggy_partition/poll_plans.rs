@@ -407,21 +407,42 @@ where
             .map_or(0, |trim_point| trim_point.saturating_add(1))
     }
 
-    /// Whether an offset poll of a long-term partition starts in its local
-    /// segments and above every placed batch it holds, so the disk and
-    /// journal tier read it with their cached handles. Placed batches only
-    /// the placed read puts back together.
+    /// Whether a poll of a long-term partition starts in its local segments
+    /// and above every placed batch it holds, so the disk and journal tier
+    /// read it with their cached handles. Placed batches only the placed
+    /// read puts back together.
+    ///
+    /// A timestamp poll starts above them when every placed batch is stamped
+    /// before it, and in the local segments when no long-term segment that
+    /// starts below them holds a message stamped at or after it: local
+    /// retention may have removed those segments' local copies.
     fn polls_whole_tail(&self, query: &MessageLookup) -> bool {
-        let MessageLookup::Offset { offset, .. } = *query else {
+        let Some(first) = self
+            .log
+            .segments()
+            .first()
+            .filter(|first| first.location == SegmentLocation::Local)
+        else {
             return false;
         };
-        let starts_local = self.log.segments().first().is_some_and(|first| {
-            first.location == SegmentLocation::Local && first.start_offset <= offset
-        });
-        starts_local
-            && self
-                .newest_placed_offset()
-                .is_none_or(|newest| newest < offset)
+        match *query {
+            MessageLookup::Offset { offset, .. } => {
+                first.start_offset <= offset
+                    && self
+                        .newest_placed_offset()
+                        .is_none_or(|newest| newest < offset)
+            }
+            MessageLookup::Timestamp { timestamp, .. } => {
+                let long_term = self.long_term_segments();
+                let below =
+                    long_term.partition_point(|segment| segment.start_offset < first.start_offset);
+                self.newest_placed_timestamp()
+                    .is_none_or(|newest| newest < timestamp)
+                    && long_term[..below]
+                        .iter()
+                        .all(|segment| segment.max_timestamp < timestamp)
+            }
+        }
     }
 
     /// The last offset of the newest placed batch this partition took, in a
@@ -431,6 +452,14 @@ where
         self.log
             .newest_placed_offset()
             .max(self.log.journal().inner.newest_placed_offset())
+    }
+
+    /// The broker timestamp of the newest placed batch this partition took,
+    /// kept as [`Self::newest_placed_offset`] is.
+    pub(crate) fn newest_placed_timestamp(&self) -> Option<u64> {
+        self.log
+            .newest_placed_timestamp()
+            .max(self.log.journal().inner.newest_placed_timestamp())
     }
 
     /// What a poll of this partition reads when it places its batches: its

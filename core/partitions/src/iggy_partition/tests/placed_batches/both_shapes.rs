@@ -767,3 +767,29 @@ async fn given_placed_batches_before_whole_ones_when_they_leave_the_journal_or_t
 
     assert_eq!(booted.newest_placed_offset(), Some(4));
 }
+
+/// A timestamp poll stamped after the newest placed batch reads the whole
+/// tail through the disk and journal tier, as an offset poll above it does.
+/// The partition keeps the stamp when the batch leaves the journal.
+#[compio::test]
+async fn given_whole_batches_after_the_last_placed_one_when_polling_them_by_timestamp_should_read_them_as_any_partition()
+ {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[true, false, false, false, false])).await;
+    let newest = partition.newest_placed_timestamp().unwrap();
+
+    for evicted in [false, true] {
+        if evicted {
+            evict_journal(&mut partition);
+            assert_eq!(partition.newest_placed_timestamp(), Some(newest));
+        }
+        assert!(is_placed_tier(
+            &mut partition,
+            PollingStrategy::timestamp(IggyTimestamp::from(newest))
+        ));
+        assert!(!is_placed_tier(
+            &mut partition,
+            PollingStrategy::timestamp(IggyTimestamp::from(newest + 1))
+        ));
+    }
+}
