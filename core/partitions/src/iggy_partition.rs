@@ -185,8 +185,9 @@ where
     /// last resolved it from the topic. `None` until it has.
     local_envelope: Option<LocalEnvelope>,
     /// The local copies this partition removed of segments its long-term
-    /// log still holds.
-    evicted_copies: EvictedCopies,
+    /// log still holds, oldest first. `None` until they are counted after a
+    /// boot or an install, and on a partition without the long-term log.
+    evicted_copies: Option<Box<EvictedCopies>>,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
     segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
@@ -1647,25 +1648,21 @@ pub struct LocalEnvelope {
     pub size: Option<u64>,
 }
 
-/// The local copies of segments that local retention removed while the
-/// long-term log holds their messages. A poll still reads those messages from
+/// A local copy of a segment that local retention removed while the
+/// long-term log holds its messages. A poll still reads those messages from
 /// the long-term segments, so they stay in the partition's message and byte
 /// counts until a trim of the long-term log passes them.
-#[derive(Debug, Default)]
-struct EvictedCopies {
-    /// Oldest first.
-    copies: VecDeque<EvictedCopy>,
-    /// The copies a boot or an install found gone are counted. Their counts
-    /// start from the segments on disk, which no longer hold them.
-    counted: bool,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct EvictedCopy {
     end_offset: u64,
     messages: u64,
     bytes: u64,
 }
+
+/// The evicted copies of a partition, behind one pointer in the partition,
+/// which only a partition with the long-term log fills.
+#[derive(Debug, Default)]
+struct EvictedCopies(VecDeque<EvictedCopy>);
 
 /// Counter shortfalls from removing one segment, reported with its offset range.
 #[derive(Debug, Default, Clone, Copy)]

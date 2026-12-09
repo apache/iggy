@@ -788,10 +788,11 @@ where
     resident_messages: Cell<u64>,
     /// Segment bytes of the resident `SendMessages` batches.
     resident_message_size: Cell<u64>,
-    /// The last offset of the newest placed batch this journal took. Kept
-    /// when the entry leaves, so it can only be past what the partition
-    /// holds, which costs a poll the faster tier and never its messages.
-    newest_placed: Cell<Option<u64>>,
+    /// One past the last offset of the newest placed batch this journal
+    /// took, zero before the first. Kept when the entry leaves, so it can
+    /// only be past what the partition holds, which costs a poll the faster
+    /// tier and never its messages.
+    newest_placed_end: Cell<u64>,
     inner: UnsafeCell<JournalInner<S>>,
     /// Ring of recently evicted committed entries, keyed by op, retained so
     /// this replica can serve journal repair for rejoin windows after the
@@ -1167,7 +1168,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// The last offset of the newest placed batch this journal ever took,
     /// `None` before the first one.
     pub const fn newest_placed_offset(&self) -> Option<u64> {
-        self.newest_placed.get()
+        self.newest_placed_end.get().checked_sub(1)
     }
 
     /// Restore the materialized commit point for elections and body repair.
@@ -2127,9 +2128,9 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             self.resident_message_size
                 .set(self.resident_message_size.get() + meta.total_size);
             if meta.placed {
-                let last_offset = meta.base_offset + u64::from(meta.message_count) - 1;
-                self.newest_placed
-                    .set(self.newest_placed.get().max(Some(last_offset)));
+                let end = meta.base_offset + u64::from(meta.message_count);
+                self.newest_placed_end
+                    .set(self.newest_placed_end.get().max(end));
             }
         }
         self.sync_ring_charge(false);
@@ -2196,7 +2197,7 @@ where
             first_header_by_op: RefCell::new(AHashMap::new()),
             resident_messages: Cell::new(0),
             resident_message_size: Cell::new(0),
-            newest_placed: Cell::new(None),
+            newest_placed_end: Cell::new(0),
             evicted_ring: UnsafeCell::new(BTreeMap::new()),
             evicted_ring_bytes: Cell::new(RingBytes::default()),
             evicted_headers: UnsafeCell::new(VecDeque::new()),

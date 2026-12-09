@@ -30,6 +30,7 @@ use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
 use server_common::iobuf::Frozen;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
@@ -926,7 +927,8 @@ where
             self.namespace(),
             Some((segment.start_offset, segment.end_offset)),
         );
-        self.evicted_copies.copies.push_back(EvictedCopy {
+        let copies = self.evicted_copies.get_or_insert_with(Box::default);
+        copies.0.push_back(EvictedCopy {
             end_offset: segment.end_offset,
             messages: segment.end_offset - segment.start_offset + 1,
             bytes: segment.size.as_bytes_u64(),
@@ -938,12 +940,9 @@ where
     fn settle_evicted_copies(&mut self, trim_point: u64) {
         while let Some(copy) = self
             .evicted_copies
-            .copies
-            .front()
-            .copied()
-            .filter(|copy| copy.end_offset <= trim_point)
+            .as_mut()
+            .and_then(|copies| copies.0.pop_front_if(|copy| copy.end_offset <= trim_point))
         {
-            self.evicted_copies.copies.pop_front();
             let shortfall = CleanupShortfall {
                 size_bytes: self.stats.decrement_size_bytes(copy.bytes),
                 messages: self.stats.decrement_messages_count(copy.messages),
@@ -958,22 +957,19 @@ where
     /// the counts started from the segments on disk. Their bytes are the
     /// long-term segments' share of them.
     fn count_evicted_copies(&mut self) {
-        if self.evicted_copies.counted {
+        if self.evicted_copies.is_some() {
             return;
         }
-        self.evicted_copies.counted = true;
         let first_kept = self
             .long_term_trim_point()
             .map_or(0, |trim_point| trim_point.saturating_add(1));
-        let Some(first_local) = self.log.segments().first().map(|first| first.start_offset) else {
-            return;
-        };
-        let copies: Vec<EvictedCopy> = self
+        let first_local = self.log.segments().first().map(|first| first.start_offset);
+        let copies: VecDeque<EvictedCopy> = self
             .long_term_segments()
             .iter()
             .filter_map(|segment| {
                 let from = segment.start_offset.max(first_kept);
-                let through = segment.end_offset.min(first_local.checked_sub(1)?);
+                let through = segment.end_offset.min(first_local?.checked_sub(1)?);
                 let messages = through.checked_sub(from)?.checked_add(1)?;
                 let span = segment.end_offset - segment.start_offset + 1;
                 let bytes =
@@ -985,17 +981,17 @@ where
                 })
             })
             .collect();
-        for copy in copies {
+        for copy in &copies {
             self.stats.increment_messages_count(copy.messages);
             self.stats.increment_size_bytes(copy.bytes);
-            self.evicted_copies.copies.push_back(copy);
         }
+        self.evicted_copies = Some(Box::new(EvictedCopies(copies)));
     }
 
     /// Forget the local copies counted so far, for an install that counts
     /// the partition again from what it installed.
     pub(crate) fn forget_evicted_copies(&mut self) {
-        self.evicted_copies = EvictedCopies::default();
+        self.evicted_copies = None;
     }
 
     /// Evict the leading uploaded segments that left the local envelope. Each

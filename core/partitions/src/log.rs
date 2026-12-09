@@ -158,10 +158,10 @@ where
     // `SEALED_READ_STATE_CAP`. Keyed by offset (stable), not slot index (which
     // shifts on retire). See `touch_sealed_read_state`.
     sealed_lru: VecDeque<u64>,
-    /// The last offset of the newest placed batch a segment held when it
-    /// joined the log. A segment that fills later takes its batches through
-    /// the journal, which keeps its own.
-    newest_placed: Option<u64>,
+    /// One past the last offset of the newest placed batch a segment held
+    /// when it joined the log, zero when none did. A segment that fills
+    /// later takes its batches through the journal, which keeps its own.
+    newest_placed_end: u64,
 }
 
 impl<J> Default for SegmentedLog<J>
@@ -178,7 +178,7 @@ where
             index_writers: Vec::new(),
             sealed_read_state: Vec::new(),
             sealed_lru: VecDeque::with_capacity(SEALED_READ_STATE_CAP + 1),
-            newest_placed: None,
+            newest_placed_end: 0,
         }
     }
 }
@@ -199,12 +199,14 @@ where
     /// joined the log, `None` when none held one. It never falls when a
     /// segment leaves.
     pub const fn newest_placed_offset(&self) -> Option<u64> {
-        self.newest_placed
+        self.newest_placed_end.checked_sub(1)
     }
 
     fn note_placed(&mut self, segment: &Segment) {
         if segment.holds_placed && segment.size.as_bytes_u64() > 0 {
-            self.newest_placed = self.newest_placed.max(Some(segment.end_offset));
+            self.newest_placed_end = self
+                .newest_placed_end
+                .max(segment.end_offset.saturating_add(1));
         }
     }
 
