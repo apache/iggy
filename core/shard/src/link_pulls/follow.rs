@@ -88,8 +88,7 @@ pub enum NextRead {
     /// After the pause of a partition that waits for the origin's log.
     AfterPause,
     /// At once, a read of the last offset the shadow holds, alone in its
-    /// request and without a wait. The origin answers it only while its log
-    /// still holds that offset.
+    /// request and without a wait, see [`Probed`].
     Probe,
     /// Never: the partition is fenced.
     Never,
@@ -105,6 +104,22 @@ pub enum AfterHandover {
     /// The partition is gone, or this replica no longer leads its log. A
     /// batch the pump proposed before still commits or fails on its own.
     Stop,
+}
+
+/// What the origin answered to the probe of the last offset a shadow holds.
+///
+/// A probe is a poll, whose reply always names the last offset the
+/// partition holds, also when it returns no message. A fetch leaves out the
+/// section of a partition it read nothing of, the same for one that holds
+/// nothing there as for one that cannot serve yet. So a probe tells a lost
+/// tail apart from a refusal for now: the origin's answer proves the one,
+/// and any refusal is an error of the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// The last offset the origin's partition holds.
+    pub current_offset: u64,
+    /// Whether the poll returned a message.
+    pub found: bool,
 }
 
 /// Offsets the shadow will never hold.
@@ -324,34 +339,20 @@ impl PartitionFollow {
     }
 
     /// What the probe of `probed`, the last offset of a shadow whose next
-    /// offset is now `shadow_next`, found.
-    pub fn on_probed(
-        &mut self,
-        shadow_next: u64,
-        probed: u64,
-        fetched: &FetchedPartition,
-    ) -> NextRead {
+    /// offset is now `shadow_next`, found. Only an origin that answered with
+    /// no message and a last offset below `probed` lost the tail.
+    pub fn on_probed(&mut self, shadow_next: u64, probed: u64, answer: Probed) -> NextRead {
         if probed.checked_add(1) != Some(shadow_next) {
             // The shadow moved since the probe started.
             return NextRead::Now;
         }
-        match &fetched.status {
-            Ok(()) => {
-                self.failures = 0;
-                let origin_end = fetched.current_offset.saturating_add(1);
-                self.origin_end = Some(origin_end);
-                if fetched.batches.is_empty() && origin_end < shadow_next {
-                    return self.lost_tail();
-                }
-                self.state = Some(PullState::Pulling);
-                NextRead::Now
-            }
-            Err(LinkError::NotRead) => {
-                self.failures = 0;
-                self.lost_tail()
-            }
-            Err(error) => self.on_failed(error).next,
+        self.failures = 0;
+        self.origin_end = Some(answer.current_offset.saturating_add(1));
+        if !answer.found && answer.current_offset < probed {
+            return self.lost_tail();
         }
+        self.state = Some(PullState::Pulling);
+        NextRead::Now
     }
 
     /// The whole fetch failed before any partition was read.

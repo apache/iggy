@@ -36,10 +36,16 @@ use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use iggy_binary_protocol::codes::{CREATE_CONSUMER_GROUP_CODE, STORE_CONSUMER_OFFSET_CODE};
+use iggy_binary_protocol::codes::{
+    CREATE_CONSUMER_GROUP_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
+};
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::StoreConsumerOffsetRequest;
-use iggy_binary_protocol::{AckLevel, PartitionContext, WireConsumer, WireIdentifier, WireName};
+use iggy_binary_protocol::requests::messages::poll_messages::PollMessagesRequest;
+use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::{
+    AckLevel, PartitionContext, WireConsumer, WireIdentifier, WireName, WirePollingStrategy,
+};
 use iggy_common::{IggyError, IggyTimestamp, link_group_name};
 use message_bus::ShutdownToken;
 use peer_link::{
@@ -50,7 +56,7 @@ use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
 
 use super::follow::{
-    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, PullState, Step,
+    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState, Step,
 };
 use super::{
     HandoverOutcome, HandoverStop, LinkPullSettings, LinkedLogView, LinkedLogs,
@@ -169,7 +175,7 @@ enum Event {
     Probed {
         partition_id: u32,
         offset: u64,
-        read: Option<(VerifiedLink, Result<Vec<FetchedPartition>, LinkError>)>,
+        read: Option<(VerifiedLink, Result<Probed, LinkError>)>,
     },
     HandedOver {
         partition_id: u32,
@@ -798,18 +804,44 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.push_wake(partition_id, wait);
     }
 
-    /// Read `offset` of a partition alone and without a wait.
+    /// Poll `offset` of a partition, see [`Probed`].
     fn probe(&self, partition_id: u32, offset: u64) {
-        let mut request = self.read_request(&[(partition_id, offset)]);
-        request.wait = Duration::ZERO;
-        request.count = 1;
+        let target = PartitionTarget {
+            key: PartitionKey {
+                stream_id: self.peer_stream_id(),
+                topic_id: self.peer_topic_id(),
+                partition_id,
+            },
+            incarnation: Some(self.key.incarnation),
+            owner_generation: 0,
+        };
+        let request = PollMessagesRequest {
+            consumer: WireConsumer::consumer(
+                WireIdentifier::named(&self.group).unwrap_or(WireIdentifier::numeric(0)),
+            ),
+            stream_id: self.peer_stream_id(),
+            topic_id: self.peer_topic_id(),
+            partition_id: Some(partition_id),
+            strategy: WirePollingStrategy::offset(offset),
+            count: 1,
+            auto_commit: false,
+        };
+        let incarnation = self.key.incarnation;
         let links = self.logs.peer_links();
         let origin = self.key.origin.clone();
         let cluster_uid = self.cluster_uid;
         self.events.push(Box::pin(async move {
             let read = match links.verified(&origin).await {
                 Ok(link) if link.cluster_uid() == cluster_uid => {
-                    let result = link.link().fetch(&request).await;
+                    let result = link
+                        .link()
+                        .call_partition::<_, PollMessagesResponseHeader>(
+                            POLL_MESSAGES_CODE,
+                            &target,
+                            &request,
+                        )
+                        .await
+                        .and_then(|polled| probed(&polled, incarnation));
                     Some((link, result))
                 }
                 Ok(_) | Err(_) => None,
@@ -826,7 +858,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         &mut self,
         partition_id: u32,
         offset: u64,
-        read: Option<(VerifiedLink, Result<Vec<FetchedPartition>, LinkError>)>,
+        read: Option<(VerifiedLink, Result<Probed, LinkError>)>,
     ) {
         let Some(pulled) = self.partitions.get(&partition_id) else {
             return;
@@ -834,11 +866,8 @@ impl<L: LinkedLogs> TopicPull<L> {
         if pulled.phase != Phase::Reading {
             return;
         }
-        let fetched = match read {
-            Some((link, Ok(fetched))) if link.is_current() => fetched
-                .into_iter()
-                .find(|partition| partition.partition_id == partition_id)
-                .unwrap_or_else(|| unanswered(partition_id)),
+        let answer = match read {
+            Some((link, Ok(answer))) if link.is_current() => answer,
             Some((_, Err(error))) => {
                 self.logs
                     .peer_links()
@@ -856,7 +885,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
-        let next_read = pulled.follow.on_probed(next, offset, &fetched);
+        let next_read = pulled.follow.on_probed(next, offset, answer);
         self.after(partition_id, next_read);
     }
 
@@ -1113,6 +1142,23 @@ const fn is_missing_group(error: &LinkError) -> bool {
             IggyError::ConsumerGroupNameNotFound(..) | IggyError::ConsumerGroupIdNotFound(..)
         )
     )
+}
+
+/// The probe answer of the poll reply `polled`. Only a reply of the
+/// incarnation `incarnation` names the partition's last offset: a server
+/// answers a poll it could not serve with an empty reply of no incarnation,
+/// which proves nothing.
+pub(super) const fn probed(
+    polled: &PollMessagesResponseHeader,
+    incarnation: u64,
+) -> Result<Probed, LinkError> {
+    if polled.context.incarnation != incarnation {
+        return Err(LinkError::Transient(IggyError::TransientNotAccepted));
+    }
+    Ok(Probed {
+        current_offset: polled.current_offset,
+        found: polled.messages_count > 0,
+    })
 }
 
 /// A partition that a read named and whose answer is missing.

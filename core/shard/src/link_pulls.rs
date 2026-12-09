@@ -68,8 +68,8 @@ use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame};
 use iggy_binary_protocol::PrepareHeader;
 
 pub use follow::{
-    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, PullState,
-    Skip, SkipReason, Step,
+    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, Probed,
+    PullState, Skip, SkipReason, Step,
 };
 
 // A fetched batch becomes a linked request in place: the request header

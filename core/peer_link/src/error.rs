@@ -57,8 +57,10 @@ pub enum LinkError {
     #[error("the partition history is not the one the request named")]
     Fenced,
     /// The reply of a fetch carried no section for the partition: the peer
-    /// found no message at its start within the wait, or the messages of
-    /// another partition ended the wait first. Nothing failed.
+    /// found no message at its start within the wait, the messages of
+    /// another partition ended the wait first, the partition could not serve
+    /// yet, or the poll quota left it for a later fetch. It says nothing of
+    /// what the peer holds.
     #[error("the peer read nothing of the partition")]
     NotRead,
     /// The peer refused the credentials, or the user may not do this.
