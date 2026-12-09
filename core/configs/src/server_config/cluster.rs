@@ -406,17 +406,16 @@ pub struct ClusterCoordinatorConfig {
     pub skip_shard_zero_for_replicas: bool,
     /// TCP links to each peer replica, at most the shard count. Link `j`
     /// carries the frames of the shards in range `j`, so more links spread
-    /// replication over more shards. Every node must run the same value:
-    /// the replica handshake refuses a peer that differs. Shard counts may
-    /// differ between nodes. A range with fewer shards than there are peers
+    /// replication over more shards. Every node must use the same effective count.
+    /// If nodes with different shard counts derive different values, configure
+    /// a common count. A range with fewer shards than there are peers
     /// puts links to two peers on one shard. With
     /// `skip_shard_zero_for_replicas` on, range 0 keeps its links off shard
     /// 0, so it needs one shard more than there are peers.
-    #[serde(default = "default_replica_connections_per_peer")]
-    pub replica_connections_per_peer: u16,
+    /// When omitted, startup sizes the count from the allocated shards and roster.
+    #[serde(default)]
+    pub replica_connections_per_peer: Option<u16>,
     /// When `total_shards > 1`, exclude shard 0 from client placement.
-    /// Default false: client connections are short-lived and benefit from
-    /// shard-0 parallelism more than replicas do.
     #[serde(default)]
     pub skip_shard_zero_for_clients: bool,
     /// Place no partition on shard 0, so a stall of the metadata plane there
@@ -442,15 +441,11 @@ fn default_skip_shard_zero_for_replicas() -> bool {
     true
 }
 
-fn default_replica_connections_per_peer() -> u16 {
-    1
-}
-
 impl Default for ClusterCoordinatorConfig {
     fn default() -> Self {
         Self {
             skip_shard_zero_for_replicas: default_skip_shard_zero_for_replicas(),
-            replica_connections_per_peer: default_replica_connections_per_peer(),
+            replica_connections_per_peer: None,
             skip_shard_zero_for_clients: false,
             skip_shard_zero_for_partitions: false,
         }
