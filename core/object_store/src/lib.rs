@@ -85,7 +85,7 @@ pub use fs::FsStore;
 pub use identity::{IdentityRead, InvalidStoreIdentity, MAX_IDENTITY_LEN, StoreIdentity};
 pub use inline::InlineTierExecutor;
 pub use layout::{KeyLayout, LongTermKey, ObjectPrefix, SegmentKey, SegmentObject, TopicKey};
-pub use manifest::{ManifestError, ManifestSegment, PartitionManifest};
+pub use manifest::{ManifestError, ManifestSegment, ManifestWriter, PartitionManifest};
 pub use memory::{MemoryStore, Objects, checked_crc32c, read_body};
 pub use mock_s3::{MockS3Latency, MockS3Store};
 pub use positions::{

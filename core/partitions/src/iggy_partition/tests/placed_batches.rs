@@ -280,8 +280,12 @@ pub(super) fn store_manifest(
     partition: &mut IggyPartition<IggyMessageBus>,
     now: IggyTimestamp,
 ) -> Option<iggy_object_store::PartitionManifest> {
-    let (id, manifest, _scope) = partition.begin_manifest_publish(now)?;
-    partition.finish_manifest_publish(id, &Ok(Ok(())), now);
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now)?;
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        now,
+    );
     Some(manifest)
 }
 
@@ -770,10 +774,10 @@ pub(super) async fn publish_manifest(
         super::remote_poll::layout(),
     );
     let now = partition.manifest_store_allowed_from(IggyTimestamp::now());
-    let (id, manifest, scope) = partition
+    let (id, manifest, base, scope) = partition
         .begin_manifest_publish(now)
         .expect("the manifest changed");
-    let outcome = publisher.publish(manifest, scope).await;
+    let outcome = publisher.publish(manifest, base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
 }
 

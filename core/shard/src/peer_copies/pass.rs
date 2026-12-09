@@ -78,9 +78,9 @@ use futures::channel::oneshot;
 use futures::future::{self, FutureExt, LocalBoxFuture};
 use futures::stream;
 use iggy_object_store::{
-    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ObjectPrefix,
-    ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject, TierScopeToken,
-    copies_unsupported,
+    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ManifestWriter,
+    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
+    TierScopeToken, copies_unsupported,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -1182,6 +1182,9 @@ impl CopyPass {
         PartitionManifest {
             prefix: self.wanted.prefix,
             published_at: self.wanted.published_at,
+            // Each version is a key of its own, created only where none is,
+            // so no writer of a copy manifest needs the fence of a writer.
+            writer: ManifestWriter::default(),
             floor: segments.last().map(|segment| segment.end_offset),
             trim_point,
             segments_keyed_by_both_offsets: keyed_by_both_offsets,

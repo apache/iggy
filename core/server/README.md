@@ -605,9 +605,21 @@ other object under the partition's prefix can belong to an upload that never
 committed, or to a segment that retention removed. The partition's primary
 writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
-check a chain file it rebuilds, as the next paragraphs describe, and never
-takes a segment from one. The objects of a removed segment are deleted only
-once the manifest no longer lists it.
+check a chain file it rebuilds, as the next paragraphs describe, and to fence
+a deposed primary, and never takes a segment from one. The objects of a
+removed segment are deleted only once the manifest no longer lists it.
+
+The manifest names the primary that wrote it: the `cluster_uid` of the
+cluster and the view of the partition's consensus group. A primary replaces
+the manifest only over the one it read or stored last, with `If-Match` on its
+etag, or creates it with `If-None-Match` when none is there. A new primary
+reads the manifest once before its first put. A put that fails its condition
+reads the manifest again: one of a later view of the same cluster means that
+this primary was deposed, and it stores nothing more in its view. One of its
+own or an earlier view, or of another cluster, such as the one that an origin
+recovery retired, is replaced, three puts at most before the publish fails and
+waits for its retry. So the put of a deposed primary that reaches the store
+late never replaces a newer manifest.
 
 Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of
@@ -826,7 +838,8 @@ to `max_attempts` in all. A create-only put whose body the node holds in
 memory, a fresh object or a long-term segment, is sent again the same way,
 and each of its requests counts, a second attempt too. The shard does not
 upload a fresh object again after these attempts. An
-overwrite, such as a manifest, a positions object or a topic object, is sent
+overwrite, such as a positions object or a topic object, or a replace
+conditional on an etag, such as a manifest, is sent
 again only when its request never left the node, for example when the
 connection was refused or the name lookup or TLS handshake failed. An attempt
 that may have reached the store can land after a later overwrite of the same

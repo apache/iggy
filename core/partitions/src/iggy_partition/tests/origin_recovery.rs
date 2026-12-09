@@ -84,6 +84,7 @@ fn plan_of<B: MessageBus, SB: SuperblockStore>(partition: &IggyPartition<B, SB>)
         manifest: Some(PartitionManifest {
             prefix,
             published_at: NOW,
+            writer: iggy_object_store::ManifestWriter::default(),
             floor: Some(FLOOR),
             trim_point: None,
             segments_keyed_by_both_offsets: true,

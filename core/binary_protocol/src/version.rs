@@ -191,7 +191,10 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// `ShadowTopic` kind 13 makes a shadow topic follow its peer's switch
 /// between the two. An earlier build refuses the switch at apply, cannot
 /// decode kind 13, and reads every transferred segment in the shape of its
-/// partition's mode.
+/// partition's mode. The partition manifest that the peer manifests of a
+/// snapshot and a recovery plan embed carries the cluster and the view of
+/// the primary that wrote it after its publication time, which an earlier
+/// build cannot decode.
 pub const REPLICA_WIRE_REVISION: u32 = 11;
 
 /// Oldest protocol version this build accepts at login.

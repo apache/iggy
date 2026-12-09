@@ -143,6 +143,7 @@ pub(super) fn keyed(trim_point: Option<u64>, segments: &[ManifestSegment]) -> Pa
     PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments
             .last()
             .map(|segment| segment.end_offset)

@@ -64,7 +64,8 @@ use bytes::Bytes;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
 use iggy_object_store::{
-    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, TierScope, TierScopeToken,
+    ManifestWriter, ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, TierScope,
+    TierScopeToken,
 };
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
@@ -494,6 +495,7 @@ async fn delete_copy(
             let nothing = PartitionManifest {
                 prefix: *prefix,
                 published_at: 0,
+                writer: ManifestWriter::default(),
                 floor: None,
                 trim_point: None,
                 segments_keyed_by_both_offsets: false,
@@ -615,6 +617,7 @@ mod tests {
             let listing = PartitionManifest {
                 prefix: fixture.copy.1,
                 published_at: 1,
+                writer: ManifestWriter::default(),
                 floor: Some(9),
                 trim_point: None,
                 segments_keyed_by_both_offsets: true,

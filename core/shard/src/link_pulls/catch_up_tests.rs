@@ -59,6 +59,7 @@ fn manifest(segments: Vec<ManifestSegment>) -> PartitionManifest {
             created_revision: 7,
         },
         published_at: 0,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|segment| segment.end_offset),
         trim_point: None,
         segments_keyed_by_both_offsets: false,

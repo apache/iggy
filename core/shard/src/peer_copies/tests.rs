@@ -92,6 +92,7 @@ fn manifest(trim_point: Option<u64>, segments: &[(u64, u64)]) -> PartitionManife
     PartitionManifest {
         prefix: PREFIX,
         published_at: 5,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|segment| segment.end_offset),
         trim_point,
         segments_keyed_by_both_offsets: true,

@@ -168,7 +168,9 @@ shadow topic. A message becomes readable in another datacenter once its origin p
    segments** in the bucket, at most 64 MiB each, and commits each one to the partition's
    long-term log. It then stores the partition's **manifest**,
    `<prefix>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`, which lists the
-   long-term segments. The message is **published**.
+   long-term segments. The message is **published**. The manifest names the primary that wrote
+   it, by its cluster and the view of the partition's consensus group, and a primary replaces it
+   only over the manifest it read, so a primary that a later view deposed stores no more of them.
 6. Each node of another datacenter that leads a shadow partition of this topic lists the
    manifests of the stream every `[geo] manifest_poll_interval`, reads each one that changed, and
    commits it to the shadow partition. Its shadow partitions then serve the messages that the
@@ -1099,8 +1101,9 @@ says so. It stores one at once when it starts to lead the partition, in a new to
 restart or after a change of leader, and when the partition takes the `geo_tiered` mode. That
 store does not wait for the 1 s between two stores of the manifest. Until it ends, the leader
 refuses the sends of the partition as `TransientNotAccepted`, and producers send them again.
-The pause lasts one put of the manifest to the bucket, or two when a store of the manifest was
-already on its way. While the bucket refuses the put, it lasts until a retry succeeds: the
+The pause lasts one put of the manifest to the bucket, after one read of it by a new leader, or
+two puts when a store of the manifest was already on its way. A new leader whose put finds a
+manifest of a later view of the partition was deposed and stores none in its view. While the bucket refuses the put, it lasts until a retry succeeds: the
 leader tries again after 1 s, and doubles the wait after each failure in a row, up to 1 minute.
 
 ```bash

@@ -94,6 +94,7 @@ fn manifest(segments: &[(u64, u64)], trim_point: Option<u64>) -> ManifestRead {
     ManifestRead::Read(PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|(_, end)| *end),
         trim_point,
         segments_keyed_by_both_offsets: false,

@@ -26,13 +26,13 @@ use super::*;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
-    TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
+    ManifestPublished, ManifestPublisher, TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
 };
 use iggy_object_store::{
-    InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PartitionManifest, SegmentKey,
-    SegmentObject, TierJobCancelled, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
-    TopicRead, TopicState,
+    InlineTierExecutor, ManifestWriter, MemoryStore, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutOptions, SegmentKey, SegmentObject, TierJobCancelled,
+    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState,
 };
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use std::time::Duration;
 /// `(first offset, last offset)`.
 pub(super) const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
 
-const STORED: ManifestPublishOutcome = Ok(Ok(()));
+const STORED: ManifestPublishOutcome = Ok(Ok(ManifestPublished::Stored { etag: None }));
 
 type Publisher = ExecutorManifestPublisher<InlineTierExecutor<MemoryStore>>;
 
@@ -73,7 +73,7 @@ fn pass(
     now: IggyTimestamp,
     outcome: &ManifestPublishOutcome,
 ) -> Option<PartitionManifest> {
-    let (id, manifest, _scope) = partition.begin_manifest_publish(now)?;
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now)?;
     partition.finish_manifest_publish(id, outcome, now);
     Some(manifest)
 }
@@ -225,7 +225,7 @@ async fn given_a_publish_the_store_refused_when_the_next_pass_runs_should_publis
 async fn given_a_publish_in_flight_when_another_pass_runs_should_start_none() {
     let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
     let now = IggyTimestamp::now();
-    let (id, _manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
 
     assert!(partition.begin_manifest_publish(now).is_none());
 
@@ -240,7 +240,7 @@ async fn given_a_publish_in_flight_when_another_pass_runs_should_start_none() {
 async fn given_a_backup_when_a_pass_runs_should_publish_nothing_and_cancel_its_job() {
     let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
     let now = IggyTimestamp::now();
-    let (id, _manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, scope) = partition.begin_manifest_publish(now).unwrap();
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
     assert!(!partition.consensus.is_primary());
@@ -302,9 +302,9 @@ async fn given_a_publish_of_an_earlier_view_when_its_result_arrives_during_the_n
     let now = IggyTimestamp::now();
     Box::pin(partition.remove_sealed_segments_up_to(SEALED[0].1)).await;
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
-    let (earlier, _manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (earlier, _manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     regain_primacy(&mut partition);
-    let (id, _manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, scope) = partition.begin_manifest_publish(now).unwrap();
 
     partition.finish_manifest_publish(earlier, &STORED, now);
 
@@ -333,12 +333,15 @@ async fn given_a_manifest_when_publishing_through_an_executor_should_store_it_un
     let (_directory, mut partition) = Box::pin(partition_with_stored(2)).await;
     let publisher = publisher();
     let now = IggyTimestamp::now();
-    let (id, manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
 
-    let outcome = publisher.publish(manifest.clone(), scope).await;
+    let outcome = publisher.publish(manifest.clone(), base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Stored { .. }))),
+        "{outcome:?}"
+    );
     let store = publisher.executor().store();
     let key = layout().manifest_key(&PREFIX);
     assert_eq!(store.keys(), std::slice::from_ref(&key));
@@ -368,10 +371,13 @@ async fn published_pass(
     publisher: &Publisher,
     now: IggyTimestamp,
 ) {
-    let (id, manifest, scope) = partition.begin_manifest_publish(now).unwrap();
-    let outcome = publisher.publish(manifest, scope).await;
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
+    let outcome = publisher.publish(manifest, base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Stored { .. }))),
+        "{outcome:?}"
+    );
 }
 
 async fn manifest_in(store: &MemoryStore) -> PartitionManifest {
@@ -538,7 +544,7 @@ async fn given_a_publish_in_flight_or_a_backup_when_asking_should_owe_no_pass() 
     assert!(pass(&mut partition, now, &REFUSED).is_some());
     let due_at = partition.manifest_pass_due_at().unwrap();
 
-    let (id, _manifest, _scope) = partition.begin_manifest_publish(due_at).unwrap();
+    let (id, _manifest, _, _scope) = partition.begin_manifest_publish(due_at).unwrap();
     assert_eq!(partition.manifest_pass_due_at(), None, "a publish runs");
     partition.finish_manifest_publish(id, &REFUSED, due_at);
     assert!(partition.manifest_pass_due_at().is_some());
@@ -713,4 +719,59 @@ async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_i
     partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later);
     assert!(partition.manifest_awaits_first_pass());
     assert!(partition.begin_manifest_publish(later).is_some());
+}
+
+/// The store holds a manifest of a later view of this cluster lifetime, as
+/// one that a new primary stored while this replica still thought it led.
+/// The publish of this view finds it, stores nothing, and this view
+/// publishes nothing more, until primacy comes back in a later view, which
+/// stores over it.
+#[compio::test]
+async fn given_a_manifest_of_a_later_view_in_the_store_when_publishing_should_stop_publishing_in_this_view()
+ {
+    let (_directory, mut partition) = Box::pin(partition_with_stored(2)).await;
+    let publisher = publisher();
+    let store = publisher.executor().store();
+    let now = IggyTimestamp::now();
+    let view = partition.consensus.view();
+    let newer = PartitionManifest {
+        writer: ManifestWriter {
+            cluster_uid: 0,
+            view: view + 1,
+        },
+        ..partition.manifest(now).unwrap()
+    };
+    store
+        .put(
+            &layout().manifest_key(&PREFIX),
+            PutBody::from_bytes(newer.encode()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
+    assert_eq!(
+        base,
+        ManifestBase::Unread,
+        "a new view reads the store first"
+    );
+
+    let outcome = publisher.publish(manifest, base, scope).await;
+    let moved = partition.finish_manifest_publish(id, &outcome, now);
+
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Deposed { by })) if by == newer.writer),
+        "{outcome:?}"
+    );
+    assert!(!moved);
+    assert_eq!(manifest_in(store).await, newer);
+    let much_later = after(now, MANIFEST_REPEAT_AFTER);
+    assert!(partition.begin_manifest_publish(much_later).is_none());
+    assert!(partition.manifest_pass_due_at().is_none());
+
+    regain_primacy(&mut partition);
+    let view = partition.consensus.view();
+    assert!(view > newer.writer.view);
+    Box::pin(published_pass(&mut partition, &publisher, much_later)).await;
+    assert_eq!(manifest_in(store).await.writer.view, view);
 }

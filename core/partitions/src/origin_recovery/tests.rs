@@ -56,6 +56,7 @@ fn manifest(floor: u64, max_timestamp: u64) -> PartitionManifest {
     PartitionManifest {
         prefix: prefix(),
         published_at: NOW,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: Some(floor),
         trim_point: None,
         segments_keyed_by_both_offsets: true,

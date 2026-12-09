@@ -32,13 +32,13 @@ use super::*;
 use crate::segment_chain::{ChainRecord, read_chain};
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
-    ExecutorDeleter, ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, ManifestPublisher,
-    ObjectDeleter, upload_segment,
+    ExecutorDeleter, ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, ManifestBase,
+    ManifestPublished, ManifestPublisher, ObjectDeleter, put_manifest, upload_segment,
 };
+use bytes::Bytes;
 use iggy_object_store::{
     InlineTierExecutor, ManifestSegment, MemoryStore, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutOptions, SegmentKey, SegmentObject, TierExecutor, TierJobHandle,
-    TierJobRequest,
+    PartitionManifest, SegmentKey, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
 };
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -153,9 +153,9 @@ struct History {
     now: IggyTimestamp,
     op: u64,
     committed_up_to: u64,
-    /// A publish whose put is in flight: its number, its manifest, and when
-    /// it started.
-    held: Option<(u64, PartitionManifest, IggyTimestamp)>,
+    /// A publish whose put is in flight: its number, its manifest, what its
+    /// put is conditional on, and when it started.
+    held: Option<(u64, PartitionManifest, ManifestBase, IggyTimestamp)>,
     steps: Vec<Step>,
 }
 
@@ -200,7 +200,7 @@ impl History {
             Step::Regain => regain_primacy(&mut self.partition),
             Step::Pass => Box::pin(self.pass()).await,
             Step::RefusedPublish => {
-                if let Some((id, _, _)) = self.partition.begin_manifest_publish(self.now) {
+                if let Some((id, _, _, _)) = self.partition.begin_manifest_publish(self.now) {
                     let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned())));
                     self.partition
                         .finish_manifest_publish(id, &refused, self.now);
@@ -208,9 +208,10 @@ impl History {
             }
             Step::HoldPublish => {
                 if self.held.is_none()
-                    && let Some((id, manifest, _)) = self.partition.begin_manifest_publish(self.now)
+                    && let Some((id, manifest, base, _)) =
+                        self.partition.begin_manifest_publish(self.now)
                 {
-                    self.held = Some((id, manifest, self.now));
+                    self.held = Some((id, manifest, base, self.now));
                 }
             }
             Step::LandPublish => Box::pin(self.land()).await,
@@ -300,12 +301,12 @@ impl History {
     /// Publish before deleting, as the cleaner stages them.
     async fn pass(&mut self) {
         let publisher = ExecutorManifestPublisher::new(self.executor.clone(), layout());
-        if let Some((id, manifest, scope)) = self.partition.begin_manifest_publish(self.now) {
-            let outcome = publisher.publish(manifest, scope).await;
+        if let Some((id, manifest, base, scope)) = self.partition.begin_manifest_publish(self.now) {
+            let outcome = publisher.publish(manifest, base, scope).await;
             self.partition
                 .finish_manifest_publish(id, &outcome, self.now);
             assert!(
-                matches!(outcome, Ok(Ok(()))),
+                matches!(outcome, Ok(Ok(ManifestPublished::Stored { .. }))),
                 "{}: {outcome:?}",
                 self.trace()
             );
@@ -328,24 +329,24 @@ impl History {
         }
     }
 
-    /// A put that was sent lands whether or not its job was cancelled since,
-    /// but only within [`MANIFEST_REPEAT_AFTER`] of its start.
+    /// A put that was sent reaches the store whether or not its job was
+    /// cancelled since, but only within [`MANIFEST_REPEAT_AFTER`] of its
+    /// start, and lands only over the manifest it was conditional on.
     async fn land(&mut self) {
-        let Some((id, manifest, started_at)) = self.held.take() else {
+        let Some((id, manifest, base, started_at)) = self.held.take() else {
             return;
         };
         let deadline =
             started_at.as_micros() + u64::try_from(MANIFEST_REPEAT_AFTER.as_micros()).unwrap();
         let outcome = if self.now.as_micros() <= deadline {
-            self.store()
-                .put(
-                    &layout().manifest_key(&manifest.prefix),
-                    PutBody::from_bytes(manifest.encode()),
-                    &PutOptions::default(),
-                )
-                .await
-                .unwrap();
-            Ok(Ok(()))
+            Ok(put_manifest(
+                self.store(),
+                &layout().manifest_key(&manifest.prefix),
+                Bytes::from(manifest.encode()),
+                manifest.writer,
+                base,
+            )
+            .await)
         } else {
             Ok(Err(ObjectStoreError::Transport("timed out".to_owned())))
         };
@@ -364,8 +365,10 @@ impl History {
             self.now.as_micros() + u64::try_from(MANIFEST_REPEAT_AFTER.as_micros()).unwrap(),
         );
         let publisher = ExecutorManifestPublisher::new(self.executor.clone(), layout());
-        while let Some((id, manifest, scope)) = self.partition.begin_manifest_publish(self.now) {
-            let outcome = publisher.publish(manifest, scope).await;
+        while let Some((id, manifest, base, scope)) =
+            self.partition.begin_manifest_publish(self.now)
+        {
+            let outcome = publisher.publish(manifest, base, scope).await;
             self.partition
                 .finish_manifest_publish(id, &outcome, self.now);
         }
@@ -437,6 +440,9 @@ impl History {
             published_at: manifest
                 .as_ref()
                 .map_or(0, |manifest| manifest.published_at),
+            writer: manifest
+                .as_ref()
+                .map_or_else(Default::default, |manifest| manifest.writer),
             floor: stored
                 .last()
                 .map(|segment| segment.end_offset)

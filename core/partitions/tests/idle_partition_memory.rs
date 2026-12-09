@@ -46,14 +46,15 @@ const WRITTEN_PARTITIONS: usize = 16;
 const REPLICAS: u8 = 3;
 /// `[partition] prepare_queue_depth` as shipped.
 const PREPARE_QUEUE_DEPTH: usize = 32;
-/// Measured at 10564 B: the 6016 B `IggyPartition` box, its slot and index
-/// entry in the shard, and 4252 B of heap. 208 B of it is the membership and
+/// Measured at 10660 B: the 6112 B `IggyPartition` box, its slot and index
+/// entry in the shard, and the heap. 208 B of it is the membership and
 /// recovery state of `VsrConsensus`: 112 B of fields and a 96 B incarnation
-/// registry for three voters. The 76 B of headroom catches the 3 KB view-change
-/// table held inline, or all 1.2 KB of the boxed session state. Const asserts
-/// next to `IggyPartition` and `VsrConsensus` pin each boxed field to the size
-/// of one pointer.
-const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 400;
+/// registry for three voters, and 32 B is what the next manifest put is
+/// conditional on and the view that deposed the primary. The 60 B of headroom
+/// catches the 3 KB view-change table held inline, or all 1.2 KB of the boxed
+/// session state. Const asserts next to `IggyPartition` and `VsrConsensus` pin
+/// each boxed field to the size of one pointer.
+const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 480;
 /// A partition in its own `Box` takes a whole mimalloc size class: 6,144 B is
 /// one, and one byte more falls into the 7,168 B class.
 const BOXED_PARTITION_BYTES_MAX: usize = 6 * 1024;
