@@ -120,6 +120,8 @@ fn given_optional_bridge_fields_when_converting_should_preserve_presence() {
         local_retention_age_value: 5,
         has_local_retention_size: false,
         local_retention_size: "unlimited".to_owned(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations {
             fresh_upload_interval_micros: 5,
             ..ffi::GeoTopicDurations::default()
@@ -214,6 +216,8 @@ fn given_raw_reset_names_when_converting_should_leave_them_to_the_server() {
         local_retention_age_value: 0,
         has_local_retention_size: false,
         local_retention_size: String::new(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations::default(),
         read_cache: ffi::TopicReadCache::default(),
         reset: vec!["max_topic_size".to_owned()],
@@ -248,6 +252,8 @@ fn given_tiering_fields_when_converting_topic_update_should_carry_them() {
         local_retention_age_value: 1_800_000_000,
         has_local_retention_size: true,
         local_retention_size: size.to_owned(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations::default(),
         read_cache: ffi::TopicReadCache::default(),
         reset: Vec::new(),
@@ -689,6 +695,37 @@ fn given_zero_and_unset_geo_durations_when_bridging_should_send_zero_and_omit_un
         Some(OptionInputValue::U64(0))
     ));
     assert!(!posted.contains_key("tombstone_grace"));
+}
+
+#[test]
+fn given_geo_mode_update_when_bridging_should_send_the_mode_and_refuse_a_reset() {
+    let update = |geo_mode: &str| {
+        RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
+            has_geo_mode: true,
+            geo_mode: geo_mode.to_owned(),
+            ..ffi::TopicUpdateOptions::default()
+        })
+    };
+
+    let switched = update("geo_tiered").expect("update options convert");
+    assert_eq!(switched.geo_mode, Some(RustGeoMode::GeoTiered));
+    let patched = switched.to_patch().expect("update encodes").set;
+    let sent = resource_options_from_wire(&patched, true).expect("options decode");
+    assert_eq!(sent.len(), 1);
+    let mode = sent
+        .get(&HeaderKey::from(OptionKey::GeoMode))
+        .map(|option| option.value.as_str().expect("string mode").to_owned());
+    assert_eq!(mode.as_deref(), Some("geo_tiered"));
+    assert!(update("tiered").is_err_and(|error| error.starts_with("invalid geo mode 'tiered'")));
+
+    let reset = RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
+        reset: vec!["geo_mode".to_owned()],
+        ..ffi::TopicUpdateOptions::default()
+    })
+    .expect("update options convert")
+    .to_patch()
+    .expect_err("a mode cannot be reset");
+    assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
 }
 
 #[test]

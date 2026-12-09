@@ -860,6 +860,9 @@ mod ffi {
         local_retention_age_value: u64,
         has_local_retention_size: bool,
         local_retention_size: String,
+        /// Set-only: a mode cannot be reset.
+        has_geo_mode: bool,
+        geo_mode: String,
         /// Set-only: none of the durations can be reset.
         geo_durations: GeoTopicDurations,
         /// Set-only, as the durations are.

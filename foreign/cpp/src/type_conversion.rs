@@ -641,6 +641,16 @@ impl ffi::StreamCreateOptions {
     }
 }
 
+/// A geo topic's mode by its catalog name, the same on create and update.
+fn parse_geo_mode(has_geo_mode: bool, geo_mode: &str) -> Result<Option<RustGeoMode>, String> {
+    has_geo_mode
+        .then(|| {
+            RustGeoMode::from_str(geo_mode)
+                .map_err(|error| format!("invalid geo mode '{geo_mode}': {error}"))
+        })
+        .transpose()
+}
+
 pub(crate) fn parse_message_expiry(kind: &str, value: u64) -> Result<RustIggyExpiry, String> {
     parse_expiry("message expiry", kind, value)
 }
@@ -783,14 +793,7 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
         } else {
             None
         };
-        let geo_mode = if options.has_geo_mode {
-            Some(
-                RustGeoMode::from_str(&options.geo_mode)
-                    .map_err(|error| format!("invalid geo mode '{}': {error}", options.geo_mode))?,
-            )
-        } else {
-            None
-        };
+        let geo_mode = parse_geo_mode(options.has_geo_mode, &options.geo_mode)?;
         let mut raw = ffi_options_to_raw(options.raw_options)?;
         if options.has_durability {
             raw.remove("durability");
@@ -892,6 +895,7 @@ impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
             local_retention_age,
             local_retention_size,
             geo_durations: options.geo_durations.into(),
+            geo_mode: parse_geo_mode(options.has_geo_mode, &options.geo_mode)?,
             read_cache: options.read_cache.into(),
             reset: ffi_reset_keys(options.reset)?,
             raw_reset: options.raw_reset.into_iter().collect(),

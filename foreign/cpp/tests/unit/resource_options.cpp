@@ -454,6 +454,11 @@ std::map<std::string, ScopeSurface> TypedSurface() {
                        .LocalRetentionSize()
                        .has_value();
                }},
+              {"geo_mode",
+               [] {
+                   return TopicUpdateOptions().SetGeoMode(iggy::GeoMode::GeoTiered).GeoMode() ==
+                          iggy::GeoMode::GeoTiered;
+               }},
               {"fresh_upload_interval", GeoDurationMember<TopicUpdateOptions>("fresh_upload_interval")},
               {"consumer_offset_upload_interval",
                GeoDurationMember<TopicUpdateOptions>("consumer_offset_upload_interval")},
