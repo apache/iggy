@@ -743,16 +743,17 @@ skip_shard_zero_for_replicas = true
 
 # TCP links to each peer replica, at most the shard count. Link j carries the
 # frames of the shards in range j, so more links spread replication over more
-# shards. Every node must run the same value: the replica handshake refuses a
-# peer that differs. Shard counts may differ between nodes. A range with fewer
+# shards. Every node must use the same effective count. If nodes with different
+# shard counts derive different values, set a common count. A range with fewer
 # shards than there are peers puts links to two peers on one shard. With
 # skip_shard_zero_for_replicas on, range 0 keeps its links off shard 0, so it
 # needs one shard more than there are peers.
-replica_connections_per_peer = 1
+# Leave commented for automatic sizing from the allocated shards and cluster roster.
+# Uncomment to use exactly one link per peer. An environment override takes precedence.
+# replica_connections_per_peer = 1
 
 # When the server runs more than one shard, exclude shard 0 from client
-# placement. Off by default: client connections are short-lived and benefit
-# from shard-0 parallelism more than replicas do.
+# placement. By default, every shard can accept delegated client sockets.
 skip_shard_zero_for_clients = false
 
 # Place no partition on shard 0, so a stall of the metadata plane there cannot

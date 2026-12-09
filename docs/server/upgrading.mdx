@@ -27,7 +27,7 @@ Compare your configuration with the [0.10 reference](/docs/server/configuration)
 - Remove `consumer_group.session_timeout`. Session expiry derives from `heartbeat.interval` with a factor of 1.2. `consumer_group.heartbeat_interval` controls membership heartbeat pacing.
 - Replace `user_id` with `username` in `http.jwt.trusted_issuers`. The mapped account must exist and cannot be root. HTTP clients and the Web UI must log in again because old self-issued access and refresh tokens are rejected.
 - Supply a valid `logging.level`. An invalid filter stops startup. Log files rotate by size, with retention and total-size cleanup.
-- Keep `cluster.coordinator.replica_connections_per_peer` identical on all nodes. Cluster membership is limited to 32 nodes.
+- Keep the replica link count identical on all nodes. Cluster membership is limited to 32 nodes.
 - Keep node clocks synchronized. Authenticated HTTP forwarding uses short-lived proofs.
 
 New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).
@@ -63,6 +63,8 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
 Revision 11 adds the `geo_link` mode of geo topics. To move from revision 8, 9 or 10 to 11, stop every node, keep its existing data directory and restart the cluster on the new build. Revisions 8, 9 and 10 cannot restart from a directory whose metadata holds a `geo_link` topic or a shadow of one.
+
+An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
 
 ## Release compatibility
 
