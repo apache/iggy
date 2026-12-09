@@ -24,13 +24,10 @@ use crate::poll_plan::{
 use crate::remote_segments::RemoteRange;
 use crate::segment::{Segment, SegmentLocation};
 use crate::{Partition, PollQueryResult, PollingArgs, PollingConsumer};
-use iggy_binary_protocol::placement;
-use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::PollingKind;
 use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::send_messages::decode_prepare_batch_trusted;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -418,32 +415,22 @@ where
         let MessageLookup::Offset { offset, .. } = *query else {
             return false;
         };
-        let segments = self.log.segments();
-        if segments.first().is_none_or(|first| {
-            first.location != SegmentLocation::Local || first.start_offset > offset
-        }) {
-            return false;
-        }
-        let placed_segment_reaches = segments.iter().any(|segment| {
-            segment.holds_placed && segment.size.as_bytes_u64() > 0 && segment.end_offset >= offset
+        let starts_local = self.log.segments().first().is_some_and(|first| {
+            first.location == SegmentLocation::Local && first.start_offset <= offset
         });
-        if placed_segment_reaches {
-            return false;
-        }
-        self.log.journal().inner.with_entries(|entries| {
-            let newest_placed = entries.iter().rev().find(|entry| {
-                super::peek_operation(entry) == Operation::SendMessages
-                    && entry
-                        .as_slice()
-                        .get(size_of::<PrepareHeader>()..)
-                        .is_some_and(placement::is_placed)
-            });
-            newest_placed.is_none_or(|entry| {
-                decode_prepare_batch_trusted(entry.as_slice()).is_ok_and(|batch| {
-                    batch.header.base_offset + u64::from(batch.header.message_count) <= offset
-                })
-            })
-        })
+        starts_local
+            && self
+                .newest_placed_offset()
+                .is_none_or(|newest| newest < offset)
+    }
+
+    /// The last offset of the newest placed batch this partition took, in a
+    /// segment or in its journal, or past it: neither side forgets a batch
+    /// that leaves. `None` when it never took one.
+    pub(crate) fn newest_placed_offset(&self) -> Option<u64> {
+        self.log
+            .newest_placed_offset()
+            .max(self.log.journal().inner.newest_placed_offset())
     }
 
     /// What a poll of this partition reads when it places its batches: its

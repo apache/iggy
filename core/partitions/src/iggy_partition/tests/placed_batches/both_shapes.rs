@@ -617,3 +617,42 @@ async fn given_copies_removed_before_a_restart_when_retention_runs_should_count_
         (messages, local_bytes + long_term_bytes, 1)
     );
 }
+
+/// A tail poll checks the newest placed batch the partition took rather than
+/// walk its segments and journal. The journal keeps it when its entries
+/// leave for the segments, and a boot finds it in the segments it recovers.
+#[compio::test]
+async fn given_placed_batches_before_whole_ones_when_they_leave_the_journal_or_the_node_boots_should_keep_the_newest_placed_offset()
+ {
+    let (_directory, mut partition, _store, _whole) =
+        Box::pin(long_term_primary_of(&[true, true, false, false, false])).await;
+    assert_eq!(partition.newest_placed_offset(), Some(1));
+    evict_journal(&mut partition);
+
+    assert_eq!(partition.newest_placed_offset(), Some(1));
+    assert!(is_placed_tier(&mut partition, PollingStrategy::offset(1)));
+    assert!(!is_placed_tier(&mut partition, PollingStrategy::offset(2)));
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, on_disk) = Box::pin(long_term_partition_on_disk(root.path())).await;
+    drop(on_disk);
+    let recovered = Box::pin(crate::load_long_term_segments(
+        &config,
+        IggyNamespace::new(1, 1, 0),
+        IggyByteSize::from(1024 * 1024u64),
+        false,
+        &PartitionStats::default(),
+        None,
+    ))
+    .await
+    .unwrap();
+    let mut booted = test_partition_with_replicas(3);
+    booted.log.retire_front().unwrap();
+    for recovered in recovered.segments {
+        booted
+            .log
+            .add_persisted_segment(recovered.segment, recovered.storage, None, None);
+    }
+
+    assert_eq!(booted.newest_placed_offset(), Some(4));
+}
