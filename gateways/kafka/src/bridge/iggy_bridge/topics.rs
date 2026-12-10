@@ -127,8 +127,9 @@ impl IggyBridge {
     ///
     /// `partition_count` is `u32`, so it cannot carry Kafka's own `CreateTopics` sentinel
     /// (`num_partitions == -1`, KIP-464 "use the broker default" - `protocol/responses.rs`
-    /// already accepts that sentinel at the wire-validation layer). The broker default is for
-    /// the first caller with a real Kafka request (`Metadata` or `CreateTopics`) to decide.
+    /// already accepts that sentinel at the wire-validation layer). The caller with a real Kafka
+    /// request (`Metadata` or `CreateTopics`) passes the broker default,
+    /// [`TopicDefaults::partition_count`](crate::bridge::TopicDefaults::partition_count).
     ///
     /// No caching: every call pays a stream-create attempt (`ensure_stream`) and a
     /// `get_topic` (two round trips once both already exist), even for a topic this same bridge

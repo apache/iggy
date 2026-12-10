@@ -182,9 +182,6 @@ pub struct GatewayConfig {
     /// Whether a `Metadata` lookup of a missing topic creates it
     /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`). Off by default.
     pub auto_topic_creation: AutoTopicCreationConfig,
-    /// Kafka's `num.partitions` (`IGGY_KAFKA_TOPIC_PARTITIONS`): the partitions of a topic that
-    /// auto topic creation makes, or a `CreateTopics` that sends -1 as its count. `None` gives 1.
-    pub topic_partitions: Option<u32>,
     /// This gateway's node id among `brokers` (`IGGY_KAFKA_NODE_ID`). Metadata names it as the
     /// leader of every partition.
     pub node_id: u16,
@@ -224,7 +221,6 @@ impl Default for GatewayConfig {
             pre_auth_timeout: Duration::from_secs(15),
             max_concurrent_authentications: 4,
             auto_topic_creation: AutoTopicCreationConfig::default(),
-            topic_partitions: None,
             node_id: DEFAULT_NODE_ID,
             brokers: Vec::new(),
             brokers_by_client_cidr: Vec::new(),
@@ -706,8 +702,7 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
-        .with_auto_topic_creation(self.config.auto_topic_creation)
-        .with_topic_partitions(self.config.topic_partitions)?;
+        .with_auto_topic_creation(self.config.auto_topic_creation);
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
         }

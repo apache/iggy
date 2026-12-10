@@ -30,10 +30,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::bridge::{DEFAULT_TOPIC_PARTITIONS, IggyBridge, MAX_TOPIC_PARTITIONS};
+use crate::bridge::IggyBridge;
 use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, Placement};
-use crate::error::{KafkaProtocolError, Result};
+use crate::error::Result;
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig, GroupMember, MAX_CLIENT_ID_BYTES};
 use crate::observability::{Pool, PoolCensus};
 use crate::protocol::acl::{
@@ -346,9 +346,6 @@ pub struct GatewayState {
     pub node_id: i32,
     /// Present only while `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` is on.
     pub(crate) auto_topic_creation: Option<AutoTopicCreator>,
-    /// Kafka's `num.partitions`, when an operator set it. Auto topic creation, a `CreateTopics`
-    /// with -1 and the broker's `DescribeConfigs` all read this one count, as in Kafka.
-    pub(crate) topic_partitions: Option<u32>,
     /// Present while the gateways share the groups through the coordinator log. It names the
     /// coordinator of each group, the leader of each partition and the controller.
     pub coordination: Option<Arc<Coordination>>,
@@ -422,7 +419,6 @@ impl GatewayState {
             cluster_id: ClusterId::random(),
             node_id: i32::from(DEFAULT_NODE_ID),
             auto_topic_creation: None,
-            topic_partitions: None,
             coordination: None,
         }
     }
@@ -465,28 +461,6 @@ impl GatewayState {
     pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Self {
         self.auto_topic_creation = config.enabled.then(AutoTopicCreator::default);
         self
-    }
-
-    /// Sets Kafka's `num.partitions`. `None` leaves it at [`DEFAULT_TOPIC_PARTITIONS`].
-    ///
-    /// # Errors
-    ///
-    /// [`KafkaProtocolError::InvalidConfig`] when `partitions` is 0 or over Iggy's per-topic cap.
-    pub fn with_topic_partitions(mut self, partitions: Option<u32>) -> Result<Self> {
-        if let Some(count) = partitions.filter(|count| !(1..=MAX_TOPIC_PARTITIONS).contains(count))
-        {
-            return Err(KafkaProtocolError::InvalidConfig(format!(
-                "the default topic partitions must be from 1 to {MAX_TOPIC_PARTITIONS}, got {count}"
-            )));
-        }
-        self.topic_partitions = partitions;
-        Ok(self)
-    }
-
-    /// The partitions of a topic created without a count.
-    #[must_use]
-    pub fn default_topic_partitions(&self) -> u32 {
-        self.topic_partitions.unwrap_or(DEFAULT_TOPIC_PARTITIONS)
     }
 
     /// Cancels the auto topic creations still running and waits up to `deadline` for them to

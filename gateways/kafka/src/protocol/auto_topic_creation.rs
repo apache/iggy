@@ -105,17 +105,12 @@ pub(crate) struct AutoTopicCreator {
 }
 
 impl AutoTopicCreator {
-    /// Starts creating `kafka_topic` with `partitions` partitions in the background, unless it is
-    /// already being created, it failed less than [`FAILED_CREATION_BACKOFF`] (or
-    /// [`REFUSED_CREATION_BACKOFF`]) ago, [`MAX_IN_FLIGHT_CREATIONS`] are running, or shutdown
-    /// began. Returns whether it started one. The caller answers `UNKNOWN_TOPIC_OR_PARTITION`
-    /// either way.
-    pub(crate) fn start(
-        &self,
-        bridge: &Arc<IggyBridge>,
-        kafka_topic: &str,
-        partitions: u32,
-    ) -> bool {
+    /// Starts creating `kafka_topic` in the background, with the partition count of the bridge's
+    /// topic defaults, unless it is already being created, it failed less than
+    /// [`FAILED_CREATION_BACKOFF`] (or [`REFUSED_CREATION_BACKOFF`]) ago,
+    /// [`MAX_IN_FLIGHT_CREATIONS`] are running, or shutdown began. Returns whether it started one.
+    /// The caller answers `UNKNOWN_TOPIC_OR_PARTITION` either way.
+    pub(crate) fn start(&self, bridge: &Arc<IggyBridge>, kafka_topic: &str) -> bool {
         if self.cancel.is_cancelled() {
             return false;
         }
@@ -123,6 +118,7 @@ impl AutoTopicCreator {
             return false;
         };
         let bridge = Arc::clone(bridge);
+        let partitions = bridge.topic_defaults().partition_count();
         let cancel = self.cancel.clone();
         let warnings = Arc::clone(&self.warnings);
         self.tasks.spawn(async move {
@@ -292,8 +288,8 @@ mod tests {
         let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
 
-        assert!(creator.start(&bridge, "orders", 1));
-        assert!(!creator.start(&bridge, "orders", 1));
+        assert!(creator.start(&bridge, "orders"));
+        assert!(!creator.start(&bridge, "orders"));
         tokio::task::yield_now().await;
 
         assert_eq!(creator.in_flight(), 1);
@@ -305,10 +301,10 @@ mod tests {
         let bridge = Arc::new(IggyBridge::offline());
 
         for index in 0..MAX_IN_FLIGHT_CREATIONS {
-            assert!(creator.start(&bridge, &format!("topic-{index}"), 1));
+            assert!(creator.start(&bridge, &format!("topic-{index}")));
         }
 
-        assert!(!creator.start(&bridge, "one-too-many", 1));
+        assert!(!creator.start(&bridge, "one-too-many"));
 
         assert_eq!(creator.in_flight(), MAX_IN_FLIGHT_CREATIONS);
     }
@@ -318,7 +314,7 @@ mod tests {
         let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
 
-        assert!(creator.start(&bridge, "orders", 1));
+        assert!(creator.start(&bridge, "orders"));
         tokio::task::yield_now().await;
         tokio::time::sleep(FAILED_CREATION_BACKOFF / 2).await;
         assert_eq!(creator.in_flight(), 1, "still backing off");
@@ -326,7 +322,7 @@ mod tests {
         tokio::time::sleep(FAILED_CREATION_BACKOFF).await;
         tokio::task::yield_now().await;
         assert_eq!(creator.in_flight(), 0);
-        assert!(creator.start(&bridge, "orders", 1));
+        assert!(creator.start(&bridge, "orders"));
     }
 
     /// The creation is in its backoff when shutdown begins, so only cancelling it ends it sooner.
@@ -334,7 +330,7 @@ mod tests {
     async fn given_a_running_creation_when_shutting_down_should_cancel_it_and_wait_for_it() {
         let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
-        assert!(creator.start(&bridge, "orders", 1));
+        assert!(creator.start(&bridge, "orders"));
         tokio::task::yield_now().await;
 
         let began = Instant::now();
@@ -350,7 +346,7 @@ mod tests {
             "the task ended and released its name"
         );
         assert!(
-            !creator.start(&bridge, "orders", 1),
+            !creator.start(&bridge, "orders"),
             "nothing starts after shutdown"
         );
     }
@@ -424,7 +420,7 @@ mod tests {
         let bridge = Arc::new(IggyBridge::offline());
         let state = gateway_with(&bridge);
         let creator = state.auto_topic_creation.as_ref().expect("creation is on");
-        assert!(creator.start(&bridge, "orders", 1));
+        assert!(creator.start(&bridge, "orders"));
         tokio::task::yield_now().await;
 
         state.shutdown_auto_topic_creation(SHUTDOWN_WAIT).await;

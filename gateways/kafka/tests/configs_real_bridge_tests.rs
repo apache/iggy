@@ -1150,6 +1150,7 @@ async fn gateway_defaults_apply_to_new_topics_and_come_back_on_a_delete() {
             retention_ms: Some(604_800_000),
             retention_bytes: Some(2_147_483_648),
             durability: Durability::Persisted,
+            partitions: None,
         },
         ..server.test_config()
     })
@@ -1639,6 +1640,7 @@ async fn alters_leave_unset_keys_and_a_replace_keeps_a_segment_size_set_at_creat
             retention_ms: Some(604_800_000),
             retention_bytes: Some(2_147_483_648),
             durability: Durability::Replicated,
+            partitions: None,
         },
         ..server.test_config()
     })
@@ -1782,11 +1784,15 @@ async fn given_configured_topic_partitions_should_report_them_and_create_with_th
     const CONFIGURED: usize = 6;
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let state = connected_state(&server)
-        .await
-        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true })
-        .with_topic_partitions(u32::try_from(CONFIGURED).ok())
-        .expect("a valid partition count");
+    let state = state_with(IggyBridgeConfig {
+        topic_defaults: TopicDefaults {
+            partitions: u32::try_from(CONFIGURED).ok(),
+            ..TopicDefaults::default()
+        },
+        ..server.test_config()
+    })
+    .await
+    .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
     let count = i32::try_from(CONFIGURED).expect("fits i32");
 
     let broker = DescribeConfigsResource::default()

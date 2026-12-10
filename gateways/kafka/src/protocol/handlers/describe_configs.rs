@@ -123,7 +123,6 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     let broker = BrokerContext {
         node_id: state.node_id,
         auto_create_topics: state.auto_topic_creation.is_some(),
-        topic_partitions: state.topic_partitions,
         config: ConfigContext::of(bridge, state.max_frame_size),
     };
     let deadline = Instant::now() + REQUEST_DEADLINE;
@@ -397,7 +396,6 @@ mod tests {
         BrokerContext {
             node_id: 2,
             auto_create_topics: true,
-            topic_partitions: None,
             config: ConfigContext {
                 defaults,
                 max_message_bytes: 8 * 1024 * 1024,

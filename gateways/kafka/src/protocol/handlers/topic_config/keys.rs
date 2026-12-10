@@ -923,8 +923,6 @@ pub fn topic_entries(
 pub struct BrokerContext<'a> {
     pub node_id: i32,
     pub auto_create_topics: bool,
-    /// Kafka's `num.partitions`, when an operator set it.
-    pub topic_partitions: Option<u32>,
     pub config: ConfigContext<'a>,
 }
 
@@ -1023,7 +1021,7 @@ fn all_broker_entries(context: &BrokerContext<'_>) -> Vec<ConfigEntry> {
         },
         configured_entry(
             ("num.partitions", ConfigType::Int),
-            context.topic_partitions.map(|count| count.to_string()),
+            defaults.partitions.map(|count| count.to_string()),
             &DEFAULT_TOPIC_PARTITIONS.to_string(),
             NUM_PARTITIONS_DOC,
         ),
@@ -1207,7 +1205,6 @@ mod tests {
         let broker = BrokerContext {
             node_id: 1,
             auto_create_topics: false,
-            topic_partitions: None,
             config: context(&defaults),
         };
         assert_eq!(
@@ -1609,7 +1606,6 @@ mod tests {
         let context = BrokerContext {
             node_id: 3,
             auto_create_topics: false,
-            topic_partitions: None,
             config: ConfigContext {
                 default_replication_factor: Some(3),
                 ..context(&defaults)
@@ -1661,7 +1657,6 @@ mod tests {
         let context = BrokerContext {
             node_id: 1,
             auto_create_topics: false,
-            topic_partitions: None,
             config: context(&defaults),
         };
         let entries = broker_entries(&context, None);
@@ -1681,12 +1676,14 @@ mod tests {
     /// entry must be the count that auto topic creation and a `CreateTopics` with -1 use.
     #[test]
     fn given_configured_topic_partitions_should_report_them_as_num_partitions() {
-        let defaults = TopicDefaults::default();
+        let defaults = TopicDefaults {
+            partitions: Some(48),
+            ..TopicDefaults::default()
+        };
         for auto_create_topics in [false, true] {
             let context = BrokerContext {
                 node_id: 1,
                 auto_create_topics,
-                topic_partitions: Some(48),
                 config: context(&defaults),
             };
             let entries = broker_entries(&context, None);

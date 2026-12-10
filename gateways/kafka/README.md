@@ -84,6 +84,12 @@ the time. A gateway without the log keeps them, as 0.2.0 did.
 `IGGY_KAFKA_TOPIC_RETENTION_MS` is new. While it is unset, a topic that the gateway creates keeps
 its records forever, as in 0.2.0, and the gateway warns at startup.
 
+`IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` now sets more than the partitions of an auto-created
+topic. It is the former name of the new `IGGY_KAFKA_TOPIC_PARTITIONS`, Kafka's `num.partitions`.
+In 0.2.0, a `CreateTopics` with `num_partitions=-1` created 1 partition whatever the variable
+held. Now it creates that many, so a deployment that sets the variable to 6 gets 6 partitions
+where it got 1.
+
 ## Run
 
 ```bash

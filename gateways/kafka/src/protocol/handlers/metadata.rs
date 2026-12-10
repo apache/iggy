@@ -348,7 +348,7 @@ fn auto_create_missing(
         } else if !is_valid_kafka_topic_name(name) {
             result.error_code = ERROR_INVALID_TOPIC_EXCEPTION;
         } else if !is_internal_topic_name(name) && !bridge.aliases_an_override(name) {
-            let _started = creator.start(bridge, name, state.default_topic_partitions());
+            let _started = creator.start(bridge, name);
         }
     }
 }
