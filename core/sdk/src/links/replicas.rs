@@ -1899,6 +1899,7 @@ mod tests {
     };
     use bytes::Bytes;
     use iggy_binary_protocol::codes::LOGIN_REGISTER_CODE;
+    use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION_MIN;
     use std::fmt::Debug;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tracing::field::{Field, Visit};
@@ -2606,6 +2607,11 @@ mod tests {
     async fn given_a_request_in_flight_on_a_bootstrap_link_that_the_primary_slot_retired_when_disconnecting_should_fail_it_at_once_and_close_the_link()
      {
         let cluster = FakeCluster::new(2);
+        // At the base protocol the sign-in needs no second bind, so only the
+        // binds of the slots wait for the release.
+        cluster
+            .protocol_version
+            .store(IGGY_PROTOCOL_VERSION_MIN, Ordering::Release);
         // No slot is ready before the release, so the metadata target is the bootstrap link.
         cluster.hold(BIND_SESSION_CODE);
         let links = links(&cluster, BALANCER, policy());
