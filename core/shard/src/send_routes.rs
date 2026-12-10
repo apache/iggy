@@ -265,15 +265,23 @@ where
         for namespace in waiting {
             loop {
                 let now = self.bus.monotonic_micros();
-                let waits_for_backlog = self
-                    .fresh_writes
-                    .routes
-                    .held
-                    .borrow()
-                    .get(&namespace)
-                    .and_then(|held| held.sends.front())
-                    .and_then(|send| send.due_at)
-                    .is_some_and(|due_at| due_at > now);
+                let waits_for_backlog = {
+                    let mut held = self.fresh_writes.routes.held.borrow_mut();
+                    let front = held
+                        .get_mut(&namespace)
+                        .and_then(|held| held.sends.front_mut());
+                    match front {
+                        Some(send) if send.due_at.is_some_and(|due_at| due_at > now) => true,
+                        Some(send) => {
+                            // A send past its delay can still wait for an
+                            // upload. Kept, its deadline would wake the pump
+                            // at once on every turn until the upload ends.
+                            send.due_at = None;
+                            false
+                        }
+                        None => false,
+                    }
+                };
                 if waits_for_backlog {
                     break;
                 }
