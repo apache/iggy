@@ -269,20 +269,26 @@ impl ServerConfig {
     /// Returns [`ConfigurationError`] when the config cannot be parsed
     /// from the configured source(s) or fails [`Validatable::validate`].
     pub async fn load() -> Result<ServerConfig, ConfigurationError> {
-        let config_path =
-            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-        let provider = ServerConfig::config_provider(&config_path);
-        let cfg: ServerConfig =
-            provider
-                .load_config()
-                .await
-                .error(|e: &configs::ConfigurationError| {
-                    format!("{COMPONENT} (error: {e}) - failed to load server config")
-                })?;
+        let cfg = Self::read().await?;
         cfg.validate().error(|e: &configs::ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate server config")
         })?;
         Ok(cfg)
+    }
+
+    /// Reads the configured settings before boot resolves a durable cluster roster.
+    ///
+    /// # Errors
+    /// Returns the provider's error if the configuration cannot be parsed.
+    pub async fn read() -> Result<Self, ConfigurationError> {
+        let config_path =
+            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+        Self::config_provider(&config_path)
+            .load_config()
+            .await
+            .error(|e: &configs::ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to load server config")
+            })
     }
 
     /// Build the file-backed config provider with the embedded default

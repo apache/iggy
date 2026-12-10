@@ -36,7 +36,7 @@ use iggy_binary_protocol::responses::consumer_groups::{
     ConsumerGroupDetailsResponse, ConsumerGroupResponse, SyncConsumerGroupResponse,
 };
 use iggy_binary_protocol::responses::messages::{
-    PartitionRouteResponse, PollMessagesResponseHeader,
+    PartitionEpochRouteResponse, PollMessagesResponseHeader,
 };
 use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse};
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName, WireOptions};
@@ -104,8 +104,9 @@ async fn connect_to_three_replicas() -> (TcpClient, Arc<FakeCluster>) {
 
 async fn connect_to_three_replicas_with(policy: ReconnectPolicy) -> (TcpClient, Arc<FakeCluster>) {
     let cluster = FakeCluster::new(3);
-    *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+    *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
         incarnation: ROUTE_INCARNATION,
+        configuration_epoch: 0,
         metadata_op: 1,
         view: 0,
         partitions_count: POLLED_PARTITION + 1,

@@ -20,6 +20,7 @@ pub mod cancel_cluster_admission;
 pub mod get_cluster_members;
 pub mod get_cluster_metadata;
 pub mod get_cluster_operation;
+pub mod place_cluster_partitions;
 
 use crate::commands::cli_command::PRINT_TARGET;
 use anyhow::Context;

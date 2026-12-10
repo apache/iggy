@@ -34,6 +34,7 @@ use super::{
 };
 use crate::IggyPartition;
 use crate::geo_positions::GeoPositions;
+use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::tiered_floor::TieredFloor;
@@ -74,7 +75,8 @@ where
         self.register_state_machine(Box::new(TieredFloor::default()))?;
         self.register_state_machine(Box::new(LongTermLog::default()))?;
         self.register_state_machine(Box::new(PeerManifests::default()))?;
-        self.register_state_machine(Box::new(GeoPositions::default()))
+        self.register_state_machine(Box::new(GeoPositions::default()))?;
+        self.register_state_machine(Box::new(Handover::default()))
     }
 
     #[must_use]

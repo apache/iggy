@@ -42,7 +42,9 @@ pub struct SegmentDeleteHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
     pub nonce: u128,
     pub namespace: u64,
     pub created_revision: u64,
@@ -95,7 +97,7 @@ impl ConsensusHeader for SegmentDeleteHeader {
         }
         if self.checksum_body != 0
             || self.release != 0
-            || self.reserved_frame != [0; 66]
+            || self.reserved_frame != [0; 58]
             || self.reserved != [0; 75]
         {
             return Err(ConsensusError::InvalidField(
@@ -131,7 +133,8 @@ mod tests {
             release: 0,
             command: Command::SegmentDelete,
             replica: 2,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             nonce: 19,
             namespace: 23,
             created_revision: 31,

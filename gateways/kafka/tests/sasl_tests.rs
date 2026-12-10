@@ -88,6 +88,7 @@ impl SaslAuthenticator for FixedCredentialAuthenticator {
                 permissions: self.permissions,
                 topic_reads: Arc::default(),
                 permissions_known: true,
+                cached_login: None,
             })
         } else {
             Err(AuthError::Rejected)
@@ -1126,6 +1127,7 @@ impl SaslAuthenticator for StallingAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         })
     }
 }
@@ -1194,6 +1196,7 @@ impl SaslAuthenticator for ConcurrencyRecordingAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         })
     }
 }
@@ -1594,6 +1597,7 @@ impl SaslAuthenticator for UnreadPermissionsAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: false,
+            cached_login: None,
         })
     }
 }

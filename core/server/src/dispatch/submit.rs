@@ -38,6 +38,8 @@ use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::{Consensus, MetadataHandle};
 use futures::future::join_all;
+
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::requests::messages::MIN_DEFERRED_POLL_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
@@ -134,6 +136,23 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                         namespace_raw = namespace.inner(),
                         up_to_offset,
                         "retention truncation not committed; the next pass decides again"
+                    );
+                }
+            }
+            shard::MetadataSubmit::ReportClusterTransition(report) => {
+                if relay_cluster_transition(&shard, &report).await || !shard.store_heir_ready(&report) {
+                    return;
+                }
+                if let Err(error) = shard
+                    .plane
+                    .metadata()
+                    .submit_report_cluster_transition_in_process(&report)
+                    .await
+                {
+                    trace!(
+                        ?error,
+                        kind = ?report.kind(),
+                        "cluster transition report not committed, the next pass reports again"
                     );
                 }
             }
@@ -669,6 +688,84 @@ where
     true
 }
 
+/// Relays a cluster transition report to the metadata primary when this node
+/// is a backup that serves its view, like [`relay_retention_truncate`]. `true`
+/// for such a backup, relayed or not, `false` in every other state, where the
+/// caller proposes in process.
+#[allow(clippy::future_not_send)]
+async fn relay_cluster_transition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: &ReportClusterTransitionRequest,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let metadata = shard.plane.metadata();
+    let Some(consensus) = metadata.consensus.as_ref() else {
+        return false;
+    };
+    if !consensus.is_normal_backup() {
+        return false;
+    }
+    let view = consensus.view();
+    let message = relay_message(
+        consensus.cluster(),
+        view,
+        consensus.node_id(),
+        Operation::ReportClusterTransition,
+        0,
+        &report.to_bytes(),
+    );
+    if let Err(error) = shard
+        .bus
+        .send_to_replica(
+            consensus.primary_node(view),
+            message.into_generic().into_frozen(),
+        )
+        .await
+    {
+        trace!(
+            ?error,
+            kind = ?report.kind(),
+            "cluster transition relay not sent, the next pass reports again"
+        );
+    }
+    true
+}
+
+/// Whether node `reporter` may report `report`. A node binds only its own
+/// disk, witnesses only its own copy, releases only its own copy and stages
+/// only its own metadata vote. The cuts and the metadata confirmation carry
+/// group evidence that the metadata state machine checks. A source primary
+/// reports others staged, never itself.
+fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> bool {
+    match *report {
+        ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
+        ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
+        | ReportClusterTransitionRequest::Released { node, .. }
+        | ReportClusterTransitionRequest::MetadataStaged { node, .. } => node == reporter,
+        ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
+            1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
+        }
+        ReportClusterTransitionRequest::Staged { staged_nodes, .. } => 1u32
+            .checked_shl(u32::from(reporter))
+            .is_some_and(|bit| staged_nodes & bit == 0),
+        ReportClusterTransitionRequest::CutCommitted { .. }
+        | ReportClusterTransitionRequest::MetadataCut { .. }
+        | ReportClusterTransitionRequest::MetadataConfirmed { .. } => true,
+        // Only the metadata primary plans a placement step or names the next
+        // claimer, and in process.
+        ReportClusterTransitionRequest::StoreDuty { node, duty } => {
+            node == reporter && !matches!(duty, WireStoreDuty::TransferClaim)
+        }
+        ReportClusterTransitionRequest::AdvancePlacement { .. } => false,
+    }
+}
+
 /// The commit position a SUCCESSFULLY COMMITTED metadata reply carries, or
 /// `None` when the frame promises the caller nothing.
 ///
@@ -856,8 +953,39 @@ async fn propose_relayed_completion<B, MJ, S, SB>(
     let header = *message.header();
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
-    // `validate` admits only the two completion operations and the truncation.
-    if header.operation == Operation::TruncatePartition {
+    // `validate` admits only the two completion operations, the truncation
+    // and the cluster transition report.
+    if header.operation == Operation::ReportClusterTransition {
+        let Ok(report) = ReportClusterTransitionRequest::decode_from(message.body()) else {
+            trace!(
+                header.replica,
+                "dropping an undecodable relayed cluster transition report"
+            );
+            return;
+        };
+        if !reports_for_itself(&report, header.replica) {
+            warn!(
+                header.replica,
+                kind = ?report.kind(),
+                "dropping a relayed cluster transition report for another node"
+            );
+            return;
+        }
+        if !shard.store_heir_ready(&report) {
+            return;
+        }
+        let applied = metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .await;
+        if !matches!(applied, Ok(true)) {
+            trace!(
+                ?applied,
+                header.replica,
+                kind = ?report.kind(),
+                "relayed cluster transition report not committed"
+            );
+        }
+    } else if header.operation == Operation::TruncatePartition {
         let Some((namespace, created_revision, up_to_offset)) =
             decode_relayed_truncation(message.body())
         else {

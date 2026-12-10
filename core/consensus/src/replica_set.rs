@@ -104,6 +104,18 @@ impl ReplicaSet {
     }
 }
 
+/// The first view after `cut_view` in which `primary` leads `members`, the
+/// view the target configuration of a move starts in. `None` when `primary`
+/// is not a member or no such view fits.
+#[must_use]
+pub fn target_view_after(cut_view: u32, members: &[u8], primary: u8) -> Option<u32> {
+    let index = u32::try_from(members.iter().position(|member| *member == primary)?).ok()?;
+    let count = u32::try_from(members.len()).ok()?;
+    let first = cut_view.checked_add(1)?;
+    let offset = (index + count - first % count) % count;
+    first.checked_add(offset)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaSetError {
     Empty,

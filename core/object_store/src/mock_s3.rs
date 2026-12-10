@@ -121,13 +121,25 @@ impl ObjectStore for MockS3Store {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        self.put_with_etag(key, body, options).await.map(drop)
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options);
         wait(self.latency.of(self.latency.put, bytes.len() as u64)).await;
         let crc32c = crc32c?;
-        self.write(|objects| objects.insert(key, bytes, crc32c, options, SystemTime::now()))
+        self.write(|objects| {
+            objects.insert(key, bytes, crc32c, options, SystemTime::now())?;
+            Ok(objects.etag(key))
+        })
     }
 
     async fn get_range(
