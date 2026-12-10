@@ -35,6 +35,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::client_info::{ClientInfo as PyClientInfo, ClientInfoDetails as PyClientInfoDetails};
 use crate::config::PyClientConfig;
 use crate::consumer::{
     Consumer as PyConsumer, ConsumerGroup as PyConsumerGroup,
@@ -471,6 +472,91 @@ impl IggyClient {
         future_into_py(py, async move {
             let stats = inner.get_stats().await.map_err(to_runtime_error)?;
             Ok(PyStats::from(stats))
+        })
+    }
+
+    /// Get the info about this client: its connection, the user it logged in
+    /// as and the consumer groups it has joined.
+    ///
+    /// Requires an authenticated session. Unlike `get_client` and
+    /// `get_clients`, it needs no permission.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClientInfoDetails`.
+    ///
+    /// Raises:
+    ///     IggyError: If the client is not connected, the session is not
+    ///         authenticated, or the request fails. Over HTTP it always
+    ///         raises `Feature is unavailable`, because the HTTP client does
+    ///         not implement it.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClientInfoDetails]", imports=("collections.abc")))]
+    fn get_me<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let client = inner.get_me().await.map_err(to_runtime_error)?;
+            Ok(PyClientInfoDetails::from(client))
+        })
+    }
+
+    /// Get the info about a connected client by its id.
+    ///
+    /// Requires an authenticated session whose user holds the `read_servers`
+    /// or `manage_servers` global permission.
+    ///
+    /// The server gathers the clients from every shard and skips a shard that
+    /// does not answer in time, so a connected client can resolve to `None`.
+    ///
+    /// Args:
+    ///     client_id: The id that `get_me` and `get_clients` report as
+    ///         `client_id`.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClientInfoDetails`, or to `None` if
+    ///     no connected client has the id.
+    ///
+    /// Raises:
+    ///     OverflowError: If `client_id` is outside the unsigned 32-bit range.
+    ///         The call raises it before it returns the awaitable.
+    ///     IggyError: If the client is not connected, the session is not
+    ///         authenticated, or the request fails. A user without the
+    ///         permission gets the unauthorized code.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClientInfoDetails | None]", imports=("collections.abc")))]
+    fn get_client<'a>(&self, py: Python<'a>, client_id: u32) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let client = inner
+                .get_client(client_id)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(client.map(PyClientInfoDetails::from))
+        })
+    }
+
+    /// Get the info about every client connected to the server node that
+    /// answers the request.
+    ///
+    /// Requires an authenticated session whose user holds the `read_servers`
+    /// or `manage_servers` global permission.
+    ///
+    /// The server gathers the clients from every shard and leaves out a shard
+    /// that does not answer in time, so the list can miss connected clients.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `list[ClientInfo]`.
+    ///
+    /// Raises:
+    ///     IggyError: If the client is not connected, the session is not
+    ///         authenticated, or the request fails. A user without the
+    ///         permission gets the unauthorized code.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[list[ClientInfo]]", imports=("collections.abc")))]
+    fn get_clients<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let clients = inner.get_clients().await.map_err(to_runtime_error)?;
+            Ok(clients
+                .into_iter()
+                .map(PyClientInfo::from)
+                .collect::<Vec<_>>())
         })
     }
 
