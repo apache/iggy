@@ -2446,6 +2446,10 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
   does not compare the shadow's incarnation with the bucket's.
+- **Peers on older builds stop following this build's manifests.** This build writes manifests
+  that 0.10.1-edge.2 and earlier builds cannot decode, so their shadows of this cluster's topics
+  take no new segment until they are upgraded. Upgrade the clusters that hold shadows first, see
+  the upgrade guide of the server.
 - **A restored topic takes the node's segment size**, not the one the lost cluster gave it.
 - **A peer follows one recovery at a time.** The rebuilt cluster names only the cluster it
   recovered, so a peer that missed a recovery refuses the cluster after it.
