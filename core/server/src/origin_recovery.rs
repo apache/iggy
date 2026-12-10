@@ -480,7 +480,7 @@ impl OriginRecovery {
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic`, and ask every linked peer what its shadow holds past them.
+    /// `topic` above the trim point of its manifest, and ask every linked peer what its shadow holds past them.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -493,7 +493,16 @@ impl OriginRecovery {
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
     ) -> Result<ProbedPartition, OriginRecoveryError> {
-        let walk = walk_stored_segments(store, layout, prefix).await?;
+        let trim_point = match read_manifest(store, layout, &prefix).await? {
+            Some(manifest) if manifest.prefix != prefix => {
+                return Err(OriginRecoveryError::LinkPlan {
+                    prefix,
+                    reason: format!("its manifest is of {:?}", manifest.prefix),
+                });
+            }
+            manifest => manifest.and_then(|manifest| manifest.trim_point),
+        };
+        let walk = walk_stored_segments(store, layout, prefix, trim_point).await?;
         let store_end = walk.end();
         let partition_id = u32::try_from(prefix.partition_id)
             .map_err(|_| OriginRecoveryError::Unrestorable(topic.key))?;

@@ -220,7 +220,8 @@ impl StoredRecoveryPlan {
     }
 }
 
-/// Walk the segments the store holds of `prefix`: see the module docs.
+/// Walk the segments the store holds of `prefix` above `trim_point`, the
+/// trim point of the partition's manifest: see the module docs.
 ///
 /// A failed HEAD says nothing of the store, so it never ends the walk: the
 /// walk sends the HEAD of a segment it needs again after a backoff, and
@@ -234,8 +235,12 @@ pub async fn walk_stored_segments<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: ObjectPrefix,
+    trim_point: Option<u64>,
 ) -> Result<StoreWalk, ObjectStoreError> {
-    let listed = list_incarnation(store, layout, &prefix).await?.segments;
+    let listed = above_trim_point(
+        list_incarnation(store, layout, &prefix).await?.segments,
+        trim_point,
+    );
     let complete: Vec<u64> = listed
         .iter()
         .filter(|(_, segment)| segment.log_size.is_some() && segment.index_size.is_some())
@@ -254,6 +259,20 @@ pub async fn walk_stored_segments<S: ObjectStore>(
         let log = head_again(store, layout, prefix, start).await?;
         logs.insert(start, log);
     }
+}
+
+/// The listed segments that start above `trim_point`. Retention trims whole
+/// segments, and the objects of a trimmed one stay in the store for
+/// [`crate::RETIRED_OBJECT_GRACE`] after the trim.
+#[must_use]
+fn above_trim_point(
+    mut listed: BTreeMap<u64, ListedSegment>,
+    trim_point: Option<u64>,
+) -> BTreeMap<u64, ListedSegment> {
+    if let Some(trim_point) = trim_point {
+        listed.retain(|&start, _| start > trim_point);
+    }
+    listed
 }
 
 /// The HEAD of the `.log` object of the segment keyed `start`, whose first
