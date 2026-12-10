@@ -52,6 +52,7 @@ use iggy_common::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -178,6 +179,9 @@ struct LinksShared {
     /// One move to shared memory at a time, so a slot sees the claim of
     /// [`Table::ipc_replica`] before it asks its server for a link.
     ipc_turn: Semaphore,
+    /// Wakes the slots that wait for another slot's claim of
+    /// [`Table::ipc_replica`] when a roster read releases it.
+    ipc_released: Notify,
     coordinator: ConnectCoordinator,
     /// Wakes a sweep in the pause between two passes when a disconnect or a
     /// shutdown stops it. Notified under the table lock, together with the
@@ -337,6 +341,7 @@ impl ReplicaLinks {
                 table: Mutex::new(table),
                 dial_permits: Semaphore::new(MAX_CONCURRENT_DIALS),
                 ipc_turn: Semaphore::new(1),
+                ipc_released: Notify::new(),
                 coordinator: ConnectCoordinator::new(),
                 sweep_stop: Notify::new(),
                 ready_links: watch::Sender::new(()),
@@ -1268,6 +1273,7 @@ impl LinksShared {
             .is_some_and(|id| !table.slots.contains_key(&id))
         {
             table.ipc_replica = None;
+            self.ipc_released.notify_waiters();
         }
         for (id, endpoint) in &wanted {
             if table.slots.contains_key(id) {
@@ -1602,8 +1608,9 @@ impl LinksShared {
 
     /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
     /// the bound session, and returns the installed link. `None` when no later
-    /// attempt on `tcp` can pass, as when another slot holds the claim of
-    /// [`Table::ipc_replica`]. It never signs in and never resets the session.
+    /// attempt on `tcp` can pass. While another slot holds the claim of
+    /// [`Table::ipc_replica`], it waits until a roster read releases it. It
+    /// never signs in and never resets the session.
     async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
         let ipc_name = self.dialer.ipc_name()?;
         let Transport::Tcp { peer } = tcp.transport() else {
@@ -1616,13 +1623,19 @@ impl LinksShared {
                 epochs.changed().await.ok()?;
                 continue;
             }
+            // Registered before the look at the claim, so a release between
+            // the look and the wait still wakes this slot.
+            let mut released = pin!(self.ipc_released.notified());
+            released.as_mut().enable();
             let turn = self.ipc_turn.acquire().await.ok()?;
             if self
                 .table()
                 .ipc_replica
                 .is_some_and(|claimed| claimed != id)
             {
-                return None;
+                drop(turn);
+                released.await;
+                continue;
             }
             let client_id = self.session.identity().ok()?.client_id;
             let cluster_name = self.table().cluster_name.clone();

@@ -1215,6 +1215,50 @@ async fn given_a_slot_on_shared_memory_when_a_roster_read_drops_its_replica_shou
     assert_eq!(links.ready_replicas(), [0, 2]);
 }
 
+/// The new node can join before the old one leaves, so the slot of the new
+/// replica first finds the claim taken.
+#[tokio::test(start_paused = true)]
+async fn given_a_replica_that_joined_while_another_held_the_claim_when_the_holder_leaves_should_move_the_new_replica()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(2), [ScriptedUpgrade::Link]);
+    links.connect().await.unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .push(node(2, &ip(2), PORT, false));
+    links
+        .refresh_roster(&slot_link(&links, 0).unwrap())
+        .await
+        .unwrap();
+    eventually("slot 2 serves on TCP", || is_tcp(&links, 2)).await;
+    sleep(QUIET).await;
+    assert!(attempts(&links, 2).is_empty(), "slot 1 holds the claim");
+
+    cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .retain(|node| node.replica_id != 1);
+    links
+        .refresh_roster(&slot_link(&links, 0).unwrap())
+        .await
+        .unwrap();
+    eventually("slot 2 moves to shared memory", || {
+        is_shared_memory(&links, 2)
+    })
+    .await;
+
+    assert!(links.uses_ipc());
+    assert_eq!(links.ready_replicas(), [0, 2]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_slot_on_shared_memory_when_a_roster_read_adds_a_replica_should_keep_it_on_tcp_without_an_attempt()
  {
