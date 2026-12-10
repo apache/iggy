@@ -383,6 +383,15 @@ impl VerifiedLink {
         &self.link
     }
 
+    /// The link bound to the checked session, for the writes that must reach
+    /// the checked cluster. Its calls fail with [`LinkError::SessionChanged`]
+    /// once the link holds another session, which [`PeerLinks::verified`]
+    /// checks again before it hands the link out.
+    #[must_use]
+    pub fn checked_link(&self) -> PeerLink {
+        self.link.bound_to(self.session)
+    }
+
     /// The `cluster_uid` of the cluster that the link reached. A caller
     /// that holds data of the peer compares it with the cluster that the
     /// data came from, which committed metadata records for a shadow
@@ -764,6 +773,7 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
         | LinkError::Rejected(_)
         | LinkError::Protocol(_)
         | LinkError::InvalidRequest(_)
+        | LinkError::SessionChanged
         | LinkError::Settings(_) => None,
     }
 }
@@ -998,6 +1008,8 @@ mod tests {
         let state = |links: &PeerLinks| links.status("dc-b").unwrap().state;
 
         links.note_failure("dc-b", &LinkError::Fenced);
+        assert_eq!(state(&links), LinkState::Connecting);
+        links.note_failure("dc-b", &LinkError::SessionChanged);
         assert_eq!(state(&links), LinkState::Connecting);
         links.note_failure("dc-b", &LinkError::Unreachable);
         assert_eq!(state(&links), LinkState::Unreachable);

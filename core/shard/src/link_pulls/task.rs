@@ -982,7 +982,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             self.events.push(Box::pin(async move {
                 let result = match links.verified(&origin).await {
                     Ok(link) if link.cluster_uid() == cluster_uid => link
-                        .link()
+                        .checked_link()
                         .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
                         .await
                         .inspect_err(|error| links.note_failure(&origin, error)),
@@ -1046,7 +1046,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.events.push(Box::pin(async move {
             let result = match links.verified(&origin).await {
                 Ok(link) if link.cluster_uid() == cluster_uid => {
-                    match link.link().send(CREATE_CONSUMER_GROUP_CODE, &request).await {
+                    match link
+                        .checked_link()
+                        .send(CREATE_CONSUMER_GROUP_CODE, &request)
+                        .await
+                    {
                         Err(LinkError::Rejected(IggyError::ConsumerGroupNameAlreadyExists(..))) => {
                             Ok(())
                         }

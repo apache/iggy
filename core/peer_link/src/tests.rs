@@ -426,6 +426,45 @@ async fn given_a_write_in_doubt_when_the_peer_drops_the_session_should_not_send_
 }
 
 #[compio::test]
+async fn given_a_link_bound_to_a_session_when_the_call_registers_another_should_send_nothing_in_it()
+{
+    let answers = RefCell::new(vec![
+        Answer::Status(IggyError::Unauthenticated),
+        Answer::Committed(9, Vec::new()),
+    ]);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation != Operation::CreateStream {
+            return None;
+        }
+        answers.borrow_mut().pop()
+    })
+    .await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let session = link.session().unwrap();
+    let bound = link.bound_to(session);
+
+    bound.send(CREATE_STREAM_CODE, &text("s")).await.unwrap();
+    let error = bound
+        .send(CREATE_STREAM_CODE, &text("t"))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, LinkError::SessionChanged));
+    assert_eq!(peer.with_operation(Operation::Register).len(), 2);
+    assert_ne!(link.session(), Some(session));
+    let writes = peer.with_operation(Operation::CreateStream);
+    assert_eq!(writes.len(), 2);
+    assert!(writes.iter().all(|write| write.header.session == 100));
+    let later = bound
+        .send(CREATE_STREAM_CODE, &text("u"))
+        .await
+        .unwrap_err();
+    assert!(matches!(later, LinkError::SessionChanged));
+    assert_eq!(peer.with_operation(Operation::CreateStream).len(), 2);
+}
+
+#[compio::test]
 async fn given_a_silent_peer_when_the_only_slot_is_taken_should_time_out_and_free_it() {
     let peer = FakePeer::start(|request| match request.payload.as_slice() {
         b"silent" => Some(Answer::Silent),
