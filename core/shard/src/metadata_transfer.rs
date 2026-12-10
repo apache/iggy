@@ -61,6 +61,7 @@ where
                     h.nonce = nonce;
                     h.group = consensus.group();
                     h.partition_incarnation = consensus.partition_incarnation();
+                    h.configuration_epoch = consensus.configuration_epoch();
                     h.size = size_of::<RequestStateTransferHeader>() as u32;
                     h.seal();
                 });
@@ -93,6 +94,7 @@ where
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
         descriptor: TransferDescriptor<'_>,
     ) -> bool
     where
@@ -135,6 +137,7 @@ where
             h.nonce = nonce;
             h.group = namespace;
             h.partition_incarnation = partition_incarnation;
+            h.configuration_epoch = configuration_epoch;
             h.size = total_size as u32;
             // The serving replica's own progress travels with every descriptor,
             // available or not: it is what lets a receiver refuse an offer from
@@ -172,6 +175,7 @@ where
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
         artifact: u32,
         offset: u64,
         len: u32,
@@ -186,6 +190,7 @@ where
                 h.nonce = nonce;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = configuration_epoch;
                 h.artifact = artifact;
                 h.offset = offset;
                 h.len = len;
@@ -224,7 +229,9 @@ where
             .as_ref()
             .is_some_and(|consensus| consensus.group() == header.group);
         if !metadata_frame {
-            return self.on_partition_request_state_transfer(msg).await;
+            return self
+                .on_partition_request_state_transfer(msg, requester)
+                .await;
         }
         let Some(ref consensus) = planes.0.consensus else {
             return;
@@ -265,11 +272,12 @@ where
             self.send_state_transfer_target(
                 cluster,
                 self_id,
-                *consensus.members(),
+                consensus.members(),
                 requester,
                 header.nonce,
                 header.group,
                 consensus.partition_incarnation(),
+                consensus.configuration_epoch(),
                 TransferDescriptor::available(
                     &offer.manifest(),
                     offer.commit_op,
@@ -297,11 +305,12 @@ where
                     .send_state_transfer_target(
                         cluster,
                         self_id,
-                        *consensus.members(),
+                        consensus.members(),
                         requester,
                         header.nonce,
                         header.group,
                         consensus.partition_incarnation(),
+                        consensus.configuration_epoch(),
                         TransferDescriptor::available(
                             &offer.manifest(),
                             offer.commit_op,
@@ -339,11 +348,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *consensus.members(),
+                    consensus.members(),
                     requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                     TransferDescriptor::unavailable(
                         matches!(
                             reason,
@@ -631,11 +641,12 @@ where
             self.send_request_state_chunk(
                 consensus.cluster(),
                 consensus.replica(),
-                *consensus.members(),
+                consensus.members(),
                 peer,
                 nonce,
                 consensus.group(),
                 consensus.partition_incarnation(),
+                consensus.configuration_epoch(),
                 artifact,
                 offset,
                 len,
@@ -818,14 +829,14 @@ where
             .as_ref()
             .is_some_and(|consensus| consensus.group() == header.group);
         if !metadata_frame {
-            return self.on_partition_request_state_chunk(msg).await;
+            return self.on_partition_request_state_chunk(msg, requester).await;
         }
         let Some(ref consensus) = planes.0.consensus else {
             return;
         };
         let cluster = consensus.cluster();
         let self_id = consensus.replica();
-        let members = *consensus.members();
+        let members = consensus.members();
 
         // Never serve a frame the receiving transport will reject: anything past
         // `max_message_size` tears down the whole replica connection, which reads
@@ -891,6 +902,7 @@ where
                             h.nonce = header.nonce;
                             h.group = header.group;
                             h.partition_incarnation = consensus.partition_incarnation();
+                            h.configuration_epoch = consensus.configuration_epoch();
                             h.artifact = header.artifact;
                             h.offset = header.offset;
                             h.size = total_size as u32;
@@ -920,11 +932,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *consensus.members(),
+                    consensus.members(),
                     requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                     TransferDescriptor::unavailable(
                         transient,
                         consensus.view(),

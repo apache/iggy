@@ -20,6 +20,7 @@
 use super::common::drain_rejected_registration;
 use crate::lifecycle::{FusedShutdown, InstanceToken, Shutdown, ShutdownToken};
 use crate::replica::auth::{ChannelBinding, EXPORTER_LABEL, EXPORTER_LEN, LinkPlacement};
+use crate::replica::handshake::ReplicaTlsCtx;
 use crate::replica::handshake::{self, ReplicaHandshakeCtx};
 use crate::replica::listener::MessageHandler;
 use crate::replica::preamble::{Preamble, write_preamble};
@@ -169,7 +170,10 @@ pub fn install_replica_inbound(
                             .map_err(|e| warn!(peer = %peer, "replica TLS accept failed: {e}"))?;
                         if !tls.certificate_matches_slot(
                             link.replica,
-                            tls_stream.get_ref().1.peer_certificates(),
+                            ReplicaTlsCtx::certificate_digest(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            ),
+                            bus.peer_directory(),
                         ) {
                             warn!(
                                 replica = link.replica,
@@ -317,8 +321,13 @@ pub fn install_replica_outbound(
                         .await
                     }
                     Some(tls) => {
-                        let Some(peer_name) = tls.peer_names.get(&peer_id).cloned().or_else(|| {
-                            bus.peer_directory()
+                        let directory = bus.peer_directory();
+                        let name = tls
+                            .peer_names
+                            .get(&peer_id)
+                            .filter(|_| directory.released_slots() & (1 << peer_id) == 0);
+                        let Some(peer_name) = name.cloned().or_else(|| {
+                            directory
                                 .peer(peer_id)
                                 .map(|peer| peer.endpoint.ip().into())
                         }) else {
@@ -339,7 +348,10 @@ pub fn install_replica_outbound(
                                 )?;
                         if !tls.certificate_matches_slot(
                             link.replica,
-                            tls_stream.get_ref().1.peer_certificates(),
+                            ReplicaTlsCtx::certificate_digest(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            ),
+                            bus.peer_directory(),
                         ) {
                             warn!(
                                 replica = link.replica,

@@ -863,6 +863,18 @@ impl MessageBag {
     /// frames that name a node id.
     #[must_use]
     pub fn sender_member(&self) -> Option<u8> {
+        self.member_frame().map(|generic| generic.header().replica)
+    }
+
+    /// The configuration epoch of its group that a consensus frame names as
+    /// its sender's. `None` for the frames [`Self::sender_member`] leaves out.
+    #[must_use]
+    pub fn sender_epoch(&self) -> Option<u64> {
+        self.member_frame()
+            .map(|generic| generic.header().configuration_epoch)
+    }
+
+    fn member_frame(&self) -> Option<&Message<GenericHeader>> {
         let generic = match self {
             Self::Prepare(message) => message.as_generic(),
             Self::PrepareOk(message) => message.as_generic(),
@@ -891,7 +903,7 @@ impl MessageBag {
             | Self::PrimaryRebalance(_)
             | Self::SegmentDelete(_) => return None,
         };
-        Some(generic.header().replica)
+        Some(generic)
     }
 
     /// Discard the classification and hand back the underlying frame.

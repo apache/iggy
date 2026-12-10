@@ -474,7 +474,7 @@ impl ModelAuthority {
 }
 
 impl JoinAuthority for ModelAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = SECRET_HEX
             .parse::<JoinGrantSecret>()
@@ -503,6 +503,7 @@ impl JoinAuthority for ModelAuthority {
             return JoinDecision::Pending;
         }
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: self.slot,
             endpoint: self.endpoint,
             directory_revision: 5,
@@ -519,8 +520,9 @@ struct MisdirectedAuthority {
 }
 
 impl JoinAuthority for MisdirectedAuthority {
-    fn decide(&self, _request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, _request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: self.slot,
             endpoint: self.endpoint.parse().expect("endpoint"),
             directory_revision: 5,
@@ -533,7 +535,7 @@ impl JoinAuthority for MisdirectedAuthority {
 struct SelfListingAuthority;
 
 impl JoinAuthority for SelfListingAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         let mut members = members();
         members.push(DirectoryMember {
             slot: request.slot,
@@ -541,6 +543,7 @@ impl JoinAuthority for SelfListingAuthority {
             endpoint: request.endpoint,
         });
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: request.slot,
             endpoint: request.endpoint,
             directory_revision: 5,

@@ -313,6 +313,7 @@ mod tests {
                 0,
                 HeartbeatState::Busy,
                 0,
+                0,
             )],
         )
         .unwrap();

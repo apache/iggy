@@ -219,6 +219,8 @@ where
     fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
         request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
+            // A grant computed before a move names a view of the old voter set.
+            && request.configuration_epoch == self.consensus.configuration_epoch()
             && request.expected_view == self.consensus.view()
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
