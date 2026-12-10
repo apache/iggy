@@ -20,5 +20,8 @@ pub mod get_cluster_operation;
 pub mod manage_cluster;
 
 pub use get_cluster_members::{ClusterMemberResponse, ClusterMembersResponse};
-pub use get_cluster_operation::{ClusterGroupProgressResponse, ClusterOperationResponse};
+pub use get_cluster_operation::{
+    ClusterGroupProgressResponse, ClusterOperationResponse, WireGroupMovement,
+    WireMetadataTransitionStatus, WireNodeStop, WirePlacementStatus,
+};
 pub use manage_cluster::ManageClusterResponse;

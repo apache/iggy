@@ -29,7 +29,7 @@ use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest
 use iggy_binary_protocol::responses::consumer_offsets::ConsumerOffsetResponse;
 use iggy_binary_protocol::responses::messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
-    PartitionRouteResponse, PollMessagesResponseHeader,
+    PartitionEpochRouteResponse, PollMessagesResponseHeader,
 };
 use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
@@ -82,8 +82,9 @@ pub(super) fn builder_on(client: TcpClient, consumer: Consumer) -> ReaderBuilder
 /// store and delete that a test does not script.
 pub(super) async fn connect_to_one_replica() -> (TcpClient, Arc<FakeCluster>) {
     let cluster = FakeCluster::new(REPLICAS);
-    *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+    *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
         incarnation: CONTEXT.incarnation,
+        configuration_epoch: 0,
         metadata_op: CONTEXT.metadata_op,
         view: VIEW,
         partitions_count: PARTITIONS_COUNT,

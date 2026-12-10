@@ -127,9 +127,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             actions.push(action);
 
             // If we are the primary candidate, record our own DVC
-            if primary_candidate == self.replica {
+            if primary_candidate == self.replica.get() {
                 let own_dvc = StoredDvc {
-                    replica: self.replica,
+                    replica: self.replica.get(),
                     log_view: self.log_view_claim(),
                     op: current_op,
                     commit,
@@ -254,7 +254,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Err(error) => {
                 tracing::warn!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     from_replica = header.replica,
                     view = header.view,
                     op = header.op,
@@ -372,7 +372,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.sent_own_do_view_change.set(true);
 
             let own_dvc = StoredDvc {
-                replica: self.replica,
+                replica: self.replica.get(),
                 log_view: self.log_view_claim(),
                 op: current_op,
                 commit,
@@ -426,7 +426,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             "beginning view probe"
         );
@@ -529,7 +529,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         );
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             ?from,
             ?to,
@@ -562,7 +562,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.is_learner() || self.status.get() != Status::Normal {
             return Vec::new();
         }
-        if header.replica == self.replica {
+        if header.replica == self.replica.get() {
             return Vec::new();
         }
         if self.primary_index(self.view.get()) == header.replica {
@@ -767,7 +767,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             target: "consensus::impls",
             plane = plane.as_str(),
             group = self.group,
-            replica = self.replica,
+            replica = self.replica.get(),
             view = self.view.get(),
             message_view = view,
             ?source,
@@ -909,7 +909,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             tracing::debug!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 view = msg_view,
                 op = msg_op,
                 incarnation = header.incarnation,
@@ -954,7 +954,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             tracing::warn!(
                 target: "consensus::impls",
                 group = self.group,
-                replica = self.replica,
+                replica = self.replica.get(),
                 current_view = self.view.get(),
                 view = msg_view,
                 op = msg_op,
@@ -966,7 +966,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         // We shouldn't process our own StartView
-        if from_replica == self.replica {
+        if from_replica == self.replica.get() {
             return Ok(Vec::new());
         }
 
@@ -1016,7 +1016,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Accept the StartView and transition to normal
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             old_view = self.view.get(),
             new_view = msg_view,
             op = msg_op,

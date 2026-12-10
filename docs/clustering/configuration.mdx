@@ -107,6 +107,8 @@ Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. 
 
 Optional client-facing address handed out in cluster metadata and leader redirects. Set it when `ip` is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive `ip`.
 
+Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the replica-plane IP of its admission, so that IP must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
+
 ### `advertised_addresses`
 
 Per-client-network overrides for split networks, where one catch-all `advertised_address` would route in-VPC clients out through the public side:
@@ -132,7 +134,7 @@ Rules and caveats:
 - Matching is **per address family**: `0.0.0.0/0` matches no IPv6 client and `::/0` matches no IPv4 client, so covering both families takes one selector per family. IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) match like their IPv4 form only at prefix length 96 or longer.
 - Matching sees the transport-level peer address, so clients behind a proxy or load balancer match the proxy's network, not their own.
 - Every `address` must be routable from inside its own `client_cidr`: leader-aware clients redial whatever address metadata advertises, and a selector pointing at an unreachable host strands them mid-redirect.
-- Prefer literal IPs over hostnames. SDKs differ in how they compare an advertised hostname against the address they dialed, and a mismatch costs a reconnect on every fresh connect.
+- Prefer literal IPs over hostnames. Some SDKs resolve an advertised hostname and compare its addresses with the address their connection reached. Others compare only the spelling. A mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
 
 ## Joining a running cluster
@@ -162,6 +164,8 @@ Before its first attempt the node creates its storage identity in the data direc
 
 The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret. The node repeats the check against `join.record` on restart. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
 
+After the metadata voters move, the authenticated join answer supplies the original formation, the current configuration epoch and its ordered voters, disk identities, replica endpoints and certificate pins. The joining disk stores these in `join.record` and uses them to catch up as a learner. Promotion requires a separate committed transition.
+
 After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
 
 An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
@@ -182,7 +186,7 @@ A node that logs this for every seed is the misconfigured one. Check that `clust
 
 An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent.
 
-A bound learner keeps its slot and replica endpoint. This release has no action that removes it, and its admission cannot be cancelled. A learner whose disk is lost cannot rejoin under its operation, so its replacement needs a new admission with a free slot and a new replica endpoint. A later release adds removal.
+Evacuation or replacement releases the named disk. A fresh admission can reuse its slot if no inherited store namespace still reserves it. Its replica endpoint must pass the join checks above. To reuse an original roster slot, start the new disk with an empty discovery list, the fresh grant and the replica addresses of the current seeds. The authenticated join answer supplies the original formation and current voters.
 
 ## Authentication and TLS
 

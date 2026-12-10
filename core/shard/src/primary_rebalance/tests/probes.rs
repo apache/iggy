@@ -241,6 +241,7 @@ async fn given_a_sent_grant_when_the_new_view_is_unseen_should_hold_the_move_unt
             metadata.observe_partition_views(&[PartitionPlacementView {
                 namespace,
                 created_revision,
+                configuration_epoch: 0,
                 view,
             }]);
         };
@@ -324,6 +325,7 @@ async fn given_a_move_inside_a_subset_group_when_the_target_holds_should_reset_i
         metadata.observe_partition_views(&[PartitionPlacementView {
             namespace,
             created_revision,
+            configuration_epoch: 0,
             view,
         }]);
     };
@@ -374,6 +376,7 @@ async fn given_a_backed_off_target_when_its_probe_move_is_lost_or_held_should_do
             metadata.observe_partition_views(&[PartitionPlacementView {
                 namespace,
                 created_revision,
+                configuration_epoch: 0,
                 view,
             }]);
         };
@@ -427,6 +430,7 @@ async fn given_an_unsent_grant_when_the_coordinator_ticks_should_plan_again_befo
             PartitionPlacementView {
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
                 view: PARTITION_VIEW,
             }
         })

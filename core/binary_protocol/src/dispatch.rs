@@ -209,6 +209,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
         "cluster.manage",
         Operation::ManageCluster,
     ),
+    CommandMeta::non_replicated(GET_PARTITION_EPOCH_ROUTE_CODE, "partition.epoch_route"),
 ];
 
 /// Lookup command metadata by command code.
@@ -287,6 +288,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         GET_CLUSTER_MEMBERS_CODE => 54,
         GET_CLUSTER_OPERATION_CODE => 55,
         MANAGE_CLUSTER_CODE => 56,
+        GET_PARTITION_EPOCH_ROUTE_CODE => 57,
         _ => return None,
     };
     Some(idx)
@@ -331,6 +333,7 @@ pub const fn lookup_by_operation(op: Operation) -> Option<&'static CommandMeta> 
         | Operation::ShadowTopic
         | Operation::ManageClusterResolved
         | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
         | Operation::CreatePartitionsWithAssignments
         | Operation::RemoveConsumerGroupMember
         | Operation::CompleteConsumerGroupRevocation

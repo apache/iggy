@@ -21,20 +21,31 @@ use crate::{
     ConfigurationEpoch, GroupConfiguration, GroupRole, Learner, LearnerSet, LocalPipeline,
 };
 use iggy_common::StorageIncarnation;
+
 use server_common::sharding::METADATA_GROUP;
+use std::rc::Rc;
 
 const LEARNER_NODE: u8 = 3;
 
-fn voter(self_node: u8, nodes: &[u8]) -> VsrConsensus<NoopBus, LocalPipeline> {
+fn voter(self_node: u8, nodes: &[u8]) -> VsrConsensus<Rc<NoopBus>, LocalPipeline> {
     VsrConsensus::with_members(
         1,
         self_node,
         ReplicaSet::new(nodes).expect("members"),
         METADATA_GROUP,
-        NoopBus,
+        Rc::new(NoopBus),
         LocalPipeline::new(),
         ConsensusClock::system(),
     )
+}
+
+fn target_configuration<const N: usize>(nodes: &[u8; N]) -> GroupConfiguration {
+    GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(nodes).expect("members"),
+        &nodes.map(|node| StorageIncarnation::from(100 + u128::from(node))),
+    )
+    .expect("target")
 }
 
 fn learners(members: &ReplicaSet) -> LearnerSet {
@@ -65,9 +76,166 @@ fn learner() -> VsrConsensus<NoopBus, LocalPipeline> {
 
 /// Recovering with a log it cannot vouch for, the state in which an
 /// ordinary replica answers a vote with an empty `DoViewChange`.
-fn barred_from_election(consensus: &VsrConsensus<NoopBus, LocalPipeline>) {
+fn barred_from_election<B: MessageBus>(consensus: &VsrConsensus<B, LocalPipeline>) {
     consensus.set_recovered_log_complete(false);
     consensus.set_recovery_election_allowed(false);
+}
+
+#[test]
+fn given_a_recovering_voter_when_entering_at_its_durable_cut_should_probe_the_target() {
+    let consensus = voter(0, &[0, 1, 2]);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0, 3]), 2)
+        .expect("enter");
+    assert!(consensus.awaits_recovery_view());
+    assert_eq!(consensus.recovery_view_awaited(), 1 << 1);
+    assert!(consensus.is_storage_recovering());
+}
+
+#[test]
+fn given_a_shared_group_when_entering_in_place_should_show_every_holder_the_target_members() {
+    let mut consensus = voter(31, &[0, 7, 31]);
+    consensus.set_view(2);
+    consensus.log_view.set(2);
+    consensus.init();
+    consensus.sequencer.set_sequence(5);
+    consensus.commit_min.set(5);
+    consensus.commit_max.set(5);
+    consensus.note_retired_nodes(1 << 0);
+    consensus.begin_storage_recovery();
+    consensus.finish_storage_recovery(5);
+    let shared = Rc::new(consensus);
+    let holder = Rc::clone(&shared);
+    let target = target_configuration(&[7, 31]);
+
+    shared
+        .enter_configuration_in_place(target, 3)
+        .expect("enters through a shared reference");
+
+    assert_eq!(holder.members().nodes(), &[7, 31]);
+    assert_eq!(
+        (holder.replica(), holder.replica_count(), holder.node_id()),
+        (1, 2, 31)
+    );
+    assert_eq!(holder.configuration_epoch(), 1);
+    assert_eq!((holder.view(), holder.log_view()), (3, 3));
+    assert_eq!(holder.primary_node(3), 31);
+    assert!(holder.is_primary());
+    assert_eq!(
+        (holder.commit_min(), holder.sequencer.current_sequence()),
+        (5, 5)
+    );
+    assert_eq!(holder.retired_nodes(), 1 << 0);
+    assert_eq!(holder.storage_recovery_head(), Some(5));
+    assert_eq!(
+        holder.enter_configuration_in_place(target, 4),
+        Err(EntryError::Epoch {
+            installed: 1,
+            target: 1
+        })
+    );
+}
+
+#[test]
+fn given_an_entered_group_when_its_state_is_written_and_its_log_certified_should_acknowledge() {
+    let consensus = voter(0, &[0, 1, 2]);
+    consensus.mark_superblock_durable(0, 0);
+    consensus.init();
+    let target = target_configuration(&[0, 1, 2, 3, 4]);
+
+    consensus
+        .enter_configuration_in_place(target, 5)
+        .expect("enters");
+    assert!(consensus.needs_superblock_persist());
+    let state = consensus.vsr_state(0, 0);
+    consensus.mark_superblock_durable(state.view, state.log_view);
+    consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+    consensus.mark_storage_recovery_durable(state.storage_recovering);
+    consensus.mark_history_certificate_durable(state.history_certificate());
+
+    assert!(
+        !consensus.needs_superblock_persist(),
+        "view {} log view {} durable {:?} adopted dirty {} certificate dirty {} recovery dirty {}",
+        consensus.view(),
+        consensus.persisted_log_view(),
+        (
+            consensus.view_durable.get(),
+            consensus.log_view_durable.get()
+        ),
+        consensus.adopted_view_dirty.get(),
+        consensus.history_certificate_needs_persist(),
+        consensus.storage_recovering_needs_persist()
+    );
+    assert!(consensus.may_acknowledge());
+    assert!(
+        !consensus.history_certified(),
+        "the caller certifies the entered log from its WAL head"
+    );
+    consensus.certify_view_log(0, 0);
+    assert!(consensus.history_certified() && !consensus.view_log_unproven());
+}
+
+#[test]
+fn given_a_source_that_committed_its_cut_when_entering_the_target_should_start_every_vote_over() {
+    let mut consensus = voter(0, &[0, 1, 2]);
+    consensus.set_view(4);
+    consensus.log_view.set(4);
+    consensus.init();
+    consensus.sequencer.set_sequence(7);
+    consensus.commit_min.set(7);
+    consensus.commit_max.set(7);
+    consensus.last_prepare_checksum.set(0xabc);
+    consensus
+        .start_view_change_from_all_replicas
+        .borrow_mut()
+        .insert(2);
+    consensus.member_unreachable.set(0b100);
+    let installs = configuration_installs();
+    let target = target_configuration(&[0, 1, 3]);
+
+    consensus.sequencer.set_sequence(8);
+    assert_eq!(
+        consensus.enter_configuration(target, 6),
+        Err(EntryError::Uncommitted { commit: 7, op: 8 })
+    );
+    consensus.sequencer.set_sequence(7);
+    let elsewhere = target_configuration(&[1, 2, 3]);
+    assert_eq!(
+        consensus.enter_configuration(elsewhere, 6),
+        Err(EntryError::NotInGroup { node: 0 })
+    );
+
+    consensus.enter_configuration(target, 6).expect("enters");
+    assert_eq!(consensus.configuration(), target);
+    assert_eq!(consensus.configuration_epoch(), 1);
+    assert!(consensus.installed_at() > installs);
+    assert_eq!((consensus.view(), consensus.log_view()), (6, 6));
+    assert_eq!(consensus.status(), Status::Normal);
+    assert!(consensus.is_primary());
+    assert_eq!(
+        (
+            consensus.commit_min(),
+            consensus.commit_max(),
+            consensus.sequencer.current_sequence(),
+            consensus.last_prepare_checksum()
+        ),
+        (7, 7, 7, 0xabc)
+    );
+    assert!(
+        consensus
+            .start_view_change_from_all_replicas
+            .borrow()
+            .is_empty()
+    );
+    assert_eq!(consensus.member_unreachable.get(), 0);
+    assert_eq!(
+        consensus.enter_configuration(target, 9),
+        Err(EntryError::Epoch {
+            installed: 1,
+            target: 1
+        })
+    );
 }
 
 #[test]
@@ -120,6 +288,18 @@ fn given_a_learner_when_every_timer_fires_should_send_nothing() {
 }
 
 #[test]
+fn given_a_restarted_learner_when_fenced_should_wait_for_no_recovery_view() {
+    let learner = learner();
+    learner.require_recovery_view();
+    assert!(!learner.awaits_recovery_view());
+    assert_eq!(learner.recovery_view_awaited(), 0);
+    assert!(!learner.is_storage_recovering());
+    for _ in 0..1_000 {
+        assert!(advance_and_tick(&learner, PlaneKind::Partitions).is_empty());
+    }
+}
+
+#[test]
 fn given_a_static_group_when_snapshotting_its_state_should_record_no_configuration() {
     let consensus = voter(1, &[0, 1, 2]);
     assert_eq!(consensus.vsr_state(0, 0).configuration, None);
@@ -155,13 +335,25 @@ fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_lear
     assert!(learner.learners().learner(LEARNER_NODE).is_some());
 }
 
+#[test]
+fn given_a_source_past_the_target_view_when_entering_should_probe_with_only_the_cut_view() {
+    let mut group = voter(0, &[0, 1, 2]);
+    group.set_view(8);
+    group
+        .enter_configuration(target_configuration(&[0, 1, 3]), 5)
+        .expect("enter");
+    assert_eq!(group.view(), 8);
+    assert_eq!(group.log_view(), 5);
+    assert!(group.awaits_recovery_view());
+}
+
 /// A voter keeps its role, so the learners it registers need not name it.
 #[test]
 fn given_a_static_voter_when_registering_learners_should_hold_them_beside_its_role() {
     let consensus = voter(1, &[0, 1, 2]);
 
     assert_eq!(
-        consensus.register_learners(learners(consensus.members())),
+        consensus.register_learners(learners(&consensus.members())),
         Ok(())
     );
 
@@ -173,6 +365,52 @@ fn given_a_static_voter_when_registering_learners_should_hold_them_beside_its_ro
     );
     assert_eq!(consensus.role_of(1), Some(GroupRole::Voter { member: 1 }));
     assert_eq!(consensus.installed_at(), 0, "the voters did not change");
+}
+
+#[test]
+fn given_a_primary_with_learners_when_its_commit_advances_should_owe_them_each_commit_once() {
+    let primary = voter(0, &[0, 1, 2]);
+    primary.init();
+    primary.commit_max.set(4);
+    primary.commit_min.set(4);
+    assert_eq!(primary.take_learner_commit(), None, "no learners");
+
+    primary
+        .register_learners(learners(&primary.members()))
+        .expect("registers");
+    let owed = primary
+        .take_learner_commit()
+        .expect("the learners lack commit 4");
+    assert_eq!(
+        (owed.group, owed.view, owed.commit, owed.replica),
+        (METADATA_GROUP, 0, 4, 0)
+    );
+    assert_eq!(primary.take_learner_commit(), None, "commit 4 was sent");
+    primary.commit_max.set(6);
+    primary.commit_min.set(6);
+    assert_eq!(
+        primary.take_learner_commit().map(|entry| entry.commit),
+        Some(6)
+    );
+    assert_eq!(primary.take_learner_commit(), None);
+
+    primary
+        .register_learners(learners(&primary.members()))
+        .expect("registers again");
+    assert_eq!(
+        primary.take_learner_commit().map(|entry| entry.commit),
+        Some(6),
+        "a newly registered set learns the current commit"
+    );
+
+    let backup = voter(1, &[0, 1, 2]);
+    backup.init();
+    backup
+        .register_learners(learners(&backup.members()))
+        .expect("registers");
+    backup.commit_max.set(4);
+    backup.commit_min.set(4);
+    assert_eq!(backup.take_learner_commit(), None, "only the primary sends");
 }
 
 /// Each install takes the next value of the process-wide counter, so a

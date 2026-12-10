@@ -60,7 +60,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Metadata keeps the adopted view beside its bound certificate; partitions
     /// store their proven claim and bind their history in the partition journal.
-    const fn persisted_log_view(&self) -> u32 {
+    pub(super) const fn persisted_log_view(&self) -> u32 {
         if self.group == METADATA_GROUP {
             self.log_view.get()
         } else if self.view_log_unproven.get() {
@@ -79,7 +79,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             storage_recovering: self.group == METADATA_GROUP && self.storage_recovering.get(),
             cluster: self.cluster,
             replica_id: self.node_id(),
-            replica_count: self.replica_count,
+            replica_count: self.replica_count.get(),
             view: self.view.get(),
             log_view: self.persisted_log_view(),
             commit_max: self.commit_max.get(),
@@ -210,7 +210,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             HistoryRecovery::Unproven => {
                 tracing::warn!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     view = self.view.get(),
                     head = head.0,
                     "metadata WAL has no history certificate that binds it; staying out of \
@@ -343,7 +343,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
-    const fn storage_recovering_needs_persist(&self) -> bool {
+    pub(super) const fn storage_recovering_needs_persist(&self) -> bool {
         self.group == METADATA_GROUP
             && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }

@@ -61,6 +61,17 @@ pub struct AppliedFrontier {
     tiered_storage_ready: AtomicBool,
     store_identity_verified: AtomicBool,
     store_claimed_by_another: AtomicBool,
+    store_mutations: AtomicU64,
+}
+
+const STORE_MUTATIONS_FENCED: u64 = 1 << 63;
+
+pub struct StoreMutation<'a>(&'a AtomicU64);
+
+impl Drop for StoreMutation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Volatile quorum evidence. Recovery restores metadata, never freshness.
@@ -128,6 +139,7 @@ impl AppliedFrontier {
             tiered_storage_ready: AtomicBool::new(false),
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
+            store_mutations: AtomicU64::new(0),
         }
     }
 
@@ -142,6 +154,26 @@ impl AppliedFrontier {
     #[must_use]
     pub fn storage_verified(&self) -> bool {
         self.storage_verified.load(Ordering::Acquire)
+    }
+
+    pub fn try_store_mutation(&self) -> Option<StoreMutation<'_>> {
+        self.store_mutations
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state < STORE_MUTATIONS_FENCED - 1).then(|| state + 1)
+            })
+            .ok()
+            .map(|_| StoreMutation(&self.store_mutations))
+    }
+
+    pub fn fence_store_mutations(&self, fenced: bool) -> bool {
+        let before = if fenced {
+            self.store_mutations
+                .fetch_or(STORE_MUTATIONS_FENCED, Ordering::AcqRel)
+        } else {
+            self.store_mutations
+                .fetch_and(!STORE_MUTATIONS_FENCED, Ordering::AcqRel)
+        };
+        before & !STORE_MUTATIONS_FENCED == 0
     }
 
     /// Record whether the partitions of this node can read their remote
@@ -448,6 +480,20 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn given_a_store_mutation_when_the_node_is_fenced_should_wait_for_it_and_refuse_new_mutations()
+    {
+        let frontier = AppliedFrontier::default();
+        let write = frontier.try_store_mutation().expect("writer active");
+        assert!(!frontier.fence_store_mutations(true));
+        assert!(frontier.try_store_mutation().is_none());
+        drop(write);
+        assert!(frontier.fence_store_mutations(true));
+        assert!(frontier.try_store_mutation().is_none());
+        frontier.fence_store_mutations(false);
+        assert!(frontier.try_store_mutation().is_some());
+    }
 
     #[test]
     fn given_each_tiering_flag_when_reading_readiness_should_need_both() {

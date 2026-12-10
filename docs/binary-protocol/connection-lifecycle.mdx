@@ -7,17 +7,22 @@ Server 0.10.0 accepts client protocol 0.12.2. Server 0.10.1-edge.2 accepts clien
 
 ## Protocol version
 
+This source checkout uses client protocol 0.12.4. The server also accepts 0.12.3 for static routes. Clients must declare epoch-aware routing to use a moved partition.
+
 The protocol version is a semver packed into one u32, 10 bits per component (each must be below 1024):
 
 ```text
-bits 31..30  reserved (zero)
+bit  31      reserved (zero)
+bit  30      ROUTES_BY_EPOCH, sent by a client
 bits 29..20  major
 bits 19..10  minor
 bits  9..0   patch
 value = major << 20 | minor << 10 | patch
 ```
 
-The server checks the packed value against its inclusive minimum and maximum, including the patch component. The SDK package has its own version number.
+The server clears the capability bit before checking the packed version against its inclusive minimum and maximum. The SDK package has its own version number.
+
+On first contact, the Rust SDK signs in with protocol 0.12.3. When the login reply advertises 0.12.4, the SDK binds that session on the same connection with 0.12.4 and bit 30 set before serving requests. Against a 0.12.3 server it uses the original partition route command (105).
 
 ## Login-register
 
@@ -31,7 +36,7 @@ Both request bodies begin with the `ClientVersionInfo` prefix, so the server can
 [sdk_version_len: u8][sdk_version: UTF-8, 1-255 bytes]
 ```
 
-`protocol_version` is the packed version of the protocol the client was built against. `sdk_name` identifies the SDK (for example `rust-sdk`, `go-sdk`). `sdk_version` is the SDK's own build version.
+`protocol_version` is the packed version of the protocol the client was built against. Bit 30 is the `ROUTES_BY_EPOCH` capability, which the version check ignores. A client sets it when it routes partition requests with GetPartitionEpochRoute (110). See [Partition routes](/docs/binary-protocol/commands#partition-routes). `sdk_name` identifies the SDK (for example `rust-sdk`, `go-sdk`). `sdk_version` is the SDK's own build version.
 
 After the prefix:
 

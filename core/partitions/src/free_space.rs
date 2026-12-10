@@ -16,7 +16,10 @@
 // under the License.
 
 use server_common::DiskUsage;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The free space a node keeps on its data disk, shared by every partition of
 /// the node and by the sampler that measures the disk.
@@ -41,6 +44,8 @@ pub struct FreeSpaceReserve {
     /// with the used bytes of another.
     sampled_total_bytes: AtomicU64,
     pending_bytes: AtomicU64,
+    transfers: AtomicUsize,
+    transfer_buffers: AtomicU64,
     /// Whether the last sample was short, for the sampler to log a crossing
     /// once. Admission reads the estimate instead.
     sampled_short: AtomicBool,
@@ -65,6 +70,8 @@ impl FreeSpaceReserve {
             usage,
             sampled_total_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
+            transfers: AtomicUsize::new(0),
+            transfer_buffers: AtomicU64::new(0),
             sampled_short: AtomicBool::new(false),
             refused_requests: AtomicU64::new(0),
         }
@@ -159,6 +166,141 @@ impl FreeSpaceReserve {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TransferSlot {
+    lease: Rc<TransferLease>,
+    pub(crate) node_permit: Option<Rc<NodeTransferSlot>>,
+}
+
+#[derive(Debug)]
+pub struct NodeTransferSlot(Arc<AtomicUsize>);
+
+impl Drop for NodeTransferSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct TransferLease {
+    shard: Rc<Cell<usize>>,
+    node: Option<Arc<FreeSpaceReserve>>,
+    disk: Cell<u64>,
+    buffers: Cell<u64>,
+}
+
+impl TransferSlot {
+    #[must_use]
+    pub fn new(shard: &Rc<Cell<usize>>) -> Self {
+        Self::acquired(shard, None, None)
+    }
+
+    pub(crate) fn try_acquire(
+        shard: &Rc<Cell<usize>>,
+        node: Option<&Arc<FreeSpaceReserve>>,
+        available: Option<&Arc<AtomicUsize>>,
+        cap: usize,
+    ) -> Option<Self> {
+        if shard.get() >= cap {
+            return None;
+        }
+        let node_permit = if let Some(available) = available {
+            available
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(1)
+                })
+                .ok()?;
+            Some(Rc::new(NodeTransferSlot(Arc::clone(available))))
+        } else {
+            None
+        };
+        if let Some(node) = node {
+            node.transfers
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                    (active < cap).then(|| active + 1)
+                })
+                .ok()?;
+        }
+        Some(Self::acquired(shard, node.cloned(), node_permit))
+    }
+
+    fn acquired(
+        shard: &Rc<Cell<usize>>,
+        node: Option<Arc<FreeSpaceReserve>>,
+        node_permit: Option<Rc<NodeTransferSlot>>,
+    ) -> Self {
+        shard.set(shard.get() + 1);
+        Self {
+            lease: Rc::new(TransferLease {
+                shard: Rc::clone(shard),
+                node,
+                disk: Cell::new(0),
+                buffers: Cell::new(0),
+            }),
+            node_permit,
+        }
+    }
+
+    pub fn staged(&self, bytes: u64) {
+        let remaining = self.lease.disk.get();
+        let used = bytes.min(remaining);
+        self.lease.disk.set(remaining - used);
+        if let Some(node) = &self.lease.node {
+            node.release_pending(used);
+        }
+    }
+
+    #[must_use]
+    pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
+        let lease = &self.lease;
+        let Some(node) = &lease.node else { return true };
+        if lease.disk.get() != 0 || lease.buffers.get() != 0 {
+            return lease.disk.get() == disk && lease.buffers.get() == buffers;
+        }
+        if node
+            .transfer_buffers
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(buffers).filter(|sum| *sum <= buffer_limit)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let admitted = node
+            .pending_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                let total = node.sampled_total_bytes.load(Ordering::Relaxed);
+                if total == u64::MAX {
+                    return None;
+                }
+                let available = total
+                    .saturating_sub(node.usage.used_bytes()?)
+                    .saturating_sub(node.reserve_bytes);
+                pending.checked_add(disk).filter(|sum| *sum <= available)
+            })
+            .is_ok();
+        if admitted {
+            lease.disk.set(disk);
+            lease.buffers.set(buffers);
+        } else {
+            node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
+        }
+        admitted
+    }
+}
+
+impl Drop for TransferLease {
+    fn drop(&mut self) {
+        self.shard.set(self.shard.get() - 1);
+        if let Some(node) = &self.node {
+            node.release_pending(self.disk.get());
+            node.transfer_buffers
+                .fetch_sub(self.buffers.get(), Ordering::Relaxed);
+            node.transfers.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +308,22 @@ mod tests {
 
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
+
+    #[test]
+    fn given_a_reserved_transfer_when_a_segment_is_staged_should_charge_its_bytes_once() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), USED)));
+        let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
+        node.observe(RESERVE + 200, USED);
+        let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1).unwrap();
+        assert!(slot.reserve(200, 50, 50));
+        drop(USAGE.charge(90));
+        slot.staged(90);
+        assert_eq!(node.free_bytes(), RESERVE);
+        assert_eq!(node.pending_bytes(), 110);
+        drop(slot);
+        assert_eq!(node.free_bytes(), RESERVE + 110);
+    }
 
     #[test]
     fn given_no_sample_when_asked_should_not_refuse() {

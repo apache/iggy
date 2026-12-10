@@ -48,6 +48,7 @@ where
         .transmute_header(|_, h: &mut RequestStartViewHeader| {
             h.command = Command::RequestStartView;
             h.partition_incarnation = consensus.partition_incarnation();
+            h.configuration_epoch = consensus.configuration_epoch();
             h.cluster = consensus.cluster();
             h.replica = consensus.replica();
             h.view = view;
@@ -86,6 +87,7 @@ where
             h.checksum_body = body_checksum;
             h.command = Command::StartView;
             h.partition_incarnation = consensus.partition_incarnation();
+            h.configuration_epoch = consensus.configuration_epoch();
             h.cluster = consensus.cluster();
             h.replica = consensus.replica();
             h.view = view;
@@ -180,6 +182,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                     .transmute_header(|_, h: &mut StartViewChangeHeader| {
                         h.command = Command::StartViewChange;
                         h.partition_incarnation = consensus.partition_incarnation();
+                        h.configuration_epoch = consensus.configuration_epoch();
                         h.cluster = cluster;
                         h.replica = self_id;
                         h.view = *view;
@@ -288,6 +291,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                             h.request = prepare_header.request;
                             h.operation = prepare_header.operation;
                             h.group = *group;
+                            h.configuration_epoch = consensus.configuration_epoch();
                             h.size = size_of::<PrepareOkHeader>() as u32;
                             h.seal();
                         });
@@ -378,6 +382,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                     *timestamp_monotonic,
                     *heartbeat_state,
                     self_id,
+                    consensus.configuration_epoch(),
                 );
                 let Some(message) =
                     commit_batch::encode_commit_batch(cluster, consensus.node_id(), &[entry])

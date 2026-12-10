@@ -23,6 +23,8 @@ use super::{
     reconcile_partition_view_divergence, split_local_actions, stalled_repair_from_op,
     view_repair_sources,
 };
+use crate::refresh_partition_dvc_suffix;
+use iggy_binary_protocol::Command;
 
 use crate::refresh_metadata_dvc_suffix;
 use crate::vsr_dispatch::{
@@ -782,24 +784,33 @@ where
             let now = self.ticks();
             let due = self
                 .learner_start_view_requested_at
-                .get()
+                .borrow()
+                .get(&header.group)
                 .is_none_or(|sent| {
-                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                    now.saturating_sub(*sent) >= consensus.request_start_view_ticks()
                 });
             if due {
-                self.learner_start_view_requested_at.set(Some(now));
+                self.learner_start_view_requested_at
+                    .borrow_mut()
+                    .insert(header.group, now);
                 let request =
                     request_start_view_message(consensus, consensus.view(), consensus.group());
                 let _ = consensus.send_to_member(header.replica, request).await;
             }
             return CommitOutcome::Ignored;
         }
+        if consensus.is_learner() {
+            self.learner_start_view_requested_at
+                .borrow_mut()
+                .remove(&header.group);
+        }
         consensus.handle_commit(header)
     }
 
-    /// Answer a metadata pull of the learner node `learner` at that node.
+    /// Answer a pull of the learner node `learner` at that node, for the
+    /// metadata group or a partition group that stages it.
     #[allow(clippy::future_not_send)]
-    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    pub(crate) async fn on_learner_pull(&self, message: MessageBag, learner: u8)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -824,11 +835,11 @@ where
                 self.serve_learner_start_view(request, learner).await;
             }
             message => tracing::debug!(
-                target: "shard",
                 shard = self.id,
                 learner,
                 command = ?message.command(),
-                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                "Node {learner} learns group {:#x}, which serves it no {:?}.",
+                message.routing().1,
                 message.command()
             ),
         }
@@ -845,19 +856,51 @@ where
     {
         let header = *request.header();
         let planes = self.plane.inner();
-        let Some(consensus) = planes
+        let namespace = IggyNamespace::from_raw(header.group);
+        let (consensus, actions, served_partition) = if let Some(consensus) = planes
             .0
             .consensus
             .as_ref()
-            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
-        else {
-            return;
+            .filter(|group| group.group() == header.group)
+        {
+            if !consensus.is_primary() {
+                return;
+            }
+            refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+            let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+            if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+                return;
+            }
+            (consensus, actions, None)
+        } else {
+            let Some(partition) = planes.1.0.get_mut_by_ns(&namespace) else {
+                return;
+            };
+            if !self.partition_incarnation_matches(
+                partition,
+                header.partition_incarnation,
+                Command::RequestStartView,
+            ) {
+                return;
+            }
+            let consensus = partition.consensus();
+            if !consensus.is_primary()
+                || !consensus.is_normal()
+                || consensus.log_view() != consensus.view()
+                || partition.read_history_is_changing()
+                || partition.requires_state_transfer()
+            {
+                return;
+            }
+            refresh_partition_dvc_suffix(partition);
+            let actions = partition
+                .consensus()
+                .handle_request_start_view(PlaneKind::Partitions, &header);
+            if actions.is_empty() || !partition.persist_superblock_if_needed().await {
+                return;
+            }
+            (partition.consensus(), actions, Some(&*partition))
         };
-        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
-        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
-        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
-            return;
-        }
         for action in actions {
             if let VsrAction::SendStartView {
                 view,
@@ -873,6 +916,9 @@ where
                     start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
                 let _ = self.bus.send_to_replica(learner, frame).await;
             }
+        }
+        if let Some(partition) = served_partition {
+            partition.note_view_served(learner);
         }
     }
 }

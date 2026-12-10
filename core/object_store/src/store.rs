@@ -130,6 +130,15 @@ pub trait ObjectStore {
         options: &PutOptions,
     ) -> impl Future<Output = Result<(), ObjectStoreError>>;
 
+    fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> impl Future<Output = Result<Option<String>, ObjectStoreError>> {
+        async { self.put(key, body, options).await.map(|()| None) }
+    }
+
     /// Reads `range` of the object under `key`, with the etag and the size of
     /// the object that the bytes come from, so a reader needs no separate
     /// head that can race with an overwrite.

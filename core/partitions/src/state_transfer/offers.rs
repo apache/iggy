@@ -26,6 +26,7 @@ use crate::IggyPartition;
 use crate::journal::RepairTailLease;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
+use crate::state_transfer::TransferPeer;
 use crate::types::PartitionsConfig;
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
@@ -51,7 +52,7 @@ where
 
     /// Pin before building the manifest: flushing and hashing can span several
     /// rounds while writes keep evicting the suffix the receiver will need.
-    pub fn retain_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    pub fn retain_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         let Some(memory) = &self.proof_walk_memory else {
             return true;
         };
@@ -79,7 +80,7 @@ where
 
     /// A descriptor is usable only while its complete post-snapshot suffix is
     /// still retained. An exhausted or expired lease needs a new nonce.
-    pub fn transfer_tail_available(&self, peer: u8, nonce: u128, commit_op: u64) -> bool {
+    pub fn transfer_tail_available(&self, peer: TransferPeer, nonce: u128, commit_op: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -106,7 +107,7 @@ where
         true
     }
 
-    pub fn touch_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    pub fn touch_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -123,7 +124,7 @@ where
     /// entry without a lease stays, and the requester then tries this donor
     /// again in place of its fallback. After a removal, a repeat pins a new
     /// lease as a first request does.
-    pub fn release_transfer_tail(&self, peer: u8, nonce: u128) {
+    pub fn release_transfer_tail(&self, peer: TransferPeer, nonce: u128) {
         let mut tails = self.served_repair_tails.borrow_mut();
         if tails.get(&peer).is_some_and(|tail| tail.nonce == nonce) {
             tails.remove(&peer);
@@ -132,7 +133,7 @@ where
 
     /// Pull repair can precede a view-fenced progress reply. Its requests keep
     /// the suffix alive without claiming that any prefix has been proven.
-    pub fn renew_transfer_tail_for_repair(&self, peer: u8, tick: u64) {
+    pub fn renew_transfer_tail_for_repair(&self, peer: TransferPeer, tick: u64) {
         if let Some(tail) = self.served_repair_tails.borrow_mut().get_mut(&peer) {
             tail.last_active_tick = tick;
         }
@@ -142,7 +143,7 @@ where
     /// Busy replies renew the lease while the receiver validates and installs.
     pub fn advance_transfer_tail(
         &self,
-        peer: u8,
+        peer: TransferPeer,
         progress: consensus::ReplicationProgress,
         tick: u64,
     ) {
@@ -828,7 +829,10 @@ where
             .repair_entry(commit_op)
             .map_or_else(Vec::new, |prepare| prepare.as_slice().to_vec());
         if self.persistence.is_some()
-            && (prepare_checksum.is_none() || (commit_op > 0 && checkpoint_prepare.is_empty()))
+            && (prepare_checksum.is_none()
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && checkpoint_prepare.is_empty()))
         {
             return Err(PartitionTransferUnavailable::MissingPrepareChecksum { op: commit_op });
         }
