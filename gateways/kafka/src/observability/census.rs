@@ -72,6 +72,9 @@ pub enum Pool {
     Authentication,
     /// Lookups of the Iggy user a client certificate names.
     CertificateLookup,
+    /// Places reserved for waits in Iggy for the next record of a topic that Fetches wait on
+    /// (`IGGY_KAFKA_RECORD_WAITS`). A place can be reserved with no wait in Iggy.
+    RecordWait,
 }
 
 impl Pool {
@@ -81,6 +84,7 @@ impl Pool {
             Self::ProduceLarge => "produce_large",
             Self::Authentication => "authentication",
             Self::CertificateLookup => "certificate_lookup",
+            Self::RecordWait => "record_wait",
         }
     }
 }
