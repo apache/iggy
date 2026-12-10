@@ -31,8 +31,8 @@ pub mod topic_map;
 pub mod topic_settings;
 
 pub use config::{
-    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridgeConfig, IggyTls, MAX_FETCH_SLOTS,
-    ProduceSessionLimits,
+    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridgeConfig, IggyTls,
+    MAX_FETCH_SLOTS, MAX_RECORD_WAITS, ProduceSessionLimits,
 };
 pub use error::BridgeError;
 pub use iggy_bridge::{
