@@ -478,10 +478,24 @@ impl ActivationState {
             return Err(ActivationError::InvalidInventory);
         }
         let (used, reserved) = operation.capacity();
-        if self.operations.len() == MAX_CLUSTER_OPERATIONS
-            || used + reserved > self.capacity().remaining
-        {
+        let mut remaining = self.capacity().remaining;
+        let mut count = self.operations.len();
+        let mut discard = Vec::new();
+        for (&generation, old) in &self.operations {
+            if count < MAX_CLUSTER_OPERATIONS && used + reserved <= remaining {
+                break;
+            }
+            if old.phase == ActivationPhase::Cancelled {
+                remaining += old.capacity().0;
+                count -= 1;
+                discard.push(generation);
+            }
+        }
+        if count >= MAX_CLUSTER_OPERATIONS || used + reserved > remaining {
             return Err(ActivationError::HistoryFull);
+        }
+        for generation in discard {
+            self.operations.remove(&generation);
         }
         let generation = operation.generation;
         self.operations.insert(generation, operation);
@@ -502,6 +516,11 @@ impl ActivationState {
         match operation.phase {
             ActivationPhase::Intent => {
                 operation.phase = ActivationPhase::Cancelled;
+                operation
+                    .groups
+                    .retain(|key, _| key.namespace == METADATA_GROUP);
+                operation.store = StoreDuties::default();
+                operation.store_duties.clear();
                 operation.cancellation = Some(request);
                 operation.updated_op = metadata_op;
                 self.active = None;
@@ -524,6 +543,9 @@ impl ActivationState {
             .operations
             .get_mut(&generation)
             .ok_or(ActivationError::OperationNotFound)?;
+        if operation.phase == ActivationPhase::Cancelled {
+            return Err(ActivationError::OutOfOrder);
+        }
         if operation.inventory_digest() != inventory_digest {
             return Err(ActivationError::InventoryMismatch);
         }
@@ -709,10 +731,9 @@ impl ClusterState {
         {
             return Err(ActivationError::StoreTransfer(successor));
         }
-        let remaining = self.activation.capacity().remaining;
-        if streams.items.len() > remaining
-            || streams.catalog_counts.topics > remaining
-            || streams.placement_index.partitions.saturating_add(1) > remaining
+        if streams.items.len() > HISTORY_ENTRIES
+            || streams.catalog_counts.topics > HISTORY_ENTRIES
+            || streams.placement_index.partitions.saturating_add(1) > HISTORY_ENTRIES
         {
             return Err(ActivationError::HistoryFull);
         }
@@ -721,7 +742,7 @@ impl ClusterState {
         self.inventory_metadata(&static_members, roster, &mut groups)?;
         if groups
             .values()
-            .any(|group| 2 * group.participants.len() + 1 > remaining)
+            .any(|group| 2 * group.participants.len() + 1 > HISTORY_ENTRIES)
         {
             return Err(ActivationError::HistoryFull);
         }
@@ -740,7 +761,7 @@ impl ClusterState {
                         .as_ref()
                         .map_or(static_members.as_slice(), |members| members.nodes());
                     charged += 1 + 2 * members.len();
-                    if charged > remaining {
+                    if charged > HISTORY_ENTRIES {
                         return Err(ActivationError::HistoryFull);
                     }
                     let key = ActivationGroupKey {
@@ -947,7 +968,6 @@ pub(crate) const fn freezes_catalog(operation: Operation) -> bool {
             | Operation::DeleteTopic
             | Operation::CreatePartitionsWithAssignments
             | Operation::DeletePartitions
-            | Operation::TruncatePartition
             | Operation::DeleteConsumerGroup
             | Operation::CompleteLifecycle
             | Operation::ShadowTopic

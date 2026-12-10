@@ -328,6 +328,7 @@ export const translateErrorCode = (code: number): string => {
     case '15046': return "Cluster node has no replica certificate pin, which this cluster requires of every voter";
     case '15051': return "Cluster node claims the store root until the claim moves to a successor";
     case '15052': return "Cluster node has store objects that it has not settled or handed to a successor";
+    case '15053': return "Release activation requires authenticated replica links";
 
     default: return 'error';
   }

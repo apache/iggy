@@ -19,7 +19,8 @@ use super::*;
 use crate::impls::metadata::IggySnapshot;
 use crate::stm::ApplyContext;
 use crate::stm::cluster::tests::{
-    STATIC_ROSTER, apply_at, cancel, client, learner_fixture, reply, report,
+    STATIC_ROSTER, apply_at, cancel, client, learner_fixture, movable, move_partition, promote,
+    reply, report,
 };
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::{
@@ -153,6 +154,11 @@ fn given_cancellation_committed_first_when_a_prior_authorization_arrives_should_
         reply(&apply_at(&mut inner, &cancelled, client(21))).operation_id,
         20
     );
+    let record = inner.cluster.activation.operation(20).unwrap();
+    assert_eq!(record.groups.len(), 1);
+    assert_eq!(record.subject_node(), Some(0));
+    assert_eq!(inner.cluster.activation.capacity().reserved, 0);
+    inner.cluster.activation.validate(21).unwrap();
     let late = report(
         &mut inner,
         ReportClusterTransitionRequest::AuthorizeActivation {
@@ -309,6 +315,7 @@ fn given_a_lost_reply_after_publication_when_retrying_should_return_the_complete
         0,
     );
     let mut op = metadata_anchor.op;
+    let mut missing = None;
     for (key, group) in operation.groups {
         let anchor = if key.namespace == METADATA_GROUP {
             metadata_anchor
@@ -316,6 +323,10 @@ fn given_a_lost_reply_after_publication_when_retrying_should_return_the_complete
             ActivationBarrier { op: 5, checksum: 7 }
         };
         for binding in group.participants {
+            if binding.role == ActivationRole::Learner {
+                missing = Some(evidence(20, key, binding, anchor));
+                continue;
+            }
             op += 1;
             assert_eq!(
                 report(&mut inner, evidence(20, key, binding, anchor), op).code,
@@ -325,6 +336,13 @@ fn given_a_lost_reply_after_publication_when_retrying_should_return_the_complete
         assert_eq!(inner.cluster.activation.level(), 1);
     }
     let finish = ReportClusterTransitionRequest::FinishActivation { generation: 20 };
+    assert_eq!(
+        report(&mut inner, finish, op + 1).code,
+        u32::from(ReportClusterTransitionResult::TransitionOutOfOrder)
+    );
+    assert_eq!(inner.cluster.activation.level(), 1);
+    op += 2;
+    assert_eq!(report(&mut inner, missing.unwrap(), op).code, 0);
     assert_eq!(report(&mut inner, finish, op + 1).code, 0);
     assert_eq!(inner.cluster.activation.level(), 2);
     assert!(inner.cluster.activation.active().is_none());
@@ -388,8 +406,7 @@ fn given_an_ordered_activation_barrier_when_capturing_should_require_the_new_sna
 }
 
 #[test]
-fn given_activation_history_when_reserving_should_accept_exact_capacity_and_refuse_one_entry_short()
-{
+fn given_activation_history_when_reserving_should_reclaim_cancelled_records_only_under_pressure() {
     let active = activated();
     let next = active.cluster.activation.active().unwrap().clone();
     let (used, reserved) = next.capacity();
@@ -405,11 +422,7 @@ fn given_activation_history_when_reserving_should_accept_exact_capacity_and_refu
         request_id: 2,
         expected_revision: 2,
     });
-    let bindings = vec![ActivationBinding {
-        slot: 0,
-        disk: StorageIncarnation::from(1),
-        role: ActivationRole::Voter,
-    }];
+    let bindings = vec![next.metadata_group().unwrap().participants[0]];
     let available_for_history = HISTORY_ENTRIES - used - reserved;
     let groups = (available_for_history - 2) / 2;
     previous.groups = BTreeMap::from([(METADATA, new_group(bindings.clone()))]);
@@ -442,8 +455,53 @@ fn given_activation_history_when_reserving_should_accept_exact_capacity_and_refu
         operations: BTreeMap::from([(2, previous)]),
         active: None,
     };
-    assert_eq!(one_short.begin(next), Err(ActivationError::HistoryFull));
-    assert!(one_short.active().is_none());
+    let mut oversized = next.clone();
+    let mut namespace = 10;
+    while oversized.groups.len() < HISTORY_ENTRIES / 2 {
+        let key = ActivationGroupKey {
+            namespace,
+            incarnation: 1,
+            configuration_epoch: 0,
+        };
+        oversized.groups.insert(key, new_group(bindings.clone()));
+        namespace += 1;
+    }
+    let before = one_short.clone();
+    assert_eq!(
+        one_short.begin(oversized),
+        Err(ActivationError::HistoryFull)
+    );
+    assert_eq!(one_short, before);
+    assert_eq!(one_short.begin(next), Ok(20));
+    assert!(one_short.operation(2).is_none());
+    assert!(exactly_enough.operation(2).is_some());
+}
+
+#[test]
+fn given_a_membership_change_when_starting_activation_should_leave_scaling_free_to_finish() {
+    let mut inner = movable();
+    assert_eq!(move_partition(&mut inner, 20, 0, &[0, 1, 3], 0).code, 0);
+    let request = activate(91, inner.cluster.revision);
+    assert_eq!(
+        apply_at(&mut inner, &request, client(21)).code,
+        u32::from(ManageClusterResult::OperationActive)
+    );
+    assert!(inner.cluster.activation.active().is_none());
+    assert!(inner.cluster.move_record(20).unwrap().is_active());
+}
+
+#[test]
+fn given_activation_intent_when_scaling_should_allow_promotion_after_cancellation() {
+    let mut inner = activated();
+    assert_eq!(
+        promote(&mut inner, 21, &[3], 0).code,
+        u32::from(ManageClusterResult::OperationActive)
+    );
+    assert_eq!(
+        apply_at(&mut inner, &cancel(92, 20, 20), client(22)).code,
+        0
+    );
+    assert_eq!(promote(&mut inner, 23, &[3], 0).code, 0);
 }
 
 #[test]

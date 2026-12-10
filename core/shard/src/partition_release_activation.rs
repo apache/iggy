@@ -48,27 +48,16 @@ pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
     };
     let namespace = partition.consensus().group();
     let incarnation = partition.created_revision();
-    let floor = if incarnation > published.updated_op {
-        PartitionReleaseFloor::Initialized(InitializedReleaseFloor {
-            generation: published.generation,
-            published_op: published.updated_op,
-            namespace,
-            incarnation,
-            level: published.target_level,
-        })
-    } else {
-        let lower = ActivationGroupKey {
-            namespace,
-            incarnation,
-            configuration_epoch: 0,
-        };
-        let upper = ActivationGroupKey {
-            configuration_epoch: u64::MAX,
-            ..lower
-        };
-        let Some((key, group)) = published.groups.range(lower..=upper).next_back() else {
-            return;
-        };
+    let lower = ActivationGroupKey {
+        namespace,
+        incarnation,
+        configuration_epoch: 0,
+    };
+    let upper = ActivationGroupKey {
+        configuration_epoch: u64::MAX,
+        ..lower
+    };
+    let floor = if let Some((key, group)) = published.groups.range(lower..=upper).next_back() {
         let (Some(proof), Some(authorized_op), Some(inventory_digest)) = (
             group.barrier,
             published.dispatch_authorized_op,
@@ -89,6 +78,14 @@ pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
             },
             op: proof.op,
             checksum: proof.checksum,
+        })
+    } else {
+        PartitionReleaseFloor::Initialized(InitializedReleaseFloor {
+            generation: published.generation,
+            published_op: published.updated_op,
+            namespace,
+            incarnation,
+            level: published.target_level,
         })
     };
     partition.enforce_release_floor(floor);

@@ -1547,3 +1547,7 @@
   code: 15052
   format: "cluster node has store objects that it has not settled or handed to a successor"
   fields: []
+- name: ClusterActivationRequiresAuth
+  code: 15053
+  format: "release activation requires authenticated replica links"
+  fields: []

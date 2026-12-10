@@ -111,7 +111,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 #[cfg(any(test, feature = "simulator"))]
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 use twox_hash::XxHash3_64;
 
@@ -180,7 +180,7 @@ pub type CheckpointSpawner = Rc<dyn Fn(CheckpointJob)>;
 /// once the metadata it came from is gone.
 pub struct CheckpointJob {
     lease: OwnedLocalGateGuard,
-    capture: MetadataCapture,
+    capture: Option<MetadataCapture>,
     capture_time: Duration,
     /// Whether a requester held an offer of the snapshot that this job
     /// replaces. The job then leaves the WAL in place, see
@@ -1186,6 +1186,7 @@ pub struct SnapshotCoordinator<M> {
     /// No job starts while `commit_min` is below this op, see
     /// [`CHECKPOINT_JOB_RETRY_DIVISOR`].
     job_retry_op: Cell<u64>,
+    activation_retry: Cell<Option<(Instant, Duration)>>,
     /// Timings of the durable checkpoint at this op, taken by the side that trims
     /// the WAL to it and logs its completion.
     untrimmed_timings: Cell<Option<(u64, CheckpointTimings)>>,
@@ -1229,6 +1230,7 @@ impl<M> SnapshotCoordinator<M> {
             superblock_checkpoint_op: Cell::new(0),
             failed_jobs: Cell::new(0),
             job_retry_op: Cell::new(0),
+            activation_retry: Cell::new(None),
             untrimmed_timings: Cell::new(None),
         }
     }
@@ -1403,6 +1405,16 @@ impl<M> SnapshotCoordinator<M> {
     fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
         self.failed_jobs.set(self.failed_jobs.get() + 1);
         self.hold_next_job_back(commit_min, slot_count);
+    }
+
+    fn back_off_activation_checkpoint(&self, now: Instant) {
+        let delay = self
+            .activation_retry
+            .get()
+            .map_or(Duration::from_millis(250), |(_, previous)| {
+                (previous * 2).min(Duration::from_secs(30))
+            });
+        self.activation_retry.set(Some((now + delay, delay)));
     }
 
     /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`

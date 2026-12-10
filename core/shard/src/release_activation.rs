@@ -293,14 +293,10 @@ where
                 .partition_scan
                 .filter(|(generation, _)| *generation == activation.generation)
                 .map_or(Unbounded, |(_, cursor)| Excluded(cursor));
-            let mut inspected = activation
-                .groups
-                .range((start, Unbounded))
-                .take(PARTITION_BATCH);
+            let inspected = activation.groups.range((start, Unbounded));
             let mut last = None;
             let mut plans = Vec::new();
-            for (key, group) in &mut inspected {
-                last = Some((activation.generation, *key));
+            for (key, group) in inspected {
                 if key.namespace == METADATA_GROUP
                     || self
                         .partition_shards
@@ -325,6 +321,10 @@ where
                             inventory_digest: activation.inventory_digest(),
                         },
                     ));
+                    if plans.len() == PARTITION_BATCH {
+                        last = Some((activation.generation, *key));
+                        break;
+                    }
                 }
             }
             coordinator.partition_scan = last;

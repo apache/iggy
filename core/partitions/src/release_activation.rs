@@ -149,7 +149,6 @@ impl PartitionReleaseFloor {
             };
             return (floor.generation != 0
                 && floor.published_op > floor.generation
-                && floor.incarnation > floor.published_op
                 && floor.level > 1
                 && floor.namespace != METADATA_GROUP)
                 .then_some(Self::Initialized(floor));

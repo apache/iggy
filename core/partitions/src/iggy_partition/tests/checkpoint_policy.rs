@@ -592,7 +592,7 @@ async fn given_a_partition_created_after_publication_when_checkpointing_should_k
     let (mut born, _) = recording_partition_at(0, 1);
     born.register_builtin_state_machines().unwrap();
     born.set_partition_dir(directory.path().to_string_lossy().into_owned());
-    born.set_created_revision(65);
+    born.set_created_revision(4);
     born.open_persistence().await.unwrap();
 
     let floor = crate::release_activation::PartitionReleaseFloor::Initialized(
@@ -613,7 +613,7 @@ async fn given_a_partition_created_after_publication_when_checkpointing_should_k
     let (mut recovered, _) = recording_partition_at(0, 1);
     recovered.register_builtin_state_machines().unwrap();
     recovered.set_partition_dir(directory.path().to_string_lossy().into_owned());
-    recovered.set_created_revision(65);
+    recovered.set_created_revision(4);
     recovered.open_persistence().await.unwrap();
     recovered.enforce_release_floor(floor);
     assert!(!recovered.requires_state_transfer());

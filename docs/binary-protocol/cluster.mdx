@@ -430,6 +430,8 @@ Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, 
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
+Revision 13 requires a coordinated restart from revision 12. The client protocol adds release activation status at 0.12.5. The manage-cluster action kind is 18. Transition kinds 25 through 29 are dispatch authorization, a durable crossing, publication, the metadata barrier and readiness, respectively. Readiness travels on the current authenticated replica link. The partition barrier uses command kind 12 and machine ID 6. Once the corresponding barrier crosses, metadata snapshots use format 25 and partition checkpoints use format 10.
+
 The offset artifact also retains partition history, retry state and producer state. These internal readability windows do not provide migration from a 0.9 data directory. Use the [upgrade procedure](/docs/server/upgrading).
 
 The [header definitions](https://github.com/apache/iggy/blob/server-0.10.0/core/binary_protocol/src/consensus/header.rs) and [command registry](https://github.com/apache/iggy/blob/server-0.10.0/core/binary_protocol/src/consensus/command.rs) define the layouts. The [replica transport](https://github.com/apache/iggy/tree/server-0.10.0/core/message_bus/src/replica) implements preamble admission and authentication.

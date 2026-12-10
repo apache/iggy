@@ -329,6 +329,7 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterVoterCertificateUnpinned = 15046
     case clusterStoreClaimHeld = 15051
     case clusterStoreObjectsHeld = 15052
+    case clusterActivationRequiresAuth = 15053
 }
 
 extension IggyErrorCode {
@@ -637,6 +638,7 @@ extension IggyErrorCode {
         case .clusterVoterCertificateUnpinned: "cluster_voter_certificate_unpinned"
         case .clusterStoreClaimHeld: "cluster_store_claim_held"
         case .clusterStoreObjectsHeld: "cluster_store_objects_held"
+        case .clusterActivationRequiresAuth: "cluster_activation_requires_auth"
         }
     }
 }

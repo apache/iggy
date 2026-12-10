@@ -3278,6 +3278,17 @@ func (e ClusterStoreObjectsHeld) Is(target error) bool {
 	return ok
 }
 
+type ClusterActivationRequiresAuth struct{}
+
+func (e ClusterActivationRequiresAuth) Error() string {
+	return "release activation requires authenticated replica links"
+}
+func (e ClusterActivationRequiresAuth) Code() Code { return 15053 }
+func (e ClusterActivationRequiresAuth) Is(target error) bool {
+	_, ok := target.(ClusterActivationRequiresAuth)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3575,6 +3586,7 @@ var (
 	ErrClusterVoterCertificateUnpinned            = ClusterVoterCertificateUnpinned{}
 	ErrClusterStoreClaimHeld                      = ClusterStoreClaimHeld{}
 	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
+	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
 )
 
 type Code uint32
@@ -3876,6 +3888,7 @@ const (
 	ClusterVoterCertificateUnpinnedCode            Code = 15046
 	ClusterStoreClaimHeldCode                      Code = 15051
 	ClusterStoreObjectsHeldCode                    Code = 15052
+	ClusterActivationRequiresAuthCode              Code = 15053
 )
 
 func (c Code) String() string {
@@ -4472,6 +4485,8 @@ func (c Code) String() string {
 		return "ClusterStoreClaimHeld"
 	case ClusterStoreObjectsHeldCode:
 		return "ClusterStoreObjectsHeld"
+	case ClusterActivationRequiresAuthCode:
+		return "ClusterActivationRequiresAuth"
 	default:
 		return "Unknown error code"
 	}
@@ -5071,6 +5086,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterStoreClaimHeld
 	case ClusterStoreObjectsHeldCode:
 		return ErrClusterStoreObjectsHeld
+	case ClusterActivationRequiresAuthCode:
+		return ErrClusterActivationRequiresAuth
 	default:
 		return ErrError
 	}

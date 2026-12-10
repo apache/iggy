@@ -122,6 +122,7 @@ where
         if checkpoint_boundary(CheckpointBoundary::SuperblockWritten).is_err() {
             return;
         }
+        coordinator.activation_retry.set(None);
         coordinator
             .untrimmed_timings
             .set(Some((checkpoint_op, timings)));
@@ -170,7 +171,12 @@ where
         if coordinator.superblock_checkpoint_op.get() >= barrier_op {
             return true;
         }
-        if consensus.commit_min() >= barrier_op {
+        if consensus.commit_min() >= barrier_op
+            && coordinator
+                .activation_retry
+                .get()
+                .is_none_or(|(deadline, _)| consensus.message_bus().monotonic_now() >= deadline)
+        {
             self.start_checkpoint_job(consensus, journal, true);
         }
         false
@@ -205,7 +211,17 @@ where
             return;
         };
         let capture_started = Instant::now();
-        let Some(capture) = self.capture_checkpoint(consensus, coordinator) else {
+        let retry_pairing = force
+            && coordinator.checkpoint_unpaired()
+            && coordinator.last_checkpoint().0 == commit_min;
+        let capture = if retry_pairing {
+            None
+        } else if let Some(capture) = self.capture_checkpoint(consensus, coordinator) {
+            Some(capture)
+        } else {
+            if force {
+                coordinator.back_off_activation_checkpoint(consensus.message_bus().monotonic_now());
+            }
             lease.release();
             return;
         };
@@ -277,25 +293,38 @@ where
             lease.release();
             return false;
         };
-        let checkpoint_op = capture.sequence_number;
-        let Some(timings) = self
-            .persist_checkpoint(
-                consensus,
-                coordinator,
-                capture,
-                capture_time,
-                CheckpointOrigin::Job,
-            )
-            .await
-        else {
+        let checkpoint_op = capture.as_ref().map_or_else(
+            || coordinator.last_checkpoint().0,
+            |capture| capture.sequence_number,
+        );
+        let persisted = if let Some(capture) = capture {
+            let timings = self
+                .persist_checkpoint(
+                    consensus,
+                    coordinator,
+                    capture,
+                    capture_time,
+                    CheckpointOrigin::Job,
+                )
+                .await;
+            if let Some(timings) = timings {
+                coordinator
+                    .untrimmed_timings
+                    .set(Some((checkpoint_op, timings)));
+            }
+            timings.is_some()
+        } else {
+            self.pair_checkpoint_at_commit(consensus, coordinator).await;
+            coordinator.superblock_checkpoint_op.get() >= checkpoint_op
+        };
+        if !persisted {
             let slot_count = journal.handle().slot_count().unwrap_or(0);
             coordinator.record_failed_job(consensus.commit_min(), slot_count as u64);
+            coordinator.back_off_activation_checkpoint(consensus.message_bus().monotonic_now());
             lease.release();
             return false;
-        };
-        coordinator
-            .untrimmed_timings
-            .set(Some((checkpoint_op, timings)));
+        }
+        coordinator.activation_retry.set(None);
         lease.release();
         #[cfg(test)]
         if checkpoint_boundary(CheckpointBoundary::SuperblockWritten).is_err() {

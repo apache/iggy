@@ -73,6 +73,14 @@ A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`,
 
 Scaling follows a fixed order. To scale out, admit the node as a learner, promote it to a metadata voter, then move partitions onto it with a [redistribution](/docs/sdk/cluster-placement). A partition move cuts over to a node only once it votes in the metadata group. To scale in, evacuate the node, which moves every copy off it, then remove it from the metadata voters last.
 
+## Activate a release level
+
+Call the Rust method `activate_release(&ActivateRelease { request_id, expected_revision, source_level: 1, target_level: 2 })` or send `POST /cluster/activations` with those four fields. In JSON, encode the request ID as a 32-digit hexadecimal string. Read the expected revision from cluster members. Keep the request and retry it unchanged if the reply is lost. Read the returned operation ID with `get_cluster_operation`. Binary clients need protocol 0.12.5 to read activation status.
+
+The operation waits for authenticated readiness from the frozen participants. Error 15053 (`ClusterActivationRequiresAuth`) means the cluster needs authenticated replica links. While activation is pending or in progress, membership changes and catalog changes such as creating topics or changing partition assignments fail with `ClusterOperationActive` (15002). Applications that create topics on demand can retry after the operation finishes or is cancelled. Partition truncation can continue. Finish open placement, voter, and lifecycle changes before activation.
+
+Operation status reports the number of groups with durable receipts from every participant, the total groups, the blocking disk when known, and history capacity. Each partition reserves one entry plus two per participant. The 32,768-entry budget also covers metadata and store duties. An inventory too large to fit returns `ClusterHistoryFull` before activation starts. Cancellation releases the partition inventory and preserves the request identities until a later activation needs the space. An evicted request retried with its original revision fails with `ClusterRevisionChanged`.
+
 ## Retry a membership change
 
 Every change carries a request identity and an expected revision. Keep the `AdmitClusterNode` or `CancelClusterAdmission` value and send it again unchanged after a timeout, a reconnect or a new login: the cluster checks the request identity before the revision and returns the operation the first attempt started, with `existing` set. That reply does not say whether the operation is still pending, so read it with `get_cluster_operation` to see whether it was bound, cancelled or expired since.
@@ -85,7 +93,7 @@ A retry is answered from the request identity until its operation is dropped to 
 
 | SDK | Methods |
 | --- | --- |
-| Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission`, `promote_metadata_voters`, `remove_metadata_voter`, and the placement methods of [Cluster Placement](/docs/sdk/cluster-placement) |
+| Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission`, `promote_metadata_voters`, `remove_metadata_voter`, `activate_release`, and the placement methods of [Cluster Placement](/docs/sdk/cluster-placement) |
 
 The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters` and `POST /cluster/metadata/voters/remove`.
 
