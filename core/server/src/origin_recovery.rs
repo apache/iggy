@@ -486,7 +486,9 @@ impl OriginRecovery {
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic` above the trim point of its manifest, and ask every linked peer what its shadow holds past them.
+    /// `topic` above the trim point of its manifest, and ask every linked
+    /// peer what its shadow holds past them, or past the trim point when
+    /// retention removed every segment.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -589,7 +591,13 @@ impl OriginRecovery {
         };
         let tail_from = source.map(|(peer, _)| peers[peer].0.clone());
         let plan = match stored {
-            Some(plan) if plan.segments == walk.segments && plan.cutover() == cutover => plan,
+            Some(plan)
+                if plan.trim_point == walk.trim_point
+                    && plan.segments == walk.segments
+                    && plan.cutover() == cutover =>
+            {
+                plan
+            }
             stale => {
                 let attempt = rand::random::<u128>();
                 let tail = match source {
@@ -624,6 +632,7 @@ impl OriginRecovery {
                     retired_cluster_uid: retired,
                     attempt,
                     prefix,
+                    trim_point: walk.trim_point,
                     segments: walk.segments.clone(),
                     tail,
                 };

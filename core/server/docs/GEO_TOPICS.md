@@ -1786,7 +1786,8 @@ For each partition of each `geo_link` topic that the lost cluster held:
   first one and stops at the first segment that does not follow
   the one before it, that lacks its index, its metadata or its checksum, or that does not start
   where a marked gap ends. The report lists where it stopped and how many segments it left out.
-- **The tail** past the last segment it took, from the linked shadow topic of a peer. The
+- **The tail** past the last segment it took, or past the trim point when retention removed
+  every segment, from the linked shadow topic of a peer. The
   recovery asks every peer that it has a link to for its shadow of the partition, over the link,
   and takes the tail from the one whose shadow ends highest. Of two that end at the same offset
   it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
