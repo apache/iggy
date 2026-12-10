@@ -578,6 +578,49 @@ fn given_a_batch_whose_checksum_fails_when_read_should_hand_over_the_ones_before
     assert_eq!(step.next, NextRead::AfterBackoff);
 }
 
+/// A record of `count` messages at `base_offset` whose header claims
+/// `claimed`, with the checksum of the batch it was.
+fn damaged(base_offset: u64, count: u32, claimed: u64) -> FetchedBatch {
+    let mut record = record(0, base_offset, 0, count);
+    let mut header = BatchHeader::decode(&record).unwrap();
+    header.base_offset = claimed;
+    header.encode_into(&mut record[..BATCH_HEADER_SIZE]);
+    let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+    buffer.extend_from_slice(&record);
+    FetchedBatch::from_buffer(buffer).unwrap()
+}
+
+#[test]
+fn given_a_damaged_first_record_that_claims_a_later_offset_when_read_should_skip_nothing_and_read_it_again()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 10, reply(vec![damaged(10, 1, 50)], 60, 51));
+
+    assert!(step.handovers.is_empty());
+    assert!(step.skips.is_empty());
+    assert_eq!(step.starts_at, None);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.fetch_from(10), 10);
+}
+
+#[test]
+fn given_a_damaged_record_that_claims_an_earlier_offset_after_a_good_one_when_read_should_resume_after_the_good_one()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(
+        &mut follow,
+        10,
+        reply(vec![batch(10, 2), damaged(12, 2, 11)], 13, 14),
+    );
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert!(step.skips.is_empty());
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.fetch_from(12), 12);
+}
+
 #[test]
 fn given_the_pumps_answer_to_a_handover_when_handled_should_stop_only_once_primacy_is_lost() {
     let mut follow = PartitionFollow::new();
