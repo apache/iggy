@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iggy/bdd/go/tests/env"
 	"github.com/apache/iggy/foreign/go/client"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -34,7 +33,7 @@ import (
 
 func createAuthorizedConnection() iggcon.Client {
 	cli := createClient()
-	username, password := env.RootCredentials()
+	username, password := rootCredentials()
 	_, err := cli.LoginUser(context.Background(), username, password)
 	if err != nil {
 		panic(err)
@@ -45,7 +44,7 @@ func createAuthorizedConnection() iggcon.Client {
 func createClient() iggcon.Client {
 	cli, err := client.NewIggyClient(
 		client.WithTcp(
-			tcp.WithServerAddress(env.ServerAddress()),
+			tcp.WithServerAddress(serverAddress()),
 		),
 	)
 	if err != nil {

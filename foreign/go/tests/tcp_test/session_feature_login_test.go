@@ -20,14 +20,13 @@ package tcp_test
 import (
 	"context"
 
-	"github.com/apache/iggy/bdd/go/tests/env"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
 
 var _ = ginkgo.Describe("LOGIN FEATURE:", func() {
-	rootUsername, rootPassword := env.RootCredentials()
+	rootUsername, rootPassword := rootCredentials()
 
 	ginkgo.When("user is already logged in", func() {
 		ginkgo.Context("and tries to log with correct data", func() {

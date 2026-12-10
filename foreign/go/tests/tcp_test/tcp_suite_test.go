@@ -18,15 +18,19 @@
 package tcp_test
 
 import (
+	"os"
 	"testing"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
 
+// TestTcp runs the specs of this folder against the server at IGGY_TCP_ADDRESS,
+// signed in with IGGY_ROOT_USERNAME and IGGY_ROOT_PASSWORD.
 func TestTcp(t *testing.T) {
-	//there should be no conflicts, but clean up iggy/local_data from time to time
-	//this assumes there is a running iggy server
+	if os.Getenv(addressVariable) == "" {
+		t.Skip("set IGGY_TCP_ADDRESS, IGGY_ROOT_USERNAME and IGGY_ROOT_PASSWORD to run the TCP suite against a server")
+	}
 	gomega.RegisterFailHandler(ginkgo.Fail)
 	ginkgo.RunSpecs(t, "My Feature Suite")
 }
