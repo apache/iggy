@@ -291,6 +291,11 @@ impl IggyIndexReader {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use compio::io::AsyncWriteAtExt;
@@ -336,14 +341,27 @@ mod tests {
         let count = reader.entry_count().await.expect("entry count");
         assert_eq!(count, 3);
 
-        let at_or_below = |result: Option<IggyIndex>| result.map(|entry| entry.offset);
-        let lookup = reader.offset_lower_bound(count, 25).await.expect("lookup");
+        let at_or_below =
+            |result: Option<(IggyIndex, Option<u64>)>| result.map(|(entry, _)| entry.offset);
+        let lookup = reader
+            .offset_lower_bound_with_successor(count, 25)
+            .await
+            .expect("lookup");
         assert_eq!(at_or_below(lookup), Some(20));
-        let exact = reader.offset_lower_bound(count, 20).await.expect("lookup");
+        let exact = reader
+            .offset_lower_bound_with_successor(count, 20)
+            .await
+            .expect("lookup");
         assert_eq!(at_or_below(exact), Some(20));
-        let below_range = reader.offset_lower_bound(count, 5).await.expect("lookup");
+        let below_range = reader
+            .offset_lower_bound_with_successor(count, 5)
+            .await
+            .expect("lookup");
         assert!(below_range.is_none());
-        let above_range = reader.offset_lower_bound(count, 35).await.expect("lookup");
+        let above_range = reader
+            .offset_lower_bound_with_successor(count, 35)
+            .await
+            .expect("lookup");
         assert_eq!(at_or_below(above_range), Some(30));
 
         let _ = std::fs::remove_dir_all(&dir);

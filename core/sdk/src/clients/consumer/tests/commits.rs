@@ -18,6 +18,7 @@
 //! The commit and shutdown tests of the consumer.
 
 use std::convert::identity;
+use std::future::ready;
 use std::iter::repeat_n;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -76,7 +77,7 @@ const EACH_MESSAGE: CommitPolicy = CommitPolicy::Auto(AutoCommit {
     after: CommitAfter::Delivery,
 });
 /// Longer than any test, so only the close or the shutdown stores.
-const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+const NEVER: Duration = Duration::from_hours(24);
 /// The batch that the counting tests yield.
 const BATCH: [u64; 3] = [0, 1, 2];
 
@@ -97,7 +98,7 @@ async fn default_consumer_does_not_commit_delivered_messages() {
         Some(BATCH[2])
     );
     assert_eq!(consumer.get_last_stored_offset(POLLED_PARTITION), None);
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<(u32, u64)>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -120,7 +121,7 @@ async fn flush_should_not_move_a_higher_stored_offset_back_under_replay() {
 
     progress.flush_counted().await.unwrap();
 
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<(u32, u64)>::new());
     assert_eq!(
         consumer.get_last_stored_offset(POLLED_PARTITION),
         Some(STORED)
@@ -535,7 +536,7 @@ async fn given_auto_commit_after_processing_when_a_handler_fails_should_end_the_
     let (mut consumer, _cluster) = reading_consumer(auto(CommitAfter::Processing), &[&BATCH]).await;
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(
+    let outcome = timeout(
         TEST_BUDGET,
         consumer.consume_messages(&FailAt(BATCH[1]), receiver),
     )
@@ -543,7 +544,7 @@ async fn given_auto_commit_after_processing_when_a_handler_fails_should_end_the_
     .unwrap();
 
     assert_eq!(
-        consumed,
+        outcome,
         Err(ReadError::new(Some(POLLED_PARTITION), IggyError::Error))
     );
     assert_eq!(
@@ -760,7 +761,7 @@ async fn given_on_read_when_a_store_starts_after_the_shutdown_should_fail_and_se
         .await;
 
     assert_eq!(stored, Err(IggyError::InvalidConfiguration));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<(u32, u64)>::new());
 }
 
 /// The close refuses each new store from its start, also while it waits for a store on the
@@ -844,7 +845,7 @@ async fn given_on_read_and_a_store_left_unpolled_before_its_write_when_shutting_
         "the shutdown goes on without a store that nothing polls"
     );
     assert_eq!(stored, Err(IggyError::InvalidConfiguration));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<(u32, u64)>::new());
 }
 
 /// The start of the shutdown ends the retries of the read for the owner of a commit refused as
@@ -1005,19 +1006,16 @@ async fn given_on_read_when_shutting_down_before_a_yield_should_rewind_before_th
 
         consumer.shutdown().await.unwrap();
 
-        match first.checked_sub(1) {
-            Some(before) => {
-                assert_eq!(stored_offsets(&cluster), [(POLLED_PARTITION, before)]);
-                assert!(deleted_partitions(&cluster).is_empty());
-            }
-            None => {
-                assert!(stored_offsets(&cluster).is_empty());
-                assert_eq!(
-                    deleted_partitions(&cluster),
-                    [POLLED_PARTITION],
-                    "no offset comes before the start of the partition"
-                );
-            }
+        if let Some(before) = first.checked_sub(1) {
+            assert_eq!(stored_offsets(&cluster), [(POLLED_PARTITION, before)]);
+            assert_eq!(deleted_partitions(&cluster), Vec::<u32>::new());
+        } else {
+            assert_eq!(stored_offsets(&cluster), Vec::<(u32, u64)>::new());
+            assert_eq!(
+                deleted_partitions(&cluster),
+                [POLLED_PARTITION],
+                "no offset comes before the start of the partition"
+            );
         }
     }
 }
@@ -1047,7 +1045,7 @@ async fn given_a_lost_committing_fetch_when_shutting_down_should_store_the_deliv
     consumer.shutdown().await.unwrap();
 
     assert_eq!(stored_offsets(&cluster), [(POLLED_PARTITION, DELIVERED)]);
-    assert!(deleted_partitions(&cluster).is_empty());
+    assert_eq!(deleted_partitions(&cluster), Vec::<u32>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1098,7 +1096,10 @@ struct RecordCounted {
 }
 
 impl MessageConsumer for RecordCounted {
-    async fn consume(&self, received: ReceivedMessage) -> Result<(), IggyError> {
+    fn consume(
+        &self,
+        received: ReceivedMessage,
+    ) -> impl Future<Output = Result<(), IggyError>> + Send {
         self.counted
             .lock()
             .unwrap()
@@ -1112,7 +1113,7 @@ impl MessageConsumer for RecordCounted {
                 .send(())
                 .unwrap();
         }
-        Ok(())
+        ready(Ok(()))
     }
 }
 
@@ -1120,11 +1121,14 @@ impl MessageConsumer for RecordCounted {
 struct FailAt(u64);
 
 impl MessageConsumer for FailAt {
-    async fn consume(&self, received: ReceivedMessage) -> Result<(), IggyError> {
+    fn consume(
+        &self,
+        received: ReceivedMessage,
+    ) -> impl Future<Output = Result<(), IggyError>> + Send {
         if received.message.header.offset == self.0 {
-            return Err(IggyError::Error);
+            return ready(Err(IggyError::Error));
         }
-        Ok(())
+        ready(Ok(()))
     }
 }
 

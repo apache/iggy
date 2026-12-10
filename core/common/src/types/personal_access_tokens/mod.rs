@@ -26,16 +26,33 @@ use std::sync::Arc;
 
 const SIZE: usize = 50;
 
+/// A personal access token as the server stores it: the hash of the token,
+/// never the token itself.
 #[derive(Clone, Debug)]
 pub struct PersonalAccessToken {
+    /// The user that the token logs in as.
     pub user_id: UserId,
+    /// The name that the user gave the token.
     pub name: Arc<str>,
+    /// BLAKE3 hash of the raw token in hex, see [`Self::hash_token`].
     pub token: Arc<str>,
+    /// When the token stops logging in, `None` for never.
     pub expiry_at: Option<IggyTimestamp>,
 }
 
 impl PersonalAccessToken {
-    // Raw token is generated and returned only once
+    /// A new token of `user_id` named `name`, and the raw token. The raw
+    /// token is returned only here, the stored token holds its hash.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidPersonalAccessTokenExpiry` when the expiry ends past the last
+    /// representable timestamp.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the system random source fails, see
+    /// [`Self::mint_raw_and_hash`].
     pub fn new(
         user_id: UserId,
         name: &str,
@@ -61,7 +78,15 @@ impl PersonalAccessToken {
     /// body; replicas decode and store it directly via
     /// [`Self::raw`]. Calling [`Self::new`] inside the state-machine apply
     /// would re-roll `ring::rand` per replica and diverge state.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the system random source fails.
     #[must_use]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the public signature has no error path, and a token without system randomness is guessable"
+    )]
     pub fn mint_raw_and_hash() -> (String, String) {
         let mut buffer: [u8; SIZE] = [0; SIZE];
         let system_random = ring::rand::SystemRandom::new();
@@ -71,6 +96,8 @@ impl PersonalAccessToken {
         (token, hash)
     }
 
+    /// A token from its stored parts, with the hash that the primary minted.
+    #[must_use]
     pub fn raw(
         user_id: UserId,
         name: &str,
@@ -85,17 +112,24 @@ impl PersonalAccessToken {
         }
     }
 
+    /// Whether the token no longer logs in at `now`.
+    #[must_use]
     pub fn is_expired(&self, now: IggyTimestamp) -> bool {
-        match self.expiry_at {
-            None => false,
-            Some(expiry_at) => expiry_at.as_micros() <= now.as_micros(),
-        }
+        self.expiry_at
+            .is_some_and(|expiry_at| expiry_at.as_micros() <= now.as_micros())
     }
 
+    /// The hash that the server stores for the raw `token`.
+    #[must_use]
     pub fn hash_token(token: &str) -> String {
         hash::calculate_256(token.as_bytes())
     }
 
+    /// The time at which a token created at `now` with `expiry` expires,
+    /// `None` when it never expires.
+    ///
+    /// # Errors
+    ///
     /// `InvalidPersonalAccessTokenExpiry` when the expiry ends past the last representable timestamp.
     pub fn calculate_expiry_at(
         now: IggyTimestamp,
@@ -128,7 +162,7 @@ mod tests {
                 .expect("a never-expiring token has no expiry to overflow");
         assert_eq!(&*personal_access_token.name, name);
         assert!(!personal_access_token.token.is_empty());
-        assert!(!raw_token.is_empty());
+        assert_ne!(raw_token, "");
         assert_ne!(&*personal_access_token.token, raw_token);
         assert_eq!(
             &*personal_access_token.token,

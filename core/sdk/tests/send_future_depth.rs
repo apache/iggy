@@ -22,6 +22,11 @@
 //! build.
 
 #![recursion_limit = "72"]
+#![allow(
+    clippy::future_not_send,
+    reason = "the Send proof of these futures runs past the recursion limit and fails the build \
+              with E0275"
+)]
 
 use iggy::prelude::{
     DirectConfig, IggyClient, IggyError, IggyProducer, Partitioning, SendMessagesResponse,

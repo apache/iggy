@@ -76,7 +76,9 @@ pub const LONG_TERM_SWEEP_DEAD_MAX: usize = 65_536;
 /// The first and the last offset of a long-term segment, which is all that
 /// [`LongTermObject::classify`] reads of one.
 pub trait SegmentSpan {
+    /// The first offset of the segment.
     fn start_offset(&self) -> u64;
+    /// The last offset of the segment.
     fn end_offset(&self) -> u64;
 }
 
@@ -156,7 +158,9 @@ impl LongTermObject {
         match Self::classify(segments, start_offset, end_offset) {
             Self::Unannounced if names(registered, start_offset, end_offset) => Self::Registered,
             Self::Unannounced if names(expired, start_offset, end_offset) => Self::Dead,
-            classified => classified,
+            classified @ (Self::Listed | Self::Registered | Self::Unannounced | Self::Dead) => {
+                classified
+            }
         }
     }
 }
@@ -174,8 +178,11 @@ fn names<S: SegmentSpan>(spans: &[S], start_offset: u64, end_offset: u64) -> boo
 /// whose registration expired.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LongTermNames {
+    /// The listed segments.
     pub segments: Vec<(u64, u64)>,
+    /// The objects registered for a command that will list them.
     pub registered: Vec<(u64, u64)>,
+    /// The objects whose registration expired.
     pub expired: Vec<(u64, u64)>,
 }
 
@@ -246,7 +253,7 @@ impl DeadObjects {
     /// queue for as long as the view lasts.
     pub fn queue(&mut self, object: (u64, u64), died_at: ManifestProgress) {
         if self.queued() < LONG_TERM_SWEEP_DEAD_MAX && !self.waiting.contains_key(&object) {
-            self.unpublished.entry(object).or_insert(died_at);
+            let _: &mut ManifestProgress = self.unpublished.entry(object).or_insert(died_at);
         }
     }
 
@@ -257,7 +264,7 @@ impl DeadObjects {
         self.unpublished.retain(|object, died_at| {
             let left_out = *died_at <= stored;
             if left_out {
-                waiting.insert(*object, now.as_micros());
+                let _: Option<u64> = waiting.insert(*object, now.as_micros());
             }
             !left_out
         });
@@ -279,7 +286,7 @@ impl DeadObjects {
     pub fn settle(&mut self, sent: &[(u64, u64)], failed: &[(u64, u64)]) {
         for object in sent {
             if !failed.contains(object) {
-                self.waiting.remove(object);
+                let _: Option<u64> = self.waiting.remove(object);
             }
         }
     }
@@ -391,16 +398,16 @@ where
         let taken_at = self.long_term_progress();
         let stored = self.stored_manifest_progress();
         let names = self.long_term_log().map(LongTermLog::names);
-        let deletes = self.long_term_deletes_of_this_view();
+        let view_deletes = self.long_term_deletes_of_this_view();
         // An expiry leaves the manifest as it is, so the objects it made
         // dead wait from the first pass that finds a manifest of the state.
         if let Some(stored) = stored {
-            deletes.dead.manifest_stored(stored, now);
+            view_deletes.dead.manifest_stored(stored, now);
         }
-        if deletes.running.is_some() {
+        if view_deletes.running.is_some() {
             return None;
         }
-        let (work, running) = if deletes.sweep_due(now) {
+        let (work, running) = if view_deletes.sweep_due(now) {
             (
                 ObjectDeleteWork::SweepLongTerm {
                     log: names.unwrap_or_default(),
@@ -408,7 +415,7 @@ where
                 RunningLongTermDelete::Sweep { taken_at },
             )
         } else {
-            let due = deletes.dead.due(now);
+            let due = view_deletes.dead.due(now);
             if due.is_empty() {
                 return None;
             }

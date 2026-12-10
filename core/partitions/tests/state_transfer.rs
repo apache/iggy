@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Loads a segment artifact of a partition state transfer through the public
+//! API, and checks how a failed read is classified.
+
 use consensus::{StateArtifact, artifact_kind};
 use partitions::state_transfer::{SegmentLoadError, load_verified_segment_artifact};
 

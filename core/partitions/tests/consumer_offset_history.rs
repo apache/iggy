@@ -15,6 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Consumer offset requests that meet a change of the partition history or of
+//! a group's owner record, driven through `IggyPartition::on_request`: an
+//! admitted offset store commits before a delete fence, and an automatic
+//! offset request for a group without an assigned owner passes only as the
+//! matching cleanup.
+
+#![expect(
+    clippy::future_not_send,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "test code stops at the first broken assumption, and compio runs each test on one \
+              thread, where the partitions it drives hold `Cell`, `RefCell` and `Rc` state"
+)]
+
 use consensus::{LocalPipeline, Sequencer, VsrConsensus, oneshot_channel};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
@@ -186,7 +202,6 @@ async fn given_unassigned_owner_when_automatic_offsets_arrive_should_only_allow_
     assert_eq!(partition.get_consumer_offset(consumer), Some(0));
 }
 
-#[allow(clippy::future_not_send)]
 async fn install_owner_record(
     partition: &mut TestPartition,
     config: &PartitionsConfig,
@@ -230,7 +245,6 @@ fn delete_fence(partition: &TestPartition) -> Message<RoutedRequestHeader> {
     )
 }
 
-#[allow(clippy::future_not_send)]
 async fn assert_fence_waits(partition: &mut TestPartition) {
     let before = partition.consensus().sequencer().current_sequence();
     let (sender, receiver) = oneshot_channel();
@@ -241,7 +255,6 @@ async fn assert_fence_waits(partition: &mut TestPartition) {
     assert_eq!(partition.consensus().sequencer().current_sequence(), before);
 }
 
-#[allow(clippy::future_not_send)]
 async fn delete_history(partition: &mut TestPartition, config: &PartitionsConfig) {
     assert_eq!(partition.consensus().request_queue_len(), 0);
     let fence_op = partition.consensus().commit_min() + 1;
@@ -255,7 +268,6 @@ async fn delete_history(partition: &mut TestPartition, config: &PartitionsConfig
     assert_eq!(partition.consensus().commit_min(), fence_op);
 }
 
-#[allow(clippy::future_not_send)]
 async fn partition_with_old_record(
     replica_count: u8,
 ) -> (TestPartition, PartitionsConfig, tempfile::TempDir) {
@@ -306,7 +318,6 @@ async fn partition_with_old_record(
 
 // Drive the actual commit and queue-promotion paths with deterministic quorum
 // completion. Remote replicas and timing do not decide when a prepare advances.
-#[allow(clippy::future_not_send)]
 async fn commit_pending(partition: &mut TestPartition, config: &PartitionsConfig) {
     for _ in 0..16 {
         process_self_acknowledgments(partition, config).await;
@@ -320,7 +331,6 @@ async fn commit_pending(partition: &mut TestPartition, config: &PartitionsConfig
     panic!("the bounded request queue did not drain");
 }
 
-#[allow(clippy::future_not_send)]
 async fn process_self_acknowledgments(partition: &mut TestPartition, config: &PartitionsConfig) {
     let mut queued = Vec::new();
     partition.consensus().drain_loopback_into(&mut queued);

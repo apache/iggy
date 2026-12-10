@@ -18,8 +18,12 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
+    /// Checks that `user_id` may create a consumer group in the topic. It
+    /// takes the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn create_consumer_group(
         &self,
         user_id: u32,
@@ -29,6 +33,11 @@ impl Permissioner {
         self.get_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may delete a consumer group of the topic. It
+    /// takes the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn delete_consumer_group(
         &self,
         user_id: u32,
@@ -38,6 +47,11 @@ impl Permissioner {
         self.get_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may read a consumer group of the topic. It takes
+    /// the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn get_consumer_group(
         &self,
         user_id: u32,
@@ -47,6 +61,11 @@ impl Permissioner {
         self.get_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may list the consumer groups of the topic. It
+    /// takes the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn get_consumer_groups(
         &self,
         user_id: u32,
@@ -56,6 +75,11 @@ impl Permissioner {
         self.get_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may join a consumer group of the topic. It takes
+    /// the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn join_consumer_group(
         &self,
         user_id: u32,
@@ -65,6 +89,11 @@ impl Permissioner {
         self.get_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may leave a consumer group of the topic. It takes
+    /// the read gate of the topic, [`Self::get_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn leave_consumer_group(
         &self,
         user_id: u32,

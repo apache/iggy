@@ -40,8 +40,15 @@ pub enum IggyExpiry {
 }
 
 impl IggyExpiry {
-    pub fn new(values: Option<Vec<IggyExpiry>>) -> Option<Self> {
-        values.map(|items| items.iter().cloned().sum())
+    /// The sum of `values`, as [`Add`] combines two expiries, or `None` for no
+    /// list. An empty list sums to [`Self::NeverExpire`].
+    #[must_use]
+    #[expect(
+        clippy::single_option_map,
+        reason = "a public signature of a published crate"
+    )]
+    pub fn new(values: Option<Vec<Self>>) -> Option<Self> {
+        values.map(|items| items.iter().copied().sum())
     }
 }
 
@@ -67,26 +74,22 @@ impl Display for IggyExpiry {
 
 impl Sum for IggyExpiry {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.into_iter()
-            .fold(IggyExpiry::NeverExpire, |acc, x| acc + x)
+        iter.into_iter().fold(Self::NeverExpire, |acc, x| acc + x)
     }
 }
 
 impl Add for IggyExpiry {
-    type Output = IggyExpiry;
+    type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
-            (IggyExpiry::NeverExpire, IggyExpiry::NeverExpire) => IggyExpiry::NeverExpire,
-            (IggyExpiry::NeverExpire, expiry) => expiry,
-            (expiry, IggyExpiry::NeverExpire) => expiry,
-            (
-                IggyExpiry::ExpireDuration(lhs_duration),
-                IggyExpiry::ExpireDuration(rhs_duration),
-            ) => IggyExpiry::ExpireDuration(lhs_duration + rhs_duration),
-            (IggyExpiry::ServerDefault, IggyExpiry::ExpireDuration(_)) => IggyExpiry::ServerDefault,
-            (IggyExpiry::ServerDefault, IggyExpiry::ServerDefault) => IggyExpiry::ServerDefault,
-            (IggyExpiry::ExpireDuration(_), IggyExpiry::ServerDefault) => IggyExpiry::ServerDefault,
+            (Self::NeverExpire, Self::NeverExpire) => Self::NeverExpire,
+            (Self::NeverExpire, expiry) | (expiry, Self::NeverExpire) => expiry,
+            (Self::ExpireDuration(lhs_duration), Self::ExpireDuration(rhs_duration)) => {
+                Self::ExpireDuration(lhs_duration + rhs_duration)
+            }
+            (Self::ServerDefault, Self::ExpireDuration(_) | Self::ServerDefault)
+            | (Self::ExpireDuration(_), Self::ServerDefault) => Self::ServerDefault,
         }
     }
 }
@@ -96,20 +99,18 @@ impl FromStr for IggyExpiry {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let result = match s {
-            "unlimited" | "none" | "None" | "Unlimited" | "never_expire" => IggyExpiry::NeverExpire,
-            "default" | "server_default" | "Default" | "Server_default" => {
-                IggyExpiry::ServerDefault
-            }
+            "unlimited" | "none" | "None" | "Unlimited" | "never_expire" => Self::NeverExpire,
+            "default" | "server_default" | "Default" | "Server_default" => Self::ServerDefault,
             value => {
                 let duration = value.parse::<HumanDuration>().map_err(|e| format!("{e}"))?;
-                if duration.as_secs() > u32::MAX as u64 {
+                if duration.as_secs() > u64::from(u32::MAX) {
                     return Err(format!(
                         "Value too big for expiry time, maximum value is {}",
-                        format_duration(Duration::from_secs(u32::MAX as u64))
+                        format_duration(Duration::from_secs(u64::from(u32::MAX)))
                     ));
                 }
 
-                IggyExpiry::ExpireDuration(IggyDuration::from(duration))
+                Self::ExpireDuration(IggyDuration::from(duration))
             }
         };
 
@@ -132,14 +133,14 @@ impl From<IggyExpiry> for u64 {
         match val {
             IggyExpiry::ExpireDuration(value) => value.as_micros(),
             IggyExpiry::ServerDefault => 0,
-            IggyExpiry::NeverExpire => u64::MAX,
+            IggyExpiry::NeverExpire => Self::MAX,
         }
     }
 }
 
-impl From<Vec<IggyExpiry>> for IggyExpiry {
-    fn from(values: Vec<IggyExpiry>) -> Self {
-        let mut result = IggyExpiry::NeverExpire;
+impl From<Vec<Self>> for IggyExpiry {
+    fn from(values: Vec<Self>) -> Self {
+        let mut result = Self::NeverExpire;
         for value in values {
             result = result + value;
         }
@@ -150,23 +151,16 @@ impl From<Vec<IggyExpiry>> for IggyExpiry {
 impl From<u64> for IggyExpiry {
     fn from(value: u64) -> Self {
         match value {
-            u64::MAX => IggyExpiry::NeverExpire,
-            0 => IggyExpiry::ServerDefault,
-            value => IggyExpiry::ExpireDuration(IggyDuration::from(value)),
+            u64::MAX => Self::NeverExpire,
+            0 => Self::ServerDefault,
+            value => Self::ExpireDuration(IggyDuration::from(value)),
         }
     }
 }
 
 impl From<Option<u64>> for IggyExpiry {
     fn from(value: Option<u64>) -> Self {
-        match value {
-            Some(value) => match value {
-                u64::MAX => IggyExpiry::NeverExpire,
-                0 => IggyExpiry::ServerDefault,
-                value => IggyExpiry::ExpireDuration(IggyDuration::from(value)),
-            },
-            None => IggyExpiry::NeverExpire,
-        }
+        value.map_or(Self::NeverExpire, Self::from)
     }
 }
 
@@ -176,9 +170,9 @@ impl Serialize for IggyExpiry {
         S: Serializer,
     {
         let expiry = match self {
-            IggyExpiry::ExpireDuration(value) => value.as_micros(),
-            IggyExpiry::ServerDefault => 0,
-            IggyExpiry::NeverExpire => u64::MAX,
+            Self::ExpireDuration(value) => value.as_micros(),
+            Self::ServerDefault => 0,
+            Self::NeverExpire => u64::MAX,
         };
         serializer.serialize_u64(expiry)
     }
@@ -300,7 +294,7 @@ mod tests {
     fn should_check_display_expiry() {
         assert_eq!(IggyExpiry::NeverExpire.to_string(), "never_expire");
         assert_eq!(
-            IggyExpiry::ExpireDuration(IggyDuration::from(333333000000)).to_string(),
+            IggyExpiry::ExpireDuration(IggyDuration::from(333_333_000_000)).to_string(),
             "3days 20h 35m 33s"
         );
     }
@@ -324,7 +318,7 @@ mod tests {
         let duration = IggyDuration::new(Duration::new(42, 0));
         let expiry = IggyExpiry::ExpireDuration(duration);
         let result: Option<u64> = From::from(&expiry);
-        assert_eq!(result, Some(42000000));
+        assert_eq!(result, Some(42_000_000));
     }
 
     #[test]

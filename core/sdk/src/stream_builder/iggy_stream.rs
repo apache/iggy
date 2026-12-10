@@ -22,6 +22,7 @@ use crate::prelude::{IggyError, SystemClient, Validatable};
 use crate::stream_builder::{IggyStreamConfig, build};
 use tracing::trace;
 
+/// Builds a client, a producer and a consumer of one stream and topic.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct IggyStream;
 

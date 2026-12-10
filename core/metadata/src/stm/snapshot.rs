@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The metadata checkpoint: its format, its versions, and the capture that
+//! encodes it a step at a time.
+
 use iggy_binary_protocol::IGGY_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -149,8 +152,10 @@ pub const SNAPSHOT_WRITER_RELEASE: u32 = IGGY_PROTOCOL_VERSION;
 
 const _: () = assert!(SNAPSHOT_WRITER_RELEASE > 0);
 
+/// Why a snapshot could not be written, read, restored or installed.
 #[derive(Debug)]
 pub enum SnapshotError {
+    /// The state of the snapshot breaks the named rule.
     InvalidState(&'static str),
     /// Serialization failed.
     Serialize(rmp_serde::encode::Error),
@@ -166,20 +171,25 @@ pub enum SnapshotError {
     /// The caller can inspect the stage to decide whether to retry
     /// (e.g. `Rename`) or start from scratch (e.g. `Write`, `Sync`).
     Persist {
+        /// The stage that failed.
         stage: PersistStage,
+        /// The error of the stage.
         source: std::io::Error,
     },
     /// The snapshot's integrity trailer does not match its payload: a torn or
     /// bit-rotted checkpoint. Refuse to restore from it rather than feed corrupt state
     /// into the state machine.
     ChecksumMismatch {
+        /// The checksum that the trailer records.
         expected: u128,
+        /// The checksum of the payload.
         actual: u128,
     },
     /// Snapshot integrity framing is absent or damaged.
     InvalidTrailer,
     /// Snapshot file is too short to contain a valid checksum.
     Truncated {
+        /// The size of the file in bytes.
         size: u64,
     },
     /// The snapshot was written in a format version this build does not read: a
@@ -188,7 +198,9 @@ pub enum SnapshotError {
     /// peeked ahead of the rest of the payload, so this fires even when nothing past
     /// it is recognizable.
     UnsupportedFormatVersion {
+        /// The version of the snapshot.
         found: u32,
+        /// The version that this build writes.
         expected: u32,
     },
     /// A state-transfer descriptor's frontiers contradict its artifacts: a
@@ -198,8 +210,11 @@ pub enum SnapshotError {
     /// back to journal repair rather than moving its frontiers off a bad
     /// manifest.
     IncoherentManifest {
+        /// The sequence number of the offered snapshot.
         snapshot_seq: u64,
+        /// The commit op of the offer.
         commit_op: u64,
+        /// The frontier of the offered client table.
         table_frontier: u64,
     },
     /// A state transfer moved the history certificate off the WAL suffix above
@@ -207,13 +222,16 @@ pub enum SnapshotError {
     /// restart after removing it would find the recorded binding gone and certify
     /// no view.
     HistoryBindingNotDurable {
+        /// The sequence number of the installed snapshot.
         snapshot_seq: u64,
     },
     /// A state transfer leaves `tail` ops between the journal floor and the
     /// frontier of its client table, more than the WAL has slots. No checkpoint
     /// runs below that frontier, so the replica could never journal the tail.
     TransferTailExceedsJournal {
+        /// The ops between the journal floor and the client table frontier.
         tail: u64,
+        /// The slots of the WAL.
         journal_slots: usize,
     },
 }
@@ -475,13 +493,13 @@ impl MetadataSnapshot {
         &mut self,
         segments: &[StreamSegmentRef],
     ) -> Result<Vec<u8>, SnapshotError> {
-        let Some(streams) = &mut self.streams else {
+        let Some(streams_section) = &mut self.streams else {
             return Err(SnapshotError::InvalidState(
                 "a snapshot without a streams section lists no segment file",
             ));
         };
-        let items = std::mem::take(&mut streams.items);
-        streams.segments = segments.to_vec();
+        let items = std::mem::take(&mut streams_section.items);
+        streams_section.segments = segments.to_vec();
         let root = self.encode();
         if let Some(streams) = &mut self.streams {
             streams.items = items;
@@ -766,7 +784,7 @@ pub(crate) fn encode_value<T: Serialize + ?Sized>(
 pub(crate) fn encode_array_len(out: &mut Vec<u8>, len: usize) -> Result<(), SnapshotError> {
     let len = u32::try_from(len)
         .map_err(|_| SnapshotError::InvalidState("a snapshot array outgrows msgpack"))?;
-    rmp::encode::write_array_len(out, len)
+    let _: rmp::Marker = rmp::encode::write_array_len(out, len)
         .map_err(|error| SnapshotError::Serialize(error.into()))?;
     Ok(())
 }
@@ -775,7 +793,8 @@ pub(crate) fn encode_array_len(out: &mut Vec<u8>, len: usize) -> Result<(), Snap
 pub(crate) fn encode_map_len(out: &mut Vec<u8>, len: usize) -> Result<(), SnapshotError> {
     let len = u32::try_from(len)
         .map_err(|_| SnapshotError::InvalidState("a snapshot map outgrows msgpack"))?;
-    rmp::encode::write_map_len(out, len).map_err(|error| SnapshotError::Serialize(error.into()))?;
+    let _: rmp::Marker = rmp::encode::write_map_len(out, len)
+        .map_err(|error| SnapshotError::Serialize(error.into()))?;
     Ok(())
 }
 
@@ -840,7 +859,7 @@ impl<T: Serialize> ArraySteps<T> {
 #[must_use]
 pub fn peek_format_version(encoded: &[u8]) -> Option<u32> {
     let mut cursor = encoded;
-    rmp::decode::read_array_len(&mut cursor).ok()?;
+    let _: u32 = rmp::decode::read_array_len(&mut cursor).ok()?;
     rmp::decode::read_int(&mut cursor).ok()
 }
 
@@ -890,7 +909,6 @@ fn ensure_readable_format_version(version: u32) -> Result<(), SnapshotError> {
 ///
 /// This is the high-level interface that concrete snapshot types (e.g. `IggySnapshot`)
 /// must satisfy. It provides methods for creating, encoding, and decoding snapshots.
-#[allow(clippy::missing_errors_doc)]
 pub trait Snapshot: Sized {
     /// The error type for snapshot operations.
     type Error: std::error::Error;
@@ -911,6 +929,10 @@ pub trait Snapshot: Sized {
     /// * `sequence_number` - Monotonically increasing snapshot sequence number
     /// * `created_at` - Creation time from the injected clock; must be
     ///   deterministic under simulation, never a wall-clock read
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `stm` cannot fill its sections.
     fn create<T>(
         stm: &T,
         sequence_number: Self::SequenceNumber,
@@ -920,9 +942,18 @@ pub trait Snapshot: Sized {
         T: FillSnapshot<Self::Inner>;
 
     /// Encode the snapshot to msgpack bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the snapshot does not serialize.
     fn encode(&self) -> Result<Vec<u8>, Self::Error>;
 
     /// Decode a snapshot from msgpack bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `bytes` do not decode to a snapshot that this
+    /// build reads.
     fn decode(bytes: &[u8]) -> Result<Self, Self::Error>;
 
     /// Get the snapshot sequence number.
@@ -935,7 +966,6 @@ pub trait Snapshot: Sized {
 /// Trait implemented by each `{Name}Inner` state machine to support snapshotting.
 /// Each state machine defines its own snapshot
 /// type for serialization and provides conversion methods.
-#[allow(clippy::missing_errors_doc)]
 pub trait Snapshotable {
     /// The serde-serializable snapshot representation of this state.
     /// This should be a plain struct with only serializable types and no wrappers
@@ -946,6 +976,10 @@ pub trait Snapshotable {
     fn to_snapshot(&self) -> Self::Snapshot;
 
     /// Restore in-memory state from a snapshot representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `snapshot` breaks a rule of this state.
     fn from_snapshot(snapshot: Self::Snapshot) -> Result<Self, SnapshotError>
     where
         Self: Sized;
@@ -954,18 +988,25 @@ pub trait Snapshotable {
 /// Trait for filling a typed snapshot with state machine data.
 ///
 /// Each state machine implements this to write its serialized state.
-#[allow(clippy::missing_errors_doc)]
 pub trait FillSnapshot<S> {
     /// Fill the snapshot with this state machine's data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this state cannot be written into `snapshot`.
     fn fill_snapshot(&self, snapshot: &mut S) -> Result<(), SnapshotError>;
 }
 
 /// Trait for restoring state machine data from a typed snapshot.
 ///
 /// Each state machine implements this to read its state.
-#[allow(clippy::missing_errors_doc)]
 pub trait RestoreSnapshot<S>: Sized {
     /// Restore this state machine from the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `snapshot` fails validation, lacks the section
+    /// of this state, or holds a section that breaks a rule of this state.
     fn restore_snapshot(snapshot: &S) -> Result<Self, SnapshotError>;
 }
 
@@ -977,9 +1018,13 @@ pub trait RestoreSnapshot<S>: Sized {
 /// existing write handle (an absorbed `RestoreSnapshot` command), so every
 /// reader observes the restored state on its next read. State transfer
 /// installs with this.
-#[allow(clippy::missing_errors_doc)]
 pub trait RestoreSnapshotInPlace<S> {
     /// Replace this state machine's contents from the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `snapshot` fails validation or lacks the section
+    /// of this state, and when this instance only reads.
     fn restore_snapshot_in_place(&self, snapshot: &S) -> Result<(), SnapshotError>;
 
     /// Whether this state machine can restore from `snapshot`, WITHOUT
@@ -990,6 +1035,11 @@ pub trait RestoreSnapshotInPlace<S> {
     /// pre-transfer state -- a split the caller cannot undo, because the
     /// transferred snapshot was already persisted and its pairing seeded.
     /// Every half agrees here before any half mutates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `snapshot` fails validation or lacks the section
+    /// of this state.
     fn check_restorable(&self, snapshot: &S) -> Result<(), SnapshotError>;
 }
 
@@ -1111,6 +1161,12 @@ macro_rules! impl_fill_restore {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 pub(crate) mod tests {
     use super::*;
     use crate::stm::ApplyContext;
@@ -1321,38 +1377,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn nested_snapshot_shapes_are_pinned_too() {
         // The top-level count above is blind to everything under it, which is how
         // `TopicSnapshot` once swapped a removed field for an added one and kept
         // the same element count: a version 2 file then decoded field-by-field
         // one position out of place instead of failing. The types the STM
         // actually grows need their own pins.
-        const TOPIC_FIELD_COUNT: u32 = 12;
-        const STREAM_FIELD_COUNT: u32 = 8;
-        const STREAMS_FIELD_COUNT: u32 = 8;
-        const CLUSTER_FIELD_COUNT: u32 = 9;
-        const STORE_DUTIES_FIELD_COUNT: u32 = 2;
-        const STORE_CLAIM_FIELD_COUNT: u32 = 4;
-        const STORE_RELEASE_FIELD_COUNT: u32 = 2;
-        const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
-        const ADMISSION_FIELD_COUNT: u32 = 12;
-        const REQUEST_FIELD_COUNT: u32 = 2;
-        const MOVE_FIELD_COUNT: u32 = 14;
-        const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
-        const SEGMENT_REF_FIELD_COUNT: u32 = 4;
-        const USER_FIELD_COUNT: u32 = 8;
-        const PERSONAL_ACCESS_TOKEN_FIELD_COUNT: u32 = 5;
+        assert_client_table_shapes();
+        assert_stream_shapes();
+        assert_cluster_shapes();
+        assert_move_and_transition_shapes();
+        assert_segment_and_user_shapes();
+    }
+
+    fn assert_client_table_shapes() {
         const CLIENT_ENTRY_FIELD_COUNT: u32 = 8;
         // Version 4 appended `fences`; it is defaulted on read, which is what
         // keeps version 3 readable, so a further append here needs the same
         // treatment or a bump.
         const CLIENT_TABLE_FIELD_COUNT: u32 = 2;
-        // Version 5 appended `created_view` the same way. Version 10 dropped
-        // `purge_generation` from the middle, which no default can cover.
-        // `members`, `retirement_debt_op` and `created_op` are appended with
-        // defaults, and so are the four configuration fields of version 24.
-        const PARTITION_FIELD_COUNT: u32 = 13;
 
         let client_table = consensus::ClientTableSnapshot {
             slots: Vec::new(),
@@ -1382,6 +1425,17 @@ pub(crate) mod tests {
             CLIENT_ENTRY_FIELD_COUNT,
             "ClientEntrySnapshot's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
+    }
+
+    fn assert_stream_shapes() {
+        const TOPIC_FIELD_COUNT: u32 = 12;
+        const STREAM_FIELD_COUNT: u32 = 8;
+        const STREAMS_FIELD_COUNT: u32 = 8;
+        // Version 5 appended `created_view` the same way. Version 10 dropped
+        // `purge_generation` from the middle, which no default can cover.
+        // `members`, `retirement_debt_op` and `created_op` are appended with
+        // defaults, and so are the four configuration fields of version 24.
+        const PARTITION_FIELD_COUNT: u32 = 13;
 
         let topic = TopicSnapshot {
             id: 0,
@@ -1467,6 +1521,15 @@ pub(crate) mod tests {
             STREAMS_FIELD_COUNT,
             "StreamsSnapshot's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
+    }
+
+    fn assert_cluster_shapes() {
+        const CLUSTER_FIELD_COUNT: u32 = 9;
+        const STORE_DUTIES_FIELD_COUNT: u32 = 2;
+        const STORE_CLAIM_FIELD_COUNT: u32 = 4;
+        const STORE_RELEASE_FIELD_COUNT: u32 = 2;
+        const ADMISSION_FIELD_COUNT: u32 = 12;
+        const REQUEST_FIELD_COUNT: u32 = 2;
 
         let cluster = admitted_cluster();
         let encoded = rmp_serde::to_vec(&cluster).unwrap();
@@ -1536,6 +1599,13 @@ pub(crate) mod tests {
             [&b"\xa9Cancelled"[..], b"\xa5Bound", b"\xa7Pending"],
             "AdmissionState writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
+    }
+
+    fn assert_move_and_transition_shapes() {
+        const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
+        const MOVE_FIELD_COUNT: u32 = 14;
+        const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
+
         let mut moving = movable();
         reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));
         let record = &moving.cluster.moves[&20];
@@ -1615,6 +1685,12 @@ pub(crate) mod tests {
             ],
             "BootstrapPhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
+    }
+
+    fn assert_segment_and_user_shapes() {
+        const SEGMENT_REF_FIELD_COUNT: u32 = 4;
+        const USER_FIELD_COUNT: u32 = 8;
+        const PERSONAL_ACCESS_TOKEN_FIELD_COUNT: u32 = 5;
 
         let encoded = rmp_serde::to_vec(&LISTED_SEGMENT).unwrap();
         assert_eq!(
@@ -2788,9 +2864,6 @@ pub(crate) mod tests {
         assert_eq!(streams_snap.items[1].1.name, "stream-3");
     }
 
-    /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
-    /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
-    /// at op 42 and still pending.
     fn stored_duties() -> StoreDuties {
         StoreDuties {
             claim: Some(StoreClaim {
@@ -2809,6 +2882,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
+    /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
+    /// at op 42 and still pending.
     fn admitted_cluster() -> ClusterState {
         let mut cluster = ClusterState::default();
         let partitions = StreamsInner::new();

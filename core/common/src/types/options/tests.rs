@@ -29,7 +29,7 @@ fn given_any_single_reset_when_patching_should_match_server_admission() {
         for key in OptionKey::iter() {
             let typed = options_patch(
                 scope,
-                ResourceOptions::new(),
+                &ResourceOptions::new(),
                 &BTreeSet::from([key]),
                 &BTreeSet::new(),
                 false,

@@ -21,7 +21,7 @@
 //! A partition that follows a peer's log, see [`crate::PeerLog`], learns of
 //! the peer's segments from the manifests that the peer publishes. Its
 //! primary reads a changed manifest and commits it through the partition's
-//! consensus as one or more [`PeerManifestDelta`] commands. Every replica
+//! consensus as one or more `PeerManifestDelta` commands. Every replica
 //! applies them in op order, so every replica serves the same range, and a
 //! restart replays them or restores them from a checkpoint.
 //!
@@ -54,7 +54,7 @@ use crate::state_machine::{
 /// The machine's id in snapshots, stable within a storage format.
 pub const PEER_MANIFEST_MACHINE: MachineId = MachineId(3);
 
-/// The command kind of [`PeerManifestDelta`].
+/// The command kind of a `PeerManifestDelta`.
 pub const FOLLOW_PEER_MANIFEST: CommandKind = CommandKind(7);
 
 /// `stream_id | topic_id | partition_id | created_revision | published_at |
@@ -79,7 +79,7 @@ const KEYED_BY_BOTH_OFFSETS: u64 = 1 << 2;
 /// One step from the applied manifest to a newer one of the same partition
 /// incarnation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerManifestDelta {
+pub(crate) struct PeerManifestDelta {
     pub prefix: ObjectPrefix,
     pub published_at: u64,
     pub floor: Option<u64>,
@@ -95,14 +95,25 @@ pub struct PeerManifestDelta {
 /// Why a fetched manifest cannot be committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerManifestCommitError {
+    /// The peer log refuses the manifest.
     #[error(transparent)]
     Refused(#[from] PeerManifestRefusal),
+    /// The segments that the manifest changes at or below the applied floor
+    /// do not fit in one command.
     #[error(
         "the manifest changes {changed} segments at or below the applied floor, more than the {DELTA_SEGMENTS_MAX} one command lists"
     )]
-    TooManyChanged { changed: usize },
+    TooManyChanged {
+        /// How many segments the manifest changes there.
+        changed: usize,
+    },
+    /// The manifest lists more segments than the machine holds.
     #[error("the manifest lists {segments} segments, more than {PEER_MANIFEST_SEGMENTS_MAX}")]
-    TooManySegments { segments: usize },
+    TooManySegments {
+        /// How many segments the manifest lists.
+        segments: usize,
+    },
+    /// A delta does not encode to a command.
     #[error(transparent)]
     Encode(#[from] CommandEncodeError),
 }
@@ -222,7 +233,7 @@ impl PeerManifestDelta {
     }
 }
 
-/// The deltas that take `applied` to `fetched`, which the caller checked
+/// The deltas that take `applied_manifest` to `fetched`, which the caller checked
 /// against the log. Each one ends the manifest after its last segment.
 ///
 /// # Errors
@@ -230,8 +241,8 @@ impl PeerManifestDelta {
 /// `fetched` changes at or below the applied floor take more than one
 /// command, and [`PeerManifestCommitError::TooManySegments`] for a manifest
 /// longer than the machine holds.
-pub fn deltas(
-    applied: Option<&PartitionManifest>,
+pub(crate) fn deltas(
+    applied_manifest: Option<&PartitionManifest>,
     fetched: &PartitionManifest,
 ) -> Result<Vec<PeerManifestDelta>, PeerManifestCommitError> {
     if fetched.segments.len() > PEER_MANIFEST_SEGMENTS_MAX {
@@ -239,7 +250,7 @@ pub fn deltas(
             segments: fetched.segments.len(),
         });
     }
-    let above_trim = applied.map_or(&[][..], |applied| {
+    let above_trim = applied_manifest.map_or(&[][..], |applied| {
         let trimmed = applied
             .segments
             .iter()
@@ -247,16 +258,16 @@ pub fn deltas(
             .count();
         &applied.segments[trimmed..]
     });
-    let kept = above_trim
+    let kept_len = above_trim
         .iter()
         .zip(&fetched.segments)
         .take_while(|(applied, listed)| applied == listed)
         .count();
-    let rest = &fetched.segments[kept..];
+    let rest = &fetched.segments[kept_len..];
     // The segments up to the applied floor change what the log holds, so the
     // first command carries all of them. A command that ended inside them
     // would name a manifest with a lower floor than the applied one.
-    let applied_floor = applied.and_then(|applied| applied.floor);
+    let applied_floor = applied_manifest.and_then(|applied| applied.floor);
     let changed = rest
         .iter()
         .take_while(|segment| applied_floor.is_some_and(|floor| segment.start_offset <= floor))
@@ -278,8 +289,8 @@ pub fn deltas(
         segments: listed.to_vec(),
     };
     let first_len = changed.max(rest.len().min(DELTA_SEGMENTS_MAX));
-    let mut out = vec![delta(kept, &rest[..first_len], first_len == rest.len())];
-    let mut done = kept + first_len;
+    let mut out = vec![delta(kept_len, &rest[..first_len], first_len == rest.len())];
+    let mut done = kept_len + first_len;
     for chunk in rest[first_len..].chunks(DELTA_SEGMENTS_MAX) {
         let last = done + chunk.len() == fetched.segments.len();
         out.push(delta(done, chunk, last));

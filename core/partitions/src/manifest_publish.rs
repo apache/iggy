@@ -163,6 +163,7 @@ pub struct ExecutorManifestPublisher<E> {
 }
 
 impl<E> ExecutorManifestPublisher<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -766,17 +767,17 @@ where
         outcome: &ManifestPublishOutcome,
         now: IggyTimestamp,
     ) -> bool {
-        let Some(publishes) = &self.manifest_publishes else {
+        let Some(recorded) = &self.manifest_publishes else {
             return false;
         };
-        let awaited = publishes
+        let awaited = recorded
             .running
             .as_ref()
             .is_some_and(|(running, _, _)| *running == id);
         if !awaited {
             return false;
         }
-        if !self.publishes_manifest() || publishes.view != Some(self.consensus().view()) {
+        if !self.publishes_manifest() || recorded.view != Some(self.consensus().view()) {
             self.manifest_publishes = None;
             return false;
         }

@@ -357,7 +357,7 @@ impl PlacedReadPlan {
     /// [`Self::read_blobs`] of a run of placed batches.
     async fn read_placed_blobs(
         &self,
-        placed: &[PlacedBatch],
+        to_read: &[PlacedBatch],
         take: &mut impl FnMut(BatchPiece<'_>),
         share: &mut RewriteShare,
     ) -> Result<(), DiskFault> {
@@ -366,7 +366,7 @@ impl PlacedReadPlan {
         let remote = self.remote.as_deref().ok_or(DiskFault::Retryable)?;
         let reads = BlobReads {
             remote,
-            placed,
+            placed: to_read,
             next: 0,
         };
         let mut fetched = stream::iter(reads)
@@ -378,7 +378,7 @@ impl PlacedReadPlan {
             };
             let (batches, start, pieces) = read?;
             let bytes = joined(pieces, share).await;
-            for placed in &placed[batches] {
+            for placed in &to_read[batches] {
                 let blob = placed
                     .placement
                     .position
@@ -728,7 +728,7 @@ impl PlacedReadPlan {
                 let batches = PLACED_PER_READ.min(count - index);
                 for batch in read_placed(&file, index, batches).await? {
                     if reaches(&batch.header) {
-                        objects.insert(batch.placement.object_id);
+                        let _: bool = objects.insert(batch.placement.object_id);
                     }
                 }
                 index += batches;
@@ -743,7 +743,7 @@ impl PlacedReadPlan {
             if let Some(placement) = batch.placement
                 && reaches(&batch.header)
             {
-                objects.insert(placement.object_id);
+                let _: bool = objects.insert(placement.object_id);
             }
         }
         Ok(objects)
@@ -1065,7 +1065,7 @@ impl Iterator for BlobReads<'_> {
 /// the one it has, with the batch checksum over the messages.
 fn whole_header(placed: &PlacedBatch, blob: &[u8]) -> Result<BatchHeader, DiskFault> {
     let mut whole = WholeBatch::new(placed, blob);
-    whole.take(blob.len());
+    let _: usize = whole.take(blob.len());
     whole.header()
 }
 
@@ -1823,6 +1823,11 @@ async fn read_placed_records(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::rewrite_share::{ManualClock, REWRITE_SHARE_PERMILLE, RewriteBudget, RewriteClock};

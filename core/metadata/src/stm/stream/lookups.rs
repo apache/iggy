@@ -60,6 +60,10 @@ pub struct GeoLinkHolder {
 }
 
 impl Streams {
+    /// The metadata of a poll of `namespace` by `client_id`, in group
+    /// `group_id` when set. `None` when a lifecycle intent blocks it, the
+    /// partition does not exist, or the group has not installed the client as
+    /// a pollable owner of the partition.
     #[must_use]
     pub fn poll_metadata(
         &self,
@@ -134,7 +138,7 @@ impl Streams {
     }
 
     /// The poll target of each of `partition_ids` in one topic for
-    /// `client_id`, in order, and the id of the group that `group_id` names.
+    /// `client_id`, in order, and the id of the group that `wire_group_id` names.
     ///
     /// One read guard resolves the stream, the topic, the group and its member
     /// once. Each partition then runs the checks of
@@ -147,12 +151,12 @@ impl Streams {
         &self,
         stream_id: &WireIdentifier,
         topic_id: &WireIdentifier,
-        group_id: Option<&WireIdentifier>,
+        wire_group_id: Option<&WireIdentifier>,
         client_id: u128,
         partition_ids: &[u32],
     ) -> (Option<u64>, Vec<PollTarget>) {
         self.read(|inner| {
-            let missing = if group_id.is_some() {
+            let missing = if wire_group_id.is_some() {
                 PollTarget::NotOwned
             } else {
                 PollTarget::NotFound
@@ -166,10 +170,10 @@ impl Streams {
             else {
                 return (None, vec![missing; partition_ids.len()]);
             };
-            let group = match group_id {
-                Some(group_id) => {
+            let group = match wire_group_id {
+                Some(wire_id) => {
                     let group = topic
-                        .resolve_group_id(group_id)
+                        .resolve_group_id(wire_id)
                         .and_then(|id| topic.consumer_groups.get(&id));
                     let member = group.and_then(|group| {
                         group
@@ -233,6 +237,7 @@ impl Streams {
         })
     }
 
+    /// Run `f` on the committed state under one read guard.
     #[must_use]
     pub fn read<F, R>(&self, f: F) -> R
     where
@@ -602,7 +607,11 @@ impl Streams {
     /// round-robin partition assignment). `partitions_count` is the topic's
     /// total partition count. `None` if the stream/topic/group is unknown.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "member ids are slab keys bounded by the live members, and partition ids and \
+                  counts stay below `MAX_PARTITIONS`, so all fit `u32`"
+    )]
     pub fn consumer_group_details(
         &self,
         stream_id: &WireIdentifier,
@@ -635,7 +644,10 @@ impl Streams {
     /// The requesting member's `(generation, partitions)` -- served by the
     /// `SyncConsumerGroup` endpoint for client-side partition selection.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, which fits `u32`"
+    )]
     pub fn consumer_group_member_assignment(
         &self,
         stream_id: &WireIdentifier,

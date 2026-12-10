@@ -323,9 +323,12 @@ fn given_revocation_of_clients_in_overlapping_groups_when_permuting_slots_should
     let closed_clients = |records: &[WireMetadataChange]| {
         records
             .iter()
-            .filter_map(|record| match record {
-                WireMetadataChange::SessionClosed(body) => Some(body.client_id),
-                _ => None,
+            .filter_map(|record| {
+                if let WireMetadataChange::SessionClosed(body) = record {
+                    Some(body.client_id)
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>()
     };
@@ -335,15 +338,17 @@ fn given_revocation_of_clients_in_overlapping_groups_when_permuting_slots_should
     assert!(matches!(first[0], WireMetadataChange::UserDeleted(_)));
     let removed: Vec<_> = first[3..]
         .iter()
-        .map(|record| match record {
-            WireMetadataChange::ConsumerGroupMemberLeft(body) => (
+        .map(|record| {
+            let WireMetadataChange::ConsumerGroupMemberLeft(body) = record else {
+                panic!("expected a member removal, got {record:?}");
+            };
+            (
                 body.group_id,
                 body.member_id,
                 body.client_id,
                 body.members_count,
                 body.reason,
-            ),
-            other => panic!("expected a member removal, got {other:?}"),
+            )
         })
         .collect();
     assert_eq!(

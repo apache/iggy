@@ -54,7 +54,7 @@ impl FromStr for StreamPermission {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamPermissionsArg {
     pub(crate) stream_id: usize,
     pub(crate) permissions: StreamPermissions,

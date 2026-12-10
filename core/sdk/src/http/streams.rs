@@ -93,16 +93,18 @@ impl StreamClient for HttpClient {
         stream_id: &Identifier,
         options: &StreamUpdateOptions,
     ) -> Result<(), IggyError> {
-        self.put(
-            &get_details_path(&stream_id.as_cow_str()),
-            &options.to_update_body()?,
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &get_details_path(&stream_id.as_cow_str()),
+                &options.to_update_body()?,
+            )
+            .await?;
         Ok(())
     }
 
     async fn delete_stream(&self, stream_id: &Identifier) -> Result<(), IggyError> {
-        self.delete(&get_details_path(&stream_id.as_cow_str()))
+        let _: reqwest::Response = self
+            .delete(&get_details_path(&stream_id.as_cow_str()))
             .await?;
         self.send_contexts.invalidate_topic_discovery();
         Ok(())

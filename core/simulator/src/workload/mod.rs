@@ -127,7 +127,7 @@ impl TransientRejection {
     /// its reply aged out of the client table's ring, so there is no honest shadow
     /// move to make. Left to the recognized-code assert, the right signal for a
     /// reply ring too small for the retry latency.
-    pub(crate) fn from_code(code: u32) -> Option<Self> {
+    pub(crate) const fn from_code(code: u32) -> Option<Self> {
         if code == IggyError::TransientNotAccepted.as_code()
             || code == IggyError::NotPrimary.as_code()
         {
