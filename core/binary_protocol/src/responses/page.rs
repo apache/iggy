@@ -35,6 +35,8 @@ use std::borrow::Cow;
 /// A page is a whole reply body, so a decode refuses bytes after the last item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageResponse<T> {
+    /// The items of the page. A server sends at most
+    /// [`MAX_PAGE_LIMIT`].
     pub items: Vec<T>,
     /// The position to continue after, `None` on the last page. A page can be
     /// short or empty and still carry it.

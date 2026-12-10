@@ -29,7 +29,9 @@ use bytes::BytesMut;
 /// exact consumption, so no length prefix is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateStreamRequest {
+    /// Stream name, 1 to 255 bytes.
     pub name: WireName,
+    /// Stream settings as an options block. It runs to the end of the payload.
     pub options: WireOptions,
 }
 

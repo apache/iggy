@@ -37,14 +37,19 @@ use tracing::{Event, Level, Metadata, Subscriber, span};
 /// emitter may reorder them, but a field logged twice still shows.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoggedEvent {
+    /// Target of the event: the module path of its callsite, unless the macro names one.
     pub target: &'static str,
+    /// Level that the event was logged at.
     pub level: Level,
+    /// `(name, value)` pairs sorted by name, `message` included. A string value is kept as
+    /// it is, any other value as its `Debug` text.
     pub fields: Vec<(&'static str, String)>,
 }
 
 impl LoggedEvent {
     /// The value of the field `name`, as the log line shows it. The text
     /// after the fields is the field `message`.
+    #[must_use]
     pub fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
@@ -61,7 +66,9 @@ pub fn logged_events(emit: impl FnOnce()) -> Vec<LoggedEvent> {
 }
 
 /// Awaits `emit` and returns its output with the events this thread logged
-/// meanwhile, in order. Unlike a capture of `emit` alone, this also records
+/// meanwhile, in order.
+///
+/// Unlike a capture of `emit` alone, this also records
 /// the tasks that the thread's runtime runs while `emit` waits, such as a
 /// spawned checkpoint job or a detached shutdown watchdog.
 pub async fn logged_events_while<F: Future>(emit: F) -> (F::Output, Vec<LoggedEvent>) {
@@ -105,6 +112,10 @@ impl Drop for Capture {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`INSTALL` runs this once, and no other code of a test binary sets a global subscriber"
+)]
 fn install() {
     tracing::subscriber::set_global_default(EventLog)
         .expect("no other code of the test binary sets a global subscriber");

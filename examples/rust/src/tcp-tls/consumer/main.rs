@@ -15,22 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// TCP/TLS Consumer Example
-//
-// Demonstrates how to consume messages from an Iggy server over a TLS-encrypted
-// TCP connection using custom certificates from core/certs/.
-//
-// Prerequisites:
-//   Start the Iggy server with TLS enabled:
-//     IGGY_TCP_TLS_ENABLED=true \
-//     IGGY_TCP_TLS_CERT_FILE=core/certs/iggy_cert.pem \
-//     IGGY_TCP_TLS_KEY_FILE=core/certs/iggy_key.pem \
-//     cargo run --bin iggy-server -- --with-default-root-credentials
-//   Use local test certificates and credentials with disposable development state.
-//   Environment credentials take precedence; recovered credentials are unchanged.
-//
-// Run this example (from repo root):
-//   cargo run --example tcp-tls-consumer -p iggy_examples
+//! TCP/TLS Consumer Example
+//!
+//! Demonstrates how to consume messages from an Iggy server over a TLS-encrypted
+//! TCP connection using custom certificates from `core/certs/`.
+//!
+//! Prerequisites: start the Iggy server with TLS enabled.
+//!
+//! ```text
+//! IGGY_TCP_TLS_ENABLED=true \
+//! IGGY_TCP_TLS_CERT_FILE=core/certs/iggy_cert.pem \
+//! IGGY_TCP_TLS_KEY_FILE=core/certs/iggy_key.pem \
+//! cargo run --bin iggy-server -- --with-default-root-credentials
+//! ```
+//!
+//! Use local test certificates and credentials with disposable development state.
+//! Environment credentials take precedence; recovered credentials are unchanged.
+//!
+//! Run this example (from repo root):
+//!
+//! ```text
+//! cargo run --example tcp-tls-consumer -p iggy_examples
+//! ```
 
 use iggy::prelude::*;
 use std::error::Error;
@@ -50,7 +56,7 @@ const BATCHES_LIMIT: u32 = 5;
 async fn main() -> Result<(), Box<dyn Error>> {
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
 
     // Build a TCP client with TLS enabled.
@@ -66,7 +72,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
 
     client.connect().await?;
-    client
+    let _: IdentityInfo = client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
         .await?;
     info!("Connected and logged in over TLS.");
@@ -96,8 +102,8 @@ async fn consume_messages(client: &dyn Client) -> Result<(), Box<dyn Error>> {
 
         let polled_messages = client
             .poll_messages(
-                &Identifier::named(STREAM_NAME).unwrap(),
-                &Identifier::named(TOPIC_NAME).unwrap(),
+                &Identifier::named(STREAM_NAME)?,
+                &Identifier::named(TOPIC_NAME)?,
                 PARTITION_ID,
                 &consumer,
                 &PollingStrategy::offset(offset),

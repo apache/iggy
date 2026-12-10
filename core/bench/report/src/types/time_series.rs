@@ -17,50 +17,54 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A point in time series data
+/// One sample of a time series.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TimePoint {
+    /// Seconds since the actors started.
     pub time_s: f64,
+    /// The sample, in the unit of the series kind.
     pub value: f64,
 }
 
 impl TimePoint {
-    pub fn new(time_s: f64, value: f64) -> Self {
+    /// A sample of `value` at `time_s` seconds.
+    #[must_use]
+    pub const fn new(time_s: f64, value: f64) -> Self {
         Self { time_s, value }
     }
 }
 
-/// Time series data with associated metadata
+/// Samples of one metric over the time of a run, at most one per sampling interval, in time order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TimeSeries {
+    /// The samples.
     pub points: Vec<TimePoint>,
+    /// The metric of the samples. The report does not store it, so a series read back from JSON
+    /// has the default kind.
     #[serde(skip)]
     pub kind: TimeSeriesKind,
 }
 
-/// Types of time series data we can calculate
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// The metric of a time series.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TimeSeriesKind {
+    /// Throughput in MB/s of 10^6 payload bytes.
     #[default]
     ThroughputMB,
+    /// Throughput in messages per second.
     ThroughputMsg,
+    /// Batch latency in ms.
     Latency,
 }
 
-/// Most points per chart series, to keep ECharts responsive.
+/// Most points per chart series, to keep `ECharts` responsive.
 pub const MAX_CHART_POINTS: usize = 3000;
 
 impl TimeSeries {
-    pub fn as_charming_points(&self) -> Vec<Vec<f64>> {
-        self.points
-            .iter()
-            .map(|p| vec![p.time_s, p.value])
-            .collect()
-    }
-
-    /// LTTB-downsampled points for chart rendering.
-    /// Caps output at `MAX_CHART_POINTS` to keep ECharts responsive.
-    pub fn as_downsampled_charming_points(&self) -> Vec<Vec<f64>> {
+    /// `[time_s, value]` pairs for a chart series, downsampled with LTTB to at most
+    /// [`MAX_CHART_POINTS`].
+    #[must_use]
+    pub(crate) fn as_downsampled_charming_points(&self) -> Vec<Vec<f64>> {
         crate::utils::lttb_downsample(&self.points, MAX_CHART_POINTS)
             .iter()
             .map(|p| vec![p.time_s, p.value])

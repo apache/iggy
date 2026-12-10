@@ -26,6 +26,7 @@ use std::mem;
 use std::sync::OnceLock;
 use tracing::{Level, event};
 
+/// Prints one cluster operation and its partition groups.
 pub struct GetClusterOperationCmd {
     operation_id: Option<u64>,
     request_id: Option<ClusterRequestId>,
@@ -33,7 +34,11 @@ pub struct GetClusterOperationCmd {
 }
 
 impl GetClusterOperationCmd {
-    pub fn new(
+    /// Creates the command for the operation `operation_id`, else for the one
+    /// that `request_id` started, else for the operation in progress. `rows`
+    /// pages the partition groups.
+    #[must_use]
+    pub const fn new(
         operation_id: Option<u64>,
         request_id: Option<ClusterRequestId>,
         rows: ListRows,
@@ -67,10 +72,9 @@ impl CliCommand for GetClusterOperationCmd {
             .rows
             .read(|query| async move {
                 // The active operation can end mid-read, so later pages name the first one.
-                let selector = match first_reply.get() {
-                    Some(operation) => ClusterOperationSelector::Operation(operation.operation_id),
-                    None => selector,
-                };
+                let selector = first_reply.get().map_or(selector, |operation| {
+                    ClusterOperationSelector::Operation(operation.operation_id)
+                });
                 let mut reply = client.get_cluster_operation(selector, &query.page).await?;
                 let page = mem::replace(
                     &mut reply.groups,
@@ -79,78 +83,14 @@ impl CliCommand for GetClusterOperationCmd {
                         next: None,
                     },
                 );
-                first_reply.get_or_init(|| reply);
+                let _: &ClusterOperation = first_reply.get_or_init(|| reply);
                 Ok(page)
             })
             .await
             .with_context(|| String::from("Problem getting the cluster operation"))?;
 
         if let Some(operation) = first_reply.get() {
-            event!(target: PRINT_TARGET, Level::INFO,
-                "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
-                operation.operation_id,
-                operation.kind,
-                operation.node_id,
-                operation.state,
-                operation.blocker,
-                operation.revision,
-                operation.expires_at,
-                operation.request_id
-            );
-            if let Some(placement) = &operation.placement {
-                event!(target: PRINT_TARGET, Level::INFO,
-                    "Placement {}: operation revision {}, groups remaining {}, moves in flight {}, started {}, completed {}, abandoned {}, last progress op {}, blocked group {:?}, blocked node {:?}, awaiting voters {:?}, choices {:?}, cancellable {}",
-                    placement.phase,
-                    placement.operation_revision,
-                    placement.groups_remaining,
-                    placement.moves_in_flight,
-                    placement.moves_started,
-                    placement.moves_completed,
-                    placement.moves_abandoned,
-                    placement.last_progress_op,
-                    placement.blocked_group,
-                    placement.blocked_node,
-                    placement.awaiting_voters,
-                    placement.choices,
-                    placement.cancellable
-                );
-                match placement.stop {
-                    Some(ClusterNodeStop::Removed {
-                        node_id,
-                        incarnation,
-                        decided_op,
-                    }) => {
-                        event!(target: PRINT_TARGET, Level::INFO,
-                            "Node {node_id} was removed at op {decided_op}, its disk {incarnation} may go"
-                        );
-                    }
-                    Some(ClusterNodeStop::Assessed {
-                        node_id,
-                        safe,
-                        primaries,
-                        revision,
-                    }) => {
-                        event!(target: PRINT_TARGET, Level::INFO,
-                            "Node {node_id} {} stop now: assessed at revision {revision}, leads {primaries} partitions, read again before stopping it",
-                            if safe { "may" } else { "may not" }
-                        );
-                    }
-                    None => {}
-                }
-            }
-            if let Some(metadata) = &operation.metadata {
-                event!(target: PRINT_TARGET, Level::INFO,
-                    "Metadata voters {}: {:?} to {:?} at epoch {}, primary {}, staged {:?}, cut op {}, confirm op {}",
-                    metadata.phase,
-                    metadata.source_voters,
-                    metadata.target_voters,
-                    metadata.target_epoch,
-                    metadata.primary_node,
-                    metadata.staged_nodes,
-                    metadata.cut_op,
-                    metadata.confirm_op
-                );
-            }
+            print_operation(operation);
         }
         for group in &groups {
             event!(target: PRINT_TARGET, Level::INFO,
@@ -188,5 +128,73 @@ impl CliCommand for GetClusterOperationCmd {
         }
         print_next(next);
         Ok(())
+    }
+}
+
+fn print_operation(operation: &ClusterOperation) {
+    event!(target: PRINT_TARGET, Level::INFO,
+        "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
+        operation.operation_id,
+        operation.kind,
+        operation.node_id,
+        operation.state,
+        operation.blocker,
+        operation.revision,
+        operation.expires_at,
+        operation.request_id
+    );
+    if let Some(placement) = &operation.placement {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Placement {}: operation revision {}, groups remaining {}, moves in flight {}, started {}, completed {}, abandoned {}, last progress op {}, blocked group {:?}, blocked node {:?}, awaiting voters {:?}, choices {:?}, cancellable {}",
+            placement.phase,
+            placement.operation_revision,
+            placement.groups_remaining,
+            placement.moves_in_flight,
+            placement.moves_started,
+            placement.moves_completed,
+            placement.moves_abandoned,
+            placement.last_progress_op,
+            placement.blocked_group,
+            placement.blocked_node,
+            placement.awaiting_voters,
+            placement.choices,
+            placement.cancellable
+        );
+        match placement.stop {
+            Some(ClusterNodeStop::Removed {
+                node_id,
+                incarnation,
+                decided_op,
+            }) => {
+                event!(target: PRINT_TARGET, Level::INFO,
+                    "Node {node_id} was removed at op {decided_op}, its disk {incarnation} may go"
+                );
+            }
+            Some(ClusterNodeStop::Assessed {
+                node_id,
+                safe,
+                primaries,
+                revision,
+            }) => {
+                event!(target: PRINT_TARGET, Level::INFO,
+                    "Node {node_id} {} stop now: assessed at revision {revision}, leads {primaries} partitions, read again before stopping it",
+                    if safe { "may" } else { "may not" }
+                );
+            }
+            None => {}
+        }
+    }
+    if let Some(metadata) = &operation.metadata {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Metadata voters {}: {:?} to {:?} at epoch {}, primary {}, staged {:?}, cut op {}, confirm op {}",
+            metadata.phase,
+            metadata.source_voters,
+            metadata.target_voters,
+            metadata.target_epoch,
+            metadata.primary_node,
+            metadata.staged_nodes,
+            metadata.cut_op,
+            metadata.confirm_op
+        );
     }
 }

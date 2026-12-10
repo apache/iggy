@@ -257,14 +257,14 @@ pub struct ClientArgs {
     pub client: String,
 }
 
-fn one() -> u32 {
+const fn one() -> u32 {
     1
 }
 
 impl Action {
     /// The direction of the frames that the action can change.
     #[must_use]
-    pub fn direction(self) -> Option<Direction> {
+    pub const fn direction(self) -> Option<Direction> {
         match self {
             Self::DropRequest => Some(Direction::Request),
             Self::DropReply => Some(Direction::Reply),
@@ -455,6 +455,10 @@ impl Listener {
 impl ListenerState {
     /// The action of the first rule that applies to `frame`, which also
     /// counts the frame for each rule that it matches.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the rules stay locked for one pass, and the guard drops right after the loop"
+    )]
     fn action(&self, frame: &Frame) -> Option<(Action, Option<u64>)> {
         let mut rules = self.rules.locked();
         for rule in rules.iter_mut() {
@@ -513,7 +517,7 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
         let connection = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let task = tokio::spawn(serve(client, connection, Arc::clone(&state)));
         let mut tasks = state.tasks.locked();
-        tasks.retain(|task| !task.is_finished());
+        tasks.retain(|pending| !pending.is_finished());
         tasks.push(task);
     }
 }
@@ -526,7 +530,10 @@ async fn serve(client: TcpStream, connection: u64, state: Arc<ListenerState>) {
             return;
         }
     };
-    if let Err(error) = client.set_nodelay(true).and(server.set_nodelay(true)) {
+    // Both sockets get the option, also when the first one refuses it.
+    let client_nodelay = client.set_nodelay(true);
+    let server_nodelay = server.set_nodelay(true);
+    if let Err(error) = client_nodelay.and(server_nodelay) {
         tracing::warn!("The proxy cannot set TCP_NODELAY: {error}");
     }
     let (client_read, client_write) = client.into_split();
@@ -634,12 +641,12 @@ async fn pump(
                 }
             }
             Some((Action::CloseBeforeForward, _)) => {
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
             Some((Action::CloseAfterForward, _)) => {
                 forward(&mut to, &bytes).await?;
-                let _ = link.close.send(true);
+                let _send_result = link.close.send(true);
                 return Ok(());
             }
         }
@@ -662,7 +669,7 @@ async fn read_frame(from: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
     }
     let mut frame = vec![0u8; size];
     frame[..HEADER_SIZE].copy_from_slice(&header);
-    from.read_exact(&mut frame[HEADER_SIZE..]).await?;
+    let _: usize = from.read_exact(&mut frame[HEADER_SIZE..]).await?;
     Ok(Some(frame))
 }
 
@@ -671,6 +678,10 @@ async fn forward(to: &mut OwnedWriteHalf, bytes: &[u8]) -> io::Result<()> {
     to.flush().await
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Command` of the protocol but a request and a reply is named after its variant"
+)]
 fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
     let header = &bytes[..HEADER_SIZE];
     let mut frame = Frame {
@@ -703,7 +714,7 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
                 // and gets no reply, so the poll keeps naming the reply.
                 if code != CANCEL_DEFERRED_REQUEST_CODE || !requests.contains_key(&request.request)
                 {
-                    requests.insert(
+                    let _previous = requests.insert(
                         request.request,
                         Sent {
                             code,
@@ -742,6 +753,10 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
 }
 
 /// The command code of a request, as the server dispatches it.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` of the protocol but these three maps through `to_command_code`"
+)]
 fn request_code(request: &RequestHeader) -> u32 {
     match request.operation {
         Operation::Register => LOGIN_REGISTER_CODE,
@@ -777,6 +792,10 @@ fn log_end(result: io::Result<()>) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::SIZE_FIELD_OFFSET;

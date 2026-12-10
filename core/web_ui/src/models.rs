@@ -50,7 +50,7 @@ pub struct TokenInfo {
 /// to change its status.
 pub const ROOT_USER_ID: u32 = 0;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UserInfo {
     pub id: u32,
     pub created_at: u64,
@@ -60,7 +60,7 @@ pub struct UserInfo {
 
 /// One page of a list route. `next` is an opaque cursor for the page after
 /// it, absent on the last page.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
     #[serde(default)]
@@ -77,14 +77,14 @@ pub enum UserStatus {
 impl UserStatus {
     pub const ALL: [Self; 2] = [Self::Active, Self::Inactive];
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Inactive => "inactive",
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Active => "Active",
             Self::Inactive => "Inactive",
@@ -118,7 +118,7 @@ pub struct CreateUser {
 
 /// A sparse `PUT /users/{id}` body, which the server reads as
 /// `iggy_common::OptionsUpdate`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct UserUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
@@ -126,7 +126,7 @@ pub struct UserUpdate {
     pub status: Option<UserStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UserInfoDetails {
     pub id: u32,
     pub created_at: u64,
@@ -172,7 +172,7 @@ pub struct Stats {
 
 /// One entry of a resource's `options` map, as written by
 /// `iggy_common::resource_options_json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OptionValue {
     pub value: String,
     /// Set by the client, as opposed to filled in from a server default.
@@ -182,7 +182,7 @@ pub struct OptionValue {
 
 pub type ResourceOptions = BTreeMap<String, OptionValue>;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Stream {
     pub id: u32,
     pub created_at: u64,
@@ -192,7 +192,7 @@ pub struct Stream {
     pub topics_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StreamDetails {
     pub id: u32,
     pub created_at: u64,
@@ -205,7 +205,7 @@ pub struct StreamDetails {
     pub options: ResourceOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Topic {
     pub id: u32,
     pub created_at: u64,
@@ -217,7 +217,7 @@ pub struct Topic {
     pub options: ResourceOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TopicDetails {
     pub id: u32,
     pub created_at: u64,
@@ -258,7 +258,7 @@ pub struct CreateTopic {
 /// A sparse `PUT` body, which the server reads as `iggy_common::OptionsUpdate`:
 /// absent fields stay as they are, and `reset` returns options to the server
 /// default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TopicUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -290,12 +290,12 @@ pub struct DeletePartitions {
 }
 
 impl DeletePartitions {
-    pub fn query(&self) -> [(&'static str, String); 1] {
+    pub fn query(self) -> [(&'static str, String); 1] {
         [("partitions_count", self.partitions_count.to_string())]
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Partition {
     pub id: u32,
     pub created_at: u64,
@@ -305,7 +305,7 @@ pub struct Partition {
     pub messages_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PolledMessages {
     /// Offset of the newest message in the partition when the poll ran.
     pub current_offset: u64,
@@ -330,6 +330,11 @@ pub struct IggyMessageHeader {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -379,7 +384,7 @@ mod tests {
             status: iggy_common::UserStatus::Active,
             username: "iggy".to_owned(),
             permissions: None,
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         };
         let mirror: UserInfoDetails = decode(&server);
         assert_eq!(
@@ -401,7 +406,7 @@ mod tests {
             size: IggyByteSize::from(2_048),
             messages_count: 10,
             topics_count: 2,
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         }];
         let mirror: Vec<Stream> = decode(&server);
         assert_eq!(
@@ -427,7 +432,7 @@ mod tests {
             messages_count: 10,
             topics_count: 1,
             topics: vec![server_topic()],
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         };
         let mirror: StreamDetails = decode(&server);
         assert_eq!(mirror.name, "orders");
@@ -646,7 +651,7 @@ mod tests {
             created_at: IggyTimestamp::from(CREATED_AT),
             status: iggy_common::UserStatus::Inactive,
             username: "reader".to_owned(),
-            options: Default::default(),
+            options: iggy_common::ResourceOptions::default(),
         }];
         let mirror: Vec<UserInfo> = decode(&server);
         assert_eq!(
@@ -677,7 +682,7 @@ mod tests {
                 created_at: IggyTimestamp::from(CREATED_AT),
                 status: iggy_common::UserStatus::Active,
                 username: "reader".to_owned(),
-                options: Default::default(),
+                options: iggy_common::ResourceOptions::default(),
             }],
             next: Some(next),
         };
@@ -689,8 +694,8 @@ mod tests {
             items: Vec::new(),
             next: None,
         };
-        let mirror: Page<UserInfo> = decode(&last);
-        assert_eq!(mirror.next, None);
+        let last_mirror: Page<UserInfo> = decode(&last);
+        assert_eq!(last_mirror.next, None);
     }
 
     #[test]

@@ -15,8 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `GetClusterMembers`, code 700: one page of the cluster nodes.
 pub mod get_cluster_members;
+/// `GetClusterOperation`, code 701: one cluster operation with a page of its group progress.
 pub mod get_cluster_operation;
+/// `ManageCluster`, code 702 and operation 152: the committed result of an admission or a
+/// cancellation.
 pub mod manage_cluster;
 
 pub use get_cluster_members::{ClusterMemberResponse, ClusterMembersResponse};

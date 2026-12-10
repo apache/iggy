@@ -651,7 +651,7 @@ where
     }
 
     #[must_use]
-    pub(super) fn diag_ctx(&self) -> ReplicaLogContext {
+    pub(super) const fn diag_ctx(&self) -> ReplicaLogContext {
         ReplicaLogContext::from_consensus(self.consensus(), PlaneKind::Partitions)
     }
 

@@ -32,9 +32,9 @@ pub fn SignIn() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
-    use_effect(move || {
+    let _: Effect = use_effect(move || {
         if session.read().is_some() {
-            navigator.replace(Route::Overview {});
+            let _: Option<_> = navigator.replace(Route::Overview {});
         }
     });
 

@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the frame and the typed view it checks next"
+)]
+
 use std::mem::offset_of;
 
 // The byte-level twin exists for frames whose operation byte does not
@@ -1361,15 +1366,14 @@ fn static_disk_report() -> ReportClusterTransitionRequest {
 /// A revocation, a retention truncation, a transition report, or else a
 /// lifecycle batch of one completion.
 fn forward_completion(operation: Operation) -> ForwardCompletionHeader {
-    let (body_size, reporter) = match operation {
-        Operation::CompleteConsumerGroupRevocation => {
-            (ForwardCompletionHeader::REVOCATION_BODY_SIZE, 0)
-        }
-        Operation::TruncatePartition => {
-            (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
-        }
-        Operation::ReportClusterTransition => (static_disk_report().to_bytes().len(), 0),
-        _ => (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5),
+    let (body_size, reporter) = if operation == Operation::CompleteConsumerGroupRevocation {
+        (ForwardCompletionHeader::REVOCATION_BODY_SIZE, 0)
+    } else if operation == Operation::TruncatePartition {
+        (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
+    } else if operation == Operation::ReportClusterTransition {
+        (static_disk_report().to_bytes().len(), 0)
+    } else {
+        (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5)
     };
     let mut header = ForwardCompletionHeader {
         checksum: 0,
@@ -1413,7 +1417,10 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "malformed cases share one forward-completion validation fixture"
+)]
 fn given_forward_completion_when_malformed_should_fail_validation() {
     let mut header = forward_completion(Operation::CompleteLifecycle);
     header.command = Command::ForwardLogout;

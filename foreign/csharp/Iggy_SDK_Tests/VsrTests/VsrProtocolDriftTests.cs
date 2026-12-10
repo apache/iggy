@@ -328,34 +328,28 @@ public sealed class VsrProtocolDriftTests
         var source = ReadRustSource(OperationPath);
         var start = source.IndexOf("fn request_operation(", StringComparison.Ordinal);
         Assert.True(start >= 0, "Operation::request_operation is gone from the Rust source.");
-        var end = source.IndexOf("operation => *operation", start, StringComparison.Ordinal);
-        Assert.True(end >= 0, "Operation::request_operation no longer ends with an identity arm.");
+        var end = source.IndexOf("\n    }", start, StringComparison.Ordinal);
+        Assert.True(end >= 0, "Cannot find the end of Operation::request_operation.");
 
         var rewrites = new Dictionary<string, string>();
         foreach (Match arm in Regex.Matches(source[start..end],
-                     @"((?:Self::\w+\s*\|\s*)*Self::\w+)\s*=>\s*\{?\s*Self::(\w+)"))
+                     @"((?:Self::\w+\s*\|\s*)*Self::\w+)\s*=>\s*\{?\s*(?:Self::(\w+)|\*self\b)"))
         {
             foreach (var rewritten in Regex.Matches(arm.Groups[1].Value, @"Self::(\w+)").Select(match => match.Groups[1].Value))
             {
-                rewrites[rewritten] = arm.Groups[2].Value;
+                rewrites.Add(rewritten, arm.Groups[2].Success ? arm.Groups[2].Value : rewritten);
             }
         }
 
-        Assert.NotEmpty(rewrites);
-        var mismatches = rewrites
-            .Where(rewrite => !Enum.TryParse<VsrOperation>(rewrite.Key, out _)
-                              || !Enum.TryParse<VsrOperation>(rewrite.Value, out _))
-            .Select(rewrite => $"{rewrite.Key} => {rewrite.Value}: absent from .NET")
-            .ToList();
+        Assert.Equal(Enum.GetNames<VsrOperation>().Order(StringComparer.Ordinal), rewrites.Keys.Order(StringComparer.Ordinal));
+        var mismatches = new List<string>();
         foreach (VsrOperation operation in Enum.GetValues<VsrOperation>())
         {
-            var expected = rewrites.TryGetValue(operation.ToString(), out var target)
-                && Enum.TryParse<VsrOperation>(target, out var parsed)
-                    ? parsed
-                    : operation;
-            if (operation.RequestOperation() != expected)
+            var expected = rewrites[operation.ToString()];
+            var actual = operation.RequestOperation();
+            if (actual.ToString() != expected)
             {
-                mismatches.Add($"{operation}: rust {expected}, .NET {operation.RequestOperation()}");
+                mismatches.Add($"{operation}: rust {expected}, .NET {actual}");
             }
         }
 

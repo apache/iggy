@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DeleteConsumerOffset`, code 122.
 pub mod delete_consumer_offset;
+/// `GetConsumerOffset`, code 120.
 pub mod get_consumer_offset;
+/// `StoreConsumerOffset`, code 121.
 pub mod store_consumer_offset;
 
 pub use delete_consumer_offset::DeleteConsumerOffsetRequest;

@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use std::fmt::Debug;
 use std::future;
 use std::rc::Rc;

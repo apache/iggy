@@ -18,11 +18,16 @@
 use super::{Command, ConsensusError, ConsensusHeader, HEADER_SIZE, Operation};
 use bytemuck::{CheckedBitPattern, NoUninit};
 
+/// Step of a [`SegmentDeleteHeader`] exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(u8)]
 pub enum SegmentDeleteKind {
+    /// Metadata primary to the partition primary: resolve `segments_count` to an offset.
     Query = 0,
+    /// Answer to a `Query`, with the offset in `up_to_offset`.
     Resolved = 1,
+    /// Answer to a `Query` that the partition primary could not resolve now. The requester refuses
+    /// the client request as transient.
     Retry = 2,
 }
 
@@ -34,24 +39,43 @@ pub enum SegmentDeleteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct SegmentDeleteHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Zero: the frame is header-only, and `validate` refuses any other value.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// Metadata view of the requester. The reply echoes the query value.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::SegmentDelete`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the sending node.
     pub replica: u8,
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero: `validate` refuses a nonzero byte.
     pub reserved_frame: [u8; 58],
     /// Configuration epoch of the sender's group, 0 for a static roster.
     pub configuration_epoch: u64,
+    /// Exchange id, nonzero, minted by the requester and echoed by the reply.
     pub nonce: u128,
+    /// Packed stream, topic and partition key of the partition.
     pub namespace: u64,
+    /// Revision that created the partition, which names its incarnation. Nonzero.
     pub created_revision: u64,
+    /// Lowest committed metadata op that the partition primary needs before it resolves the query.
     pub minimum_metadata_op: u64,
+    /// Resolved delete watermark: sealed segments below this offset are removed. Nonzero only in
+    /// `Resolved`.
     pub up_to_offset: u64,
+    /// Number of oldest segments that the client asked to delete.
     pub segments_count: u32,
+    /// Step of the exchange.
     pub kind: SegmentDeleteKind,
+    /// Bytes 181..256. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 75],
 }
 

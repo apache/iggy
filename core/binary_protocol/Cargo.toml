@@ -42,10 +42,5 @@ twox-hash = { workspace = true }
 [dev-dependencies]
 aligned-vec = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-nursery = "warn"
-pedantic = "deny"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

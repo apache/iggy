@@ -24,7 +24,11 @@ use iggy_common::{
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ClusterAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum ClusterAction {
     /// Get cluster metadata
     #[clap(visible_alias = "m")]
     Metadata(ClusterMetadataArgs),
@@ -130,13 +134,13 @@ pub(crate) enum ClusterAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMetadataArgs {
+pub struct ClusterMetadataArgs {
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMembersArgs {
+pub struct ClusterMembersArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
@@ -145,7 +149,7 @@ pub(crate) struct ClusterMembersArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterOperationArgs {
+pub struct ClusterOperationArgs {
     /// The operation with this id
     #[clap(long, conflicts_with = "request_id")]
     pub(crate) operation_id: Option<u64>,
@@ -168,7 +172,7 @@ impl ClusterOperationArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterAdmitArgs {
+pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
     /// Replica plane address of the joining node, a literal IP
@@ -218,7 +222,7 @@ fn admission_ttl(value: &str) -> Result<IggyDuration, String> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMoveArgs {
+pub struct ClusterMoveArgs {
     /// Stream id of the partition
     pub(crate) stream_id: u32,
     /// Topic id of the partition
@@ -237,7 +241,7 @@ pub(crate) struct ClusterMoveArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterNodeArgs {
+pub struct ClusterNodeArgs {
     /// Node id
     #[clap(value_parser = node_id)]
     pub(crate) node_id: ClusterNodeId,
@@ -247,7 +251,7 @@ pub(crate) struct ClusterNodeArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterRedistributeArgs {
+pub struct ClusterRedistributeArgs {
     /// New nodes, each once
     #[clap(required = true, value_parser = node_id)]
     pub(crate) node_ids: Vec<ClusterNodeId>,
@@ -257,7 +261,11 @@ pub(crate) struct ClusterRedistributeArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterReplaceArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap derives operator-facing argument names from these fields"
+)]
+pub struct ClusterReplaceArgs {
     /// Node whose copies move
     #[clap(value_parser = node_id)]
     pub(crate) node_id: ClusterNodeId,
@@ -270,7 +278,7 @@ pub(crate) struct ClusterReplaceArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterPromoteVotersArgs {
+pub struct ClusterPromoteVotersArgs {
     /// Bound learners that become voters, each once
     #[clap(value_delimiter = ',', required = true, value_parser = node_id)]
     pub(crate) nodes: Vec<ClusterNodeId>,
@@ -283,7 +291,7 @@ pub(crate) struct ClusterPromoteVotersArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterRemoveVoterArgs {
+pub struct ClusterRemoveVoterArgs {
     /// Voter that leaves the metadata group
     #[clap(value_parser = node_id)]
     pub(crate) node: ClusterNodeId,
@@ -301,7 +309,7 @@ fn node_id(value: &str) -> Result<ClusterNodeId, String> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterCancelArgs {
+pub struct ClusterCancelArgs {
     /// Id of the pending admission or of the placement operation
     pub(crate) operation_id: u64,
     /// Request id of an earlier attempt to repeat, 32 hex characters
@@ -467,31 +475,38 @@ mod tests {
     #[test]
     fn given_placement_commands_when_parsing_should_read_their_nodes() {
         let node = |id: u8| ClusterNodeId::try_from(id).expect("a node id below 32");
-        let action =
+        let move_action =
             parse(&["move", "0", "1", "2", "0,1,3", "--primary", "3"]).expect("a move parses");
-        let ClusterAction::Move(args) = action else {
-            panic!("expected cluster move, got {action:?}");
+        let ClusterAction::Move(move_args) = move_action else {
+            panic!("expected cluster move, got {move_action:?}");
         };
         assert_eq!(
-            (args.stream_id, args.topic_id, args.partition_id),
+            (
+                move_args.stream_id,
+                move_args.topic_id,
+                move_args.partition_id
+            ),
             (0, 1, 2)
         );
-        assert_eq!(args.target_nodes, [node(0), node(1), node(3)]);
-        assert_eq!(args.primary, node(3));
+        assert_eq!(move_args.target_nodes, [node(0), node(1), node(3)]);
+        assert_eq!(move_args.primary, node(3));
 
-        let action =
+        let redistribute_action =
             parse(&["redistribute", "3", "4", "-r", REQUEST_ID]).expect("a redistribution parses");
-        let ClusterAction::Redistribute(args) = action else {
-            panic!("expected cluster redistribute, got {action:?}");
+        let ClusterAction::Redistribute(redistribute_args) = redistribute_action else {
+            panic!("expected cluster redistribute, got {redistribute_action:?}");
         };
-        assert_eq!(args.node_ids, [node(3), node(4)]);
-        assert!(args.request_id.is_some());
+        assert_eq!(redistribute_args.node_ids, [node(3), node(4)]);
+        assert!(redistribute_args.request_id.is_some());
 
-        let action = parse(&["replace", "2", "5"]).expect("a replacement parses");
-        let ClusterAction::Replace(args) = action else {
-            panic!("expected cluster replace, got {action:?}");
+        let replace_action = parse(&["replace", "2", "5"]).expect("a replacement parses");
+        let ClusterAction::Replace(replace_args) = replace_action else {
+            panic!("expected cluster replace, got {replace_action:?}");
         };
-        assert_eq!((args.node_id, args.spare_node_id), (node(2), node(5)));
+        assert_eq!(
+            (replace_args.node_id, replace_args.spare_node_id),
+            (node(2), node(5))
+        );
 
         assert!(matches!(
             parse(&["maintain", "1"]),
@@ -509,7 +524,7 @@ mod tests {
     #[test]
     fn given_metadata_voter_commands_when_parsing_should_read_their_nodes_and_primary() {
         let node = |id: u8| ClusterNodeId::try_from(id).expect("a node id below 32");
-        let action = parse(&[
+        let promote_action = parse(&[
             "promote-voters",
             "3",
             "4",
@@ -519,29 +534,29 @@ mod tests {
             REQUEST_ID,
         ])
         .expect("a promotion parses");
-        let ClusterAction::PromoteVoters(args) = action else {
-            panic!("expected cluster promote-voters, got {action:?}");
+        let ClusterAction::PromoteVoters(promote_args) = promote_action else {
+            panic!("expected cluster promote-voters, got {promote_action:?}");
         };
         assert_eq!(
-            (args.nodes, args.primary),
+            (promote_args.nodes, promote_args.primary),
             (vec![node(3), node(4)], node(0))
         );
-        assert!(args.request_id.is_some());
+        assert!(promote_args.request_id.is_some());
 
-        let action = parse(&["promote-voters", "3,4", "--primary", "1"])
+        let delimited_action = parse(&["promote-voters", "3,4", "--primary", "1"])
             .expect("a comma separated promotion parses");
-        let ClusterAction::PromoteVoters(args) = action else {
-            panic!("expected cluster promote-voters, got {action:?}");
+        let ClusterAction::PromoteVoters(delimited_args) = delimited_action else {
+            panic!("expected cluster promote-voters, got {delimited_action:?}");
         };
-        assert_eq!(args.nodes, [node(3), node(4)]);
+        assert_eq!(delimited_args.nodes, [node(3), node(4)]);
 
-        let action =
+        let remove_action =
             parse(&["remove-voter", "2", "--primary", "0"]).expect("a voter removal parses");
-        let ClusterAction::RemoveVoter(args) = action else {
-            panic!("expected cluster remove-voter, got {action:?}");
+        let ClusterAction::RemoveVoter(remove_args) = remove_action else {
+            panic!("expected cluster remove-voter, got {remove_action:?}");
         };
-        assert_eq!((args.node, args.primary), (node(2), node(0)));
-        assert!(args.request_id.is_none());
+        assert_eq!((remove_args.node, remove_args.primary), (node(2), node(0)));
+        assert!(remove_args.request_id.is_none());
 
         for refused in [
             &["promote-voters", "3"][..],

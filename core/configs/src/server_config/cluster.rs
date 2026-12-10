@@ -39,10 +39,11 @@ pub const CONSENSUS_TICK: Duration = Duration::from_millis(10);
 /// Floor for `commit_busy_heartbeat_timeout`, independent of the heartbeat rate.
 pub const MIN_CLUSTER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Ceiling for both Commit heartbeat timeouts. The replica handshake sends
-/// them as `u32` milliseconds, and a larger value would saturate, so two
-/// nodes with different values would accept each other. A static assert in
-/// `core/server` keeps the two equal.
+/// Ceiling for both Commit heartbeat timeouts.
+///
+/// The replica handshake sends them as `u32` milliseconds, and a larger value
+/// would saturate, so two nodes with different values would accept each other.
+/// A static assert in `core/server` keeps the two equal.
 pub const MAX_CLUSTER_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
 
 /// Each heartbeat timeout must span at least this many heartbeats, so one
@@ -59,10 +60,12 @@ const MIN_STATUS_TO_RETRANSMIT_RATIO: u32 = 4;
 /// would fail-stop the process on a transient disk hiccup instead of a wedge.
 const MIN_SUPERBLOCK_WEDGED_FATAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default recovering-replica probe-attempt ceiling. Duplicated here rather
-/// than imported so `core/configs` keeps off a build-time edge onto
-/// `core/consensus` (mirroring [`super::partition`]); `core/server`'s
-/// bootstrap static-asserts it equal to `consensus::PROBE_ATTEMPTS_MAX`.
+/// Default recovering-replica probe-attempt ceiling.
+///
+/// Duplicated here rather than imported so `core/configs` keeps off a
+/// build-time edge onto `core/consensus` (mirroring [`super::partition`]);
+/// `core/server`'s bootstrap static-asserts it equal to
+/// `consensus::PROBE_ATTEMPTS_MAX`.
 pub const DEFAULT_VIEW_PROBE_ATTEMPTS_MAX: u32 = 5;
 
 /// Upper bound on `view_probe_attempts_max`. A recovering replica probes once
@@ -71,8 +74,10 @@ pub const DEFAULT_VIEW_PROBE_ATTEMPTS_MAX: u32 = 5;
 /// typo guard, not a sizing endorsement.
 const MAX_VIEW_PROBE_ATTEMPTS: u32 = 100;
 
-/// Default per-round repair-serving chunk. Duplicated here rather than imported
-/// so `core/configs` keeps off a build-time edge onto `core/shard` (mirroring
+/// Default per-round repair-serving chunk.
+///
+/// Duplicated here rather than imported so `core/configs` keeps off a
+/// build-time edge onto `core/shard` (mirroring
 /// [`DEFAULT_VIEW_PROBE_ATTEMPTS_MAX`]); `core/server`'s bootstrap
 /// static-asserts it equal to `shard::REPAIR_CHUNK_MAX`.
 pub const DEFAULT_REPAIR_CHUNK_MAX: usize = 128;
@@ -83,10 +88,12 @@ pub const DEFAULT_REPAIR_CHUNK_MAX: usize = 128;
 /// `core/server` pins the values together at compile time.
 pub const MAX_CLUSTER_REPLICAS: usize = 32;
 
-/// `size_of::<StateChunkHeader>()`. Duplicated here for the same reason as
-/// [`DEFAULT_REPAIR_CHUNK_MAX`]; `core/server`'s bootstrap static-asserts it
-/// against the real header. Used to reject a `[message_bus] max_message_size`
-/// too small to carry a single state-transfer chunk.
+/// Length of the state-transfer chunk header, `size_of::<StateChunkHeader>()`.
+///
+/// Duplicated here for the same reason as [`DEFAULT_REPAIR_CHUNK_MAX`];
+/// `core/server`'s bootstrap static-asserts it against the real header. Used to
+/// reject a `[message_bus] max_message_size` too small to carry a single
+/// state-transfer chunk.
 pub const STATE_CHUNK_HEADER_LEN: u64 = 256;
 
 /// Upper bound on `repair_chunk_max`. A chunk rides the per-peer bus queue, so
@@ -116,6 +123,10 @@ const MAX_HOSTNAME_LEN: usize = 253;
 /// Per-label limit from RFC 1035.
 const MAX_HOSTNAME_LABEL_LEN: usize = 63;
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn parse_default(value: &str) -> IggyDuration {
     value.parse().unwrap()
 }
@@ -142,6 +153,10 @@ fn default_commit_idle_heartbeat_timeout() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_prepare_retransmit_interval() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -152,6 +167,10 @@ fn default_prepare_retransmit_interval() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_view_change_retransmit_interval() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -162,6 +181,10 @@ fn default_view_change_retransmit_interval() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_view_change_status_timeout() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -172,6 +195,10 @@ fn default_view_change_status_timeout() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_request_start_view_retransmit_interval() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -182,18 +209,31 @@ fn default_request_start_view_retransmit_interval() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_view_probe_attempts_max() -> u32 {
     SERVER_CONFIG.cluster.view_probe_attempts_max as u32
 }
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_repair_retry_interval() -> IggyDuration {
     SERVER_CONFIG.cluster.repair_retry_interval.parse().unwrap()
 }
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_replication_factor() -> ReplicationFactorDefault {
     SERVER_CONFIG
         .cluster
@@ -202,6 +242,10 @@ fn default_replication_factor() -> ReplicationFactorDefault {
         .unwrap()
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_repair_gap_debounce_interval() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -212,12 +256,21 @@ fn default_repair_gap_debounce_interval() -> IggyDuration {
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_repair_chunk_max() -> usize {
     SERVER_CONFIG.cluster.repair_chunk_max as usize
 }
 
 /// serde fallback for configs written before the field existed; the value
 /// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_superblock_wedged_fatal_timeout() -> IggyDuration {
     SERVER_CONFIG
         .cluster
@@ -226,11 +279,16 @@ fn default_superblock_wedged_fatal_timeout() -> IggyDuration {
         .unwrap()
 }
 
+/// The `[cluster]` section: the replica roster, the consensus timers and the
+/// replica transport.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
+    /// Run as one replica of a cluster. When false, the node runs alone and
+    /// only the checks that apply to a solo replica run.
     pub enabled: bool,
+    /// Name of the cluster, not empty when the cluster is on.
     pub name: String,
     /// Interval between grid ticks, the only shard ticks on which heartbeats
     /// join a Commit batch. Must be a whole multiple of the 10 ms shard tick.
@@ -437,7 +495,7 @@ pub struct ClusterCoordinatorConfig {
     pub skip_shard_zero_for_partitions: bool,
 }
 
-fn default_skip_shard_zero_for_replicas() -> bool {
+const fn default_skip_shard_zero_for_replicas() -> bool {
     true
 }
 
@@ -659,9 +717,11 @@ pub struct ClusterTlsConfig {
     pub ca_file: String,
 }
 
+/// One `[[cluster.nodes]]` entry: a replica of the roster.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterNodeConfig {
+    /// Name of the node, unique in the roster and not empty.
     pub name: String,
     /// Replica-plane address, dialed verbatim by every peer, a literal IP.
     pub ip: String,
@@ -683,6 +743,7 @@ pub struct ClusterNodeConfig {
     /// Must be unique across [`ClusterConfig::nodes`] and strictly less than
     /// `nodes.len()`. Validated by [`ClusterConfig::validate`].
     pub replica_id: u8,
+    /// Listener ports of this node, one per transport.
     pub ports: TransportPorts,
     /// Failure domain, such as a rack or an availability zone. Placement puts
     /// a partition's copies in as many as it can. A node without one shares a
@@ -719,9 +780,11 @@ pub struct AdvertisedAddressSelector {
 
 /// A roster node with its advertised-address selectors and catch-all parsed
 /// once, built wherever a roster is assembled for serving clients
-/// (listener/shard start). Per-request resolution never re-parses config
-/// strings: everything is snapshotted here, so mutating the source config
-/// after conversion has no effect on what clients are told.
+/// (listener/shard start).
+///
+/// Per-request resolution never re-parses config strings: everything is
+/// snapshotted here, so mutating the source config after conversion has no
+/// effect on what clients are told.
 #[derive(Debug, Clone)]
 pub struct ResolvedClusterNode {
     config: ClusterNodeConfig,
@@ -812,7 +875,7 @@ impl ResolvedClusterNode {
     /// The roster entry this node was built from. Read-only: resolution runs
     /// on the boot-parsed snapshot, never on the config strings.
     #[must_use]
-    pub fn config(&self) -> &ClusterNodeConfig {
+    pub const fn config(&self) -> &ClusterNodeConfig {
         &self.config
     }
 
@@ -820,7 +883,7 @@ impl ResolvedClusterNode {
     /// internal request forwarding. Never routed through the advertised
     /// ladder: this is what servers dial, not what clients are told.
     #[must_use]
-    pub fn replica_ip(&self) -> IpAddr {
+    pub const fn replica_ip(&self) -> IpAddr {
         self.replica_ip
     }
 
@@ -859,7 +922,7 @@ impl ResolvedClusterNode {
 /// canonicalized client could never match the v6 spelling. Prefixes shorter
 /// than 96 bits cannot drop the `::ffff:` mapping and stay v6 (they match
 /// native v6 clients only).
-fn canonical_ip_net(network: IpNet) -> IpNet {
+const fn canonical_ip_net(network: IpNet) -> IpNet {
     if let IpNet::V6(v6_network) = network
         && v6_network.prefix_len() >= 96
         && let IpAddr::V4(v4_address) = v6_network.addr().to_canonical()
@@ -870,18 +933,23 @@ fn canonical_ip_net(network: IpNet) -> IpNet {
     network
 }
 
-/// Per-node listener ports advertised in the cluster roster. In cluster mode
-/// the roster is the single source of ports: every enabled transport needs
-/// an explicit per-node port (validated at startup, no fallback to the
-/// transport's top-level `address` port). The roster entry's `ip` is the
+/// Per-node listener ports advertised in the cluster roster.
+///
+/// In cluster mode the roster is the single source of ports: every enabled
+/// transport needs an explicit per-node port (validated at startup, no fallback
+/// to the transport's top-level `address` port). The roster entry's `ip` is the
 /// advertised address only: tcp/ws/quic/http bind the interface from their own
 /// `address` config, and followers forward HTTP requests to the primary at
 /// `ip:http`.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, ConfigEnv)]
 pub struct TransportPorts {
+    /// Port of the TCP client listener.
     pub tcp: Option<u16>,
+    /// Port of the QUIC client listener.
     pub quic: Option<u16>,
+    /// Port of the HTTP listener, which followers also forward requests to.
     pub http: Option<u16>,
+    /// Port of the WebSocket client listener.
     pub websocket: Option<u16>,
     /// Dedicated port for replica-to-replica consensus traffic.
     pub tcp_replica: Option<u16>,
@@ -900,13 +968,16 @@ pub struct TransportPorts {
 /// compare equal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AdvertisedAddress {
+    /// A literal IP address, in canonical form.
     Ip(IpAddr),
+    /// A DNS hostname, in lowercase.
     Hostname(String),
 }
 
 impl AdvertisedAddress {
     /// Render `host:port` for a URL or endpoint listing, bracketing IPv6
     /// hosts (`[::1]:8080`) so the port separator stays unambiguous.
+    #[must_use]
     pub fn authority(&self, port: u16) -> String {
         match self {
             Self::Ip(ip) => SocketAddr::new(*ip, port).to_string(),
@@ -917,7 +988,7 @@ impl AdvertisedAddress {
     /// Canonicalize first, so the v4-mapped spellings of one address
     /// (`::ffff:10.0.0.1`, `::ffff:0.0.0.0`) are the same value as their v4
     /// form for both the comparison and the wildcard refusal.
-    fn from_ip(ip: IpAddr) -> Result<Self, AdvertisedAddressError> {
+    const fn from_ip(ip: IpAddr) -> Result<Self, AdvertisedAddressError> {
         let ip = ip.to_canonical();
         if ip.is_unspecified() {
             return Err(AdvertisedAddressError::Unspecified);
@@ -1126,18 +1197,42 @@ impl fmt::Display for ReplicationFactorDefaultError {
 
 impl std::error::Error for ReplicationFactorDefaultError {}
 
+/// Why a string is not a valid [`AdvertisedAddress`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvertisedAddressError {
+    /// The string is empty.
     Empty,
+    /// The address is the unspecified address (`0.0.0.0` or `::`).
     Unspecified,
+    /// The string carries a port.
     PortNotAllowed,
+    /// Only digits and dots, but not a valid IPv4 address.
     MalformedIpv4,
+    /// Contains `:`, but is not a valid IPv6 address.
     MalformedIpv6,
-    HostnameTooLong { length: usize },
+    /// The hostname is longer than 253 characters.
+    HostnameTooLong {
+        /// Length of the hostname in characters.
+        length: usize,
+    },
+    /// The hostname has an empty label: a leading, trailing or doubled dot.
     EmptyLabel,
-    LabelTooLong { label: String },
-    LabelHyphen { label: String },
-    InvalidCharacter { character: char },
+    /// A label of the hostname is longer than 63 characters.
+    LabelTooLong {
+        /// The label that is too long.
+        label: String,
+    },
+    /// A label of the hostname starts or ends with a hyphen.
+    LabelHyphen {
+        /// The label with the hyphen.
+        label: String,
+    },
+    /// The hostname has a character other than an ASCII letter, a digit, `-`
+    /// or `.`.
+    InvalidCharacter {
+        /// The character that is not allowed.
+        character: char,
+    },
 }
 
 impl fmt::Display for AdvertisedAddressError {
@@ -1190,11 +1285,13 @@ impl std::error::Error for AdvertisedAddressError {}
 
 /// The cluster-wide JWT key material, when it exists: a configured `http.jwt`
 /// secret, else the cluster PSK the signing key derives from - the precedence
-/// the JWT manager applies. With it, a bearer minted on any node verifies on
-/// every node - the invariant follower-to-primary HTTP forwarding depends on.
-/// The key that proves a relay comes from a node derives from the same
-/// material, so relay proofs verify exactly where bearers do. Callers gate
-/// `http.enabled` themselves; this covers only the key material.
+/// the JWT manager applies.
+///
+/// With it, a bearer minted on any node verifies on every node - the invariant
+/// follower-to-primary HTTP forwarding depends on. The key that proves a relay
+/// comes from a node derives from the same material, so relay proofs verify
+/// exactly where bearers do. Callers gate `http.enabled` themselves; this
+/// covers only the key material.
 ///
 /// Forwarding targets resolve from the roster (`ip:ports.http`); the config
 /// validator unconditionally requires a roster port for every enabled
@@ -1215,10 +1312,11 @@ pub fn http_forwarding_key_material<'a>(
         .map(String::as_str)
 }
 
-/// A broken rule of the Commit heartbeat schedule. `G`, `H_B`, `T_B`, `H_I` and
-/// `T_I` are `commit_heartbeat_grid`, `commit_busy_heartbeat_interval`,
-/// `commit_busy_heartbeat_timeout`, `commit_idle_heartbeat_interval` and
-/// `commit_idle_heartbeat_timeout`.
+/// A broken rule of the Commit heartbeat schedule.
+///
+/// `G`, `H_B`, `T_B`, `H_I` and `T_I` are `commit_heartbeat_grid`,
+/// `commit_busy_heartbeat_interval`, `commit_busy_heartbeat_timeout`,
+/// `commit_idle_heartbeat_interval` and `commit_idle_heartbeat_timeout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatRule {
     /// `G` is a whole multiple of the 10 ms shard tick.
@@ -1278,7 +1376,7 @@ impl fmt::Display for HeartbeatRule {
 }
 
 /// Whether `value` is a nonzero whole multiple of `unit`.
-fn is_whole_multiple(value: Duration, unit: Duration) -> bool {
+const fn is_whole_multiple(value: Duration, unit: Duration) -> bool {
     !value.is_zero() && !unit.is_zero() && value.as_nanos().is_multiple_of(unit.as_nanos())
 }
 
@@ -1328,6 +1426,28 @@ impl ClusterConfig {
 
 impl Validatable<ConfigurationError> for ClusterConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_repair_and_superblock_limits()?;
+
+        if !self.enabled {
+            return Ok(());
+        }
+
+        self.validate_consensus_timers()?;
+        self.validate_probe_and_repair_timers()?;
+        let total_replicas = self.validate_roster_shape()?;
+        self.validate_roster_nodes(total_replicas)?;
+        self.validate_auth()?;
+
+        if self.join.enabled {
+            self.join.validate(self)?;
+        }
+        self.validate_tls()
+    }
+}
+
+impl ClusterConfig {
+    /// Checks that hold with the cluster on or off.
+    fn validate_repair_and_superblock_limits(&self) -> Result<(), ConfigurationError> {
         // Ahead of the enabled gate: the top-level rule against
         // message_bus.peer_queue_capacity holds repair_chunk_max unconditionally,
         // so a single-node config skipping these would be bound by the
@@ -1360,11 +1480,11 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
-        if !self.enabled {
-            return Ok(());
-        }
-
+    /// The cluster name, the heartbeat schedule and the view change timers.
+    fn validate_consensus_timers(&self) -> Result<(), ConfigurationError> {
         if self.name.trim().is_empty() {
             eprintln!("Invalid cluster configuration: cluster name cannot be empty");
             return Err(ConfigurationError::InvalidConfigurationValue);
@@ -1435,7 +1555,11 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The view probe limit and the repair timers.
+    fn validate_probe_and_repair_timers(&self) -> Result<(), ConfigurationError> {
         // A recovering replica needs at least one probe before it may give up
         // and elect; the ceiling is a typo guard (see MAX_VIEW_PROBE_ATTEMPTS).
         if self.view_probe_attempts_max == 0 {
@@ -1470,7 +1594,11 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The size of the roster and its rack labels. Returns the replica count.
+    fn validate_roster_shape(&self) -> Result<u8, ConfigurationError> {
         if self.nodes.is_empty() && !self.join.enabled {
             eprintln!(
                 "Invalid cluster configuration: cluster.nodes must contain at least one entry when cluster is enabled"
@@ -1517,159 +1645,28 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             eprintln!("Invalid cluster configuration: a node's 'rack' cannot be empty");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(total_replicas)
+    }
 
+    /// Each roster node: identity, ports and advertised endpoints. The
+    /// endpoints pool across nodes, so a conflict between two nodes shows.
+    fn validate_roster_nodes(&self, total_replicas: u8) -> Result<(), ConfigurationError> {
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
         let mut used_endpoints = std::collections::HashSet::new();
         let mut advertised_endpoints: Vec<AdvertisedEndpoint> = Vec::new();
 
         for node in &self.nodes {
-            if node.name.trim().is_empty() {
-                eprintln!("Invalid cluster configuration: node name cannot be empty");
-                return Err(ConfigurationError::InvalidConfigurationValue);
-            }
-
-            let resolved = ResolvedClusterNode::try_from(node.clone())?;
-
-            if !seen_names.insert(node.name.clone()) {
-                eprintln!(
-                    "Invalid cluster configuration: duplicate node name '{}' found",
-                    node.name
-                );
-                return Err(ConfigurationError::InvalidConfigurationValue);
-            }
-
-            if node.replica_id >= total_replicas {
-                eprintln!(
-                    "Invalid cluster configuration: replica_id {} for node '{}' must be < total replica count {total_replicas}",
-                    node.replica_id, node.name
-                );
-                return Err(ConfigurationError::InvalidConfigurationValue);
-            }
-
-            if !seen_ids.insert(node.replica_id) {
-                eprintln!(
-                    "Invalid cluster configuration: duplicate replica_id {} (two nodes claim the same slot)",
-                    node.replica_id
-                );
-                return Err(ConfigurationError::InvalidConfigurationValue);
-            }
-
-            let client_ports = [
-                ("TCP", node.ports.tcp),
-                ("QUIC", node.ports.quic),
-                ("HTTP", node.ports.http),
-                ("WebSocket", node.ports.websocket),
-            ];
-            let replica_port = ("TCP_REPLICA", node.ports.tcp_replica);
-
-            for (name, port_opt) in client_ports.into_iter().chain([replica_port]) {
-                if let Some(port) = port_opt {
-                    if port == 0 {
-                        eprintln!(
-                            "Invalid cluster configuration: {} port cannot be 0 for node '{}'",
-                            name, node.name
-                        );
-                        return Err(ConfigurationError::InvalidConfigurationValue);
-                    }
-
-                    // Keyed on the canonical form, and rendered from it, so
-                    // two spellings of one address ('::ffff:10.0.0.1' and
-                    // '10.0.0.1') cannot claim the same port twice and an IPv6
-                    // endpoint reads back with its port separable.
-                    let endpoint = SocketAddr::new(resolved.replica_ip().to_canonical(), port);
-                    if !used_endpoints.insert(endpoint) {
-                        eprintln!(
-                            "Invalid cluster configuration: port conflict - {endpoint} is already bound (node '{}', transport {name})",
-                            node.name
-                        );
-                        return Err(ConfigurationError::InvalidConfigurationValue);
-                    }
-                }
-            }
-
-            if node.advertised_addresses.len() > MAX_ADVERTISED_SELECTORS {
-                eprintln!(
-                    "Invalid cluster configuration: node '{}' declares {} advertised_addresses \
-                     selectors, exceeding the maximum ({MAX_ADVERTISED_SELECTORS})",
-                    node.name,
-                    node.advertised_addresses.len()
-                );
-                return Err(ConfigurationError::InvalidConfigurationValue);
-            }
-
-            // Networks are compared truncated (`10.0.1.0/16` ==
-            // `10.0.0.0/16`) and canonicalized (`::ffff:10.0.0.0/104` ==
-            // `10.0.0.0/8`), the form resolution matched them in, so two
-            // spellings of one network cannot both be declared.
-            let selectors = &resolved.selectors;
-            let mut seen_selector_cidrs = std::collections::HashSet::new();
-            for ((client_cidr, _), declared) in selectors.iter().zip(&node.advertised_addresses) {
-                if !seen_selector_cidrs.insert(*client_cidr) {
-                    eprintln!(
-                        "Invalid cluster configuration: duplicate advertised_addresses client_cidr '{}' for node '{}'",
-                        declared.client_cidr, node.name
-                    );
-                    return Err(ConfigurationError::InvalidConfigurationValue);
-                }
-            }
-            let selector_ranges: Vec<ClientAddressRange> = selectors
-                .iter()
-                .map(|(network, _)| ClientAddressRange::from(network))
-                .collect();
-
-            // Endpoint conflicts are checked across every node's selectors
-            // and catch-all on effective client sets - the clients an entry
-            // actually wins after this node's longest-prefix match. Two
-            // nodes may reuse one host:port as long as the winning sets stay
-            // disjoint (that is the feature, and it includes a per-subnet
-            // override shadowing the same node's wider selector); a conflict
-            // means some client wins both entries and would resolve both
-            // nodes to one endpoint. The catch-all is an implicit
-            // match-everything-else selector, so it pools the same way.
-            let catch_all_clients = EffectiveClients::for_catch_all(&selector_ranges);
-            for (name, port) in &client_ports {
-                if let Some(port) = port {
-                    insert_advertised_endpoint(
-                        &mut advertised_endpoints,
-                        AdvertisedEndpoint {
-                            node_name: &node.name,
-                            transport: name,
-                            network: None,
-                            clients: catch_all_clients.clone(),
-                            host: resolved.catch_all.clone(),
-                            port: *port,
-                        },
-                    )?;
-                }
-            }
-
-            for (selector_index, (client_cidr, address)) in selectors.iter().enumerate() {
-                let sibling_ranges: Vec<ClientAddressRange> = selector_ranges
-                    .iter()
-                    .enumerate()
-                    .filter(|(other_index, _)| *other_index != selector_index)
-                    .map(|(_, range)| *range)
-                    .collect();
-                let clients = EffectiveClients::for_selector(client_cidr, &sibling_ranges);
-                for (name, port) in &client_ports {
-                    if let Some(port) = port {
-                        insert_advertised_endpoint(
-                            &mut advertised_endpoints,
-                            AdvertisedEndpoint {
-                                node_name: &node.name,
-                                transport: name,
-                                network: Some(*client_cidr),
-                                clients: clients.clone(),
-                                host: address.clone(),
-                                port: *port,
-                            },
-                        )?;
-                    }
-                }
-            }
+            let resolved =
+                validate_node_identity(node, total_replicas, &mut seen_names, &mut seen_ids)?;
+            validate_node_ports(node, &resolved, &mut used_endpoints)?;
+            collect_advertised_endpoints(node, &resolved, &mut advertised_endpoints)?;
         }
+        Ok(())
+    }
 
+    /// The replica authentication keys, checked while the cluster is on.
+    fn validate_auth(&self) -> Result<(), ConfigurationError> {
         // Replica-auth PSK (only reached when the cluster is enabled; the early
         // return above skips these while it is disabled). When auth is enabled
         // the key is mandatory; any configured key must clear the length floor -
@@ -1706,11 +1703,11 @@ impl Validatable<ConfigurationError> for ClusterConfig {
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }
         }
+        Ok(())
+    }
 
-        if self.join.enabled {
-            self.join.validate(self)?;
-        }
-
+    /// The replica TLS settings and the voter certificate pins.
+    fn validate_tls(&self) -> Result<(), ConfigurationError> {
         if !self.tls.voter_certificate_sha256.is_empty() {
             let pins = &self.tls.voter_certificate_sha256;
             let slots = self
@@ -1767,9 +1764,188 @@ impl Validatable<ConfigurationError> for ClusterConfig {
                 }
             }
         }
-
         Ok(())
     }
+}
+
+/// A roster node has a name and a replica id unique in the roster, and the id
+/// is below the replica count.
+fn validate_node_identity(
+    node: &ClusterNodeConfig,
+    total_replicas: u8,
+    seen_names: &mut std::collections::HashSet<String>,
+    seen_ids: &mut std::collections::HashSet<u8>,
+) -> Result<ResolvedClusterNode, ConfigurationError> {
+    if node.name.trim().is_empty() {
+        eprintln!("Invalid cluster configuration: node name cannot be empty");
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    let resolved = ResolvedClusterNode::try_from(node.clone())?;
+
+    if !seen_names.insert(node.name.clone()) {
+        eprintln!(
+            "Invalid cluster configuration: duplicate node name '{}' found",
+            node.name
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    if node.replica_id >= total_replicas {
+        eprintln!(
+            "Invalid cluster configuration: replica_id {} for node '{}' must be < total replica count {total_replicas}",
+            node.replica_id, node.name
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    if !seen_ids.insert(node.replica_id) {
+        eprintln!(
+            "Invalid cluster configuration: duplicate replica_id {} (two nodes claim the same slot)",
+            node.replica_id
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+    Ok(resolved)
+}
+
+/// The client ports of the roster node `node`, as transport name and port.
+const fn node_client_ports(node: &ClusterNodeConfig) -> [(&'static str, Option<u16>); 4] {
+    [
+        ("TCP", node.ports.tcp),
+        ("QUIC", node.ports.quic),
+        ("HTTP", node.ports.http),
+        ("WebSocket", node.ports.websocket),
+    ]
+}
+
+/// No port of a node is 0, and no two transports of the roster bind one
+/// address and port.
+fn validate_node_ports(
+    node: &ClusterNodeConfig,
+    resolved: &ResolvedClusterNode,
+    used_endpoints: &mut std::collections::HashSet<SocketAddr>,
+) -> Result<(), ConfigurationError> {
+    let client_ports = node_client_ports(node);
+    let replica_port = ("TCP_REPLICA", node.ports.tcp_replica);
+
+    for (name, port_opt) in client_ports.into_iter().chain([replica_port]) {
+        if let Some(port) = port_opt {
+            if port == 0 {
+                eprintln!(
+                    "Invalid cluster configuration: {} port cannot be 0 for node '{}'",
+                    name, node.name
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+
+            // Keyed on the canonical form, and rendered from it, so
+            // two spellings of one address ('::ffff:10.0.0.1' and
+            // '10.0.0.1') cannot claim the same port twice and an IPv6
+            // endpoint reads back with its port separable.
+            let endpoint = SocketAddr::new(resolved.replica_ip().to_canonical(), port);
+            if !used_endpoints.insert(endpoint) {
+                eprintln!(
+                    "Invalid cluster configuration: port conflict - {endpoint} is already bound (node '{}', transport {name})",
+                    node.name
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the catch-all and the selector endpoints of `node` to
+/// `advertised_endpoints`, and refuse a conflict with an endpoint of another
+/// node.
+fn collect_advertised_endpoints<'roster>(
+    node: &'roster ClusterNodeConfig,
+    resolved: &ResolvedClusterNode,
+    advertised_endpoints: &mut Vec<AdvertisedEndpoint<'roster>>,
+) -> Result<(), ConfigurationError> {
+    let client_ports = node_client_ports(node);
+    if node.advertised_addresses.len() > MAX_ADVERTISED_SELECTORS {
+        eprintln!(
+            "Invalid cluster configuration: node '{}' declares {} advertised_addresses \
+             selectors, exceeding the maximum ({MAX_ADVERTISED_SELECTORS})",
+            node.name,
+            node.advertised_addresses.len()
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    // Networks are compared truncated (`10.0.1.0/16` ==
+    // `10.0.0.0/16`) and canonicalized (`::ffff:10.0.0.0/104` ==
+    // `10.0.0.0/8`), the form resolution matched them in, so two
+    // spellings of one network cannot both be declared.
+    let selectors = &resolved.selectors;
+    let mut seen_selector_cidrs = std::collections::HashSet::new();
+    for ((client_cidr, _), declared) in selectors.iter().zip(&node.advertised_addresses) {
+        if !seen_selector_cidrs.insert(*client_cidr) {
+            eprintln!(
+                "Invalid cluster configuration: duplicate advertised_addresses client_cidr '{}' for node '{}'",
+                declared.client_cidr, node.name
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+    }
+    let selector_ranges: Vec<ClientAddressRange> = selectors
+        .iter()
+        .map(|(network, _)| ClientAddressRange::from(network))
+        .collect();
+
+    // Endpoint conflicts are checked across every node's selectors
+    // and catch-all on effective client sets - the clients an entry
+    // actually wins after this node's longest-prefix match. Two
+    // nodes may reuse one host:port as long as the winning sets stay
+    // disjoint (that is the feature, and it includes a per-subnet
+    // override shadowing the same node's wider selector); a conflict
+    // means some client wins both entries and would resolve both
+    // nodes to one endpoint. The catch-all is an implicit
+    // match-everything-else selector, so it pools the same way.
+    let catch_all_clients = EffectiveClients::for_catch_all(&selector_ranges);
+    for (name, port) in &client_ports {
+        if let Some(port) = port {
+            insert_advertised_endpoint(
+                advertised_endpoints,
+                AdvertisedEndpoint {
+                    node_name: &node.name,
+                    transport: name,
+                    network: None,
+                    clients: catch_all_clients.clone(),
+                    host: resolved.catch_all.clone(),
+                    port: *port,
+                },
+            )?;
+        }
+    }
+
+    for (selector_index, (client_cidr, address)) in selectors.iter().enumerate() {
+        let sibling_ranges: Vec<ClientAddressRange> = selector_ranges
+            .iter()
+            .enumerate()
+            .filter(|(other_index, _)| *other_index != selector_index)
+            .map(|(_, range)| *range)
+            .collect();
+        let clients = EffectiveClients::for_selector(client_cidr, &sibling_ranges);
+        for (name, port) in &client_ports {
+            if let Some(port) = port {
+                insert_advertised_endpoint(
+                    advertised_endpoints,
+                    AdvertisedEndpoint {
+                        node_name: &node.name,
+                        transport: name,
+                        network: Some(*client_cidr),
+                        clients: clients.clone(),
+                        host: address.clone(),
+                        port: *port,
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One advertised client endpoint and the clients it wins, pooled by
@@ -1805,10 +1981,10 @@ impl AdvertisedEndpoint<'_> {
     }
 
     fn network_description(&self) -> String {
-        match self.network {
-            Some(network) => format!("client_cidr {network}"),
-            None => "every client network (catch-all)".to_owned(),
-        }
+        self.network.map_or_else(
+            || "every client network (catch-all)".to_owned(),
+            |network| format!("client_cidr {network}"),
+        )
     }
 }
 
@@ -1848,6 +2024,10 @@ impl EffectiveClients {
         }
     }
 
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "two inclusive ranges overlap when each starts at or before the end of the other"
+    )]
     fn overlaps(&self, other: &Self) -> bool {
         if self.serves_unknown_peers && other.serves_unknown_peers {
             return true;

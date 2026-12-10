@@ -64,6 +64,15 @@ const BUCKET_SIZES: [usize; NUM_BUCKETS] = [
 ];
 
 /// Retrieve the global `MemoryPool` instance. Panics if not yet initialized.
+///
+/// # Panics
+///
+/// Panics if [`MemoryPool::init_pool`] has not run yet.
+#[expect(
+    clippy::expect_used,
+    reason = "the server and the tests call `MemoryPool::init_pool` before any buffer is \
+              taken, so a missing pool is a boot order bug"
+)]
 pub fn memory_pool() -> &'static MemoryPool {
     MEMORY_POOL
         .get()
@@ -71,8 +80,10 @@ pub fn memory_pool() -> &'static MemoryPool {
 }
 
 /// Pool settings, converted from the serde-facing config type in
-/// `configs::server::MemoryPoolConfig` (which depends on this crate, so the
-/// domain type has to live here - same split as [`crate::log::TelemetrySettings`]).
+/// `configs::server::MemoryPoolConfig`.
+///
+/// `configs` depends on this crate, so the domain type has to live here, the
+/// same split as [`crate::log::TelemetrySettings`].
 #[derive(Debug)]
 pub struct MemoryPoolSettings {
     /// Whether the pool is enabled.
@@ -167,8 +178,8 @@ impl MemoryPool {
         let memory_limit = settings.size.as_bytes_usize();
         let bucket_capacity = settings.bucket_capacity as usize;
 
-        let _ =
-            MEMORY_POOL.get_or_init(|| MemoryPool::new(is_enabled, memory_limit, bucket_capacity));
+        let _: &Self =
+            MEMORY_POOL.get_or_init(|| Self::new(is_enabled, memory_limit, bucket_capacity));
     }
 
     /// Acquire a `AlignedBuffer` buffer with at least `capacity` bytes.
@@ -176,7 +187,7 @@ impl MemoryPool {
     /// - If a bucket can fit `capacity`, try to pop from its free buffer queue; otherwise create a new buffer.
     /// - If `memory_limit` would be exceeded, allocate outside the pool.
     ///
-    /// Returns a tuple of (buffer, was_pool_allocated) where was_pool_allocated indicates if the buffer
+    /// Returns a tuple of (buffer, `was_pool_allocated`) where `was_pool_allocated` indicates if the buffer
     /// was allocated from the pool (true) or externally (false).
     pub fn acquire_buffer(&self, capacity: usize) -> (AlignedBuffer, bool) {
         if !self.is_enabled {
@@ -185,60 +196,57 @@ impl MemoryPool {
 
         let current = self.pool_current_size();
 
-        match self.best_fit(capacity) {
-            Some(idx) => {
-                let new_size = BUCKET_SIZES[idx];
+        if let Some(idx) = self.best_fit(capacity) {
+            let new_size = BUCKET_SIZES[idx];
 
-                if let Some(mut buf) = self.buckets[idx].pop() {
-                    buf.clear();
+            if let Some(mut buf) = self.buckets[idx].pop() {
+                buf.clear();
 
-                    if buf.capacity() < capacity {
-                        warn!(
-                            "Pooled buffer too small! bucket[{}]={}, buf.capacity()={}, requested={}. Dropping and allocating new.",
-                            idx,
-                            new_size,
-                            buf.capacity(),
-                            capacity
-                        );
-                        drop(buf);
+                if buf.capacity() < capacity {
+                    warn!(
+                        "Pooled buffer too small! bucket[{}]={}, buf.capacity()={}, requested={}. Dropping and allocating new.",
+                        idx,
+                        new_size,
+                        buf.capacity(),
+                        capacity
+                    );
+                    drop(buf);
 
-                        let new_buf = allocate_aligned_buffer(new_size);
-                        self.inc_bucket_alloc(idx);
-                        self.inc_bucket_in_use(idx);
-                        return (new_buf, true);
-                    }
-
+                    let new_buf = allocate_aligned_buffer(new_size);
+                    self.inc_bucket_alloc(idx);
                     self.inc_bucket_in_use(idx);
-                    return (buf, true);
+                    return (new_buf, true);
                 }
 
-                if current + new_size > self.memory_limit {
-                    self.set_capacity_warning(true);
-                    trace!(
-                        "Pool is at capacity. Allocating outside the pool: requested {} B, current usage {} B, limit {} B",
-                        new_size, current, self.memory_limit
-                    );
-                    self.inc_external_allocations();
-                    return (allocate_aligned_buffer(new_size), false);
-                }
-
-                self.inc_bucket_alloc(idx);
                 self.inc_bucket_in_use(idx);
-                (allocate_aligned_buffer(new_size), true)
+                return (buf, true);
             }
-            None => {
-                if current + capacity > self.memory_limit {
-                    trace!(
-                        "Pool is at capacity. Allocating outside the pool: requested {} B, current usage {} B, limit {} B",
-                        capacity, current, self.memory_limit
-                    );
-                    self.inc_external_allocations();
-                    return (allocate_aligned_buffer(capacity), false);
-                }
 
+            if current + new_size > self.memory_limit {
+                self.set_capacity_warning(true);
+                trace!(
+                    "Pool is at capacity. Allocating outside the pool: requested {} B, current usage {} B, limit {} B",
+                    new_size, current, self.memory_limit
+                );
                 self.inc_external_allocations();
-                (allocate_aligned_buffer(capacity), false)
+                return (allocate_aligned_buffer(new_size), false);
             }
+
+            self.inc_bucket_alloc(idx);
+            self.inc_bucket_in_use(idx);
+            (allocate_aligned_buffer(new_size), true)
+        } else {
+            if current + capacity > self.memory_limit {
+                trace!(
+                    "Pool is at capacity. Allocating outside the pool: requested {} B, current usage {} B, limit {} B",
+                    capacity, current, self.memory_limit
+                );
+                self.inc_external_allocations();
+                return (allocate_aligned_buffer(capacity), false);
+            }
+
+            self.inc_external_allocations();
+            (allocate_aligned_buffer(capacity), false)
         }
     }
 
@@ -271,23 +279,20 @@ impl MemoryPool {
             self.dec_bucket_in_use(orig_idx);
         }
 
-        match self.best_fit(current_capacity) {
-            Some(idx) => {
-                self.inc_bucket_return(idx);
+        if let Some(idx) = self.best_fit(current_capacity) {
+            self.inc_bucket_return(idx);
 
-                if self.buckets[idx].push(buffer).is_err() {
-                    self.inc_dropped_returns();
-                    trace!(
-                        "Pool full for size: {} B, dropping buffer",
-                        BUCKET_SIZES[idx]
-                    );
-                    self.set_capacity_warning(true);
-                }
+            if self.buckets[idx].push(buffer).is_err() {
+                self.inc_dropped_returns();
+                trace!(
+                    "Pool full for size: {} B, dropping buffer",
+                    BUCKET_SIZES[idx]
+                );
+                self.set_capacity_warning(true);
             }
-            None => {
-                self.inc_external_deallocations();
-                trace!("Returned outside-of-pool buffer, capacity: {current_capacity}, dropping");
-            }
+        } else {
+            self.inc_external_deallocations();
+            trace!("Returned outside-of-pool buffer, capacity: {current_capacity}, dropping");
         }
     }
 
@@ -343,7 +348,10 @@ impl MemoryPool {
         }
     }
 
+    /// The index of the smallest bucket that holds `capacity` bytes, or `None`
+    /// above the largest bucket.
     #[inline]
+    #[must_use]
     pub fn best_fit(&self, capacity: usize) -> Option<usize> {
         match BUCKET_SIZES.binary_search(&capacity) {
             Ok(idx) => Some(idx),
@@ -358,7 +366,7 @@ impl MemoryPool {
     }
 
     /// Returns the configured maximum size of the pool, usually from config, in bytes.
-    fn pool_maximum_size(&self) -> usize {
+    const fn pool_maximum_size(&self) -> usize {
         self.memory_limit
     }
 
@@ -379,6 +387,10 @@ impl MemoryPool {
     }
 
     /// Returns pool utilization percentage.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a percentage for a log line, and every size below 8 PiB converts exactly"
+    )]
     fn pool_utilization(&self) -> f64 {
         (self.pool_current_size() as f64 / self.pool_maximum_size() as f64) * 100.0
     }
@@ -420,35 +432,35 @@ impl MemoryPool {
     }
 
     pub(super) fn inc_resize_events(&self) {
-        self.resize_events.fetch_add(1, Ordering::Release);
+        let _: usize = self.resize_events.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_dropped_returns(&self) {
-        self.dropped_returns.fetch_add(1, Ordering::Release);
+        let _: usize = self.dropped_returns.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_external_allocations(&self) {
-        self.external_allocations.fetch_add(1, Ordering::Release);
+        let _: usize = self.external_allocations.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_external_deallocations(&self) {
-        self.external_deallocations.fetch_add(1, Ordering::Release);
+        let _: usize = self.external_deallocations.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_bucket_alloc(&self, idx: usize) {
-        self.allocations[idx].fetch_add(1, Ordering::Release);
+        let _: usize = self.allocations[idx].fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_bucket_return(&self, idx: usize) {
-        self.returned[idx].fetch_add(1, Ordering::Release);
+        let _: usize = self.returned[idx].fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn inc_bucket_in_use(&self, idx: usize) {
-        self.in_use[idx].fetch_add(1, Ordering::Release);
+        let _: usize = self.in_use[idx].fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn dec_bucket_in_use(&self, idx: usize) {
-        self.in_use[idx].fetch_sub(1, Ordering::Release);
+        let _: usize = self.in_use[idx].fetch_sub(1, Ordering::Release);
     }
 
     fn should_print_warning(&self) -> bool {

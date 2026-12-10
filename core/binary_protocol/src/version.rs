@@ -270,6 +270,8 @@ impl std::fmt::Display for ProtocolVersion {
 /// parse and gate on it regardless of how the rest of the body evolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientVersionInfo {
+    /// Wire version that the client implements, packed by [`pack_protocol_version`]. The login
+    /// gate admits it when [`is_protocol_compatible`] holds.
     pub protocol_version: u32,
     /// SDK identifier, e.g. `rust-sdk`, `go-sdk`.
     pub sdk_name: WireName,

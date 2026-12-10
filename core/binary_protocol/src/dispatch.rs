@@ -24,14 +24,23 @@
 //! - `lookup_command(code)`: current framing reads `[length][code][payload]`, looks up by code
 //! - `lookup_by_operation(op)`: future VSR framing reads 256-byte header, looks up by operation
 
-#[allow(clippy::wildcard_imports)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::wildcard_imports,
+        reason = "the command table and `command_index` name every code of `codes`. Clippy skips \
+                  this lint in test builds"
+    )
+)]
 use crate::codes::*;
 use crate::consensus::Operation;
 
 /// Metadata for a single protocol command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandMeta {
+    /// Command code of the request frame, one of the `*_CODE` constants of [`crate::codes`].
     pub code: u32,
+    /// Dotted human-readable name, for example `stream.create`, for diagnostics.
     pub name: &'static str,
     /// VSR operation for replicated commands. `None` for non-replicated
     /// commands that bypass consensus.
