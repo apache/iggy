@@ -209,6 +209,10 @@ impl BenchmarkInit for HighLevelConsumerClient {
         clippy::significant_drop_tightening,
         reason = "The initialized consumer moves into self and must retain its prefetch reservations."
     )]
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client before the wait for the shared memory link"
+    )]
     async fn wait_until_uses_ipc(
         &mut self,
         actor: ActorKind,
@@ -256,12 +260,12 @@ mod tests {
 
     #[async_trait]
     impl ClientFactory for NeverConnected {
-        async fn create_client(&self) -> ClientWrapper {
+        async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
             let config = TcpClientConfig {
                 server_address: SERVER_ADDRESS.to_owned(),
                 ..TcpClientConfig::default()
             };
-            ClientWrapper::Tcp(TcpClient::create(Arc::new(config)).unwrap())
+            Ok(ClientWrapper::Tcp(TcpClient::create(Arc::new(config))?))
         }
 
         fn transport(&self) -> TransportProtocol {
@@ -281,7 +285,7 @@ mod tests {
         }
 
         async fn create_authenticated_client(&self) -> Result<IggyClient, IggyError> {
-            Ok(IggyClient::create(self.create_client().await, None, None))
+            Ok(IggyClient::create(self.create_client().await?, None, None))
         }
     }
 

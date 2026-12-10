@@ -95,7 +95,7 @@ impl IggyMessageBus {
         }
         let endpoint = IpcEndpoint::new(config, wake_name, down)?;
         // Checked above, and nothing runs between the check and the set.
-        let _ = self.ipc.set(Rc::clone(&endpoint));
+        let _: Option<()> = self.ipc.set(Rc::clone(&endpoint)).ok();
         let pump = Rc::clone(&endpoint);
         let token = self.token();
         self.track_background(compio::runtime::spawn(async move {
@@ -142,7 +142,7 @@ impl IggyMessageBus {
         let (accepted, pending) = match accepted {
             Ok(accepted) => accepted,
             Err(status) => {
-                let _ = reply.try_send(Err(status));
+                let _: Option<()> = reply.try_send(Err(status)).ok();
                 return;
             }
         };
@@ -151,7 +151,7 @@ impl IggyMessageBus {
             let conn = match pending.reserve().await {
                 Ok(conn) => conn,
                 Err(error) => {
-                    let _ = reply.try_send(Err(refused(client_id, &error)));
+                    let _: Option<()> = reply.try_send(Err(refused(client_id, &error))).ok();
                     return;
                 }
             };

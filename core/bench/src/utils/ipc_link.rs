@@ -94,7 +94,10 @@ async fn tcp_link_starts(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
             let starts = tcp.tcp_link_starts();
             tcp.uses_ipc().then_some(starts)
         }
-        _ => None,
+        ClientWrapper::Iggy(_)
+        | ClientWrapper::Http(_)
+        | ClientWrapper::Quic(_)
+        | ClientWrapper::WebSocket(_) => None,
     }
 }
 

@@ -106,7 +106,7 @@ impl Display for IpcConfig {
     }
 }
 
-fn is_name_character(character: char) -> bool {
+const fn is_name_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
 }
 

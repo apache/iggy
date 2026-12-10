@@ -742,12 +742,12 @@ mod tests {
 
     #[test]
     fn parse_serial() {
-        let attrs: IggyTestAttrs = syn::parse_quote!(serial, manual_start);
-        assert!(attrs.serial);
-        assert!(attrs.manual_start);
+        let serial: IggyTestAttrs = syn::parse_quote!(serial, manual_start);
+        assert!(serial.serial);
+        assert!(serial.manual_start);
 
-        let attrs: IggyTestAttrs = syn::parse_quote!(manual_start);
-        assert!(!attrs.serial);
+        let parallel: IggyTestAttrs = syn::parse_quote!(manual_start);
+        assert!(!parallel.serial);
     }
 
     #[test]
