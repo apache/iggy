@@ -21,17 +21,20 @@ use super::{
     build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
     validate_partitions_limit,
 };
+use crate::impls::metadata::MetadataCutSeal;
 use crate::stm::StateMachine;
-use crate::stm::cluster::NodeBinding;
+use crate::stm::cluster::{BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
+use consensus::Sequencer;
 use consensus::{
     Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
     Project, RESERVED_CLIENT_ID, VsrConsensus, build_eviction_message,
     build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
 };
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
@@ -129,7 +132,10 @@ where
             return Err(MetadataSubmitError::InProgress);
         }
         let request = build_register_request_message(consensus, client_id, user_id, registration);
-        let outcome = if !is_caught_up_primary(consensus) || consensus.pipeline_is_full() {
+        let outcome = if !is_caught_up_primary(consensus)
+            || consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -368,7 +374,7 @@ where
         // Prepare queue full: absorb into the request queue with this
         // caller's reply subscriber, promoted as
         // commits free slots.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -429,7 +435,7 @@ where
         if consensus.pipeline_has_message_from_client(client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -489,7 +495,7 @@ where
         {
             return Ok(None);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let capacity = consensus.retry_capacity(&self.client_table.borrow());
@@ -615,7 +621,7 @@ where
         if consensus.pipeline_has_message_from_client(internal_client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -675,7 +681,7 @@ where
         if consensus.pipeline_has_message_from_client(RESERVED_CLIENT_ID) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -776,8 +782,10 @@ where
         &self,
         operation_id: u64,
         storage_incarnation: StorageIncarnation,
+        certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
         let body = BindClusterNodeRequest {
+            certificate,
             operation_id,
             storage_incarnation: storage_incarnation.into(),
         }
@@ -786,6 +794,34 @@ where
             .submit_internal_operation(Operation::BindClusterNode, &body)
             .await?;
         NodeBinding::try_from(reply.body()).map_err(|()| MetadataSubmitError::Canceled)
+    }
+
+    /// Submit a step of a cluster operation that this node observed, the way
+    /// [`Self::submit_truncate_partition_in_process`] does. Metadata checks
+    /// the step against the operation it names, so a repeated report changes
+    /// nothing. `Ok(true)` when it committed and applied, `Ok(false)` when it
+    /// committed as a refusal.
+    ///
+    /// # Errors
+    /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
+    /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
+    /// dropped before commit.
+    #[allow(clippy::future_not_send)]
+    pub async fn submit_report_cluster_transition_in_process(
+        &self,
+        request: &ReportClusterTransitionRequest,
+    ) -> Result<bool, MetadataSubmitError> {
+        if self
+            .consensus
+            .as_ref()
+            .is_some_and(|group| group.sequencer().current_sequence() == 0)
+        {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        let reply = self
+            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .await?;
+        Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -832,7 +868,11 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some_and(|seal| {
+                !seal.admits(operation, body, consensus.sequencer().current_sequence())
+            })
+        {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -847,6 +887,60 @@ where
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)
+    }
+
+    /// The seal of an open metadata transition, mirroring the partition cut:
+    /// the source is sealed once its cut committed or once the log holds an
+    /// uncommitted transition report while a transition stages, since the
+    /// header does not tell a cut from another report. VSR carries every
+    /// committed op into the next view's log, so a new primary that could
+    /// break the cut holds its prepare.
+    pub(super) fn metadata_cut_seal(&self, consensus: &VsrConsensus<B>) -> Option<MetadataCutSeal> {
+        let (operation_id, target_epoch, phase) = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .metadata_transition()
+                .map(|record| (record.operation_id, record.target.epoch, record.phase))
+        })?;
+        match phase {
+            BootstrapPhase::Authorized => self
+                .holds_uncommitted_transition_report(consensus)
+                .then_some(MetadataCutSeal::Source),
+            BootstrapPhase::Cut { cut_op, .. } => {
+                Some(if consensus.configuration_epoch() < target_epoch {
+                    MetadataCutSeal::Source
+                } else {
+                    MetadataCutSeal::Confirmation {
+                        operation_id,
+                        cut_op,
+                    }
+                })
+            }
+            BootstrapPhase::Confirmed { .. } => None,
+        }
+    }
+
+    /// Whether the pipeline or the journal holds a transition report above
+    /// the applied point. The pipeline holds a fresh prepare before its
+    /// append, the journal one a view change carried before the rebuild.
+    fn holds_uncommitted_transition_report(&self, consensus: &VsrConsensus<B>) -> bool {
+        let head = consensus.sequencer().current_sequence();
+        (consensus.commit_min().saturating_add(1)..=head).any(|op| {
+            let in_pipeline = consensus.with_pipeline(|pipeline| {
+                pipeline.entry_by_op(op).is_some_and(|entry| {
+                    entry.header.operation == Operation::ReportClusterTransition
+                })
+            });
+            in_pipeline
+                || self.journal.as_ref().is_some_and(|journal| {
+                    usize::try_from(op)
+                        .ok()
+                        .and_then(|slot| journal.handle().header(slot))
+                        .is_some_and(|header| {
+                            header.operation == Operation::ReportClusterTransition
+                        })
+                })
+        })
     }
 
     /// Submit a replicated `ShadowTopic` originated by the server (the shadow
@@ -888,7 +982,7 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         if let Err(error) = self.assign_shadow_partitions(&mut request, frame_limit) {

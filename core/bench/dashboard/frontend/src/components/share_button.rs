@@ -22,7 +22,7 @@ use yew::prelude::*;
 
 const IDLE_TITLE: &str = "Copy the link to this page";
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct ShareButtonProps {
     /// How the button looks in the bar or page that holds it.
     pub class: Classes,

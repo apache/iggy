@@ -748,6 +748,7 @@ where
                         && consensus.primary_index(view) == consensus.replica())
                 {
                     PartitionReadReply::Primary {
+                        configuration_epoch: consensus.configuration_epoch(),
                         view,
                         primary: consensus.primary_node(view),
                     }
@@ -986,6 +987,13 @@ where
                     }
                 }
                 if partition.requires_state_transfer() || partition.read_history_is_changing() {
+                    return Some(IggyError::TransientNotAccepted);
+                }
+                // A learner holds history it was only served, and a sealed
+                // source hands the partition to its target at the cut.
+                if read.reads_messages_or_offset()
+                    && (partition.consensus().is_learner() || partition.sealed_source())
+                {
                     return Some(IggyError::TransientNotAccepted);
                 }
                 // The merged log of a new view can hold a message append or an

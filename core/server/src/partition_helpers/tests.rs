@@ -40,11 +40,13 @@ use std::pin::pin;
 use std::process::Stdio;
 
 mod frontier_rebuilds;
+mod placement;
 mod superblocks;
 
 const CLUSTER: u128 = 7;
 const REPLICA: u8 = 1;
 const REPLICAS: u8 = 3;
+
 const OFFSETS_MAGIC: &[u8; 4] = b"ICO1";
 const OFFSETS_VERSION: u8 = 9;
 const RETRY_CHECKPOINT_MAGIC: &[u8; 4] = b"IRP2";
@@ -1438,6 +1440,53 @@ async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_err
 }
 
 #[compio::test]
+async fn given_a_moved_partition_when_refused_should_use_the_durable_view_of_its_bound_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 5);
+    partition.configuration_epoch = 1;
+    partition.epoch_view = 8;
+    partition.members = Some(ReplicaSet::all(REPLICAS));
+    partition.incarnations = (0..REPLICAS)
+        .map(|id| StorageIncarnation::from(1 + u128::from(id)))
+        .collect();
+    let group = GroupPlacement::committed(&partition, None, REPLICAS).unwrap();
+    let state = VsrState {
+        configuration: Some(Box::new(RecordedConfiguration {
+            group: namespace.inner(),
+            partition_incarnation: partition.created_revision,
+            configuration: group.committed,
+        })),
+        ..recorded_state(13, 13)
+    };
+    let (disk, _) =
+        open_partition_superblock(&config.get_partition_path(1, 1, 0), test_identity(), 0)
+            .await
+            .unwrap();
+    disk.write(&state.to_bytes()).await.unwrap();
+    for (storage, expected) in [
+        (partition.incarnations[usize::from(REPLICA)], 13),
+        (StorageIncarnation::from(99), 8),
+    ] {
+        assert_eq!(
+            refused_partition_view(
+                &config,
+                namespace,
+                &partition,
+                CLUSTER,
+                REPLICA,
+                Some(storage),
+                group
+            )
+            .await
+            .unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[compio::test]
 async fn given_a_refused_copy_when_reading_its_superblock_should_report_its_own_view_or_the_creation_view()
  {
     const CREATED_VIEW: u32 = 5;
@@ -1521,6 +1570,7 @@ async fn given_a_refused_copy_when_reading_its_superblock_should_report_its_own_
             &partition,
             CLUSTER,
             REPLICA,
+            None,
             ReplicaSet::all(REPLICAS),
         )
         .await

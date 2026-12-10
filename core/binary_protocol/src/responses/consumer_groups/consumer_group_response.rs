@@ -28,9 +28,13 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroupResponse {
+    /// Numeric consumer group id within the topic.
     pub id: u32,
+    /// Number of partitions of the topic.
     pub partitions_count: u32,
+    /// Number of members of the group.
     pub members_count: u32,
+    /// Consumer group name.
     pub name: WireName,
 }
 

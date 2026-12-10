@@ -28,9 +28,15 @@ pub use server_common::log::TelemetryTransport;
 /// Configuration for the memory pool.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct MemoryPoolConfig {
+    /// Serve message buffers from the pool.
     pub enabled: bool,
+    /// Memory budget of the pool, a multiple of 4096 and at least 512 MiB.
+    /// The pool allocates buffers on demand, and a buffer past the budget
+    /// comes from outside the pool.
     #[config_env(leaf)]
     pub size: IggyByteSize,
+    /// Most buffers that each of the 28 size buckets holds, a power of two
+    /// and at least 128.
     pub bucket_capacity: u32,
 }
 
@@ -44,40 +50,58 @@ impl From<&MemoryPoolConfig> for MemoryPoolSettings {
     }
 }
 
+/// The `[data_maintenance]` section: background cleanup of stored data.
 #[serde_as]
 #[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct DataMaintenanceConfig {
+    /// The segment cleaner of message data.
     pub messages: MessagesMaintenanceConfig,
 }
 
+/// The `[data_maintenance.messages]` section: the segment cleaner.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct MessagesMaintenanceConfig {
+    /// Run the cleaner. Per partition, it deletes the oldest sealed segments
+    /// of topics with a finite `message_expiry` or `max_topic_size`.
     pub cleaner_enabled: bool,
+    /// Time between two cleaner runs.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub interval: IggyDuration,
 }
 
+/// The `[personal_access_token]` section.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct PersonalAccessTokenConfig {
+    /// Most active personal access tokens that one user can hold.
     pub max_tokens_per_user: u32,
+    /// The task that deletes expired tokens.
     pub cleaner: PersonalAccessTokenCleanerConfig,
 }
 
+/// The `[personal_access_token.cleaner]` section.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct PersonalAccessTokenCleanerConfig {
+    /// Delete expired tokens periodically.
     pub enabled: bool,
+    /// Time between two cleaner runs.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub interval: IggyDuration,
 }
 
+/// The `[heartbeat]` section: client liveness and the session timeout.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HeartbeatConfig {
+    /// Check client heartbeats. A connection that sends nothing for
+    /// [`Self::session_timeout`] stops renewing its session. When false, an
+    /// open connection keeps its session however long it stays silent.
     pub enabled: bool,
+    /// Expected time between two client heartbeats. 1.2 times this value is
+    /// the session timeout, with or without heartbeat checks.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub interval: IggyDuration,
@@ -101,37 +125,53 @@ impl HeartbeatConfig {
     }
 }
 
+/// The `[consumer_group]` section: rebalancing and session reports.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(default)]
 pub struct ConsumerGroupConfig {
+    /// Longest time a partition stays in pending revocation before the
+    /// server moves it to the target member by force.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub rebalancing_timeout: IggyDuration,
+    /// Time between two session reports from one server to the others,
+    /// nonzero. The reports run even when client heartbeat checks are off.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub heartbeat_interval: IggyDuration,
 }
 
+/// The `[telemetry]` section: OpenTelemetry export.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct TelemetryConfig {
+    /// Export logs and traces.
     pub enabled: bool,
+    /// Service name attached to the exported data.
     pub service_name: String,
+    /// The log exporter.
     pub logs: TelemetryLogsConfig,
+    /// The trace exporter.
     pub traces: TelemetryTracesConfig,
 }
 
+/// The `[telemetry.logs]` section: the OpenTelemetry log exporter.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct TelemetryLogsConfig {
+    /// Protocol of the exporter, `grpc` or `http`.
     #[config_env(leaf)]
     pub transport: TelemetryTransport,
+    /// URL of the collector that receives the logs.
     pub endpoint: String,
 }
 
+/// The `[telemetry.traces]` section: the OpenTelemetry trace exporter.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct TelemetryTracesConfig {
+    /// Protocol of the exporter, `grpc` or `http`.
     #[config_env(leaf)]
     pub transport: TelemetryTransport,
+    /// URL of the collector that receives the traces.
     pub endpoint: String,
 }
 

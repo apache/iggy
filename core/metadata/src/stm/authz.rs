@@ -474,6 +474,7 @@ pub(crate) fn authorize(
         | Operation::UpdateResource
         | Operation::ManageCluster
         | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
         | Operation::DeleteSegments
         | Operation::CreatePersonalAccessToken
         | Operation::DeletePersonalAccessToken

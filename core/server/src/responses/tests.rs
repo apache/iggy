@@ -283,6 +283,7 @@ fn partition_response_lists_members_and_the_reported_ones_in_sync() {
     let report = |in_sync_nodes| PartitionStatusEntry {
         namespace: IggyNamespace::new(0, 0, 0).inner(),
         created_revision: 0,
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,

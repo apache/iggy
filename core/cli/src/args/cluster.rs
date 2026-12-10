@@ -18,11 +18,17 @@
 use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_common::{ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US};
+use iggy_common::{
+    ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US,
+};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ClusterAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum ClusterAction {
     /// Get cluster metadata
     #[clap(visible_alias = "m")]
     Metadata(ClusterMetadataArgs),
@@ -58,8 +64,11 @@ pub(crate) enum ClusterAction {
     ///  iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090
     #[clap(verbatim_doc_comment, visible_alias = "a")]
     Admit(ClusterAdmitArgs),
-    /// Cancel a pending admission and revoke its grant
+    /// Cancel a pending admission, or stop a placement operation
     ///
+    /// A cancelled admission loses its grant. A cancelled evacuation,
+    /// redistribution or replacement starts no more moves, the moves it
+    /// started run to completion. A cancelled maintenance window closes.
     /// Prints the request id before it sends the request. Repeat a lost
     /// request with the same request id.
     ///
@@ -67,16 +76,71 @@ pub(crate) enum ClusterAction {
     ///  iggy cluster cancel 42
     #[clap(verbatim_doc_comment)]
     Cancel(ClusterCancelArgs),
+    /// Move one partition to another ordered set of as many nodes
+    ///
+    /// Examples
+    ///  iggy cluster move 0 0 1 0,1,3 --primary 3
+    #[clap(verbatim_doc_comment)]
+    Move(ClusterMoveArgs),
+    /// Move every copy off a node, then retire it
+    ///
+    /// The operation completes once no partition stores the node. Its
+    /// status then reports the removal, the proof that the disk may go.
+    ///
+    /// Examples
+    ///  iggy cluster evacuate 2
+    #[clap(verbatim_doc_comment)]
+    Evacuate(ClusterNodeArgs),
+    /// Spread copies onto nodes that joined with their disks recorded
+    ///
+    /// Examples
+    ///  iggy cluster redistribute 3 4
+    #[clap(verbatim_doc_comment)]
+    Redistribute(ClusterRedistributeArgs),
+    /// Move every copy of a node to a spare node that stores nothing
+    ///
+    /// Examples
+    ///  iggy cluster replace 2 5
+    #[clap(verbatim_doc_comment)]
+    Replace(ClusterReplaceArgs),
+    /// Open a maintenance window on a node and assess whether it may stop
+    ///
+    /// The node hands off its primaries and takes no new partition. The
+    /// operation's stop status is a live assessment, read it again right
+    /// before stopping the node. Cancel the operation to close the window.
+    ///
+    /// Examples
+    ///  iggy cluster maintain 1
+    #[clap(verbatim_doc_comment)]
+    Maintain(ClusterNodeArgs),
+    /// Make bound learners voters of the metadata group
+    ///
+    /// The learners join after the voters the group has. The primary node
+    /// leads the new configuration first.
+    ///
+    /// Examples
+    ///  iggy cluster promote-voters 3 4 --primary 0
+    #[clap(verbatim_doc_comment)]
+    PromoteVoters(ClusterPromoteVotersArgs),
+    /// Take one node out of the voters of the metadata group
+    ///
+    /// The node stays a member of the cluster. The primary node, one of the
+    /// voters that stay, leads the new configuration first.
+    ///
+    /// Examples
+    ///  iggy cluster remove-voter 2 --primary 0
+    #[clap(verbatim_doc_comment)]
+    RemoveVoter(ClusterRemoveVoterArgs),
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMetadataArgs {
+pub struct ClusterMetadataArgs {
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterMembersArgs {
+pub struct ClusterMembersArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
@@ -85,7 +149,7 @@ pub(crate) struct ClusterMembersArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterOperationArgs {
+pub struct ClusterOperationArgs {
     /// The operation with this id
     #[clap(long, conflicts_with = "request_id")]
     pub(crate) operation_id: Option<u64>,
@@ -108,7 +172,7 @@ impl ClusterOperationArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterAdmitArgs {
+pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
     /// Replica plane address of the joining node, a literal IP
@@ -158,8 +222,95 @@ fn admission_ttl(value: &str) -> Result<IggyDuration, String> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClusterCancelArgs {
-    /// Id of the pending admission
+pub struct ClusterMoveArgs {
+    /// Stream id of the partition
+    pub(crate) stream_id: u32,
+    /// Topic id of the partition
+    pub(crate) topic_id: u32,
+    /// Partition id
+    pub(crate) partition_id: u32,
+    /// Nodes that store the partition once the move completes, in member order
+    #[clap(value_delimiter = ',', required = true, value_parser = node_id)]
+    pub(crate) target_nodes: Vec<ClusterNodeId>,
+    /// Target node that leads the target configuration first
+    #[clap(long, value_parser = node_id)]
+    pub(crate) primary: ClusterNodeId,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ClusterNodeArgs {
+    /// Node id
+    #[clap(value_parser = node_id)]
+    pub(crate) node_id: ClusterNodeId,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ClusterRedistributeArgs {
+    /// New nodes, each once
+    #[clap(required = true, value_parser = node_id)]
+    pub(crate) node_ids: Vec<ClusterNodeId>,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+#[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap derives operator-facing argument names from these fields"
+)]
+pub struct ClusterReplaceArgs {
+    /// Node whose copies move
+    #[clap(value_parser = node_id)]
+    pub(crate) node_id: ClusterNodeId,
+    /// Spare node that takes them
+    #[clap(value_parser = node_id)]
+    pub(crate) spare_node_id: ClusterNodeId,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ClusterPromoteVotersArgs {
+    /// Bound learners that become voters, each once
+    #[clap(value_delimiter = ',', required = true, value_parser = node_id)]
+    pub(crate) nodes: Vec<ClusterNodeId>,
+    /// Voter that leads the new configuration first
+    #[clap(long, value_parser = node_id)]
+    pub(crate) primary: ClusterNodeId,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ClusterRemoveVoterArgs {
+    /// Voter that leaves the metadata group
+    #[clap(value_parser = node_id)]
+    pub(crate) node: ClusterNodeId,
+    /// Voter that stays and leads the new configuration first
+    #[clap(long, value_parser = node_id)]
+    pub(crate) primary: ClusterNodeId,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
+fn node_id(value: &str) -> Result<ClusterNodeId, String> {
+    let node = value.parse::<u8>().map_err(|error| error.to_string())?;
+    ClusterNodeId::try_from(node).map_err(|_| format!("a node id is below {CLUSTER_NODE_SLOTS}"))
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ClusterCancelArgs {
+    /// Id of the pending admission or of the placement operation
     pub(crate) operation_id: u64,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
@@ -318,6 +469,102 @@ mod tests {
             ],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn given_placement_commands_when_parsing_should_read_their_nodes() {
+        let node = |id: u8| ClusterNodeId::try_from(id).expect("a node id below 32");
+        let move_action =
+            parse(&["move", "0", "1", "2", "0,1,3", "--primary", "3"]).expect("a move parses");
+        let ClusterAction::Move(move_args) = move_action else {
+            panic!("expected cluster move, got {move_action:?}");
+        };
+        assert_eq!(
+            (
+                move_args.stream_id,
+                move_args.topic_id,
+                move_args.partition_id
+            ),
+            (0, 1, 2)
+        );
+        assert_eq!(move_args.target_nodes, [node(0), node(1), node(3)]);
+        assert_eq!(move_args.primary, node(3));
+
+        let redistribute_action =
+            parse(&["redistribute", "3", "4", "-r", REQUEST_ID]).expect("a redistribution parses");
+        let ClusterAction::Redistribute(redistribute_args) = redistribute_action else {
+            panic!("expected cluster redistribute, got {redistribute_action:?}");
+        };
+        assert_eq!(redistribute_args.node_ids, [node(3), node(4)]);
+        assert!(redistribute_args.request_id.is_some());
+
+        let replace_action = parse(&["replace", "2", "5"]).expect("a replacement parses");
+        let ClusterAction::Replace(replace_args) = replace_action else {
+            panic!("expected cluster replace, got {replace_action:?}");
+        };
+        assert_eq!(
+            (replace_args.node_id, replace_args.spare_node_id),
+            (node(2), node(5))
+        );
+
+        assert!(matches!(
+            parse(&["maintain", "1"]),
+            Ok(ClusterAction::Maintain(ClusterNodeArgs { .. }))
+        ));
+        for refused in [
+            &["evacuate", "32"][..],
+            &["redistribute"],
+            &["move", "0", "0", "0", "0,1"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn given_metadata_voter_commands_when_parsing_should_read_their_nodes_and_primary() {
+        let node = |id: u8| ClusterNodeId::try_from(id).expect("a node id below 32");
+        let promote_action = parse(&[
+            "promote-voters",
+            "3",
+            "4",
+            "--primary",
+            "0",
+            "-r",
+            REQUEST_ID,
+        ])
+        .expect("a promotion parses");
+        let ClusterAction::PromoteVoters(promote_args) = promote_action else {
+            panic!("expected cluster promote-voters, got {promote_action:?}");
+        };
+        assert_eq!(
+            (promote_args.nodes, promote_args.primary),
+            (vec![node(3), node(4)], node(0))
+        );
+        assert!(promote_args.request_id.is_some());
+
+        let delimited_action = parse(&["promote-voters", "3,4", "--primary", "1"])
+            .expect("a comma separated promotion parses");
+        let ClusterAction::PromoteVoters(delimited_args) = delimited_action else {
+            panic!("expected cluster promote-voters, got {delimited_action:?}");
+        };
+        assert_eq!(delimited_args.nodes, [node(3), node(4)]);
+
+        let remove_action =
+            parse(&["remove-voter", "2", "--primary", "0"]).expect("a voter removal parses");
+        let ClusterAction::RemoveVoter(remove_args) = remove_action else {
+            panic!("expected cluster remove-voter, got {remove_action:?}");
+        };
+        assert_eq!((remove_args.node, remove_args.primary), (node(2), node(0)));
+        assert!(remove_args.request_id.is_none());
+
+        for refused in [
+            &["promote-voters", "3"][..],
+            &["promote-voters", "--primary", "0"],
+            &["remove-voter", "2"],
+            &["remove-voter", "32", "--primary", "0"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must not parse");
         }
     }
 

@@ -102,7 +102,8 @@ public interface CommandCode {
         GET_PARTITION_ROUTE(105),
         POLL_DEFERRED(106),
         CANCEL_DEFERRED_REQUEST(108),
-        FETCH_MESSAGES(109);
+        FETCH_MESSAGES(109),
+        GET_PARTITION_EPOCH_ROUTE(110);
 
         private final int value;
 

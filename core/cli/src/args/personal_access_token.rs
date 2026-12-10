@@ -20,7 +20,7 @@ use clap::{Args, Subcommand};
 use iggy::prelude::PersonalAccessTokenExpiry;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum PersonalAccessTokenAction {
+pub enum PersonalAccessTokenAction {
     /// Create personal access token
     ///
     /// Create personal access token which allow authenticating the clients using
@@ -49,7 +49,7 @@ pub(crate) enum PersonalAccessTokenAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PersonalAccessTokenCreateArgs {
+pub struct PersonalAccessTokenCreateArgs {
     /// Name of the personal access token
     pub(crate) name: String,
     /// Personal access token expiry time in human-readable format
@@ -70,13 +70,13 @@ pub(crate) struct PersonalAccessTokenCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PersonalAccessTokenDeleteArgs {
+pub struct PersonalAccessTokenDeleteArgs {
     /// Personal access token name to delete
     pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PersonalAccessTokenListArgs {
+pub struct PersonalAccessTokenListArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,

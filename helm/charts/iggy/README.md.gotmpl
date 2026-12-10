@@ -108,6 +108,57 @@ If Prometheus Operator is installed and you want monitoring, set
 `server.serviceMonitor.enabled=true` in `custom-values.yaml` or pass it on the
 command line with `--set server.serviceMonitor.enabled=true`.
 
+### With a Private CA
+
+The server image trusts the public CAs of its `ca-certificates` package. To
+reach an object store behind a private CA, such as MinIO, put the CA in a
+ConfigMap, mount it with `server.extraVolumes` and `server.extraVolumeMounts`,
+and point `SSL_CERT_FILE` at it in `server.env`.
+
+This needs a server image that ships both the CA bundle and the object store
+client. The chart's default image, `apache/iggy:0.10.0`, has neither, so set
+`server.image.tag` to a later build, such as `edge`, until a release ships
+both. The values below do that:
+
+```bash
+kubectl create configmap private-ca --from-file=ca.crt=./ca.crt
+```
+
+```yaml
+server:
+  image:
+    tag: edge
+  extraVolumes:
+    - name: private-ca
+      configMap:
+        name: private-ca
+  extraVolumeMounts:
+    - name: private-ca
+      mountPath: /etc/iggy/ca
+      readOnly: true
+  # This list replaces the default server.env, so it repeats the default
+  # listener addresses. Without them the server binds to loopback and the
+  # kubelet cannot reach its probes.
+  env:
+    - name: RUST_LOG
+      value: info
+    - name: IGGY_HTTP_ADDRESS
+      value: "0.0.0.0:3000"
+    - name: IGGY_TCP_ADDRESS
+      value: "0.0.0.0:8090"
+    - name: IGGY_QUIC_ADDRESS
+      value: "0.0.0.0:8080"
+    - name: IGGY_WEBSOCKET_ADDRESS
+      value: "0.0.0.0:8092"
+    - name: SSL_CERT_FILE
+      value: /etc/iggy/ca/ca.crt
+```
+
+`SSL_CERT_FILE` replaces the system bundle, so the server then trusts only
+that file. To trust the public CAs as well, build a bundle of both in a
+`server.initContainers` entry that writes to an `emptyDir` volume, and mount
+that volume instead.
+
 ## Cluster Mode
 
 The server runs a Viewstamped Replication cluster when `cluster.enabled` is set

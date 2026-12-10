@@ -61,7 +61,6 @@ excludes = [
     "**/*.mdx",
     "**/*.hbs",
     "**/*.gotmpl",
-    "**/*.sln",
     "**/*.DotSettings",
     "**/.bazelversion",
     "**/.java-version",
@@ -156,6 +155,7 @@ extensions = [
     "csproj",
     "html",
     "props",
+    "slnx",
     "svelte",
     "xml",
 ]

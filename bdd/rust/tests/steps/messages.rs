@@ -125,23 +125,23 @@ pub async fn when_poll_messages(
 }
 
 #[then("all messages should be sent successfully")]
-pub async fn then_messages_sent_successfully(_world: &mut GlobalContext) {}
+pub const fn then_messages_sent_successfully(_world: &mut GlobalContext) {}
 
 #[then(regex = r"^I should receive (\d+) messages$")]
-pub async fn then_should_receive_messages(world: &mut GlobalContext, expected_count: u32) {
+pub fn then_should_receive_messages(world: &mut GlobalContext, expected_count: u32) {
     let polled_messages = world
         .last_polled_messages
         .as_ref()
         .expect("Should have polled messages");
     assert_eq!(
-        polled_messages.messages.len() as u32,
+        u32::try_from(polled_messages.messages.len()).expect("message count fits in u32"),
         expected_count,
         "Should receive exactly {expected_count} messages",
     );
 }
 
 #[then(regex = r"^the messages should have sequential offsets from (\d+) to (\d+)$")]
-pub async fn then_messages_have_sequential_offsets(
+pub fn then_messages_have_sequential_offsets(
     world: &mut GlobalContext,
     start_offset: u64,
     end_offset: u64,
@@ -167,7 +167,7 @@ pub async fn then_messages_have_sequential_offsets(
 }
 
 #[then("each message should have the expected payload content")]
-pub async fn then_messages_have_expected_payload(world: &mut GlobalContext) {
+pub fn then_messages_have_expected_payload(world: &mut GlobalContext) {
     let polled_messages = world
         .last_polled_messages
         .as_ref()
@@ -184,7 +184,7 @@ pub async fn then_messages_have_expected_payload(world: &mut GlobalContext) {
 }
 
 #[then("the last polled message should match the last sent message")]
-pub async fn then_last_polled_message_matches_sent(world: &mut GlobalContext) {
+pub fn then_last_polled_message_matches_sent(world: &mut GlobalContext) {
     let polled_messages = world
         .last_polled_messages
         .as_ref()
@@ -215,7 +215,7 @@ pub async fn then_last_polled_message_matches_sent(world: &mut GlobalContext) {
 }
 
 #[then("the last polled message should have an empty payload")]
-pub async fn then_last_polled_message_has_empty_payload(world: &mut GlobalContext) {
+pub fn then_last_polled_message_has_empty_payload(world: &mut GlobalContext) {
     let polled_messages = world
         .last_polled_messages
         .as_ref()

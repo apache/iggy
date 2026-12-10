@@ -16,9 +16,10 @@
 // under the License.
 
 //! The charts that the embed endpoints draw, named as in their `type` query parameter, and the
-//! sizes of their PNG files. The server parses these names and sizes, and the run pages write them
-//! into the embed links, so a link from a page always names a chart and a size that the server
-//! knows.
+//! sizes of their PNG files.
+//!
+//! The server parses these names and sizes, and the run pages write them into the embed links, so
+//! a link from a page always names a chart and a size that the server knows.
 
 use std::fmt;
 use std::str::FromStr;
@@ -49,6 +50,7 @@ impl PngSize {
         width: 1200,
         height: 630,
     };
+    /// Every size that the server draws. Any other size is an [`UnknownPngSize`].
     pub const ALL: [Self; 4] = [
         Self::DEFAULT,
         Self {
@@ -62,10 +64,14 @@ impl PngSize {
         Self::OPEN_GRAPH,
     ];
 
+    /// The width in pixels.
+    #[must_use]
     pub const fn width(self) -> u32 {
         self.width
     }
 
+    /// The height in pixels.
+    #[must_use]
     pub const fn height(self) -> u32 {
         self.height
     }
@@ -93,15 +99,15 @@ impl fmt::Display for PngSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("Invalid size '{width}x{height}'. Must be 1600x1200, 1200x800, 1920x1080, or 1200x630")]
 pub struct UnknownPngSize {
-    pub width: u32,
-    pub height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 /// A `type` that names no chart of the run's framework.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("Invalid chart type: '{name}'. Must be {expected}")]
 pub struct UnknownChartType {
-    pub name: String,
+    pub(crate) name: String,
     expected: &'static str,
 }
 
@@ -117,9 +123,10 @@ pub enum ChartType {
 }
 
 impl ChartType {
+    /// Every chart of an iggy-bench run.
     pub const ALL: [Self; 3] = [Self::Latency, Self::Throughput, Self::Distribution];
 
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Latency => "latency",
             Self::Throughput => "throughput",
@@ -164,6 +171,7 @@ pub enum OmbChartType {
 }
 
 impl OmbChartType {
+    /// Every chart of an OMB run.
     pub const ALL: [Self; 5] = [
         Self::Latency,
         Self::EndToEndLatency,
@@ -172,7 +180,7 @@ impl OmbChartType {
         Self::Quantiles,
     ];
 
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Latency => "latency",
             Self::EndToEndLatency => "end_to_end_latency",
@@ -182,6 +190,8 @@ impl OmbChartType {
         }
     }
 
+    /// The chart title that the embed and the embed dialog show, for example `Latency ladder`.
+    #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Latency => WindowMetric::PublishLatency.title(),
@@ -194,6 +204,7 @@ impl OmbChartType {
 
     /// The embed of a chart that the run page draws over the windows. `None` for a window chart
     /// that no embed draws, such as the backlog.
+    #[must_use]
     pub const fn of_window(metric: WindowMetric) -> Option<Self> {
         match metric {
             WindowMetric::PublishLatency => Some(Self::Latency),

@@ -24,6 +24,8 @@ use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// The latest view in which this replica changed its log head: as primary
+    /// with a `DoViewChange` quorum, or as backup on a `StartView`.
     #[must_use]
     pub const fn log_view(&self) -> u32 {
         self.log_view.get()
@@ -60,7 +62,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Metadata keeps the adopted view beside its bound certificate; partitions
     /// store their proven claim and bind their history in the partition journal.
-    const fn persisted_log_view(&self) -> u32 {
+    pub(super) const fn persisted_log_view(&self) -> u32 {
         if self.group == METADATA_GROUP {
             self.log_view.get()
         } else if self.view_log_unproven.get() {
@@ -79,7 +81,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             storage_recovering: self.group == METADATA_GROUP && self.storage_recovering.get(),
             cluster: self.cluster,
             replica_id: self.node_id(),
-            replica_count: self.replica_count,
+            replica_count: self.replica_count.get(),
             view: self.view.get(),
             log_view: self.persisted_log_view(),
             commit_max: self.commit_max.get(),
@@ -210,7 +212,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             HistoryRecovery::Unproven => {
                 tracing::warn!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     view = self.view.get(),
                     head = head.0,
                     "metadata WAL has no history certificate that binds it; staying out of \
@@ -265,7 +267,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// parked log the snapshot was stitched over, which alters the suffix while
     /// every journal entry stays put.
     pub fn invalidate_local_dvc_suffix(&self) {
-        self.local_dvc_suffix.borrow_mut().take();
+        *self.local_dvc_suffix.borrow_mut() = None;
     }
 
     /// Record that the journal backing this replica's suffix changed: an append, a
@@ -343,7 +345,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
-    const fn storage_recovering_needs_persist(&self) -> bool {
+    pub(super) const fn storage_recovering_needs_persist(&self) -> bool {
         self.group == METADATA_GROUP
             && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }

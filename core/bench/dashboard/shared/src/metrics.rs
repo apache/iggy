@@ -30,6 +30,7 @@ use crate::delta::Metric;
 use crate::identity::KindFamily;
 use crate::{BenchmarkGroupMetricsLight, BenchmarkIndividualMetricsLight};
 
+/// The decimal megabyte of the iggy-bench MB/s throughputs, in bytes.
 pub const BYTES_PER_MEGABYTE: f64 = 1_000_000.0;
 const PERCENT: f64 = 100.0;
 /// The decimal units that `IggyByteSize` prints, in bytes.
@@ -46,17 +47,24 @@ const RATE_LIMIT_UNITS: [(&str, u64); 7] = [
 /// Metrics of one actor group, from the individual summaries of its actors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupMetrics {
+    /// The actors that the group holds, for example the producers.
     pub kind: GroupMetricsKind,
     /// Total user data over the slowest actor's run time, in decimal megabytes. The report value
     /// adds up each actor's rate, which overstates the real rate when the actors finish at
     /// different times.
     pub throughput_megabytes_per_second: f64,
+    /// Total messages over the slowest actor's run time.
     pub throughput_messages_per_second: f64,
-    /// The report's group values: the mean of the actor values.
+    /// The P50 latency in ms. Each percentile is the report's group value, the mean of the actor
+    /// values.
     pub p50_latency_ms: f64,
+    /// The P90 latency in ms, the mean of the actor values.
     pub p90_latency_ms: f64,
+    /// The P95 latency in ms, the mean of the actor values.
     pub p95_latency_ms: f64,
+    /// The P99 latency in ms, the mean of the actor values.
     pub p99_latency_ms: f64,
+    /// The P99.9 latency in ms, the mean of the actor values.
     pub p999_latency_ms: f64,
     /// (max - min) / mean of the actor run times. Actors without a run time are left out.
     pub time_spread_pct: f64,
@@ -67,11 +75,19 @@ pub struct GroupMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Badge {
+    /// The actors of a single-role group finished further apart than the `max_time_spread_pct`
+    /// threshold allows.
     UnevenLoad,
+    /// The target rate of the rate-limited group is more than the `throughput_pct` threshold above
+    /// the rate that the group measured.
     BelowTargetRate,
 }
 
 impl GroupMetrics {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the byte and message totals of a run are far below 2^53, so `f64` holds them exactly"
+    )]
     pub(crate) fn new(
         group: &BenchmarkGroupMetricsLight,
         actors: &[BenchmarkIndividualMetricsLight],
@@ -111,6 +127,8 @@ impl GroupMetrics {
         }
     }
 
+    /// The value of `metric`: MB/s for the throughput, ms for a latency percentile.
+    #[must_use]
     pub const fn value(&self, metric: Metric) -> f64 {
         match metric {
             Metric::Throughput => self.throughput_megabytes_per_second,
@@ -125,6 +143,7 @@ impl GroupMetrics {
 
 impl Badge {
     /// One plain sentence for a reader who doesn't know the bench.
+    #[must_use]
     pub const fn explanation(self) -> &'static str {
         match self {
             Self::UnevenLoad => {
@@ -140,6 +159,10 @@ impl Badge {
 
     /// Badges of a rate-limited run. A run without a rate limit shows throughput only, so it
     /// needs none.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a bench rate limit in bytes is far below 2^53, so `f64` holds it exactly"
+    )]
     pub(crate) fn of_run(
         params: &BenchmarkParams,
         groups: &[GroupMetrics],
@@ -219,6 +242,14 @@ fn rate_limit_target(params: &BenchmarkParams, rate_bytes: u64) -> Option<(Group
 }
 
 /// Parses the rate limit as `iggy-bench` writes it, for example `800.00 MB` or `1.60 GB`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the units are powers of 10 up to 10^18, which `f64` holds exactly, and the product is \
+              finite and not negative, so `as` only drops the fraction or saturates at `u64::MAX`"
+)]
 pub fn rate_limit_bytes(rate_limit: &str) -> Option<u64> {
     let (value, unit) = rate_limit.split_once(' ')?;
     let (_, unit_bytes) = RATE_LIMIT_UNITS.iter().find(|(name, _)| *name == unit)?;
@@ -226,6 +257,10 @@ pub fn rate_limit_bytes(rate_limit: &str) -> Option<u64> {
     (bytes.is_finite() && bytes >= 0.0).then(|| bytes.round() as u64)
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the number of actors of a run is far below 2^53, so `f64` holds it exactly"
+)]
 fn time_spread_pct(times: impl Iterator<Item = f64>) -> f64 {
     let times: Vec<_> = times.filter(|time| *time > 0.0).collect();
     if times.is_empty() {
@@ -267,6 +302,11 @@ mod tests {
 
     /// A producer and consumer run from the actors of the old era run. Every actor runs
     /// `RUN_SECS`, and the producers together move `producers_mb_per_sec`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the test rates are positive and far below `u64::MAX` bytes per actor"
+    )]
     fn mixed_run(
         kind: BenchmarkKind,
         producers: u32,
@@ -275,7 +315,7 @@ mod tests {
         producers_mb_per_sec: f64,
     ) -> BenchmarkReportLight {
         let mut report = report(OLD_ERA_RUN);
-        let template = |actor_kind| {
+        let find_template = |actor_kind| {
             report
                 .individual_metrics
                 .iter()
@@ -283,8 +323,8 @@ mod tests {
                 .cloned()
                 .expect("the old era run has producers and consumers")
         };
-        let producer = template(ActorKind::Producer);
-        let consumer = template(ActorKind::Consumer);
+        let producer = find_template(ActorKind::Producer);
+        let consumer = find_template(ActorKind::Consumer);
         let user_bytes =
             (producers_mb_per_sec * BYTES_PER_MEGABYTE * RUN_SECS / f64::from(producers)) as u64;
         let actors = |template: BenchmarkIndividualMetricsLight, count| {

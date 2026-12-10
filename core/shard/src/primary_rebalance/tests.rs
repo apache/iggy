@@ -22,8 +22,8 @@ use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConsensusClock, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet, StateTransferStage,
-    TimeoutManager,
+    ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
+    Sequencer as _, StateTransferStage, TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
@@ -236,6 +236,7 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
                 plan: PartitionPrimaryTransfer {
                     namespace,
                     created_revision: CREATED_REVISION,
+                    configuration_epoch: 0,
                     view: PARTITION_VIEW,
                     target: TARGET,
                 },

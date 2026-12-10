@@ -15,14 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `BindClusterNode`, operation 78: binds the disk of a joining node to its admission. Only
+/// the seed that verified the node's grant proposes it.
 pub mod bind_cluster_node;
+/// `GetClusterMembers`, code 700: one page of the cluster nodes.
 pub mod get_cluster_members;
+/// `GetClusterOperation`, code 701: one cluster operation with a page of its group progress.
 pub mod get_cluster_operation;
+/// `ManageCluster`, code 702 and operation 152: admit a node or cancel an admission.
 pub mod manage_cluster;
+/// `ManageClusterResolved`, operation 77: a `ManageCluster` request with the static roster
+/// that the metadata primary knew. No client sends it.
 pub mod manage_cluster_resolved;
+/// Replica reports used to advance a cluster operation.
+pub mod report_cluster_transition;
 
 pub use bind_cluster_node::BindClusterNodeRequest;
 pub use get_cluster_members::GetClusterMembersRequest;
 pub use get_cluster_operation::{GetClusterOperationRequest, WireClusterOperationSelector};
-pub use manage_cluster::{ManageClusterRequest, WireAdmitNode, WireClusterAction};
+pub use manage_cluster::{
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireMovePartition,
+    WirePromoteMetadataVoters,
+};
 pub use manage_cluster_resolved::ManageClusterResolvedRequest;
+pub use report_cluster_transition::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};

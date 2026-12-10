@@ -451,10 +451,11 @@ fn facet_order(
         Facet::Actors => (left.producers_per_topic, left.consumers_per_topic)
             .cmp(&(right.producers_per_topic, right.consumers_per_topic)),
         Facet::Driver | Facet::Workload | Facet::Environment | Facet::Suite => {
-            let (left, right) = (&left_option.label, &right_option.label);
-            left.to_lowercase()
-                .cmp(&right.to_lowercase())
-                .then_with(|| left.cmp(right))
+            let (left_label, right_label) = (&left_option.label, &right_option.label);
+            left_label
+                .to_lowercase()
+                .cmp(&right_label.to_lowercase())
+                .then_with(|| left_label.cmp(right_label))
         }
     }
 }
@@ -605,7 +606,7 @@ mod tests {
                 }),
             }
         );
-        assert!(shown.badges.is_empty());
+        assert_eq!(shown.badges, Vec::new());
     }
 
     #[test]

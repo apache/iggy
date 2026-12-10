@@ -22,7 +22,11 @@
 use crate::dispatch::authz::{
     authorize_partition_read, authorize_served_incarnation, authorize_served_topic_read,
 };
-use crate::dispatch::partition::{fence_poll_context, polling_consumer_from_wire};
+
+use crate::dispatch::failure::ClientOrigin;
+use crate::dispatch::partition::{
+    fence_poll_context, polling_consumer_from_wire, refuse_view_routes,
+};
 use crate::namespace::resolve_partition_namespace;
 use crate::reply_frame::{
     build_fetch_messages_reply, current_metadata_commit, fetch_section_records,
@@ -102,11 +106,11 @@ type NextStart = Result<(u64, u64), IggyError>;
 /// fails the request (see [`is_caller_condition`]). A condition of one target
 /// is its error section, and the other targets go on (D7). A wait that a
 /// target condition ends reads every target, so each read reports its own.
-#[allow(clippy::future_not_send)]
+#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub(super) async fn fetch_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
-    request: &Message<RoutedRequestHeader>,
+    (origin, request): (ClientOrigin, &Message<RoutedRequestHeader>),
     (wire, commit_gate): (&FetchMessagesRequest, Option<CommitGate>),
     (consumer_client_id, attachment, user_id): (u128, &SessionAttachment, u32),
 ) -> Result<(BusMessage, Vec<FetchReadGuard>), IggyError>
@@ -120,8 +124,13 @@ where
     let started = shard.bus.monotonic_micros();
     let timeout = started.saturating_add(wire.request_timeout_us);
     let read_deadline = usable_read_deadline(started, timeout)?;
-    let (mut targets, mut refused) =
-        resolve_fetch(shard, wire, request.header(), consumer_client_id, user_id)?;
+    let (mut targets, mut refused) = resolve_fetch(
+        shard,
+        origin,
+        wire,
+        request.header(),
+        (consumer_client_id, user_id),
+    )?;
     let caller = DeferredPollContext {
         session: Some(attachment.clone()),
         user_id,
@@ -897,13 +906,13 @@ struct Read {
 
 /// The targets of a fetch that it can read, and those that a condition of
 /// their own refuses, with that condition.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 fn resolve_fetch<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
     wire: &FetchMessagesRequest,
     header: &RoutedRequestHeader,
-    consumer_client_id: u128,
-    user_id: u32,
+    (consumer_client_id, user_id): (u128, u32),
 ) -> Result<(Vec<FetchTarget>, RefusedTargets), IggyError>
 where
     B: ShellBus,
@@ -970,6 +979,7 @@ where
                 }
                 PollTarget::Unavailable => return Err(IggyError::TransientNotAccepted),
             };
+            refuse_view_routes(shard, origin, namespace)?;
             let local = metadata.context(commit);
             fence_poll_context(
                 PartitionContext {

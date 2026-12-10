@@ -53,7 +53,7 @@ pub fn NewUserForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> 
                     .map_err(|invalid| invalid.to_string())?;
                 Ok((username, password))
             });
-        let (Username(username), Password(password)) = match parsed {
+        let (Username(valid_username), Password(valid_password)) = match parsed {
             Ok(parsed) => parsed,
             Err(invalid) => {
                 error.set(Some(invalid));
@@ -62,8 +62,8 @@ pub fn NewUserForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> 
         };
         let picked = draft();
         let user = CreateUser {
-            username,
-            password,
+            username: valid_username,
+            password: valid_password,
             status: status(),
             permissions: picked.to_json(),
         };

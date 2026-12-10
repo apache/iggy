@@ -63,6 +63,11 @@ pub fn message_expiry_input(options: &ResourceOptions) -> String {
 }
 
 /// Renders the `max_topic_size` option (bytes, `u64::MAX` means unlimited).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the size shows with two decimals of its binary unit, far coarser \
+              than the rounding of a u64 above 2^53 to f64"
+)]
 pub fn max_topic_size(options: &ResourceOptions) -> String {
     match option_u64(options, "max_topic_size") {
         None | Some(u64::MAX) => "unlimited".to_owned(),
@@ -157,10 +162,10 @@ pub fn thread_count(count: u32) -> String {
 
 /// Shows the payload as text when it is UTF-8 and as hex otherwise.
 fn payload(base64_payload: &str) -> String {
-    match STANDARD.decode(base64_payload) {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|error| hex(error.as_bytes())),
-        Err(_) => base64_payload.to_owned(),
-    }
+    STANDARD.decode(base64_payload).map_or_else(
+        |_| base64_payload.to_owned(),
+        |bytes| String::from_utf8(bytes).unwrap_or_else(|error| hex(error.as_bytes())),
+    )
 }
 
 /// Up to `max_chars` characters of the payload, decoding only as much of it
@@ -182,9 +187,9 @@ pub fn payload_preview(base64_payload: &str, max_chars: usize) -> String {
         // The cut can split the last character, which is still text.
         Err(error) if error.utf8_error().error_len().is_none() => {
             let valid = error.utf8_error().valid_up_to();
-            let mut bytes = error.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).unwrap_or_default()
+            let mut decoded = error.into_bytes();
+            decoded.truncate(valid);
+            String::from_utf8(decoded).unwrap_or_default()
         }
         Err(error) => hex(error.as_bytes()),
     };
@@ -225,7 +230,7 @@ pub fn hex(bytes: &[u8]) -> String {
             text.push(' ');
         }
         // Writing into a String cannot fail.
-        let _ = write!(text, "{byte:02x}");
+        let _: Option<()> = write!(text, "{byte:02x}").ok();
     }
     text
 }
@@ -265,8 +270,10 @@ fn format_micros(micros: u64, pattern: &str) -> String {
     i64::try_from(micros)
         .ok()
         .and_then(DateTime::from_timestamp_micros)
-        .map(|date| date.format(pattern).to_string())
-        .unwrap_or_else(|| micros.to_string())
+        .map_or_else(
+            || micros.to_string(),
+            |date| date.format(pattern).to_string(),
+        )
 }
 
 /// Units in microseconds, with the suffixes the server's duration parser
@@ -356,9 +363,11 @@ mod tests {
                 7 * 86_400 * MICROS_PER_SECOND,
                 90_061_000_001,
             ] {
-                let text = message_expiry_input(&expiry_options(micros));
-                let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
-                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
+                let prefilled = message_expiry_input(&expiry_options(micros));
+                let parsed = prefilled
+                    .parse::<IggyExpiry>()
+                    .expect("the server parses it");
+                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{prefilled}");
             }
         }
 
@@ -465,8 +474,8 @@ mod tests {
         assert_eq!(preview, "zażółć gęś…");
 
         let binary: Vec<u8> = (0xf8..=0xff).cycle().take(4096).collect();
-        let preview = payload_preview(&STANDARD.encode(&binary), 11);
-        assert_eq!(preview, "f8 f9 fa fb…");
+        let binary_preview = payload_preview(&STANDARD.encode(&binary), 11);
+        assert_eq!(binary_preview, "f8 f9 fa fb…");
     }
 
     #[test]

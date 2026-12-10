@@ -17,8 +17,9 @@
 
 //! The bridge follows Iggy's metadata change log, against a real `iggy-server` process. A group
 //! that stores offsets through one gateway lists on another without a scan per topic, a bridge
-//! user without `manage_servers` still lists groups by scanning, and an open connection takes the
-//! permission changes of its Iggy user.
+//! user without `manage_servers` still lists groups by scanning, an open connection takes the
+//! permission changes of its Iggy user, and a SASL login from the credential cache ends with a
+//! password change.
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -33,8 +34,10 @@ mod wire;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use iggy::prelude::{
     ConsumerGroupClient, GlobalPermissions, Identifier, IggyClient, Permissions, StreamClient,
@@ -44,10 +47,14 @@ use secrecy::SecretString;
 use serial_test::serial;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
-use iggy_gateway_kafka::auth::IggyAuthenticator;
+use iggy_gateway_kafka::auth::{
+    AuthError, AuthenticatedPrincipal, CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+    IggyAuthenticator, SaslAuthenticator,
+};
 use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig, OffsetGroupSource, UserAccess};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::listener::SecurityProtocol;
@@ -55,6 +62,7 @@ use iggy_gateway_kafka::protocol::api::{
     API_KEY_LIST_GROUPS, API_KEY_OFFSET_COMMIT, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
     ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE, GatewayState, handle_request_bounded,
 };
+use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
 use iggy_gateway_kafka::{GatewayConfig, KafkaGateway};
 
 use codec::Decoder;
@@ -324,6 +332,158 @@ async fn given_changed_permissions_of_a_user_when_following_should_show_them_on_
 
     assert!(known && granted && revoked);
     bridge.close().await.expect("the bridge closes");
+}
+
+/// A SASL login that the cache answers ends with a password change: the old password goes to
+/// Iggy again, which refuses it, and the new one logs in.
+#[tokio::test]
+#[serial]
+async fn given_a_cached_sasl_login_when_the_password_changes_should_refuse_the_old_password() {
+    const ROTATED: &str = "rotated-secret";
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let raw = iggy_server::raw_client(&server).await;
+    let alice = create_user(&raw, "alice", GlobalPermissions::default()).await;
+    let bridge = IggyBridge::connect(server.test_config())
+        .await
+        .expect("bridge should connect");
+    let board = Arc::clone(bridge.permission_board());
+    let follows = wait_for(|| board.follows() && board.active_user("alice").is_some()).await;
+    let iggy = Arc::new(CountedLogins::new(IggyAuthenticator::new(
+        server.test_config().address,
+    )));
+    let cache = CachedAuthenticator::new(
+        Arc::clone(&iggy) as Arc<dyn SaslAuthenticator>,
+        Arc::clone(&board),
+        DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+        4,
+    );
+
+    let first = sasl_login(&cache, "alice", PASSWORD).await;
+    let repeat = sasl_login(&cache, "alice", PASSWORD).await;
+    let logins_before_the_change = iggy.logins();
+    let (alice_key, _) = board.active_user("alice").expect("alice is on the board");
+    let before = board.revision();
+    raw.change_password(
+        &Identifier::numeric(alice).expect("a user id"),
+        PASSWORD,
+        ROTATED,
+    )
+    .await
+    .expect("change the password of alice");
+    let changed = wait_for(|| {
+        let mut seen = before;
+        board.changed_since(Some(alice_key), "alice", &mut seen) == Some(UserAccess::Revoked)
+    })
+    .await;
+    let old = sasl_login(&cache, "alice", PASSWORD).await;
+    let new = sasl_login(&cache, "alice", ROTATED).await;
+
+    assert!(follows, "the bridge reads the change log");
+    assert!(first.is_ok() && repeat.is_ok(), "{first:?} {repeat:?}");
+    assert_eq!(
+        logins_before_the_change, 1,
+        "the repeat came from the cache"
+    );
+    assert!(changed, "the password change reached the board");
+    assert!(matches!(old, Err(AuthError::Rejected)), "{old:?}");
+    assert!(new.is_ok(), "{new:?}");
+    bridge.close().await.expect("the bridge closes");
+}
+
+/// A bridge user without `manage_servers` cannot read the change log, so a password change would
+/// not show: the cache then sends every login to Iggy.
+#[tokio::test]
+#[serial]
+async fn given_a_bridge_that_cannot_read_the_change_log_should_send_each_sasl_login_to_iggy() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let raw = iggy_server::raw_client(&server).await;
+    create_user(
+        &raw,
+        "gateway-c",
+        GlobalPermissions {
+            read_streams: true,
+            read_topics: true,
+            ..GlobalPermissions::default()
+        },
+    )
+    .await;
+    create_user(&raw, "alice", GlobalPermissions::default()).await;
+    let bridge = IggyBridge::connect(IggyBridgeConfig {
+        username: "gateway-c".to_owned(),
+        password: SecretString::from(PASSWORD),
+        ..server.test_config()
+    })
+    .await
+    .expect("bridge should connect");
+    let board = Arc::clone(bridge.permission_board());
+    let iggy = Arc::new(CountedLogins::new(IggyAuthenticator::new(
+        server.test_config().address,
+    )));
+    let cache = CachedAuthenticator::new(
+        Arc::clone(&iggy) as Arc<dyn SaslAuthenticator>,
+        Arc::clone(&board),
+        DEFAULT_CREDENTIAL_CACHE_LIFETIME,
+        4,
+    );
+
+    let first = sasl_login(&cache, "alice", PASSWORD).await;
+    let repeat = sasl_login(&cache, "alice", PASSWORD).await;
+
+    assert!(
+        !board.follows(),
+        "the bridge user cannot read the change log"
+    );
+    assert!(first.is_ok() && repeat.is_ok(), "{first:?} {repeat:?}");
+    assert_eq!(iggy.logins(), 2);
+    bridge.close().await.expect("the bridge closes");
+}
+
+/// Counts the logins that reach Iggy.
+#[derive(Debug)]
+struct CountedLogins {
+    iggy: IggyAuthenticator,
+    logins: AtomicUsize,
+}
+
+impl CountedLogins {
+    const fn new(iggy: IggyAuthenticator) -> Self {
+        Self {
+            iggy,
+            logins: AtomicUsize::new(0),
+        }
+    }
+
+    fn logins(&self) -> usize {
+        self.logins.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl SaslAuthenticator for CountedLogins {
+    async fn authenticate(
+        &self,
+        credentials: &PlainCredentials,
+        slot: SemaphorePermit<'_>,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        self.iggy.authenticate(credentials, slot).await
+    }
+}
+
+async fn sasl_login(
+    authenticator: &dyn SaslAuthenticator,
+    username: &str,
+    password: &str,
+) -> Result<AuthenticatedPrincipal, AuthError> {
+    let slots = Semaphore::new(1);
+    let credentials = PlainCredentials {
+        username: username.to_owned(),
+        password: SecretString::from(password.to_owned()),
+    };
+    let slot = slots.acquire().await.expect("an open semaphore");
+    authenticator.authenticate(&credentials, slot).await
 }
 
 /// An open connection takes the permission changes of its Iggy user, and closes once the user is

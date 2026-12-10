@@ -25,7 +25,7 @@ use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::*;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct BalancedProducerBenchmark {
@@ -55,7 +55,7 @@ impl Benchmarkable for BalancedProducerBenchmark {
         let mut tasks = JoinSet::new();
 
         for fut in producer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

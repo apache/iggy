@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Aligned, reference-counted IO buffers for compio.
+//!
+//! [`Owned`] is a uniquely owned, growable buffer that compio reads into.
+//! Freezing it gives a [`Frozen`] view that clones and slices share through
+//! an atomic reference count, and splitting it gives a writable [`Prefix`]
+//! and a frozen tail in the same allocation, which can merge again.
+
+#![expect(
+    unsafe_code,
+    reason = "this module is the unsafe buffer abstraction: a control block counts the views \
+              of one aligned allocation, and the last view frees it"
+)]
+
 use aligned_vec::{AVec, ConstAlign};
 use compio_buf::{IoBuf, IoBufMut, ReserveError, ReserveExactError, SetLen};
 use std::alloc::Layout;
@@ -25,6 +38,7 @@ use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// Linux `IOV_MAX`: the most iovecs one vectored IO syscall accepts.
+///
 /// Vectored writers must chunk their buffer lists at this many entries or
 /// the syscall fails: `EINVAL` from `writev(2)`/`pwritev(2)` (segment file
 /// writes), `EMSGSIZE` from `sendmsg(2)` (socket writes).
@@ -74,51 +88,84 @@ impl<const ALIGN: usize> From<Owned<ALIGN>> for AVec<u8, ConstAlign<ALIGN>> {
     }
 }
 
+/// The front of a split buffer: uniquely owned and writable.
+///
+/// It may share the allocation of the [`Frozen`] tail it was split from, and
+/// [`Self::try_coalesce_with`] merges the two into one buffer again.
 pub struct Prefix<const ALIGN: usize> {
     inner: Extent<ALIGN>,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the control block counts its views atomically, and the prefix is the only \
+              view of its bytes"
+)]
 unsafe impl<const ALIGN: usize> Send for Prefix<ALIGN> {}
 
 impl<const ALIGN: usize> Prefix<ALIGN> {
+    /// Adopts an aligned vector as a prefix with an allocation of its own.
+    #[must_use]
     pub fn from_aligned_vec(vec: AVec<u8, ConstAlign<ALIGN>>) -> Self {
         Self {
             inner: extent_from_aligned_vec(vec),
         }
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    /// The bytes of the prefix.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// The bytes of the prefix, writable. The window of the tail does not
+    /// overlap it.
+    pub const fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { self.inner.as_mut_slice() }
     }
 
+    /// Turns the prefix into a read-only [`Frozen`] view of the same bytes.
+    #[must_use]
     pub fn freeze(self) -> Frozen<ALIGN> {
         freeze_extent(self.inner)
     }
 
+    /// Whether the prefix and `tail` share one allocation, as after
+    /// [`Owned::split_at`].
+    #[must_use]
     pub fn aliases(&self, tail: &Frozen<ALIGN>) -> bool {
         std::ptr::addr_eq(self.inner.ctrlb.as_ptr(), tail.inner.ctrlb.as_ptr())
     }
 
+    /// Whether [`Self::try_coalesce_with`] merges with `tail`: no other view
+    /// holds the allocation of `tail`, and `tail` starts right after where
+    /// the prefix bytes go.
+    #[must_use]
     pub fn can_coalesce_with(&self, tail: &Frozen<ALIGN>) -> bool {
         can_coalesce_prefix_with_tail(&self.inner, tail)
     }
 
+    /// Merges the prefix back in front of `tail` into one frozen buffer in the
+    /// allocation of `tail`. A prefix with an allocation of its own is copied
+    /// into the room in front of `tail`.
+    ///
+    /// # Errors
+    ///
+    /// Returns both parts unchanged when [`Self::can_coalesce_with`] is false.
     pub fn try_coalesce_with(
         self,
         tail: Frozen<ALIGN>,
-    ) -> Result<Frozen<ALIGN>, (Prefix<ALIGN>, Frozen<ALIGN>)> {
+    ) -> Result<Frozen<ALIGN>, (Self, Frozen<ALIGN>)> {
         match try_coalesce_prefix_with_tail(self.inner, tail) {
             Ok(merged) => Ok(merged),
-            Err((prefix, tail)) => Err((Prefix { inner: prefix }, tail)),
+            Err((prefix, tail)) => Err((Self { inner: prefix }, tail)),
         }
     }
 }
 
 impl<const ALIGN: usize> Owned<ALIGN> {
+    /// A buffer of `len` zero bytes.
+    #[must_use]
     pub fn zeroed(len: usize) -> Self {
         let mut owned = Self::with_capacity(len);
         owned.inner.resize(len, 0);
@@ -129,6 +176,7 @@ impl<const ALIGN: usize> Owned<ALIGN> {
     /// Intended for use with compio's [`IoBufMut`] read path: the caller
     /// hands the `Owned` to `read_exact`, which fills it in-place and
     /// advances the length via [`SetLen::set_len`].
+    #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: AVec::with_capacity(ALIGN, whole_units::<ALIGN>(capacity)),
@@ -136,12 +184,16 @@ impl<const ALIGN: usize> Owned<ALIGN> {
         }
     }
 
+    /// A buffer that holds a copy of `data`.
+    #[must_use]
     pub fn copy_from_slice(data: &[u8]) -> Self {
         let mut owned = Self::with_capacity(data.len());
         owned.inner.extend_from_slice(data);
         owned
     }
 
+    /// The initialized bytes.
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.inner
     }
@@ -152,20 +204,32 @@ impl<const ALIGN: usize> Owned<ALIGN> {
         self.inner.capacity()
     }
 
+    /// The initialized bytes, writable.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.inner
     }
 
+    /// Appends `bytes`. A full allocation grows to whole alignment units, at
+    /// least twice its size.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.grow_allocation(bytes.len(), Growth::Amortized);
         self.inner.extend_from_slice(bytes);
         self.capacity = self.capacity.max(self.inner.len());
     }
 
+    /// Shortens the buffer to `len` bytes. The allocation and the reported
+    /// capacity stay.
     pub fn truncate(&mut self, len: usize) {
         self.inner.truncate(len);
     }
 
+    /// Splits the buffer, without a copy, into a writable prefix of the first
+    /// `split_at` bytes and a frozen tail of the rest, in the one allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `split_at` is past the length.
+    #[must_use]
     pub fn split_at(self, split_at: usize) -> (Prefix<ALIGN>, Frozen<ALIGN>) {
         assert!(split_at <= self.inner.len());
 
@@ -177,7 +241,7 @@ impl<const ALIGN: usize> Owned<ALIGN> {
         // ControlBlock::new succeeded; the buffer is now owned by the
         // control block. Skip the guard's destructor.
         guard.defuse();
-        unsafe { ctrlb.as_ref().ref_count.fetch_add(1, Ordering::Relaxed) };
+        let _: usize = unsafe { ctrlb.as_ref().ref_count.fetch_add(1, Ordering::Relaxed) };
 
         let prefix = Prefix {
             inner: Extent {
@@ -207,6 +271,11 @@ impl<const ALIGN: usize> Owned<ALIGN> {
     }
 
     /// Make room for `additional` more bytes in an allocation of whole units.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "`Growth` is a fieldless enum that costs nothing to move, and `&Growth` \
+                  would change the signature and add a borrow for no gain"
+    )]
     fn grow_allocation(&mut self, additional: usize, growth: Growth) {
         let len = self.inner.len();
         // A saturated size makes `AVec` panic on the overflow, as it does
@@ -272,17 +341,23 @@ impl<const ALIGN: usize> SetLen for Owned<ALIGN> {
 }
 
 impl<const ALIGN: usize> Prefix<ALIGN> {
+    /// A prefix that holds a copy of `src`, in an allocation of its own.
+    #[must_use]
     pub fn copy_from_slice(src: &[u8]) -> Self {
         Self {
             inner: Extent::copy_from_slice(src),
         }
     }
 
-    pub fn len(&self) -> usize {
+    /// The number of bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.inner.len
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Whether the prefix holds no bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.inner.len == 0
     }
 }
@@ -315,11 +390,19 @@ impl<const ALIGN: usize> DerefMut for Prefix<ALIGN> {
     }
 }
 
+/// A read-only view of a window of an aligned allocation.
+///
+/// Clones and slices share the allocation through an atomic reference count,
+/// and the last view frees it.
 #[derive(Clone)]
 pub struct Frozen<const ALIGN: usize> {
     inner: Extent<ALIGN>,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the control block counts its views atomically, and no view writes the bytes"
+)]
 unsafe impl<const ALIGN: usize> Send for Frozen<ALIGN> {}
 
 impl<const ALIGN: usize> From<Extent<ALIGN>> for Frozen<ALIGN> {
@@ -349,7 +432,8 @@ impl<const ALIGN: usize> From<Owned<ALIGN>> for Frozen<ALIGN> {
 
 impl<const ALIGN: usize> Frozen<ALIGN> {
     /// Bytes pinned by this view, including its allocation's control block.
-    pub fn allocation_bytes(&self) -> usize {
+    #[must_use]
+    pub const fn allocation_bytes(&self) -> usize {
         self.backing_capacity()
             .saturating_add(size_of::<ControlBlock>())
     }
@@ -357,29 +441,35 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
     /// Identity of the backing allocation, equal for every view that
     /// [`Self::shares_allocation`] with this one. A live view keeps the
     /// allocation, so the identity cannot be reused while one exists.
+    #[must_use]
     pub fn allocation_id(&self) -> usize {
         self.inner.ctrlb.as_ptr().addr()
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    /// The bytes of the window.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
     }
 
     /// Whether `self` and `other` refcount the same backing allocation,
     /// regardless of their sliced windows. Any hit keeps the whole
     /// allocation alive, not just the window.
+    #[must_use]
     pub fn shares_allocation(&self, other: &Self) -> bool {
         self.inner.ctrlb == other.inner.ctrlb
     }
 
     /// Capacity of the retained backing buffer, unaffected by slices or truncation.
-    pub fn backing_capacity(&self) -> usize {
+    #[must_use]
+    pub const fn backing_capacity(&self) -> usize {
         // This extent holds a reference to the control block; capacity is immutable.
         unsafe { self.inner.ctrlb.as_ref().capacity }
     }
 
     /// Aligned backing storage and its control block, including empty extents.
     /// Returns `None` when the requested allocation cannot be represented.
+    #[must_use]
     pub fn allocation_size(capacity: usize) -> Option<usize> {
         Layout::from_size_align(capacity, ALIGN)
             .ok()?
@@ -388,7 +478,14 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
             .checked_add(size_of::<ControlBlock>())
     }
 
-    pub fn split_at(self, split_at: usize) -> (Prefix<ALIGN>, Frozen<ALIGN>) {
+    /// Splits the view into a prefix that copies the first `split_at` bytes
+    /// and a frozen tail of the rest, which keeps the allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `split_at` is past the length.
+    #[must_use]
+    pub fn split_at(self, split_at: usize) -> (Prefix<ALIGN>, Self) {
         assert!(split_at <= self.inner.len);
 
         let prefix = Prefix::copy_from_slice(&self.inner.as_slice()[..split_at]);
@@ -397,9 +494,20 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
         tail.ptr = unsafe { NonNull::new_unchecked(tail.ptr.as_ptr().add(split_at)) };
         tail.len -= split_at;
 
-        (prefix, Frozen { inner: tail })
+        (prefix, Self { inner: tail })
     }
 
+    /// A view of `range` within this window, in the same allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is not within the window.
+    #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "an inclusive end of `usize::MAX` is past every window, so it panics as the \
+                  bound checks below do"
+    )]
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
         use std::ops::Bound;
 
@@ -426,11 +534,15 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
         sliced
     }
 
-    pub fn len(&self) -> usize {
+    /// The number of bytes in the window.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.inner.len
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Whether the window holds no bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.inner.len == 0
     }
 }
@@ -471,7 +583,7 @@ pub(crate) struct ControlBlock {
 
 impl ControlBlock {
     fn new(base: NonNull<u8>, len: usize, capacity: usize) -> NonNull<Self> {
-        let ctrl = Box::new(ControlBlock {
+        let ctrl = Box::new(Self {
             ref_count: AtomicUsize::new(1),
             base,
             len,
@@ -493,12 +605,12 @@ struct AVecRawGuard<const ALIGN: usize> {
 }
 
 impl<const ALIGN: usize> AVecRawGuard<ALIGN> {
-    fn new(ptr: *mut u8, len: usize, capacity: usize) -> Self {
+    const fn new(ptr: *mut u8, len: usize, capacity: usize) -> Self {
         Self { ptr, len, capacity }
     }
 
     /// Ownership transferred to new `Extent`; skip destructor.
-    fn defuse(self) {
+    const fn defuse(self) {
         std::mem::forget(self);
     }
 }
@@ -534,11 +646,11 @@ impl<const ALIGN: usize> Drop for Extent<ALIGN> {
 }
 
 impl<const ALIGN: usize> Extent<ALIGN> {
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub(crate) const fn as_slice(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
-    pub(crate) unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) const unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
@@ -549,12 +661,12 @@ impl<const ALIGN: usize> Extent<ALIGN> {
 
 impl<const ALIGN: usize> Clone for Extent<ALIGN> {
     fn clone(&self) -> Self {
-        unsafe {
+        let _: usize = unsafe {
             self.ctrlb
                 .as_ref()
                 .ref_count
-                .fetch_add(1, Ordering::Relaxed);
-        }
+                .fetch_add(1, Ordering::Relaxed)
+        };
         Self {
             ptr: self.ptr,
             len: self.len,
@@ -587,6 +699,10 @@ fn extent_from_aligned_vec<const ALIGN: usize>(vec: AVec<u8, ConstAlign<ALIGN>>)
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "an extent points into its allocation, at or after the base of its control block"
+)]
 fn extent_offset_from_base<const ALIGN: usize>(extent: &Extent<ALIGN>) -> usize {
     // SAFETY: the extent points into the control block allocation while it is alive.
     let offset = unsafe {
@@ -627,7 +743,7 @@ unsafe fn release_control_block_w_allocation<const ALIGN: usize>(ctrlb: NonNull<
 
     let ctrlb = unsafe { Box::from_raw(ctrlb.as_ptr()) };
 
-    let _ = unsafe {
+    let _: AVec<u8, ConstAlign<ALIGN>> = unsafe {
         AVec::<u8, ConstAlign<ALIGN>>::from_raw_parts(
             ctrlb.base.as_ptr(),
             ALIGN,
@@ -732,6 +848,12 @@ fn can_coalesce_prefix_with_tail<const ALIGN: usize>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 
@@ -769,11 +891,12 @@ mod tests {
         extended.extend_from_slice(&odd);
         let mut reserved = Owned::<A>::with_capacity(1);
         IoBufMut::reserve(&mut reserved, odd.len()).unwrap();
+        let original = owned(&odd);
         let allocations = [
             Owned::<A>::with_capacity(odd.len()).backing_capacity(),
             Owned::<A>::zeroed(odd.len()).backing_capacity(),
-            owned(&odd).backing_capacity(),
-            owned(&odd).clone().backing_capacity(),
+            original.clone().backing_capacity(),
+            original.backing_capacity(),
             extended.backing_capacity(),
             reserved.backing_capacity(),
             Prefix::<A>::copy_from_slice(&odd)

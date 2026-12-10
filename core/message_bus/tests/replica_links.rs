@@ -21,6 +21,21 @@
 //! spawned task here. The fd of a link moves to its owner bus as a
 //! duplicate through [`ConnectionInstaller`], as the shard router does.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{header_only, loopback, set_replica_ctx};
@@ -64,7 +79,6 @@ struct Node {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn links_route_by_shard_range_and_reform_after_one_closes() {
     let nodes = [
         start_node(0, SHARDS, LINKS).await,
@@ -123,7 +137,6 @@ async fn links_route_by_shard_range_and_reform_after_one_closes() {
 /// Shard 0 tears a bundle down as soon as it hears that a link of the
 /// current epoch closed, without waiting for the claims to drain.
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_bundle_up_when_shard_zero_hears_a_link_closed_should_tear_it_down_at_once() {
     let nodes = [
         start_node(0, SHARDS, LINKS).await,
@@ -149,7 +162,6 @@ async fn given_bundle_up_when_shard_zero_hears_a_link_closed_should_tear_it_down
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn nodes_with_other_link_counts_never_connect() {
     let nodes = [
         start_node(0, SHARDS, LINKS).await,
@@ -178,7 +190,6 @@ async fn nodes_with_other_link_counts_never_connect() {
 /// Each node places links on its own shards, so nodes with the same link
 /// count but other shard counts connect, with other owners at each end.
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn nodes_with_other_shard_counts_connect() {
     // 2 shards, 2 links: one shard per range, so shard 1 owns link 1.
     const OTHER_SHARDS: u16 = 2;
@@ -199,7 +210,6 @@ async fn nodes_with_other_shard_counts_connect() {
     shut_down(&nodes).await;
 }
 
-#[allow(clippy::future_not_send)]
 async fn start_node(id: u8, shards: u16, links: u16) -> Node {
     let layout =
         LinkLayout::new(shards, links, true, usize::from(NODES - 1)).expect("valid layout");
@@ -330,7 +340,6 @@ fn on_message(received: &Received, shard: u16) -> MessageHandler {
     })
 }
 
-#[allow(clippy::future_not_send)]
 async fn connect(nodes: &[Node]) {
     for node in nodes {
         let peers = nodes
@@ -342,7 +351,6 @@ async fn connect(nodes: &[Node]) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn send(node: &Node, shard: u16, command: Command) {
     node.shards[usize::from(shard)]
         .send_to_replica(
@@ -353,7 +361,6 @@ async fn send(node: &Node, shard: u16, command: Command) {
         .expect("bundle is up");
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
@@ -362,7 +369,6 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn shut_down(nodes: &[Node]) {
     for node in nodes {
         for bus in node.shards.iter() {

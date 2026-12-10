@@ -21,12 +21,15 @@ use async_trait::async_trait;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// Retires a geo peer whose datacenter never returns.
 pub struct RetireGeoOriginCmd {
     origin: String,
 }
 
 impl RetireGeoOriginCmd {
-    pub fn new(origin: String) -> Self {
+    /// Creates the command for the peer with the origin name `origin`.
+    #[must_use]
+    pub const fn new(origin: String) -> Self {
         Self { origin }
     }
 }

@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -182,6 +183,23 @@ final class LeaderAwareness {
     }
 
     /**
+     * The node that {@code connection} reached, as an address. A name with an
+     * address for each node reaches any of them and resolves to every node of
+     * the roster, so {@code dialed} stands in only before a channel connects.
+     */
+    static ConnectionInfo reachedNode(AsyncTcpConnection connection, ConnectionInfo dialed) {
+        return Optional.ofNullable(connection)
+                .flatMap(AsyncTcpConnection::reachedAddress)
+                .filter(address -> address.getAddress() != null)
+                .map(LeaderAwareness::target)
+                .orElse(dialed);
+    }
+
+    private static ConnectionInfo target(InetSocketAddress address) {
+        return new ConnectionInfo(address.getAddress().getHostAddress(), address.getPort());
+    }
+
+    /**
      * Every roster endpoint after the current one, wrapping once and omitting
      * aliases of the current endpoint. This is the bounded candidate order for
      * a request a partition follower has refused as never admitted.
@@ -259,10 +277,12 @@ final class LeaderAwareness {
 
     /**
      * Whether two targets name the same endpoint. Ports must match; hosts
-     * match when they are textually equal after canonicalization, when both
-     * only reach the local machine, or when they resolve to a common
-     * address. A hostname the resolver does not know compares unequal, which
-     * at worst costs one redirect hop back to the same node.
+     * match when they are textually equal after canonicalization or resolve
+     * to a common address. Two different loopback addresses do not match,
+     * because nodes on one host can share a port on 127.0.0.1, 127.0.0.2 and
+     * ::1. Two different addresses of one node, or a hostname the resolver
+     * does not know, compare unequal, which at worst costs one redirect hop
+     * back to the same node.
      */
     static boolean isSameAddress(ConnectionInfo target1, ConnectionInfo target2) {
         if (isSameSpelling(target1, target2)) {
@@ -305,20 +325,8 @@ final class LeaderAwareness {
             log.debug("Could not compare hosts {} and {} by address: {}", host1, host2, resolutionError.getMessage());
             return false;
         }
-        if (reachesOnlyLocalMachine(addresses1) && reachesOnlyLocalMachine(addresses2)) {
-            return true;
-        }
         List<InetAddress> candidates = Arrays.asList(addresses2);
         return Arrays.stream(addresses1).anyMatch(candidates::contains);
-    }
-
-    /**
-     * Loopback and unspecified addresses all reach the local machine, so
-     * localhost, 127.0.0.1, ::1 and [::] name the same endpoint on a given
-     * port.
-     */
-    private static boolean reachesOnlyLocalMachine(InetAddress[] addresses) {
-        return Arrays.stream(addresses).allMatch(address -> address.isLoopbackAddress() || address.isAnyLocalAddress());
     }
 
     /**

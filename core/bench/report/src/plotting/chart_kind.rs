@@ -17,7 +17,8 @@
 
 use derive_more::derive::Display;
 
-#[derive(Debug, Display)]
+/// The chart of a report, named in the chart title.
+#[derive(Debug, Clone, Copy, Display)]
 pub enum ChartKind {
     #[display("Throughput")]
     Throughput,

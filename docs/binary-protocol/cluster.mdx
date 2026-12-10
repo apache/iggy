@@ -67,7 +67,7 @@ The answer body starts with a kind byte. Kind 0 means the binding is not committ
 [slot: u8][endpoint: 19 bytes][directory_revision: u64][member_count: u8][members]
 ```
 
-Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. An answer lists at most 32 members, each slot once and below 32, so it is at most 1182 bytes.
+Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 1182 bytes. Once the metadata voters change, kind 3 appends the configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
 
 ## Command discriminants
 
@@ -135,11 +135,17 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 ## Frame integrity
 
-Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
+Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums. The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 
 ## Header layouts
 
 Every header begins with the common 128-byte frame prefix shown in [Framing](/docs/binary-protocol/framing). The tables below list the remaining fields in wire order. Multi-byte integers are little-endian. Reserved fields are not extension space for clients. RepairPrepare uses the PrepareHeader layout with its repair command value.
+
+Every header below except CommitHeader, CommitReplyHeader and the forwarding headers carries `configuration_epoch` in the last 8 bytes of the frame prefix. It is the configuration epoch of the sender's group, 0 for a static roster. Client headers keep these bytes reserved and zero.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 120 | 8 | `configuration_epoch` |
 
 ### PrepareHeader
 
@@ -180,24 +186,33 @@ Every header begins with the common 128-byte frame prefix shown in [Framing](/do
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
-| 128 | 16 | `commit_checksum` |
-| 144 | 8 | `timestamp_monotonic` |
-| 152 | 8 | `commit` |
-| 160 | 8 | `checkpoint_op` |
-| 168 | 8 | `group` |
-| 176 | 8 | `partition_incarnation` |
-| 184 | 72 | `reserved` |
+| 128 | 4 | `entry_count` |
+| 132 | 124 | `reserved` |
+
+The body holds `entry_count` entries, one per group. Each batched `CommitEntry` is 48 bytes. Offsets are relative to the start of the entry.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | Group |
+| 8 | 8 | Partition incarnation |
+| 16 | 8 | Commit |
+| 24 | 8 | Monotonic heartbeat timestamp |
+| 32 | 4 | View |
+| 36 | 1 | Heartbeat state |
+| 37 | 1 | Sender's member index |
+| 38 | 2 | Reserved, zero |
+| 40 | 8 | Configuration epoch |
+
+Heartbeat state 0 is a busy heartbeat, 1 an idle heartbeat and 2 a Commit sent right after the commit point moved. The configuration epoch is the sender's group epoch, 0 for a static roster.
 
 ### CommitReplyHeader
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
-| 128 | 8 | `timestamp_monotonic` |
-| 136 | 8 | `group` |
-| 144 | 8 | `partition_incarnation` |
-| 152 | 104 | `reserved` |
+| 128 | 4 | `entry_count` |
+| 132 | 124 | `reserved` |
 
-Each batched `CommitReplyEntry` is 32 bytes. Offsets are relative to the start of the entry.
+Each batched `CommitReplyEntry` is 40 bytes. Offsets are relative to the start of the entry.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -208,6 +223,7 @@ Each batched `CommitReplyEntry` is 32 bytes. Offsets are relative to the start o
 | 28 | 1 | Sender's member index |
 | 29 | 1 | Flags |
 | 30 | 2 | Reserved, zero |
+| 32 | 8 | Configuration epoch |
 
 Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) excludes a departing sender from handoff while its heartbeat still counts toward quorum if it can acknowledge. Receivers reject unknown bits.
 
@@ -227,7 +243,8 @@ Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENC
 | 186 | 1 | `recovery_flags` |
 | 187 | 5 | `reserved` |
 | 192 | 16 | `incarnation` |
-| 208 | 48 | `reserved` |
+| 208 | 4 | `retired_nodes` |
+| 212 | 44 | `reserved` |
 
 Kinds 0 and 1 carry a replication progress probe and reply. Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
 
@@ -235,7 +252,7 @@ A mounted sender uses its nonzero boot `incarnation`. A refused copy answers wit
 
 A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk known to predate the partition, or bit 2 for a missing copy on a possible replacement disk. Bit 1 independently indicates that the sender cannot serve its history yet. The receiver rejects unknown bits.
 
-A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags` and `incarnation` are zero in kinds 0 and 1.
+A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
 ### StartViewChangeHeader
 
@@ -398,15 +415,15 @@ A partition can elect with an empty history after every voter reports a missing 
 
 ## Repair and state transfer
 
-RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity.
+RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity. A metadata voter behind a configuration cut can request its next source operation from a voter that entered the target. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. The revision 10 build uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 uses revision 12 and skips revision 11 on purpose, because a separate change claims it. The revision 12 build uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 23, readers accept 21, 22 and 23 |
+| 0 | Metadata snapshot | MessagePack version 24, readers accept 21 through 24 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
 | 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |

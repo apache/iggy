@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use dioxus::core::spawn_forever;
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 
 use crate::components::{OpenModals, api_client, use_session};
@@ -29,11 +29,11 @@ pub fn DashboardLayout() -> Element {
     let mut session = use_session();
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
-    use_context_provider(UnconfirmedPartitions::default);
+    let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
 
-    use_effect(move || {
+    let _: Effect = use_effect(move || {
         if session.read().is_none() {
-            navigator.replace(Route::SignIn {});
+            let _: Option<_> = navigator.replace(Route::SignIn {});
         }
     });
 
@@ -51,8 +51,8 @@ pub fn DashboardLayout() -> Element {
         // Logout does not revoke the bearer, so the token stays valid on the
         // server until `expiry` whether or not this call succeeds. The layout
         // unmounts once the session is gone, so the task must outlive it.
-        spawn_forever(async move {
-            let _ = client.logout().await;
+        let _: Task = spawn_forever(async move {
+            let _: Option<()> = client.logout().await.ok();
         });
     };
 

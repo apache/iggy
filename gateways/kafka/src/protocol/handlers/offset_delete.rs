@@ -499,6 +499,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 

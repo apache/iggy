@@ -44,16 +44,31 @@ use cgroup_memory::cgroup_available_memory;
 /// where sysinfo does not support the platform.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SystemProbe {
+    /// Id of the calling process.
     pub process_id: u32,
+    /// CPU usage of the process in percent. It can exceed 100 on a
+    /// multi-core machine.
     pub cpu_usage: f32,
+    /// Average CPU usage in percent over the cores the process may run on,
+    /// or over all host cores when the process is unrestricted.
     pub total_cpu_usage: f32,
+    /// Memory the process uses, in bytes.
     pub memory_usage: u64,
+    /// Total memory in bytes: the cgroup cap when one applies, else the
+    /// host total.
     pub total_memory: u64,
+    /// Available memory in bytes, within the cgroup cap when one applies.
     pub available_memory: u64,
+    /// Whole seconds the process has been running.
     pub run_time_secs: u64,
+    /// Start time of the process, in whole seconds since the Unix epoch.
     pub start_time_secs: u64,
+    /// Total bytes the process has read from disk.
     pub read_bytes: u64,
+    /// Total bytes the process has written to disk.
     pub written_bytes: u64,
+    /// Number of tasks (threads) of the process, or 0 where sysinfo lists
+    /// none.
     pub threads_count: u32,
 }
 
@@ -69,7 +84,7 @@ impl SystemProbe {
         let pid = Pid::from_u32(process_id);
         sys.refresh_cpu_all();
         sys.refresh_memory();
-        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let _: usize = sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
 
         let mut probe = Self {
             process_id,
@@ -119,12 +134,14 @@ pub fn count_open_files() -> Option<u64> {
 }
 
 /// The open-descriptor count where the kernel keeps it, or `None` where only
-/// the scan in [`count_open_files`] can find it. Cheap enough for a request
-/// path: Linux 6.2 and later report the count as the size of `/proc/self/fd`,
-/// counted from the descriptor bitmap for one `stat`. Older kernels report 0,
-/// and a server always holds descriptors, so 0 means the kernel lacks the
-/// feature.
+/// the scan in [`count_open_files`] can find it.
+///
+/// Cheap enough for a request path: Linux 6.2 and later report the count as
+/// the size of `/proc/self/fd`, counted from the descriptor bitmap for one
+/// `stat`. Older kernels report 0, and a server always holds descriptors, so
+/// 0 means the kernel lacks the feature.
 #[cfg(target_os = "linux")]
+#[must_use]
 pub fn count_open_files_without_scan() -> Option<u64> {
     std::fs::metadata("/proc/self/fd")
         .ok()
@@ -134,6 +151,7 @@ pub fn count_open_files_without_scan() -> Option<u64> {
 
 /// Always `None`, because only Linux keeps the open-descriptor count.
 #[cfg(not(target_os = "linux"))]
+#[must_use]
 pub const fn count_open_files_without_scan() -> Option<u64> {
     None
 }
@@ -147,13 +165,13 @@ static ALLOWED_CPUS: OnceLock<Vec<usize>> = OnceLock::new();
 /// mask, so a capture from a pinned shard thread would record that single
 /// core as the whole process's set.
 pub fn capture_allowed_cpus() {
-    ALLOWED_CPUS.get_or_init(allowed_cpus);
+    let _: &Vec<usize> = ALLOWED_CPUS.get_or_init(allowed_cpus);
 }
 
 fn scan_open_files() -> Option<u64> {
     let pid = Pid::from_u32(std::process::id());
     let mut sys = System::new().ok()?;
-    sys.refresh_processes_specifics(
+    let _: usize = sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
         ProcessRefreshKind::nothing(),
@@ -216,6 +234,8 @@ fn allowed_cores_cpu_usage(sys: &System, allowed: &[usize]) -> Option<f32> {
     if allowed.is_empty() || allowed.len() >= cpus.len() {
         return None;
     }
+    // `f32` holds every `u16` exactly, and no host has more cores than that.
+    let allowed_count = u16::try_from(allowed.len()).ok()?;
 
     let mut total_usage = 0.0f32;
     for cpu_id in allowed {
@@ -223,7 +243,7 @@ fn allowed_cores_cpu_usage(sys: &System, allowed: &[usize]) -> Option<f32> {
         total_usage += cpus.iter().find(|cpu| cpu.name() == name)?.usage();
     }
 
-    Some(total_usage / allowed.len() as f32)
+    Some(total_usage / f32::from(allowed_count))
 }
 
 #[cfg(test)]
@@ -263,8 +283,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn given_extra_open_files_when_counting_should_include_them() {
-        let _guard = OPEN_FILES_TEST_LOCK.lock().unwrap();
         const EXTRA: u64 = 64;
+        let _guard = OPEN_FILES_TEST_LOCK.lock().unwrap();
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         let before = count_open_files().expect("open files countable");
 
@@ -313,6 +333,8 @@ mod tests {
         }
 
         let allowed: Vec<usize> = (0..cpus.len() - 1).collect();
+        let allowed_count =
+            u16::try_from(allowed.len()).expect("a host has fewer than 65536 cores");
         let expected = allowed
             .iter()
             .map(|cpu_id| {
@@ -322,7 +344,7 @@ mod tests {
                     .usage()
             })
             .sum::<f32>()
-            / allowed.len() as f32;
+            / f32::from(allowed_count);
 
         assert_eq!(allowed_cores_cpu_usage(&sys, &allowed), Some(expected));
     }
@@ -332,7 +354,7 @@ mod tests {
         let mut sys = System::new().expect("sysinfo supports this platform");
         sys.refresh_memory();
         let pid = Pid::from_u32(std::process::id());
-        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let _: usize = sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
         let process = sys.process(pid).expect("own process must be visible");
 
         match cgroup_scoped_memory(&sys, process) {

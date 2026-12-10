@@ -625,14 +625,14 @@ async fn given_checkpoints_when_reading_the_frontier_bytes_should_name_the_newes
     let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
         .await
         .unwrap();
-    assert_eq!(journal.generation(), 0);
+    assert_eq!(journal.state.generation, 0);
     let first = prepare(1, 0);
     let second = prepare(2, first.header().checksum);
     journal.append(first.into_frozen()).await.unwrap();
     journal.checkpoint(1).await.unwrap();
     journal.append(second.into_frozen()).await.unwrap();
     journal.checkpoint(2).await.unwrap();
-    assert_eq!(journal.generation(), 2);
+    assert_eq!(journal.state.generation, 2);
 
     let frontier = std::fs::read(directory.path().join(FRONTIER_FILE_NAME)).unwrap();
     assert_eq!(
@@ -730,7 +730,7 @@ async fn given_a_tail_when_discarding_from_an_op_should_drop_exactly_the_ops_fro
     }
 
     journal.discard_unacknowledged_tail(4).await.unwrap();
-    assert_eq!((journal.head(), journal.generation()), (3, 0));
+    assert_eq!((journal.head(), journal.state.generation), (3, 0));
     journal.discard_unacknowledged_tail(2).await.unwrap();
     assert_eq!(journal.head(), 1);
     assert_eq!(journal.prepares().await.unwrap().len(), 1);
@@ -740,7 +740,10 @@ async fn given_a_tail_when_discarding_from_an_op_should_drop_exactly_the_ops_fro
 /// holds. A zero checksum skips its check.
 #[compio::test]
 async fn given_one_broken_identity_rule_when_installing_a_checkpoint_prepare_should_refuse_it() {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let rows: [(&str, fn(&mut PrepareHeader), bool); 7] = [
         ("intact", |_| {}, true),
         ("zero checksum", |header| header.checksum = 0, true),
@@ -893,7 +896,10 @@ async fn given_a_queued_file_that_is_already_gone_when_cleaning_up_should_drop_i
 #[compio::test]
 async fn given_a_frontier_of_another_size_or_without_an_intact_slot_when_reopening_should_refuse_it()
  {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let edits: [(&str, fn(&mut Vec<u8>), &str); 3] = [
         (
             "a third slot",
@@ -1743,7 +1749,10 @@ async fn given_a_lost_publication_when_reopening_should_repair_only_the_damaged_
 #[compio::test]
 async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_sync_the_wal_directory_only_when_it_installs_or_repairs_a_slot()
  {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let edits: [(&str, fn(&Path), usize, bool); 3] = [
         ("an intact frontier", |_| {}, 0, false),
         (

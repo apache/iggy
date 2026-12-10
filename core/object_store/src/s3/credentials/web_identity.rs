@@ -29,7 +29,10 @@ use http::Method;
 /// A role that STS hands out credentials of for the token in `token_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebIdentity {
+    /// The file that holds the token. The platform replaces the token before
+    /// it expires, so each fetch reads the file again.
     pub token_file: PathBuf,
+    /// The ARN of the role whose credentials STS hands out.
     pub role_arn: String,
     /// The name of the session, which the role's logs show.
     pub session_name: String,

@@ -21,24 +21,24 @@ use crate::BenchmarkReportLight;
 use crate::config::Thresholds;
 
 /// `server-0.4.202`, 8 producers and 8 consumers, no rate limit.
-pub(crate) const OLD_ERA_RUN: &str =
+pub const OLD_ERA_RUN: &str =
     include_str!("../../fixtures/results/old-0.4.202-pinned-producer-and-consumer/report.json");
 /// 0.9.0 at `71f29618b`, 20 producers, no rate limit. The report says 2731 MB/s.
-pub(crate) const LIVE_UNCAPPED_RUN: &str =
+pub const LIVE_UNCAPPED_RUN: &str =
     include_str!("../../fixtures/results/live-0.9.0-pinned-producer-20p/report.json");
 /// 0.10.0-rc.1, 1 producer, persisted, rate limit 500 MB.
-pub(crate) const PERSISTED_RUN: &str =
+pub const PERSISTED_RUN: &str =
     include_str!("../../fixtures/results/rc1-pinned-producer-1p-persisted-500MB/report.json");
 /// 0.10.0-rc.1 on 3 nodes, 20 producers, rate limit 800 MB, no recorded options.
-pub(crate) const CLUSTER_RUN: &str =
+pub const CLUSTER_RUN: &str =
     include_str!("../../fixtures/results/rc1-cluster3-pinned-producer-20p-800MB/report.json");
 /// Written by a bench that records options, data volume, suite and workload.
-pub(crate) const PHASE_1A_RUN: &str =
+pub const PHASE_1A_RUN: &str =
     include_str!("../../fixtures/results/phase1a-pinned-producer-2p-20MB/report.json");
 
 /// Fixed thresholds for the unit tests, so editing `dashboard.toml` doesn't change what the tests
 /// check.
-pub(crate) const THRESHOLDS: Thresholds = Thresholds {
+pub const THRESHOLDS: Thresholds = Thresholds {
     throughput_pct: 3.0,
     p50_pct: 60.0,
     p90_pct: 60.0,
@@ -48,6 +48,6 @@ pub(crate) const THRESHOLDS: Thresholds = Thresholds {
     max_time_spread_pct: 10.0,
 };
 
-pub(crate) fn report(json: &str) -> BenchmarkReportLight {
+pub fn report(json: &str) -> BenchmarkReportLight {
     serde_json::from_str(json).expect("fixture reports parse")
 }

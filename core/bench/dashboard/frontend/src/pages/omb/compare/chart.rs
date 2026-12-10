@@ -37,7 +37,7 @@ const NO_POINTS_NOTE: &str = "The results of these runs have no points for this 
 const CHART_WHAT: &str = "the chart";
 
 /// One run's line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChartRun {
     pub id: OmbRunId,
     pub name: String,

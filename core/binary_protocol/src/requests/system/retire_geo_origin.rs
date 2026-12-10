@@ -24,6 +24,7 @@ use bytes::BytesMut;
 /// cluster stops following it. Wire format: `[origin_len:u8][origin:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetireGeoOriginRequest {
+    /// Name of the geo peer that this cluster stops following, 1 to 255 bytes.
     pub origin: WireName,
 }
 

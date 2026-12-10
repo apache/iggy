@@ -143,8 +143,8 @@ pub fn Users() -> Element {
         let query = search.read().trim().to_lowercase();
         visible_users(&loaded.read().users, &query, sort())
     });
-    let close = move |_| dialog.set(None);
-    let saved = move |_| {
+    let close = move |()| dialog.set(None);
+    let saved = move |()| {
         let edited_self = matches!(
             (dialog(), session.read().as_ref()),
             (Some(UserDialog::Edit(user_id)), Some(signed_in)) if signed_in.user_id == user_id
@@ -157,7 +157,7 @@ pub fn Users() -> Element {
         // The sidebar's username comes from a resource that depends only on
         // the session, so rewriting the session reloads it after a self-rename.
         if edited_self {
-            session.write();
+            drop(session.write());
         }
     };
 

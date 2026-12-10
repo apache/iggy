@@ -22,6 +22,7 @@ components:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "clippy.toml"
       - ".cargo/**"
 
   # crates.io publish chain verification. Runs scripts/verify-crates-publish.sh,

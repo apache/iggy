@@ -60,7 +60,33 @@ resolver = "3"
 [workspace.package]
 rust-version = "1.95"
 
+# The strict lint set. A crate takes it with `[lints] workspace = true`.
+# Cargo cannot merge it with entries of a crate, so a crate that does not
+# meet the set yet keeps its own `[lints]` table until it does.
+#
+# The groups have priority -1 so that a single lint can set another level.
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+mutex_atomic = "deny"
+panic = "deny"
+rc_buffer = "deny"
+shadow_unrelated = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+
 [workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
 warnings = "deny"
 
 [workspace.dependencies]
@@ -165,11 +191,11 @@ humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
 hyper = "1.12.0"
 hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iggy = { path = "core/sdk", version = "0.12.1-edge.4" }
-iggy-cli = { path = "core/cli", version = "0.15.1-edge.3" }
+iggy = { path = "core/sdk", version = "0.12.1-edge.5" }
+iggy-cli = { path = "core/cli", version = "0.15.1-edge.4" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
-iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.4" }
-iggy_common = { path = "core/common", version = "0.12.1-edge.4" }
+iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.5" }
+iggy_common = { path = "core/common", version = "0.12.1-edge.5" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
 indexmap = "2.14.2"

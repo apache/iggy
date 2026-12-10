@@ -68,7 +68,7 @@ pub fn NewTopicForm(
                     .map_err(|invalid| invalid.to_string())?;
                 Ok((name, count))
             });
-        let (ResourceName(name), InitialPartitionsCount(partitions_count)) = match parsed {
+        let (ResourceName(valid_name), InitialPartitionsCount(partitions_count)) = match parsed {
             Ok(parsed) => parsed,
             Err(invalid) => {
                 error.set(Some(invalid));
@@ -80,7 +80,7 @@ pub fn NewTopicForm(
             algorithm => algorithm.to_owned(),
         };
         let topic = CreateTopic {
-            name,
+            name: valid_name,
             partitions_count,
             options: non_blank_options([
                 ("compression_algorithm", compression_algorithm),
@@ -229,7 +229,7 @@ pub fn TopicSettingsForm(
         }
     };
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let deleted = run_request(
             session,
             busy,
@@ -239,7 +239,7 @@ pub fn TopicSettingsForm(
         .await;
         match deleted {
             Ok(()) => {
-                navigator.replace(Route::StreamPage { stream_id });
+                let _: Option<_> = navigator.replace(Route::StreamPage { stream_id });
             }
             Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
             Err(_) => {}
@@ -252,8 +252,8 @@ pub fn TopicSettingsForm(
                 title: "Delete topic",
                 error: error(),
                 hint: DELETE_UNCONFIRMED_HINT,
-                on_close: move |_| {
-                    navigator.replace(Route::StreamPage { stream_id });
+                on_close: move |()| {
+                    let _: Option<_> = navigator.replace(Route::StreamPage { stream_id });
                 },
             }
         };
@@ -264,9 +264,9 @@ pub fn TopicSettingsForm(
             Modal { title: "Delete topic {topic_name}", on_close, busy: busy(),
                 ConfirmDelete {
                     title: "Delete topic",
-                    confirm_text: topic_name.clone(),
+                    confirm_text: topic_name,
                     on_confirm: delete,
-                    on_cancel: move |_| deleting.set(false),
+                    on_cancel: move |()| deleting.set(false),
                     busy: busy(),
                     error: error(),
                 }
@@ -331,7 +331,7 @@ pub fn TopicSettingsForm(
                 warning: "Deleting a topic removes all its partitions and messages.",
                 label: "Delete topic",
                 disabled: busy(),
-                on_click: move |_| {
+                on_click: move |()| {
                     error.set(None);
                     deleting.set(true);
                 },
@@ -390,7 +390,7 @@ pub fn AddPartitionsForm(
                 title: "Add partitions",
                 error: error(),
                 hint: PARTITIONS_UNCONFIRMED_HINT,
-                on_close: move |_| on_unconfirmed.call(expected),
+                on_close: move |()| on_unconfirmed.call(expected),
             }
         };
     }
@@ -442,7 +442,7 @@ pub fn DeletePartitionsForm(
     let mut error = use_signal(|| None::<String>);
     let mut unconfirmed = use_signal(|| None::<u32>);
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let Some(to_delete) = confirmed_count() else {
             return;
         };
@@ -468,7 +468,7 @@ pub fn DeletePartitionsForm(
                 title: "Delete partitions",
                 error: error(),
                 hint: PARTITIONS_UNCONFIRMED_HINT,
-                on_close: move |_| on_unconfirmed.call(expected),
+                on_close: move |()| on_unconfirmed.call(expected),
             }
         };
     }
@@ -485,7 +485,7 @@ pub fn DeletePartitionsForm(
                     title: "Delete {noun}",
                     confirm_text: format!("{topic_name}/partitions"),
                     on_confirm: delete,
-                    on_cancel: move |_| confirmed_count.set(None),
+                    on_cancel: move |()| confirmed_count.set(None),
                     busy: busy(),
                     error: error(),
                 }

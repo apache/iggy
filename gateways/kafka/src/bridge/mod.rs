@@ -26,6 +26,7 @@ pub mod config;
 pub mod error;
 pub mod iggy_bridge;
 pub mod nodes;
+pub mod sign_ins;
 pub mod topic_map;
 pub mod topic_settings;
 
@@ -44,6 +45,7 @@ pub use iggy_bridge::{
     kafka_producer_id,
 };
 pub use nodes::KnownNodes;
+pub use sign_ins::SignIns;
 pub use topic_map::{
     CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, MAX_GEO_KAFKA_TOPIC_NAME_LEN,
     TopicMapping, TopicOverride,

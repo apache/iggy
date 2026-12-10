@@ -259,6 +259,10 @@ where
             return PartitionAdmission::Denied;
         }
     };
+    if let Err(error) = refuse_view_routes(shard, origin, scope) {
+        send_deny_reply(shard, origin, &header, error.as_code()).await;
+        return PartitionAdmission::Denied;
+    }
     // No routing row is coming for a partition this node does not store.
     if !crate::namespace::stores_partition(shard, IggyNamespace::from_raw(namespace)) {
         send_deny_reply(shard, origin, &header, IggyError::NotPrimary.as_code()).await;
@@ -965,6 +969,34 @@ where
     }
 }
 
+/// Refuses a client that routes by view alone a partition whose voter set
+/// moved or is moving. Its cached primary can belong to the sealed source,
+/// whose views can pass those of the new voters.
+pub(in crate::dispatch) fn refuse_view_routes<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    namespace: IggyNamespace,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if origin.routes_by_view()
+        && shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .requires_epoch_routes(namespace)
+    {
+        return Err(IggyError::EpochRoutesRequired);
+    }
+    Ok(())
+}
+
 /// Run the resolved poll on the owning shard and re-encode the stored
 /// batches into the wire `PolledMessages` reply. Owner rejections preserve
 /// their error; a missing reply reports a communication error without claiming
@@ -1010,6 +1042,7 @@ where
         partition_id,
     )
     .map_err(ReadPolledMessagesError::Rejected)?;
+    refuse_view_routes(shard, origin, namespace).map_err(ReadPolledMessagesError::Rejected)?;
     if !crate::namespace::stores_partition(shard, namespace) {
         return Err(ReadPolledMessagesError::Rejected(IggyError::NotPrimary));
     }
@@ -1201,7 +1234,12 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
         owner_generation: 0,
         metadata_op: request.header().minimum_metadata_op,
     };
-    let body = match resolve_primary_consumer_offset_request(shard, &wire, context) {
+    let resolved = resolve_primary_consumer_offset_request(shard, &wire, context).and_then(
+        |(namespace, partition_id, read)| {
+            refuse_view_routes(shard, origin, namespace).map(|()| (namespace, partition_id, read))
+        },
+    );
+    let body = match resolved {
         Ok((namespace, partition_id, read)) => {
             let reply = shard.partition_read(namespace, read).await;
             if let Err(error) = authorize_served_partition_read(
