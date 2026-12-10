@@ -44,6 +44,7 @@ fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryReba
 fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
     for changed in [
         "incarnation",
+        "configuration epoch",
         "view",
         "observed newer view",
         "prefix",
@@ -65,6 +66,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
         );
         match changed {
             "incarnation" => probe.created_revision += 1,
+            "configuration epoch" => probe.configuration_epoch += 1,
             "view" => probe.partition_view += 1,
             "observed newer view" => partition.consensus().observe_newer_view(PARTITION_VIEW + 1),
             "prefix" => probe.commit += 1,
@@ -346,6 +348,7 @@ fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
                     consensus.view(),
                     0,
                     consensus.members().member(node)?,
+                    0,
                 );
                 entry.flags = flags;
                 Some(entry)
@@ -473,6 +476,7 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_th
             timestamp_monotonic,
             HeartbeatState::Busy,
             SOURCE,
+            0,
         );
         MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).expect("batch"))
     };
@@ -839,6 +843,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(!partition_ready(&partition, &probe));
     let request = PreparedPrimaryTransfer {
         created_revision: CREATED_REVISION,
+        configuration_epoch: 0,
         expected_view: PARTITION_VIEW,
         target: TARGET,
         expires_at: Instant::now() + GRANT_TIMEOUT,

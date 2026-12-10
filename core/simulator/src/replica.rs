@@ -19,10 +19,13 @@ use crate::bus::{SharedSimOutbox, SimOutbox};
 use crate::client::SIM_STREAM_KEK;
 use crate::deps::SimSuperblock;
 use crate::deps::{MemStorage, SimJournal, SimMuxStateMachine, SimSnapshot};
+use crate::disk_incarnation;
 use configs::server::PersonalAccessTokenConfig;
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, ConsensusClock, HistoryRecovery, LocalPipeline, Sequencer, VsrConsensus, VsrState,
+    ClientTable, ConsensusClock, GroupConfiguration, HistoryRecovery, Learner, LearnerSet,
+    LocalPipeline, MetadataBootstrap, MetadataRestore, ReplicaSet, Sequencer, VsrConsensus,
+    VsrState,
 };
 use futures::FutureExt;
 use iggy_common::variadic;
@@ -41,6 +44,7 @@ use metadata::stm::user::{Users, UsersInner};
 use metadata::{AppliedFrontier, IggyMetadata, apply_committed_prepare};
 use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, RepairRingBudget};
 use server::boot::ServerHost;
+use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use server::shell::ShellShardHandle;
 use server_common::crypto;
 use server_common::sharding::{METADATA_GROUP, ShardId};
@@ -332,15 +336,68 @@ pub fn new_shard(
     // by comparing against this exact value; anything else hashes to an
     // arbitrary shard with no metadata consensus.
     let metadata_consensus = (shard_idx == 0).then(|| {
-        let mut consensus = VsrConsensus::with_clock(
-            CLUSTER_ID,
+        let bus = SharedSimOutbox(Rc::clone(bus));
+        let bootstrap = read_bootstrap(system_path, replica_id);
+        let role = MetadataBootstrap::restore(
+            bootstrap.as_ref(),
             replica_id,
-            replica_count,
-            METADATA_GROUP,
-            SharedSimOutbox(Rc::clone(bus)),
-            LocalPipeline::new(),
-            clock.clone(),
-        );
+            disk_incarnation(replica_id),
+            recovered_state.and_then(|state| state.configuration.as_deref()),
+        )
+        .expect("metadata boot authority");
+        let configuration = match role {
+            MetadataRestore::Voter {
+                configuration,
+                entry_view: None,
+            } => configuration,
+            MetadataRestore::Learner { source, .. } => source,
+            MetadataRestore::Static => GroupConfiguration::derived(ReplicaSet::all(replica_count)),
+            // A source superblock resumes through its WAL before the driver enters the target.
+            MetadataRestore::Voter {
+                entry_view: Some(_),
+                ..
+            } => bootstrap.as_ref().expect("cut record").source,
+            role => panic!("cannot open metadata replica {replica_id} with role {role:?}"),
+        };
+        let mut consensus = if bootstrap.is_none() && replica_id < replica_count {
+            VsrConsensus::with_clock(
+                CLUSTER_ID,
+                replica_id,
+                replica_count,
+                METADATA_GROUP,
+                bus,
+                LocalPipeline::new(),
+                clock.clone(),
+            )
+        } else {
+            let members = configuration.members();
+            let voter = members.member(replica_id).is_some();
+            let learners = if voter {
+                LearnerSet::default()
+            } else {
+                let learner = Learner {
+                    node: replica_id,
+                    incarnation: disk_incarnation(replica_id),
+                };
+                LearnerSet::new(&members, &[learner]).expect("bound learner")
+            };
+            let constructor = if voter {
+                VsrConsensus::voter
+            } else {
+                VsrConsensus::learner
+            };
+            constructor(
+                CLUSTER_ID,
+                replica_id,
+                configuration,
+                learners,
+                METADATA_GROUP,
+                bus,
+                LocalPipeline::new(),
+                clock.clone(),
+            )
+            .expect("metadata role")
+        };
         // Seed-derived incarnation, bumped per restart by the harness, so a StartView
         // from a previous incarnation is ignored while replay stays deterministic; an
         // OS-random nonce would break byte-identical replay.
@@ -372,7 +429,9 @@ pub fn new_shard(
         // of an uncommitted suffix is skipped, since a rejoining replica is always a
         // backup.
         let restored_head = restored_op.unwrap_or(0);
-        if !solo
+        if consensus.is_learner() {
+            consensus.begin_state_transfer_await();
+        } else if !solo
             && (fence_storage || restored_head > 0 || recovered_state.is_some() || has_checkpoint)
         {
             consensus.init_as_backup();
@@ -634,4 +693,17 @@ pub fn new_shard(
         }
     }
     (shard, metadata_bundle, stop_txs)
+}
+
+pub(crate) fn read_bootstrap(directory: &std::path::Path, node: u8) -> Option<MetadataBootstrap> {
+    let path = directory.join(METADATA_BOOTSTRAP_FILE);
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let record = MetadataBootstrap::decode(&bytes).expect("valid metadata bootstrap");
+            assert_eq!((record.cluster, record.node), (CLUSTER_ID, node));
+            Some(record)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read metadata bootstrap: {error}"),
+    }
 }

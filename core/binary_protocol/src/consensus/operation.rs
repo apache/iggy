@@ -87,6 +87,10 @@ pub enum Operation {
     /// Server-originated: bind the disk of a joining node to its admission.
     /// Proposed by the seed that verified the node's grant.
     BindClusterNode = 78,
+    /// Server-originated: record a step of a cluster operation that a node
+    /// observed, such as the disk of a static node or a partition move
+    /// committing its cut. No client wire code.
+    ReportClusterTransition = 79,
 
     // Metadata operations (shard 0)
     CreateStream = 128,
@@ -323,6 +327,7 @@ impl Operation {
             | Self::ShadowTopic
             | Self::ManageClusterResolved
             | Self::BindClusterNode
+            | Self::ReportClusterTransition
             | Self::RemoveConsumerGroupMember
             | Self::CompleteConsumerGroupRevocation
             | Self::TruncatePartition
@@ -615,6 +620,20 @@ mod tests {
         }
         assert_eq!(resolved.request_operation(), Operation::ManageCluster);
         assert_eq!(bind.request_operation(), bind);
+    }
+
+    #[test]
+    fn given_report_cluster_transition_when_classifying_should_be_internal_metadata() {
+        let report = Operation::ReportClusterTransition;
+        assert_eq!(report as u8, 79);
+        assert!(report.is_internal());
+        assert!(report.is_metadata());
+        assert!(report.is_metadata_plane());
+        assert!(report.is_result_framed());
+        assert!(!report.is_partition());
+        assert!(!report.is_client_allowed());
+        assert_eq!(report.to_command_code(), None);
+        assert_eq!(report.request_operation(), report);
     }
 
     #[test]

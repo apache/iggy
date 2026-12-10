@@ -1090,7 +1090,7 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 /// Every file under `root`, at any depth.
-fn files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {

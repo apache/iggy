@@ -313,7 +313,7 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
                 .map(|_| ()),
 
             // Messages
-            GET_PARTITION_ROUTE_CODE => client
+            GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => client
                 .send_binary_request(
                     code,
                     GetPartitionRouteRequest {

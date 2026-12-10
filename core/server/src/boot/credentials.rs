@@ -21,8 +21,9 @@ use crate::boot::topology::TcpTopology;
 use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
+use configs::cluster::{ClusterConfig, ClusterTlsConfig};
 use configs::server::ServerConfig;
-use consensus::{MetadataHandle, RESERVED_CLIENT_ID};
+use consensus::{BootstrapEndpoint, MetadataBootstrap, MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
@@ -366,16 +367,20 @@ fn validate_credential_length(
 pub(in crate::boot) fn load_replica_tls_ctx(
     config: &ServerConfig,
     topology: &TcpTopology,
+    bootstrap: Option<&MetadataBootstrap>,
 ) -> Result<Option<ReplicaTlsCtx>, ServerError> {
-    let tls = &config.cluster.tls;
-    if !config.cluster.enabled || !tls.enabled {
-        return Ok(None);
-    }
-    let credential_error = |source: std::io::Error| ServerError::ListenerCredentials {
+    let credential_error = |source| ServerError::ListenerCredentials {
         transport: "cluster.tls",
         source,
     };
-
+    let tls = restored_replica_tls(
+        &config.cluster,
+        bootstrap.map_or(&[][..], |record| record.endpoints.as_slice()),
+    )
+    .map_err(credential_error)?;
+    if !config.cluster.enabled || !tls.enabled {
+        return Ok(None);
+    }
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
         let admitted_ip = topology
@@ -424,7 +429,7 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         })?;
     server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
 
-    let client = replica_tls_client(tls).map_err(credential_error)?;
+    let client = replica_tls_client(&tls).map_err(credential_error)?;
 
     // Keyed by replica id, never by roster position: sparse ids (dynamic
     // replica join) would make a positional lookup verify against another
@@ -459,19 +464,34 @@ pub(in crate::boot) fn load_replica_tls_ctx(
                     return Ok(None);
                 }
                 let mut pin = [0; 32];
-                if text.len() != 64 || !text.is_ascii() {
-                    return Err(credential_error(std::io::Error::other(
-                        "invalid voter certificate fingerprint",
-                    )));
-                }
-                for (i, byte) in pin.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-                        .map_err(|error| credential_error(std::io::Error::other(error)))?;
-                }
+                hex::decode_to_slice(text, &mut pin)
+                    .map_err(|error| credential_error(std::io::Error::other(error)))?;
                 Ok(Some(pin))
             })
             .collect::<Result<Vec<_>, ServerError>>()?,
     }))
+}
+
+fn restored_replica_tls(
+    cluster: &ClusterConfig,
+    endpoints: &[BootstrapEndpoint],
+) -> std::io::Result<ClusterTlsConfig> {
+    let mut tls = cluster.tls.clone();
+    for (slot, certificate) in endpoints
+        .iter()
+        .filter_map(|endpoint| Some((usize::from(endpoint.slot), endpoint.certificate?)))
+    {
+        if !cluster.enabled || !tls.enabled || tls.self_signed {
+            return Err(std::io::Error::other(
+                "the durable voter certificates require replica CA TLS",
+            ));
+        }
+        if tls.voter_certificate_sha256.len() <= slot {
+            tls.voter_certificate_sha256.resize(slot + 1, String::new());
+        }
+        tls.voter_certificate_sha256[slot] = hex::encode(certificate);
+    }
+    Ok(tls)
 }
 
 pub(in crate::boot) fn load_tcp_tls_server_credentials(
@@ -583,6 +603,28 @@ fn warn_ignored_certificate_files(section: &str, cert_file: &str, key_file: &str
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+
+    #[test]
+    fn given_a_bootstrap_pin_when_restarting_should_restore_it_even_with_an_empty_pin_table() {
+        let endpoint = BootstrapEndpoint {
+            slot: 3,
+            endpoint: "127.0.0.1:8090".parse().expect("address"),
+            storage_incarnation: 17.into(),
+            certificate: Some([9; 32]),
+        };
+        let mut cluster = ServerConfig::default().cluster;
+        cluster.enabled = true;
+        cluster.tls.enabled = true;
+        cluster.tls.self_signed = false;
+        assert_eq!(
+            restored_replica_tls(&cluster, &[endpoint])
+                .expect("restored")
+                .voter_certificate_sha256[3],
+            "09".repeat(32)
+        );
+        cluster.tls.self_signed = true;
+        assert!(restored_replica_tls(&cluster, &[endpoint]).is_err());
+    }
 
     #[test]
     fn given_reordered_prepares_when_validating_should_find_the_latest_root_op_one() {

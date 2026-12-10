@@ -326,6 +326,20 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
 }
 
 #[test]
+fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+    let (directory, store) = store();
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"first").await;
+        put(&store, "a/object", b"second").await;
+        let deleted = store.delete(&keys(&["a/object", "a/missing"])).await;
+
+        assert!(deleted.is_ok(), "{deleted:?}");
+    });
+
+    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
+}
+
+#[test]
 fn given_missing_root_when_calling_should_report_bucket_not_found() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory.path().join("missing");
