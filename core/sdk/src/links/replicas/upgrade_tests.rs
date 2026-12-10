@@ -1183,6 +1183,38 @@ async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_coun
     assert_eq!(links.tcp_link_starts(), 2, "a disconnect starts no link");
 }
 
+/// The server on the host of the client can come back under another
+/// replica id, for example after an operator replaced its node.
+#[tokio::test(start_paused = true)]
+async fn given_a_slot_on_shared_memory_when_a_roster_read_drops_its_replica_should_let_another_replica_move()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(2), [ScriptedUpgrade::Link]);
+    links.connect().await.unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        nodes.retain(|node| node.replica_id != 1);
+        nodes.push(node(2, &ip(2), PORT, false));
+    }
+    links
+        .refresh_roster(&slot_link(&links, 0).unwrap())
+        .await
+        .unwrap();
+    eventually("slot 2 moves to shared memory", || {
+        is_shared_memory(&links, 2)
+    })
+    .await;
+
+    assert!(links.uses_ipc());
+    assert_eq!(links.ready_replicas(), [0, 2]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_slot_on_shared_memory_when_a_roster_read_adds_a_replica_should_keep_it_on_tcp_without_an_attempt()
  {

@@ -208,7 +208,9 @@ struct Table {
     cluster_name: String,
     /// The replica whose slot moved to a shared memory link. A client shares
     /// a host with at most one server of a cluster, so only the first slot
-    /// that moves keeps the link. The claim stays until a disconnect.
+    /// that moves keeps the link. The claim stays until a disconnect, or
+    /// until the roster drops that slot, because the server on the host of
+    /// the client can come back under another replica id.
     ipc_replica: Option<u8>,
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
@@ -1261,6 +1263,12 @@ impl LinksShared {
             }
             kept
         });
+        if table
+            .ipc_replica
+            .is_some_and(|id| !table.slots.contains_key(&id))
+        {
+            table.ipc_replica = None;
+        }
         for (id, endpoint) in &wanted {
             if table.slots.contains_key(id) {
                 continue;
