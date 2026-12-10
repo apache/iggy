@@ -5867,6 +5867,7 @@ dependencies = [
  "iggy_common",
  "keyring-core",
  "passterm",
+ "reqwest 0.13.5",
  "secrecy",
  "serde",
  "serde_json",
@@ -5878,6 +5879,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-native-keyring-store",
+ "wiremock",
  "zbus-secret-service-keyring-store",
 ]
 
