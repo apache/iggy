@@ -21,16 +21,16 @@ use super::tests::slot_task_runs;
 use super::*;
 use crate::driver::{OperationDriver, PartitionTarget, RequestTarget};
 use crate::links::dial::test_support::{
-    SCRIPTED_IPC_NAME, ScriptedAttempt, ScriptedDialer, ScriptedUpgrade, shared_memory_endpoint,
+    ScriptedAttempt, ScriptedDialer, ScriptedUpgrade, shared_memory_endpoint,
 };
 use crate::links::fake_cluster::{
-    Answer, CLUSTER_NAME, FakeCluster, INTERVAL, PORT, REESTABLISH_AFTER, TEST_BUDGET,
-    UNANSWERED_CODE, connected, endpoint, eventually, ip, links, node, policy,
+    Answer, FakeCluster, INTERVAL, IPC_KEY, PORT, REESTABLISH_AFTER, TEST_BUDGET, UNANSWERED_CODE,
+    connected, endpoint, eventually, ip, links, node, policy,
 };
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    STORE_CONSUMER_OFFSET_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, GET_IPC_KEY_CODE, LOGIN_REGISTER_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::EvictionReason;
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
@@ -245,14 +245,61 @@ async fn given_a_bound_tcp_link_when_the_upgrade_gives_a_link_should_bind_the_se
     let identity = links.shared.session.identity().unwrap();
     let attempts = attempts(&links, 1);
     assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].cluster_name, CLUSTER_NAME);
-    assert_eq!(attempts[0].replica_id, 1);
-    assert_eq!(attempts[0].ipc_name, SCRIPTED_IPC_NAME);
+    assert_eq!(attempts[0].key, IPC_KEY);
     assert_eq!(
         attempts[0].server_addr,
         endpoint(1).parse::<SocketAddr>().unwrap()
     );
     assert_eq!(attempts[0].client_id, identity.client_id);
+}
+
+/// A server of a release without the link refuses the key request as an
+/// unknown command, and a server with the link off sends an empty key.
+#[tokio::test(start_paused = true)]
+async fn given_a_server_without_a_key_when_the_slot_asks_should_keep_it_on_tcp_without_an_attempt()
+{
+    for answer in [
+        Answer::Refuse(IggyError::InvalidCommand),
+        Answer::Body(Vec::new()),
+    ] {
+        let cluster = FakeCluster::new(2);
+        cluster.script(&endpoint(1), GET_IPC_KEY_CODE, [answer.clone()]);
+        let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link]);
+        links.connect().await.unwrap();
+        eventually("slot 1 serves on TCP", || is_tcp(&links, 1)).await;
+        sleep(QUIET).await;
+
+        let key_requests = cluster
+            .codes(&endpoint(1))
+            .into_iter()
+            .filter(|&code| code == GET_IPC_KEY_CODE)
+            .count();
+        assert_eq!(key_requests, 1, "{answer:?}");
+        assert!(attempts(&links, 1).is_empty(), "{answer:?}");
+        assert!(is_tcp(&links, 1), "{answer:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_failed_key_request_when_the_retry_pause_ends_should_move_the_slot() {
+    let cluster = FakeCluster::new(2);
+    cluster.script(
+        &endpoint(1),
+        GET_IPC_KEY_CODE,
+        [Answer::Refuse(IggyError::TransientNotAccepted)],
+    );
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link]);
+    let started = Instant::now();
+    links.connect().await.unwrap();
+
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+
+    let attempts = attempts(&links, 1);
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].at >= started + IPC_RETRY_INTERVAL);
 }
 
 #[tokio::test(start_paused = true)]
@@ -671,7 +718,7 @@ async fn given_a_dialer_that_offers_no_upgrade_when_links_are_bound_should_not_t
         assert!(is_tcp(&links, id), "replica {id}");
     }
     let ipc_off = Dialer::Tcp(Arc::new(TcpClientConfig::default()));
-    assert_eq!(ipc_off.ipc_name(), None);
+    assert!(!ipc_off.offers_ipc());
 }
 
 #[tokio::test(start_paused = true)]
@@ -802,7 +849,12 @@ async fn given_reconnection_off_when_the_shared_memory_link_closes_should_dial_t
     assert_eq!(cluster.dials_to(&endpoint(1))[1..], [closed_at]);
     assert_eq!(
         cluster.codes(&endpoint(1)),
-        [BIND_SESSION_CODE, BIND_SESSION_CODE]
+        [
+            BIND_SESSION_CODE,
+            GET_IPC_KEY_CODE,
+            BIND_SESSION_CODE,
+            GET_IPC_KEY_CODE
+        ]
     );
 }
 

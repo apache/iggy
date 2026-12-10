@@ -577,7 +577,6 @@ mod tests {
     ];
 
     /// Args that don't change a result: addresses, certificates, credentials, output and labels.
-    /// The link name only selects the server, like its address.
     const NEUTRAL_ARGS: &[&str] = &[
         "server_address",
         "client_address",
@@ -586,7 +585,6 @@ mod tests {
         "tls_domain",
         "tls_validate_certificate",
         "tls_ca_file",
-        "ipc_name",
         "username",
         "password",
         "output_dir",
@@ -823,8 +821,6 @@ mod tests {
             "--nodelay",
             "--tls",
             "--ipc",
-            "--ipc-name",
-            "bench",
         ])
         .unwrap();
 

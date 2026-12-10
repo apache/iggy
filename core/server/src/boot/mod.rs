@@ -2331,8 +2331,7 @@ async fn start_listeners(
         close_coord.close_replica_link(owner, link);
     }));
     let connections = Rc::new(client_connection_cap(config.message_bus.connections_max));
-    let ipc_listening =
-        ipc::start_listener(shard, &coord, &connections, config, topology, ipc_started);
+    let ipc_listening = ipc::start_listener(shard, &coord, &connections, config, ipc_started);
     let accepted_client =
         make_shard_zero_client_accept_fns(coord, bus, shard.client_request_handler(), &connections);
     let roster = sessions.borrow().cluster_roster();

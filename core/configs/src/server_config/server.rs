@@ -1247,7 +1247,6 @@ mod tests {
             .expect("a file without [ipc] deserializes");
 
         assert!(cfg.ipc.enabled);
-        assert_eq!(cfg.ipc.name, "");
         assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 64 * 1024);
         cfg.validate().expect("a config without ipc validates");
     }
@@ -1255,13 +1254,12 @@ mod tests {
     #[test]
     fn given_a_partial_ipc_table_when_loading_should_default_the_other_keys() {
         let cfg: ServerConfig = Figment::from(Serialized::defaults(shipped_without_ipc()))
-            .merge(Toml::string("[ipc]\nname = \"orders-1\"\n"))
+            .merge(Toml::string("[ipc]\nchunk_size = \"128 KiB\"\n"))
             .extract()
             .expect("a partial [ipc] table deserializes");
 
         assert!(cfg.ipc.enabled);
-        assert_eq!(cfg.ipc.name, "orders-1");
-        assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 64 * 1024);
+        assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 128 * 1024);
     }
 
     #[test]
@@ -1279,13 +1277,11 @@ mod tests {
     fn given_ipc_env_vars_when_loading_should_override_the_file() {
         let cfg = load_with_env_vars(&[
             ("IGGY_IPC_ENABLED", "false"),
-            ("IGGY_IPC_NAME", "orders-1"),
             ("IGGY_IPC_CHUNK_SIZE", "128 KiB"),
         ])
         .expect("config with the ipc env overrides deserializes");
 
         assert!(!cfg.ipc.enabled);
-        assert_eq!(cfg.ipc.name, "orders-1");
         assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 128 * 1024);
         cfg.validate().expect("the ipc env overrides validate");
     }

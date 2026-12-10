@@ -50,7 +50,7 @@ use iggy_ipc::iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpe
 use iggy_ipc::iceoryx2::service::builder::request_response::RequestResponseOpenError;
 use iggy_ipc::iceoryx2::service::port_factory::client::ClientCreateError;
 use iggy_ipc::link::{self, IPC_CONNECT_TIMEOUT, LinkReceiver, LinkSender, LinkSetupError};
-use iggy_ipc::name::{ConnectionNames, Instance, NameError, ServerKey};
+use iggy_ipc::name::{ConnectionNames, NameError, ServerKey};
 use iggy_ipc::nodes::sweep_dead_nodes;
 use iggy_ipc::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space};
 use iggy_ipc::root::RootLock;
@@ -98,9 +98,8 @@ static WATCH: StdMutex<Watch> = StdMutex::new(Watch::new());
 /// Why an upgrade gave no link. Its text is for the log line of the slot.
 #[derive(Debug)]
 pub(crate) enum Reason {
-    /// No connect service has this key, which the client built for the
-    /// server: the server runs on another host, has the link off, or was
-    /// built with another key.
+    /// No connect service has the key that the server sent: the server runs
+    /// on another host, or it stopped after it sent the key.
     NotOnThisHost(ServerKey),
     Name(NameError),
     Node(NodeCreationFailure),
@@ -228,13 +227,8 @@ async fn upgrade_with(
     config: Config,
     process: impl FnOnce(Config) -> Result<Arc<ProcessNode>, NodeCreationFailure> + Send + 'static,
 ) -> Result<MuxLink, Reason> {
-    let instance =
-        Instance::new(target.ipc_name, target.server_addr.port()).map_err(Reason::Name)?;
-    let key =
-        ServerKey::new(target.cluster_name, target.replica_id, &instance).map_err(Reason::Name)?;
+    let key = target.key.parse().map_err(Reason::Name)?;
     let handshake = Handshake {
-        cluster_name: target.cluster_name.to_owned(),
-        replica_id: target.replica_id,
         client_id: target.client_id,
         abandoned: Arc::new(AtomicBool::new(false)),
         key,
@@ -374,8 +368,6 @@ struct Joined {
 
 struct Handshake {
     key: ServerKey,
-    cluster_name: String,
-    replica_id: u8,
     client_id: u128,
     abandoned: Arc<AtomicBool>,
 }
@@ -414,14 +406,7 @@ impl Handshake {
                 .create(&node, &names.wake())
                 .map_err(Reason::Wake)?;
             let listener = WakeListener::new_isolated(&client_wake).map_err(Reason::Wake)?;
-            let request = ConnectRequest::new(
-                &names,
-                self.client_id,
-                *node.id(),
-                &self.cluster_name,
-                self.replica_id,
-            )
-            .map_err(Reason::Name)?;
+            let request = ConnectRequest::new(&names, self.client_id, *node.id());
             (client, notifier, listener, request)
         };
 
@@ -452,7 +437,7 @@ impl Handshake {
             &lock(&process.node),
             &names,
             down,
-            &self.key.shard_wake(accepted.boot, accepted.shard),
+            &self.key.shard_wake(accepted.shard),
             accepted.slot as usize,
         )
         .map_err(Reason::Join)?;

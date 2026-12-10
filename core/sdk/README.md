@@ -74,8 +74,8 @@ With `ipc`, a TCP client can move its connections to a server on the same host
 to a shared memory link. The feature is Linux only. See
 [Shared memory link](https://iggy.apache.org/docs/sdk/rust/intro/#shared-memory-link).
 
-`TcpClientConfig` adds the public fields `ipc_enabled` and `ipc_name`, so a struct
-literal must name them or end with `..Default::default()`.
+`TcpClientConfig` adds the public field `ipc_enabled`, so a struct literal must
+name it or end with `..Default::default()`.
 
 The durable session API adds required `session_identity` and `session_bind_secret`
 methods to `VsrSessionControl`. External transport implementations must provide

@@ -64,12 +64,9 @@ pub enum Dialer {
 )]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UpgradeTarget<'a> {
-    /// Cluster name that the roster reports.
-    pub(crate) cluster_name: &'a str,
-    pub(crate) replica_id: u8,
-    /// `ipc_name` of the client configuration. An empty name selects the
-    /// port of `server_addr`.
-    pub(crate) ipc_name: &'a str,
+    /// The key of the shared memory link, as the server sent it on the TCP
+    /// link.
+    pub(crate) key: &'a str,
     /// Address that the TCP link dialed.
     pub(crate) server_addr: SocketAddr,
     /// Consensus client id of the session. The server refuses an id that no
@@ -153,22 +150,20 @@ impl Dialer {
         })
     }
 
-    /// The name of the shared memory link that a TCP link of this dialer
-    /// moves to. `None` when the configuration or the build has no such link.
-    pub(crate) fn ipc_name(&self) -> Option<&str> {
+    /// Whether a TCP link of this dialer can move to shared memory: the
+    /// configuration and the build have the link.
+    pub(crate) fn offers_ipc(&self) -> bool {
         match self {
             #[cfg(all(feature = "ipc", target_os = "linux"))]
-            Self::Tcp(config) if config.ipc_enabled => Some(&config.ipc_name),
+            Self::Tcp(config) => config.ipc_enabled,
             #[cfg(test)]
-            Self::Scripted(dialer) if dialer.offers_upgrade() => {
-                Some(test_support::SCRIPTED_IPC_NAME)
-            }
-            _ => None,
+            Self::Scripted(dialer) => dialer.offers_upgrade(),
+            _ => false,
         }
     }
 
     /// Asks the server behind a TCP link of this dialer for a link over
-    /// shared memory, see [`Self::ipc_name`].
+    /// shared memory, see [`Self::offers_ipc`].
     pub(crate) async fn upgrade(&self, target: &UpgradeTarget<'_>) -> Upgrade {
         match self {
             #[cfg(all(feature = "ipc", target_os = "linux"))]
@@ -420,7 +415,6 @@ pub mod test_support {
     use tokio::io::DuplexStream;
     use tokio::time::{Instant, sleep};
 
-    pub(crate) const SCRIPTED_IPC_NAME: &str = "scripted";
     const SCRIPTED_REASON: &str = "scripted";
 
     /// One end of a dialed connection, and the address that it reached.
@@ -445,9 +439,7 @@ pub mod test_support {
     #[derive(Debug, Clone)]
     pub(crate) struct ScriptedAttempt {
         pub(crate) at: Instant,
-        pub(crate) cluster_name: String,
-        pub(crate) replica_id: u8,
-        pub(crate) ipc_name: String,
+        pub(crate) key: String,
         pub(crate) server_addr: SocketAddr,
         pub(crate) client_id: u128,
     }
@@ -525,9 +517,7 @@ pub mod test_support {
             let endpoint = target.server_addr.to_string();
             self.attempts.lock().unwrap().push(ScriptedAttempt {
                 at: Instant::now(),
-                cluster_name: target.cluster_name.to_owned(),
-                replica_id: target.replica_id,
-                ipc_name: target.ipc_name.to_owned(),
+                key: target.key.to_owned(),
                 server_addr: target.server_addr,
                 client_id: target.client_id,
             });

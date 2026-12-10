@@ -78,6 +78,8 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
     let mut config = server.test_config();
     let upstream = config.address.clone();
     config.address = listener.local_addr().expect("relay address").to_string();
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let (replies, allowed) = watch::channel(true);
     let mut relays = JoinSet::new();
     relays.spawn(async move {
@@ -637,7 +639,7 @@ async fn connect_to_unreachable_iggy_returns_err_not_panic() {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
-        ipc: Some(String::new()),
+        ipc_enabled: true,
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
@@ -669,7 +671,7 @@ async fn connect_to_a_black_hole_address_times_out_instead_of_hanging() {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
-        ipc: Some(String::new()),
+        ipc_enabled: true,
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),

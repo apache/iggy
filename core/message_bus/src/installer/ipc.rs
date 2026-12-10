@@ -33,6 +33,7 @@ use iggy_ipc::handshake::ConnectStatus;
 use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
 use iggy_ipc::iceoryx2::prelude::Config;
 use iggy_ipc::link::LinkSetupError;
+use iggy_ipc::name::ServerKey;
 use iggy_ipc::stream::StreamLimits;
 use std::rc::Rc;
 use tracing::{debug, warn};
@@ -76,9 +77,9 @@ pub struct IpcAccepted {
 }
 
 impl IggyMessageBus {
-    /// Creates the shared memory endpoint of this shard and starts its
-    /// wake pump. `wake_name` is the wake service of the shard, and every
-    /// connection of the shard gets the limits `down`.
+    /// Creates the shared memory endpoint of this shard under `key` and
+    /// starts its wake pump. Every connection of the shard gets the limits
+    /// `down`.
     ///
     /// # Errors
     ///
@@ -87,15 +88,16 @@ impl IggyMessageBus {
     pub fn start_ipc(
         self: &Rc<Self>,
         config: &Config,
-        wake_name: &str,
+        key: ServerKey,
         down: StreamLimits,
     ) -> Result<Rc<IpcEndpoint>, IpcEndpointError> {
         if self.ipc.get().is_some() {
             return Err(IpcEndpointError::AlreadyStarted);
         }
-        let endpoint = IpcEndpoint::new(config, wake_name, down)?;
-        // Checked above, and nothing runs between the check and the set.
+        let endpoint = IpcEndpoint::new(config, &key.shard_wake(self.shard_id()), down)?;
+        // Checked above, and nothing runs between the check and the sets.
         let _: Option<()> = self.ipc.set(Rc::clone(&endpoint)).ok();
+        let _: Option<()> = self.ipc_key.set(key).ok();
         let pump = Rc::clone(&endpoint);
         let token = self.token();
         self.track_background(compio::runtime::spawn(async move {

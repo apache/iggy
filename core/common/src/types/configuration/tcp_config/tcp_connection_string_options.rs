@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::types::configuration::tcp_config::tcp_client_config::is_valid_ipc_name;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     TcpClientReconnectionConfig,
@@ -35,7 +34,6 @@ pub struct TcpConnectionStringOptions {
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
     ipc_enabled: bool,
-    ipc_name: String,
 }
 
 impl TcpConnectionStringOptions {
@@ -87,11 +85,6 @@ impl TcpConnectionStringOptions {
     pub fn ipc_enabled(&self) -> bool {
         self.ipc_enabled
     }
-
-    /// The `ipc_name` option, empty when the string has none.
-    pub fn ipc_name(&self) -> &str {
-        &self.ipc_name
-    }
 }
 
 impl ConnectionStringOptions for TcpConnectionStringOptions {
@@ -138,7 +131,6 @@ impl TcpConnectionStringOptions {
             heartbeat_interval,
             nodelay,
             ipc_enabled: false,
-            ipc_name: String::new(),
         }
     }
 
@@ -216,12 +208,6 @@ impl TcpConnectionStringOptions {
                     .parse::<bool>()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
-            "ipc_name" => {
-                if !is_valid_ipc_name(value) {
-                    return Err(IggyError::InvalidConnectionString);
-                }
-                self.ipc_name = value.to_string();
-            }
             _ => {
                 return Err(IggyError::InvalidConnectionString);
             }
@@ -243,7 +229,6 @@ impl Default for TcpConnectionStringOptions {
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
             ipc_enabled: false,
-            ipc_name: String::new(),
         }
     }
 }
@@ -502,44 +487,24 @@ mod tests {
     }
 
     #[test]
-    fn should_leave_ipc_off_and_unnamed_by_default() {
+    fn should_leave_ipc_off_by_default() {
         let options = TcpConnectionStringOptions::default();
         assert!(!options.ipc_enabled());
-        assert_eq!(options.ipc_name(), "");
         let config = TcpClientConfig::default();
         assert!(!config.ipc_enabled);
-        assert_eq!(config.ipc_name, "");
         for options in ["", "nodelay=true"] {
             let config = client_config(options).unwrap();
             assert!(!config.ipc_enabled, "{options}");
-            assert!(config.ipc_name.is_empty(), "{options}");
         }
     }
 
     #[test]
-    fn should_propagate_ipc_and_ipc_name_to_tcp_client_config() {
-        let config = client_config("ipc=true&ipc_name=replica_1-A").unwrap();
-        assert!(config.ipc_enabled);
-        assert_eq!(config.ipc_name, "replica_1-A");
-
-        let config = client_config("ipc_name=replica_1-A").unwrap();
-        assert!(!config.ipc_enabled);
-        assert_eq!(config.ipc_name, "replica_1-A");
-
+    fn should_propagate_ipc_to_tcp_client_config() {
         let config = client_config("ipc=true").unwrap();
         assert!(config.ipc_enabled);
-        assert_eq!(config.ipc_name, "");
 
-        let config = client_config("ipc=true&ipc_name=first&ipc=false&ipc_name=second").unwrap();
+        let config = client_config("ipc=true&ipc=false").unwrap();
         assert!(!config.ipc_enabled);
-        assert_eq!(config.ipc_name, "second");
-
-        let config = client_config("ipc=true&ipc_name=first&ipc_name=").unwrap();
-        assert_eq!(config.ipc_name, "");
-
-        let longest_name = "a".repeat(64);
-        let config = client_config(&format!("ipc_name={longest_name}")).unwrap();
-        assert_eq!(config.ipc_name, longest_name);
     }
 
     #[test]
@@ -557,37 +522,5 @@ mod tests {
             }
         }
         assert!(client_config("ipc_enabled=true").is_err());
-    }
-
-    #[test]
-    fn should_reject_invalid_ipc_names() {
-        let too_long_name = "a".repeat(65);
-        for name in [
-            "a b",
-            "a/b",
-            "a.b",
-            "a:b",
-            "\u{17c}",
-            too_long_name.as_str(),
-        ] {
-            // The name is checked also while the link is off, as on the server.
-            for prefix in ["", "ipc=true&", "ipc=false&"] {
-                // A later valid name does not rescue an earlier bad one.
-                for suffix in ["", "&ipc_name=valid"] {
-                    let query = format!("{prefix}ipc_name={name}{suffix}");
-                    assert!(
-                        matches!(
-                            TcpConnectionStringOptions::parse_options(&query),
-                            Err(IggyError::InvalidConnectionString)
-                        ),
-                        "{query}"
-                    );
-                }
-            }
-        }
-        assert!(matches!(
-            client_config("ipc=true&ipc_name=a.b"),
-            Err(IggyError::InvalidConnectionString)
-        ));
     }
 }

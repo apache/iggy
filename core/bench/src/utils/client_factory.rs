@@ -114,7 +114,6 @@ pub struct TcpClientFactory {
     pub tls_ca_file: Option<String>,
     pub tls_validate_certificate: bool,
     pub ipc: bool,
-    pub ipc_name: String,
     pub username: String,
     pub password: String,
     /// The end of the wait for the shared memory link, one for every client of the run. The
@@ -132,7 +131,6 @@ impl TcpClientFactory {
             tls_ca_file: tcp_args.tls_ca_file.clone(),
             tls_validate_certificate: tcp_args.tls_validate_certificate,
             ipc: tcp_args.ipc,
-            ipc_name: tcp_args.ipc_name.clone(),
             username: args.username().to_owned(),
             password: args.password().to_owned(),
             ipc_deadline: OnceLock::new(),
@@ -148,7 +146,6 @@ impl TcpClientFactory {
             tls_ca_file: self.tls_ca_file.clone(),
             tls_validate_certificate: self.tls_validate_certificate,
             ipc_enabled: self.ipc,
-            ipc_name: self.ipc_name.clone(),
             ..TcpClientConfig::default()
         }
     }
@@ -326,10 +323,6 @@ mod tests {
     use crate::args::common::IggyBenchArgs;
     use crate::args::transport::BenchmarkTransportCommand;
     use clap::Parser;
-    use clap::error::ErrorKind;
-    use iggy_common::MAX_IPC_NAME_LEN;
-
-    const IPC_NAME: &str = "bench-1";
 
     fn parse(tcp_flags: &[&str]) -> Result<IggyBenchArgs, clap::Error> {
         let arguments = ["iggy-bench", "pinned-producer", "tcp"]
@@ -347,11 +340,10 @@ mod tests {
     }
 
     #[test]
-    fn given_ipc_flags_when_configuring_clients_should_ask_for_the_link() {
-        let config = tcp_factory(&["--ipc", "--ipc-name", IPC_NAME]).config();
+    fn given_the_ipc_flag_when_configuring_clients_should_ask_for_the_link() {
+        let config = tcp_factory(&["--ipc"]).config();
 
         assert!(config.ipc_enabled);
-        assert_eq!(config.ipc_name, IPC_NAME);
     }
 
     #[test]
@@ -359,29 +351,5 @@ mod tests {
         let config = tcp_factory(&[]).config();
 
         assert!(!config.ipc_enabled);
-        assert_eq!(config.ipc_name, "");
-    }
-
-    #[test]
-    fn given_ipc_name_without_ipc_when_parsing_should_refuse_the_arguments() {
-        let error = parse(&["--ipc-name", IPC_NAME]).unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-    }
-
-    #[test]
-    fn given_an_ipc_name_that_no_server_can_have_when_parsing_should_refuse_it() {
-        let rule = format!("at most {MAX_IPC_NAME_LEN} ASCII letters, digits, '-' or '_'");
-        let too_long = "a".repeat(MAX_IPC_NAME_LEN + 1);
-        for name in ["replica/1", too_long.as_str()] {
-            let error = parse(&["--ipc", "--ipc-name", name]).unwrap_err();
-
-            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{name}");
-            assert!(error.to_string().contains(&rule), "{error}");
-        }
-
-        let longest = "a".repeat(MAX_IPC_NAME_LEN);
-        let config = tcp_factory(&["--ipc", "--ipc-name", &longest]).config();
-        assert_eq!(config.ipc_name, longest);
     }
 }

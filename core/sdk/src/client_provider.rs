@@ -236,7 +236,6 @@ fn tcp_config(args: Args, auto_login: bool) -> Result<TcpClientConfig, IggyError
         tls_validate_certificate: true,
         nodelay: args.tcp_nodelay,
         ipc_enabled: false,
-        ipc_name: String::new(),
         heartbeat_interval: NonZeroIggyDuration::from_str(&args.tcp_heartbeat_interval)
             .map_err(|_| IggyError::InvalidConfiguration)?,
         reconnection: TcpClientReconnectionConfig {

@@ -712,11 +712,7 @@ mod tests {
 
     #[test]
     fn given_an_invalid_ipc_section_when_validating_should_reject() {
-        for key in [
-            "name = \"orders 1\"",
-            "chunk_size = \"0\"",
-            "chunk_size = \"4 GiB\"",
-        ] {
+        for key in ["chunk_size = \"0\"", "chunk_size = \"4 GiB\""] {
             let config = config_with_override(&format!("[ipc]\n{key}\n"));
             assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
         }

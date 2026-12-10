@@ -98,7 +98,6 @@ The server can serve clients on its own host over shared memory. The link uses [
 ```toml
 [ipc]
 enabled = true
-name = ""
 chunk_size = "64 KiB"
 ```
 
@@ -113,13 +112,9 @@ The server opens the link at boot. A connection moves to the link only when its 
 - Client and server see the same `/dev/shm` and the same `/tmp/iceoryx2`. iceoryx2 keeps the shared memory in `/dev/shm`. It keeps its service files, node files and sockets under `/tmp/iceoryx2`. The server reads no `iceoryx2.toml`, so the two paths are fixed.
 - Client and server link the same iceoryx2 release, patch included. The release is part of the file names of the link, so a client with another release finds no server.
 
-### Link name
+### Link key
 
-The name of a link has three parts: the cluster name, the replica id of the node, and the TCP port on which the server listens for clients. A `name` that is not empty replaces the port. With `cluster.enabled = false`, the cluster name is `single-node` and the replica id is `0`, as in the cluster metadata that the server gives its clients.
-
-- With a TCP port of `0` and no `name`, the link stays off and the server logs a warning. The server needs the name before a listener binds.
-- Two servers that share `/dev/shm` and `/tmp/iceoryx2` need different link names. If all three parts are equal, the second server fails at boot with `cannot create the server port of the connect service`.
-- The server moves a connection to the link only for a client that has a signed-in TCP connection to that server. Another server with the same link name on the host of the client refuses the move. The connection then stays on TCP.
+Each boot of the server makes a new key for its link from the replica id and a random number. A client asks the server for the key on its signed-in TCP connection, so the client has no setting for it. A TCP port of `0`, a port mapping and other servers on the same host do not change the link. The server moves a connection to the link only for a client that has a signed-in TCP connection to that server.
 
 ### Memory
 

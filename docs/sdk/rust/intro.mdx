@@ -184,10 +184,8 @@ A connection stays on TCP, and the client logs the reason once, in each of these
 
 - The server is not on the same host.
 - Client and server do not meet the [requirements](/docs/server/networking#requirements), for example because they run under different OS users.
-- The server has the link off.
+- The server has the link off, or its release has no link.
 - The server runs another iceoryx2 release.
-- The link name does not match.
-- A server on the same host has the link name, but it is not the server of the TCP connection.
 - The server cannot set up the link because of a fault that an operator must repair. The server logs the fault.
 
 A connection also stays on TCP, with no log, after another connection of the client moved to the link.
@@ -219,17 +217,6 @@ if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
 ```
 
 `uses_ipc()` gives the state at the time of the call. If a link closes between two calls and its connection moves to a new link before the second call, both calls return `true`. To see such a change, call `tcp_link_starts()` on the TCP client. It counts the TCP links that started to serve the connection on the link, from its move on, and the first link of each connect and of each reconnect after all connections closed. That connection serves on a new TCP link after its shared memory link closed. If the number grows between two calls, the connection used TCP in between.
-
-### Link name
-
-The client builds the [name of the link](/docs/server/networking#link-name) from the cluster name and the replica id that the server reports, and from the TCP port that it dialed. The key `ipc_name`, or `with_ipc_name` on the builder, replaces the port. Set it in these two cases:
-
-- The server sets `name` in the `[ipc]` section of its [configuration](/docs/server/configuration#ipc). Use the same value.
-- The client dials a port that differs from the port on which the server listens, for example through a port mapping. Set `name` on the server and the same value on the client.
-
-```text
-iggy://iggy:iggy@127.0.0.1:8090?ipc=true&ipc_name=replica_1-A
-```
 
 ### Memory and files
 

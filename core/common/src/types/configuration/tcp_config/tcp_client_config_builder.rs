@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::types::configuration::tcp_config::tcp_client_config::is_valid_ipc_name;
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     TcpClientConfig, validate_server_address,
@@ -30,7 +29,6 @@ use crate::{
 /// - `tls_domain`: Default is "" (auto-detected from `server_address`).
 /// - `tls_ca_file`: Default is None.
 /// - `ipc`: Default is false.
-/// - `ipc_name`: Default is "" (the link name uses the TCP port that the client dials).
 #[derive(Debug, Default)]
 pub struct TcpClientConfigBuilder {
     config: TcpClientConfig,
@@ -147,18 +145,6 @@ impl TcpClientConfigBuilder {
         self
     }
 
-    /// Sets the name that replaces the TCP port in the name of the shared memory link.
-    /// It must equal `ipc.name` of the server.
-    /// If not set or empty, the name uses the TCP port that the client dials.
-    /// Set it when the server sets `ipc.name`. If the client dials a port that differs
-    /// from the port on which the server listens, set the same name on both sides.
-    /// If [`is_valid_ipc_name`] rejects the name, [`Self::build`] returns
-    /// [`IggyError::InvalidConfiguration`].
-    pub fn with_ipc_name(mut self, ipc_name: String) -> Self {
-        self.config.ipc_name = ipc_name;
-        self
-    }
-
     /// Builds the TCP client configuration, with the server address trimmed.
     ///
     /// # Errors
@@ -168,9 +154,6 @@ impl TcpClientConfigBuilder {
     pub fn build(mut self) -> Result<TcpClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
         validate_server_address(&self.config.server_address)?;
-        if !is_valid_ipc_name(&self.config.ipc_name) {
-            return Err(IggyError::InvalidConfiguration);
-        }
 
         Ok(self.config)
     }
@@ -255,46 +238,23 @@ mod tests {
     }
 
     #[test]
-    fn untouched_ipc_settings_should_stay_off_and_unnamed() {
+    fn untouched_ipc_setting_should_stay_off() {
         let config = TcpClientConfigBuilder::new().build().unwrap();
         assert!(!config.ipc_enabled);
-        assert_eq!(config.ipc_name, "");
     }
 
     #[test]
-    fn ipc_with_valid_name_should_succeed() {
-        let longest_name = "a".repeat(64);
-        for name in ["", "replica_1-A", longest_name.as_str()] {
-            let config = TcpClientConfigBuilder::new()
-                .with_ipc_enabled(true)
-                .with_ipc_name(name.to_owned())
-                .build()
-                .unwrap();
-            assert!(config.ipc_enabled, "{name}");
-            assert_eq!(config.ipc_name, name);
-        }
+    fn ipc_setting_should_keep_the_last_value() {
+        let config = TcpClientConfigBuilder::new()
+            .with_ipc_enabled(true)
+            .build()
+            .unwrap();
+        assert!(config.ipc_enabled);
         let config = TcpClientConfigBuilder::new()
             .with_ipc_enabled(true)
             .with_ipc_enabled(false)
             .build()
             .unwrap();
         assert!(!config.ipc_enabled);
-    }
-
-    #[test]
-    fn invalid_ipc_name_should_fail() {
-        let too_long_name = "a".repeat(65);
-        for name in ["a b", "a/b", "a.b", " ", "\u{17c}", too_long_name.as_str()] {
-            // The name is checked also while the link is off, as on the server.
-            for ipc in [true, false] {
-                let builder = TcpClientConfigBuilder::new()
-                    .with_ipc_enabled(ipc)
-                    .with_ipc_name(name.to_owned());
-                assert!(
-                    matches!(builder.build(), Err(IggyError::InvalidConfiguration)),
-                    "{name}"
-                );
-            }
-        }
     }
 }

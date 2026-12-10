@@ -287,11 +287,10 @@ Shared memory link for local clients. It serves clients on the same host, under 
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `enabled` | `true` | Open the shared memory link at boot. The link stays off, and the server logs a warning, on a system that is not Linux, with `tcp.enabled = false` (a client joins the link through its TCP connection), and with a TCP port of `0` and no `name`. If iceoryx2 fails at boot, the server does not start. See [Requirements](/docs/server/networking#requirements). |
-| `name` | `""` (empty) | Replaces the TCP port in the name of the link. ASCII letters, digits, `-` and `_`, at most 64 bytes. Needed for the link when the TCP port is `0` or when a port mapping changes the port. |
+| `enabled` | `true` | Open the shared memory link at boot. The link stays off, and the server logs a warning, on a system that is not Linux and with `tcp.enabled = false` (a client joins the link through its TCP connection). If iceoryx2 fails at boot, the server does not start. See [Requirements](/docs/server/networking#requirements). |
 | `chunk_size` | `"64 KiB"` | Size of one shared memory chunk. Greater than zero and below `"4 GiB"`. |
 
-`name` and `chunk_size` are validated also while `enabled = false`.
+`chunk_size` is validated also while `enabled = false`.
 
 See [Shared memory link](/docs/server/networking#shared-memory-link) for the requirements, the memory use and the files of the link.
 

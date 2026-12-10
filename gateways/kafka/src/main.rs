@@ -365,7 +365,7 @@ async fn connect_bridge(
         );
     }
     info!(
-        ipc = ?config.ipc,
+        ipc_enabled = config.ipc_enabled,
         "shared memory link of the bridge clients (IGGY_KAFKA_IGGY_IPC_ENABLED)"
     );
     let bridge = retry_until("connect the Iggy bridge", give_up, || {

@@ -36,10 +36,13 @@ use super::{
 use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
 use async_broadcast::{Receiver, Sender};
+use bytes::Bytes;
 use futures::{FutureExt, future::join_all};
 use iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
-use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
+use iggy_binary_protocol::codes::{
+    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_IPC_KEY_CODE, PING_CODE,
+};
 use iggy_binary_protocol::requests::system::{
     BindSessionRequest, GetClusterMetadataRequest, PingRequest, SessionIdentity,
 };
@@ -1608,11 +1611,14 @@ impl LinksShared {
 
     /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
     /// the bound session, and returns the installed link. `None` when no later
-    /// attempt on `tcp` can pass. While another slot holds the claim of
-    /// [`Table::ipc_replica`], it waits until a roster read releases it. It
-    /// never signs in and never resets the session.
+    /// attempt on `tcp` can pass, as when the server has no shared memory
+    /// link. While another slot holds the claim of [`Table::ipc_replica`],
+    /// it waits until a roster read releases it. It never signs in and never
+    /// resets the session.
     async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
-        let ipc_name = self.dialer.ipc_name()?;
+        if !self.dialer.offers_ipc() {
+            return None;
+        }
         let Transport::Tcp { peer } = tcp.transport() else {
             return None;
         };
@@ -1623,6 +1629,21 @@ impl LinksShared {
                 epochs.changed().await.ok()?;
                 continue;
             }
+            // Asked before the turn, so a slow server holds back no other slot.
+            let key = match self.ipc_key(tcp).await {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    info!("Replica {id} stays on TCP: the server has no shared memory link");
+                    return None;
+                }
+                Err(error) => {
+                    debug!(
+                        "Replica {id} asks for the shared memory key again in {IPC_RETRY_INTERVAL:?}: {error}"
+                    );
+                    sleep(IPC_RETRY_INTERVAL).await;
+                    continue;
+                }
+            };
             // Registered before the look at the claim, so a release between
             // the look and the wait still wakes this slot.
             let mut released = pin!(self.ipc_released.notified());
@@ -1638,11 +1659,8 @@ impl LinksShared {
                 continue;
             }
             let client_id = self.session.identity().ok()?.client_id;
-            let cluster_name = self.table().cluster_name.clone();
             let target = UpgradeTarget {
-                cluster_name: &cluster_name,
-                replica_id: id,
-                ipc_name,
+                key: &key,
                 server_addr: peer,
                 client_id,
             };
@@ -1681,6 +1699,20 @@ impl LinksShared {
             }
             drop(turn);
             sleep(IPC_RETRY_INTERVAL).await;
+        }
+    }
+
+    /// The key of the shared memory link of the server behind `tcp`. `None`
+    /// when the server has the link off, or when its release has no such
+    /// link and refuses the request as [`IggyError::InvalidCommand`].
+    async fn ipc_key(&self, tcp: &Link) -> Result<Option<String>, IggyError> {
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        match exchange(&self.session, tcp, GET_IPC_KEY_CODE, Bytes::new(), deadline).await {
+            Ok(key) if key.is_empty() => Ok(None),
+            // The handshake checks every byte of the key.
+            Ok(key) => Ok(Some(String::from_utf8_lossy(&key).into_owned())),
+            Err(IggyError::InvalidCommand) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

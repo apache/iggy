@@ -260,7 +260,6 @@ impl Default for IpcConfig {
         let ipc = &SERVER_CONFIG.ipc;
         Self {
             enabled: ipc.enabled,
-            name: ipc.name.to_owned(),
             chunk_size: ipc
                 .chunk_size
                 .parse()

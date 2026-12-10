@@ -27,6 +27,7 @@ use iggy_ipc::config::ServerService;
 use iggy_ipc::connect::{ConnectServer, ConnectService, HeldConnectRequest};
 use iggy_ipc::handshake::{Accepted, ConnectReply, IPC_VERSION};
 use iggy_ipc::iceoryx2::prelude::{Path as IceoryxPath, PortFactory, SemanticString};
+use iggy_ipc::name::MAX_SERVICE_NAME_LENGTH;
 use iggy_ipc::nodes::NodeSweep;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag, open};
@@ -40,16 +41,12 @@ use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
-const CLUSTER_NAME: &str = "cluster";
-const REPLICA_ID: u8 = 2;
+const KEY: &str = "2/0000000000000009";
 const CLIENT_ID: u128 = 0x51;
-const BOOT: u64 = 9;
 const SHARD: u16 = 3;
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const TARGET: UpgradeTarget<'static> = UpgradeTarget {
-    cluster_name: CLUSTER_NAME,
-    replica_id: REPLICA_ID,
-    ipc_name: "",
+    key: KEY,
     server_addr: SocketAddr::new(LOCAL, 8090),
     client_id: CLIENT_ID,
 };
@@ -65,15 +62,14 @@ const DUPLEX_CAPACITY: usize = 64;
 type Held = HeldConnectRequest<ServerService>;
 
 fn key() -> ServerKey {
-    let instance = Instance::new(TARGET.ipc_name, TARGET.server_addr.port()).unwrap();
-    ServerKey::new(CLUSTER_NAME, REPLICA_ID, &instance).unwrap()
+    KEY.parse().unwrap()
 }
 
 /// The shard that owns the connections: its node and the listener of its
 /// wake service.
 fn owner_shard(config: &Config) -> (Node<ServerService>, ShardWake) {
     let owner = config::node::<ServerService>(config).unwrap();
-    let wake = listen(&owner, WakeLimits::SHARD, &key().shard_wake(BOOT, SHARD));
+    let wake = listen(&owner, WakeLimits::SHARD, &key().shard_wake(SHARD));
     (owner, wake)
 }
 
@@ -82,7 +78,6 @@ fn accepted_by(node: UniqueNodeId) -> ConnectReply {
     ConnectReply::accepted(
         node,
         Accepted {
-            boot: BOOT,
             shard: SHARD,
             slot: u32::try_from(SLOT).unwrap(),
             chunk: u32::try_from(DOWN.chunk().get()).unwrap(),
@@ -271,25 +266,19 @@ fn given_an_accepting_server_when_upgrading_should_carry_a_request_and_its_reply
 
 #[test]
 fn given_no_connect_service_of_the_key_when_upgrading_should_stay_on_tcp() {
-    const OTHER_REPLICA: UpgradeTarget<'static> = UpgradeTarget {
-        replica_id: REPLICA_ID + 1,
-        ..TARGET
-    };
-    // The port is the one of the server, and the name replaces it.
-    const OTHER_NAME: UpgradeTarget<'static> = UpgradeTarget {
-        ipc_name: "blue",
+    // The key of a later boot of the same server.
+    const OTHER_KEY: UpgradeTarget<'static> = UpgradeTarget {
+        key: "2/000000000000000a",
         ..TARGET
     };
 
     run(|process, _server| async move {
-        for target in [&OTHER_REPLICA, &OTHER_NAME] {
-            let failure = dial_to(Arc::clone(&process), target).await.err();
+        let failure = dial_to(Arc::clone(&process), &OTHER_KEY).await.err();
 
-            assert!(
-                matches!(failure, Some(Reason::NotOnThisHost(_))),
-                "{failure:?}"
-            );
-        }
+        assert!(
+            matches!(failure, Some(Reason::NotOnThisHost(_))),
+            "{failure:?}"
+        );
     });
 }
 
@@ -356,37 +345,35 @@ fn given_a_server_that_leaves_before_the_open_when_upgrading_should_stay_on_tcp(
 }
 
 #[tokio::test]
-async fn given_a_name_that_makes_no_server_key_when_upgrading_should_stay_on_tcp_with_no_node() {
-    const BAD_NAME: UpgradeTarget<'static> = UpgradeTarget {
-        ipc_name: "a/b",
+async fn given_a_key_that_forms_no_service_name_when_upgrading_should_stay_on_tcp_with_no_node() {
+    const BAD_KEY: UpgradeTarget<'static> = UpgradeTarget {
+        key: "a b",
         ..TARGET
     };
-    const NO_CLUSTER: UpgradeTarget<'static> = UpgradeTarget {
-        cluster_name: "",
+    let long_key = "k".repeat(MAX_SERVICE_NAME_LENGTH);
+    let long = UpgradeTarget {
+        key: &long_key,
         ..TARGET
     };
 
-    let bad_name = upgrade_with(&BAD_NAME, config::config(), |_| {
-        unreachable!("a bad name needs no node")
+    let bad_key = upgrade_with(&BAD_KEY, config::config(), |_| {
+        unreachable!("a bad key needs no node")
     })
     .await
     .err();
-    let no_cluster = upgrade_with(&NO_CLUSTER, config::config(), |_| {
-        unreachable!("a bad name needs no node")
+    let too_long = upgrade_with(&long, config::config(), |_| {
+        unreachable!("a bad key needs no node")
     })
     .await
     .err();
 
     assert!(
-        matches!(
-            bad_name,
-            Some(Reason::Name(NameError::InvalidInstanceName(_)))
-        ),
-        "{bad_name:?}"
+        matches!(bad_key, Some(Reason::Name(NameError::InvalidKey(_)))),
+        "{bad_key:?}"
     );
     assert!(
-        matches!(no_cluster, Some(Reason::Name(NameError::EmptyClusterName))),
-        "{no_cluster:?}"
+        matches!(too_long, Some(Reason::Name(NameError::TooLong { .. }))),
+        "{too_long:?}"
     );
 }
 
@@ -429,8 +416,6 @@ fn given_a_handshake_when_its_request_arrives_should_carry_what_the_server_check
         let (_, request) = tokio::join!(dial(&process), take);
 
         assert_eq!(request.ipc_version, IPC_VERSION);
-        assert_eq!(request.cluster_name(), Some(CLUSTER_NAME));
-        assert_eq!(request.replica_id, REPLICA_ID);
         assert_eq!(request.client_id, CLIENT_ID);
         assert_eq!(request.node_id, *lock(&process.node).id());
     });
@@ -551,8 +536,7 @@ fn given_two_handshakes_for_one_key_when_the_first_waits_should_hold_the_second_
 #[tokio::test]
 async fn given_turns_on_one_key_when_the_last_ends_or_leaves_the_queue_should_remove_the_key() {
     // A key of its own, because the other tests dial the key of `TARGET`.
-    let instance = Instance::new("turns", TARGET.server_addr.port()).unwrap();
-    let key = ServerKey::new(CLUSTER_NAME, REPLICA_ID, &instance).unwrap();
+    let key = ServerKey::new(7, 0x7);
     let listed = || lock(&TURNS).contains_key(&key.to_string());
 
     drop(Turn::take(&key).await);
@@ -615,7 +599,7 @@ fn given_a_setup_error_when_classified_should_retry_only_what_a_later_attempt_ca
     ];
     let stay = [
         Reason::NotOnThisHost(key()),
-        Reason::Name(NameError::EmptyClusterName),
+        Reason::Name(NameError::InvalidKey(String::new())),
         Reason::Connect(ConnectServiceError::Open(
             RequestResponseOpenError::DoesNotExist,
         )),

@@ -20,7 +20,7 @@
 //! Both types travel through shared memory as plain bytes, so they have a
 //! fixed `#[repr(C)]` layout and hold no pointer.
 
-use crate::name::{ConnectionNames, MAX_SERVICE_NAME_LENGTH, NameError};
+use crate::name::ConnectionNames;
 use iceoryx2::identifiers::UniqueNodeId;
 use iceoryx2::prelude::ZeroCopySend;
 
@@ -43,49 +43,17 @@ pub struct ConnectRequest {
     /// [`IPC_VERSION`] of the client. Shard 0 answers
     /// [`ConnectStatus::VersionMismatch`] if it differs from its own.
     pub ipc_version: u32,
-    /// Replica that the slot dialed. Shard 0 answers
-    /// [`ConnectStatus::WrongServer`] if it differs from its own id.
-    pub replica_id: u8,
-    cluster_name_len: u8,
-    cluster_name: [u8; MAX_SERVICE_NAME_LENGTH],
 }
 
-// The wire length is a `u8`, so every `u8` length fits the array.
-const _: () = assert!(MAX_SERVICE_NAME_LENGTH == u8::MAX as usize);
-
 impl ConnectRequest {
-    /// # Errors
-    ///
-    /// Returns an error if the cluster name is longer than a service name.
-    /// A server key with such a name does not exist.
-    pub fn new(
-        names: &ConnectionNames,
-        client_id: u128,
-        node_id: UniqueNodeId,
-        cluster_name: &str,
-        replica_id: u8,
-    ) -> Result<Self, NameError> {
-        let cluster_name_len =
-            u8::try_from(cluster_name.len()).map_err(|_| NameError::TooLong {
-                needed: cluster_name.len(),
-            })?;
-        let mut name = [0; MAX_SERVICE_NAME_LENGTH];
-        name[..cluster_name.len()].copy_from_slice(cluster_name.as_bytes());
-        Ok(Self {
+    #[must_use]
+    pub const fn new(names: &ConnectionNames, client_id: u128, node_id: UniqueNodeId) -> Self {
+        Self {
             nonce: names.nonce(),
             client_id,
             node_id,
             ipc_version: IPC_VERSION,
-            replica_id,
-            cluster_name_len,
-            cluster_name: name,
-        })
-    }
-
-    /// Returns `None` if the bytes are not UTF-8.
-    #[must_use]
-    pub fn cluster_name(&self) -> Option<&str> {
-        std::str::from_utf8(&self.cluster_name[..usize::from(self.cluster_name_len)]).ok()
+        }
     }
 }
 
@@ -96,8 +64,7 @@ pub enum ConnectStatus {
     /// The target shard accepts the connection, and the reply carries its
     /// values.
     Ok = 0,
-    /// Another cluster name, another replica id, or a client id that no TCP
-    /// connection to this server is bound to.
+    /// A client id that no TCP connection to this server is bound to.
     WrongServer = 1,
     /// The server does not support `ipc_version` of the request.
     VersionMismatch = 2,
@@ -130,8 +97,6 @@ impl TryFrom<u8> for ConnectStatus {
 #[derive(Debug, Clone, Copy, ZeroCopySend)]
 #[repr(C)]
 pub struct ConnectReply {
-    /// Boot nonce of the server. It names the wake service of the shard.
-    boot: u64,
     /// iceoryx2 node of the shard that owns the connection. The client
     /// watches it to find a server that stopped without a close.
     pub node_id: UniqueNodeId,
@@ -143,8 +108,8 @@ pub struct ConnectReply {
     borrow: u32,
     /// Event id of the connection on the wake service of the shard.
     slot: u32,
-    /// Shard that owns the connection. With `boot`, it names the wake
-    /// service of that shard.
+    /// Shard that owns the connection. With the server key, it names the
+    /// wake service of that shard.
     shard: u16,
     status: u8,
 }
@@ -152,8 +117,6 @@ pub struct ConnectReply {
 /// Values of an accepted connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accepted {
-    /// Boot nonce of the server. It names the wake service of the shard.
-    pub boot: u64,
     /// Shard that owns the connection.
     pub shard: u16,
     /// Event id of the connection on the wake service of the shard.
@@ -172,7 +135,6 @@ impl ConnectReply {
     #[must_use]
     pub const fn accepted(node_id: UniqueNodeId, accepted: Accepted) -> Self {
         Self {
-            boot: accepted.boot,
             node_id,
             chunk: accepted.chunk,
             window: accepted.window,
@@ -187,7 +149,6 @@ impl ConnectReply {
     #[must_use]
     pub const fn refused(node_id: UniqueNodeId, status: ConnectStatus) -> Self {
         Self {
-            boot: 0,
             node_id,
             chunk: 0,
             window: 0,
@@ -213,7 +174,6 @@ impl ConnectReply {
             return None;
         }
         Some(Accepted {
-            boot: self.boot,
             shard: self.shard,
             slot: self.slot,
             chunk: self.chunk,
@@ -256,41 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn request_keeps_the_nonce_and_the_cluster_name() {
-        let request =
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), "prod-ä", 3).unwrap();
+    fn request_keeps_the_nonce_and_the_version() {
+        let request = ConnectRequest::new(&ConnectionNames::new(1), 2, node_id());
 
         assert_eq!(request.nonce, 1);
-        assert_eq!(request.cluster_name(), Some("prod-ä"));
+        assert_eq!(request.client_id, 2);
         assert_eq!(request.ipc_version, IPC_VERSION);
-    }
-
-    #[test]
-    fn request_keeps_a_cluster_name_as_long_as_a_service_name() {
-        let name = "c".repeat(MAX_SERVICE_NAME_LENGTH);
-        let request =
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), &name, 3).unwrap();
-
-        assert_eq!(request.cluster_name(), Some(name.as_str()));
-    }
-
-    #[test]
-    fn request_rejects_a_name_longer_than_a_service_name() {
-        let name = "c".repeat(MAX_SERVICE_NAME_LENGTH + 1);
-
-        assert_eq!(
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), &name, 3).unwrap_err(),
-            NameError::TooLong {
-                needed: MAX_SERVICE_NAME_LENGTH + 1
-            }
-        );
     }
 
     #[test]
     fn only_an_accepted_reply_gives_its_values() {
         let node = node_id();
         let accepted = Accepted {
-            boot: 0xB007,
             shard: 3,
             slot: 17,
             chunk: 4096,

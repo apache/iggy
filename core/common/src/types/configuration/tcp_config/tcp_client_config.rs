@@ -49,10 +49,6 @@ pub struct TcpClientConfig {
     /// host to the shared memory link. For the requirements, see
     /// [`crate::TcpClientConfigBuilder::with_ipc_enabled`].
     pub ipc_enabled: bool,
-    /// Replaces the TCP port in the name of the shared memory link. It must
-    /// equal `ipc.name` of the server and pass [`is_valid_ipc_name`].
-    /// If empty, the name uses the TCP port that the client dials.
-    pub ipc_name: String,
 }
 
 impl Default for TcpClientConfig {
@@ -70,7 +66,6 @@ impl Default for TcpClientConfig {
             reconnection: TcpClientReconnectionConfig::default(),
             nodelay: false,
             ipc_enabled: false,
-            ipc_name: String::new(),
         }
     }
 }
@@ -89,26 +84,6 @@ impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
             heartbeat_interval: connection_string.options().heartbeat_interval(),
             nodelay: connection_string.options().nodelay(),
             ipc_enabled: connection_string.options().ipc_enabled(),
-            ipc_name: connection_string.options().ipc_name().into(),
         }
     }
-}
-
-// The server configuration checks its `ipc.name` with this limit and its own
-// character loop, so that its errors name the bad character. `InstanceName`
-// in `iggy_ipc` repeats the character rule, because this crate is not one of
-// its dependencies. A change of the rule changes all three places.
-/// The longest `ipc_name`, in bytes.
-pub const MAX_IPC_NAME_LEN: usize = 64;
-
-/// Whether `ipc_name` can name the shared memory link of a server: at most
-/// [`MAX_IPC_NAME_LEN`] bytes of ASCII letters, digits, `-` and `_`. Empty
-/// passes, and names the link by the TCP port. A configuration front end
-/// checks it early, so that its error names its own setting.
-#[must_use]
-pub fn is_valid_ipc_name(ipc_name: &str) -> bool {
-    ipc_name.len() <= MAX_IPC_NAME_LEN
-        && ipc_name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }

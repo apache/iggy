@@ -113,7 +113,6 @@ pub(in crate::boot) fn start_listener(
     coordinator: &Rc<ShardZeroCoordinator>,
     connections: &Rc<ConnectionCap>,
     config: &ServerConfig,
-    topology: &TcpTopology,
     started: Option<IpcStarted>,
 ) -> Result<(), ServerError> {
     let Some(started) = started else {
@@ -121,11 +120,11 @@ pub(in crate::boot) fn start_listener(
     };
     #[cfg(target_os = "linux")]
     {
-        linux::start_listener(shard, coordinator, connections, config, topology, started)
+        linux::start_listener(shard, coordinator, connections, config, started)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (shard, coordinator, connections, config, topology);
+        let _ = (shard, coordinator, connections, config);
         match started {}
     }
 }

@@ -85,7 +85,7 @@ async fn given_the_link_off_in_the_config_when_the_bridge_connects_should_stay_o
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     let mut config = server.test_config();
-    config.ipc = None;
+    config.ipc_enabled = false;
     let address = config.address.clone();
 
     let bridge = IggyBridge::connect(config)
