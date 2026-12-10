@@ -1495,7 +1495,7 @@ mod tests {
         );
         assert_eq!(link.username, "link");
         assert_eq!(link.password, "secret-password");
-        assert!(link.token.is_empty());
+        assert_eq!(link.token, "");
         assert_eq!(link.connect_timeout.get_duration(), Duration::from_secs(5));
         assert_eq!(link.request_timeout.get_duration(), Duration::from_secs(45));
         assert!(link.tls.enabled);

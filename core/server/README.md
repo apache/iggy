@@ -111,7 +111,9 @@ To move to revision 12 from revision 4, 5, 6, 7, 8, 9 or 10 on `IGGY-TIERED-SEGM
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 12, because that backup is the only rollback.
 
-Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. It writes the same snapshot format 24 as revision 12. To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
+Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. It writes the same snapshot format 24 as revision 12.
+
+To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 

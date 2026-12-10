@@ -80,11 +80,17 @@ pub enum GeoPositionsResponse {
     /// The node holds no topic of the log for the cluster the request names.
     NotHeld,
     /// The node's positions of the log still carry the request's marker.
-    Unchanged { marker: u64 },
+    Unchanged {
+        /// The marker the request named.
+        marker: u64,
+    },
     /// The positions the node holds of the log: those of the partitions it
     /// leads, and the last ones it held of the partitions it led before.
     Positions {
+        /// The marker of all the positions the node holds of the log, which a
+        /// later request can name.
         marker: u64,
+        /// The partitions of this page, by ascending id.
         partitions: Vec<GeoPartitionPositions>,
         /// Where the next page starts, `None` on the last page.
         next_partition_id: Option<u32>,
@@ -94,16 +100,20 @@ pub enum GeoPositionsResponse {
 /// The positions of one partition of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeoPartitionPositions {
+    /// The partition id in the origin.
     pub partition_id: u32,
+    /// One entry per holder, holders ascending.
     pub entries: Vec<GeoPositionEntry>,
 }
 
 /// The position of one holder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeoPositionEntry {
+    /// The consumer or group that holds the position.
     pub holder: GeoHolder,
     /// How many times a cluster moved the holder back.
     pub reset: u64,
+    /// The position itself.
     pub value: GeoPositionValue,
 }
 
@@ -191,7 +201,10 @@ fn partitions_size(partitions: &[GeoPartitionPositions]) -> usize {
 
 /// Group names come from the positions of a partition, which keep them
 /// within 255 bytes.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "group names stay within 255 bytes"
+)]
 fn put_partitions(buf: &mut BytesMut, partitions: &[GeoPartitionPositions]) {
     buf.put_u32_le(partitions.len() as u32);
     for partition in partitions {
