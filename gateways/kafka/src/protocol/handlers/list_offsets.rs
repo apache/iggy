@@ -806,6 +806,7 @@ mod tests {
                     high_watermark,
                     average_size: 0,
                     messages_count: high_watermark,
+                    incarnation: 0,
                 };
                 (id, Ok(probe))
             })
@@ -864,6 +865,7 @@ mod tests {
             high_watermark: 42,
             average_size: 0,
             messages_count: 0,
+            incarnation: 0,
         };
         let lookup = TopicLookup::Probed(Ok(vec![(0, Ok(uncounted))]));
         for requested in [1_700_000_000_000, MAX_TIMESTAMP] {
