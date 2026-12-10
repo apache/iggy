@@ -1819,9 +1819,9 @@ fn resident_partial_selection_copies_out_of_a_large_prepare() {
 }
 
 /// The fragments that serve all of `record`, a linked batch, as one batch.
-fn served_linked(record: Vec<u8>) -> Vec<u8> {
+fn served_linked(record: &[u8]) -> Vec<u8> {
     let mut owned = Owned::<4096>::with_capacity(record.len());
-    owned.extend_from_slice(&record);
+    owned.extend_from_slice(record);
     let source = Frozen::from(owned);
     let batch = decode_batch_slice_with(&source, BatchIntegrity::LayoutOnly).unwrap();
     let selection = select_batch_slice(&batch, offset_lookup(0, u32::MAX), 0).unwrap();
@@ -1862,7 +1862,7 @@ fn linked_record() -> Vec<u8> {
 
 #[test]
 fn given_a_whole_linked_batch_when_served_should_send_it_unlinked_and_signed() {
-    let served = served_linked(linked_record());
+    let served = served_linked(&linked_record());
 
     let batch = decode_batch_slice(&served).unwrap();
     assert_eq!(batch.header.linked, None);
@@ -1874,7 +1874,7 @@ fn given_a_whole_linked_batch_with_a_damaged_header_when_served_should_fail_its_
     let mut record = linked_record();
     record[24] ^= 0xff;
 
-    let served = served_linked(record);
+    let served = served_linked(&record);
 
     assert!(!linked::carries_linked_flags(&served));
     assert!(decode_batch_slice(&served).is_err());

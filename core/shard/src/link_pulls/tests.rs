@@ -598,7 +598,7 @@ fn given_a_damaged_first_record_that_claims_a_later_offset_when_read_should_skip
     let step = read(&mut follow, 10, reply(vec![damaged(10, 1, 50)], 60, 51));
 
     assert!(step.handovers.is_empty());
-    assert!(step.skips.is_empty());
+    assert_eq!(step.skips, []);
     assert_eq!(step.starts_at, None);
     assert_eq!(step.next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(10), 10);
@@ -616,7 +616,7 @@ fn given_a_damaged_record_that_claims_an_earlier_offset_after_a_good_one_when_re
     );
 
     assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
-    assert!(step.skips.is_empty());
+    assert_eq!(step.skips, []);
     assert_eq!(step.next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(12), 12);
 }

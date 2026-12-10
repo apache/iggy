@@ -283,7 +283,7 @@ pub async fn list(
             }
             Ok(_) => listing.gone.push(*key),
             Err(LinkError::Permission(_) | LinkError::Rejected(IggyError::ReplyTooLarge)) => {
-                listing.unlisted.push(*key)
+                listing.unlisted.push(*key);
             }
             Err(error) => return Err(error),
         }
