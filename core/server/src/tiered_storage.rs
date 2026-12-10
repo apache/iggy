@@ -38,7 +38,7 @@ use iggy_object_store::gcs::{GcsAuth, GcsConfig, GcsStore};
 use iggy_object_store::s3::{AwsPartition, S3Config, S3Store, SharedCredentials, UrlStyle};
 use iggy_object_store::{
     Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, MockS3Latency, MockS3Store, ObjectStore,
-    ObjectStoreError, StoreIdentity,
+    ObjectStoreError, StoreIdentity, check_conditional_writes,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::IggyMessageBus;
@@ -184,10 +184,9 @@ pub fn preflight_peer_copies(
 /// work. A ranged read gets an error body where a HEAD gets none, so a store
 /// can tell a missing bucket from a missing object.
 ///
-/// When the object is there, the probe also sends conditional puts of the
-/// same bytes, a create and a replace over a wrong etag that the store must
-/// refuse and a replace over the right etag that it must take, see
-/// [`StoreIdentity::check_conditional_writes`]. A store that fails one
+/// When the object is there, the probe also checks that the store decides
+/// conditional puts, under a key of its own and never over the identity
+/// object, see [`check_conditional_writes`]. A store that fails one
 /// ignores a condition that uploads and partition manifests rely on. A root
 /// that no cluster claimed yet gets the same check from the store identity
 /// check, before any upload.
@@ -221,42 +220,37 @@ pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool,
         let read = compio::time::timeout(timeout, StoreIdentity::read(&store, &layout))
             .await
             .ok();
-        let found = match &read {
-            Some(Ok(IdentityRead::Found(identity))) => Some(*identity),
-            _ => None,
-        };
+        let found = matches!(read, Some(Ok(IdentityRead::Found(_))));
         let answered = probe_verdict(layout.identity_key(), read)?;
-        if let Some(identity) = found {
-            probe_conditional_writes(&store, &layout, identity, timeout, config.backend).await?;
+        if found {
+            probe_conditional_writes(&store, &layout, timeout, config.backend).await?;
         }
         Ok(answered)
     })
 }
 
-/// The conditional puts of the boot probe, over the identity object that
-/// the probe found. Only a store that ignored one stops the boot: any other
-/// answer leaves the check to the store identity check.
+/// The conditional puts of the boot probe. Only a store that ignored one
+/// stops the boot: any other answer leaves the check to the store identity
+/// check.
 async fn probe_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
-    identity: StoreIdentity,
     timeout: Duration,
     backend: TieredStorageBackend,
 ) -> Result<(), ServerError> {
-    let check =
-        compio::time::timeout(timeout, identity.check_conditional_writes(store, layout)).await;
+    let check = compio::time::timeout(timeout, check_conditional_writes(store, layout)).await;
     match check {
         Ok(Ok(())) => Ok(()),
         Ok(Err(source @ ObjectStoreError::Unsupported(_))) => {
             Err(ServerError::TieredStorageConditionalWrites {
-                key: layout.identity_key(),
+                key: layout.meta_prefix(),
                 backend,
                 source,
             })
         }
         Ok(Err(error)) => {
             warn!(
-                key = layout.identity_key(),
+                key = layout.meta_prefix(),
                 %error,
                 "the object store failed a conditional put of the boot probe, so the store \
                  identity check sends them again before any upload"
@@ -265,7 +259,7 @@ async fn probe_conditional_writes<S: ObjectStore>(
         }
         Err(_) => {
             warn!(
-                key = layout.identity_key(),
+                key = layout.meta_prefix(),
                 "the object store did not answer the conditional puts of the boot probe in \
                  time, so the store identity check sends them again before any upload"
             );
@@ -931,12 +925,13 @@ mod tests {
     fn given_store_that_ignores_conditional_writes_when_probing_should_refuse_the_boot() {
         async fn probe<S: ObjectStore>(store: &S) -> Result<(), ServerError> {
             let layout = KeyLayout::new("iggy").unwrap();
-            let identity = StoreIdentity { cluster_uid: 7 };
-            identity.claim(store, &layout).await.unwrap();
+            StoreIdentity { cluster_uid: 7 }
+                .claim(store, &layout)
+                .await
+                .unwrap();
             probe_conditional_writes(
                 store,
                 &layout,
-                identity,
                 Duration::from_secs(5),
                 TieredStorageBackend::S3,
             )

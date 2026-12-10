@@ -39,15 +39,14 @@
 //! when replica 0 reaches an empty store and the other nodes reach one that
 //! holds an earlier claim of this cluster.
 //!
-//! The first check of a process that reads back this cluster's id also puts
-//! the same bytes once more as a conditional create, which the store must
-//! refuse, then over an etag the object does not have, which the store must
-//! refuse, and over its own etag, which the store must take. A store that
-//! fails one ignores a condition that writers which can race rely on: every
-//! object two writers can race to create, and the manifest that each primary
-//! of a partition replaces only over the one it read. So the node fails the
-//! check, see [`StoreIdentity::check_conditional_writes`]. The rule is the
-//! same for tiered and geo topics, which publish their manifests alike.
+//! The first check of a process that reads back this cluster's id also
+//! checks that the store decides conditional creates and replaces, under a
+//! key of its own and never over the identity object. A store that fails one
+//! ignores a condition that writers which can race rely on: every object two
+//! writers can race to create, and the manifest that each primary of a
+//! partition replaces only over the one it read. So the node fails the
+//! check, see [`check_conditional_writes`]. The rule is the same for tiered
+//! and geo topics, which publish their manifests alike.
 //!
 //! A store that stops answering after the check passed is an outage, and the
 //! node still passes: uploads retry. `object_store_unreachable` is 1 while
@@ -69,6 +68,7 @@ use futures::future::{Either, select};
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ErrorClass, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError, StoreIdentity,
+    check_conditional_writes,
 };
 use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
@@ -115,10 +115,9 @@ pub struct IdentityChecker<S> {
     last: Option<Verdict>,
     /// The recovery the operator asked for, `None` when it named no cluster.
     recovery: Option<OriginRecovery>,
-    /// Whether a check of this process saw the store decide the conditional
-    /// puts over the identity object, see
-    /// [`StoreIdentity::check_conditional_writes`]. A check sends them until
-    /// it does.
+    /// Whether a check of this process saw the store decide conditional
+    /// puts, see [`check_conditional_writes`]. A check sends them until it
+    /// does.
     conditional_writes_checked: bool,
     /// The cluster the last check found in the store while metadata held no
     /// topic restored from it. See [`Self::wait`].
@@ -522,7 +521,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
 impl IdentityCheck {
     /// Claim the root for `cluster_uid` when `claim` allows it, then read the
     /// identity back. When it names this cluster and `check_writes` asks for
-    /// it, also check that the store decides conditional puts over it.
+    /// it, also check that the store decides conditional puts.
     async fn run<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
@@ -541,7 +540,7 @@ impl IdentityCheck {
         };
         match StoreIdentity::read(store, layout).await {
             Ok(IdentityRead::Found(found)) if found == identity && check_writes => {
-                match identity.check_conditional_writes(store, layout).await {
+                match check_conditional_writes(store, layout).await {
                     Ok(()) => Self::Verified { claimed },
                     Err(error @ ObjectStoreError::Unsupported(_)) => {
                         Self::NoConditionalWrites(error)
@@ -1173,8 +1172,8 @@ mod tests {
         );
         assert_eq!(
             puts(),
-            4,
-            "the claim, the create of the check and its two replaces"
+            5,
+            "the claim, the two creates of the check and its two replaces"
         );
         checker.record(first, OURS, false, &frontier, &metrics);
         let second = checker.check(OURS, false).await;
@@ -1183,7 +1182,7 @@ mod tests {
             matches!(second, IdentityCheck::Verified { claimed: false }),
             "{second:?}"
         );
-        assert_eq!(puts(), 4);
+        assert_eq!(puts(), 5);
     }
 
     /// Two nodes that each keep an `fs` directory at the same path look alike

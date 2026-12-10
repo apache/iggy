@@ -43,6 +43,7 @@
 
 mod backend;
 mod byte_cache;
+mod conditional_writes;
 pub mod contract;
 mod copy;
 pub mod credentials;
@@ -71,6 +72,7 @@ mod topic;
 
 pub use backend::Backend;
 pub use byte_cache::{AHEAD_SHARE, Admission, ByteCache, Lookup, UNHELD_SHARE};
+pub use conditional_writes::check_conditional_writes;
 pub use copy::{CopiedObject, CopySource};
 pub use error::{ErrorClass, ObjectStoreError};
 pub use fresh::{FreshObject, FreshObjectId, is_fresh_object};
