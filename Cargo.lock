@@ -6068,7 +6068,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.5"
+version = "0.12.1-edge.6"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -6236,7 +6236,7 @@ dependencies = [
 
 [[package]]
 name = "iggy-gateway-kafka"
-version = "0.2.1-edge.2"
+version = "0.2.1-edge.3"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -6330,7 +6330,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_binary_protocol"
-version = "0.12.1-edge.5"
+version = "0.12.1-edge.6"
 dependencies = [
  "aligned-vec",
  "bytemuck",
@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_common"
-version = "0.12.1-edge.5"
+version = "0.12.1-edge.6"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -6406,7 +6406,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_ipc"
-version = "0.12.1-edge.3"
+version = "0.12.1-edge.6"
 dependencies = [
  "compio",
  "iceoryx2",
