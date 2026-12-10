@@ -207,8 +207,8 @@ the other datacenters pull its committed messages over a link, see
   GCS. Fresh objects and long-term segments are created only once, and each primary of a
   partition replaces the manifest only over the one it read, so a deposed primary cannot replace
   a newer one. Some S3-compatible stores decide `If-None-Match` and ignore `If-Match`. A node
-  puts its store identity object with each condition before its first upload, and a store that
-  does not decide them stops the boot or runs no uploads, see
+  puts a probe object of its own under `meta/probes/` with each condition before its first
+  upload, and a store that does not decide them stops the boot or runs no uploads, see
   [Tiered storage](../README.md#tiered-storage).
 - **The bucket must not share fate with the cluster that writes to it.** A geo topic is exactly
   as durable as its bucket: the messages are only there, and the replicas hold only where they

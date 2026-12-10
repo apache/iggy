@@ -109,6 +109,9 @@ pub struct IdentityChecker<S> {
     /// One fixed claimer is what tells per-node stores apart: every other
     /// node finds no object in a store of its own.
     claimer: bool,
+    /// This node's replica id, which names the key its checks of
+    /// conditional writes put under.
+    replica_id: u8,
     /// The longest one check waits for the store.
     timeout: Duration,
     /// What the last check found, so that a log line marks each change.
@@ -256,14 +259,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
     pub const fn new(
         store: S,
         layout: KeyLayout,
-        claimer: bool,
+        replica_id: u8,
         timeout: Duration,
         recovery: Option<OriginRecovery>,
     ) -> Self {
         Self {
             store,
             layout,
-            claimer,
+            claimer: replica_id == 0,
+            replica_id,
             timeout,
             last: None,
             recovery,
@@ -395,7 +399,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             &self.layout,
             cluster_uid,
             claim,
-            !self.conditional_writes_checked,
+            (!self.conditional_writes_checked).then_some(self.replica_id),
         );
         compio::time::timeout(self.timeout, run)
             .await
@@ -512,14 +516,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
 
 impl IdentityCheck {
     /// Claim the root for `cluster_uid` when `claim` allows it, then read the
-    /// identity back. When it names this cluster and `check_writes` asks for
-    /// it, also check that the store decides conditional puts.
+    /// identity back. When it names this cluster and `check_writes` names a
+    /// replica, also check that the store decides conditional puts, under
+    /// the probe key of that replica.
     async fn run<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
         cluster_uid: u128,
         claim: bool,
-        check_writes: bool,
+        check_writes: Option<u8>,
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
         let claimed = if claim {
@@ -531,16 +536,17 @@ impl IdentityCheck {
             false
         };
         match StoreIdentity::read(store, layout).await {
-            Ok(IdentityRead::Found(found)) if found == identity && check_writes => {
-                match check_conditional_writes(store, layout).await {
+            Ok(IdentityRead::Found(found)) if found == identity => match check_writes {
+                Some(replica_id) => match check_conditional_writes(store, layout, replica_id).await
+                {
                     Ok(()) => Self::Verified { claimed },
                     Err(error @ ObjectStoreError::Unsupported(_)) => {
                         Self::NoConditionalWrites(error)
                     }
                     Err(error) => Self::failed(error),
-                }
-            }
-            Ok(IdentityRead::Found(found)) if found == identity => Self::Verified { claimed },
+                },
+                None => Self::Verified { claimed },
+            },
             Ok(IdentityRead::Found(found)) => Self::Foreign(Some(found.cluster_uid)),
             Ok(IdentityRead::Invalid) => Self::Foreign(None),
             Ok(IdentityRead::Missing) => Self::Missing,
@@ -727,7 +733,7 @@ mod tests {
             &layout(),
             cluster_uid,
             claim,
-            true,
+            Some(0),
         ))
     }
 
@@ -881,7 +887,7 @@ mod tests {
     #[compio::test]
     async fn given_store_that_never_answers_when_checking_should_give_up_at_the_timeout() {
         let checker =
-            IdentityChecker::new(SilentStore, layout(), true, Duration::from_millis(10), None);
+            IdentityChecker::new(SilentStore, layout(), 0, Duration::from_millis(10), None);
 
         for claim in [false, true] {
             assert!(matches!(
@@ -1098,7 +1104,7 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
             Duration::from_secs(5),
             None,
         );
@@ -1119,7 +1125,7 @@ mod tests {
         let mut fresh = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
             Duration::from_secs(5),
             None,
         );
@@ -1139,7 +1145,7 @@ mod tests {
     async fn given_a_passed_check_when_checking_again_should_send_no_more_conditional_puts() {
         let store = RecordingStore::new(MemoryStore::new());
         let calls = store.calls();
-        let mut checker = IdentityChecker::new(store, layout(), true, Duration::from_secs(5), None);
+        let mut checker = IdentityChecker::new(store, layout(), 0, Duration::from_secs(5), None);
         let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
         let metrics = ShardMetrics::for_shard();
         let puts = || {
@@ -1190,15 +1196,15 @@ mod tests {
         let shared = FsStore::new(first.path());
 
         assert!(matches!(
-            IdentityCheck::run(&replica_0, &layout(), OURS, true, true).await,
+            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0)).await,
             IdentityCheck::Verified { claimed: true }
         ));
         assert!(matches!(
-            IdentityCheck::run(&replica_1, &layout(), OURS, false, true).await,
+            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1)).await,
             IdentityCheck::Missing
         ));
         assert!(matches!(
-            IdentityCheck::run(&shared, &layout(), OURS, false, true).await,
+            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1)).await,
             IdentityCheck::Verified { claimed: false }
         ));
     }
@@ -1243,7 +1249,7 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            false,
+            1,
             Duration::from_secs(5),
             None,
         );
@@ -1285,7 +1291,7 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            false,
+            1,
             Duration::from_secs(5),
             None,
         );
@@ -1314,7 +1320,7 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
             Duration::from_secs(5),
             None,
         );

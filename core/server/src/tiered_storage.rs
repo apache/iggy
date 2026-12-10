@@ -202,7 +202,11 @@ pub fn preflight_peer_copies(
 /// [`ServerError::TieredStorageConditionalWrites`] when the store ignored a
 /// conditional put. [`ServerError::TieredStorageProbeRuntime`] when the
 /// runtime for the read cannot start.
-pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool, ServerError> {
+pub fn probe(
+    config: &TieredStorageConfig,
+    shared: &SharedStore,
+    replica_id: u8,
+) -> Result<bool, ServerError> {
     if config.backend == TieredStorageBackend::None {
         return Ok(true);
     }
@@ -223,7 +227,7 @@ pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool,
         let found = matches!(read, Some(Ok(IdentityRead::Found(_))));
         let answered = probe_verdict(layout.identity_key(), read)?;
         if found {
-            probe_conditional_writes(&store, &layout, timeout, config.backend).await?;
+            probe_conditional_writes(&store, &layout, replica_id, timeout, config.backend).await?;
         }
         Ok(answered)
     })
@@ -235,10 +239,12 @@ pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool,
 async fn probe_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
+    replica_id: u8,
     timeout: Duration,
     backend: TieredStorageBackend,
 ) -> Result<(), ServerError> {
-    let check = compio::time::timeout(timeout, check_conditional_writes(store, layout)).await;
+    let check =
+        compio::time::timeout(timeout, check_conditional_writes(store, layout, replica_id)).await;
     match check {
         Ok(Ok(())) => Ok(()),
         Ok(Err(source @ ObjectStoreError::Unsupported(_))) => {
@@ -306,7 +312,7 @@ pub fn start(
             IdentityChecker::new(
                 store,
                 layout,
-                replica_id == 0,
+                replica_id,
                 identity_timeout(config),
                 recovery,
             )
@@ -871,7 +877,7 @@ mod tests {
         let writer = store(&config, &shared).unwrap().unwrap();
         let reader = store(&config, &shared).unwrap().unwrap();
 
-        assert!(probe(&config, &shared).unwrap());
+        assert!(probe(&config, &shared, 0).unwrap());
         let read = server_common::create_shard_executor()
             .unwrap()
             .block_on(async {
@@ -891,14 +897,14 @@ mod tests {
 
     #[test]
     fn given_no_backend_when_probing_should_accept() {
-        assert!(probe(&TieredStorageConfig::default(), &SharedStore::default()).unwrap());
+        assert!(probe(&TieredStorageConfig::default(), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
     fn given_fs_backend_with_a_directory_when_probing_should_accept() {
         let directory = tempfile::tempdir().unwrap();
 
-        assert!(probe(&fs_config(directory.path()), &SharedStore::default()).unwrap());
+        assert!(probe(&fs_config(directory.path()), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
@@ -918,7 +924,7 @@ mod tests {
                 );
             });
 
-        assert!(probe(&config, &SharedStore::default()).unwrap());
+        assert!(probe(&config, &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
@@ -932,6 +938,7 @@ mod tests {
             probe_conditional_writes(
                 store,
                 &layout,
+                0,
                 Duration::from_secs(5),
                 TieredStorageBackend::S3,
             )
@@ -988,7 +995,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(probe(&fs_config(directory.path()), &SharedStore::default()).unwrap());
+        assert!(probe(&fs_config(directory.path()), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
@@ -998,6 +1005,7 @@ mod tests {
         let error = probe(
             &fs_config(&directory.path().join("missing")),
             &SharedStore::default(),
+            0,
         )
         .unwrap_err();
 
@@ -1058,6 +1066,7 @@ mod tests {
         let error = probe(
             &s3_section("http://localhost:4566"),
             &SharedStore::default(),
+            0,
         )
         .unwrap_err();
 
@@ -1094,7 +1103,7 @@ mod tests {
 
     #[test]
     fn given_s3_endpoint_that_cannot_address_a_bucket_when_probing_should_refuse_the_boot() {
-        let error = probe(&s3_section("http://store/with-a-path"), &keys().into()).unwrap_err();
+        let error = probe(&s3_section("http://store/with-a-path"), &keys().into(), 0).unwrap_err();
 
         assert!(
             matches!(error, ServerError::TieredStorage { .. }),
@@ -1111,7 +1120,7 @@ mod tests {
         drop(listener);
 
         assert!(
-            !probe(&s3_section(&endpoint), &keys().into()).unwrap(),
+            !probe(&s3_section(&endpoint), &keys().into(), 0).unwrap(),
             "the store did not answer"
         );
     }
@@ -1166,6 +1175,7 @@ mod tests {
         let error = probe(
             &gcs_section("http://store/with-a-path"),
             &GcsAuth::Anonymous.into(),
+            0,
         )
         .unwrap_err();
 
@@ -1184,7 +1194,7 @@ mod tests {
         drop(listener);
 
         assert!(
-            !probe(&gcs_section(&endpoint), &GcsAuth::Anonymous.into()).unwrap(),
+            !probe(&gcs_section(&endpoint), &GcsAuth::Anonymous.into(), 0).unwrap(),
             "the store did not answer"
         );
     }

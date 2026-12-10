@@ -388,8 +388,13 @@ pub fn bootstrap(
     // The node's stores that take the same role share one refresher.
     let mut s3_roles = RoleCredentials::default();
     let tiered_store = SharedStore::new(&config.tiered_storage, &mut s3_roles)?;
-    let object_store_answered =
-        crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
+    // A clustered node without a replica id fails its topology later. Its
+    // probe shares replica 0's key until then, which the check tolerates.
+    let object_store_answered = crate::tiered_storage::probe(
+        &config.tiered_storage,
+        &tiered_store,
+        current_replica_id.unwrap_or(crate::cluster_meta::SINGLE_NODE_REPLICA_ID),
+    )?;
     crate::geo_peers::preflight(&config.geo)?;
     crate::geo_links::preflight(&config.geo)?;
     crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;

@@ -31,42 +31,56 @@ use crate::store::{ObjectStore, PutBody, PutMode, PutOptions, UserMetadata};
 const PROBE_BODY: &[u8] = b"iggy conditional write probe\n";
 
 /// Check that `store` decides conditional creates and replaces, with puts
-/// under a probe key of `layout` that only this call writes, which it then
-/// deletes.
+/// under the probe key of `replica` in `layout`, which it then deletes.
 ///
 /// The store must take a create of the free key, refuse a second create,
 /// refuse a replace over an etag the object does not have and take one over
-/// the etag it has. The key is new on every call, so checks that run at once
-/// never meet, and no other object of the root is written.
+/// the etag it has. Each node checks under a key of its own, so the checks
+/// of a cluster never meet, a node leaves one key behind at most, and no
+/// other object of the root is written. The check first deletes what a
+/// check that crashed or timed out left under the key.
 ///
 /// # Errors
 /// [`ObjectStoreError::Unsupported`] when the store took or refused a put
-/// against its condition, and any other error of a put, a head or the
-/// delete.
+/// against its condition. [`ObjectStoreError::Contended`] when a refused put
+/// met an object that another write left under the key, such as a put of
+/// an earlier check that timed out and landed late. Any other error of a
+/// put, a head or a delete.
 pub async fn check_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
+    replica: u8,
 ) -> Result<(), ObjectStoreError> {
-    let key = layout.probe_key(rand::random());
+    let key = layout.probe_key(replica);
+    delete_probe(store, &key).await?;
     let checked = check_probe_key(store, &key).await;
-    let deleted = match store.delete(std::slice::from_ref(&key)).await {
-        Ok(outcome) => outcome
-            .failed
-            .into_iter()
-            .next()
-            .map_or(Ok(()), |failure| Err(failure.error)),
-        Err(error) => Err(error),
-    };
+    let deleted = delete_probe(store, &key).await;
     checked.and(deleted)
+}
+
+async fn delete_probe<S: ObjectStore>(store: &S, key: &str) -> Result<(), ObjectStoreError> {
+    let outcome = store.delete(&[key.to_owned()]).await?;
+    outcome
+        .failed
+        .into_iter()
+        .next()
+        .map_or(Ok(()), |failure| Err(failure.error))
 }
 
 async fn check_probe_key<S: ObjectStore>(store: &S, key: &str) -> Result<(), ObjectStoreError> {
     let created = match put(store, key, PutMode::IfAbsent).await {
         Ok(created) => created,
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            return Err(ObjectStoreError::Unsupported(format!(
-                "conditional creates: a create-only put of the free key {key:?} was refused"
-            )));
+            return match store.head(key).await {
+                Ok(_) => Err(contended(key)),
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    Err(ObjectStoreError::Unsupported(format!(
+                        "conditional creates: a create-only put of the free key {key:?} was \
+                         refused"
+                    )))
+                }
+                Err(error) => Err(error),
+            };
         }
         Err(error) => return Err(error),
     };
@@ -80,7 +94,6 @@ async fn check_probe_key<S: ObjectStore>(store: &S, key: &str) -> Result<(), Obj
         Err(ObjectStoreError::PreconditionFailed { .. }) => {}
         Err(error) => return Err(error),
     }
-    // No other writer uses the key, so a head after the put reads this put.
     let etag = match created {
         Some(etag) => etag,
         None => store.head(key).await?.etag,
@@ -97,13 +110,23 @@ async fn check_probe_key<S: ObjectStore>(store: &S, key: &str) -> Result<(), Obj
     }
     match put(store, key, PutMode::IfMatch(etag.clone())).await {
         Ok(_) => Ok(()),
-        Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            Err(ObjectStoreError::Unsupported(format!(
-                "conditional replaces: a put over {key:?} with the etag {etag:?} that the object \
-                 has was refused, so the store does not take its own etags"
-            )))
-        }
+        // Only a refusal over the etag that the object still has shows
+        // that the store does not take its own etags.
+        Err(ObjectStoreError::PreconditionFailed { .. }) => match store.head(key).await {
+            Ok(head) if head.etag == etag => Err(ObjectStoreError::Unsupported(format!(
+                "conditional replaces: a put over {key:?} with the etag {etag:?} that the \
+                 object has was refused, so the store does not take its own etags"
+            ))),
+            Ok(_) | Err(ObjectStoreError::NotFound { .. }) => Err(contended(key)),
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
+    }
+}
+
+fn contended(key: &str) -> ObjectStoreError {
+    ObjectStoreError::Contended {
+        key: key.to_owned(),
     }
 }
 
@@ -274,7 +297,7 @@ mod tests {
     async fn check_passes<S: ObjectStore>(store: &S) {
         THEIRS.claim(store, &layout()).await.unwrap();
 
-        check_conditional_writes(store, &layout()).await.unwrap();
+        check_conditional_writes(store, &layout(), 0).await.unwrap();
 
         assert_only_identity_of_theirs(store).await;
     }
@@ -287,7 +310,7 @@ mod tests {
         };
         block_on(THEIRS.claim(&store, &layout())).unwrap();
 
-        let result = block_on(check_conditional_writes(&store, &layout()));
+        let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("ignores the condition")),
@@ -304,7 +327,7 @@ mod tests {
         };
         block_on(THEIRS.claim(&store, &layout())).unwrap();
 
-        let result = block_on(check_conditional_writes(&store, &layout()));
+        let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("ignores If-Match")),
@@ -318,7 +341,7 @@ mod tests {
         let store = RefusesIfMatch(MemoryStore::new());
         block_on(THEIRS.claim(&store, &layout())).unwrap();
 
-        let result = block_on(check_conditional_writes(&store, &layout()));
+        let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("does not take its own etags")),
@@ -335,7 +358,7 @@ mod tests {
         block_on(THEIRS.claim(&store, &layout())).unwrap();
         let claimed = store.calls().mutations().len();
 
-        block_on(check_conditional_writes(&store, &layout())).unwrap();
+        block_on(check_conditional_writes(&store, &layout(), 0)).unwrap();
 
         let identity_key = layout().identity_key();
         let mutations = store.calls().mutations();
@@ -365,7 +388,7 @@ mod tests {
             THEIRS.claim(&store, &layout).await.unwrap();
 
             let results = futures::future::join_all(
-                (0..3).map(|_| check_conditional_writes(&store, &layout)),
+                (0..3).map(|replica| check_conditional_writes(&store, &layout, replica)),
             )
             .await;
 
@@ -374,6 +397,120 @@ mod tests {
             }
             assert_only_identity_of_theirs(&store).await;
         });
+    }
+
+    /// A check that crashed or timed out leaves its probe object behind.
+    #[test]
+    fn given_a_probe_left_by_an_earlier_check_when_checking_should_pass_and_leave_no_probe() {
+        let store = MemoryStore::new();
+        block_on(THEIRS.claim(&store, &layout())).unwrap();
+        block_on(put(&store, &layout().probe_key(0), PutMode::Overwrite)).unwrap();
+
+        block_on(check_conditional_writes(&store, &layout(), 0)).unwrap();
+
+        block_on(assert_only_identity_of_theirs(&store));
+    }
+
+    /// A conditional put on a filesystem leaves a lock file next to its key,
+    /// so checks of a node must not pick new keys.
+    #[test]
+    fn given_repeated_checks_on_a_filesystem_when_checking_should_leave_one_lock_file_per_node() {
+        let directory = tempfile::tempdir().unwrap();
+        let fs = FsStore::new(directory.path());
+
+        crate::contract::shard_runtime().block_on(async {
+            THEIRS.claim(&fs, &layout()).await.unwrap();
+            for _ in 0..3 {
+                for replica in 0..2 {
+                    check_conditional_writes(&fs, &layout(), replica)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let probes = directory.path().join(layout().probe_key(0));
+        let entries = std::fs::read_dir(probes.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            entries,
+            [".00.lock".to_owned(), ".01.lock".to_owned()].into(),
+        );
+    }
+
+    /// A store that decides every condition, where another write of the
+    /// probe key lands right before the put of the check that `lands_before`
+    /// names: the first create, or the replace over the right etag.
+    struct LateWrite {
+        store: MemoryStore,
+        lands_before: PutMode,
+    }
+
+    impl ObjectStore for LateWrite {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            let lands = match (&self.lands_before, &options.mode) {
+                (PutMode::IfAbsent, PutMode::IfAbsent) => self.store.head(key).await.is_err(),
+                (PutMode::IfMatch(_), PutMode::IfMatch(etag)) => self
+                    .store
+                    .head(key)
+                    .await
+                    .is_ok_and(|head| &head.etag == etag),
+                _ => false,
+            };
+            if lands {
+                put(&self.store, key, PutMode::Overwrite).await?;
+            }
+            self.store.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.store.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.store.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.store.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.store.list(request).await
+        }
+    }
+
+    /// A put of a check that timed out can land late under the same key.
+    /// The refusal it causes says nothing about the store.
+    #[test]
+    fn given_another_write_of_the_probe_key_during_the_check_when_checking_should_report_contention()
+     {
+        for lands_before in [PutMode::IfAbsent, PutMode::IfMatch(String::new())] {
+            let store = LateWrite {
+                store: MemoryStore::new(),
+                lands_before: lands_before.clone(),
+            };
+            block_on(THEIRS.claim(&store.store, &layout())).unwrap();
+
+            let result = block_on(check_conditional_writes(&store, &layout(), 0));
+
+            assert!(
+                matches!(&result, Err(ObjectStoreError::Contended { .. })),
+                "{lands_before:?}: {result:?}"
+            );
+            block_on(assert_only_identity_of_theirs(&store));
+        }
     }
 
     /// The wrong etag of the check has the form of the right one, so a

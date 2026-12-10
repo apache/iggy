@@ -155,7 +155,7 @@ pub struct LongTermKey {
 /// {root}/{stream_id}/{topic_id}/{partition_id}/{created_revision}/{start_offset:020}-{end_offset:020}.index
 /// {root}/meta/{stream_id}/{topic_id}/{partition_id}/{created_revision}/manifest.bin
 /// {root}/meta/identity
-/// {root}/meta/probes/{probe_id:032x}
+/// {root}/meta/probes/{replica:02x}
 /// {root}/meta/fresh/{replica:02x}/{object_id:032x}
 /// {root}/meta/topics/{stream_id}/{topic_id}/{created_revision}
 /// ```
@@ -393,16 +393,12 @@ impl KeyLayout {
         format!("{}/{META}/{IDENTITY}", self.root)
     }
 
-    /// The key of the object that one check of conditional writes puts and
-    /// deletes, see [`crate::check_conditional_writes`]. No id of a stream
-    /// is `probes`, so no manifest key is under it.
+    /// The key of the object that the checks of conditional writes of
+    /// `replica` put and delete, see [`crate::check_conditional_writes`]. No
+    /// id of a stream is `probes`, so no manifest key is under it.
     #[must_use]
-    pub fn probe_key(&self, probe_id: u128) -> String {
-        format!(
-            "{}/{META}/{PROBES}/{probe_id:0width$x}",
-            self.root,
-            width = FRESH_ID_DIGITS
-        )
+    pub fn probe_key(&self, replica: u8) -> String {
+        format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
     /// The key of the fresh object `object_id`: an object that holds the
@@ -1226,7 +1222,7 @@ mod tests {
     #[test]
     fn given_probe_key_when_parsing_should_be_a_meta_key_of_no_other_kind() {
         let layout = layout();
-        let key = layout.probe_key(u128::MAX);
+        let key = layout.probe_key(u8::MAX);
 
         assert!(validate_key(&key).is_ok(), "{key}");
         assert!(layout.is_meta_key(&key));

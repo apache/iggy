@@ -996,17 +996,22 @@ refuse a put with `If-Match` on an etag that the object does not have, and take
 one on the etag that it has. On S3 that is `If-None-Match: *` and `If-Match`,
 on GCS `ifGenerationMatch`, and the `fs` backend decides both itself.
 
-Once the identity object holds this cluster's id, each node puts the same
-bytes once more before its first upload: create-only, which the store must
-refuse, then with `If-Match` on an etag that differs from the object's in its
-last character, which the store must refuse, and with `If-Match` on the
-object's own etag, which the store must take. A store that does otherwise
-fails the check: the node runs no uploads or object deletes, and logs the
-settings to fix. The rule is the same for tiered and geo topics, because both
-publish their manifests the same way. At boot the probe sends the same puts
-when the object is already there, and a store that does otherwise stops the
-boot. Every one of these puts writes the bytes that the object already
-holds.
+Once the identity object holds this cluster's id, each node checks the store
+before its first upload, under a probe key of its own,
+`<prefix>/meta/probes/<replica_id as two hex digits>`, and never over the
+identity object. It deletes what an earlier check left there, creates the
+object create-only, which the store must take, creates it again, which the
+store must refuse, puts with `If-Match` on an etag that differs from the
+object's in its last character, which the store must refuse, and with
+`If-Match` on the object's own etag, which the store must take. Then it
+deletes the object. A store that does otherwise fails the check: the node runs
+no uploads or object deletes, and logs the settings to fix. A refusal that
+meets another write of the probe key, such as a late put of a check that timed
+out, does not fail it, and the check runs again. The rule is the same for
+tiered and geo topics, because both publish their manifests the same way. At
+boot the probe sends the same puts when the identity object is already there,
+and a store that does otherwise stops the boot. The `fs` backend keeps one
+lock file next to each probe key, so a root holds at most one per node.
 
 The store identity object claims the prefix for one cluster. While replica 0 is
 the caught-up metadata primary and no topic keeps data in the store, it writes
