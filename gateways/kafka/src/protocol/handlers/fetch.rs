@@ -17,7 +17,7 @@
 
 //! Fetch (API key 1).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -33,12 +33,12 @@ use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, Partition
 use kafka_protocol::messages::{FetchRequest, FetchResponse};
 use kafka_protocol::protocol::Encodable;
 use kafka_protocol::records::Record;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::bridge::iggy_bridge::{
-    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, TopicProbe,
+    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, SeenEnd, TopicProbe,
 };
 use crate::bridge::topic_map::validate_kafka_topic_name;
 use crate::bridge::{BridgeError, IggyBridge};
@@ -55,7 +55,7 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, COPY_OFF_WORKER_BYTES, decode_guarded, decode_request, encode_message,
     off_worker, respond_or_close,
 };
-use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, TopicProbed, WaitGuard};
+use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, WaitGuard};
 use crate::protocol::record_watch;
 use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
@@ -314,31 +314,15 @@ fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
     (start..start + MAX_ROUND_TOPICS.min(count)).map(move |topic| topic % count)
 }
 
-/// Raises `in_hand` to the ends of partitions that a record wait saw past it. In a cluster, the
-/// probe can read a node that lags, and the read then gets the records from the primary.
-fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[(u32, u64, Instant)]) {
+/// Raises `in_hand` to the ends of partitions that a record wait saw past it, in the same
+/// partition history. In a cluster, the probe can read a node that lags, and the read then gets
+/// the records from the primary.
+fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[SeenEnd]) {
     let Ok(in_hand) = in_hand else {
         return;
     };
-    let ends: Vec<(u32, u64)> = seen
-        .iter()
-        .map(|&(partition, end, _)| (partition, end))
-        .collect();
-    if let Some(raised) = in_hand.probe.with_ends(&ends) {
+    if let Some(raised) = in_hand.probe.with_ends(seen) {
         in_hand.probe = Arc::new(raised);
-    }
-}
-
-/// A load of a probe of `topic`, for [`ProbeBoard::probe`](crate::protocol::probe_board::ProbeBoard::probe).
-/// A failed probe is the Kafka code that Fetch answers for it.
-pub(crate) fn probe_load(
-    bridge: &Arc<IggyBridge>,
-    topic: &str,
-) -> impl Future<Output = TopicProbed> + Send + 'static {
-    let (bridge, name) = (Arc::clone(bridge), topic.to_owned());
-    async move {
-        let probe = bridge.probe(&name).await;
-        probe.map(Arc::new).map_err(|error| refusal(&name, &error))
     }
 }
 
@@ -469,23 +453,49 @@ impl<'a> Fetch<'a> {
             .collect()
     }
 
-    /// Registers each partition that waits, with its fetch offset, so that the record watch of
-    /// its topic waits in Iggy from there. One guard per topic that has such a partition, in
-    /// topic order. `held` marks the partitions that do not wait.
-    fn wait_on(&self, held: &[bool]) -> Vec<(&'a str, WaitGuard)> {
+    /// The offset that each partition that waits waits from, by topic: its fetch offset, or the
+    /// end of its probe past it, since a Fetch that still waits there wants more records. `held`
+    /// marks the partitions that do not wait.
+    fn wait_offsets(&self, held: &[bool], probes: &Probes) -> Vec<Vec<(u32, u64)>> {
         let mut waits: Vec<Vec<(u32, u64)>> = vec![Vec::new(); self.topics.len()];
         for (want, _) in self.wanted.iter().zip(held).filter(|&(_, &held)| !held) {
             if let (Ok(at), Ok(offset)) = (&want.probe_at, u64::try_from(want.fetch_offset)) {
-                waits[at.topic].push((at.index, offset));
+                let end = probes[at.topic]
+                    .as_ref()
+                    .ok()
+                    .and_then(|in_hand| in_hand.probe.get(at.index))
+                    .map_or(0, |probe| probe.high_watermark);
+                waits[at.topic].push((at.index, offset.max(end)));
             }
         }
+        waits
+    }
+
+    /// Registers each partition that waits on the probe board, so that the record watch of its
+    /// topic waits in Iggy from there and notifies `wake`. Keeps each guard of `waits`, by topic
+    /// index, whose offsets have not changed. See [`Self::wait_offsets`].
+    fn wait_on(
+        &self,
+        waits: &mut BTreeMap<usize, WaitGuard>,
+        held: &[bool],
+        probes: &Probes,
+        wake: &Arc<Notify>,
+    ) {
         let board = &self.state.probe_board;
-        self.topics
-            .iter()
-            .zip(waits)
-            .filter(|(_, partitions)| !partitions.is_empty())
-            .map(|(&topic, partitions)| (topic, board.wait_on(topic, &partitions)))
-            .collect()
+        for (topic, partitions) in self.wait_offsets(held, probes).into_iter().enumerate() {
+            if partitions.is_empty() {
+                continue;
+            }
+            if waits
+                .get(&topic)
+                .is_some_and(|waiting| waiting.partitions() == partitions)
+            {
+                continue;
+            }
+            // The new guard first, so the topic never looks free of waits in between.
+            let guard = board.wait_on(self.topics[topic], partitions, wake);
+            drop(waits.insert(topic, guard));
+        }
     }
 
     /// `topic`'s probe from the board, started at `since` or later. `None` if none comes by
@@ -496,7 +506,13 @@ impl<'a> Fetch<'a> {
         since: Instant,
         deadline: Instant,
     ) -> Option<Arc<Snapshot>> {
-        let load = || probe_load(self.bridge, topic);
+        let load = || {
+            let (bridge, name) = (Arc::clone(self.bridge), topic.to_owned());
+            async move {
+                let probe = bridge.probe(&name).await;
+                probe.map(Arc::new).map_err(|error| refusal(&name, &error))
+            }
+        };
         self.state
             .probe_board
             .probe(topic, since, deadline, load)
@@ -530,8 +546,8 @@ impl<'a> Fetch<'a> {
     ///
     /// Each probe interval of the board, [`PROBE_INTERVAL`] by default, a round probes the next
     /// [`MAX_ROUND_TOPICS`] topics. A gateway write to a topic probes it at once. A record that the
-    /// record watch of a topic sees ends the wait with no probe. A topic not probed keeps its last
-    /// probe.
+    /// record watch of a topic sees past a partition that waits wakes it with no probe, and a
+    /// write to another partition wakes nothing. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -557,11 +573,16 @@ impl<'a> Fetch<'a> {
             .iter()
             .map(|&topic| board.writes(topic))
             .collect();
-        let waits = self.wait_on(held);
+        let wake = Arc::new(Notify::new());
+        let mut waits = BTreeMap::new();
+        self.wait_on(&mut waits, held, &probes, &wake);
         // After the waits, so a watch that ends meanwhile sees them. While no place is free, the
         // other topics keep to the probe rounds. See `record_watch`.
-        for &(topic, _) in &waits {
-            if !record_watch::start(self.bridge, board, topic) {
+        let shares = self
+            .connection
+            .record_watch_shares(self.bridge.record_watches_per_connection());
+        for &topic in waits.keys() {
+            if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
                 break;
             }
         }
@@ -569,44 +590,52 @@ impl<'a> Fetch<'a> {
         let mut turn = 0;
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
         let mut round_at = (Instant::now() + board.interval()).min(wait_until);
+        // A record that a watch saw before the waits were on the board marked its end there.
+        let mut seen_first = true;
         while Instant::now() < wait_until {
-            let written = if missed.is_empty() {
+            let cause = if seen_first {
+                seen_first = false;
+                Woke::Seen
+            } else if missed.is_empty() {
                 tokio::select! {
-                    () = sleep_until(round_at) => None,
-                    written = next_writes(&mut writes) => Some(written),
+                    () = sleep_until(round_at) => Woke::Round,
+                    written = next_writes(&mut writes) => Woke::Written(written),
+                    () = wake.notified() => Woke::Seen,
                 }
             } else {
-                Some(std::mem::take(&mut missed))
+                Woke::Written(std::mem::take(&mut missed))
             };
-            let timed = written.is_none();
+            let timed = matches!(cause, Woke::Round);
             // A write needs a probe that started after it. A round needs one newer than the last.
-            let due = written.unwrap_or_else(|| {
-                turn += 1;
-                let since = board.recent(Instant::now());
-                round(turn - 1, self.topics.len())
-                    .map(|topic| (topic, since))
-                    .collect()
-            });
-            for (topic, since) in due {
-                let name = self.topics[topic];
-                let seen = board.seen(name, Instant::now());
-                // A record wait marks the end that it saw. That is the news, so no probe is needed.
-                let observed = !timed && seen.iter().any(|&(_, _, at)| at == since);
-                if !observed {
-                    // A probe late for the round still lands on the board for the next Fetch.
-                    let probe = self.probe_topic(name, since, wait_until);
-                    if let Some(snapshot) = probe.await {
-                        probes[topic] = readable(&snapshot, Instant::now());
-                    }
+            let due = match cause {
+                Woke::Seen => Vec::new(),
+                Woke::Written(written) => written,
+                Woke::Round => {
+                    turn += 1;
+                    let since = board.recent(Instant::now());
+                    round(turn - 1, self.topics.len())
+                        .map(|topic| (topic, since))
+                        .collect()
                 }
-                raise_to_seen(&mut probes[topic], &seen);
+            };
+            for (topic, since) in due {
+                // A probe late for the round still lands on the board for the next Fetch.
+                let probe = self.probe_topic(self.topics[topic], since, wait_until);
+                if let Some(snapshot) = probe.await {
+                    probes[topic] = readable(&snapshot, Instant::now());
+                }
             }
             if timed {
                 round_at = (Instant::now() + board.interval()).min(wait_until);
             }
+            let now = Instant::now();
+            for &topic in waits.keys() {
+                raise_to_seen(&mut probes[topic], &board.seen(self.topics[topic], now));
+            }
             if ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
                 break;
             }
+            self.wait_on(&mut waits, held, &probes, &wake);
         }
         drop(waits);
         probes
@@ -616,6 +645,16 @@ impl<'a> Fetch<'a> {
     async fn read(&self, probes: &Probes) -> (Vec<PartitionData>, Option<FetchSlot>) {
         Reader::new(self).read_all(probes).await
     }
+}
+
+/// What woke a waiting Fetch.
+enum Woke {
+    /// A record watch saw a record past a partition that the Fetch waits on.
+    Seen,
+    /// Gateway writes to these topics, each with the time that it ended.
+    Written(Vec<(usize, Instant)>),
+    /// The probe round.
+    Round,
 }
 
 /// One requested partition.

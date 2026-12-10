@@ -41,6 +41,7 @@ const fn probe(high_watermark: u64, average_size: u64) -> PartitionProbe {
         high_watermark,
         average_size,
         messages_count: if average_size == 0 { 0 } else { high_watermark },
+        incarnation: 0,
     }
 }
 
@@ -534,6 +535,7 @@ fn given_a_partition_mid_reload_when_placed_should_read_as_loading() {
         high_watermark: 1,
         average_size: 10,
         messages_count: 50,
+        incarnation: 0,
     };
     let probes = probes(&[(0, reloading)]);
     for offset in [0, 1, 500] {
@@ -607,6 +609,7 @@ fn given_an_empty_first_poll_when_decided_should_report_only_what_the_later_prob
         high_watermark: 1,
         average_size: 10,
         messages_count: 50,
+        incarnation: 0,
     };
     assert_eq!(empty_poll(10, before, Some(loading)), EmptyPoll::Loading);
     assert_eq!(

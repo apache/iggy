@@ -23,8 +23,13 @@
 //! Iggy for the partitions that Fetches wait on, from the lowest offset that one reads each from:
 //! one wait for each group of those partitions with the same Iggy primary. When Iggy commits a
 //! record there, it ends the wait. The watch then marks the end of the partition on the probe
-//! board and wakes the waiting Fetches, which read it with no probe. The probe rounds stay, so a
+//! board and wakes the Fetches below it, which read it with no probe. The probe rounds stay, so a
 //! topic without a watch, or a wait that fails, waits as before.
+//!
+//! One task runs the watch of a topic. It starts, re-arms and cancels the waits of its groups as
+//! Fetches come and go, and looks groups up beside the waits. A wait reads the record that ends
+//! it, so the watch waits only on the partitions where a Fetch waits for a record, not on the ones
+//! where the Fetches have records to read.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -32,38 +37,38 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::future::{AbortHandle, Abortable};
 use futures::stream::FuturesUnordered;
-use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::{Instant, sleep};
+use futures::{FutureExt, StreamExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep_until};
 
 use crate::bridge::iggy_bridge::Arrivals;
 use crate::bridge::{BridgeError, IggyBridge};
-use crate::protocol::probe_board::{ProbeBoard, SEEN_TTL, TopicWatch};
+use crate::protocol::probe_board::{ProbeBoard, TopicWatch};
 
 /// The longest one wait in Iggy lasts. Iggy shortens a longer one to its own maximum, 30 s by
-/// default. A wait whose Fetches all left ends at most this long and [`IDLE_END`] later.
+/// default.
 pub const RECORD_WAIT: Duration = Duration::from_secs(5);
-/// How long a wait stays after the last Fetch of its partitions stopped waiting. A consumer sends
-/// its next Fetch at once, so the wait outlives the gap between two of them.
+/// How long a group stays after the last Fetch of its partitions stopped waiting. A consumer sends
+/// its next Fetch at once, so the group outlives the gap between two of them.
 const IDLE_END: Duration = Duration::from_secs(2);
-/// How long a wait pauses after a failure, a refusal or an early end with nothing, at first.
-/// Each one in a row doubles it, up to [`MAX_RETRY_PAUSE`].
+/// How long a group pauses after a failure, a refusal or an early end with nothing, at first.
+/// Each one in a row doubles it, up to [`MAX_RETRY_PAUSE`]. A failed look-up pauses the same way.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(30);
-/// How long a wait that has no place waits before it asks again.
+/// How long a group without a place waits before it asks again.
 const NO_PLACE_PAUSE: Duration = Duration::from_secs(1);
 /// A wait that ends sooner with nothing ends early, as when Iggy holds waits for less time or
 /// refuses one on a shard. Without a pause, the watch would send the same wait again and again.
 const EARLY_END: Duration = Duration::from_millis(100);
+/// Most partitions in one group. Iggy takes no more in one wait (`MAX_PARTITIONS_PER_REQUEST`).
+const MAX_GROUP: usize = 1000;
 
 /// What a record watch needs of Iggy: the bridge, or a fake in the tests.
 pub trait RecordSource: Send + Sync + 'static {
-    /// A place of the waits that the gateway holds in Iggy at once.
-    type Place: Send;
-
-    /// A free place, if any.
-    fn place(&self) -> Option<Self::Place>;
+    /// A free place of the waits that the gateway holds in Iggy at once, if any.
+    fn place(&self) -> Option<OwnedSemaphorePermit>;
 
     /// The partitions of `topic` in the groups that one wait can name.
     fn groups(
@@ -85,9 +90,7 @@ pub trait RecordSource: Send + Sync + 'static {
 }
 
 impl RecordSource for Arc<IggyBridge> {
-    type Place = OwnedSemaphorePermit;
-
-    fn place(&self) -> Option<Self::Place> {
+    fn place(&self) -> Option<OwnedSemaphorePermit> {
         self.record_wait_place()
     }
 
@@ -110,78 +113,60 @@ impl RecordSource for Arc<IggyBridge> {
 }
 
 /// Starts the record watch of `topic` on `board`, unless one runs. Whether a watch runs then:
-/// `false` while every place is taken, and the topic keeps to the probe rounds. Call it once a
-/// Fetch registered its wait (see [`ProbeBoard::wait_on`]).
-pub fn start<S: RecordSource + Clone>(source: &S, board: &ProbeBoard, topic: &str) -> bool {
-    // The place comes first, so a topic without one costs Iggy no call. Only a new watch clones.
+/// `false` while every place is taken, or every share of `connection`, and the topic keeps to the
+/// probe rounds. Call it once a Fetch registered its wait (see [`ProbeBoard::wait_on`]).
+pub fn start<S: RecordSource + Clone>(
+    source: &S,
+    board: &ProbeBoard,
+    topic: &str,
+    connection: &Arc<Semaphore>,
+) -> bool {
+    // The places come first, so a topic without them costs Iggy no call. Only a new watch clones.
     board.watch(topic, |watch| {
+        let share = Arc::clone(connection).try_acquire_owned().ok()?;
         let place = source.place()?;
-        Some(run(source.clone(), watch, topic.to_owned(), place))
+        Some(run(source.clone(), watch, topic.to_owned(), place, share))
     })
 }
 
-/// How one task of a watch ended.
-enum Event<P> {
-    /// No Fetch waited on these partitions for [`IDLE_END`].
-    Idle(Vec<u32>),
-    /// Iggy moved `moved` to another primary. `kept` keep the group, and its place.
-    Moved {
-        kept: Vec<u32>,
-        moved: Vec<u32>,
-        place: P,
+/// How a task of a watch ended.
+enum Event {
+    /// Wait `wait` of group `group`, sent at `asked`, answered.
+    Waited {
+        group: u64,
+        wait: u64,
+        asked: Instant,
+        answer: Result<Arrivals, BridgeError>,
     },
-    /// A pause ended, so the partitions without a group can get one.
-    Retry,
+    /// The look-up of the groups of `asked` answered.
+    Grouped {
+        asked: Vec<u32>,
+        answer: Result<Vec<Vec<u32>>, BridgeError>,
+    },
+    /// A wait stopped, because its group re-armed or ended.
+    Cancelled,
 }
 
-type Task<'a, P> = Pin<Box<dyn Future<Output = Event<P>> + Send + 'a>>;
+type Task<'a> = Pin<Box<dyn Future<Output = Event> + Send + 'a>>;
 
-/// The watch of `topic` until no Fetch waits on it for [`IDLE_END`], or the source closes. Each
-/// group waits on its own, so a group that fails or moves leaves the others waiting.
-async fn run<S: RecordSource>(source: S, watch: TopicWatch, topic: String, place: S::Place) {
-    let mut place = Some(place);
-    let mut grouped: HashSet<u32> = HashSet::new();
-    let mut tasks: FuturesUnordered<Task<'_, S::Place>> = FuturesUnordered::new();
-    let mut look_up = true;
-    let mut lookup_pause = RETRY_PAUSE;
+/// The watch of `topic` until no Fetch waits on it for [`IDLE_END`], or the source closes.
+/// `share` is the part of the places of the connection that started it.
+async fn run<S: RecordSource>(
+    source: S,
+    watch: TopicWatch,
+    topic: String,
+    place: OwnedSemaphorePermit,
+    _share: OwnedSemaphorePermit,
+) {
+    let mut watcher = Watcher::new(place);
+    let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
     loop {
-        // Before the waits are read, so a wait that starts meanwhile ends the select below.
+        // Before the waits are read, so a Fetch that starts to wait meanwhile ends the select.
         let mut new_waits = pin!(watch.new_waits());
         new_waits.as_mut().enable();
-        let waits = watch.waits();
-        let ungrouped: Vec<u32> = waits
-            .iter()
-            .map(|&(partition, _)| partition)
-            .filter(|partition| !grouped.contains(partition))
-            .collect();
-        if look_up && !ungrouped.is_empty() {
-            match source.groups(&topic, &ungrouped).await {
-                Ok(groups) => {
-                    for group in groups {
-                        grouped.extend(&group);
-                        let waited = waits_of(&waits, &group);
-                        let task =
-                            watch_group(&source, &watch, &topic, group, waited, place.take());
-                        tasks.push(Box::pin(task));
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, topic, "record watch could not group partitions");
-                }
-            }
-            // A failed look-up, or one that leaves a partition out, comes again after a pause.
-            if ungrouped
-                .iter()
-                .all(|partition| grouped.contains(partition))
-            {
-                lookup_pause = RETRY_PAUSE;
-            } else {
-                look_up = false;
-                tasks.push(Box::pin(retry_after(lookup_pause)));
-                lookup_pause = lookup_pause.saturating_mul(2).min(MAX_RETRY_PAUSE);
-            }
-        }
-        if tasks.is_empty() {
+        let now = Instant::now();
+        let next = watcher.plan(&source, &watch, &topic, &tasks, now);
+        if tasks.is_empty() && watcher.groups.is_empty() && !watch.waiting() {
             if !watch.until_waiting(IDLE_END).await && watch.release() {
                 return;
             }
@@ -192,557 +177,434 @@ async fn run<S: RecordSource>(source: S, watch: TopicWatch, topic: String, place
             () = source.closed() => return,
             Some(event) = tasks.next() => Some(event),
             () = &mut new_waits => None,
+            () = sleep_until(next) => None,
         };
-        match event {
-            // A partition got its first waiting Fetch, and the loop groups it.
-            None => {}
-            Some(Event::Idle(partitions)) => {
-                for partition in &partitions {
-                    grouped.remove(partition);
-                }
-            }
-            Some(Event::Moved {
-                kept,
-                moved,
-                place: kept_place,
-            }) => {
-                if !kept.is_empty() {
-                    let waited = waits_of(&watch.waits(), &kept);
-                    let task = watch_group(&source, &watch, &topic, kept, waited, Some(kept_place));
-                    tasks.push(Box::pin(task));
-                }
-                for partition in &moved {
-                    grouped.remove(partition);
-                }
-                // The routes of the moved partitions take a moment to follow.
-                look_up = false;
-                tasks.push(Box::pin(retry_after(RETRY_PAUSE)));
-            }
-            Some(Event::Retry) => look_up = true,
+        if let Some(event) = event {
+            watcher.handle(event, &watch, &topic, Instant::now());
         }
     }
 }
 
-/// Waits in Iggy for the next record of the partitions of `group`, from the lowest offset that a
-/// waiting Fetch reads each from, again after each wait, and wakes the Fetches at each record.
-/// `waits` are the waits on its partitions when the group was made. Ends when no Fetch waited on
-/// its partitions for [`IDLE_END`], or when some move to another primary.
-async fn watch_group<S: RecordSource>(
-    source: &S,
-    watch: &TopicWatch,
-    topic: &str,
-    mut group: Vec<u32>,
-    waits: Vec<(u32, u64)>,
-    place: Option<S::Place>,
-) -> Event<S::Place> {
-    // The lowest offset that a Fetch waits on each partition from, and when one last did. A Fetch
-    // that stopped waiting since the group was made still counts for a while.
-    let made = Instant::now();
-    let mut waited: HashMap<u32, (u64, Instant)> = waits
-        .into_iter()
-        .map(|(partition, offset)| (partition, (offset, made)))
-        .collect();
-    let place = match place {
-        Some(place) => place,
-        None => match free_place(source, watch, &group).await {
-            Some(place) => place,
-            None => return Event::Idle(group),
-        },
-    };
-    // The end of each partition that a wait saw, and when. The next wait starts past it until the
-    // Fetches read past it.
-    let mut ends: HashMap<u32, (u64, Instant)> = HashMap::new();
-    let mut pause = RETRY_PAUSE;
-    loop {
-        let now = Instant::now();
-        for (partition, offset) in watch.waits() {
-            if group.contains(&partition) {
-                let _ = waited.insert(partition, (offset, now));
+/// What a watch knows: its groups, and the history of each partition that Iggy served.
+struct Watcher {
+    groups: Vec<Group>,
+    histories: HashMap<u32, History>,
+    /// The place that the watch started with, until a group takes it.
+    spare: Option<OwnedSemaphorePermit>,
+    looking_up: bool,
+    /// No look-up before then.
+    look_up_at: Option<Instant>,
+    look_up_pause: Duration,
+    /// The answers of the waits so far, to tell which partitions were served last.
+    answers: u64,
+    /// The id of the last group or wait.
+    last_id: u64,
+}
+
+/// Partitions with the same Iggy primary, which one wait names.
+struct Group {
+    id: u64,
+    partitions: Vec<u32>,
+    /// `None` until a place is free.
+    place: Option<OwnedSemaphorePermit>,
+    waiting: Option<Waiting>,
+    /// The next wait goes out then, after a failure, a refusal or an early end with nothing.
+    paused_until: Option<Instant>,
+    pause: Duration,
+    /// When a Fetch last waited on one of its partitions.
+    waited_at: Instant,
+    /// The answer in which each partition last had a record. Iggy reads the first partition of a
+    /// wait that holds a record, so a wait names the others first.
+    served: HashMap<u32, u64>,
+}
+
+/// The wait of a group in Iggy. Dropping it cancels the wait.
+struct Waiting {
+    id: u64,
+    /// The offset that the wait starts each partition at.
+    starts: HashMap<u32, u64>,
+    abort: AbortHandle,
+}
+
+/// What the watch knows of one partition, besides the ends on the board.
+#[derive(Debug, Default)]
+struct History {
+    /// The history that Iggy last served. See `PartitionContext::incarnation`.
+    incarnation: u64,
+    /// The offset past the records that retention removed, where reads start. See
+    /// [`Arrivals::advanced`].
+    floor: u64,
+}
+
+impl Watcher {
+    fn new(place: OwnedSemaphorePermit) -> Self {
+        Self {
+            groups: Vec::new(),
+            histories: HashMap::new(),
+            spare: Some(place),
+            looking_up: false,
+            look_up_at: None,
+            look_up_pause: RETRY_PAUSE,
+            answers: 0,
+            last_id: 0,
+        }
+    }
+
+    /// Ends the groups that no Fetch waited on for [`IDLE_END`], starts and re-arms the waits that
+    /// the waiting Fetches need, and looks up the partitions without a group. Returns when to look
+    /// again.
+    fn plan<'a, S: RecordSource>(
+        &mut self,
+        source: &'a S,
+        watch: &TopicWatch,
+        topic: &'a str,
+        tasks: &FuturesUnordered<Task<'a>>,
+        now: Instant,
+    ) -> Instant {
+        let mut next = now + RECORD_WAIT;
+        let Self {
+            groups,
+            histories,
+            spare,
+            last_id,
+            ..
+        } = self;
+        let mut arm = Arm {
+            source,
+            topic,
+            tasks,
+            spare,
+            last_id,
+            now,
+        };
+        groups.retain_mut(|group| {
+            let floors: Vec<(u32, u64)> = group
+                .partitions
+                .iter()
+                .map(|&partition| {
+                    let floor = histories.get(&partition).map_or(0, |history| history.floor);
+                    (partition, floor)
+                })
+                .collect();
+            let wanted = watch.wanted(&floors, now);
+            if wanted.waited_on {
+                group.waited_at = now;
+            }
+            let idle_at = group.waited_at + IDLE_END;
+            if now >= idle_at {
+                // Dropping the group cancels its wait and frees its place.
+                return false;
+            }
+            next = next.min(idle_at);
+            if let Some(recheck_at) = wanted.recheck_at {
+                next = next.min(recheck_at);
+            }
+            if let Some(again) = group.arm(&mut arm, wanted.starts) {
+                next = next.min(again);
+            }
+            true
+        });
+        if self.looking_up {
+            return next;
+        }
+        if let Some(at) = self.look_up_at.filter(|&at| now < at) {
+            return next.min(at);
+        }
+        let grouped = self.grouped();
+        let mut asked: Vec<u32> = watch
+            .waited_on()
+            .into_iter()
+            .filter(|partition| !grouped.contains(partition))
+            .collect();
+        if !asked.is_empty() {
+            // One partition of each group with room, so that a new partition with the same
+            // primary joins that group.
+            asked.extend(
+                self.groups
+                    .iter()
+                    .filter(|group| group.partitions.len() < MAX_GROUP)
+                    .filter_map(|group| group.partitions.first().copied()),
+            );
+            self.looking_up = true;
+            tasks.push(Box::pin(look_up(source, topic, asked)));
+        }
+        next
+    }
+
+    fn handle(&mut self, event: Event, watch: &TopicWatch, topic: &str, now: Instant) {
+        match event {
+            Event::Waited {
+                group,
+                wait,
+                asked,
+                answer,
+            } => self.waited((group, wait), asked, answer, watch, topic, now),
+            Event::Grouped { asked, answer } => self.found(&asked, answer, topic, now),
+            Event::Cancelled => {}
+        }
+    }
+
+    /// Puts each found group of partitions with a group of the same primary, or into a new
+    /// group. A failed look-up, or one that leaves a partition out, comes again after a pause.
+    fn found(
+        &mut self,
+        asked: &[u32],
+        answer: Result<Vec<Vec<u32>>, BridgeError>,
+        topic: &str,
+        now: Instant,
+    ) {
+        self.looking_up = false;
+        match answer {
+            Ok(found) => {
+                let mut homes: HashMap<u32, usize> = HashMap::new();
+                for (at, group) in self.groups.iter().enumerate() {
+                    homes.extend(group.partitions.iter().map(|&partition| (partition, at)));
+                }
+                for members in found {
+                    self.join(members, &mut homes, now);
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, topic, "record watch could not group partitions");
             }
         }
-        waited.retain(|_, &mut (_, at)| now.saturating_duration_since(at) < IDLE_END);
-        if waited.is_empty() {
-            return Event::Idle(group);
+        let grouped = self.grouped();
+        if asked.iter().all(|partition| grouped.contains(partition)) {
+            self.look_up_pause = RETRY_PAUSE;
+        } else {
+            self.look_up_at = Some(now + self.look_up_pause);
+            self.look_up_pause = self.look_up_pause.saturating_mul(2).min(MAX_RETRY_PAUSE);
         }
-        ends.retain(|_, &mut (_, at)| now.saturating_duration_since(at) < SEEN_TTL);
-        let starts = starts(&waited, &ends);
-        let asked = Instant::now();
-        let ended_early = match source.wait(topic, &starts, RECORD_WAIT).await {
+    }
+
+    /// Puts the new partitions of `members`, which share a primary, into the group that holds
+    /// one of the others, or into a new group. `homes` gives the group of each grouped partition.
+    fn join(&mut self, members: Vec<u32>, homes: &mut HashMap<u32, usize>, now: Instant) {
+        let (known, new): (Vec<u32>, Vec<u32>) = members
+            .into_iter()
+            .partition(|partition| homes.contains_key(partition));
+        if new.is_empty() {
+            return;
+        }
+        let home = known
+            .iter()
+            .filter_map(|partition| homes.get(partition).copied())
+            .find(|&at| self.groups[at].partitions.len() + new.len() <= MAX_GROUP);
+        let at = home.unwrap_or_else(|| {
+            self.last_id += 1;
+            self.groups
+                .push(Group::new(self.last_id, Vec::with_capacity(new.len()), now));
+            self.groups.len() - 1
+        });
+        homes.extend(new.iter().map(|&partition| (partition, at)));
+        self.groups[at].partitions.extend(new);
+    }
+
+    /// Takes in the answer of a wait of a group, given by their ids: keeps the histories and the
+    /// advances, marks the records on the board, which wakes their Fetches, and drops the
+    /// partitions that moved. A failure, a refusal, or an early end with nothing pauses the group,
+    /// longer each time in a row.
+    fn waited(
+        &mut self,
+        (group, wait): (u64, u64),
+        asked: Instant,
+        answer: Result<Arrivals, BridgeError>,
+        watch: &TopicWatch,
+        topic: &str,
+        now: Instant,
+    ) {
+        let Some(at) = self.groups.iter().position(|found| {
+            found.id == group
+                && found
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.id == wait)
+        }) else {
+            return;
+        };
+        self.answers += 1;
+        let ended_early = match answer {
             Ok(arrivals) => {
+                self.learn(&arrivals);
                 if !arrivals.records.is_empty() {
-                    let at = watch.observe(&arrivals.records);
-                    mark(&mut ends, &arrivals.records, at);
+                    watch.observe(&arrivals.records);
                 }
-                mark(&mut ends, &arrivals.advanced, Instant::now());
+                let answers = self.answers;
+                let served = arrivals
+                    .records
+                    .iter()
+                    .map(|record| (record.partition, answers));
+                self.groups[at].served.extend(served);
                 if !arrivals.moved.is_empty() {
-                    group.retain(|partition| !arrivals.moved.contains(partition));
-                    return Event::Moved {
-                        kept: group,
-                        moved: arrivals.moved,
-                        place,
-                    };
+                    self.groups[at]
+                        .partitions
+                        .retain(|partition| !arrivals.moved.contains(partition));
+                    // The routes of the moved partitions take a moment to follow.
+                    let after = now + RETRY_PAUSE;
+                    self.look_up_at = Some(self.look_up_at.map_or(after, |at| at.max(after)));
                 }
-                let progressed = !arrivals.records.is_empty() || !arrivals.advanced.is_empty();
                 if let Some((partition, error)) = arrivals.refused.first() {
                     tracing::debug!(%error, topic, partition, "Iggy refused a record wait");
                 }
-                !progressed && (!arrivals.refused.is_empty() || asked.elapsed() < EARLY_END)
+                let progressed = !arrivals.records.is_empty()
+                    || !arrivals.advanced.is_empty()
+                    || !arrivals.moved.is_empty();
+                let early = now.saturating_duration_since(asked) < EARLY_END;
+                !progressed && (!arrivals.refused.is_empty() || early)
             }
             Err(error) => {
                 tracing::debug!(%error, topic, "record wait failed");
                 true
             }
         };
+        let group = &mut self.groups[at];
+        group.waiting = None;
         if ended_early {
-            sleep(pause).await;
-            pause = pause.saturating_mul(2).min(MAX_RETRY_PAUSE);
+            group.paused_until = Some(now + group.pause);
+            group.pause = group.pause.saturating_mul(2).min(MAX_RETRY_PAUSE);
         } else {
-            pause = RETRY_PAUSE;
+            group.paused_until = None;
+            group.pause = RETRY_PAUSE;
         }
+        if group.partitions.is_empty() {
+            // Its place goes back too.
+            let _ = self.groups.swap_remove(at);
+        }
+    }
+
+    /// Keeps the history and the floor of each partition that `arrivals` served. A new history
+    /// drops what the watch knew of the old one.
+    fn learn(&mut self, arrivals: &Arrivals) {
+        for &(partition, incarnation) in &arrivals.histories {
+            let history = self.histories.entry(partition).or_default();
+            if history.incarnation != incarnation {
+                *history = History {
+                    incarnation,
+                    floor: 0,
+                };
+            }
+        }
+        for &(partition, next) in &arrivals.advanced {
+            let history = self.histories.entry(partition).or_default();
+            history.floor = history.floor.max(next);
+        }
+    }
+
+    fn grouped(&self) -> HashSet<u32> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.partitions.iter().copied())
+            .collect()
     }
 }
 
-/// A place of the waits, asked for again each [`NO_PLACE_PAUSE`] while every place is taken.
-/// `None` once no Fetch waited on a partition of `group` for [`IDLE_END`].
-async fn free_place<S: RecordSource>(
-    source: &S,
-    watch: &TopicWatch,
-    group: &[u32],
-) -> Option<S::Place> {
-    let mut idle_since = None;
-    loop {
-        if let Some(place) = source.place() {
-            return Some(place);
+/// What a group needs to start a wait.
+struct Arm<'a, 'p, S> {
+    source: &'a S,
+    topic: &'a str,
+    tasks: &'p FuturesUnordered<Task<'a>>,
+    spare: &'p mut Option<OwnedSemaphorePermit>,
+    last_id: &'p mut u64,
+    now: Instant,
+}
+
+impl Group {
+    fn new(id: u64, partitions: Vec<u32>, now: Instant) -> Self {
+        Self {
+            id,
+            partitions,
+            place: None,
+            waiting: None,
+            paused_until: None,
+            pause: RETRY_PAUSE,
+            waited_at: now,
+            served: HashMap::new(),
         }
-        let waited_on = watch
-            .waits()
-            .iter()
-            .any(|(partition, _)| group.contains(partition));
-        if waited_on {
-            idle_since = None;
-        } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_END {
+    }
+
+    /// Starts a wait from `starts` in place of the one in flight, unless that one covers them,
+    /// the group pauses, or it has no place. Returns when to look again, while it waits for a
+    /// time.
+    fn arm<S: RecordSource>(
+        &mut self,
+        arm: &mut Arm<'_, '_, S>,
+        mut starts: Vec<(u32, u64)>,
+    ) -> Option<Instant> {
+        if starts.is_empty()
+            || self
+                .waiting
+                .as_ref()
+                .is_some_and(|waiting| waiting.covers(&starts))
+        {
             return None;
         }
-        sleep(NO_PLACE_PAUSE).await;
+        if let Some(until) = self.paused_until.filter(|&until| arm.now < until) {
+            return Some(until);
+        }
+        if self.place.is_none() {
+            self.place = arm.spare.take().or_else(|| arm.source.place());
+            if self.place.is_none() {
+                return Some(arm.now + NO_PLACE_PAUSE);
+            }
+        }
+        starts.sort_by_key(|&(partition, _)| {
+            (self.served.get(&partition).copied().unwrap_or(0), partition)
+        });
+        *arm.last_id += 1;
+        let id = *arm.last_id;
+        let (abort, registration) = AbortHandle::new_pair();
+        let wait = wait_for(arm.source, arm.topic, starts.clone(), self.id, id);
+        let wait = Abortable::new(wait, registration);
+        arm.tasks.push(Box::pin(
+            wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
+        ));
+        // Dropping the wait in flight cancels it.
+        self.waiting = Some(Waiting {
+            id,
+            starts: starts.into_iter().collect(),
+            abort,
+        });
+        None
     }
 }
 
-/// The waits of `waits` on the partitions of `group`.
-fn waits_of(waits: &[(u32, u64)], group: &[u32]) -> Vec<(u32, u64)> {
-    waits
-        .iter()
-        .filter(|(partition, _)| group.contains(partition))
-        .copied()
-        .collect()
-}
-
-async fn retry_after<P>(pause: Duration) -> Event<P> {
-    sleep(pause).await;
-    Event::Retry
-}
-
-/// Where each partition starts its wait: at the lowest offset that a Fetch waits on it from, or
-/// past the end that a wait saw there, in partition order.
-fn starts(
-    waited: &HashMap<u32, (u64, Instant)>,
-    ends: &HashMap<u32, (u64, Instant)>,
-) -> Vec<(u32, u64)> {
-    let mut starts: Vec<(u32, u64)> = waited
-        .iter()
-        .map(|(&partition, &(offset, _))| {
-            let end = ends.get(&partition).map_or(0, |&(end, _)| end);
-            (partition, offset.max(end))
-        })
-        .collect();
-    starts.sort_unstable();
-    starts
-}
-
-/// Raises the mark of each partition in `seen` to its end there, at `at`.
-fn mark(marks: &mut HashMap<u32, (u64, Instant)>, seen: &[(u32, u64)], at: Instant) {
-    for &(partition, end) in seen {
-        let mark = marks.entry(partition).or_insert((end, at));
-        *mark = (mark.0.max(end), at);
+impl Waiting {
+    /// Whether a record at any of `starts` ends this wait: it names each of their partitions from
+    /// that offset or a lower one.
+    fn covers(&self, starts: &[(u32, u64)]) -> bool {
+        starts
+            .iter()
+            .all(|(partition, start)| self.starts.get(partition).is_some_and(|from| from <= start))
     }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+async fn wait_for<S: RecordSource>(
+    source: &S,
+    topic: &str,
+    starts: Vec<(u32, u64)>,
+    group: u64,
+    wait: u64,
+) -> Event {
+    let asked = Instant::now();
+    let answer = source.wait(topic, &starts, RECORD_WAIT).await;
+    Event::Waited {
+        group,
+        wait,
+        asked,
+        answer,
+    }
+}
+
+async fn look_up<S: RecordSource>(source: &S, topic: &str, asked: Vec<u32>) -> Event {
+    let answer = source.groups(topic, &asked).await;
+    Event::Grouped { asked, answer }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tokio::sync::{Notify, Semaphore};
-    use tokio::time::timeout;
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-
-    const TOPIC: &str = "orders";
-
-    /// The starts of one wait, and when it started.
-    type Started = (Vec<(u32, u64)>, Instant);
-
-    /// A source whose waits end when the test answers them, or empty when their time runs out.
-    struct Fake {
-        /// The primary of each partition.
-        primaries: Mutex<HashMap<u32, u8>>,
-        lookups: AtomicUsize,
-        places: Arc<Semaphore>,
-        /// The answers of the next waits, by the first partition of the wait. A wait without one
-        /// waits for it.
-        answers: Mutex<HashMap<u32, VecDeque<Result<Arrivals, BridgeError>>>>,
-        answered: Notify,
-        waits: Mutex<Vec<Started>>,
-        /// The waits in flight now.
-        in_flight: Arc<AtomicUsize>,
-        closed: CancellationToken,
-    }
-
-    /// Counts a wait in flight until it ends or drops.
-    struct InFlight(Arc<AtomicUsize>);
-
-    impl Drop for InFlight {
-        fn drop(&mut self) {
-            let _ = self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    impl Fake {
-        fn new(primaries: &[(u32, u8)], places: usize) -> Arc<Self> {
-            Arc::new(Self {
-                primaries: Mutex::new(primaries.iter().copied().collect()),
-                lookups: AtomicUsize::new(0),
-                places: Arc::new(Semaphore::new(places)),
-                answers: Mutex::default(),
-                answered: Notify::new(),
-                waits: Mutex::default(),
-                in_flight: Arc::default(),
-                closed: CancellationToken::new(),
-            })
-        }
-
-        fn answer(&self, first: u32, answer: Result<Arrivals, BridgeError>) {
-            self.answers
-                .lock()
-                .unwrap()
-                .entry(first)
-                .or_default()
-                .push_back(answer);
-            self.answered.notify_waiters();
-        }
-
-        fn waits(&self) -> Vec<Started> {
-            self.waits.lock().unwrap().clone()
-        }
-
-        /// The starts of each wait, in order.
-        fn starts(&self) -> Vec<Vec<(u32, u64)>> {
-            self.waits().into_iter().map(|(starts, _)| starts).collect()
-        }
-
-        /// Waits until `count` waits started.
-        async fn until_waits(&self, count: usize) {
-            timeout(Duration::from_secs(60), async {
-                while self.waits.lock().unwrap().len() < count {
-                    sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the waits start");
-        }
-    }
-
-    impl RecordSource for Arc<Fake> {
-        type Place = OwnedSemaphorePermit;
-
-        fn place(&self) -> Option<Self::Place> {
-            Arc::clone(&self.places).try_acquire_owned().ok()
-        }
-
-        fn groups(
-            &self,
-            _topic: &str,
-            partitions: &[u32],
-        ) -> impl Future<Output = Result<Vec<Vec<u32>>, BridgeError>> + Send {
-            let _ = self.lookups.fetch_add(1, Ordering::SeqCst);
-            let primaries = self.primaries.lock().unwrap();
-            let mut groups: HashMap<u8, Vec<u32>> = HashMap::new();
-            for partition in partitions {
-                let primary = primaries.get(partition).copied().unwrap_or_default();
-                groups.entry(primary).or_default().push(*partition);
-            }
-            drop(primaries);
-            let mut groups: Vec<Vec<u32>> = groups.into_values().collect();
-            groups.sort();
-            std::future::ready(Ok(groups))
-        }
-
-        async fn wait(
-            &self,
-            _topic: &str,
-            starts: &[(u32, u64)],
-            wait: Duration,
-        ) -> Result<Arrivals, BridgeError> {
-            let first = starts.first().map_or(0, |&(partition, _)| partition);
-            self.waits
-                .lock()
-                .unwrap()
-                .push((starts.to_vec(), Instant::now()));
-            let _ = self.in_flight.fetch_add(1, Ordering::SeqCst);
-            let _in_flight = InFlight(Arc::clone(&self.in_flight));
-            let answer = async {
-                loop {
-                    let mut answered = pin!(self.answered.notified());
-                    answered.as_mut().enable();
-                    let answer = self
-                        .answers
-                        .lock()
-                        .unwrap()
-                        .get_mut(&first)
-                        .and_then(VecDeque::pop_front);
-                    if let Some(answer) = answer {
-                        return answer;
-                    }
-                    answered.await;
-                }
-            };
-            timeout(wait, answer)
-                .await
-                .unwrap_or_else(|_| Ok(Arrivals::default()))
-        }
-
-        async fn closed(&self) {
-            self.closed.cancelled().await;
-        }
-    }
-
-    fn records(records: &[(u32, u64)]) -> Arrivals {
-        Arrivals {
-            records: records.to_vec(),
-            ..Arrivals::default()
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_waiting_fetch_should_wait_from_its_offsets_and_wake_it_at_a_record() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1), (1, 1)], 1);
-        let _wait = board.wait_on(TOPIC, &[(0, 5), (1, 2)]);
-        let mut writes = board.writes(TOPIC);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-        assert_eq!(
-            fake.starts(),
-            vec![vec![(0, 5), (1, 2)]],
-            "from the offsets"
-        );
-
-        let committed = Instant::now();
-        fake.answer(0, Ok(records(&[(1, 3)])));
-        writes.changed().await.expect("the board keeps the topic");
-        let written = writes.borrow_and_update().expect("a write time");
-        assert_eq!(written, committed, "no probe round in between");
-        assert_eq!(board.seen(TOPIC, written), vec![(1, 3, written)]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_record_that_the_fetch_has_not_read_should_start_the_next_wait_past_it() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 1);
-        let _wait = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-
-        fake.answer(0, Ok(records(&[(0, 8)])));
-        fake.until_waits(2).await;
-        assert_eq!(fake.starts()[1], vec![(0, 8)], "not at 5 again");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it_and_wake_nothing() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 1);
-        let _wait = board.wait_on(TOPIC, &[(0, 0)]);
-        let writes = board.writes(TOPIC);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-
-        fake.answer(
-            0,
-            Ok(Arrivals {
-                advanced: vec![(0, 1)],
-                ..Arrivals::default()
-            }),
-        );
-        fake.until_waits(2).await;
-        assert_eq!(fake.starts()[1], vec![(0, 1)]);
-        assert!(!writes.has_changed().unwrap(), "no record arrived");
-        let waits = fake.waits();
-        assert!(waits[1].1 - waits[0].1 < RETRY_PAUSE, "with no pause");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_waits_that_end_early_with_nothing_should_pause_more_each_time() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 1);
-        let _wait = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-
-        fake.answer(0, Ok(Arrivals::default()));
-        fake.until_waits(2).await;
-        fake.answer(0, Ok(Arrivals::default()));
-        fake.until_waits(3).await;
-        fake.answer(0, Ok(records(&[(0, 6)])));
-        fake.until_waits(4).await;
-        let waits = fake.waits();
-        assert!(waits[1].1 - waits[0].1 >= RETRY_PAUSE);
-        assert!(
-            waits[2].1 - waits[1].1 >= RETRY_PAUSE * 2,
-            "longer after each"
-        );
-        assert!(
-            waits[3].1 - waits[2].1 < RETRY_PAUSE,
-            "at once after a record"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_two_primaries_when_one_wait_fails_should_keep_the_other_waiting() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1), (1, 2)], 2);
-        let _wait = board.wait_on(TOPIC, &[(0, 5), (1, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(2).await;
-        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 2);
-
-        fake.answer(1, Err(BridgeError::Timeout));
-        sleep(RETRY_PAUSE / 2).await;
-        assert_eq!(
-            fake.in_flight.load(Ordering::SeqCst),
-            1,
-            "the other still waits"
-        );
-        fake.until_waits(3).await;
-        assert_eq!(fake.starts()[2], vec![(1, 5)], "the failed one waits again");
-        assert_eq!(
-            fake.lookups.load(Ordering::SeqCst),
-            1,
-            "with no new look-up"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_partition_that_moved_should_regroup_it_alone() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1), (1, 1)], 2);
-        let _wait = board.wait_on(TOPIC, &[(0, 5), (1, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-
-        let _ = fake.primaries.lock().unwrap().insert(1, 2);
-        fake.answer(
-            0,
-            Ok(Arrivals {
-                moved: vec![1],
-                ..Arrivals::default()
-            }),
-        );
-        fake.until_waits(3).await;
-        let waits = fake.waits();
-        assert_eq!(waits[1].0, vec![(0, 5)], "the rest wait again at once");
-        assert!(waits[1].1 - waits[0].1 < RETRY_PAUSE);
-        assert_eq!(
-            waits[2].0,
-            vec![(1, 5)],
-            "the moved one after the routes follow"
-        );
-        assert_eq!(fake.lookups.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_fetches_on_some_partitions_should_wait_on_those_only() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1), (1, 1)], 2);
-        let _first = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-        assert_eq!(fake.starts(), vec![vec![(0, 5)]], "not partition 1");
-
-        let _second = board.wait_on(TOPIC, &[(1, 9)]);
-        assert!(start(&fake, &board, TOPIC), "the running watch takes it");
-        fake.until_waits(2).await;
-        assert_eq!(fake.starts()[1], vec![(1, 9)]);
-        assert_eq!(
-            fake.in_flight.load(Ordering::SeqCst),
-            2,
-            "the first still waits"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_every_place_taken_should_start_no_watch() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 0);
-        let _wait = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(!start(&fake, &board, TOPIC));
-        assert!(!board.watching(TOPIC));
-        sleep(Duration::from_secs(5)).await;
-        assert_eq!(fake.lookups.load(Ordering::SeqCst), 0, "no call to Iggy");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_no_waiting_fetch_when_the_wait_ends_should_end_the_watch_and_free_its_place() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 1);
-        let wait = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-        assert_eq!(fake.places.available_permits(), 0);
-
-        drop(wait);
-        sleep(EARLY_END).await;
-        fake.answer(0, Ok(Arrivals::default()));
-        // The next wait runs out, then the watch waits for a Fetch for a while.
-        sleep(RECORD_WAIT + IDLE_END * 2).await;
-        assert!(!board.watching(TOPIC), "the watch ended");
-        assert_eq!(fake.places.available_permits(), 1, "and freed its place");
-
-        let _wait = board.wait_on(TOPIC, &[(0, 6)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(fake.waits().len() + 1).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_the_source_closes_should_end_the_watch() {
-        let board = ProbeBoard::default();
-        let fake = Fake::new(&[(0, 1)], 1);
-        let _wait = board.wait_on(TOPIC, &[(0, 5)]);
-        assert!(start(&fake, &board, TOPIC));
-        fake.until_waits(1).await;
-
-        fake.closed.cancel();
-        sleep(Duration::from_millis(10)).await;
-        assert!(!board.watching(TOPIC));
-        assert_eq!(fake.places.available_permits(), 1);
-        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn given_an_end_past_the_lowest_offset_should_start_past_it() {
-        let now = Instant::now();
-        let waited = HashMap::from([(0, (5, now)), (1, (2, now))]);
-        let ends = HashMap::from([(0, (8, now)), (1, (1, now))]);
-        assert_eq!(starts(&waited, &ends), vec![(0, 8), (1, 2)]);
-    }
-
-    #[test]
-    fn given_a_lower_end_should_keep_the_higher_mark() {
-        let now = Instant::now();
-        let mut marks = HashMap::new();
-        mark(&mut marks, &[(0, 9)], now);
-        mark(&mut marks, &[(0, 7), (1, 3)], now);
-        assert_eq!(marks, HashMap::from([(0, (9, now)), (1, (3, now))]));
-    }
-}
+mod tests;

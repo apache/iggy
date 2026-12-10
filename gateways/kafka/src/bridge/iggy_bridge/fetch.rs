@@ -318,6 +318,22 @@ pub struct PartitionProbe {
     pub average_size: u64,
     /// 0 when retention removed every message, or when the server has no stats for the partition.
     pub messages_count: u64,
+    /// The history of the partition that Iggy read. It changes when the topic is deleted and
+    /// made again under the same name. See `PartitionContext::incarnation`.
+    pub incarnation: u64,
+}
+
+/// The end of a partition that a record wait saw in Iggy, before a probe shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenEnd {
+    pub partition: u32,
+    /// The offset after the last record of the partition.
+    pub end: u64,
+    /// The history of the partition that served the wait. The end applies only to a probe of the
+    /// same history.
+    pub incarnation: u64,
+    /// The stored bytes of the record that the wait read.
+    pub record_size: u64,
 }
 
 impl PartitionProbe {
@@ -342,6 +358,7 @@ impl From<&Partition> for PartitionProbe {
                 .checked_div(partition.messages_count)
                 .unwrap_or(0),
             messages_count: partition.messages_count,
+            incarnation: partition.context.incarnation,
         }
     }
 }
@@ -368,36 +385,41 @@ impl TopicProbe {
     }
 
     /// This probe with the high watermark of each partition in `ends` raised to its end there,
-    /// for records that the probe does not show yet. `None` if no end is past the probe.
+    /// for records that the probe does not show yet. `None` if no end is past the probe, and then
+    /// nothing is copied.
     ///
-    /// A raised partition holds at least one message of at least one byte, so a Fetch reads it.
+    /// An end applies only to a partition of the same history. A raised partition holds at least
+    /// one message, so a Fetch reads it. A partition with no size measured takes the size of the
+    /// record that the wait read.
     #[must_use]
-    pub fn with_ends(&self, ends: &[(u32, u64)]) -> Option<Self> {
-        let mut raised = false;
-        let partitions = self
-            .partitions
-            .iter()
-            .map(|&(id, probe)| {
-                let end = ends
-                    .iter()
-                    .filter(|&&(partition, _)| partition == id)
-                    .map(|&(_, end)| end)
-                    .max();
-                match end {
-                    Some(end) if end > probe.high_watermark => {
-                        raised = true;
-                        let probe = PartitionProbe {
-                            high_watermark: end,
-                            average_size: probe.average_size.max(1),
-                            messages_count: probe.messages_count.max(1),
-                        };
-                        (id, probe)
-                    }
-                    _ => (id, probe),
-                }
-            })
-            .collect();
-        raised.then_some(Self { partitions })
+    pub fn with_ends(&self, ends: &[SeenEnd]) -> Option<Self> {
+        let mut raised: Option<Self> = None;
+        for seen in ends {
+            let Ok(index) = self
+                .partitions
+                .binary_search_by_key(&seen.partition, |&(id, _)| id)
+            else {
+                continue;
+            };
+            let probe = self.partitions[index].1;
+            let same_history = seen.incarnation == probe.incarnation;
+            if !same_history || seen.end <= probe.high_watermark {
+                continue;
+            }
+            let average_size = if probe.average_size == 0 {
+                seen.record_size.max(1)
+            } else {
+                probe.average_size
+            };
+            let partitions = &mut raised.get_or_insert_with(|| self.clone()).partitions;
+            partitions[index].1 = PartitionProbe {
+                high_watermark: seen.end,
+                average_size,
+                messages_count: probe.messages_count.max(1),
+                incarnation: probe.incarnation,
+            };
+        }
+        raised
     }
 }
 
@@ -579,6 +601,16 @@ mod tests {
             high_watermark,
             average_size,
             messages_count,
+            incarnation: 0,
+        }
+    }
+
+    fn seen(partition: u32, end: u64) -> SeenEnd {
+        SeenEnd {
+            partition,
+            end,
+            incarnation: 0,
+            record_size: 40,
         }
     }
 
@@ -588,19 +620,34 @@ mod tests {
             .into_iter()
             .collect();
         let raised = probe
-            .with_ends(&[(0, 9), (1, 7), (2, 4)])
+            .with_ends(&[seen(0, 9), seen(1, 7), seen(2, 4)])
             .expect("partition 0 is past the probe");
         assert_eq!(raised.get(0), Some(probe_of(9, 100, 5)));
         assert_eq!(raised.get(1), Some(probe_of(7, 100, 7)), "not past it");
         assert_eq!(raised.get(2), None, "no such partition");
-        assert_eq!(probe.with_ends(&[(1, 6)]), None, "nothing past the probe");
+        assert_eq!(
+            probe.with_ends(&[seen(1, 6)]),
+            None,
+            "nothing past the probe"
+        );
     }
 
     #[test]
-    fn given_an_end_past_an_empty_partition_should_hold_a_message_to_read() {
+    fn given_an_end_past_an_empty_partition_should_hold_a_message_of_the_size_read() {
         let probe: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
-        let raised = probe.with_ends(&[(0, 1)]).expect("past the probe");
-        assert_eq!(raised.get(0), Some(probe_of(1, 1, 1)));
+        let raised = probe.with_ends(&[seen(0, 1)]).expect("past the probe");
+        assert_eq!(raised.get(0), Some(probe_of(1, 40, 1)));
+    }
+
+    #[test]
+    fn given_an_end_of_another_history_should_leave_the_probe_alone() {
+        // The topic was deleted and made again under the same name.
+        let probe: TopicProbe = std::iter::once((0, probe_of(1, 100, 1))).collect();
+        let old = SeenEnd {
+            incarnation: 7,
+            ..seen(0, 50)
+        };
+        assert_eq!(probe.with_ends(&[old]), None);
     }
 
     #[tokio::test]
@@ -862,11 +909,24 @@ mod tests {
     }
 
     #[test]
+    fn given_a_partition_history_when_probed_should_keep_it() {
+        let partition = Partition {
+            context: iggy::prelude::PartitionContext {
+                incarnation: 7,
+                ..iggy::prelude::PartitionContext::default()
+            },
+            ..partition(4, 5, 500)
+        };
+        assert_eq!(PartitionProbe::from(&partition).incarnation, 7);
+    }
+
+    #[test]
     fn given_partitions_in_any_order_when_looked_up_should_find_each_by_id() {
         let probe = |high_watermark| PartitionProbe {
             high_watermark,
             average_size: 1,
             messages_count: high_watermark,
+            incarnation: 0,
         };
         let topic: TopicProbe = [(2, probe(20)), (0, probe(0)), (5, probe(50))]
             .into_iter()

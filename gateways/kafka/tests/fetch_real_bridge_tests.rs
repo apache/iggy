@@ -549,10 +549,14 @@ const WAKE_ROUNDS: i64 = 5;
 /// The probe rounds of that test: longer than the wait of its Fetches, so that only a record
 /// wait can end one.
 const NO_PROBE_ROUNDS: Duration = Duration::from_secs(60);
+/// How long a record wait of that test is in flight before the write. A wait that Iggy did not
+/// hold would have answered by then.
+const HELD_IN_IGGY: Duration = Duration::from_millis(200);
 
 /// A write that does not come through this gateway, here from a native Iggy client, wakes a
 /// waiting Fetch through the record wait that the gateway holds in Iggy. The gateway probes each
-/// minute, so no probe round ends the wait.
+/// minute, so no probe round ends the wait. Each write lands on a wait that Iggy holds for the
+/// offset of its round, so the commit wakes it.
 #[tokio::test]
 #[serial]
 async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
@@ -564,16 +568,21 @@ async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
     let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
 
     for offset in 0..WAKE_ROUNDS {
+        let start = (0, u64::try_from(offset).expect("a round offset"));
         let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
         let started = Instant::now();
         let (response, ()) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
             tokio::time::timeout(PROMPT, async {
-                while bridge.record_wait_use().0 == 0 {
+                while !bridge
+                    .record_waits_in_flight()
+                    .iter()
+                    .any(|(starts, sent)| starts.contains(&start) && *sent >= HELD_IN_IGGY)
+                {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .expect("the waiting Fetch gets a record wait");
+            .expect("Iggy holds a record wait from the offset of this round");
             store(&server, 0, &[keyed(b"native")]).await;
         });
         let waited = started.elapsed();

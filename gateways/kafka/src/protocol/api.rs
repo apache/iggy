@@ -567,6 +567,9 @@ pub struct ConnectionState {
     client_host: StrBytes,
     /// Keys the Produce session of a producer without a producer id that this gateway gave out.
     id: ConnectionId,
+    /// The record watches that this connection's Fetches can start. See
+    /// [`IggyBridge::record_watches_per_connection`].
+    record_watch_shares: OnceLock<Arc<Semaphore>>,
 }
 
 /// A Kafka connection's number, unique in the process.
@@ -640,6 +643,12 @@ impl ConnectionState {
 
     pub(crate) const fn id(&self) -> u64 {
         self.id.0
+    }
+
+    /// The record watches that this connection's Fetches can start, `limit` at first.
+    pub(crate) fn record_watch_shares(&self, limit: usize) -> &Arc<Semaphore> {
+        self.record_watch_shares
+            .get_or_init(|| Arc::new(Semaphore::new(limit)))
     }
 
     pub(crate) fn note_heartbeat(&self, member: GroupMember) {

@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthError, AuthenticatedPrincipal, PrincipalResolver, resolve_principal};
-use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS};
+use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS, MAX_RECORD_WAITS};
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
 use crate::bridge::sign_ins::SignIns;
@@ -61,7 +61,9 @@ pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,
 };
-pub(crate) use fetch::{FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, TopicProbe};
+pub(crate) use fetch::{
+    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, SeenEnd, TopicProbe,
+};
 use fetch::{FetchPool, LazyClient};
 use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
@@ -74,8 +76,8 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
+pub(crate) use record_waits::Arrivals;
 use record_waits::RecordWaits;
-pub use record_waits::{Arrivals, MAX_RECORD_WAITS};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
@@ -277,8 +279,9 @@ impl IggyBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError::InvalidConfig`] if `config.address` is empty, or if
-    /// `config.fetch_slots` is above [`MAX_FETCH_SLOTS`]. Returns
+    /// Returns [`BridgeError::InvalidConfig`] if `config.address` is empty, if
+    /// `config.fetch_slots` is above [`MAX_FETCH_SLOTS`], or if `config.record_waits` is above
+    /// [`MAX_RECORD_WAITS`]. Returns
     /// [`BridgeError::Timeout`] if connecting takes longer than `REQUEST_TIMEOUT` (an
     /// unreachable-and-silently-dropping address, not just a refused one, is covered - see that
     /// constant's doc). Returns [`BridgeError::Iggy`] if the address is malformed, the TCP
@@ -294,6 +297,12 @@ impl IggyBridge {
                 config.fetch_slots
             )));
         }
+        if config.record_waits > MAX_RECORD_WAITS {
+            return Err(BridgeError::InvalidConfig(format!(
+                "record_waits {} is above {MAX_RECORD_WAITS}",
+                config.record_waits
+            )));
+        }
         let client = Arc::new(connect_client(&config).await?);
         info!("Iggy bridge connected to {}", config.address);
         if let Err(error) = learn_roster(&client, &config.nodes).await {
@@ -306,10 +315,10 @@ impl IggyBridge {
         let bridge = Self {
             client,
             fetch_pool: Arc::new(FetchPool::new(config.fetch_slots)),
+            record_waits: RecordWaits::new(config.record_waits),
             config,
             produce_pool,
             probe_client: LazyClient::default(),
-            record_waits: RecordWaits::default(),
             lookup_client: LazyClient::default(),
             auto_create_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
@@ -724,6 +733,7 @@ impl IggyBridge {
             .expect("a valid mapping"),
             max_message_size: crate::bridge::DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: crate::bridge::DEFAULT_FETCH_SLOTS,
+            record_waits: crate::bridge::DEFAULT_RECORD_WAITS,
             produce_sessions: crate::bridge::ProduceSessionLimits::default(),
             tls: crate::bridge::IggyTls::default(),
             idempotent_producers: false,
@@ -740,9 +750,9 @@ impl IggyBridge {
             client,
             produce_pool: Arc::new(ProducePool::new(config.produce_sessions)),
             fetch_pool: Arc::new(FetchPool::new(config.fetch_slots)),
+            record_waits: RecordWaits::new(config.record_waits),
             config,
             probe_client: LazyClient::default(),
-            record_waits: RecordWaits::default(),
             lookup_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
             group_index: GroupIndex::new(),

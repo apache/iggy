@@ -97,12 +97,14 @@ The pools are:
 | `produce_large` | Large Produce requests that decode and send at once |
 | `authentication` | SASL credential checks, `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS`. Only with SASL |
 | `certificate_lookup` | Lookups of the Iggy user that a client certificate names. Only with client certificates |
-| `record_wait` | Waits in Iggy for the next record of a topic that Fetches wait on, at most 32 |
+| `record_wait` | Places that the gateway reserves for waits in Iggy for the next record of the topics that Fetches wait on, `IGGY_KAFKA_RECORD_WAITS`. A place stays reserved while its group looks up routes or pauses after a failure, with no wait in Iggy |
 
 A pool that is full for a long time makes requests wait. Fetch then answers late, and Produce
 answers `REQUEST_TIMED_OUT`. A full `record_wait` pool makes no request wait. The topics without a
-wait see the records of other writers at their next probe. For a Fetch of at most 100 topics, that
-is within about 200 ms, plus the time of the probe. Each further 100 topics add about 100 ms.
+wait see the records of other writers at their next probe round. For a Fetch of at most 100 topics,
+that is within about 200 ms plus the time of one round, which probes the topics one after another.
+Each further 100 topics add about 100 ms and the time of one more round. See the Fetch limits in
+the [README](../README.md).
 
 A send is in doubt in two cases. Its answer did not come back by the deadline, or the connection
 broke during the send. The client gets `REQUEST_TIMED_OUT` (7) and retries. The

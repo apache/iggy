@@ -840,12 +840,26 @@ Limits:
 - Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
   soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
-  partitions with the same Iggy primary. A gateway holds at most 32 of these record waits, on 1
-  more Iggy client. A wait stays until no Fetch waits on its partitions for 2 s, plus up to 5 s
-  while it is in Iggy.
-- A topic without a record wait, or whose wait fails, sees such a write at its next probe. For a
-  Fetch of at most 100 topics, that is within about 200 ms, plus the time of the probe. A Fetch of
-  more topics probes 100 of them per round, so each further 100 topics add about 100 ms.
+  partitions with the same Iggy primary. A record wakes only the Fetches that wait on its
+  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (32) of these record waits, on 1
+  more Iggy client. The Fetches of one connection start the waits of at most 8 topics, a quarter
+  of that limit, so a consumer of many topics leaves room for the others. A group stays until no
+  Fetch waits on its partitions for 2 s.
+- A record wait reads the record that ends it, and the Fetch that it wakes reads that record
+  again. Iggy has no wait that answers with an offset only. So a wait names only the partitions
+  where a Fetch waits for a new record, not the ones where the Fetches have records to read.
+- Record waits count against Iggy's quota of deferred polls, which the long polls of native
+  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for the record-wait client,
+  and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
+  `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every waiting Fetch
+  keeps to its probe rounds.
+- A topic without a record wait, or whose wait fails, sees such a write at its next probe round.
+  A round starts one probe interval, 100 ms, after the last one ended, and a probe that started
+  up to 100 ms before it counts as new. A round probes up to 100 topics of the Fetch, one after
+  another. So a Fetch of at most 100 topics sees the write within about 200 ms plus the time of
+  one round. For example, a round of 100 topics whose probes take 5 ms each takes about 500 ms. A
+  Fetch of more topics probes 100 of them per round, so each further 100 topics add about 100 ms
+  and the time of one more round.
 
 ### Connection config
 
@@ -858,6 +872,7 @@ Limits:
 | `IGGY_KAFKA_TOPIC_MAP_PATH` | unset | Path to a topic-mapping TOML file (see below); omit to use only the default rule |
 | `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` | `64MiB` | Iggy's `message_bus.max_message_size`. Set both together. Larger partitions answer 10 |
 | `IGGY_KAFKA_FETCH_SLOTS` | `4` | Fetch requests that read from Iggy at once, each on an Iggy client of its own. From `1` to `256`, since each client takes an Iggy session |
+| `IGGY_KAFKA_RECORD_WAITS` | `32` | Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy client. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `64`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. They count against Iggy's quota of deferred polls, which native long polls share |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | `256` | Producers that get an Iggy client of their own. The rest share one. `0`: all share one |
 | `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS` | `600` | An unused Produce client closes after this long |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
@@ -1090,7 +1105,8 @@ Fetches share topic probes: one `get_topic` per topic at a time, for all consume
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
 Each record that a record wait sees costs one new wait and no probe: the wait gives the end of
-the partition to the Fetches that it wakes.
+the partition to the Fetches that it wakes. The wait reads that record, and the Fetches read it
+again.
 
 ### Error mapping
 
