@@ -29,9 +29,9 @@ use crate::models::{HeaderField, UserHeaders};
 
 /// How deep the JSON decoder writes arrays and objects, counting those in
 /// documents it expands from strings. The writer recurses once per level,
-/// and serde_json checks the payload without a depth limit, so this keeps a
+/// and `serde_json` checks the payload without a depth limit, so this keeps a
 /// deeply nested payload from exhausting the stack. It matches the limit
-/// serde_json sets when it parses into a value.
+/// `serde_json` sets when it parses into a value.
 pub const MAX_JSON_DEPTH: usize = 128;
 
 /// The whitespace JSON allows between tokens.
@@ -49,7 +49,7 @@ pub enum Decoder {
 impl Decoder {
     pub const ALL: [Self; 3] = [Self::String, Self::Json, Self::Xml];
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::String => "string",
             Self::Json => "json",
@@ -78,8 +78,8 @@ impl Decoder {
                 let text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 // Checked first, so errors keep serde_json's line and column
                 // and the writer only meets well-formed input.
-                serde_json::from_str::<IgnoredAny>(text)
-                    .map_err(|error| invalid(error.to_string()))?;
+                let _: IgnoredAny =
+                    serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
                 pretty_json(text, MAX_JSON_DEPTH, limit.unwrap_or(usize::MAX))
                     .ok_or(DecodeError::TooDeep)
             }
@@ -101,7 +101,7 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    pub fn is_cut(&self) -> bool {
+    pub const fn is_cut(&self) -> bool {
         self.text.len() < self.total_len
     }
 
@@ -207,7 +207,7 @@ fn pretty_json(text: &str, max_depth: usize, limit: usize) -> Option<Decoded> {
         limit,
         cut: false,
     };
-    writer.value(text, 0, max_depth)?;
+    let _: &str = writer.value(text, 0, max_depth)?;
     Some(Decoded {
         text: writer.out,
         total_len: writer.total_len,
@@ -491,12 +491,12 @@ mod tests {
                 .starts_with("the payload is not valid JSON: "),
             "{error}"
         );
-        let error = Decoder::Xml.decode(b"<a><b></a>", None).unwrap_err();
+        let xml_error = Decoder::Xml.decode(b"<a><b></a>", None).unwrap_err();
         assert!(
-            error
+            xml_error
                 .to_string()
                 .starts_with("the payload is not valid XML: "),
-            "{error}"
+            "{xml_error}"
         );
     }
 

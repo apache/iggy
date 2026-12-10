@@ -51,13 +51,13 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
     let mut inspecting = use_signal(|| None::<Rc<IggyMessage>>);
     // The page gets new props without a remount, so browser Back or Forward
     // would otherwise leave a message from another page open.
-    use_effect(use_reactive!(|(
+    let _: Effect = use_effect(use_reactive!(|(
         stream_id,
         topic_id,
         partition_id,
         offset,
     )| {
-        let _route = (stream_id, topic_id, partition_id, offset);
+        let _: (u32, u32, u32, Option<u64>) = (stream_id, topic_id, partition_id, offset);
         inspecting.set(None);
     }));
 
@@ -203,7 +203,7 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
             MessageInspector {
                 key: "{message.header.offset}",
                 message,
-                on_close: move |_| inspecting.set(None),
+                on_close: move |()| inspecting.set(None),
             }
         }
     }

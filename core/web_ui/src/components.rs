@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use dioxus::core::spawn_forever;
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 use web_sys::HtmlElement;
 use web_sys::wasm_bindgen::JsCast;
@@ -106,9 +106,9 @@ pub fn Modal(
         // Deferred until the page has applied this render, because the
         // opener is still inert while the dialog is being removed.
         if let Some(opener) = opener {
-            spawn_forever(async move {
+            let _: Task = spawn_forever(async move {
                 // Focus only saves the user a step, so a failure is ignored.
-                let _ = opener.focus();
+                let _: Option<()> = opener.focus().ok();
             });
         }
     });
