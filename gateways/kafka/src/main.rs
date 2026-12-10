@@ -266,6 +266,7 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
+    "IGGY_KAFKA_TOPIC_PARTITIONS",
     "IGGY_KAFKA_HTTP_ADDR",
 ];
 
@@ -473,9 +474,10 @@ fn load_config() -> Result<GatewayConfig, String> {
         config.group.initial_rebalance_delay = Duration::from_millis(millis);
     }
     config.auto_topic_creation = load_auto_topic_creation(bridge_enabled()?)?;
+    config.topic_partitions = load_topic_partitions(bridge_enabled()?)?;
     if config.auto_topic_creation.enabled {
         info!(
-            partitions = config.auto_topic_creation.partitions,
+            partitions = config.topic_partitions.unwrap_or(DEFAULT_TOPIC_PARTITIONS),
             "auto topic creation is on: a Metadata lookup of a missing topic creates it"
         );
     }
@@ -819,45 +821,61 @@ where
     Ok(value)
 }
 
-/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_*`. A partition count with creation off, or creation without a
-/// bridge to create through, is refused rather than silently ignored.
+/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`. Creation without a bridge to create through is
+/// refused rather than silently ignored.
 fn load_auto_topic_creation(bridge_enabled: bool) -> Result<AutoTopicCreationConfig, String> {
     let enabled = match env_var("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED") {
         Some(raw) => parse_bool("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", &raw)?,
         None => false,
     };
-    let partitions = env_var("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS");
-    if !enabled {
-        if partitions.is_some() {
-            return Err("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is set but \
-                 IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED is not true"
-                .to_string());
-        }
-        return Ok(AutoTopicCreationConfig::default());
-    }
-    if !bridge_enabled {
+    if enabled && !bridge_enabled {
         return Err(
             "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED needs IGGY_KAFKA_BRIDGE_ENABLED=true"
                 .to_string(),
         );
     }
-    let partitions = match partitions {
-        Some(raw) => {
-            let count: u32 = parse_positive("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", &raw)?;
-            if count > MAX_TOPIC_PARTITIONS {
-                return Err(format!(
-                    "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS {count} exceeds Iggy's per-topic \
-                     maximum {MAX_TOPIC_PARTITIONS}"
-                ));
-            }
-            count
+    Ok(AutoTopicCreationConfig { enabled })
+}
+
+/// `IGGY_KAFKA_TOPIC_PARTITIONS`, Kafka's `num.partitions`: the partitions of a topic created
+/// without a count, by auto topic creation or by a `CreateTopics` that sends -1.
+///
+/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` is its former name, from when only auto topic
+/// creation read the count, and still sets it. Two different counts, or a count without a bridge
+/// to create through, are refused rather than silently ignored.
+fn load_topic_partitions(bridge_enabled: bool) -> Result<Option<u32>, String> {
+    let (name, count) = match (
+        partition_count("IGGY_KAFKA_TOPIC_PARTITIONS")?,
+        partition_count("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS")?,
+    ) {
+        (None, None) => return Ok(None),
+        (Some(current), Some(former)) if current != former => {
+            return Err(format!(
+                "IGGY_KAFKA_TOPIC_PARTITIONS is {current} but its former name \
+                 IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is {former}: set one of them"
+            ));
         }
-        None => DEFAULT_TOPIC_PARTITIONS,
+        (Some(count), _) => ("IGGY_KAFKA_TOPIC_PARTITIONS", count),
+        (None, Some(count)) => ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", count),
     };
-    Ok(AutoTopicCreationConfig {
-        enabled,
-        partitions,
-    })
+    if !bridge_enabled {
+        return Err(format!("{name} needs IGGY_KAFKA_BRIDGE_ENABLED=true"));
+    }
+    Ok(Some(count))
+}
+
+/// The partition count that `key` holds, from 1 to Iggy's per-topic maximum.
+fn partition_count(key: &str) -> Result<Option<u32>, String> {
+    let Some(raw) = env_var(key) else {
+        return Ok(None);
+    };
+    let count: u32 = parse_positive(key, &raw)?;
+    if count > MAX_TOPIC_PARTITIONS {
+        return Err(format!(
+            "{key} {count} exceeds Iggy's per-topic maximum {MAX_TOPIC_PARTITIONS}"
+        ));
+    }
+    Ok(Some(count))
 }
 
 /// Wait for Ctrl-C (SIGINT) or, on Unix, SIGTERM (`docker stop`).
@@ -926,6 +944,9 @@ mod tests {
         clear_gateway_env();
         loaded
     }
+
+    /// The variables that one case of a table test sets.
+    type Vars = &'static [(&'static str, &'static str)];
 
     /// On by default beside SASL and the bridge, off with `0`, and refused where nothing reads it.
     #[test]
@@ -1193,23 +1214,92 @@ mod tests {
         ])
         .expect("a valid auto-creation config loads");
         assert!(config.auto_topic_creation.enabled);
-        assert_eq!(config.auto_topic_creation.partitions, 6);
+        assert_eq!(config.topic_partitions, Some(6));
+    }
+
+    /// The count no longer needs auto topic creation: a `CreateTopics` that sends -1 reads it too.
+    #[test]
+    #[serial]
+    fn given_topic_partitions_when_loading_config_should_read_the_count_under_either_name() {
+        let cases: [(Vars, Option<u32>); 4] = [
+            (&[], None),
+            (&[("IGGY_KAFKA_TOPIC_PARTITIONS", "48")], Some(48)),
+            (
+                &[("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "3")],
+                Some(3),
+            ),
+            (
+                &[
+                    ("IGGY_KAFKA_TOPIC_PARTITIONS", "6"),
+                    ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "6"),
+                ],
+                Some(6),
+            ),
+        ];
+        for (vars, expected) in cases {
+            let config = load_with(vars).unwrap_or_else(|error| panic!("{vars:?}: {error}"));
+            assert_eq!(config.topic_partitions, expected, "{vars:?}");
+            assert!(!config.auto_topic_creation.enabled, "{vars:?}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn given_invalid_topic_partitions_when_loading_config_should_refuse_and_name_them() {
+        let cases: [(Vars, &[&str]); 5] = [
+            (
+                &[
+                    ("IGGY_KAFKA_TOPIC_PARTITIONS", "48"),
+                    ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "6"),
+                ],
+                &[
+                    "IGGY_KAFKA_TOPIC_PARTITIONS is 48",
+                    "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is 6",
+                ],
+            ),
+            (
+                &[("IGGY_KAFKA_TOPIC_PARTITIONS", "0")],
+                &["IGGY_KAFKA_TOPIC_PARTITIONS"],
+            ),
+            (
+                &[("IGGY_KAFKA_TOPIC_PARTITIONS", "1001")],
+                &["IGGY_KAFKA_TOPIC_PARTITIONS 1001"],
+            ),
+            (
+                &[
+                    ("IGGY_KAFKA_BRIDGE_ENABLED", "false"),
+                    ("IGGY_KAFKA_TOPIC_PARTITIONS", "4"),
+                ],
+                &["IGGY_KAFKA_TOPIC_PARTITIONS needs IGGY_KAFKA_BRIDGE_ENABLED"],
+            ),
+            (
+                &[
+                    ("IGGY_KAFKA_BRIDGE_ENABLED", "false"),
+                    ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "4"),
+                ],
+                &["IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS needs IGGY_KAFKA_BRIDGE_ENABLED"],
+            ),
+        ];
+        for (vars, named) in cases {
+            let error = load_with(vars)
+                .err()
+                .unwrap_or_else(|| panic!("{vars:?} must be refused"));
+            for part in named {
+                assert!(error.contains(part), "{vars:?}: {error}");
+            }
+        }
     }
 
     #[test]
     #[serial]
     fn given_an_invalid_auto_create_setting_when_loading_config_should_refuse_and_name_it() {
-        let cases: [(&[(&str, &str)], &str); 4] = [
+        let cases: [(&[(&str, &str)], &str); 3] = [
             (
                 &[
                     ("IGGY_KAFKA_BRIDGE_ENABLED", "false"),
                     ("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", "true"),
                 ],
                 "IGGY_KAFKA_BRIDGE_ENABLED",
-            ),
-            (
-                &[("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "3")],
-                "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
             ),
             (
                 &[

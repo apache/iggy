@@ -153,6 +153,7 @@ pub async fn handle(
         api_version,
         validate_only: req.validate_only,
         node_id: state.node_id,
+        default_partitions: state.default_topic_partitions(),
         context: ConfigContext::of(bridge, state.max_frame_size),
     };
     let results = create_all_topics(
@@ -273,20 +274,25 @@ async fn create_one_topic(
         .with_error_message(None);
     let kafka_topic = topic.name.as_str();
 
-    let (partition_count, settings) =
-        match local_shape_error(topic, request.node_id, &request.context) {
-            Ok(planned) => planned,
-            Err((error_code, error_message)) => {
-                return match bridge.get_kafka_topic(kafka_topic).await {
-                    Ok(Some(_existing)) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
-                    // A failed existence probe doesn't get to mask a real, independently-valid
-                    // rejection - the request has a local defect either way.
-                    Ok(None) | Err(_) => result
-                        .with_error_code(error_code)
-                        .with_error_message(error_message),
-                };
-            }
-        };
+    let planned = local_shape_error(
+        topic,
+        request.node_id,
+        request.default_partitions,
+        &request.context,
+    );
+    let (partition_count, settings) = match planned {
+        Ok(planned) => planned,
+        Err((error_code, error_message)) => {
+            return match bridge.get_kafka_topic(kafka_topic).await {
+                Ok(Some(_existing)) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
+                // A failed existence probe doesn't get to mask a real, independently-valid
+                // rejection - the request has a local defect either way.
+                Ok(None) | Err(_) => result
+                    .with_error_code(error_code)
+                    .with_error_message(error_message),
+            };
+        }
+    };
 
     // Kafka reports the factor the topic got. A real create gets it from Iggy. A `validate_only`
     // answer and a replayed create take the default the gateway read last for -1, and report -1
@@ -366,6 +372,8 @@ struct TopicsRequest<'a> {
     api_version: i16,
     validate_only: bool,
     node_id: i32,
+    /// Kafka's `num.partitions`: the count of a topic that sends -1 as its own.
+    default_partitions: u32,
     context: ConfigContext<'a>,
 }
 
@@ -388,6 +396,7 @@ fn log_created(kafka_topic: &str, settings: &KafkaTopicSettings) {
 fn local_shape_error(
     topic: &CreatableTopic,
     node_id: i32,
+    default_partitions: u32,
     context: &ConfigContext<'_>,
 ) -> core::result::Result<(u32, KafkaTopicSettings), (i16, Option<StrBytes>)> {
     let replication_factor = u32::try_from(topic.replication_factor)
@@ -402,11 +411,12 @@ fn local_shape_error(
         replication_factor.or(context.default_replication_factor),
     )
     .map_err(|fault| (ERROR_INVALID_CONFIG, Some(StrBytes::from(fault.message()))))?;
-    let partition_count = validate_create_topic_shape(topic, node_id).map_err(|code| {
-        let reason = (code == ERROR_INVALID_REPLICATION_FACTOR)
-            .then(|| StrBytes::from(replication_factor_reason(topic.replication_factor, None)));
-        (code, reason)
-    })?;
+    let partition_count =
+        validate_create_topic_shape(topic, node_id, default_partitions).map_err(|code| {
+            let reason = (code == ERROR_INVALID_REPLICATION_FACTOR)
+                .then(|| StrBytes::from(replication_factor_reason(topic.replication_factor, None)));
+            (code, reason)
+        })?;
     let settings = KafkaTopicSettings {
         replication_factor,
         ..settings
@@ -594,10 +604,12 @@ fn bridge_error_result(
 /// With no assignments, `num_partitions = -1` / `replication_factor = -1` mean "use the broker
 /// default" at every version. The Java client refuses to send them below v4, but Kafka's
 /// controller never checks the version (`ReplicationControlManager.createTopic`), and
-/// `KafkaJS` `createTopics()` sends both at v3.
+/// `KafkaJS` `createTopics()` sends both at v3. `default_partitions` is that default for the
+/// count: `num.partitions`, which auto topic creation uses too.
 fn validate_create_topic_shape(
     topic: &CreatableTopic,
     node_id: i32,
+    default_partitions: u32,
 ) -> core::result::Result<u32, i16> {
     if !topic.assignments.is_empty() {
         if topic.num_partitions != -1 || topic.replication_factor != -1 {
@@ -635,12 +647,8 @@ fn validate_create_topic_shape(
         return Err(ERROR_INVALID_REPLICATION_FACTOR);
     }
 
-    let partition_count = if topic.num_partitions > 0 {
-        u32::try_from(topic.num_partitions).unwrap_or(DEFAULT_TOPIC_PARTITIONS)
-    } else {
-        DEFAULT_TOPIC_PARTITIONS
-    };
-    Ok(partition_count)
+    // Only -1 is still below 1 here, and it asks for the broker default.
+    Ok(u32::try_from(topic.num_partitions).unwrap_or(default_partitions))
 }
 
 /// Real Kafka requires a manual `assignments` list's partition indices to be exactly
@@ -814,7 +822,12 @@ mod tests {
     fn shape(
         topic: &CreatableTopic,
     ) -> core::result::Result<(u32, KafkaTopicSettings), (i16, Option<StrBytes>)> {
-        local_shape_error(topic, NODE_ID, &context(&TopicDefaults::default(), None))
+        local_shape_error(
+            topic,
+            NODE_ID,
+            DEFAULT_TOPIC_PARTITIONS,
+            &context(&TopicDefaults::default(), None),
+        )
     }
 
     #[test]
@@ -832,7 +845,13 @@ mod tests {
         assert!(shape(&defaulted).is_ok(), "the default factor is not known");
         let defaults = TopicDefaults::default();
         assert!(
-            local_shape_error(&defaulted, NODE_ID, &context(&defaults, Some(1))).is_err(),
+            local_shape_error(
+                &defaulted,
+                NODE_ID,
+                DEFAULT_TOPIC_PARTITIONS,
+                &context(&defaults, Some(1))
+            )
+            .is_err(),
             "a default factor of 1 has a majority of 1"
         );
     }
@@ -866,29 +885,62 @@ mod tests {
     #[test]
     fn explicit_partitions_and_replication_resolve_as_given() {
         let topic = creatable_topic(3, 1);
-        assert_eq!(validate_create_topic_shape(&topic, NODE_ID), Ok(3));
+        assert_eq!(
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
+            Ok(3)
+        );
     }
 
     #[test]
     fn broker_default_sentinels_with_no_assignments_resolve_to_the_default_count() {
         assert_eq!(
-            validate_create_topic_shape(&creatable_topic(-1, -1), NODE_ID),
+            validate_create_topic_shape(
+                &creatable_topic(-1, -1),
+                NODE_ID,
+                DEFAULT_TOPIC_PARTITIONS
+            ),
             Ok(DEFAULT_TOPIC_PARTITIONS)
         );
         assert_eq!(
-            validate_create_topic_shape(&creatable_topic(-1, 1), NODE_ID),
+            validate_create_topic_shape(&creatable_topic(-1, 1), NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Ok(DEFAULT_TOPIC_PARTITIONS)
         );
         assert_eq!(
-            validate_create_topic_shape(&creatable_topic(4, -1), NODE_ID),
+            validate_create_topic_shape(&creatable_topic(4, -1), NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Ok(4)
+        );
+    }
+
+    /// `num.partitions` fills in only a count the request leaves to the broker.
+    #[test]
+    fn given_a_configured_default_count_should_use_it_only_when_the_request_names_none() {
+        let configured = 48;
+        assert_eq!(
+            validate_create_topic_shape(&creatable_topic(-1, -1), NODE_ID, configured),
+            Ok(configured)
+        );
+        assert_eq!(
+            validate_create_topic_shape(&creatable_topic(4, -1), NODE_ID, configured),
+            Ok(4)
+        );
+        let assigned = creatable_topic(-1, -1).with_assignments(vec![assignment(0), assignment(1)]);
+        assert_eq!(
+            validate_create_topic_shape(&assigned, NODE_ID, configured),
+            Ok(2)
+        );
+        assert_eq!(
+            validate_create_topic_shape(&creatable_topic(0, 1), NODE_ID, configured),
+            Err(ERROR_INVALID_PARTITIONS)
         );
     }
 
     #[test]
     fn broker_default_sentinels_with_a_manual_assignment_take_its_length() {
         let topic = creatable_topic(-1, -1).with_assignments(vec![assignment(0), assignment(1)]);
-        assert_eq!(validate_create_topic_shape(&topic, NODE_ID), Ok(2));
+        assert_eq!(
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
+            Ok(2)
+        );
     }
 
     #[test]
@@ -898,9 +950,12 @@ mod tests {
         let other =
             creatable_topic(-1, -1).with_assignments(vec![assignment_with_replicas(0, vec![1])]);
 
-        assert_eq!(validate_create_topic_shape(&own, 2), Ok(1));
         assert_eq!(
-            validate_create_topic_shape(&other, 2),
+            validate_create_topic_shape(&own, 2, DEFAULT_TOPIC_PARTITIONS),
+            Ok(1)
+        );
+        assert_eq!(
+            validate_create_topic_shape(&other, 2, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICA_ASSIGNMENT)
         );
     }
@@ -910,7 +965,7 @@ mod tests {
         let topic =
             creatable_topic(-1, -1).with_assignments(vec![assignment_with_replicas(0, vec![])]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICA_ASSIGNMENT)
         );
     }
@@ -920,7 +975,7 @@ mod tests {
         let topic =
             creatable_topic(-1, -1).with_assignments(vec![assignment_with_replicas(0, vec![1, 1])]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICA_ASSIGNMENT)
         );
     }
@@ -932,7 +987,7 @@ mod tests {
         let topic =
             creatable_topic(-1, -1).with_assignments(vec![assignment_with_replicas(0, vec![7])]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICA_ASSIGNMENT)
         );
     }
@@ -941,7 +996,7 @@ mod tests {
     fn zero_partitions_is_rejected_regardless_of_version() {
         let topic = creatable_topic(0, 1);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_PARTITIONS)
         );
     }
@@ -950,7 +1005,7 @@ mod tests {
     fn zero_replication_factor_is_rejected_regardless_of_version() {
         let topic = creatable_topic(1, 0);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICATION_FACTOR)
         );
     }
@@ -959,13 +1014,17 @@ mod tests {
     fn given_a_replication_factor_iggy_can_store_should_accept_it() {
         for factor in [1, 2, 3, 32] {
             assert_eq!(
-                validate_create_topic_shape(&creatable_topic(1, factor), NODE_ID),
+                validate_create_topic_shape(
+                    &creatable_topic(1, factor),
+                    NODE_ID,
+                    DEFAULT_TOPIC_PARTITIONS
+                ),
                 Ok(1),
                 "{factor}"
             );
         }
         assert_eq!(
-            validate_create_topic_shape(&creatable_topic(1, 33), NODE_ID),
+            validate_create_topic_shape(&creatable_topic(1, 33), NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REPLICATION_FACTOR)
         );
     }
@@ -1013,14 +1072,17 @@ mod tests {
     #[test]
     fn replication_factor_of_exactly_one_is_accepted() {
         let topic = creatable_topic(1, 1);
-        assert_eq!(validate_create_topic_shape(&topic, NODE_ID), Ok(1));
+        assert_eq!(
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
+            Ok(1)
+        );
     }
 
     #[test]
     fn partition_count_at_the_cap_is_accepted() {
         let topic = creatable_topic(i32::try_from(MAX_TOPIC_PARTITIONS).unwrap(), 1);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Ok(MAX_TOPIC_PARTITIONS)
         );
     }
@@ -1033,7 +1095,7 @@ mod tests {
         // (`bridge/error.rs::too_many_partitions_maps_to_invalid_request_not_invalid_partitions`).
         let topic = creatable_topic(i32::try_from(MAX_TOPIC_PARTITIONS).unwrap() + 1, 1);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REQUEST)
         );
     }
@@ -1047,7 +1109,7 @@ mod tests {
         // which one would win if it did.
         let topic = creatable_topic(2, 1).with_assignments(vec![assignment(0), assignment(1)]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REQUEST)
         );
     }
@@ -1056,7 +1118,7 @@ mod tests {
     fn explicit_num_partitions_disagreeing_with_assignments_length_is_also_rejected() {
         let topic = creatable_topic(3, 1).with_assignments(vec![assignment(0), assignment(1)]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REQUEST)
         );
     }
@@ -1066,7 +1128,7 @@ mod tests {
      {
         let topic = creatable_topic(-1, 1).with_assignments(vec![assignment(0), assignment(1)]);
         assert_eq!(
-            validate_create_topic_shape(&topic, NODE_ID),
+            validate_create_topic_shape(&topic, NODE_ID, DEFAULT_TOPIC_PARTITIONS),
             Err(ERROR_INVALID_REQUEST)
         );
     }

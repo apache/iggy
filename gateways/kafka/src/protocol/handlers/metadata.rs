@@ -348,7 +348,7 @@ fn auto_create_missing(
         } else if !is_valid_kafka_topic_name(name) {
             result.error_code = ERROR_INVALID_TOPIC_EXCEPTION;
         } else if !is_internal_topic_name(name) && !bridge.aliases_an_override(name) {
-            let _started = creator.start(bridge, name);
+            let _started = creator.start(bridge, name, state.default_topic_partitions());
         }
     }
 }
@@ -844,11 +844,7 @@ mod tests {
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
         )
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: 1,
-        })
-        .expect("a valid partition count");
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
         let body = Bytes::from_static(&[
             0x00, 0x00, 0x00, 0x01, // one topic
             0x00, 0x06, b'o', b'r', b'd', b'e', b'r', b's',

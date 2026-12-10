@@ -463,10 +463,8 @@ const NO_CREATE_WAIT: Duration = Duration::from_millis(500);
 
 fn auto_creating(state: GatewayState) -> GatewayState {
     state
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: AUTO_CREATED_PARTITIONS,
-        })
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true })
+        .with_topic_partitions(Some(AUTO_CREATED_PARTITIONS))
         .expect("a valid partition count")
 }
 

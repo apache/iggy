@@ -48,7 +48,9 @@ stream = "billing"
 topic = "orders_v2"
 ```
 
-Topic auto-creation is disabled by default. Enable `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` only when Metadata requests are allowed to create missing topics. `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` defaults to one and cannot exceed 1000.
+Topic auto-creation is disabled by default. Enable `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` only when Metadata requests are allowed to create missing topics.
+
+`IGGY_KAFKA_TOPIC_PARTITIONS` is Kafka's `num.partitions`. An auto-created topic gets that many partitions, and so does a CreateTopics request that leaves the count to the broker. It defaults to one and cannot exceed 1000. `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` is its former name and still sets the same count.
 
 ## Supported operations
 

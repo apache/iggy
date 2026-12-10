@@ -40,8 +40,8 @@ use crate::bridge::topic_settings::{
     KafkaTopicSettings, TopicConfigSnapshot, TopicConfigUpdate, replication_factor_of,
 };
 
-/// Partitions of a topic whose creator leaves the count to the broker: Kafka's own
-/// `num.partitions` default.
+/// Kafka's own `num.partitions` default: the partitions of a topic whose creator leaves the count
+/// to the broker, while no operator set `IGGY_KAFKA_TOPIC_PARTITIONS`.
 pub const DEFAULT_TOPIC_PARTITIONS: u32 = 1;
 
 /// Iggy's own server-side cap on the partitions one create or one add names

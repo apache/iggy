@@ -32,10 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::bridge::{
-    BridgeError, DEFAULT_TOPIC_PARTITIONS, IggyBridge, MAX_TOPIC_PARTITIONS, TopicCreationOutcome,
-};
-use crate::error::KafkaProtocolError;
+use crate::bridge::{BridgeError, IggyBridge, TopicCreationOutcome};
 
 /// Creations one gateway runs at once.
 ///
@@ -70,25 +67,16 @@ const REPEAT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// Names [`FailureWarnings`] remembers. A failure past it warns without being remembered.
 const MAX_WARNED_NAMES: usize = 1024;
 
-/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` (Kafka's `auto.create.topics.enable`) and
-/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS`.
+/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` (Kafka's `auto.create.topics.enable`).
 ///
 /// Off by default, unlike Kafka: a gateway that started creating topics on its own after an
 /// upgrade would surprise operators who rely on `CreateTopics` being the only way in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// It holds no partition count. As in Kafka, a created topic gets `num.partitions`, the count a
+/// `CreateTopics` without one gets too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoTopicCreationConfig {
     pub enabled: bool,
-    /// From 1 to [`MAX_TOPIC_PARTITIONS`].
-    pub partitions: u32,
-}
-
-impl Default for AutoTopicCreationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            partitions: DEFAULT_TOPIC_PARTITIONS,
-        }
-    }
 }
 
 /// The topics Kafka creates for its own coordinators (`Topic.GROUP_METADATA_TOPIC_NAME`,
@@ -108,9 +96,8 @@ pub(crate) fn is_internal_topic_name(kafka_topic: &str) -> bool {
 }
 
 /// Topics this gateway is creating on behalf of `Metadata` lookups.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct AutoTopicCreator {
-    partitions: u32,
     in_flight: Arc<Mutex<HashSet<Arc<str>>>>,
     warnings: Arc<FailureWarnings>,
     tasks: TaskTracker,
@@ -118,31 +105,17 @@ pub(crate) struct AutoTopicCreator {
 }
 
 impl AutoTopicCreator {
-    /// # Errors
-    ///
-    /// [`KafkaProtocolError::InvalidConfig`] unless `partitions` is from 1 to
-    /// [`MAX_TOPIC_PARTITIONS`].
-    pub(crate) fn new(partitions: u32) -> Result<Self, KafkaProtocolError> {
-        if partitions == 0 || partitions > MAX_TOPIC_PARTITIONS {
-            return Err(KafkaProtocolError::InvalidConfig(format!(
-                "auto topic creation partitions must be from 1 to {MAX_TOPIC_PARTITIONS}, got \
-                 {partitions}"
-            )));
-        }
-        Ok(Self {
-            partitions,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
-            warnings: Arc::default(),
-            tasks: TaskTracker::new(),
-            cancel: CancellationToken::new(),
-        })
-    }
-
-    /// Starts creating `kafka_topic` in the background, unless it is already being created, it
-    /// failed less than [`FAILED_CREATION_BACKOFF`] (or [`REFUSED_CREATION_BACKOFF`]) ago,
-    /// [`MAX_IN_FLIGHT_CREATIONS`] are running, or shutdown began. Returns whether it started one.
-    /// The caller answers `UNKNOWN_TOPIC_OR_PARTITION` either way.
-    pub(crate) fn start(&self, bridge: &Arc<IggyBridge>, kafka_topic: &str) -> bool {
+    /// Starts creating `kafka_topic` with `partitions` partitions in the background, unless it is
+    /// already being created, it failed less than [`FAILED_CREATION_BACKOFF`] (or
+    /// [`REFUSED_CREATION_BACKOFF`]) ago, [`MAX_IN_FLIGHT_CREATIONS`] are running, or shutdown
+    /// began. Returns whether it started one. The caller answers `UNKNOWN_TOPIC_OR_PARTITION`
+    /// either way.
+    pub(crate) fn start(
+        &self,
+        bridge: &Arc<IggyBridge>,
+        kafka_topic: &str,
+        partitions: u32,
+    ) -> bool {
         if self.cancel.is_cancelled() {
             return false;
         }
@@ -150,7 +123,6 @@ impl AutoTopicCreator {
             return false;
         };
         let bridge = Arc::clone(bridge);
-        let partitions = self.partitions;
         let cancel = self.cancel.clone();
         let warnings = Arc::clone(&self.warnings);
         self.tasks.spawn(async move {
@@ -317,11 +289,11 @@ mod tests {
     /// and stays in flight for exactly that long.
     #[tokio::test(start_paused = true)]
     async fn given_a_topic_being_created_when_it_is_named_again_should_not_start_it_twice() {
-        let creator = AutoTopicCreator::new(1).expect("a valid partition count");
+        let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
 
-        assert!(creator.start(&bridge, "orders"));
-        assert!(!creator.start(&bridge, "orders"));
+        assert!(creator.start(&bridge, "orders", 1));
+        assert!(!creator.start(&bridge, "orders", 1));
         tokio::task::yield_now().await;
 
         assert_eq!(creator.in_flight(), 1);
@@ -329,24 +301,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn given_the_in_flight_cap_when_more_topics_are_named_should_start_only_up_to_it() {
-        let creator = AutoTopicCreator::new(1).expect("a valid partition count");
+        let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
 
         for index in 0..MAX_IN_FLIGHT_CREATIONS {
-            assert!(creator.start(&bridge, &format!("topic-{index}")));
+            assert!(creator.start(&bridge, &format!("topic-{index}"), 1));
         }
 
-        assert!(!creator.start(&bridge, "one-too-many"));
+        assert!(!creator.start(&bridge, "one-too-many", 1));
 
         assert_eq!(creator.in_flight(), MAX_IN_FLIGHT_CREATIONS);
     }
 
     #[tokio::test(start_paused = true)]
     async fn given_a_failed_creation_when_the_backoff_passes_should_allow_another_attempt() {
-        let creator = AutoTopicCreator::new(1).expect("a valid partition count");
+        let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
 
-        assert!(creator.start(&bridge, "orders"));
+        assert!(creator.start(&bridge, "orders", 1));
         tokio::task::yield_now().await;
         tokio::time::sleep(FAILED_CREATION_BACKOFF / 2).await;
         assert_eq!(creator.in_flight(), 1, "still backing off");
@@ -354,15 +326,15 @@ mod tests {
         tokio::time::sleep(FAILED_CREATION_BACKOFF).await;
         tokio::task::yield_now().await;
         assert_eq!(creator.in_flight(), 0);
-        assert!(creator.start(&bridge, "orders"));
+        assert!(creator.start(&bridge, "orders", 1));
     }
 
     /// The creation is in its backoff when shutdown begins, so only cancelling it ends it sooner.
     #[tokio::test(start_paused = true)]
     async fn given_a_running_creation_when_shutting_down_should_cancel_it_and_wait_for_it() {
-        let creator = AutoTopicCreator::new(1).expect("a valid partition count");
+        let creator = AutoTopicCreator::default();
         let bridge = Arc::new(IggyBridge::offline());
-        assert!(creator.start(&bridge, "orders"));
+        assert!(creator.start(&bridge, "orders", 1));
         tokio::task::yield_now().await;
 
         let began = Instant::now();
@@ -378,7 +350,7 @@ mod tests {
             "the task ended and released its name"
         );
         assert!(
-            !creator.start(&bridge, "orders"),
+            !creator.start(&bridge, "orders", 1),
             "nothing starts after shutdown"
         );
     }
@@ -444,11 +416,7 @@ mod tests {
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
         )
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: 1,
-        })
-        .expect("a valid partition count")
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true })
     }
 
     #[tokio::test(start_paused = true)]
@@ -456,7 +424,7 @@ mod tests {
         let bridge = Arc::new(IggyBridge::offline());
         let state = gateway_with(&bridge);
         let creator = state.auto_topic_creation.as_ref().expect("creation is on");
-        assert!(creator.start(&bridge, "orders"));
+        assert!(creator.start(&bridge, "orders", 1));
         tokio::task::yield_now().await;
 
         state.shutdown_auto_topic_creation(SHUTDOWN_WAIT).await;
@@ -473,13 +441,6 @@ mod tests {
         state.shutdown_auto_topic_creation(SHUTDOWN_WAIT).await;
 
         assert!(bridge.holds_auto_create_client().await);
-    }
-
-    #[test]
-    fn given_a_partition_count_outside_iggys_range_should_refuse_to_build() {
-        assert!(AutoTopicCreator::new(0).is_err());
-        assert!(AutoTopicCreator::new(MAX_TOPIC_PARTITIONS + 1).is_err());
-        assert!(AutoTopicCreator::new(MAX_TOPIC_PARTITIONS).is_ok());
     }
 
     #[test]
