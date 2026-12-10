@@ -36,8 +36,8 @@ use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
     GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
-    GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::primitives::page::{WirePageCursor, WirePageQuery};
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -461,6 +461,9 @@ where
         GET_CONSUMER_GROUP_CODE => build_consumer_group_response(shard, body),
         GET_GEO_POSITIONS_CODE => Ok(NonReplicatedResponse::Bytes(
             crate::link_positions::build_geo_positions_response(shard, body, user_id)?.to_bytes(),
+        )),
+        GET_SHADOW_PARTITION_CODE => Ok(NonReplicatedResponse::Bytes(
+            crate::link_shadow::build_shadow_partition_response(shard, body, user_id)?.to_bytes(),
         )),
         GET_CONSUMER_GROUPS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_consumer_groups_response(shard, body)?.to_bytes(),

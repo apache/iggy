@@ -60,7 +60,7 @@ use std::collections::BTreeMap;
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::partitions::{
-    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, GetShadowPartitionRequest,
 };
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
@@ -337,8 +337,14 @@ impl OriginRecovery {
                 let prefix = topic.key.partition_prefix(partition_id);
                 if topic.geo_mode == TopicGeoMode::GeoLink {
                     probed.push(
-                        self.probe_linked(store, layout, &links, topic, prefix)
-                            .await?,
+                        self.probe_linked(
+                            (store, layout),
+                            &links,
+                            successor_cluster_uid,
+                            topic,
+                            prefix,
+                        )
+                        .await?,
                     );
                     continue;
                 }
@@ -511,16 +517,18 @@ impl OriginRecovery {
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic` above the trim point of its manifest, and ask every linked peer what its shadow holds past them.
+    /// `topic` above the trim point of its manifest, and ask every linked
+    /// peer what its shadow holds past them, or past the trim point when
+    /// retention removed every segment.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
     /// more than the recovery can take, see [`link_tail::choose`].
     async fn probe_linked<S: ObjectStore>(
         &self,
-        store: &S,
-        layout: &KeyLayout,
+        (store, layout): (&S, &KeyLayout),
         links: &PeerLinks,
+        successor_cluster_uid: u128,
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
     ) -> Result<ProbedPartition, OriginRecoveryError> {
@@ -537,14 +545,18 @@ impl OriginRecovery {
         let store_end = walk.end();
         let partition_id = u32::try_from(prefix.partition_id)
             .map_err(|_| OriginRecoveryError::Unrestorable(topic.key))?;
-        let target = TailTarget::new(
-            &self.origin,
-            &topic.stream_name,
-            &topic.topic_name,
-            partition_id,
+        let target = TailTarget {
+            shadow: GetShadowPartitionRequest {
+                origin: self.origin.clone(),
+                stream_id: prefix.stream_id,
+                topic_id: prefix.topic_id,
+                created_revision: prefix.created_revision,
+                origin_cluster_uid: self.retired_cluster_uid,
+                successor_cluster_uid,
+                partition_id,
+            },
             store_end,
-        )
-        .ok_or(OriginRecoveryError::Unrestorable(topic.key))?;
+        };
         let mut peers = Vec::new();
         for origin in links.origins() {
             let answer = link_tail::probe(links, origin, &target).await;
@@ -597,30 +609,27 @@ impl OriginRecovery {
             TailChoice::Wait => unreachable!("a probe that waits plans nothing"),
         };
         let cutover = source.map_or(target.store_end, |(_, end)| end);
-        // A plan that does not decode, as one of an older format, is
-        // replaced.
-        let stored = match StoredRecoveryPlan::read(
-            store,
-            layout,
-            (successor_cluster_uid, retired),
-            &prefix,
-        )
-        .await
-        {
-            Ok(Some(StoredRecoveryPlan::Linked(plan))) => Some(plan),
-            Ok(Some(StoredRecoveryPlan::Placed(_)) | None)
-            | Err(ObjectStoreError::Malformed(_)) => None,
-            Err(error) => return Err(error.into()),
-        };
+        let stored =
+            stored_link_plan((store, layout), (successor_cluster_uid, retired), &prefix).await?;
         let tail_from = source.map(|(peer, _)| peers[peer].0.clone());
         let plan = match stored {
-            Some(plan) if plan.segments == walk.segments && plan.cutover() == cutover => plan,
+            Some(plan)
+                if plan.trim_point == walk.trim_point
+                    && plan.segments == walk.segments
+                    && plan.cutover() == cutover =>
+            {
+                plan
+            }
             stale => {
                 let attempt = rand::random::<u128>();
                 let tail = match source {
                     Some((peer, end)) => {
                         let (origin, answer) = &peers[peer];
-                        let PeerAnswer::Holds { incarnation, .. } = answer else {
+                        let PeerAnswer::Holds {
+                            shadow: Some(shadow),
+                            ..
+                        } = answer
+                        else {
                             unreachable!("a tail comes only from a peer that holds one");
                         };
                         let pages = TailPageWriter::new(
@@ -631,7 +640,7 @@ impl OriginRecovery {
                         link_tail::pull(
                             links,
                             (origin, &target),
-                            (end, *incarnation),
+                            (end, *shadow),
                             (store, layout),
                             pages,
                         )
@@ -649,6 +658,7 @@ impl OriginRecovery {
                     retired_cluster_uid: retired,
                     attempt,
                     prefix,
+                    trim_point: walk.trim_point,
                     segments: walk.segments.clone(),
                     tail,
                 };
@@ -670,6 +680,30 @@ impl OriginRecovery {
             tail_from,
             link_loss_accepted,
         })
+    }
+}
+
+/// The `geo_link` plan of `prefix` that an earlier attempt stored, `None`
+/// without one. A plan that does not decode, as one of an older format, is
+/// replaced.
+async fn stored_link_plan<S: ObjectStore>(
+    (store, layout): (&S, &KeyLayout),
+    (successor_cluster_uid, retired_cluster_uid): (u128, u128),
+    prefix: &ObjectPrefix,
+) -> Result<Option<LinkRecoveryPlan>, OriginRecoveryError> {
+    match StoredRecoveryPlan::read(
+        store,
+        layout,
+        (successor_cluster_uid, retired_cluster_uid),
+        prefix,
+    )
+    .await
+    {
+        Ok(Some(StoredRecoveryPlan::Linked(plan))) => Ok(Some(plan)),
+        Ok(Some(StoredRecoveryPlan::Placed(_)) | None) | Err(ObjectStoreError::Malformed(_)) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

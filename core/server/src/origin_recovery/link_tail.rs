@@ -21,8 +21,12 @@
 //! linked batch, so the bytes are the ones the retired cluster stored, at its
 //! offsets and with its timestamps.
 //!
-//! The recovery asks every linked peer where its shadow of the partition
-//! ends, and reads the tail from the one that holds the most. It goes on
+//! The recovery asks every linked peer where it holds the shadow of the
+//! partition, named by the retired cluster, its stream and topic ids and
+//! the topic's creation revision, so a shadow of an earlier topic of the
+//! same name never answers. It then asks where that shadow ends, pinned to
+//! the shadow partition's incarnation, and reads the tail from the peer that
+//! holds the most. It goes on
 //! only once it knows what every peer holds: a peer that gave no answer can
 //! hold the longest tail, and a partition that restarts below what a shadow
 //! holds writes other messages at offsets that shadow already took. Until
@@ -31,11 +35,13 @@
 
 use std::time::Duration;
 
+use iggy_binary_protocol::codes::GET_SHADOW_PARTITION_CODE;
 use iggy_binary_protocol::linked::carries_linked_flags;
+use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
+use iggy_binary_protocol::responses::partitions::ShadowPartitionResponse;
 use iggy_binary_protocol::{WireConsumer, WireIdentifier};
 use iggy_common::IggyError;
 use iggy_object_store::{KeyLayout, ObjectStore, ObjectStoreError};
-use metadata::stm::shadow::shadow_stream_name;
 use partitions::{TailPage, TailPageWriter};
 use peer_link::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError,
@@ -49,47 +55,31 @@ const READ_COUNT: u32 = 100_000;
 /// The consumer the reads name. They store no offset.
 const READ_CONSUMER: u32 = 1;
 
-/// The partition of a retired `geo_link` topic whose tail a recovery reads,
-/// as the shadow topics of the peers name it.
+/// The partition of a retired `geo_link` topic whose tail a recovery reads.
 #[derive(Debug, Clone)]
 pub(super) struct TailTarget {
-    /// The shadow stream of the topic's stream in every peer.
-    pub shadow_stream: String,
-    pub topic_name: String,
-    pub partition_id: u32,
+    /// The partition as the retired cluster wrote it, which names its shadow
+    /// in every peer.
+    pub shadow: GetShadowPartitionRequest,
     /// Where the tail starts.
     pub store_end: u64,
 }
 
-impl TailTarget {
-    /// `None` for a stream whose shadow stream name would be too long, which
-    /// no peer can hold.
-    pub(super) fn new(
-        own_origin: &str,
-        stream_name: &str,
-        topic_name: &str,
-        partition_id: u32,
-        store_end: u64,
-    ) -> Option<Self> {
-        Some(Self {
-            shadow_stream: shadow_stream_name(own_origin, stream_name)?,
-            topic_name: topic_name.to_owned(),
-            partition_id,
-            store_end,
-        })
-    }
+/// Where a peer holds the shadow of a partition: the ids of its stream and
+/// topic there, and the partition's incarnation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ShadowPartition {
+    pub stream_id: u32,
+    pub topic_id: u32,
+    pub incarnation: u64,
+}
 
-    fn request(
-        &self,
-        start: u64,
-        incarnation: Option<u64>,
-        max_bytes: u32,
-    ) -> Result<FetchRequest, String> {
-        let invalid = |_| "the names of the shadow topic are not valid names".to_owned();
-        Ok(FetchRequest {
+impl TailTarget {
+    fn request(&self, shadow: ShadowPartition, start: u64, max_bytes: u32) -> FetchRequest {
+        FetchRequest {
             consumer: WireConsumer::consumer(WireIdentifier::numeric(READ_CONSUMER)),
-            stream_id: WireIdentifier::named(&self.shadow_stream).map_err(invalid)?,
-            topic_id: WireIdentifier::named(&self.topic_name).map_err(invalid)?,
+            stream_id: WireIdentifier::numeric(shadow.stream_id),
+            topic_id: WireIdentifier::numeric(shadow.topic_id),
             wait: Duration::ZERO,
             min_count: 1,
             count: READ_COUNT,
@@ -97,13 +87,13 @@ impl TailTarget {
             auto_commit: false,
             metadata_op: 0,
             targets: vec![FetchTarget {
-                partition_id: self.partition_id,
+                partition_id: self.shadow.partition_id,
                 start: FetchStart::Offset(start),
                 max_bytes,
-                incarnation,
+                incarnation: Some(shadow.incarnation),
                 owner_generation: 0,
             }],
-        })
+        }
     }
 }
 
@@ -111,9 +101,12 @@ impl TailTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PeerAnswer {
     /// The shadow holds every offset from the store's end up to `end`,
-    /// exclusive, in the partition history `incarnation`. An `end` at the
-    /// store's end holds nothing past it.
-    Holds { end: u64, incarnation: u64 },
+    /// exclusive. An `end` at the store's end holds nothing past it, and so
+    /// does a peer that holds no shadow, `None`.
+    Holds {
+        end: u64,
+        shadow: Option<ShadowPartition>,
+    },
     /// The shadow's first offset past the store's end is `first`, above it,
     /// so it cannot continue the log, and it holds offsets up to `end`,
     /// exclusive.
@@ -177,24 +170,47 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
     }
 }
 
-/// Ask the peer `origin` where its shadow of `target` ends.
+/// Ask the peer `origin` where it holds the shadow of `target`, and where
+/// that shadow ends.
 pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) -> PeerAnswer {
     let verified = match links.verified(origin).await {
         Ok(verified) => verified,
         Err(unusable) => return PeerAnswer::NoAnswer(unusable.to_string()),
     };
-    let request = match target.request(target.store_end, None, READ_BYTES) {
-        Ok(request) => request,
-        Err(reason) => return PeerAnswer::NoAnswer(reason),
-    };
-    let answer = match verified.link().fetch(&request).await {
-        Ok(partitions) => partitions.first().map_or_else(
-            || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
-            |partition| answer_of(partition, target.store_end),
-        ),
+    let held = verified
+        .link()
+        .call(GET_SHADOW_PARTITION_CODE, &target.shadow)
+        .await;
+    let answer = match held {
+        Ok(ShadowPartitionResponse::NotHeld) => PeerAnswer::Holds {
+            end: target.store_end,
+            shadow: None,
+        },
+        Ok(ShadowPartitionResponse::Held {
+            stream_id,
+            topic_id,
+            incarnation,
+        }) => {
+            let shadow = ShadowPartition {
+                stream_id,
+                topic_id,
+                incarnation,
+            };
+            let request = target.request(shadow, target.store_end, READ_BYTES);
+            match verified.link().fetch(&request).await {
+                Ok(partitions) => partitions.first().map_or_else(
+                    || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
+                    |partition| answer_of(partition, target.store_end, shadow),
+                ),
+                Err(error) => {
+                    links.note_failure(origin, &error);
+                    failed(&error, target.store_end)
+                }
+            }
+        }
         Err(error) => {
             links.note_failure(origin, &error);
-            failed(&error, target.store_end)
+            PeerAnswer::NoAnswer(error.to_string())
         }
     };
     if verified.is_current() {
@@ -213,8 +229,9 @@ pub(super) enum PullError {
     Store(ObjectStoreError),
 }
 
-/// Read the batches of the shadow of `target` in the peer `origin` from the
-/// store's end up to `end`, whole and verified, back to back, and store them
+/// Read the batches of `shadow`, the shadow of `target` in the peer
+/// `origin`, from the store's end up to `end`, whole and verified, back to
+/// back, and store them
 /// in the pages of `pages`, one page in memory at a time. Returns the pages,
 /// which hold every offset up to `end` at least.
 ///
@@ -225,7 +242,7 @@ pub(super) enum PullError {
 pub(super) async fn pull<S: ObjectStore>(
     links: &PeerLinks,
     (origin, target): (&str, &TailTarget),
-    (end, incarnation): (u64, u64),
+    (end, shadow): (u64, ShadowPartition),
     (store, layout): (&S, &KeyLayout),
     mut pages: TailPageWriter,
 ) -> Result<Vec<TailPage>, PullError> {
@@ -236,9 +253,7 @@ pub(super) async fn pull<S: ObjectStore>(
     let mut read_at = target.store_end;
     let mut assembler = BatchAssembler::new();
     while pages.next_offset() < end {
-        let request = target
-            .request(read_at, Some(incarnation), READ_BYTES)
-            .map_err(PullError::Peer)?;
+        let request = target.request(shadow, read_at, READ_BYTES);
         let mut partitions = verified.link().fetch(&request).await.map_err(|error| {
             links.note_failure(origin, &error);
             PullError::Peer(error.to_string())
@@ -263,7 +278,7 @@ pub(super) async fn pull<S: ObjectStore>(
                     batch.first_offset()
                 )));
             }
-            if u64::from(target.partition_id) != batch.header().partition_id
+            if u64::from(target.shadow.partition_id) != batch.header().partition_id
                 || carries_linked_flags(batch.bytes())
             {
                 return Err(PullError::Peer(format!(
@@ -297,8 +312,9 @@ pub(super) async fn pull<S: ObjectStore>(
     pages.finish(store, layout).await.map_err(PullError::Store)
 }
 
-/// What the read of one partition says of the shadow from `store_end` on.
-fn answer_of(partition: &FetchedPartition, store_end: u64) -> PeerAnswer {
+/// What the read of one partition of `shadow` says of it from `store_end`
+/// on.
+fn answer_of(partition: &FetchedPartition, store_end: u64, shadow: ShadowPartition) -> PeerAnswer {
     if let Err(error) = &partition.status {
         return failed(error, store_end);
     }
@@ -315,7 +331,7 @@ fn answer_of(partition: &FetchedPartition, store_end: u64) -> PeerAnswer {
         }
         return PeerAnswer::Holds {
             end: store_end,
-            incarnation: partition.context.incarnation,
+            shadow: Some(shadow),
         };
     };
     if first.first_offset() != store_end || first.is_head_cut() {
@@ -326,12 +342,12 @@ fn answer_of(partition: &FetchedPartition, store_end: u64) -> PeerAnswer {
     }
     PeerAnswer::Holds {
         end: end.max(store_end),
-        incarnation: partition.context.incarnation,
+        shadow: Some(shadow),
     }
 }
 
-/// A peer that holds no shadow of the topic answered that it holds nothing
-/// past the store's end. Any other failure leaves what it holds unknown: a
+/// A shadow that went after the peer named it holds nothing past the
+/// store's end. Any other failure leaves what it holds unknown: a
 /// peer leaves out the section of a partition that cannot serve yet, or
 /// that its read quota refused for now, as [`LinkError::NotRead`].
 fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
@@ -349,7 +365,7 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
     if holds_nothing {
         PeerAnswer::Holds {
             end: store_end,
-            incarnation: 0,
+            shadow: None,
         }
     } else {
         PeerAnswer::NoAnswer(error.to_string())
@@ -362,11 +378,16 @@ mod tests {
     use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 
     const STORE_END: u64 = 100;
+    const SHADOW: ShadowPartition = ShadowPartition {
+        stream_id: 4,
+        topic_id: 2,
+        incarnation: 3,
+    };
 
     fn holds(end: u64) -> PeerAnswer {
         PeerAnswer::Holds {
             end,
-            incarnation: 3,
+            shadow: Some(SHADOW),
         }
     }
 
@@ -495,7 +516,7 @@ mod tests {
             failed(&missing, STORE_END),
             PeerAnswer::Holds {
                 end: STORE_END,
-                incarnation: 0
+                shadow: None
             }
         );
         for error in [
@@ -527,21 +548,21 @@ mod tests {
         };
 
         assert_eq!(
-            answer_of(&read(STORE_END - 1), STORE_END),
+            answer_of(&read(STORE_END - 1), STORE_END, SHADOW),
             PeerAnswer::Holds {
                 end: STORE_END,
-                incarnation: 0
+                shadow: Some(SHADOW)
             }
         );
         assert!(matches!(
-            answer_of(&read(STORE_END + 5), STORE_END),
+            answer_of(&read(STORE_END + 5), STORE_END, SHADOW),
             PeerAnswer::NoAnswer(_)
         ));
         assert_eq!(
-            answer_of(&read(0), 0),
+            answer_of(&read(0), 0, SHADOW),
             PeerAnswer::Holds {
                 end: 0,
-                incarnation: 0
+                shadow: Some(SHADOW)
             }
         );
     }

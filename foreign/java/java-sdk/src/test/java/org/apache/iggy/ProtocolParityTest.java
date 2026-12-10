@@ -53,10 +53,12 @@ class ProtocolParityTest {
     // A unit, tuple or struct variant at the indent of the enum body, up to its explicit discriminant.
     private static final Pattern RUST_ERROR_VARIANT =
             Pattern.compile("(?ms)^ {4}([A-Z][A-Za-z0-9]*)(?:\\([^\\n]*\\)| \\{.*?^ {4}\\})? = ([0-9_]+),$");
-    // The SDK has no snapshot, segment, geo positions or cluster membership API, so it never sends these.
+    // The SDK has no snapshot, segment, geo positions, shadow partition or cluster membership API, so it never
+    // sends these.
     private static final Set<String> UNSENT_COMMAND_CODES = Set.of(
             "GET_SNAPSHOT_FILE_CODE",
             "GET_GEO_POSITIONS_CODE",
+            "GET_SHADOW_PARTITION_CODE",
             "DELETE_SEGMENTS_CODE",
             "GET_CLUSTER_MEMBERS_CODE",
             "GET_CLUSTER_OPERATION_CODE",

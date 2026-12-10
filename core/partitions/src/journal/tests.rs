@@ -18,6 +18,7 @@
 use super::*;
 use crate::RepairMemoryBudget;
 use bytes::Bytes;
+use iggy_binary_protocol::batch::{BatchIntegrity, decode_batch_slice_with};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
 use journal::Journal;
 use server_common::Message;
@@ -1817,6 +1818,68 @@ fn resident_partial_selection_copies_out_of_a_large_prepare() {
     );
     let rewritten = BatchHeader::decode(header.as_slice()).expect("rewritten header decodes");
     assert_eq!(rewritten.message_count, 1);
+}
+
+/// The fragments that serve all of `record`, a linked batch, as one batch.
+fn served_linked(record: &[u8]) -> Vec<u8> {
+    let mut owned = Owned::<4096>::with_capacity(record.len());
+    owned.extend_from_slice(record);
+    let source = Frozen::from(owned);
+    let batch = decode_batch_slice_with(&source, BatchIntegrity::LayoutOnly).unwrap();
+    let selection = select_batch_slice(&batch, offset_lookup(0, u32::MAX), 0).unwrap();
+    let mut fragments = PollFragments::<4096>::new();
+    let (mut last, mut matched) = (None, 0);
+    push_selected_batch_fragments(
+        &mut fragments,
+        &mut last,
+        &mut matched,
+        &source,
+        0,
+        &batch,
+        selection,
+    );
+    fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().to_vec())
+        .collect()
+}
+
+fn linked_record() -> Vec<u8> {
+    let mut messages = IggyMessages::with_capacity(3);
+    for _ in 0..3 {
+        messages.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: 4,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"data"),
+            user_headers: None,
+        });
+    }
+    let owned = SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages).unwrap();
+    let mut record = stamped_batch_record(owned);
+    linked::mark_linked(&mut record, LinkedStart::Next).unwrap();
+    record
+}
+
+#[test]
+fn given_a_whole_linked_batch_when_served_should_send_it_unlinked_and_signed() {
+    let served = served_linked(&linked_record());
+
+    let batch = decode_batch_slice(&served).unwrap();
+    assert_eq!(batch.header.linked, None);
+    assert!(!linked::carries_linked_flags(&served));
+}
+
+#[test]
+fn given_a_whole_linked_batch_with_a_damaged_header_when_served_should_fail_its_checksum() {
+    let mut record = linked_record();
+    record[24] ^= 0xff;
+
+    let served = served_linked(&record);
+
+    assert!(!linked::carries_linked_flags(&served));
+    assert!(decode_batch_slice(&served).is_err());
 }
 
 #[test]

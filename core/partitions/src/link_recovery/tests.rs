@@ -184,6 +184,7 @@ fn plan(segments: Vec<SegmentRecord>) -> LinkRecoveryPlan {
             partition_id: 3,
             created_revision: REVISION,
         },
+        trim_point: None,
         segments,
         tail: Vec::new(),
     }
@@ -259,4 +260,26 @@ fn given_tail_pages_that_do_not_continue_the_store_when_encoding_should_refuse_t
             "{case}"
         );
     }
+}
+
+#[test]
+fn given_a_trim_point_above_every_segment_when_planning_should_start_the_log_above_it() {
+    let trimmed = LinkRecoveryPlan {
+        trim_point: Some(59),
+        ..plan(Vec::new())
+    };
+
+    assert_eq!(
+        LinkRecoveryPlan::decode(&trimmed.encode().unwrap()),
+        Ok(trimmed.clone())
+    );
+    assert!(trimmed.holds_anything());
+    assert_eq!(trimmed.store_end(), 60);
+    assert_eq!(trimmed.cutover(), 60);
+    let logs = BTreeMap::from([(50, found(50, 59, false))]);
+    let below = LinkRecoveryPlan {
+        trim_point: Some(59),
+        ..plan(walk_store(&listed(&[50]), &logs, REVISION).segments)
+    };
+    assert_eq!(below.encode(), Err(LinkRecoveryPlanError::Segment(50)));
 }

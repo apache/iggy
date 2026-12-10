@@ -72,8 +72,8 @@ pub const LINK_RECOVERY_TAIL_PAGES_MAX: usize = 1024 * 1024;
 /// The most segments one plan lists.
 pub const LINK_RECOVERY_SEGMENTS_MAX: usize = 1024 * 1024;
 
-const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP3");
-const LINK_PLAN_HEADER_LEN: usize = 8 + 16 + 16 + 4 * 8 + 4;
+const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP4");
+const LINK_PLAN_HEADER_LEN: usize = 8 + 16 + 16 + 5 * 8 + 4;
 const LINK_PLAN_CHECKSUM_LEN: usize = 4;
 
 /// HEADs of `.log` objects one walk has in flight at once.
@@ -96,7 +96,10 @@ pub struct LinkRecoveryPlan {
     /// keys name.
     pub attempt: u128,
     pub prefix: ObjectPrefix,
-    /// The segments the store holds, in offset order.
+    /// The committed trim point of the partition's manifest: retention
+    /// removed every offset at or below it.
+    pub trim_point: Option<u64>,
+    /// The segments the store holds above the trim point, in offset order.
     pub segments: Vec<SegmentRecord>,
     /// The pages of the batches from the store's end on, back to back, as
     /// the retired cluster committed them. Each page is an object of its own,
@@ -146,6 +149,8 @@ pub enum StopReason {
 /// The segments a walk of the store took, and the first it did not take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreWalk {
+    /// The trim point the walk started above.
+    pub trim_point: Option<u64>,
     pub segments: Vec<SegmentRecord>,
     /// The start offset of the first segment the walk did not take, and
     /// why. The segments above it are left out too.
@@ -155,14 +160,21 @@ pub struct StoreWalk {
 }
 
 impl StoreWalk {
-    /// One past the last offset the walked segments hold: where the tail
-    /// starts.
+    /// One past the last offset the walked segments hold, or past the trim
+    /// point without one: where the tail starts.
     #[must_use]
     pub fn end(&self) -> u64 {
-        self.segments
-            .last()
-            .map_or(0, |segment| segment.end_offset.saturating_add(1))
+        log_end(self.trim_point, &self.segments)
     }
+}
+
+/// One past the last offset of `segments`, or past `trim_point` without a
+/// segment: a log that retention emptied still never reuses its offsets.
+fn log_end(trim_point: Option<u64>, segments: &[SegmentRecord]) -> u64 {
+    segments.last().map_or_else(
+        || trim_point.map_or(0, |trim_point| trim_point.saturating_add(1)),
+        |segment| segment.end_offset.saturating_add(1),
+    )
 }
 
 /// A plan the recovery stored for a partition, of either kind.
@@ -257,7 +269,10 @@ pub async fn walk_stored_segments<S: ObjectStore>(
         .collect()
         .await;
     loop {
-        let walk = walk_store(&listed, &logs, prefix.created_revision);
+        let walk = StoreWalk {
+            trim_point,
+            ..walk_store(&listed, &logs, prefix.created_revision)
+        };
         let Some((start, StopReason::Unreadable(_))) = walk.stopped_at else {
             return Ok(walk);
         };
@@ -453,13 +468,11 @@ impl TailPage {
 }
 
 impl LinkRecoveryPlan {
-    /// One past the last offset of the store's segments: where the tail
-    /// starts.
+    /// One past the last offset of the store's segments, or past the trim
+    /// point without one: where the tail starts.
     #[must_use]
     pub fn store_end(&self) -> u64 {
-        self.segments
-            .last()
-            .map_or(0, |segment| segment.end_offset.saturating_add(1))
+        log_end(self.trim_point, &self.segments)
     }
 
     /// One past the last offset the plan takes: where the rebuilt
@@ -471,17 +484,18 @@ impl LinkRecoveryPlan {
             .map_or_else(|| self.store_end(), |page| page.end_offset)
     }
 
-    /// Whether the plan gives the partition anything: a segment or a batch.
+    /// Whether the plan gives the partition anything: a segment, a batch or
+    /// a trim point to start above.
     #[must_use]
     pub const fn holds_anything(&self) -> bool {
-        !self.segments.is_empty() || !self.tail.is_empty()
+        !self.segments.is_empty() || !self.tail.is_empty() || self.trim_point.is_some()
     }
 
-    /// `magic u64 "IGGYLRP3" | retired_cluster_uid u128 | attempt u128 |
-    /// stream_id u64 |
-    /// topic_id u64 | partition_id u64 | created_revision u64 | segment count
-    /// u32 | remote chain records | page count u32 | tail pages | crc32c
-    /// u32`, little-endian.
+    /// `magic u64 "IGGYLRP4" | retired_cluster_uid u128 | attempt u128 |
+    /// stream_id u64 | topic_id u64 | partition_id u64 | created_revision u64
+    /// | log_start u64 | segment count u32 | remote chain records | page count
+    /// u32 | tail pages | crc32c u32`, little-endian. `log_start` is one past
+    /// the trim point, zero without one.
     ///
     /// # Errors
     /// What [`Self::decode`] would refuse of these fields.
@@ -506,6 +520,7 @@ impl LinkRecoveryPlan {
             self.prefix.topic_id,
             self.prefix.partition_id,
             self.prefix.created_revision,
+            self.trim_point.map_or(0, |trim_point| trim_point + 1),
         ] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
@@ -548,6 +563,7 @@ impl LinkRecoveryPlan {
             partition_id: fields.u64().ok_or_else(truncated)?,
             created_revision: fields.u64().ok_or_else(truncated)?,
         };
+        let trim_point = fields.u64().ok_or_else(truncated)?.checked_sub(1);
         let count = usize::try_from(fields.u32().ok_or_else(truncated)?).unwrap_or(usize::MAX);
         if count > LINK_RECOVERY_SEGMENTS_MAX {
             return Err(LinkRecoveryPlanError::TooManySegments(count));
@@ -581,6 +597,7 @@ impl LinkRecoveryPlan {
             retired_cluster_uid,
             attempt,
             prefix,
+            trim_point,
             segments,
             tail,
         };
@@ -619,12 +636,22 @@ impl LinkRecoveryPlan {
         if self.tail.len() > LINK_RECOVERY_TAIL_PAGES_MAX {
             return Err(LinkRecoveryPlanError::TooManyPages(self.tail.len()));
         }
+        if self.trim_point == Some(u64::MAX) {
+            return Err(LinkRecoveryPlanError::Tail {
+                offset: u64::MAX,
+                reason: "the trim point leaves no offset to go on at".to_owned(),
+            });
+        }
         let mut previous: Option<&SegmentRecord> = None;
         for segment in &self.segments {
-            let follows = previous.is_none_or(|previous| {
-                segment.start_offset == previous.end_offset + 1
-                    || (segment.starts_after_gap && segment.start_offset > previous.end_offset + 1)
-            });
+            let follows = previous.map_or_else(
+                || Some(segment.start_offset) > self.trim_point,
+                |previous| {
+                    segment.start_offset == previous.end_offset + 1
+                        || (segment.starts_after_gap
+                            && segment.start_offset > previous.end_offset + 1)
+                },
+            );
             if !follows
                 || segment.end_offset < segment.start_offset
                 || segment.incarnation != self.prefix.created_revision
@@ -652,13 +679,18 @@ impl LinkRecoveryPlan {
         Ok(())
     }
 
-    /// The chain whose remote segments are the store's, `None` without one.
+    /// The chain whose remote segments are the store's, below them the trim
+    /// point, `None` without a segment or a trim point.
     fn chain(&self) -> Option<Chain> {
-        let first = self.segments.first()?;
-        let mut records = Vec::with_capacity(self.segments.len() + 1);
-        if let Some(trim_point) = first.start_offset.checked_sub(1) {
-            records.push(ChainRecord::TrimPoint(trim_point));
+        if self.segments.is_empty() && self.trim_point.is_none() {
+            return None;
         }
+        let trim_point = self
+            .segments
+            .first()
+            .map_or(self.trim_point, |first| first.start_offset.checked_sub(1));
+        let mut records = Vec::with_capacity(self.segments.len() + 1);
+        records.extend(trim_point.map(ChainRecord::TrimPoint));
         records.extend(self.segments.iter().copied().map(ChainRecord::Remote));
         let mut chain = Chain {
             prefix: self.prefix,
@@ -670,7 +702,8 @@ impl LinkRecoveryPlan {
         Some(chain)
     }
 
-    /// The tiered floor at the store's end, `None` without a segment.
+    /// The tiered floor at the store's end, `None` without a segment or a
+    /// trim point.
     fn floor_snapshot(&self) -> Option<StateMachineSnapshot> {
         let floor = self.store_end().checked_sub(1)?;
         Some(StateMachineSnapshot::from_parts(
