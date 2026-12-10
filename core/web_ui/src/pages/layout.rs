@@ -23,7 +23,6 @@ use gloo_timers::future::TimeoutFuture;
 use crate::Route;
 use crate::api::{self, ApiClient};
 use crate::components::{CurrentUser, Logo, OpenModals, RefreshTick, use_session, use_settings};
-use crate::models::UserInfoDetails;
 
 use super::topic::UnconfirmedPartitions;
 
@@ -88,7 +87,7 @@ pub fn DashboardLayout() -> Element {
         let client = ApiClient::new(session.read().as_ref());
         client.user(user_id).await.ok()
     });
-    let _: CurrentUser = use_context_provider(|| CurrentUser(user));
+    let current_user = use_context_provider(|| CurrentUser(user));
 
     let sign_out = move |_| {
         let client = ApiClient::new(session.peek().as_ref());
@@ -108,11 +107,7 @@ pub fn DashboardLayout() -> Element {
         return rsx! {};
     }
 
-    let can_read_changes = user
-        .read()
-        .as_ref()
-        .and_then(Option::as_ref)
-        .is_some_and(UserInfoDetails::can_read_metadata_changes);
+    let can_read_changes = current_user.can_read_metadata_changes() == Some(true);
     let username = user
         .read()
         .as_ref()

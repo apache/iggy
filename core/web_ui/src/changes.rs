@@ -19,7 +19,6 @@
 //! building, positions, and the "newest first" scan.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
 
@@ -150,21 +149,29 @@ impl MetadataChangeRecord {
             Some(value) => value.to_string(),
             None => "?".to_owned(),
         };
-        let topic = format!("topic {}/{}", text("stream_id"), text("topic_id"));
-        let group = format!("group {} on {topic}", text("group_id"));
+        let topic = || format!("topic {}/{}", text("stream_id"), text("topic_id"));
+        let group = || format!("group {} on {}", text("group_id"), topic());
         match self.group.as_str() {
             "streams" => format!("stream \"{}\" ({})", text("name"), text("stream_id")),
-            "topics" => format!("{topic} \"{}\"", text("name")),
-            "partitions" => format!("{topic} now has {} partitions", text("partitions_count")),
-            "consumer_groups" => format!("{group} \"{}\"", text("name")),
+            "topics" => format!("{} \"{}\"", topic(), text("name")),
+            "partitions" => format!(
+                "{} now has {} partitions",
+                topic(),
+                text("partitions_count")
+            ),
+            "consumer_groups" => format!("{} \"{}\"", group(), text("name")),
             "consumer_group_members" if self.kind == "consumer_group_partition_handed_over" => {
                 let owner = match self.fields.get("member_id") {
                     Some(_) => format!("member {}", text("member_id")),
                     None => "no member".to_owned(),
                 };
-                format!("partition {} of {group} to {owner}", text("partition_id"))
+                format!(
+                    "partition {} of {} to {owner}",
+                    text("partition_id"),
+                    group()
+                )
             }
-            "consumer_group_members" => format!("member {} of {group}", text("member_id")),
+            "consumer_group_members" => format!("member {} of {}", text("member_id"), group()),
             "users" => format!("user \"{}\" ({})", text("username"), text("user_id")),
             "personal_access_tokens" => {
                 format!("token \"{}\" of user {}", text("name"), text("user_id"))
@@ -286,6 +293,9 @@ impl FromStr for Position {
 
     /// Reads the position out of a cursor: `mc1_` and unpadded base64url of
     /// `[log_id u128][op u64][checksum u128][ordinal u32]`, little-endian.
+    /// The server documents cursors as opaque, so the models test
+    /// `given_server_change_page_should_decode_metadata_changes` decodes one
+    /// the server encoded and fails if the layout changes.
     fn from_str(cursor: &str) -> Result<Self, Self::Err> {
         let encoded = cursor.strip_prefix(CURSOR_PREFIX).ok_or(InvalidCursor)?;
         let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| InvalidCursor)?;
@@ -306,9 +316,24 @@ pub struct InvalidCursor;
 /// started, at most `capacity` of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentChanges {
-    pub page: MetadataChanges,
+    /// Any status but `Ok` means the scan stopped and kept no records.
+    pub status: MetadataChangeStatus,
+    pub records: Vec<MetadataChangeRecord>,
+    /// The cursor that Follow continues after.
+    pub next: Option<String>,
     /// Older matching records were dropped to stay within capacity.
     pub trimmed: bool,
+}
+
+impl RecentChanges {
+    const fn stopped(status: MetadataChangeStatus) -> Self {
+        Self {
+            status,
+            records: Vec::new(),
+            next: None,
+            trimmed: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -331,7 +356,6 @@ pub async fn scan_recent<E, Read, Page>(
     mut on_page: impl FnMut(usize),
 ) -> Result<RecentChanges, ScanError<E>>
 where
-    E: fmt::Display,
     Read: FnMut(Query) -> Page,
     Page: Future<Output = Result<MetadataChanges, E>>,
 {
@@ -343,10 +367,7 @@ where
         .clone()
         .filter(|_| boundary.status == MetadataChangeStatus::Ok)
     else {
-        return Ok(RecentChanges {
-            page: boundary,
-            trimmed: false,
-        });
+        return Ok(RecentChanges::stopped(boundary.status));
     };
     let end: Position = boundary_cursor.parse()?;
     let page_filter = ChangesFilter {
@@ -364,21 +385,10 @@ where
         pages += 1;
         on_page(pages);
         if page.status != MetadataChangeStatus::Ok {
-            page.records.clear();
-            return Ok(RecentChanges {
-                page,
-                trimmed: false,
-            });
+            return Ok(RecentChanges::stopped(page.status));
         }
         if page.log_id != boundary.log_id {
-            page.status = MetadataChangeStatus::Reset;
-            page.records.clear();
-            page.next = None;
-            page.has_more = false;
-            return Ok(RecentChanges {
-                page,
-                trimmed: false,
-            });
+            return Ok(RecentChanges::stopped(MetadataChangeStatus::Reset));
         }
         let matching = page
             .records
@@ -396,13 +406,17 @@ where
         if !page.has_more || passed_end {
             // A node that has not applied the captured end stops short of
             // it, so it keeps its own position.
-            if passed_end || page.head_op >= end.op {
-                page.head_op = boundary.head_op;
-                page.next = Some(boundary_cursor);
-            }
-            page.records = records;
-            page.has_more = false;
-            return Ok(RecentChanges { page, trimmed });
+            let next = if passed_end || page.head_op >= end.op {
+                Some(boundary_cursor)
+            } else {
+                page.next
+            };
+            return Ok(RecentChanges {
+                status: MetadataChangeStatus::Ok,
+                records,
+                next,
+                trimmed,
+            });
         }
         match page.next {
             Some(next) if Some(&next) != after.as_ref() => after = Some(next),
@@ -643,7 +657,7 @@ mod tests {
         );
         assert_eq!(
             describe(with(
-                base("partitions", "partitions_created"),
+                base("partitions", "partitions_changed"),
                 json!({"stream_id": 1, "topic_id": 2, "partitions_count": 4})
             )),
             "topic 1/2 now has 4 partitions"
@@ -715,12 +729,10 @@ mod tests {
         ];
         let (result, queries) = scan(&filter(), 2, pages);
         let recent = result.unwrap();
-        let ops: Vec<u64> = recent.page.records.iter().map(|record| record.op).collect();
+        let ops: Vec<u64> = recent.records.iter().map(|record| record.op).collect();
         assert_eq!(ops, [3, 4]);
         assert!(recent.trimmed);
-        assert_eq!(recent.page.next, Some(cursor(4, 0)));
-        assert_eq!(recent.page.head_op, 4);
-        assert!(!recent.page.has_more);
+        assert_eq!(recent.next, Some(cursor(4, 0)));
         assert_eq!(queries.len(), 3);
         assert_eq!(queries[1][0], ("from", "earliest".to_owned()));
         assert!(queries[1].contains(&("limit", MAX_LIMIT.to_string())));
@@ -736,8 +748,8 @@ mod tests {
         ];
         let (result, queries) = scan(&filter(), 10, pages);
         let recent = result.unwrap();
-        assert_eq!(recent.page.records, [] as [MetadataChangeRecord; 0]);
-        assert_eq!(recent.page.next, Some(cursor(9, 0)));
+        assert_eq!(recent.records, [] as [MetadataChangeRecord; 0]);
+        assert_eq!(recent.next, Some(cursor(9, 0)));
         assert_eq!(queries.len(), 2);
     }
 
@@ -750,9 +762,8 @@ mod tests {
         ];
         let (result, _) = scan(&filter(), 10, pages);
         let recent = result.unwrap();
-        assert_eq!(recent.page.next, Some(cursor(1, 0)));
-        assert_eq!(recent.page.head_op, 1);
-        assert_eq!(recent.page.records.len(), 1);
+        assert_eq!(recent.next, Some(cursor(1, 0)));
+        assert_eq!(recent.records.len(), 1);
     }
 
     #[test]
@@ -765,8 +776,8 @@ mod tests {
             vec![page(vec![], Some(cursor(9, 0)), false, 9), expired],
         );
         let recent = result.unwrap();
-        assert_eq!(recent.page.status, MetadataChangeStatus::Expired);
-        assert_eq!(recent.page.records, [] as [MetadataChangeRecord; 0]);
+        assert_eq!(recent.status, MetadataChangeStatus::Expired);
+        assert_eq!(recent.records, [] as [MetadataChangeRecord; 0]);
 
         let mut other_history = page(vec![record(1, 0)], Some(cursor(1, 0)), true, 9);
         other_history.log_id = Some("ff".to_owned());
@@ -776,9 +787,9 @@ mod tests {
             vec![page(vec![], Some(cursor(9, 0)), false, 9), other_history],
         );
         let reset = reset_result.unwrap();
-        assert_eq!(reset.page.status, MetadataChangeStatus::Reset);
-        assert_eq!(reset.page.records, [] as [MetadataChangeRecord; 0]);
-        assert_eq!(reset.page.next, None);
+        assert_eq!(reset.status, MetadataChangeStatus::Reset);
+        assert_eq!(reset.records, [] as [MetadataChangeRecord; 0]);
+        assert_eq!(reset.next, None);
     }
 
     #[test]

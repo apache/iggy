@@ -29,9 +29,8 @@ use crate::changes::{
     self, ChangesFilter, DEFAULT_LIMIT, FilterError, MAX_SHOWN, MetadataChangeGroup,
     MetadataChangeRecord, MetadataChangeStatus, ScanError, Start,
 };
-use crate::components::{Api, CurrentUser, Loading, Modal, PageHeader, use_api, use_session};
+use crate::components::{Api, CurrentUser, Loading, Modal, PageHeader, end_session, use_api};
 use crate::format;
-use crate::models::UserInfoDetails;
 
 const FOLLOW_INTERVAL_MS: u32 = 2_000;
 const COPY_FEEDBACK_MS: u32 = 3_000;
@@ -40,17 +39,12 @@ const NOT_ALLOWED: &str =
 
 #[component]
 pub fn Changes() -> Element {
-    let CurrentUser(user) = use_context();
-    let allowed = match &*user.read() {
-        None => {
-            return rsx! {
-                PageHeader { title: "Metadata changes" }
-                Loading {}
-            };
-        }
-        Some(user) => user
-            .as_ref()
-            .is_some_and(UserInfoDetails::can_read_metadata_changes),
+    let current_user: CurrentUser = use_context();
+    let Some(allowed) = current_user.can_read_metadata_changes() else {
+        return rsx! {
+            PageHeader { title: "Metadata changes" }
+            Loading {}
+        };
     };
 
     rsx! {
@@ -104,6 +98,8 @@ struct LogView {
     /// How many records "newest first" shows. That scan loads everything
     /// at once, so Show more reveals records instead of reading a page.
     visible: Option<usize>,
+    /// Records were dropped to keep at most `MAX_SHOWN`.
+    trimmed: bool,
     scanned_pages: usize,
     notice: Option<String>,
     problem: Option<String>,
@@ -116,18 +112,37 @@ struct LogView {
 
 impl LogView {
     /// "Newest first" shows its first `visible` records, newest at the top.
-    fn shown(&self) -> Vec<&Rc<MetadataChangeRecord>> {
+    fn shown(&self) -> Vec<Rc<MetadataChangeRecord>> {
         self.visible.map_or_else(
-            || self.records.iter().collect(),
-            |visible| self.records.iter().rev().take(visible).collect(),
+            || self.records.clone(),
+            |visible| self.records.iter().rev().take(visible).cloned().collect(),
         )
+    }
+
+    fn shown_len(&self) -> usize {
+        self.visible.map_or(self.records.len(), |visible| {
+            visible.min(self.records.len())
+        })
+    }
+
+    const fn trim_notice(&self) -> Option<&'static str> {
+        if !self.trimmed {
+            None
+        } else if self.visible.is_some() {
+            Some(
+                "Older matching changes were left out. Narrow the time range or choose Oldest first to browse further back.",
+            )
+        } else {
+            Some(
+                "The earliest loaded changes were dropped to keep the page responsive. Load again to see them.",
+            )
+        }
     }
 }
 
 #[component]
 fn ChangeLog() -> Element {
     let api = use_api();
-    let session = use_session();
     let mut order = use_signal(|| Order::OldestFirst);
     let mut since = use_signal(String::new);
     let mut until = use_signal(String::new);
@@ -135,6 +150,8 @@ fn ChangeLog() -> Element {
     let mut groups = use_signal(BTreeSet::<MetadataChangeGroup>::new);
     let mut view = use_signal(LogView::default);
     let mut scan_task = use_signal(|| None::<Task>);
+    let mut selected = use_signal(|| None::<Rc<MetadataChangeRecord>>);
+    let close = use_callback(move |()| selected.set(None));
 
     let mut load = move || {
         let filter = match read_filter(&since.peek(), &until.peek(), &limit.peek(), &groups.peek())
@@ -156,11 +173,9 @@ fn ChangeLog() -> Element {
             ..LogView::default()
         };
         if newest_first {
-            scan_task.set(Some(spawn(scan_newest(
-                api, session, view, scan_task, filter,
-            ))));
+            scan_task.set(Some(spawn(scan_newest(api, view, scan_task, filter))));
         } else {
-            let _: Task = spawn(read_page(api, session, view, filter, None));
+            let _: Task = spawn(read_page(api, view, filter, None));
         }
     };
 
@@ -178,7 +193,7 @@ fn ChangeLog() -> Element {
                     .flatten()
             };
             if let Some((filter, cursor)) = next {
-                read_page(api, session, view, filter, Some(cursor)).await;
+                read_page(api, view, filter, Some(cursor)).await;
             }
         }
     });
@@ -195,7 +210,7 @@ fn ChangeLog() -> Element {
             view.write().visible = Some((visible + step as usize).min(total));
         } else if let Some((filter, cursor)) = current.filter.clone().zip(current.cursor.clone()) {
             drop(current);
-            let _: Task = spawn(read_page(api, session, view, filter, Some(cursor)));
+            let _: Task = spawn(read_page(api, view, filter, Some(cursor)));
         }
     };
 
@@ -223,126 +238,140 @@ fn ChangeLog() -> Element {
     let can_follow = current.cursor.is_some() || following;
 
     rsx! {
-        section { class: "change-filters",
-            div { class: "filter-row",
-                label {
-                    "Order"
-                    select {
-                        aria_label: "Order",
-                        disabled: current.loading,
-                        onchange: move |event| {
-                            let next = if event.value() == Order::NewestFirst.as_str() {
-                                Order::NewestFirst
-                            } else {
-                                Order::OldestFirst
-                            };
-                            order.set(next);
-                            load();
+        div { inert: if selected.read().is_some() { "true" },
+            section { class: "change-filters",
+                div { class: "filter-row",
+                    label {
+                        "Order"
+                        select {
+                            aria_label: "Order",
+                            disabled: current.loading,
+                            onchange: move |event| {
+                                let next = if event.value() == Order::NewestFirst.as_str() {
+                                    Order::NewestFirst
+                                } else {
+                                    Order::OldestFirst
+                                };
+                                order.set(next);
+                                load();
+                            },
+                            for option_order in Order::ALL {
+                                option {
+                                    value: option_order.as_str(),
+                                    selected: option_order == order(),
+                                    "{option_order.label()}"
+                                }
+                            }
+                        }
+                    }
+                    label {
+                        "Since (UTC)"
+                        input {
+                            r#type: "datetime-local",
+                            value: since,
+                            oninput: move |event| since.set(event.value()),
+                        }
+                    }
+                    label {
+                        "Until (UTC)"
+                        input {
+                            r#type: "datetime-local",
+                            value: until,
+                            oninput: move |event| until.set(event.value()),
+                        }
+                    }
+                    label {
+                        "Page size"
+                        input {
+                            r#type: "number",
+                            min: "1",
+                            max: "{changes::MAX_LIMIT}",
+                            value: limit,
+                            oninput: move |event| limit.set(event.value()),
+                        }
+                    }
+                }
+                fieldset { class: "permissions",
+                    legend { "Groups (none selected means all)" }
+                    div { class: "flag-grid",
+                        for group in MetadataChangeGroup::ALL {
+                            label { class: "checkbox", key: "{group.as_str()}",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: groups.read().contains(&group),
+                                    onchange: move |event| {
+                                        if event.checked() {
+                                            let _: bool = groups.write().insert(group);
+                                        } else {
+                                            let _: bool = groups.write().remove(&group);
+                                        }
+                                    },
+                                }
+                                {group.as_str().replace('_', " ")}
+                            }
+                        }
+                    }
+                }
+                div { class: "change-actions",
+                    button { disabled: current.loading, onclick: move |_| load(), "Load" }
+                    button { class: "secondary", disabled: !can_show_more, onclick: show_more, "Show more" }
+                    button {
+                        class: "secondary",
+                        disabled: !can_follow,
+                        onclick: move |_| {
+                            let mut log = view.write();
+                            log.following = !log.following;
                         },
-                        for option_order in Order::ALL {
-                            option {
-                                value: option_order.as_str(),
-                                selected: option_order == order(),
-                                "{option_order.label()}"
-                            }
+                        if following { "Stop following" } else { "Follow" }
+                    }
+                    if scan_task.read().is_some() {
+                        button { class: "secondary", onclick: cancel, "Cancel" }
+                        span { class: "muted", role: "status",
+                            "Loading recent changes, {current.scanned_pages} pages read"
+                        }
+                    }
+                    if current.loaded {
+                        span { class: "muted",
+                            "Showing {current.shown_len()} of {current.records.len()} loaded changes"
                         }
                     }
                 }
-                label {
-                    "Since (UTC)"
-                    input {
-                        r#type: "datetime-local",
-                        value: since,
-                        oninput: move |event| since.set(event.value()),
+                if order() == Order::NewestFirst {
+                    p { class: "muted",
+                        "Showing up to {MAX_SHOWN} recent changes. Choose Oldest first to browse from the beginning."
                     }
                 }
-                label {
-                    "Until (UTC)"
-                    input {
-                        r#type: "datetime-local",
-                        value: until,
-                        oninput: move |event| until.set(event.value()),
-                    }
+                if let Some(problem) = &current.problem {
+                    p { class: "form-error", "{problem}" }
                 }
-                label {
-                    "Page size"
-                    input {
-                        r#type: "number",
-                        min: "1",
-                        max: "{changes::MAX_LIMIT}",
-                        value: limit,
-                        oninput: move |event| limit.set(event.value()),
-                    }
+                if let Some(notice) = &current.notice {
+                    p { class: "muted", role: "status", "{notice}" }
+                }
+                if let Some(trim_notice) = current.trim_notice() {
+                    p { class: "muted", "{trim_notice}" }
                 }
             }
-            fieldset { class: "permissions",
-                legend { "Groups (none selected means all)" }
-                div { class: "flag-grid",
-                    for group in MetadataChangeGroup::ALL {
-                        label { class: "checkbox", key: "{group.as_str()}",
-                            input {
-                                r#type: "checkbox",
-                                checked: groups.read().contains(&group),
-                                onchange: move |event| {
-                                    if event.checked() {
-                                        let _: bool = groups.write().insert(group);
-                                    } else {
-                                        let _: bool = groups.write().remove(&group);
-                                    }
-                                },
-                            }
-                            {group.as_str().replace('_', " ")}
-                        }
-                    }
-                }
-            }
-            div { class: "change-actions",
-                button { disabled: current.loading, onclick: move |_| load(), "Load" }
-                button { class: "secondary", disabled: !can_show_more, onclick: show_more, "Show more" }
-                button {
-                    class: "secondary",
-                    disabled: !can_follow,
-                    onclick: move |_| {
-                        let mut log = view.write();
-                        log.following = !log.following;
-                    },
-                    if following { "Stop following" } else { "Follow" }
-                }
-                if scan_task.read().is_some() {
-                    button { class: "secondary", onclick: cancel, "Cancel" }
-                    span { class: "muted", role: "status",
-                        "Loading recent changes, {current.scanned_pages} pages read"
-                    }
-                }
-                if current.loaded {
-                    span { class: "muted",
-                        "Showing {current.shown().len()} of {current.records.len()} loaded changes"
-                    }
-                }
-            }
-            if order() == Order::NewestFirst {
-                p { class: "muted",
-                    "Showing up to {MAX_SHOWN} recent changes. Choose Oldest first to browse from the beginning."
-                }
-            }
-            if let Some(problem) = &current.problem {
-                p { class: "form-error", "{problem}" }
-            }
-            if let Some(notice) = &current.notice {
-                p { class: "muted", role: "status", "{notice}" }
-            }
+            ChangeTable { view, selected }
         }
-        ChangeTable { view }
+        if let Some(record) = selected() {
+            RecordDetails { record, on_close: close }
+        }
     }
 }
 
-/// The log's rows. Its own component, so a keystroke in the filters, which
-/// re-renders `ChangeLog`, does not diff up to `MAX_SHOWN` rows.
+/// The log's rows. Its own component that reads the view through memos, so
+/// a keystroke in the filters or a status change during a Follow poll does
+/// not diff up to `MAX_SHOWN` rows.
 #[component]
-fn ChangeTable(view: Signal<LogView>) -> Element {
-    let mut selected = use_signal(|| None::<Rc<MetadataChangeRecord>>);
-    let current = view.read();
-    let shown = current.shown();
+fn ChangeTable(
+    view: Signal<LogView>,
+    mut selected: Signal<Option<Rc<MetadataChangeRecord>>>,
+) -> Element {
+    let shown = use_memo(move || view.read().shown());
+    let loading = use_memo(move || view.read().loading);
+    // Built once, so each row's props compare equal and the row is skipped.
+    let select = use_callback(move |record| selected.set(Some(record)));
+    let shown = shown.read();
 
     rsx! {
         table {
@@ -359,21 +388,18 @@ fn ChangeTable(view: Signal<LogView>) -> Element {
                 if shown.is_empty() {
                     tr {
                         td { colspan: "5", class: "muted",
-                            if current.loading { "Loading changes…" } else { "No changes match these filters." }
+                            if loading() { "Loading changes…" } else { "No changes match these filters." }
                         }
                     }
                 }
-                for record in shown {
+                for record in shown.iter() {
                     ChangeRow {
                         key: "{record.op}:{record.ordinal}",
                         record: Rc::clone(record),
-                        on_select: move |record| selected.set(Some(record)),
+                        on_select: select,
                     }
                 }
             }
-        }
-        if let Some(record) = selected() {
-            RecordDetails { record, on_close: move |()| selected.set(None) }
         }
     }
 }
@@ -443,7 +469,11 @@ fn RecordDetails(record: Rc<MetadataChangeRecord>, on_close: EventHandler<()>) -
     };
 
     rsx! {
-        Modal { title: record.kind_label(), on_close, wide: true,
+        Modal {
+            title: record.kind_label(),
+            on_close,
+            wide: true,
+            focus_on_open: true,
             div { class: "inspector",
                 p { class: "muted", {record.summary()} }
                 dl { class: "details",
@@ -456,7 +486,14 @@ fn RecordDetails(record: Rc<MetadataChangeRecord>, on_close: EventHandler<()>) -
                     dt { "Time" }
                     dd { {format::timestamp_precise(record.timestamp)} }
                 }
-                if !options.is_empty() {
+                if record.fields.get("options_unreadable") == Some(&Value::Bool(true)) {
+                    section {
+                        h3 { "Options" }
+                        p { class: "muted",
+                            "This server build cannot read the options stored with this change."
+                        }
+                    }
+                } else if !options.is_empty() {
                     section {
                         h3 { "Options" }
                         for option in options {
@@ -525,7 +562,6 @@ fn read_filter(
 /// Reads one page forward from `after`, or from the earliest change.
 async fn read_page(
     api: Api,
-    session: Signal<Option<Session>>,
     mut view: Signal<LogView>,
     filter: ChangesFilter,
     after: Option<String>,
@@ -538,9 +574,10 @@ async fn read_page(
     current.loading = false;
     let page = match result {
         Ok(page) => page,
-        Err(error) => return fail(&mut current, session, error),
+        Err(error) => return fail(&mut current, api.session(), error),
     };
     current.loaded = true;
+    current.problem = None;
     current.notice = page.status.message(current.following).map(str::to_owned);
     match page.status {
         MetadataChangeStatus::Ok => {
@@ -548,7 +585,10 @@ async fn read_page(
                 .records
                 .extend(page.records.into_iter().map(Rc::new));
             let excess = current.records.len().saturating_sub(MAX_SHOWN);
-            drop(current.records.drain(..excess));
+            if excess > 0 {
+                current.trimmed = true;
+                drop(current.records.drain(..excess));
+            }
             current.cursor = page.next;
             current.has_more = page.has_more;
         }
@@ -565,7 +605,6 @@ async fn read_page(
 /// Loads "newest first" with the scan from `changes::scan_recent`.
 async fn scan_newest(
     api: Api,
-    session: Signal<Option<Session>>,
     mut view: Signal<LogView>,
     mut scan_task: Signal<Option<Task>>,
     filter: ChangesFilter,
@@ -587,42 +626,26 @@ async fn scan_newest(
     current.loading = false;
     current.loaded = true;
     match result {
-        Ok(recent) if recent.page.status == MetadataChangeStatus::Ok => {
-            current.records = recent.page.records.into_iter().map(Rc::new).collect();
-            current.cursor = recent.page.next;
-            if recent.trimmed {
-                current.notice = Some(format!(
-                    "Showing the newest {MAX_SHOWN} matching records. Narrow the time range or load from the earliest retained change to browse further back."
-                ));
+        Ok(recent) => {
+            current.notice = recent.status.message(false).map(str::to_owned);
+            if recent.status == MetadataChangeStatus::Ok {
+                current.records = recent.records.into_iter().map(Rc::new).collect();
+                current.cursor = recent.next;
+                current.trimmed = recent.trimmed;
             }
         }
-        Ok(recent) => {
-            current.notice = match recent.page.status {
-                MetadataChangeStatus::Behind => Some(
-                    "This node is behind the captured position. Load again shortly.".to_owned(),
-                ),
-                status @ (MetadataChangeStatus::Ok
-                | MetadataChangeStatus::Expired
-                | MetadataChangeStatus::Reset) => status.message(false).map(str::to_owned),
-            };
-        }
-        Err(ScanError::Read(error)) => fail(&mut current, session, error),
+        Err(ScanError::Read(error)) => fail(&mut current, api.session(), error),
         Err(error) => current.problem = Some(error.to_string()),
     }
 }
 
 /// Records a failed read. A 403 only hides the log, while a 401 ends the
 /// session and the layout returns to sign-in.
-fn fail(current: &mut LogView, mut session: Signal<Option<Session>>, error: ApiError) {
+fn fail(current: &mut LogView, session: Signal<Option<Session>>, error: ApiError) {
     current.following = false;
     match error {
         ApiError::Forbidden => current.forbidden = true,
-        ApiError::Unauthorized => {
-            let failed = session.write().take();
-            if let Some(failed) = failed {
-                failed.forget();
-            }
-        }
+        ApiError::Unauthorized => end_session(session),
         other @ (ApiError::NotFound
         | ApiError::Rejected { .. }
         | ApiError::Status { .. }
