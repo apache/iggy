@@ -1780,8 +1780,10 @@ recovery reports each such object.
 
 For each partition of each `geo_link` topic that the lost cluster held:
 
-- **The sealed segments** that the bucket holds, at their offsets, gap marks included. The
-  recovery walks them from the first one and stops at the first segment that does not follow
+- **The sealed segments** that the bucket holds above the trim point of the partition's
+  manifest, at their offsets, gap marks included. Retention leaves a trimmed segment in the
+  bucket for a while, and the recovery does not take it back. The recovery walks them from the
+  first one and stops at the first segment that does not follow
   the one before it, that lacks its index, its metadata or its checksum, or that does not start
   where a marked gap ends. The report lists where it stopped and how many segments it left out.
 - **The tail** past the last segment it took, from the linked shadow topic of a peer. The
