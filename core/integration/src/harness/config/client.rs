@@ -64,8 +64,6 @@ pub struct ClientConfig {
     /// Whether the client connects over TLS. Default `false`.
     #[builder(default)]
     pub ipc: bool,
-    #[builder(into)]
-    pub ipc_name: Option<String>,
     #[builder(default)]
     pub reconnection_disabled: bool,
     #[builder(default)]
@@ -164,13 +162,6 @@ impl ClientConfig {
         self
     }
 
-    /// Must equal `ipc.name` of the server. Without it, the TCP port names
-    /// the link.
-    pub fn with_ipc_name(mut self, ipc_name: impl Into<String>) -> Self {
-        self.ipc_name = Some(ipc_name.into());
-        self
-    }
-
     /// The TCP client dials no lost connection again. It still dials TCP
     /// once when a shared memory link closes.
     pub fn with_reconnection_disabled(mut self) -> Self {
@@ -217,7 +208,6 @@ impl ClientConfig {
             server_address: server_address.to_string(),
             nodelay: self.tcp_nodelay,
             ipc_enabled: self.ipc,
-            ipc_name: self.ipc_name.clone().unwrap_or_default(),
             tls_enabled: self.tls_enabled,
             tls_domain: self.tls_domain.clone().unwrap_or_default(),
             tls_ca_file: self
@@ -259,15 +249,10 @@ mod tests {
         let tcp = ClientConfig::tcp().tcp_client_config(address);
         assert_eq!(tcp.server_address, address.to_string());
         assert!(!tcp.ipc_enabled);
-        assert_eq!(tcp.ipc_name, "");
         assert!(tcp.reconnection.enabled);
 
-        let ipc = ClientConfig::tcp()
-            .with_ipc()
-            .with_ipc_name("node-1")
-            .tcp_client_config(address);
+        let ipc = ClientConfig::tcp().with_ipc().tcp_client_config(address);
         assert!(ipc.ipc_enabled);
-        assert_eq!(ipc.ipc_name, "node-1");
 
         let once = ClientConfig::tcp()
             .with_reconnection_disabled()

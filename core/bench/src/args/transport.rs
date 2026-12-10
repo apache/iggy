@@ -23,7 +23,6 @@ use super::defaults::{
 use super::{output::BenchmarkOutputCommand, props::BenchmarkTransportProps};
 use clap::{Parser, Subcommand};
 use iggy::prelude::TransportProtocol;
-use iggy_common::{MAX_IPC_NAME_LEN, is_valid_ipc_name};
 use serde::{Serialize, Serializer};
 
 #[derive(Subcommand, Debug, Clone)]
@@ -138,10 +137,6 @@ pub struct TcpArgs {
     #[arg(long, default_value_t = false)]
     pub ipc: bool,
 
-    /// Name of the shared memory link. It must equal `ipc.name` of the server
-    #[arg(long, default_value_t = String::new(), requires = "ipc", value_parser = parse_ipc_name)]
-    pub ipc_name: String,
-
     /// Optional output command, used to output results (charts, raw json data) to a directory
     #[command(subcommand)]
     output: Option<BenchmarkOutputCommand>,
@@ -159,18 +154,6 @@ impl BenchmarkTransportProps for TcpArgs {
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
-}
-
-/// The SDK refuses a bad name only when the first client connects, with an
-/// error that names no flag.
-fn parse_ipc_name(name: &str) -> Result<String, String> {
-    if is_valid_ipc_name(name) {
-        return Ok(name.to_owned());
-    }
-    Err(format!(
-        "not the ipc.name of an Iggy server: at most {MAX_IPC_NAME_LEN} ASCII letters, digits, \
-         '-' or '_'"
-    ))
 }
 
 #[derive(Parser, Debug, Clone)]

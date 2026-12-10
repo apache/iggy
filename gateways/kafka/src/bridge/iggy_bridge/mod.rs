@@ -745,7 +745,7 @@ impl IggyBridge {
             record_waits: crate::bridge::DEFAULT_RECORD_WAITS,
             produce_sessions: crate::bridge::ProduceSessionLimits::default(),
             tls: crate::bridge::IggyTls::default(),
-            ipc: Some(String::new()),
+            ipc_enabled: true,
             idempotent_producers: false,
             nodes: KnownNodes::default(),
             sign_ins: SignIns::default(),
@@ -851,8 +851,7 @@ async fn connect_client_to(
         .with_no_delay()
         .with_auto_sign_in(AutoLogin::Enabled(credentials))
         .with_reconnection_max_retries(Some(RECONNECTION_RETRIES))
-        .with_ipc_enabled(config.ipc.is_some())
-        .with_ipc_name(config.ipc.clone().unwrap_or_default());
+        .with_ipc_enabled(config.ipc_enabled);
     if config.tls.enabled {
         builder = builder.with_tls_enabled(true);
         if !config.tls.domain.is_empty() {

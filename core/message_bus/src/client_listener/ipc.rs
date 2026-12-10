@@ -169,7 +169,7 @@ mod tests {
     use crate::installer::ConnectionInstaller;
     use crate::installer::conn_info::{ClientConnMeta, ClientTransportKind};
     use crate::installer::ipc::{IpcAccepted, IpcClientSetup, IpcFrame};
-    use crate::transports::ipc::tests::{DOWN, Dialer, LIMIT, Prefix, STEP, WAKE_NAME, frame};
+    use crate::transports::ipc::tests::{DOWN, Dialer, LIMIT, Prefix, STEP, frame};
     use crate::{DrainOutcome, IggyMessageBus};
     use async_channel::{Receiver, bounded};
     use futures::channel::oneshot;
@@ -180,7 +180,7 @@ mod tests {
     use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
     use iggy_ipc::iceoryx2::port::notifier::Notifier;
     use iggy_ipc::link::LinkSetupError;
-    use iggy_ipc::name::{ConnectionNames, Instance};
+    use iggy_ipc::name::ConnectionNames;
     use iggy_ipc::wake;
     use server_common::Message;
     use server_common::fs_utils::run_blocking;
@@ -191,7 +191,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    const CLUSTER_NAME: &str = "cluster";
     const REPLICA_ID: u8 = 0;
     const CLIENT_ID: u128 = 0x51;
     const CONSENSUS_CLIENT_ID: u128 = 7;
@@ -202,7 +201,7 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(100);
 
     fn key() -> ServerKey {
-        ServerKey::new(CLUSTER_NAME, REPLICA_ID, &Instance::Port(8090)).unwrap()
+        ServerKey::new(REPLICA_ID, BOOT)
     }
 
     fn peer_addr() -> SocketAddr {
@@ -268,7 +267,7 @@ mod tests {
 
         fn start(&self) -> Rc<IpcEndpoint> {
             self.bus
-                .start_ipc(&self.prefix.config, WAKE_NAME, DOWN)
+                .start_ipc(&self.prefix.config, key(), DOWN)
                 .unwrap()
         }
 
@@ -289,7 +288,6 @@ mod tests {
                         Ok(Ok(accepted)) => ConnectReply::accepted(
                             accepted.node_id,
                             Accepted {
-                                boot: BOOT,
                                 shard: 0,
                                 slot: accepted.slot,
                                 chunk: u32::try_from(DOWN.chunk().get()).unwrap(),
@@ -331,10 +329,7 @@ mod tests {
                 &ConnectionNames::new(nonce),
                 CONSENSUS_CLIENT_ID,
                 dialer.node_id(),
-                CLUSTER_NAME,
-                REPLICA_ID,
             )
-            .unwrap()
         }
 
         /// Sends the request and waits up to `limit` for its reply.
@@ -376,7 +371,7 @@ mod tests {
         let accepted = reply
             .accepted_values()
             .expect("the values of an accepted reply");
-        assert_eq!(accepted.boot, BOOT);
+        assert_eq!(server.bus.ipc_key(), Some(key().to_string()));
         let meta = server
             .bus
             .client_meta(CLIENT_ID)
@@ -384,7 +379,9 @@ mod tests {
         assert_eq!(meta.transport, ClientTransportKind::Ipc);
         assert_eq!(meta.peer_addr, peer_addr());
 
-        let mut client = dialer.join(WAKE_NAME, accepted.slot as usize).unwrap();
+        let mut client = dialer
+            .join(&key().shard_wake(0), accepted.slot as usize)
+            .unwrap();
         let request = frame(Command::Request, HEADER_SIZE + 10);
         client.send(&request).await;
         let inbound = compio::time::timeout(LIMIT, server.requests.recv())
@@ -405,7 +402,9 @@ mod tests {
         server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
         let accepted = answer.recv().await.unwrap().unwrap();
         assert_eq!(accepted.node_id, endpoint.node_id());
-        let mut client = dialer.join(WAKE_NAME, accepted.slot as usize).unwrap();
+        let mut client = dialer
+            .join(&key().shard_wake(0), accepted.slot as usize)
+            .unwrap();
 
         server.bus.on_ipc_frame(
             IpcFrame::NodeDead(client.node_id()),
@@ -447,7 +446,7 @@ mod tests {
         assert!(server.bus.client_meta(CLIENT_ID).is_none());
         // The services of the connection are gone with it.
         assert!(matches!(
-            dialer.join(WAKE_NAME, 0),
+            dialer.join(&key().shard_wake(0), 0),
             Err(LinkSetupError::Stream(_))
         ));
         let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
@@ -493,7 +492,7 @@ mod tests {
         assert!(server.bus.client_meta(CLIENT_ID).is_none());
         // The services of the connection are gone with it.
         assert!(matches!(
-            dialer.join(WAKE_NAME, 0),
+            dialer.join(&key().shard_wake(0), 0),
             Err(LinkSetupError::Stream(_))
         ));
         let _: DrainOutcome = server.bus.shutdown(LIMIT).await;

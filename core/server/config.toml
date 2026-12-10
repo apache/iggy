@@ -1034,18 +1034,12 @@ key_file = "core/certs/iggy_key.pem"
 # cannot use the link stays on TCP.
 [ipc]
 # `true`, the default, opens the link at boot. The link stays off, and the
-# server logs a warning, on a system that is not Linux, with
+# server logs a warning, on a system that is not Linux and with
 # `[tcp] enabled = false` (a client joins the link through its TCP
-# connection), and with a TCP port of 0 and no `name`. If iceoryx2 fails at
-# boot, for example because the OS user of the server cannot use
-# /tmp/iceoryx2 or /dev/shm, the server does not start. Set `false` then.
+# connection). If iceoryx2 fails at boot, for example because the OS user of
+# the server cannot use /tmp/iceoryx2 or /dev/shm, the server does not
+# start. Set `false` then.
 enabled = true
-
-# Replaces the TCP port in the name of the link. ASCII letters, digits, '-'
-# and '_', at most 64 bytes. Empty, the default, leaves the TCP port in the
-# name. Needed for the link when the TCP port is 0 or when a port mapping
-# changes the port.
-name = ""
 
 # Size of one shared memory chunk. Greater than zero and below "4 GiB".
 chunk_size = "64 KiB"

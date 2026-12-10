@@ -22,7 +22,6 @@
 //! module graph of the crate stays free of cycles.
 
 use iggy_ipc::iceoryx2::node::NodeListFailure;
-use iggy_ipc::name::NameError;
 use iggy_ipc::stream::LimitsError;
 use message_bus::client_listener::ipc::IpcListenError;
 use message_bus::transports::ipc::IpcEndpointError;
@@ -30,8 +29,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IpcBootError {
-    #[error("the key of the shared memory link is invalid: {0}")]
-    Name(#[from] NameError),
     #[error("ipc.chunk_size of {0} bytes does not fit this target")]
     ChunkSize(u64),
     #[error("ipc.chunk_size gives invalid limits for the shared memory link: {0}")]

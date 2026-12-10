@@ -16,11 +16,10 @@
 // under the License.
 
 //! The shared memory link of a client while its server dies, stops and
-//! boots again, while the client signs in as another user, with a server
-//! that names its link, and with another server that has the same key.
-//! Also the shard that gets the link, the files of the link that a stopped
-//! or killed server leaves on the host, and what the server does for a
-//! killed client process.
+//! boots again, and while the client signs in as another user. Also the
+//! shard that gets the link, the files of the link that a stopped or killed
+//! server leaves on the host, and what the server does for a killed client
+//! process.
 
 use super::ipc_link::{
     MOVE_TIMEOUT, PARTITION_ID, connected_client, holds_within, link_client, moves_to_the_link,
@@ -29,18 +28,16 @@ use super::ipc_link::{
 use iggy::prelude::*;
 use integration::harness::handle::common::SIGTERM_TIMEOUT;
 use integration::harness::{
-    ClientConfig, ClientHandle, ServerHandle, TestBinary, TestHarness, TestServerConfig,
-    create_user, login_user, resolve_config_paths,
+    ClientConfig, ClientHandle, ServerHandle, TestBinary, TestHarness, create_user, login_user,
 };
 use integration::iggy_harness;
-use serial_test::serial;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -66,11 +63,6 @@ const USERNAME: &str = "link-user";
 /// log there.
 const CLIENT_LOG_FILE: &str = "test_stdout.log";
 const LINK_READY: &str = "The shared memory link to replica 0 is ready.";
-const NO_SERVER_WITH_THE_KEY: &str =
-    "Replica 0 stays on TCP: no server with a shared memory link on this host has the key";
-const REFUSED_AS_WRONG_SERVER: &str =
-    "Replica 0 stays on TCP: the server refused the connection: WrongServer";
-const IPC_NAME_KEY: &str = "ipc.name";
 const DEAD_PROCESSES_CLEANED: &str = "removed the shared memory objects of dead processes";
 /// The server writes its log on another thread, so a line can reach the
 /// file a moment after the boot.
@@ -282,79 +274,6 @@ async fn given_a_client_on_the_link_when_it_signs_in_as_another_user_should_keep
     client.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-#[serial]
-async fn given_a_named_link_when_two_clients_ask_should_move_only_the_one_with_the_name() {
-    // The name is part of a key that the whole host shares.
-    let name = format!("named-{}", process::id());
-    let mut harness = named_link_harness(&name);
-    harness.start().await.expect("the server boots");
-
-    let named = connected_client(
-        &harness,
-        ClientConfig::root_tcp().with_ipc().with_ipc_name(name),
-    )
-    .await;
-    assert!(
-        moves_to_the_link(tcp_client(&named)).await,
-        "the client with the name of the server did not move to the link within {MOVE_TIMEOUT:?}"
-    );
-
-    let unnamed = link_client(&harness).await;
-    assert!(
-        holds_within(MOVE_TIMEOUT, || {
-            client_log_count(&harness, NO_SERVER_WITH_THE_KEY) > 0
-        })
-        .await,
-        "the client without the name logged no reason to stay on TCP within {MOVE_TIMEOUT:?}"
-    );
-    assert!(
-        !tcp_client(&unnamed).uses_ipc(),
-        "the client without the name of the server moved to the link"
-    );
-
-    named.shutdown().await.unwrap();
-    unnamed.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-#[serial]
-async fn given_another_server_with_the_key_when_the_client_asks_should_refuse_the_move() {
-    // Both servers keep the default cluster name and replica id 0. So the
-    // key of the client names the link of the other server, which holds no
-    // TCP connection of the client.
-    let name = format!("other-{}", process::id());
-    let mut dialed = TestHarness::builder()
-        .cluster_nodes(1)
-        .default_server()
-        .build()
-        .unwrap();
-    dialed.start().await.expect("the dialed server boots");
-    let mut other = named_link_harness(&name);
-    other.start().await.expect("the other server boots");
-
-    let client = connected_client(
-        &dialed,
-        ClientConfig::root_tcp().with_ipc().with_ipc_name(name),
-    )
-    .await;
-    // The log of the test goes to the directory of one of the two harnesses.
-    let refusals = || {
-        client_log_count(&dialed, REFUSED_AS_WRONG_SERVER)
-            + client_log_count(&other, REFUSED_AS_WRONG_SERVER)
-    };
-    assert!(
-        holds_within(MOVE_TIMEOUT, || refusals() > 0).await,
-        "the other server did not refuse the client as a wrong server within {MOVE_TIMEOUT:?}"
-    );
-    assert!(
-        !tcp_client(&client).uses_ipc(),
-        "the client moved to the link of a server that it did not dial"
-    );
-
-    client.shutdown().await.unwrap();
-}
-
 #[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_both_stop_should_leave_no_file_of_the_server(
     harness: &mut TestHarness,
@@ -393,16 +312,9 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
         "files of the killed server went away before the boot: {gone:#?}"
     );
 
-    // Under another name the services of the new boot get files of their
-    // own, so none of them can stand in for a file of the killed server.
-    let rename = HashMap::from([(
-        IPC_NAME_KEY.to_owned(),
-        format!("renamed-{}", process::id()),
-    )]);
-    let envs = resolve_config_paths(&rename).expect("the [ipc] keys exist");
-    for (key, value) in envs {
-        harness.server_mut().add_env(key, value);
-    }
+    // Each boot makes a new key, so the services of the new boot get files
+    // of their own, and none of them can stand in for a file of the killed
+    // server.
     harness
         .server_mut()
         .start()
@@ -541,17 +453,6 @@ async fn killed_client_process() {
     // forever. The read is on another thread, because the tasks of the
     // link need this one.
     let _ = spawn_blocking(|| io::stdin().read_line(&mut String::new())).await;
-}
-
-/// A single node with its link under `name`.
-fn named_link_harness(name: &str) -> TestHarness {
-    let overrides = HashMap::from([(IPC_NAME_KEY.to_owned(), name.to_owned())]);
-    let envs = resolve_config_paths(&overrides).expect("the [ipc] keys exist");
-    TestHarness::builder()
-        .cluster_nodes(1)
-        .server(TestServerConfig::builder().extra_envs(envs).build())
-        .build()
-        .unwrap()
 }
 
 /// Stops `server` with SIGTERM. The client of the test runs on this

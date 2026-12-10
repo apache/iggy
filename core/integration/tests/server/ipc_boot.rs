@@ -37,12 +37,7 @@ const OWNER_SEARCH: u32 = 0o100;
 #[tokio::test]
 #[parallel]
 async fn given_the_shared_memory_link_when_the_server_boots_should_keep_its_umask() {
-    // The name is part of a key that the whole host shares.
-    let name = format!("boot-{}", std::process::id());
-    let overrides = HashMap::from([
-        ("ipc.name".to_owned(), name),
-        ("sharding.cpu_allocation".to_owned(), SHARDS.to_owned()),
-    ]);
+    let overrides = HashMap::from([("sharding.cpu_allocation".to_owned(), SHARDS.to_owned())]);
     let envs = resolve_config_paths(&overrides).expect("the [ipc] keys exist");
     let mut harness = TestHarness::builder()
         .cluster_nodes(1)

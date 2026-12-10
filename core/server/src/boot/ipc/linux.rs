@@ -19,7 +19,6 @@ use super::IpcBoot;
 use super::error::IpcBootError;
 use crate::boot::handoff::{BootstrapBarrier, await_bootstrap_complete, signal_bootstrap_complete};
 use crate::boot::topology::TcpTopology;
-use crate::cluster_meta::advertised_cluster_name;
 use crate::server_error::ServerError;
 use crate::shell::ServerShard;
 use configs::server::ServerConfig;
@@ -28,7 +27,7 @@ use iggy_ipc::config::{ServerService, server_config};
 use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus, IPC_VERSION};
 use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
 use iggy_ipc::link::{IPC_BORROW_CHUNKS, IPC_SERVER_FDS_PER_LINK, IPC_WINDOW_CHUNKS};
-use iggy_ipc::name::{Instance, ServerKey};
+use iggy_ipc::name::ServerKey;
 use iggy_ipc::nodes::{IPC_DEAD_CLIENT_SWEEP_INTERVAL, other_release_files, sweep_dead_nodes};
 use iggy_ipc::stream::StreamLimits;
 use message_bus::client_listener::ipc::{self as ipc_listener, IpcConnectFn, IpcConnectListener};
@@ -60,7 +59,6 @@ static ENDPOINT_START: Mutex<()> = Mutex::new(());
 
 /// What shard 0 keeps from its start until its connect listener runs.
 pub struct Started {
-    boot: u64,
     key: ServerKey,
     endpoint: Rc<IpcEndpoint>,
     listener: IpcConnectListener,
@@ -119,19 +117,11 @@ pub(super) async fn start_shard(
     let Some((boot, endpoints)) = boot else {
         return Ok(None);
     };
-    let Some(key) = server_key(config, topology)? else {
-        if bus.shard_id() == 0 {
-            warn!(
-                "the shared memory link stays off: with a TCP port of 0 it needs ipc.name, \
-                 because the port names the link before a listener binds"
-            );
-        }
-        return Ok(None);
-    };
+    let key = ServerKey::new(topology.self_replica_id, boot);
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
     match endpoints {
         BootstrapBarrier::Waiter { ready_tx } => {
-            start_endpoint(bus, config, &key, boot)?;
+            start_endpoint(bus, config, key)?;
             signal_bootstrap_complete(bus.shard_id(), &ready_tx, shutdown_flag, poll_interval)
                 .await
                 .map_err(|_| IpcBootError::StartAborted)?;
@@ -142,10 +132,9 @@ pub(super) async fn start_shard(
             await_bootstrap_complete(&ready_rx, peers, shutdown_flag, poll_interval)
                 .await
                 .map_err(|_| IpcBootError::StartAborted)?;
-            let endpoint = start_endpoint(bus, config, &key, boot)?;
+            let endpoint = start_endpoint(bus, config, key.clone())?;
             let listener = ipc_listener::bind(&endpoint, &key).map_err(IpcBootError::Listen)?;
             Ok(Some(Started {
-                boot,
                 key,
                 endpoint,
                 listener,
@@ -157,17 +146,12 @@ pub(super) async fn start_shard(
 fn start_endpoint(
     bus: &Rc<IggyMessageBus>,
     config: &ServerConfig,
-    key: &ServerKey,
-    boot: u64,
+    key: ServerKey,
 ) -> Result<Rc<IpcEndpoint>, IpcBootError> {
     let _turn = ENDPOINT_START
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    Ok(bus.start_ipc(
-        &server_config(),
-        &key.shard_wake(boot, bus.shard_id()),
-        stream_limits(config)?,
-    )?)
+    Ok(bus.start_ipc(&server_config(), key, stream_limits(config)?)?)
 }
 
 pub(super) fn start_listener(
@@ -175,11 +159,9 @@ pub(super) fn start_listener(
     coordinator: &Rc<ShardZeroCoordinator>,
     connections: &Rc<ConnectionCap>,
     config: &ServerConfig,
-    topology: &TcpTopology,
     started: Started,
 ) -> Result<(), ServerError> {
     let Started {
-        boot,
         key,
         endpoint,
         listener,
@@ -192,10 +174,7 @@ pub(super) fn start_listener(
         coordinator: Rc::clone(coordinator),
         connections: Rc::clone(connections),
         watched: Rc::clone(&watched),
-        cluster_name: advertised_cluster_name(&config.cluster).to_owned(),
-        replica_id: topology.self_replica_id,
         refused_by: endpoint.node_id(),
-        boot,
         chunk: u32::try_from(limits.chunk().get())
             .map_err(|_| IpcBootError::ChunkSize(config.ipc.chunk_size.as_bytes_u64()))?,
     });
@@ -211,26 +190,6 @@ pub(super) fn start_listener(
     )));
     info!(%key, "shared memory link serves local clients");
     Ok(())
-}
-
-/// A client builds the key from the roster reply, so the key has the
-/// cluster name and the replica id of that reply. The key needs its
-/// instance before any listener binds, so a TCP port that the OS picks
-/// cannot name the link. `None` then, unless `ipc.name` names it.
-fn server_key(
-    config: &ServerConfig,
-    topology: &TcpTopology,
-) -> Result<Option<ServerKey>, IpcBootError> {
-    let port = topology.client_listen_addr.port();
-    if config.ipc.name.is_empty() && port == 0 {
-        return Ok(None);
-    }
-    let instance = Instance::new(&config.ipc.name, port)?;
-    Ok(Some(ServerKey::new(
-        advertised_cluster_name(&config.cluster),
-        topology.self_replica_id,
-        &instance,
-    )?))
 }
 
 fn stream_limits(config: &ServerConfig) -> Result<StreamLimits, IpcBootError> {
@@ -250,28 +209,12 @@ struct Handshake {
     connections: Rc<ConnectionCap>,
     /// Nodes of the client processes that the sweep watches.
     watched: Rc<RefCell<Vec<UniqueNodeId>>>,
-    cluster_name: String,
-    replica_id: u8,
     /// Node of shard 0, for a reply that names no connection.
     refused_by: UniqueNodeId,
-    boot: u64,
     chunk: u32,
 }
 
 impl Handshake {
-    /// The checks that need no other shard.
-    fn admit(&self, request: &ConnectRequest) -> Result<(), ConnectStatus> {
-        if request.ipc_version != IPC_VERSION {
-            return Err(ConnectStatus::VersionMismatch);
-        }
-        if request.cluster_name() != Some(self.cluster_name.as_str())
-            || request.replica_id != self.replica_id
-        {
-            return Err(ConnectStatus::WrongServer);
-        }
-        Ok(())
-    }
-
     #[expect(
         clippy::future_not_send,
         reason = "compio runs each shard on one thread, so its futures never move"
@@ -317,7 +260,6 @@ impl Handshake {
                 ConnectReply::accepted(
                     accepted.node_id,
                     Accepted {
-                        boot: self.boot,
                         shard: target,
                         slot: accepted.slot,
                         chunk: self.chunk,
@@ -361,8 +303,8 @@ fn tcp_address(
 fn connect_fn(handshake: Handshake) -> IpcConnectFn {
     let handshake = Rc::new(handshake);
     Rc::new(move |request: &ConnectRequest| {
-        if let Err(status) = handshake.admit(request) {
-            return future::ready(handshake.refuse(status)).boxed_local();
+        if request.ipc_version != IPC_VERSION {
+            return future::ready(handshake.refuse(ConnectStatus::VersionMismatch)).boxed_local();
         }
         let request = *request;
         let handshake = Rc::clone(&handshake);

@@ -172,6 +172,12 @@ pub trait ConnectionInstaller {
     #[cfg(target_os = "linux")]
     fn on_ipc_frame(&self, _frame: ipc::IpcFrame, _on_request: RequestHandler) {}
 
+    /// The key of the shared memory link of this shard. `None` while the
+    /// link is off.
+    fn ipc_key(&self) -> Option<String> {
+        None
+    }
+
     /// Per-connection metadata stored at install time, or `None` if the client
     /// is not (or no longer) connected on this bus. Dispatch reads `peer_addr`
     /// + `transport` from it to seed the shard's session manager.
@@ -327,6 +333,11 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
     #[cfg(target_os = "linux")]
     fn on_ipc_frame(&self, frame: ipc::IpcFrame, on_request: RequestHandler) {
         IggyMessageBus::on_ipc_frame(self, frame, on_request);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ipc_key(&self) -> Option<String> {
+        self.ipc_key.get().map(ToString::to_string)
     }
 
     fn client_meta(&self, client_id: u128) -> Option<Rc<ClientConnMeta>> {

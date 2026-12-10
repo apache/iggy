@@ -42,12 +42,6 @@ const PAYLOAD_SIZE: usize = 1024;
 const IPC_TRANSPORT: &str = "IPC";
 /// The log line of a server for each client that it moves to the link.
 const ACCEPTED_LOG: &str = "shared memory client accepted";
-const LINK_STARTED_LOG: &str = "shared memory link serves local clients";
-const PORT_ZERO_LOG: &str =
-    "the shared memory link stays off: with a TCP port of 0 it needs ipc.name";
-/// The server writes its log on another thread, so a line can reach the
-/// file a moment after the boot.
-const SERVER_LOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[iggy_harness(serial, cluster_nodes = [1, 3])]
 async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_and_poll_over_it(
@@ -127,13 +121,12 @@ async fn given_a_client_on_the_link_when_reading_client_details_should_report_th
     client.shutdown().await.unwrap();
 }
 
-/// The link needs its name before the TCP listener binds, so a port that the
-/// OS picks cannot name it. One node with clustering off, because a cluster
-/// roster names every port before the boot.
+/// The key of the link has no TCP port, so a port that the OS picks keeps
+/// the link on. One node with clustering off, because a cluster roster names
+/// every port before the boot.
 #[tokio::test]
-#[serial_test::parallel]
-async fn given_a_tcp_port_of_0_without_a_link_name_when_the_server_boots_should_keep_the_link_off()
-{
+#[serial_test::serial]
+async fn given_a_tcp_port_of_0_when_a_client_asks_should_move_it_to_the_link() {
     let mut harness = TestHarness::builder()
         .server(
             TestServerConfig::builder()
@@ -150,15 +143,12 @@ async fn given_a_tcp_port_of_0_without_a_link_name_when_the_server_boots_should_
 
     harness.start().await.expect("the server boots");
 
-    let server = harness.server();
+    let client = link_client(&harness).await;
     assert!(
-        holds_within(SERVER_LOG_TIMEOUT, || server.stdout_contains(PORT_ZERO_LOG)).await,
-        "the server does not log why the link stays off"
+        moves_to_the_link(tcp_client(&client)).await,
+        "the client did not move to the link within {MOVE_TIMEOUT:?}"
     );
-    assert!(
-        !server.stdout_contains(LINK_STARTED_LOG),
-        "the server opened the link"
-    );
+    client.shutdown().await.unwrap();
 }
 
 /// A TCP client that asks for the link, signed in as root.

@@ -35,7 +35,7 @@ use iggy_ipc::chunk::ChunkHeader;
 use iggy_ipc::connect::{self, ConnectServiceError, IPC_MAX_CLIENT_PROCESSES};
 use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus};
 use iggy_ipc::link::{self, LinkFault, LinkReceiver, LinkSender, LinkSetupError, Taken};
-use iggy_ipc::name::{ConnectionNames, Instance, MAX_SERVICE_NAME_LENGTH, ServerKey};
+use iggy_ipc::name::{ConnectionNames, MAX_SERVICE_NAME_LENGTH, ServerKey};
 use iggy_ipc::nodes::{NodeSweep, remove_prefix_files, sweep_dead_nodes};
 use iggy_ipc::reserve::{IPC_SHM_HEADROOM, PoolSegment, ReserveError, ensure_free_space};
 use iggy_ipc::stream::{
@@ -56,12 +56,11 @@ use tokio::io::unix::AsyncFd;
 const LIMITS: StreamLimits = limits(4096, 8, 1);
 const BLOCK_SIZE: u64 = 512;
 const SHM_DIR: &str = "/dev/shm";
-const CLUSTER_NAME: &str = "contract";
 const REPLICA_ID: u8 = 1;
+const BOOT: u64 = 0xB007;
 const WAKE_NAME: &str = "contract/wake";
 const NO_EVENTS: [usize; 0] = [];
 const ACCEPTED: Accepted = Accepted {
-    boot: 0xB007,
     shard: 3,
     slot: 17,
     chunk: 4096,
@@ -357,28 +356,28 @@ fn longest_server_name_is_a_valid_service_name() {
         iceoryx2::constants::MAX_SERVICE_NAME_LENGTH,
         MAX_SERVICE_NAME_LENGTH
     );
-    let cluster_name = "c".repeat(MAX_SERVICE_NAME_LENGTH - 28 - "/255/65535".len());
-    let key = ServerKey::new(&cluster_name, u8::MAX, &Instance::Port(u16::MAX)).unwrap();
-    let longest = key.shard_wake(u64::MAX, u16::MAX);
+    let longest_key: ServerKey = "k"
+        .repeat(MAX_SERVICE_NAME_LENGTH - "/connect/wake".len())
+        .parse()
+        .unwrap();
+    let longest = longest_key.connect_wake();
 
     assert_eq!(longest.len(), MAX_SERVICE_NAME_LENGTH);
     assert!(ServiceName::new(&longest).is_ok());
     assert!(ServiceName::new(&format!("{longest}c")).is_err());
+
+    let key = ServerKey::new(u8::MAX, u64::MAX);
+    for name in [key.connect(), key.connect_wake(), key.shard_wake(u16::MAX)] {
+        assert!(ServiceName::new(&name).is_ok(), "{name}");
+    }
 }
 
 fn server_key() -> ServerKey {
-    ServerKey::new(CLUSTER_NAME, REPLICA_ID, &Instance::Port(8090)).unwrap()
+    ServerKey::new(REPLICA_ID, BOOT)
 }
 
 fn request(client: &Node<ipc::Service>, nonce: u128) -> ConnectRequest {
-    ConnectRequest::new(
-        &ConnectionNames::new(nonce),
-        7,
-        *client.id(),
-        CLUSTER_NAME,
-        REPLICA_ID,
-    )
-    .unwrap()
+    ConnectRequest::new(&ConnectionNames::new(nonce), 7, *client.id())
 }
 
 #[test]
@@ -403,8 +402,6 @@ fn connect_request_waits_at_the_server_until_its_answer() {
     assert_eq!(held.payload().nonce, 0xAB);
     assert_eq!(held.payload().client_id, 7);
     assert_eq!(held.payload().node_id, *client_node.id());
-    assert_eq!(held.payload().cluster_name(), Some(CLUSTER_NAME));
-    assert_eq!(held.payload().replica_id, REPLICA_ID);
 
     held.send_copy(ConnectReply::accepted(*server_node.id(), ACCEPTED))
         .unwrap();

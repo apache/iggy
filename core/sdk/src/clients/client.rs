@@ -335,7 +335,6 @@ impl IggyClient {
     /// - `heartbeat_interval`: [`NonZeroIggyDuration`]. Client heartbeat period. Default: `5s`.
     /// - `nodelay`: `bool`. Disable Nagle's algorithm (`TCP_NODELAY`). Default: `false`.
     /// - `ipc`: bool. Allow the client to move a connection to a server on the same host to the shared memory link. Default: `false`.
-    /// - `ipc_name`: string. Name of the shared memory link, equal to `ipc.name` of the server. When empty, the TCP port of the server names the link. Default: empty.
     ///
     /// ```no_run
     /// use iggy::prelude::*;
