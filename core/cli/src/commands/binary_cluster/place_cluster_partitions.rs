@@ -27,31 +27,51 @@ use iggy_common::{
 use tracing::{Level, event};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Change to the partition placement or metadata voter set requested by the operator.
 pub enum ClusterPlacement {
+    /// Move one partition to an ordered voter set.
     Move {
+        /// Stream containing the partition.
         stream_id: u32,
+        /// Topic containing the partition.
         topic_id: u32,
+        /// Partition whose replicas move.
         partition_id: u32,
+        /// Target voters in member order.
         target_nodes: Vec<ClusterNodeId>,
+        /// Voter that leads the target configuration first.
         primary_node: ClusterNodeId,
     },
+    /// Move every partition copy off a node before retiring it.
     Evacuate(ClusterNodeId),
+    /// Spread partition copies onto the named nodes.
     Redistribute(Vec<ClusterNodeId>),
+    /// Replace a node with a spare while preserving member positions.
     Replace {
+        /// Node whose copies are to be moved.
         node_id: ClusterNodeId,
+        /// Spare node receiving the copies.
         spare_node_id: ClusterNodeId,
     },
+    /// Open a maintenance window for a node.
     Maintain(ClusterNodeId),
+    /// Add bound learners to the metadata voters.
     PromoteVoters {
+        /// Learners in the order they will join the voters.
         nodes: Vec<ClusterNodeId>,
+        /// Voter that leads the target configuration first.
         primary_node: ClusterNodeId,
     },
+    /// Remove one member from the metadata voter set.
     RemoveVoter {
+        /// Voter being removed.
         node: ClusterNodeId,
+        /// Voter that leads the target configuration first.
         primary_node: ClusterNodeId,
     },
 }
 
+/// Start a placement operation using the current membership revision.
 pub struct PlaceClusterPartitionsCmd {
     placement: ClusterPlacement,
     request_id: Option<ClusterRequestId>,
@@ -59,7 +79,9 @@ pub struct PlaceClusterPartitionsCmd {
 }
 
 impl PlaceClusterPartitionsCmd {
-    pub fn new(
+    /// Build a command, reusing a request id when retrying a previous operation.
+    #[must_use]
+    pub const fn new(
         placement: ClusterPlacement,
         request_id: Option<ClusterRequestId>,
         quiet_mode: bool,
@@ -196,13 +218,17 @@ impl CliCommand for PlaceClusterPartitionsCmd {
         }
         .with_context(|| format!("Problem starting to {}", self.explain()))?;
 
-        event!(target: PRINT_TARGET, Level::INFO,
-            "Cluster operation {} started for node {} at revision {}{}",
-            committed.operation_id,
-            committed.node_id,
-            committed.revision,
-            if committed.existing { ", started before" } else { "" }
-        );
+        print_mutation(&committed);
         Ok(())
     }
+}
+
+fn print_mutation(committed: &ClusterMutation) {
+    event!(target: PRINT_TARGET, Level::INFO,
+        "Cluster operation {} started for node {} at revision {}{}",
+        committed.operation_id,
+        committed.node_id,
+        committed.revision,
+        if committed.existing { ", started before" } else { "" }
+    );
 }

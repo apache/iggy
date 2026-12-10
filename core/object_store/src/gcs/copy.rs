@@ -82,11 +82,11 @@ impl RewriteTokens {
                 .kept
                 .iter()
                 .min_by_key(|(_, kept)| kept.stamp)
-                .map(|(key, _)| key.clone())
+                .map(|(oldest_key, _)| oldest_key.clone())
         {
-            self.kept.remove(&oldest);
+            let _: Option<KeptToken> = self.kept.remove(&oldest);
         }
-        self.kept.insert(
+        let _: Option<KeptToken> = self.kept.insert(
             key.clone(),
             KeptToken {
                 token: token.to_owned(),
@@ -96,7 +96,7 @@ impl RewriteTokens {
     }
 
     pub(super) fn remove(&mut self, key: &RewriteKey) {
-        self.kept.remove(key);
+        let _: Option<KeptToken> = self.kept.remove(key);
     }
 
     #[cfg(test)]

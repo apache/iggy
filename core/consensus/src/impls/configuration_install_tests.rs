@@ -186,10 +186,12 @@ fn given_a_source_that_committed_its_cut_when_entering_the_target_should_start_e
     consensus.commit_min.set(7);
     consensus.commit_max.set(7);
     consensus.last_prepare_checksum.set(0xabc);
-    consensus
-        .start_view_change_from_all_replicas
-        .borrow_mut()
-        .insert(2);
+    assert!(
+        consensus
+            .start_view_change_from_all_replicas
+            .borrow_mut()
+            .insert(2)
+    );
     consensus.member_unreachable.set(0b100);
     let installs = configuration_installs();
     let target = target_configuration(&[0, 1, 3]);

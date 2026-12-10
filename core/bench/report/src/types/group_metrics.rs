@@ -20,16 +20,23 @@ use super::{
     time_series::TimeSeries,
 };
 use crate::utils::{max, min, std_dev};
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
+/// Metrics of all actors of one kind together.
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct BenchmarkGroupMetrics {
+    /// Summary numbers of the group.
     pub summary: BenchmarkGroupMetricsSummary,
+    /// Sum of the MB/s series of the actors, smoothed with a moving average.
     pub avg_throughput_mb_ts: TimeSeries,
+    /// Sum of the messages per second series of the actors, smoothed with a moving average.
     pub avg_throughput_msg_ts: TimeSeries,
+    /// Mean of the latency series of the actors, smoothed with a moving average.
     pub avg_latency_ts: TimeSeries,
+    /// Distribution of the batch latencies of the group. `None` when the group has no latency,
+    /// and in reports written before the field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_distribution: Option<LatencyDistribution>,
 }
@@ -77,7 +84,7 @@ impl<'de> Deserialize<'de> for BenchmarkGroupMetrics {
                             latency_distribution = map.next_value()?;
                         }
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _: IgnoredAny = map.next_value()?;
                         }
                     }
                 }
@@ -90,7 +97,7 @@ impl<'de> Deserialize<'de> for BenchmarkGroupMetrics {
                 let avg_latency_ts =
                     avg_latency_ts.ok_or_else(|| de::Error::missing_field("avg_latency_ts"))?;
 
-                let mut updated_summary = summary.clone();
+                let mut updated_summary = summary;
 
                 // Backfill for reports written before the three fields
                 // existed: `serde(default)` lands them at zero together, so

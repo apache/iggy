@@ -76,22 +76,22 @@ fn TopicView(stream_id: u32, topic_id: u32) -> Element {
             from_primary.set(true);
         }
     };
-    let close = move |_| dialog.set(None);
-    let saved = move |_| {
+    let close = move |()| dialog.set(None);
+    let saved = move |()| {
         dialog.set(None);
         topic.clear();
         topic.restart();
     };
     let unconfirmed = move |expected: u32| {
-        unconfirmed_partitions.write().insert(key, expected);
+        let _: Option<u32> = unconfirmed_partitions.write().insert(key, expected);
         dialog.set(None);
         reload();
     };
-    use_effect(move || {
+    let _: Effect = use_effect(move || {
         if let Some(Ok(details)) = &*topic.read()
             && unconfirmed_partitions.peek().get(&key) == Some(&details.partitions_count)
         {
-            unconfirmed_partitions.write().remove(&key);
+            let _: Option<u32> = unconfirmed_partitions.write().remove(&key);
         }
     });
 

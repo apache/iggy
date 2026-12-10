@@ -18,7 +18,7 @@
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-#[derive(Debug, Clone, PartialEq, Routable)]
+#[derive(Debug, Clone, PartialEq, Eq, Routable)]
 pub enum AppRoute {
     #[at("/")]
     Home,
@@ -40,7 +40,7 @@ pub enum AppRoute {
     /// links keep working. The server moves it to the query form with a 301.
     #[at("/compare/:left/:right")]
     ComparePair { left: String, right: String },
-    /// The OpenMessaging Benchmark runs, a part of the site of its own.
+    /// The `OpenMessaging` Benchmark runs, a part of the site of its own.
     #[at("/omb")]
     OmbRuns,
     #[at("/omb/runs/:id")]
@@ -55,7 +55,7 @@ pub enum AppRoute {
     NotFound,
 }
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct MovedProps {
     pub to: AppRoute,
 }

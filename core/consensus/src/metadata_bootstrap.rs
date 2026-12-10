@@ -52,6 +52,7 @@ const FAMILY_IPV6: u8 = 6;
 /// reading metadata after the source group closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataBootstrap {
+    /// Cluster identity to which the bootstrap record belongs.
     pub cluster: u128,
     /// The node whose disk holds this record.
     pub node: u8,
@@ -59,9 +60,11 @@ pub struct MetadataBootstrap {
     pub operation_id: u64,
     /// The last configuration the source group knew.
     pub source: GroupConfiguration,
+    /// Configuration the authorized transition installs.
     pub target: GroupConfiguration,
     /// The target voter that leads the target first.
     pub primary: u8,
+    /// Durable progress of the metadata transition.
     pub phase: BootstrapPhase,
     /// The metadata op that committed `endpoints`.
     pub directory_revision: u64,
@@ -79,14 +82,20 @@ pub enum BootstrapPhase {
     /// The source committed its terminal record at `cut_op`.
     #[serde(rename = "CutCommitted")]
     Cut {
+        /// Op at which the source committed its terminal record.
         cut_op: u64,
+        /// Source view in which the cut was committed.
         cut_view: u32,
+        /// First view of the target configuration.
         target_view: u32,
     },
     /// The target confirmed itself at `confirm_op`.
     Confirmed {
+        /// Op at which the source committed its terminal record.
         cut_op: u64,
+        /// First view of the target configuration.
         target_view: u32,
+        /// Op at which the target confirmed the transition.
         confirm_op: u64,
     },
 }
@@ -94,8 +103,11 @@ pub enum BootstrapPhase {
 /// The replica endpoint of one target voter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootstrapEndpoint {
+    /// Node slot of the target voter.
     pub slot: u8,
+    /// Replica address to dial for this slot.
     pub endpoint: SocketAddr,
+    /// Storage identity bound to the target voter.
     pub storage_incarnation: StorageIncarnation,
     /// SHA-256 of the replica certificate pinned to the slot, when replica
     /// TLS pins one.
@@ -110,21 +122,29 @@ pub enum MetadataRestore {
     /// Votes in `configuration`. `entry_view` is the view it enters the
     /// target at when its superblock still records the source.
     Voter {
+        /// Configuration in which the restored node votes.
         configuration: GroupConfiguration,
+        /// View to enter when the superblock still records the source.
         entry_view: Option<u32>,
     },
     /// Copies the source without a vote until the cut lets it enter the
     /// target of `target_epoch`.
     Learner {
+        /// Configuration whose history the learner follows.
         source: GroupConfiguration,
+        /// Node and disk identity of the learner.
         learner: Learner,
+        /// Target epoch the learner is preparing to enter.
         target_epoch: ConfigurationEpoch,
     },
     /// Left the metadata group and never votes in it again.
     Retiring,
     /// The superblock records a dynamic epoch whose bootstrap record is gone.
     /// The node stays discoverable for repair and opens no group.
-    Repair { recorded: ConfigurationEpoch },
+    Repair {
+        /// Epoch in the surviving superblock.
+        recorded: ConfigurationEpoch,
+    },
 }
 
 /// One way the configured roster disagrees with the durable metadata voters.
@@ -136,11 +156,22 @@ pub enum RosterDivergence {
     /// The configured roster lists no node.
     Empty,
     /// The roster lists the voters in another order.
-    Reordered { roster: Vec<u8>, voters: Vec<u8> },
+    Reordered {
+        /// Configured node slots in roster order.
+        roster: Vec<u8>,
+        /// Committed voter slots in member order.
+        voters: Vec<u8>,
+    },
     /// The roster lists nodes that are not voters.
-    NotVoters { nodes: Vec<u8> },
+    NotVoters {
+        /// Node slots that differ between the roster and the voter set.
+        nodes: Vec<u8>,
+    },
     /// The roster omits voters.
-    Omitted { nodes: Vec<u8> },
+    Omitted {
+        /// Node slots that differ between the roster and the voter set.
+        nodes: Vec<u8>,
+    },
 }
 
 /// Why a bootstrap record cannot be read or trusted.
@@ -148,21 +179,31 @@ pub enum RosterDivergence {
 pub enum MetadataBootstrapError {
     /// The bytes do not verify as any record this release writes.
     Corrupt,
+    /// The on-disk format version is unsupported.
     UnsupportedVersion {
+        /// Version recorded on disk.
         version: u16,
     },
+    /// The bootstrap record belongs to a different cluster.
     Cluster {
+        /// Configured cluster identity.
         expected: u128,
+        /// Cluster identity recorded on disk.
         found: u128,
     },
+    /// The bootstrap record belongs to a different node.
     Node {
+        /// Local node slot.
         expected: u8,
+        /// Node slot recorded on disk.
         found: u8,
     },
     /// The source's op at the cut is not the terminal record this node stored.
     TerminalRecord {
+        /// Op at which the source committed its terminal record.
         cut_op: u64,
     },
+    /// The stored configuration does not match the authorized one.
     Configuration(ConfigurationMismatch),
 }
 
@@ -220,9 +261,14 @@ impl MetadataBootstrap {
     ) -> Result<(), MetadataBootstrapError> {
         let (expected_op, expected_view) = match self.phase {
             BootstrapPhase::Cut {
-                cut_op, cut_view, ..
-            } => (cut_op, Some(cut_view)),
-            BootstrapPhase::Confirmed { cut_op, .. } => (cut_op, None),
+                cut_op: recorded_op,
+                cut_view: recorded_view,
+                ..
+            } => (recorded_op, Some(recorded_view)),
+            BootstrapPhase::Confirmed {
+                cut_op: recorded_op,
+                ..
+            } => (recorded_op, None),
             BootstrapPhase::Authorized => {
                 return Err(MetadataBootstrapError::TerminalRecord { cut_op });
             }
@@ -314,7 +360,7 @@ impl MetadataBootstrap {
                 recorded: recorded_epoch,
             });
         }
-        authority.restore(node, storage, recorded)?;
+        let _: RestoredRole = authority.restore(node, storage, recorded)?;
         if target.members().member(node).is_none() {
             return Ok(MetadataRestore::Retiring);
         }
@@ -364,6 +410,7 @@ impl MetadataBootstrap {
         divergences
     }
 
+    /// Encode the bootstrap record with its integrity checksum.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let (phase, cut_op, cut_view, target_view, confirm_op) = match self.phase {

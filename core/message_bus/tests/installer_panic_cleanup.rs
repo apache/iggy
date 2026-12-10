@@ -28,6 +28,20 @@
 //! installer lets a closed or losing transport finish instead of
 //! cancelling it, and that a bus shutdown reports no connection lost.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{header_only, test_client_meta};
@@ -60,7 +74,6 @@ const CLIENT_QUEUE_CAPACITY: usize = 1;
 struct PanickingConn;
 
 impl TransportConn for PanickingConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, _ctx: ActorContext) {
         panic!("intentional panic from PanickingConn::run");
     }
@@ -72,7 +85,6 @@ impl TransportConn for PanickingConn {
 struct ParkingConn;
 
 impl TransportConn for ParkingConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         ctx.shutdown.wait().await;
     }
@@ -90,7 +102,6 @@ impl TransportConn for ParkingConn {
 struct WriterPanicConn;
 
 impl TransportConn for WriterPanicConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let ActorContext {
             shutdown,
@@ -113,7 +124,6 @@ impl TransportConn for WriterPanicConn {
 struct OneFrameConn;
 
 impl TransportConn for OneFrameConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let _ = ctx
             .in_tx
@@ -128,7 +138,6 @@ impl TransportConn for OneFrameConn {
 struct SlowExitConn(Rc<Cell<bool>>);
 
 impl TransportConn for SlowExitConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         ctx.shutdown.wait().await;
         compio::time::sleep(EXIT_DELAY).await;
@@ -157,7 +166,6 @@ fn count_losses(bus: &IggyMessageBus) -> (Rc<Cell<u32>>, Rc<Cell<u32>>) {
     (replicas_lost, clients_lost)
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until<F: Fn() -> bool>(deadline: Duration, label: &str, predicate: F) {
     let until = Instant::now() + deadline;
     while !predicate() {
@@ -170,7 +178,6 @@ async fn wait_until<F: Fn() -> bool>(deadline: Duration, label: &str, predicate:
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn replica_panic_evicts_registry_and_notifies_loss() {
     let bus = Rc::new(IggyMessageBus::new(0));
 
@@ -245,7 +252,6 @@ async fn replica_panic_evicts_registry_and_notifies_loss() {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn client_panic_evicts_registry_slot() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let on_request: RequestHandler = Rc::new(|_, _| {});
@@ -292,7 +298,6 @@ async fn client_panic_evicts_registry_slot() {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn replica_panic_only_does_not_double_notify_after_dispatch_loop() {
     // Sanity: a panicking transport plus the dispatch task's separate
     // post-loop cleanup must still produce exactly one
@@ -338,7 +343,6 @@ async fn replica_panic_only_does_not_double_notify_after_dispatch_loop() {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn replica_writer_panic_evicts_registry_via_conn_shutdown() {
     // F11 regression coverage: a panicking writer task on a live
     // transport must trigger the per-connection `Shutdown` so the
@@ -383,7 +387,6 @@ async fn replica_writer_panic_evicts_registry_via_conn_shutdown() {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn client_writer_panic_evicts_registry_via_conn_shutdown() {
     // F11 regression coverage on the client install path. Mirror of
     // the replica variant.
@@ -412,7 +415,6 @@ async fn client_writer_panic_evicts_registry_via_conn_shutdown() {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_live_client_and_replica_when_the_bus_shuts_down_should_report_no_loss() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (replicas_lost, clients_lost) = count_losses(&bus);
@@ -439,7 +441,6 @@ async fn given_live_client_and_replica_when_the_bus_shuts_down_should_report_no_
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_client_transport_slow_to_exit_when_its_queue_overflows_should_await_it() {
     let bus = bus_with_small_client_queue();
     let (_, clients_lost) = count_losses(&bus);
@@ -469,7 +470,6 @@ async fn given_client_transport_slow_to_exit_when_its_queue_overflows_should_awa
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_replica_transport_slow_to_exit_when_its_link_closes_should_await_it() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (replicas_lost, _) = count_losses(&bus);
@@ -493,7 +493,6 @@ async fn given_replica_transport_slow_to_exit_when_its_link_closes_should_await_
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_replica_handler_that_panics_when_a_frame_arrives_should_report_the_loss_once() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (replicas_lost, _) = count_losses(&bus);
@@ -513,7 +512,6 @@ async fn given_replica_handler_that_panics_when_a_frame_arrives_should_report_th
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_losing_duplicate_client_install_when_drained_should_let_its_transport_finish() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let on_request: RequestHandler = Rc::new(|_, _| {});

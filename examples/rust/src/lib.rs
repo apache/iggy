@@ -15,4 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Code that the Rust examples share. Each example is a cargo example target
+//! of this crate and runs with `cargo run --example <name>`.
+
 pub mod shared;

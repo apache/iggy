@@ -19,6 +19,18 @@
 //! TCP. Voters 0 and 1 form the roster. Nodes above it are directory peers
 //! that a voter links to from committed directory facts.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::Receiver;
@@ -311,7 +323,6 @@ struct Node {
 }
 
 /// A node of the roster `0..ROSTER` cluster with its listener and connector running.
-#[allow(clippy::future_not_send)]
 async fn spawn_node(
     self_id: u8,
     auth: Option<ReplicaAuth>,
@@ -344,7 +355,6 @@ async fn spawn_node(
 }
 
 /// A node outside the roster whose disk has `incarnation`.
-#[allow(clippy::future_not_send)]
 async fn spawn_learner(
     slot: u8,
     incarnation: u128,
@@ -420,7 +430,6 @@ fn linked(node: &Node, peer: u8) -> bool {
     node.bus.owner_table().is_up(peer)
 }
 
-#[allow(clippy::future_not_send)]
 async fn send(node: &Node, peer: u8, command: Command) {
     node.bus
         .send_to_replica(
@@ -431,7 +440,6 @@ async fn send(node: &Node, peer: u8, command: Command) {
         .expect("queue the frame");
 }
 
-#[allow(clippy::future_not_send)]
 async fn receive(node: &Node) -> (u8, Command) {
     compio::time::timeout(LINK_TIMEOUT, node.frames.recv())
         .await
@@ -439,7 +447,6 @@ async fn receive(node: &Node) -> (u8, Command) {
         .expect("frame channel open")
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + LINK_TIMEOUT;
     while !condition() {
@@ -451,7 +458,6 @@ async fn wait_until(condition: impl Fn() -> bool) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn shutdown<const N: usize>(nodes: [Node; N]) {
     for node in nodes {
         node.bus.shutdown(Duration::from_secs(2)).await;

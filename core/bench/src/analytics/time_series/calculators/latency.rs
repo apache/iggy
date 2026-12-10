@@ -15,9 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-#![allow(clippy::cast_possible_truncation)]
-
 use super::TimeSeriesCalculation;
 use crate::analytics::record::BenchmarkRecord;
 use bench_report::time_series::{TimePoint, TimeSeries, TimeSeriesKind};
@@ -29,6 +26,14 @@ pub struct LatencyTimeSeriesCalculator;
 
 impl TimeSeriesCalculation for LatencyTimeSeriesCalculator {
     // This implementation is using actual latency values and average latencies per bucket
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a bucket index is below the bucket count, the run time over the sampling time, far below `usize::MAX`"
+    )]
     fn calculate(&self, records: &[BenchmarkRecord], bucket_size: IggyDuration) -> TimeSeries {
         if records.len() < 2 {
             warn!("Not enough records to calculate latency");
@@ -40,7 +45,7 @@ impl TimeSeriesCalculation for LatencyTimeSeriesCalculator {
 
         let bucket_size_us = bucket_size.as_micros();
 
-        let max_time_us = records.iter().map(|r| r.elapsed_time_us).max().unwrap();
+        let max_time_us = records.iter().map(|r| r.elapsed_time_us).max().unwrap_or(0);
         let num_buckets = max_time_us.div_ceil(bucket_size_us);
         let mut total_latency_per_bucket = vec![0u64; num_buckets as usize];
         let mut message_count_per_bucket = vec![0u64; num_buckets as usize];

@@ -15,4 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Library of the `iggy` CLI: one command type per subcommand. The `iggy`
+//! binary parses the arguments, builds the command and runs it with a
+//! connected client.
+
+/// One command type per `iggy` subcommand, each a [`commands::cli_command::CliCommand`].
 pub mod commands;

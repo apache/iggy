@@ -57,7 +57,6 @@ pub fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
 ///
 /// This listener has no authentication on accept. Deploy behind an
 /// authenticating reverse proxy or a trusted-network boundary.
-#[allow(clippy::future_not_send)]
 pub async fn run(listener: TcpListener, token: ShutdownToken, on_accepted: AcceptedClientFn) {
     info!(
         "Client listener (TCP) accepting on {:?}",

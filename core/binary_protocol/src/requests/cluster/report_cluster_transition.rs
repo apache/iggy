@@ -47,78 +47,127 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
     /// A static roster node records the disk it runs on, once.
-    BindStaticDisk { slot: u8, incarnation: u128 },
+    BindStaticDisk {
+        /// Configured node slot whose disk is bound.
+        slot: u8,
+        /// Storage incarnation that identifies this disk.
+        incarnation: u128,
+    },
     /// The source configuration of a partition move committed its last op.
     CutCommitted {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Packed namespace of the partition group.
         namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
         partition_incarnation: u64,
+        /// Configuration epoch of the group before the change.
         source_epoch: u64,
+        /// Last committed op of the source configuration.
         cut_op: u64,
+        /// Checksum of the entry at the cut.
         cut_checksum: u128,
+        /// View in which the source primary proposed the cut.
         cut_view: u32,
     },
     /// The target configuration committed its first op. `acked_nodes` holds
     /// bit `n` for each target node known to store it.
     Confirmed {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Packed namespace of the partition group.
         namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
         partition_incarnation: u64,
+        /// Configuration epoch of the group after the change.
         target_epoch: u64,
+        /// First committed op of the target configuration.
         confirm_op: u64,
+        /// Bit mask of target nodes known to store the confirmation.
         acked_nodes: u32,
     },
     /// A node that only the source configuration held dropped its copy.
     Released {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Node slot named by this report or placement step.
         node: u8,
+        /// Storage incarnation that identifies this disk.
         incarnation: u128,
     },
     /// The source primary served history to the incoming nodes in bit mask
     /// `staged_nodes`, for the move's status.
     Staged {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Packed namespace of the partition group.
         namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
         partition_incarnation: u64,
+        /// Configuration epoch of the group before the change.
         source_epoch: u64,
+        /// Bit mask of incoming nodes to which the source served history.
         staged_nodes: u32,
     },
     /// A node the metadata transition promotes stored the authorization on
     /// the disk `incarnation`.
     MetadataStaged {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Node slot named by this report or placement step.
         node: u8,
+        /// Storage incarnation that identifies this disk.
         incarnation: u128,
     },
     /// The last op of the metadata group's source configuration. It binds
     /// the exact target by its digest, and `cut_view` is the view its
     /// primary proposed it in.
     MetadataCut {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Configuration epoch of the group before the change.
         source_epoch: u64,
+        /// Digest that binds the cut to the proposed target configuration.
         target_digest: u128,
+        /// View in which the source primary proposed the cut.
         cut_view: u32,
     },
     /// The first op of the metadata group's target configuration.
     MetadataConfirmed {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Configuration epoch of the group after the change.
         target_epoch: u64,
+        /// Last committed op of the source configuration.
         cut_op: u64,
     },
     /// A store duty of `node` changed.
-    StoreDuty { node: u8, duty: WireStoreDuty },
-    PartitionStoreChecked {
-        operation_id: u64,
-        expected_revision: u64,
+    StoreDuty {
+        /// Node slot named by this report or placement step.
         node: u8,
+        /// Change to the named node's store responsibilities.
+        duty: WireStoreDuty,
+    },
+    /// Result of checking a partition store for a placement operation.
+    PartitionStoreChecked {
+        /// Id of the cluster operation this report advances.
+        operation_id: u64,
+        /// Operation revision against which the step was planned.
+        expected_revision: u64,
+        /// Node slot named by this report or placement step.
+        node: u8,
+        /// Reason the store check failed, or `None` if it passed.
         blocker: Option<PartitionStoreBlocker>,
     },
     /// The placement coordinator on the metadata primary takes one step of
     /// placement operation `operation_id`, planned against its revision
     /// `expected_revision`. Never relayed.
     AdvancePlacement {
+        /// Id of the cluster operation this report advances.
         operation_id: u64,
+        /// Operation revision against which the step was planned.
         expected_revision: u64,
+        /// Placement action chosen by the coordinator.
         step: WirePlacementStep,
     },
 }
@@ -133,10 +182,16 @@ pub enum WireStoreDuty {
     /// The claimer stopped claiming, so the named successor owns the claim.
     ClaimReleased,
     /// The node settled its store objects, handing what is left to `successor`.
-    ObjectsSettled { successor: Option<u8> },
+    ObjectsSettled {
+        /// Node slot taking over the remaining objects, when one is needed.
+        successor: Option<u8>,
+    },
     /// The node found no object left in the namespace that retired node
     /// `replica` handed to it.
-    NamespaceSwept { replica: u8 },
+    NamespaceSwept {
+        /// Retired node whose store namespace was checked.
+        replica: u8,
+    },
 }
 
 /// One step of a placement operation.
@@ -147,19 +202,32 @@ pub enum WirePlacementStep {
     /// Move the copy of a partition on node `from` to node `to`, at the same
     /// member position, with `primary` leading the target.
     Move {
+        /// Packed namespace of the partition group.
         namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
         partition_incarnation: u64,
+        /// Node slot that relinquishes the copy.
         from: u8,
+        /// Node slot that receives the copy.
         to: u8,
+        /// Node slot that leads the target configuration first.
         primary: u8,
     },
     /// Promote the nodes the operation waits to see voting, or remove the
     /// node it waits to see leave, with `primary` leading the metadata target.
-    MetadataVoters { primary: u8 },
+    MetadataVoters {
+        /// Node slot that leads the target configuration first.
+        primary: u8,
+    },
     /// Count the leaving node `node`, which no longer answers, as having
     /// stored the target of confirmed move `move_id` or dropped its source
     /// copy.
-    WaiveLeavingNode { move_id: u64, node: u8 },
+    WaiveLeavingNode {
+        /// Id of the confirmed move whose witness can be waived.
+        move_id: u64,
+        /// Node slot named by this report or placement step.
+        node: u8,
+    },
 }
 
 const SETTLE_STEP: u8 = 0;
@@ -189,6 +257,7 @@ const PARTITION_STORE_CHECKED_SIZE: usize = 8 + 8 + 1 + 1 + 8;
 const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
 
 impl ReportClusterTransitionRequest {
+    /// Discriminant that precedes the report on the wire.
     #[must_use]
     pub const fn kind(&self) -> WireClusterTransitionKind {
         match self {
@@ -249,7 +318,14 @@ impl ReportClusterTransitionRequest {
                 target_epoch: epoch,
                 ..
             } => Some((operation_id, namespace, partition_incarnation, epoch)),
-            _ => None,
+            Self::BindStaticDisk { .. }
+            | Self::Released { .. }
+            | Self::MetadataStaged { .. }
+            | Self::MetadataCut { .. }
+            | Self::MetadataConfirmed { .. }
+            | Self::StoreDuty { .. }
+            | Self::PartitionStoreChecked { .. }
+            | Self::AdvancePlacement { .. } => None,
         }
     }
 
@@ -694,17 +770,17 @@ mod tests {
         assert_eq!(&staged[..], &expected[..]);
 
         let cut = reports()[5].to_bytes();
-        let mut expected = vec![17, 41, 0, 0, 0, 0, 0, 0, 0];
-        expected.extend_from_slice(&[0; 8]);
-        expected.extend_from_slice(&[4, 3, 2, 1]);
-        expected.extend_from_slice(&[0; 12]);
-        expected.extend_from_slice(&[6, 0, 0, 0]);
-        assert_eq!(&cut[..], &expected[..]);
+        let mut expected_cut = vec![17, 41, 0, 0, 0, 0, 0, 0, 0];
+        expected_cut.extend_from_slice(&[0; 8]);
+        expected_cut.extend_from_slice(&[4, 3, 2, 1]);
+        expected_cut.extend_from_slice(&[0; 12]);
+        expected_cut.extend_from_slice(&[6, 0, 0, 0]);
+        assert_eq!(&cut[..], &expected_cut[..]);
 
         let confirmed = reports()[6].to_bytes();
-        let mut expected = vec![18, 41, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-        expected.extend_from_slice(&[92, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&confirmed[..], &expected[..]);
+        let mut expected_confirmed = vec![18, 41, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        expected_confirmed.extend_from_slice(&[92, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&confirmed[..], &expected_confirmed[..]);
     }
 
     #[test]

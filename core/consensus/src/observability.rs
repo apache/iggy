@@ -21,13 +21,17 @@ use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use std::borrow::Cow;
 
+/// Which kind of consensus group a replica serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneKind {
+    /// The one cluster metadata group: streams, topics, users, sessions.
     Metadata,
+    /// A partition group: the messages and offsets of one partition.
     Partitions,
 }
 
 impl PlaneKind {
+    /// Name of the plane in log fields.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -37,13 +41,17 @@ impl PlaneKind {
     }
 }
 
+/// Role of a replica in its current view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaRole {
+    /// Leads the view: orders the requests and sends the prepares.
     Primary,
+    /// Follows the primary of the view.
     Backup,
 }
 
 impl ReplicaRole {
+    /// Value of the `role` log field.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -86,23 +94,30 @@ impl ViewChangeReason {
     }
 }
 
+/// Why a replica dropped a prepare or a `PrepareOk` without acting on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IgnoreReason {
+    /// Only the primary counts acks, and this replica is not the primary.
     NotPrimary,
+    /// The replica is in a view change or recovering.
     NotNormal,
+    /// The replica is installing a state transfer.
     StateTransfer,
+    /// The message is from a view newer than the replica's view.
     NewerView,
+    /// The message is from a view older than the replica's view.
     OlderView,
-    OldPrepare,
+    /// The acked op is not in the pipeline: it committed already, or this
+    /// primary never prepared it.
     UnknownPrepare,
+    /// The primary already counted an ack from this replica for the op.
     DuplicateAck,
+    /// The ack names another prepare than the pipeline holds for its op.
     ChecksumMismatch,
-    InvalidOperation,
-    ApplyFailed,
-    PersistFailed,
 }
 
 impl IgnoreReason {
+    /// Value of the `reason` field in the diagnostic logs of the planes.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -111,13 +126,9 @@ impl IgnoreReason {
             Self::StateTransfer => "state_transfer",
             Self::NewerView => "newer_view",
             Self::OlderView => "older_view",
-            Self::OldPrepare => "old_prepare",
             Self::UnknownPrepare => "unknown_prepare",
             Self::DuplicateAck => "duplicate_ack",
             Self::ChecksumMismatch => "checksum_mismatch",
-            Self::InvalidOperation => "invalid_operation",
-            Self::ApplyFailed => "apply_failed",
-            Self::PersistFailed => "persist_failed",
         }
     }
 }
@@ -158,21 +169,33 @@ impl ControlActionKind {
     }
 }
 
+/// Kind of a structured record on the `iggy.sim` log target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimEventKind {
+    /// A primary accepted a client request.
     ClientRequestReceived,
+    /// A prepare entered the pipeline.
     PrepareQueued,
+    /// A `prepare_ok` was counted.
     PrepareAcked,
+    /// An op committed.
     OperationCommitted,
+    /// The reply to a client was sent.
     ClientReplyEmitted,
+    /// A replica started a view change.
     ViewChangeStarted,
+    /// A view change ended with this replica as primary.
     PrimaryElected,
+    /// The status or view of a replica changed.
     ReplicaStateChanged,
+    /// The commit point of a namespace moved.
     NamespaceProgressUpdated,
+    /// A control message (view change, repair, commit) was scheduled.
     ControlMessageScheduled,
 }
 
 impl SimEventKind {
+    /// Value of the `sim_event` log field.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -190,17 +213,24 @@ impl SimEventKind {
     }
 }
 
+/// Namespace of a group in log fields. The ids are `None` for the metadata
+/// group, which serves no single partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamespaceLogContext {
+    /// The packed namespace, see `IggyNamespace`.
     pub raw: u64,
+    /// Stream of a partition group.
     pub stream_id: Option<u32>,
+    /// Topic of a partition group.
     pub topic_id: Option<u32>,
+    /// Partition of a partition group.
     pub partition_id: Option<u32>,
 }
 
 impl NamespaceLogContext {
+    /// Unpacks `raw` into its ids, unless `plane` is the metadata plane.
     #[must_use]
-    pub fn from_raw(plane: PlaneKind, raw: u64) -> Self {
+    pub const fn from_raw(plane: PlaneKind, raw: u64) -> Self {
         if matches!(plane, PlaneKind::Metadata) {
             return Self {
                 raw,
@@ -211,11 +241,20 @@ impl NamespaceLogContext {
         }
 
         let namespace = IggyNamespace::from_raw(raw);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the packed namespace masks each id to fewer than 32 bits"
+        )]
         let stream_id = namespace.stream_id() as u32;
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the packed namespace masks each id to fewer than 32 bits"
+        )]
         let topic_id = namespace.topic_id() as u32;
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the packed namespace masks each id to fewer than 32 bits"
+        )]
         let partition_id = namespace.partition_id() as u32;
 
         Self {
@@ -227,24 +266,37 @@ impl NamespaceLogContext {
     }
 }
 
+/// State of a replica at the time it logs a record. Every structured record
+/// carries one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaLogContext {
+    /// Plane of the group.
     pub plane: PlaneKind,
+    /// Cluster the replica belongs to.
     pub cluster_id: u128,
+    /// Index of the replica in its group.
     pub replica_id: u8,
+    /// Group namespace. A partition group also logs it as stream, topic and
+    /// partition ids.
     pub namespace: NamespaceLogContext,
+    /// Current view.
     pub view: u32,
+    /// Latest view in which this replica's log was normal.
     pub log_view: u32,
+    /// Highest op known to be committed.
     pub commit: u64,
+    /// Normal, view change or recovering.
     pub status: Status,
+    /// Primary or backup of `view`.
     pub role: ReplicaRole,
     /// See [`VsrConsensus::has_untrusted_log`].
     pub untrusted_log: bool,
 }
 
 impl ReplicaLogContext {
+    /// Snapshot of `consensus` for records of `plane`.
     #[must_use]
-    pub fn from_consensus<B, P>(consensus: &VsrConsensus<B, P>, plane: PlaneKind) -> Self
+    pub const fn from_consensus<B, P>(consensus: &VsrConsensus<B, P>, plane: PlaneKind) -> Self
     where
         B: MessageBus,
         P: Pipeline<Entry = PipelineEntry>,
@@ -270,11 +322,16 @@ impl ReplicaLogContext {
     }
 }
 
+/// Record of a client request that a primary accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestLogEvent {
+    /// The replica that logs the record.
     pub replica: ReplicaLogContext,
+    /// Client that sent the request.
     pub client_id: u128,
+    /// Request number in the client session.
     pub request_id: u64,
+    /// Operation the request asks for.
     pub operation: Operation,
 }
 
@@ -301,13 +358,20 @@ pub struct AckLogEvent {
     pub quorum_reached: bool,
 }
 
+/// Record of an op that committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitLogEvent {
+    /// The replica that logs the record.
     pub replica: ReplicaLogContext,
+    /// The committed op.
     pub op: u64,
+    /// Client whose request the op carries.
     pub client_id: u128,
+    /// Request number in the client session.
     pub request_id: u64,
+    /// Operation of the op.
     pub operation: Operation,
+    /// Prepares in the pipeline when the record was built.
     pub pipeline_depth: usize,
 }
 
@@ -334,142 +398,142 @@ pub struct ControlActionLogEvent {
 
 impl ControlActionLogEvent {
     #[must_use]
-    #[expect(clippy::too_many_lines, reason = "one arm per action kind")]
     pub const fn from_vsr_action(replica: ReplicaLogContext, action: &VsrAction) -> Self {
-        match *action {
-            VsrAction::SendRequestStartView { .. } => Self {
-                replica,
-                action: ControlActionKind::SendRequestStartView,
-                target_replica: None,
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::SendStartViewChange { .. } => Self {
-                replica,
-                action: ControlActionKind::SendStartViewChange,
-                target_replica: None,
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
+        let (kind, target_replica, op, commit, untrusted_log) = match *action {
+            VsrAction::SendRequestStartView { .. } => (
+                ControlActionKind::SendRequestStartView,
+                None,
+                None,
+                None,
+                None,
+            ),
+            VsrAction::SendStartViewChange { .. } => (
+                ControlActionKind::SendStartViewChange,
+                None,
+                None,
+                None,
+                None,
+            ),
             VsrAction::SendDoViewChange {
                 target,
                 op,
                 commit,
                 untrusted_log,
                 ..
-            } => Self {
-                replica,
-                action: ControlActionKind::SendDoViewChange,
-                target_replica: Some(target),
-                op: Some(op),
-                commit: Some(commit),
-                untrusted_log: Some(untrusted_log),
-            },
+            } => (
+                ControlActionKind::SendDoViewChange,
+                Some(target),
+                Some(op),
+                Some(commit),
+                Some(untrusted_log),
+            ),
             VsrAction::SendStartView {
                 op, commit, target, ..
-            } => Self {
-                replica,
-                action: ControlActionKind::SendStartView,
-                target_replica: target,
-                op: Some(op),
-                commit: Some(commit),
-                untrusted_log: None,
-            },
+            } => (
+                ControlActionKind::SendStartView,
+                target,
+                Some(op),
+                Some(commit),
+                None,
+            ),
             VsrAction::SendPrepareOk {
                 target, from_op, ..
-            } => Self {
-                replica,
-                action: ControlActionKind::SendPrepareOk,
-                target_replica: Some(target),
-                op: Some(from_op),
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::RetransmitPrepares { .. } => Self {
-                replica,
-                action: ControlActionKind::SendPrepare,
-                target_replica: None,
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::RetryLocalWrite { op } => Self {
-                replica,
-                action: ControlActionKind::RetryLocalWrite,
-                target_replica: None,
-                op: Some(op),
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::RebuildPipeline { from_op, to_op, .. } => Self {
-                replica,
-                action: ControlActionKind::RebuildPipeline,
-                target_replica: None,
-                op: Some(from_op),
-                commit: Some(to_op),
-                untrusted_log: None,
-            },
-            VsrAction::CommitJournal => Self {
-                replica,
-                action: ControlActionKind::CommitJournal,
-                target_replica: None,
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::SendCommit { commit, target, .. } => Self {
-                replica,
-                action: ControlActionKind::SendCommit,
-                target_replica: target,
-                op: None,
-                commit: Some(commit),
-                untrusted_log: None,
-            },
-            VsrAction::SendCommitReply { target, .. } => Self {
-                replica,
-                action: ControlActionKind::SendCommitReply,
-                target_replica: Some(target),
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
-            VsrAction::SendRecoveryChallenge { member, .. } => Self {
-                replica,
-                action: ControlActionKind::SendRecoveryChallenge,
-                target_replica: Some(member),
-                op: None,
-                commit: None,
-                untrusted_log: None,
-            },
+            } => (
+                ControlActionKind::SendPrepareOk,
+                Some(target),
+                Some(from_op),
+                None,
+                None,
+            ),
+            VsrAction::RetransmitPrepares { .. } => {
+                (ControlActionKind::SendPrepare, None, None, None, None)
+            }
+            VsrAction::RetryLocalWrite { op } => (
+                ControlActionKind::RetryLocalWrite,
+                None,
+                Some(op),
+                None,
+                None,
+            ),
+            VsrAction::RebuildPipeline { from_op, to_op, .. } => (
+                ControlActionKind::RebuildPipeline,
+                None,
+                Some(from_op),
+                Some(to_op),
+                None,
+            ),
+            VsrAction::CommitJournal => (ControlActionKind::CommitJournal, None, None, None, None),
+            VsrAction::SendCommit { commit, target, .. } => (
+                ControlActionKind::SendCommit,
+                target,
+                None,
+                Some(commit),
+                None,
+            ),
+            VsrAction::SendCommitReply { target, .. } => (
+                ControlActionKind::SendCommitReply,
+                Some(target),
+                None,
+                None,
+                None,
+            ),
+            VsrAction::SendRecoveryChallenge { member, .. } => (
+                ControlActionKind::SendRecoveryChallenge,
+                Some(member),
+                None,
+                None,
+                None,
+            ),
+        };
+        Self {
+            replica,
+            action: kind,
+            target_replica,
+            op,
+            commit,
+            untrusted_log,
         }
     }
 }
 
+/// A structured record on the `iggy.sim` log target, written through
+/// [`emit_sim_event`].
 pub trait StructuredSimEvent {
+    /// Writes the record with `sim_event` as its kind.
     fn emit(&self, sim_event: SimEventKind);
 }
 
+/// Diagnostic record of the partition plane, on the `iggy.partitions.diag`
+/// log target. A field left `None` is logged as zero or as an empty string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionDiagEvent<'a> {
+    /// The replica that logs the record.
     pub replica: ReplicaLogContext,
+    /// What happened, in a fixed text.
     pub message: &'static str,
+    /// Operation of the frame involved.
     pub operation: Option<Operation>,
+    /// Client of the frame involved.
     pub client: Option<u128>,
+    /// Request number of the frame involved.
     pub request: Option<u64>,
+    /// Op of the frame involved.
     pub op: Option<u64>,
     /// This replica's sequencer position when the event fired. Set where `op`
     /// alone cannot say which side of the frontier the frame landed on: a
     /// prepare above it is a forward gap, one at or below it is a replay of an
     /// op already sequenced.
     pub sequence: Option<u64>,
+    /// Checksum of the prepare involved.
     pub prepare_checksum: Option<u128>,
+    /// Why the frame was refused or ignored.
     pub reason: Option<&'a str>,
+    /// Text of the error behind the record.
     pub error: Option<Cow<'a, str>>,
 }
 
 impl<'a> PartitionDiagEvent<'a> {
+    /// Record with only `replica` and `message` set.
     #[must_use]
     pub const fn new(replica: ReplicaLogContext, message: &'static str) -> Self {
         Self {
@@ -486,48 +550,56 @@ impl<'a> PartitionDiagEvent<'a> {
         }
     }
 
+    /// Set [`Self::operation`].
     #[must_use]
     pub const fn with_operation(mut self, operation: Operation) -> Self {
         self.operation = Some(operation);
         self
     }
 
+    /// Set [`Self::client`].
     #[must_use]
     pub const fn with_client(mut self, client: u128) -> Self {
         self.client = Some(client);
         self
     }
 
+    /// Set [`Self::request`].
     #[must_use]
     pub const fn with_request(mut self, request: u64) -> Self {
         self.request = Some(request);
         self
     }
 
+    /// Set [`Self::op`].
     #[must_use]
     pub const fn with_op(mut self, op: u64) -> Self {
         self.op = Some(op);
         self
     }
 
+    /// Set [`Self::sequence`].
     #[must_use]
     pub const fn with_sequence(mut self, sequence: u64) -> Self {
         self.sequence = Some(sequence);
         self
     }
 
+    /// Set [`Self::prepare_checksum`].
     #[must_use]
     pub const fn with_prepare_checksum(mut self, prepare_checksum: u128) -> Self {
         self.prepare_checksum = Some(prepare_checksum);
         self
     }
 
+    /// Set [`Self::reason`].
     #[must_use]
     pub const fn with_reason(mut self, reason: &'a str) -> Self {
         self.reason = Some(reason);
         self
     }
 
+    /// Set [`Self::error`].
     #[must_use]
     pub fn with_error<E>(mut self, error: E) -> Self
     where
@@ -538,6 +610,7 @@ impl<'a> PartitionDiagEvent<'a> {
     }
 }
 
+/// Log `event` at `level` on the `iggy.partitions.diag` target.
 pub fn emit_partition_diag(level: tracing::Level, event: &PartitionDiagEvent<'_>) {
     match level {
         tracing::Level::ERROR => emit_partition_diag_error(event),
@@ -814,6 +887,7 @@ pub const fn namespace_component(component: Option<u32>) -> u32 {
     }
 }
 
+/// Log `event` on the `iggy.sim` target, tagged with `sim_event`.
 pub fn emit_sim_event<T>(sim_event: SimEventKind, event: &T)
 where
     T: StructuredSimEvent,
@@ -846,6 +920,8 @@ pub fn emit_replica_event(sim_event: SimEventKind, ctx: &ReplicaLogContext) {
     );
 }
 
+/// Log, at DEBUG on the `iggy.sim` target, that the namespace of `ctx`
+/// reached `op` with `pipeline_depth` prepares still in flight.
 pub fn emit_namespace_progress_event(
     sim_event: SimEventKind,
     ctx: &ReplicaLogContext,
@@ -1189,13 +1265,9 @@ mod tests {
             (IgnoreReason::StateTransfer, "state_transfer"),
             (IgnoreReason::NewerView, "newer_view"),
             (IgnoreReason::OlderView, "older_view"),
-            (IgnoreReason::OldPrepare, "old_prepare"),
             (IgnoreReason::UnknownPrepare, "unknown_prepare"),
             (IgnoreReason::DuplicateAck, "duplicate_ack"),
             (IgnoreReason::ChecksumMismatch, "checksum_mismatch"),
-            (IgnoreReason::InvalidOperation, "invalid_operation"),
-            (IgnoreReason::ApplyFailed, "apply_failed"),
-            (IgnoreReason::PersistFailed, "persist_failed"),
         ] {
             assert_eq!(reason.as_str(), label, "{reason:?}");
         }

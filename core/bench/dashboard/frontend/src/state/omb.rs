@@ -65,7 +65,7 @@ pub fn omb_data_provider(props: &OmbDataProviderProps) -> Html {
     let asked = use_mut_ref(|| matches!(*runs, Loadable::Ready(_)));
     let reload = {
         let runs = runs.clone();
-        use_callback((), move |(), _| {
+        use_callback((), move |(), ()| {
             fetch_once(runs.clone(), Rc::clone(&asked), api::fetch_omb_runs);
         })
     };
@@ -104,6 +104,10 @@ impl OmbData {
 /// The OMB runs, fetched on the first call of any page.
 #[hook]
 pub fn use_omb_data() -> OmbData {
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below OmbDataProvider, so the context is there"
+    )]
     let data = use_context::<OmbData>().expect("OmbDataProvider wraps the router");
     {
         let reload = data.reload.clone();
@@ -116,6 +120,10 @@ pub fn use_omb_data() -> OmbData {
 /// list only when the runs of this page did not come with it.
 #[hook]
 pub fn use_omb_run_data(id: Option<OmbRunId>) -> OmbData {
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below OmbDataProvider, so the context is there"
+    )]
     let data = use_context::<OmbData>().expect("OmbDataProvider wraps the router");
     {
         let reload = data.reload.clone();

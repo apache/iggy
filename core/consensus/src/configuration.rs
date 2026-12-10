@@ -27,6 +27,7 @@ use std::{error::Error, fmt};
 pub struct ConfigurationEpoch(u64);
 
 impl ConfigurationEpoch {
+    /// Epoch 0, the configuration a static roster derives.
     pub const STATIC: Self = Self(0);
 }
 
@@ -107,11 +108,13 @@ impl GroupConfiguration {
         }
     }
 
+    /// Revision of this voter set.
     #[must_use]
     pub const fn epoch(&self) -> ConfigurationEpoch {
         self.epoch
     }
 
+    /// The voters, in member order.
     #[must_use]
     pub const fn members(&self) -> ReplicaSet {
         self.members
@@ -146,15 +149,23 @@ impl GroupConfiguration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupRole {
     /// A voter, addressed by its member index.
-    Voter { member: u8 },
+    Voter {
+        /// Index of the node in the member order.
+        member: u8,
+    },
     /// Holds no member index, so nothing of it enters a member-indexed collection.
-    Learner { incarnation: StorageIncarnation },
+    Learner {
+        /// Storage incarnation of the disk the learner was admitted with.
+        incarnation: StorageIncarnation,
+    },
 }
 
 /// One node that copies a group's state without voting in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learner {
+    /// Node id of the learner.
     pub node: u8,
+    /// Storage incarnation of the disk it was admitted with. Always bound.
     pub incarnation: StorageIncarnation,
 }
 
@@ -165,6 +176,7 @@ pub struct LearnerSet {
 }
 
 impl LearnerSet {
+    /// An installed configuration without any learners.
     pub const EMPTY: Self = Self {
         learners: Vec::new(),
     };
@@ -226,16 +238,19 @@ impl LearnerSet {
         Self::new(voters, &learners)
     }
 
+    /// The learners, in the order they were given.
     #[must_use]
     pub fn learners(&self) -> &[Learner] {
         &self.learners
     }
 
+    /// The learner bound to this node, when present.
     #[must_use]
     pub fn learner(&self, node: u8) -> Option<&Learner> {
         self.learners.iter().find(|learner| learner.node == node)
     }
 
+    /// Whether the group has no learner.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.learners.is_empty()
@@ -246,9 +261,11 @@ impl LearnerSet {
 /// superblock records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordedConfiguration {
+    /// Id of the consensus group.
     pub group: u64,
     /// Partition incarnation of the group, zero for metadata.
     pub partition_incarnation: u64,
+    /// The voter set of the group.
     pub configuration: GroupConfiguration,
 }
 
@@ -328,6 +345,7 @@ impl RecordedConfiguration {
 /// another copy of itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupAuthority {
+    /// Namespace of the group this authority describes.
     pub group: u64,
     /// Partition incarnation of the group, zero for metadata.
     pub partition_incarnation: u64,
@@ -340,6 +358,7 @@ pub struct GroupAuthority {
 /// A transition of one group that metadata authorized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorizedTransition {
+    /// Configuration the group is authorized to enter.
     pub target: GroupConfiguration,
     /// Whether metadata holds the proof that the source committed its cut.
     pub cut_committed: bool,
@@ -502,26 +521,41 @@ impl GroupConfiguration {
 /// Why a [`GroupConfiguration`] or [`LearnerSet`] cannot be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationError {
+    /// An epoch 0 configuration whose nodes are not in ascending order.
     NotStaticDerivation,
+    /// A learner names a node id that no member set can hold.
     Members(ReplicaSetError),
+    /// The incarnations do not pair one to one with the members.
     IncarnationCount {
+        /// Number of members.
         members: u8,
+        /// Number of incarnations given.
         incarnations: usize,
     },
     /// A static epoch names a bound disk, or a later epoch an unbound slot.
     Incarnation {
+        /// Node whose incarnation does not fit the epoch.
         node: u8,
+        /// The epoch of the configuration.
         epoch: ConfigurationEpoch,
     },
+    /// A learner without a bound disk.
     UnboundLearner {
+        /// The learner.
         node: u8,
     },
+    /// The epoch is `u64::MAX`, which no transition can reach.
     EpochExhausted,
+    /// A node is a learner and a voter, or a learner twice.
     LearnerConflict {
+        /// The node listed twice.
         node: u8,
     },
+    /// Voters and learners together exceed [`REPLICAS_MAX`].
     TooManyNodes {
+        /// Number of voters.
         voters: u8,
+        /// Number of learners.
         learners: usize,
     },
 }
@@ -567,36 +601,55 @@ impl Error for ConfigurationError {}
 pub enum ConfigurationMismatch {
     /// An epoch-0 configuration that no static roster derives.
     NotStaticDerivation,
+    /// The expected configuration does not list the local node as a voter.
     LocalNodeMissing {
+        /// The local node.
         node: u8,
     },
+    /// The record belongs to another group.
     Group {
+        /// Id of the expected group.
         expected: u64,
+        /// Id of the group in the record.
         recorded: u64,
     },
+    /// The record belongs to another incarnation of the partition.
     PartitionIncarnation {
+        /// The expected partition incarnation.
         expected: u64,
+        /// The partition incarnation in the record.
         recorded: u64,
     },
+    /// The record names another epoch, or an epoch past the static one.
     Epoch {
+        /// The epoch the record must name.
         expected: ConfigurationEpoch,
+        /// The epoch the record names.
         recorded: ConfigurationEpoch,
     },
     /// Two configurations of one epoch with different voters.
     Members {
+        /// The expected voters.
         expected: ReplicaSet,
+        /// The voters in the record.
         recorded: ReplicaSet,
     },
     /// Two configurations of one epoch bind different disks to `node`.
     Incarnation {
+        /// Slot whose storage binding differs.
         node: u8,
+        /// Disk bound by the expected configuration.
         expected: StorageIncarnation,
+        /// Disk named by the recorded configuration.
         recorded: StorageIncarnation,
     },
     /// The configuration binds another disk to this node than the one it runs on.
     ForeignDisk {
+        /// Slot whose storage binding differs.
         node: u8,
+        /// Disk bound by the expected configuration.
         expected: StorageIncarnation,
+        /// Disk on which the node is running.
         found: StorageIncarnation,
     },
 }

@@ -21,6 +21,8 @@ use message_bus::{MessageBus, SendError};
 use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
 use std::mem::take;
 
+/// Replication window of one backup: prepare bytes sent to it and not yet
+/// credited by a checkpoint reply. An empty window still takes one larger frame.
 pub const REPLICATION_BATCH_BYTES_MAX: u64 = 32 * 1024 * 1024;
 
 /// One voter's fresh answer to this boot's recovery probe.
@@ -41,7 +43,7 @@ pub struct RecoveryReply {
 const CHECKPOINT_BYTES: u64 = REPLICATION_BATCH_BYTES_MAX / 2;
 const PROGRESS_INTERVAL_MICROS: u64 = 1_000_000;
 /// Probes and their replies are header-only frames.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
 const PROGRESS_FRAME_BYTES: u32 = HEADER_SIZE as u32;
 
 /// Bounds the prepare bytes in flight to each backup by the credit that
@@ -110,25 +112,42 @@ struct Checkpoint {
     replay_from: Option<u64>,
 }
 
+/// Work the replication flow asks the primary to do for one backup.
 #[derive(Debug, Clone, Copy)]
 pub enum ReplicationWork {
+    /// Send a checkpoint probe behind the frames already queued.
     Probe {
+        /// Member index of the backup.
         replica: u8,
+        /// Nonce the reply must echo.
         nonce: u64,
+        /// Highest op sent before the probe. The reply must echo it.
         through: u64,
     },
+    /// Resend prepares in op order.
     Replay {
+        /// Member index of the backup.
         replica: u8,
+        /// First op to resend.
         from_op: u64,
     },
 }
 
+/// What a backup's reply to a checkpoint says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationProgress {
+    /// The backup drops or cannot ack prepares. Nothing more goes to it until
+    /// a later reply says it is ready.
     Busy,
-    Ready { received_op: u64 },
+    /// The backup consumed every frame sent before the probe.
+    Ready {
+        /// Highest op of the prefix that meets the `PrepareOk` rules, capped
+        /// at the primary's head.
+        received_op: u64,
+    },
 }
 
+/// Why a prepare copy goes to a backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationSend {
     /// A new op from the primary's prepare path.
@@ -192,7 +211,7 @@ impl ReplicationFlow {
             peer.due = 0;
         }
         if send == ReplicationSend::Live {
-            peer.replay_from.get_or_insert(op);
+            let _: &mut u64 = peer.replay_from.get_or_insert(op);
             self.stats.live_refusals += 1;
         }
         false
@@ -315,7 +334,7 @@ impl ReplicationFlow {
         if !ready {
             peer.busy = true;
             let next = peer.sent_through.saturating_add(1);
-            peer.replay_from.get_or_insert(next);
+            let _: &mut u64 = peer.replay_from.get_or_insert(next);
             // Readiness can change before the interval of a lost probe ends.
             peer.due = 0;
             return Some(ReplicationProgress::Busy);
@@ -352,7 +371,6 @@ where
     /// # Errors
     ///
     /// Returns the bus error when the copy cannot be enqueued.
-    #[allow(clippy::future_not_send)]
     pub async fn send_replicated_prepare(
         &self,
         replica: u8,
@@ -376,6 +394,11 @@ where
         Ok(true)
     }
 
+    /// Whether the window of `replica` takes a copy of `op` of `size` bytes
+    /// now. False when this replica may not replicate (not the acting primary,
+    /// a newer view seen, or a state transfer), or when the window, the replay
+    /// order or a busy backup refuses the copy. A refused live copy starts a
+    /// replay from `op`.
     pub fn admit_replication(
         &self,
         replica: u8,
@@ -417,15 +440,21 @@ where
         )
     }
 
+    /// Record that the copy of `op` to `replica` could not be enqueued: replay
+    /// restarts from `op` at the latest, and a checkpoint is due at once.
     pub fn record_replication_failure(&self, replica: u8, op: u64) {
         self.replication.borrow_mut().failed(replica, op);
     }
 
+    /// Hold replay to `replica` back for one progress interval, after the
+    /// history it needed was not available.
     pub fn defer_replication(&self, replica: u8) {
         let now = self.message_bus().monotonic_micros();
         self.replication.borrow_mut().defer(replica, now);
     }
 
+    /// The next probe or replay due for `replica`. `None` when nothing is due,
+    /// or when this replica may not replicate now.
     pub fn replication_work(&self, replica: u8) -> Option<ReplicationWork> {
         if !self.is_acting_primary()
             || self.has_observed_newer_view()
@@ -463,7 +492,6 @@ where
 
     /// Send the probe of a [`ReplicationWork::Probe`] behind every frame
     /// already queued for `replica`.
-    #[allow(clippy::future_not_send)]
     pub async fn send_replication_probe(&self, replica: u8, nonce: u64, through: u64) {
         let probe = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
             |_, header: &mut PrepareProgressHeader| {
@@ -491,11 +519,16 @@ where
         }
     }
 
+    /// The recovery probe that asks each peer for its durable view, with the
+    /// incarnation of this boot as the challenge.
     #[must_use]
     pub fn storage_view_probe(&self) -> Message<PrepareProgressHeader> {
         self.storage_view_message(self.incarnation(), PrepareProgressHeader::RECOVERY_PROBE)
     }
 
+    /// Handle a recovery probe or reply from a peer of this group. Returns
+    /// the frame to send back, if any: a reply with this replica's durable
+    /// view, or a challenge to a peer whose boot is not registered yet.
     pub fn handle_storage_view(
         &self,
         header: &PrepareProgressHeader,
@@ -579,8 +612,8 @@ where
             return Some(self.storage_view_message(challenge, reply));
         }
         if !self.admits_vote_of(header.replica, header.incarnation) {
-            let challenge = self.peer_challenge(header.replica)?;
-            return Some(self.recovery_challenge(challenge));
+            let prober_challenge = self.peer_challenge(header.replica)?;
+            return Some(self.recovery_challenge(prober_challenge));
         }
         let (durable_view, _) = self.durable_recovery_view();
         (self.view() == durable_view).then(|| self.storage_view_message(challenge, reply))
@@ -633,6 +666,9 @@ where
         )
     }
 
+    /// Handle a backup's reply to a checkpoint: credit its window, and count
+    /// a ready reply as its ack through `received_op`. `None` when the reply
+    /// is stale or not addressed to this primary's current view.
     pub fn handle_prepare_progress(
         &self,
         header: &PrepareProgressHeader,
@@ -663,6 +699,7 @@ where
         Some(progress)
     }
 
+    /// The replication stats since the previous call, which resets them.
     pub fn take_replication_stats(&self) -> ReplicationStats {
         take(&mut self.replication.borrow_mut().stats)
     }
@@ -713,16 +750,21 @@ pub fn unmounted_storage_view_reply(
 /// life's random incarnation. An unmounted life sends no vote to refuse.
 fn unmounted_incarnation(probe: &PrepareProgressHeader, member: u8) -> u128 {
     let mut hasher = blake3::Hasher::new_derive_key("apache.iggy unmounted copy incarnation v1");
-    hasher.update(&probe.cluster.to_le_bytes());
-    hasher.update(&probe.group.to_le_bytes());
-    hasher.update(&probe.partition_incarnation.to_le_bytes());
-    hasher.update(&[member]);
+    let _: &mut blake3::Hasher = hasher.update(&probe.cluster.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&probe.group.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&probe.partition_incarnation.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&[member]);
     let mut incarnation = [0; 16];
     incarnation.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     u128::from_le_bytes(incarnation) | 1
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{
         CHECKPOINT_BYTES, PROGRESS_INTERVAL_MICROS, REPLICATION_BATCH_BYTES_MAX, ReplicationFlow,
@@ -1500,8 +1542,8 @@ mod tests {
             })
         };
         let probe = probe_of(9);
-        let incarnation_of = |probe: &Message<PrepareProgressHeader>, member: u8| {
-            unmounted_storage_view_reply(probe.header(), member, VIEW, RETIRED)
+        let incarnation_of = |sent: &Message<PrepareProgressHeader>, member: u8| {
+            unmounted_storage_view_reply(sent.header(), member, VIEW, RETIRED)
                 .expect("a probe of another member")
                 .header()
                 .incarnation

@@ -23,6 +23,13 @@
 //! the replica acked before the crash, so the fallback is safe only when the
 //! quorum it elects with still holds every committed op.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::{NoopBus, advance_and_tick};
@@ -218,10 +225,6 @@ impl Cluster {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per message kind the harness delivers"
-    )]
     fn receive(&mut self, from: u8, to: u8, action: &VsrAction) -> Vec<VsrAction> {
         let plane = self.plane;
         let receiver = self.replica(to);
@@ -237,48 +240,10 @@ impl Cluster {
                 });
                 receiver.handle_start_view_change(plane, svc.header())
             }
-            VsrAction::SendDoViewChange {
-                view,
-                target,
-                log_view,
-                op,
-                commit,
-                group,
-                suffix,
-                untrusted_log,
-                log_scanned,
-            } if self.broadcast_do_view_changes || *target == to => {
-                let mut dvc = message(suffix.encoded_len(), |header: &mut DoViewChangeHeader| {
-                    header.command = Command::DoViewChange;
-                    header.cluster = 1;
-                    header.size = u32::try_from(HEADER_SIZE + suffix.encoded_len()).unwrap();
-                    header.replica = from;
-                    header.view = *view;
-                    header.log_view = *log_view;
-                    header.op = *op;
-                    header.commit = *commit;
-                    header.group = *group;
-                    if *untrusted_log {
-                        header.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
-                    }
-                    if *log_scanned {
-                        header.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
-                    }
-                    header.nack_bitset = suffix.nack_bitset();
-                    header.present_bitset = suffix.present_bitset();
-                });
-                suffix.encode_into(&mut dvc.as_mut_slice()[HEADER_SIZE..]);
-                self.do_view_changes.push(DeliveredDoViewChange {
-                    from,
-                    to,
-                    view: *view,
-                    untrusted_log: *untrusted_log,
-                });
-                self.replica(to).handle_do_view_change(
-                    plane,
-                    dvc.header(),
-                    &dvc.as_slice()[HEADER_SIZE..],
-                )
+            VsrAction::SendDoViewChange { target, .. }
+                if self.broadcast_do_view_changes || *target == to =>
+            {
+                self.receive_do_view_change(from, to, action)
             }
             VsrAction::SendRequestStartView { view, group } => {
                 let probe = message(0, |header: &mut RequestStartViewHeader| {
@@ -291,38 +256,8 @@ impl Cluster {
                 });
                 receiver.handle_request_start_view(plane, probe.header())
             }
-            VsrAction::SendStartView {
-                view,
-                op,
-                commit,
-                incarnation,
-                target,
-                group,
-                suffix,
-            } if target.is_none_or(|target| target == to) => {
-                let body = suffix.len() * size_of::<PrepareHeader>();
-                let mut start_view = message(body, |header: &mut StartViewHeader| {
-                    header.command = Command::StartView;
-                    header.cluster = 1;
-                    header.size = u32::try_from(HEADER_SIZE + body).unwrap();
-                    header.replica = from;
-                    header.view = *view;
-                    header.op = *op;
-                    header.commit = *commit;
-                    header.incarnation = *incarnation;
-                    header.group = *group;
-                });
-                encode_prepare_headers(suffix, &mut start_view.as_mut_slice()[HEADER_SIZE..]);
-                let actions = receiver.handle_start_view(
-                    plane,
-                    start_view.header(),
-                    &start_view.as_slice()[HEADER_SIZE..],
-                );
-                // No journal here to repair from: the adopted log stands in
-                // for the bodies a real backup would fetch before it
-                // settles its proof and trusts its log again.
-                receiver.untrusted_log.set(false);
-                actions
+            VsrAction::SendStartView { target, .. } if target.is_none_or(|target| target == to) => {
+                self.receive_start_view(from, to, action)
             }
             // Heartbeats keep a settled view settled; nothing else in this
             // harness carries them.
@@ -360,8 +295,106 @@ impl Cluster {
                 receiver.handle_commit_reply(&reply);
                 Vec::new()
             }
-            _ => Vec::new(),
+            VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => Vec::new(),
         }
+    }
+
+    /// Hands `to` the `DoViewChange` that `from` sends for `action`, and
+    /// records it.
+    fn receive_do_view_change(&mut self, from: u8, to: u8, action: &VsrAction) -> Vec<VsrAction> {
+        let VsrAction::SendDoViewChange {
+            view,
+            log_view,
+            op,
+            commit,
+            group,
+            suffix,
+            untrusted_log,
+            log_scanned,
+            ..
+        } = action
+        else {
+            unreachable!("`receive` routes only a `SendDoViewChange` here");
+        };
+        let plane = self.plane;
+        let mut dvc = message(suffix.encoded_len(), |header: &mut DoViewChangeHeader| {
+            header.command = Command::DoViewChange;
+            header.cluster = 1;
+            header.size = u32::try_from(HEADER_SIZE + suffix.encoded_len()).unwrap();
+            header.replica = from;
+            header.view = *view;
+            header.log_view = *log_view;
+            header.op = *op;
+            header.commit = *commit;
+            header.group = *group;
+            if *untrusted_log {
+                header.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+            }
+            if *log_scanned {
+                header.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
+            }
+            header.nack_bitset = suffix.nack_bitset();
+            header.present_bitset = suffix.present_bitset();
+        });
+        suffix.encode_into(&mut dvc.as_mut_slice()[HEADER_SIZE..]);
+        self.do_view_changes.push(DeliveredDoViewChange {
+            from,
+            to,
+            view: *view,
+            untrusted_log: *untrusted_log,
+        });
+        self.replica(to)
+            .handle_do_view_change(plane, dvc.header(), &dvc.as_slice()[HEADER_SIZE..])
+    }
+
+    /// Hands `to` the `StartView` that `from` sends for `action`.
+    fn receive_start_view(&self, from: u8, to: u8, action: &VsrAction) -> Vec<VsrAction> {
+        let VsrAction::SendStartView {
+            view,
+            op,
+            commit,
+            incarnation,
+            group,
+            suffix,
+            ..
+        } = action
+        else {
+            unreachable!("`receive` routes only a `SendStartView` here");
+        };
+        let plane = self.plane;
+        let receiver = self.replica(to);
+        let body = suffix.len() * size_of::<PrepareHeader>();
+        let mut start_view = message(body, |header: &mut StartViewHeader| {
+            header.command = Command::StartView;
+            header.cluster = 1;
+            header.size = u32::try_from(HEADER_SIZE + body).unwrap();
+            header.replica = from;
+            header.view = *view;
+            header.op = *op;
+            header.commit = *commit;
+            header.incarnation = *incarnation;
+            header.group = *group;
+        });
+        encode_prepare_headers(suffix, &mut start_view.as_mut_slice()[HEADER_SIZE..]);
+        let actions = receiver.handle_start_view(
+            plane,
+            start_view.header(),
+            &start_view.as_slice()[HEADER_SIZE..],
+        );
+        // No journal here to repair from: the adopted log stands in
+        // for the bodies a real backup would fetch before it
+        // settles its proof and trusts its log again.
+        receiver.untrusted_log.set(false);
+        actions
     }
 
     /// The invariant: a replica settled in a view newer than `OLD_VIEW` holds

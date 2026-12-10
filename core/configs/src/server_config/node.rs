@@ -52,7 +52,7 @@ impl Validatable<ConfigurationError> for NodeConfig {
             return Ok(());
         };
 
-        address.parse::<AdvertisedAddress>().map_err(|error| {
+        let _: AdvertisedAddress = address.parse().map_err(|error| {
             eprintln!("{COMPONENT} - node.advertised_address '{address}': {error}");
             ConfigurationError::InvalidConfigurationValue
         })?;

@@ -83,7 +83,7 @@ where
     }
 
     #[must_use]
-    pub(crate) fn namespace(&self) -> IggyNamespace {
+    pub(crate) const fn namespace(&self) -> IggyNamespace {
         IggyNamespace::from_raw(self.consensus.group())
     }
 
@@ -1398,7 +1398,7 @@ where
     /// exit over it. A fault the commit path already recorded is kept, since
     /// it names the op that first diverged; `commit_min` here only bounds
     /// where the unpersisted prefix ends.
-    pub fn fence_flush_failure(&mut self) {
+    pub const fn fence_flush_failure(&mut self) {
         if self.fatal.is_none() {
             self.fatal = Some(FatalCommit {
                 namespace_raw: self.namespace().inner(),

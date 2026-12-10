@@ -65,12 +65,14 @@ pub const DEFAULT_PARTITION_PREPARE_QUEUE_DEPTH: usize = 32;
 /// batches) still holds and is looser, so the wire is what decides.
 pub const MAX_PARTITION_PREPARE_QUEUE_DEPTH: usize = 127;
 
-/// Most one segment can overshoot its size cap: rotation checks the cap AFTER
-/// appending, so a sealed segment runs up to one maximum batch past the
-/// per-topic `segment_size`, whose own ceiling is the compile-time
-/// [`SEGMENT_MAX_SIZE_BYTES`]. Tracks the shipped
-/// `message_bus.max_message_size`, which is what actually bounds an appendable
-/// batch.
+/// Most one segment can overshoot its size cap.
+///
+/// Rotation checks the cap AFTER appending, so a sealed segment runs up to one
+/// maximum batch past the per-topic `segment_size`, whose own ceiling is the
+/// compile-time [`SEGMENT_MAX_SIZE_BYTES`].
+///
+/// Tracks the shipped `message_bus.max_message_size`, which is what actually
+/// bounds an appendable batch.
 ///
 /// Mirrors `shard::SEGMENT_SIZE_OVERSHOOT_BYTES`, which the serving side uses as
 /// the floor of its admission divisor.
@@ -87,11 +89,13 @@ pub const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 pub const DEFAULT_TRANSFER_ARTIFACT_BYTES_MAX: u64 =
     SEGMENT_MAX_SIZE_BYTES + SEGMENT_SIZE_OVERSHOOT_BYTES;
 
-/// Mirrors the free const `shard::SERVED_SEGMENT_CACHE_BYTES_DEFAULT`: room for
-/// [`CONCURRENT_SERVED_SEGMENTS`] served segments at the size a SEALED one
-/// actually reaches, which is the artifact ceiling above, not the configured
-/// segment target. Sized off the target instead, two admitted pulls would not
-/// both fit and would evict each other on every chunk.
+/// Room for [`CONCURRENT_SERVED_SEGMENTS`] served segments at the size a
+/// SEALED one actually reaches.
+///
+/// That size is the artifact ceiling above, not the configured segment
+/// target. Sized off the target instead, two admitted pulls would not both
+/// fit and would evict each other on every chunk. Mirrors the free const
+/// `shard::SERVED_SEGMENT_CACHE_BYTES_DEFAULT`.
 pub const DEFAULT_TRANSFER_SERVED_CACHE_BYTES_MAX: u64 =
     CONCURRENT_SERVED_SEGMENTS * DEFAULT_TRANSFER_ARTIFACT_BYTES_MAX;
 
@@ -111,7 +115,11 @@ pub const DEFAULT_OFFSET_RESERVATION_LEASE: u32 = 64 * 1024;
 
 /// Serde fallback for a `[partition]` table that omits
 /// `offset_reservation_lease`.
-fn default_offset_reservation_lease() -> NonZeroU32 {
+#[expect(
+    clippy::expect_used,
+    reason = "DEFAULT_OFFSET_RESERVATION_LEASE is a nonzero literal"
+)]
+const fn default_offset_reservation_lease() -> NonZeroU32 {
     NonZeroU32::new(DEFAULT_OFFSET_RESERVATION_LEASE)
         .expect("DEFAULT_OFFSET_RESERVATION_LEASE is a nonzero literal")
 }
@@ -119,10 +127,12 @@ fn default_offset_reservation_lease() -> NonZeroU32 {
 /// Mirrors `partitions::EVICTED_RING_CAPACITY`.
 pub const DEFAULT_EVICTED_RING_CAPACITY: usize = 65536;
 
-/// Upper bound on `evicted_ring_capacity`. The ring exists per multi-replica
-/// partition, and each retained entry pins a full committed batch until the
-/// byte cap releases it to its segment, so worst-case pinned memory scales
-/// with the partition count. A typo guard, not a sizing endorsement.
+/// Upper bound on `evicted_ring_capacity`.
+///
+/// The ring exists per multi-replica partition, and each retained entry pins a
+/// full committed batch until the byte cap releases it to its segment, so
+/// worst-case pinned memory scales with the partition count. A typo guard, not
+/// a sizing endorsement.
 pub const MAX_EVICTED_RING_CAPACITY: usize = 65536;
 
 /// Mirrors `partitions::EVICTED_RING_BYTES_MAX`.
@@ -143,7 +153,7 @@ fn default_journal_memory_node_bytes_max() -> IggyByteSize {
 pub const DEFAULT_CHECKPOINT_IDLE_DELAY: Duration = Duration::from_secs(30);
 
 /// Shipped default for [`PartitionConfig::checkpoint_max_delay`].
-pub const DEFAULT_CHECKPOINT_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_CHECKPOINT_MAX_DELAY: Duration = Duration::from_mins(5);
 
 fn default_checkpoint_idle_delay() -> IggyDuration {
     IggyDuration::new(DEFAULT_CHECKPOINT_IDLE_DELAY)
@@ -182,12 +192,16 @@ pub const PARTITION_CONSUMER_OFFSETS_DEFAULT: usize = 4096;
 /// over-limit state while the shipped default remains much smaller.
 pub const PARTITION_CONSUMER_OFFSETS_CEILING: usize = 1 << 18;
 
-fn default_consumer_offsets_max() -> usize {
+const fn default_consumer_offsets_max() -> usize {
     PARTITION_CONSUMER_OFFSETS_DEFAULT
 }
 
+/// Default of `partition.wal_bytes_max`, 256 MiB.
 pub const DEFAULT_PARTITION_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// Smallest `partition.wal_bytes_max`: room for the retained commit-point
+/// prepare and one successor of the largest size, 64 MiB plus 4 KiB each.
 pub const MIN_PARTITION_WAL_BYTES_MAX: u64 = 2 * (64 * 1024 * 1024 + 4096);
+/// Largest `partition.wal_bytes_max`, 4 GiB.
 pub const MAX_PARTITION_WAL_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
 
 fn default_wal_bytes_max() -> IggyByteSize {
@@ -203,7 +217,7 @@ fn default_repair_memory_bytes_max() -> IggyByteSize {
 /// barrier it is meant to amortize.
 pub const MAX_PARTITION_WAL_GROUP_COMMIT_DELAY_MICROS: u64 = 10_000;
 
-fn default_wal_group_commit_delay_micros() -> u64 {
+const fn default_wal_group_commit_delay_micros() -> u64 {
     0
 }
 
@@ -241,6 +255,8 @@ pub struct PartitionConfig {
     #[serde(default = "default_wal_group_commit_delay_micros")]
     #[config_env(leaf)]
     pub wal_group_commit_delay_micros: u64,
+    /// Verify the checksum of batches read from segment storage. A batch that
+    /// fails the check is reported, not served.
     #[serde(default = "default_validate_checksum")]
     pub validate_checksum: bool,
     /// Depth of a partition's prepare queue: how many uncommitted produce /
@@ -370,6 +386,14 @@ pub struct PartitionConfig {
 
 impl Validatable<ConfigurationError> for PartitionConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_wal_and_queues()?;
+        self.validate_memory_budgets()
+    }
+}
+
+impl PartitionConfig {
+    /// The WAL, the prepare queue and the per-partition client tables.
+    fn validate_wal_and_queues(&self) -> Result<(), ConfigurationError> {
         let repair_bytes = self.repair_memory_bytes_max.as_bytes_u64();
         if repair_bytes == 0 || usize::try_from(repair_bytes).is_err() {
             eprintln!("{COMPONENT} partition.repair_memory_bytes_max must fit in usize and be > 0");
@@ -433,6 +457,12 @@ impl Validatable<ConfigurationError> for PartitionConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
+
+    /// The evicted ring, the state-transfer budgets, the node-wide memory
+    /// budgets and the checkpoint delays.
+    fn validate_memory_budgets(&self) -> Result<(), ConfigurationError> {
         if self.evicted_ring_capacity == 0 {
             eprintln!("{COMPONENT} partition.evicted_ring_capacity must be > 0");
             return Err(ConfigurationError::InvalidConfigurationValue);

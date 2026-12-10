@@ -16,8 +16,10 @@
 // under the License.
 
 pub mod fetch_messages;
+/// `GetPartitionRoute`, code 105: the incarnation, view and primary of one partition.
 pub mod partition_route;
 pub mod poll_messages;
+/// `SendMessages`, code 101: the commit confirmation of each written partition.
 pub mod send_messages;
 
 pub use fetch_messages::{

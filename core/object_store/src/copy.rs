@@ -27,12 +27,21 @@
 /// request, so they must be allowed to read the source bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopySource {
-    /// An S3 bucket. `endpoint` is the base URL that the source's own store
-    /// sends its requests to, such as `https://s3.us-east-1.amazonaws.com`.
-    S3 { endpoint: String, bucket: String },
-    /// A Google Cloud Storage bucket. `endpoint` is the base URL of the JSON
-    /// API that the source's own store uses.
-    Gcs { endpoint: String, bucket: String },
+    /// An S3 bucket.
+    S3 {
+        /// The base URL that the source's own store sends its requests to,
+        /// such as `https://s3.us-east-1.amazonaws.com`.
+        endpoint: String,
+        /// The name of the source bucket.
+        bucket: String,
+    },
+    /// A Google Cloud Storage bucket.
+    Gcs {
+        /// The base URL of the JSON API that the source's own store uses.
+        endpoint: String,
+        /// The name of the source bucket.
+        bucket: String,
+    },
 }
 
 /// What a server-side copy stored.

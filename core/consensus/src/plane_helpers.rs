@@ -35,13 +35,26 @@ use std::{error::Error, fmt, mem::size_of, ops::AsyncFnOnce};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PrepareReplicationError {
+    /// The frame is not a valid prepare.
     MalformedPrepare,
-    UnexpectedCommand { command: Command },
-    CommittedPrepare { op: u64, commit_min: u64 },
+    /// The frame carries another command.
+    UnexpectedCommand {
+        /// The command of the frame.
+        command: Command,
+    },
+    /// The prepare is not above the commit point, so no backup needs it.
+    CommittedPrepare {
+        /// Op of the prepare.
+        op: u64,
+        /// Highest op this replica committed.
+        commit_min: u64,
+    },
+    /// The bus could not enqueue the frame for a backup.
     Transport(SendError),
 }
 
 impl PrepareReplicationError {
+    /// Whether the bus refused the frame, rather than the frame being wrong.
     #[must_use]
     pub const fn is_transport(&self) -> bool {
         matches!(self, Self::Transport(_))
@@ -68,7 +81,9 @@ impl Error for PrepareReplicationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Transport(error) => Some(error),
-            _ => None,
+            Self::MalformedPrepare
+            | Self::UnexpectedCommand { .. }
+            | Self::CommittedPrepare { .. } => None,
         }
     }
 }
@@ -83,7 +98,6 @@ impl From<SendError> for PrepareReplicationError {
 ///
 /// # Panics
 /// If not primary, status not Normal, or syncing.
-#[allow(clippy::future_not_send)]
 pub async fn pipeline_prepare_common<C, F>(
     consensus: &C,
     plane: PlaneKind,
@@ -129,7 +143,6 @@ where
 ///
 /// Returns the first enqueue error after attempting every backup. The bus
 /// bounds each peer's queue; a full queue must not skip another peer.
-#[allow(clippy::future_not_send)]
 pub async fn replicate_prepare<B, P>(
     consensus: &VsrConsensus<B, P>,
     message: &Message<PrepareHeader>,
@@ -151,7 +164,6 @@ where
 ///
 /// Returns an error for a malformed frame, or the first enqueue error after
 /// attempting every backup.
-#[allow(clippy::future_not_send)]
 pub async fn replicate_frozen_prepare<B, P>(
     consensus: &VsrConsensus<B, P>,
     message: Frozen<MESSAGE_ALIGN>,
@@ -166,8 +178,6 @@ where
     }
     enqueue_prepare_for_backups(consensus, message).await
 }
-
-#[allow(clippy::future_not_send)]
 async fn enqueue_prepare_for_backups<B, P>(
     consensus: &VsrConsensus<B, P>,
     message: Frozen<MESSAGE_ALIGN>,
@@ -355,6 +365,10 @@ where
 /// # Panics
 /// If the message is shorter than its own header.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "a typed message holds a valid `PrepareHeader` in an aligned buffer"
+)]
 pub fn seal_prepare_checksum(mut message: Message<PrepareHeader>) -> Message<PrepareHeader> {
     let checksum = message.header().identity_checksum();
     let bytes = &mut message.as_mut_slice()[..size_of::<PrepareHeader>()];
@@ -367,6 +381,10 @@ pub fn seal_prepare_checksum(mut message: Message<PrepareHeader>) -> Message<Pre
 #[must_use]
 /// # Panics
 /// If capacity exceeds `u32`; configuration and recovery validate a tighter bound.
+#[expect(
+    clippy::expect_used,
+    reason = "configuration and recovery bound the retry capacity far below `u32::MAX`"
+)]
 pub fn seal_prepare_capacity(
     message: Message<PrepareHeader>,
     capacity: usize,
@@ -563,7 +581,14 @@ pub fn build_reply_message(
 ///
 /// # Panics
 /// If buffer is not a valid reply.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a reply carries the result of one request, far below the 4 GiB of a `u32` size"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the buffer holds a reply header built from a valid prepare header"
+)]
 pub fn build_reply_message_with<F>(
     prepare_header: &PrepareHeader,
     body_len: usize,
@@ -604,7 +629,14 @@ where
 /// # Panics
 /// If the constructed message buffer is not a valid reply.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the frame is one header and one result section"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the buffer holds a reply header echoed from a valid request header"
+)]
 pub fn build_result_rejection_reply(
     request_header: &RoutedRequestHeader,
     commit: u64,
@@ -637,7 +669,18 @@ pub fn build_result_rejection_reply(
 ///
 /// # Panics
 /// If the constructed message buffer is not valid.
-#[allow(clippy::needless_pass_by_value, clippy::cast_possible_truncation)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers hand over a body built only for this reply, and their call sites stay as they are"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a reply carries the result of one request, far below the 4 GiB of a `u32` size"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the buffer holds a reply header built from a valid request header"
+)]
 pub fn build_reply_from_request<B, P>(
     consensus: &VsrConsensus<B, P>,
     request_header: &RoutedRequestHeader,
@@ -693,6 +736,10 @@ where
 ///
 /// # Panics
 /// If the constructed message buffer is not valid.
+#[expect(
+    clippy::expect_used,
+    reason = "`build_reply_from_request` returned a valid reply, so its header reads back"
+)]
 pub fn build_deny_reply_from_request<B, P>(
     consensus: &VsrConsensus<B, P>,
     request_header: &RoutedRequestHeader,
@@ -725,7 +772,11 @@ where
 /// # Panics
 /// If the constructed message buffer is not a valid reply message.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
+#[expect(
+    clippy::expect_used,
+    reason = "the buffer holds a reply header echoed from a valid request header"
+)]
 pub fn build_deny_reply_from_request_header(
     request_header: &RoutedRequestHeader,
     status: u32,
@@ -796,7 +847,10 @@ pub fn repaired_frontier_update(
 /// # Panics
 /// - If `header.command` is not `Command::Prepare`.
 /// - If `header.view > consensus.view()`.
-#[allow(clippy::cast_possible_truncation, clippy::future_not_send)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a `PrepareOk` frame is one header"
+)]
 pub async fn send_prepare_ok<B, P>(
     consensus: &VsrConsensus<B, P>,
     header: &PrepareHeader,
@@ -868,18 +922,25 @@ where
         .await
 }
 
+/// Whether the entries this replica holds match the hash chain of the current
+/// view, and what to repair if they do not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewLogProof {
+    /// Every op through the head is proven.
     Proven,
     /// Fetch `op`; retained entries above `unproven_through` match the view.
     Missing {
+        /// The op to fetch.
         op: u64,
+        /// Entries above it match the view. Zero when every held entry does.
         unproven_through: u64,
     },
     /// This replica holds an entry at every op in `first..=last`, and each differs
     /// from the view; retained entries above `last` match it.
     Divergent {
+        /// Lowest op of the divergent run.
         first: u64,
+        /// Highest op of the divergent run.
         last: u64,
     },
 }

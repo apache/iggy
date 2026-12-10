@@ -38,10 +38,13 @@ use std::cell::Ref;
 use std::time::Duration;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// Member index of `view`'s primary: views rotate the primary role
+    /// through the members in member order.
     #[must_use]
-    // cast_lossless: `u32::from()` unavailable in const fn.
-    // cast_possible_truncation: modulo by replica_count (u8) guarantees result fits in u8.
-    #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the remainder of a division by `replica_count`, a `u8`, is below `replica_count`"
+    )]
     pub const fn primary_index(&self, view: u32) -> u8 {
         (view % self.replica_count.get() as u32) as u8
     }
@@ -52,6 +55,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.member_node(self.primary_index(view))
     }
 
+    /// The primary index this replica names to clients and peers: that of the
+    /// current view, or `None` while this replica is that primary but ceded the
+    /// role at boot.
     #[must_use]
     pub fn advertised_primary_node(&self) -> Option<u8> {
         if self.has_ceded_primaryship() && self.is_primary() {
@@ -61,6 +67,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Whether the current view makes this replica its primary. View math
+    /// only: status and a ceded primaryship do not count.
     #[must_use]
     pub const fn is_primary(&self) -> bool {
         self.primary_index(self.view.get()) == self.replica.get()
@@ -280,6 +288,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_min.get()
     }
 
+    /// The sealed `DoViewChange` frame that `action` describes, stamped with
+    /// this replica's identity, incarnation and history flags. `None` when
+    /// `action` is not [`VsrAction::SendDoViewChange`] or the frame would not
+    /// fit a `u32` size.
     pub fn do_view_change_frame(&self, action: &VsrAction) -> Option<Message<DoViewChangeHeader>> {
         let VsrAction::SendDoViewChange {
             view,
@@ -351,6 +363,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_max.get()
     }
 
+    /// This replica's member index in the group, not its node id. A learner
+    /// holds no member index and reads `u8::MAX`.
     #[must_use]
     pub const fn replica(&self) -> u8 {
         self.replica.get()
@@ -365,6 +379,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         )
     }
 
+    /// The voting members of the group: node ids in member order.
     #[must_use]
     pub const fn members(&self) -> ReplicaSet {
         self.members.get()
@@ -388,6 +403,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .map_or(0, |installed| u64::from(installed.configuration.epoch()))
     }
 
+    /// The learners of the installed configuration, empty while none is
+    /// installed. The returned guard borrows the configuration cell.
     #[must_use]
     pub fn learners(&self) -> Ref<'_, LearnerSet> {
         static EMPTY: LearnerSet = LearnerSet::EMPTY;
@@ -477,6 +494,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// # Panics
     /// If `member` is not below [`Self::replica_count`].
     #[must_use]
+    #[expect(
+        clippy::panic,
+        reason = "callers derive `member` from this group's size, so an index outside \
+                  `members` is a replica bug that must stop it"
+    )]
     pub fn member_node(&self, member: u8) -> u8 {
         self.members.get().node(member).unwrap_or_else(|| {
             panic!(
@@ -487,11 +509,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         })
     }
 
+    /// Hands out op numbers. Its current sequence is the op head of the log.
     #[must_use]
     pub const fn sequencer(&self) -> &LocalSequencer {
         &self.sequencer
     }
 
+    /// The current view. It only grows.
     #[must_use]
     pub const fn view(&self) -> u32 {
         self.view.get()
@@ -504,6 +528,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_barrier.get()
     }
 
+    /// Arm [`Self::recovery_barrier`] at `required_commit`, or disarm it with
+    /// `0`.
     pub fn set_recovery_barrier(&self, required_commit: u64) {
         self.recovery_barrier.set(required_commit);
     }
@@ -557,6 +583,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_deadline.get()
     }
 
+    /// Set [`Self::recovery_deadline`]. Arm it together with the barrier.
     pub fn set_recovery_deadline(&self, deadline: Duration) {
         self.recovery_deadline.set(deadline);
     }
@@ -568,11 +595,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_min.get() >= self.view_start_head.get()
     }
 
+    /// Move to `view` and point the view-change votes at it, without a view
+    /// change. For restore and tests, before the replica serves.
     pub fn set_view(&mut self, view: u32) {
         self.view.set(view);
         self.start_view_change_view.set(view);
     }
 
+    /// Normal, view change or recovering.
     #[must_use]
     pub const fn status(&self) -> Status {
         self.status.get()
@@ -609,6 +639,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.pipeline.borrow().is_full()
     }
 
+    /// Whether both pipeline queues are empty.
     #[must_use]
     pub fn pipeline_is_empty(&self) -> bool {
         self.pipeline.borrow().is_empty()
@@ -633,6 +664,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.pipeline.borrow().has_message_from_client(client_id)
     }
 
+    /// Session, request number and operation of the request of `client_id`
+    /// that either pipeline queue holds, if any.
     #[must_use]
     pub fn pending_request(
         &self,
@@ -881,16 +914,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.push_prepare_entry(plane, message, entry);
     }
 
+    /// Id of the cluster, stamped on every frame this replica builds.
     #[must_use]
     pub const fn cluster(&self) -> u128 {
         self.cluster
     }
 
+    /// Number of voting members, the length of [`Self::members`].
     #[must_use]
     pub const fn replica_count(&self) -> u8 {
         self.replica_count.get()
     }
 
+    /// Namespace of the group: `METADATA_GROUP`, or the packed id of a
+    /// partition.
     #[must_use]
     pub const fn group(&self) -> u64 {
         self.group
@@ -901,16 +938,22 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.partition_incarnation.set(partition_incarnation);
     }
 
+    /// Metadata creation revision of the partition, zero for the metadata
+    /// group. See [`Self::set_partition_incarnation`].
     #[must_use]
     pub const fn partition_incarnation(&self) -> u64 {
         self.partition_incarnation.get()
     }
 
+    /// Checksum of the prepare at the sequencer's op, which the next prepare
+    /// stamps as its `parent`. Zero for an empty log.
     #[must_use]
     pub const fn last_prepare_checksum(&self) -> u128 {
         self.last_prepare_checksum.get()
     }
 
+    /// Move the hash-chain head of [`Self::last_prepare_checksum`]. Callers
+    /// move it together with the sequencer, so both describe one op.
     pub fn set_last_prepare_checksum(&self, checksum: u128) {
         self.last_prepare_checksum.set(checksum);
     }

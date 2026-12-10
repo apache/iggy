@@ -80,7 +80,7 @@ impl OmbCache {
 
         let mut run_dirs: Vec<PathBuf> = fs::read_dir(&self.results_dir)
             .map_err(IggyBenchDashboardServerError::Io)?
-            .filter_map(|entry| entry.ok())
+            .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .map(|entry| entry.path())
             .collect();
@@ -110,7 +110,7 @@ impl OmbCache {
                     first.get().display()
                 ),
                 Entry::Vacant(slot) => {
-                    slot.insert(run_dir);
+                    let _: &mut &Path = slot.insert(run_dir);
                     runs.push(run);
                 }
             }
@@ -154,7 +154,7 @@ fn load_run(run_dir: &Path) -> Result<OmbRun, SkippedRun> {
 /// JSON quietly, and a file that it can't read or that is not valid JSON with a warning.
 fn find_results(run_dir: &Path) -> Result<Vec<FoundResult>, SkippedRun> {
     let entries = fs::read_dir(run_dir)
-        .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+        .and_then(Iterator::collect::<io::Result<Vec<_>>>)
         .map_err(SkippedRun::ReadDir)?;
 
     let mut results = Vec::new();
@@ -277,11 +277,14 @@ fn load_sidecar(run_dir: &Path) -> Option<LoadedSidecar> {
 
 fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::omb::OMB_MAX_FILE_BYTES;
@@ -447,7 +450,7 @@ mod tests {
 
         let cache = loaded(results_dir.path());
 
-        assert!(listed_files(&cache).is_empty());
+        assert_eq!(listed_files(&cache), Vec::<String>::new());
     }
 
     #[test]

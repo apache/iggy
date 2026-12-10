@@ -24,6 +24,8 @@ use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// The latest view in which this replica changed its log head: as primary
+    /// with a `DoViewChange` quorum, or as backup on a `StartView`.
     #[must_use]
     pub const fn log_view(&self) -> u32 {
         self.log_view.get()
@@ -265,7 +267,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// parked log the snapshot was stitched over, which alters the suffix while
     /// every journal entry stays put.
     pub fn invalidate_local_dvc_suffix(&self) {
-        self.local_dvc_suffix.borrow_mut().take();
+        *self.local_dvc_suffix.borrow_mut() = None;
     }
 
     /// Record that the journal backing this replica's suffix changed: an append, a

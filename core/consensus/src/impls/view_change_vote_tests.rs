@@ -18,6 +18,11 @@
 //! A replica that stops hearing its primary votes to replace it, and leaves
 //! its view only once a view-change quorum votes with it.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;

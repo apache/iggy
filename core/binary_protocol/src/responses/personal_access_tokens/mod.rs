@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreatePersonalAccessToken`, code 42: the new token in plain text.
 pub mod create_personal_access_token;
 mod delete_personal_access_token;
+/// `GetPersonalAccessTokens`, code 41: the names and expiry times of the tokens.
 pub mod get_personal_access_tokens;
+/// `LoginWithPersonalAccessToken`, code 44, the legacy token login.
 pub mod login_with_personal_access_token;
 
 pub use super::EmptyResponse;

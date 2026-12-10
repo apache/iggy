@@ -70,11 +70,13 @@ const READ_AHEAD_KEY: u8 = 2;
 /// Whether the topic still exists in its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicState {
+    /// The origin has the topic, and its objects in the store are in use.
     Live,
-    /// The origin deleted the topic. `deleted_at` is when it wrote the
-    /// tombstone, in microseconds since the Unix epoch. The topic's objects
-    /// stay in the store for a grace period after that.
+    /// The origin deleted the topic. The topic's objects stay in the store
+    /// for a grace period after that.
     Tombstone {
+        /// When the origin wrote the tombstone, in microseconds since the
+        /// Unix epoch.
         deleted_at: u64,
     },
 }
@@ -83,13 +85,15 @@ pub enum TopicState {
 /// so a reader needs it. The codes are those of the binary protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicCompression {
+    /// The batches are stored as the producers sent them.
     None,
+    /// The messages of each batch are gzip-compressed.
     Gzip,
 }
 
 impl TopicCompression {
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             Self::None => 1,
             Self::Gzip => 2,
@@ -97,7 +101,7 @@ impl TopicCompression {
     }
 
     #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::None),
             2 => Some(Self::Gzip),
@@ -117,7 +121,7 @@ pub enum TopicGeoMode {
 
 impl TopicGeoMode {
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             Self::Geo => 1,
             Self::GeoTiered => 2,
@@ -125,7 +129,7 @@ impl TopicGeoMode {
     }
 
     #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::Geo),
             2 => Some(Self::GeoTiered),
@@ -144,9 +148,14 @@ pub struct TopicObject {
     /// The id of the cluster lifetime that owns the store, as the store
     /// identity object names it.
     pub cluster_uid: u128,
+    /// The name of the topic's stream in the origin, 1 to 255 bytes of
+    /// UTF-8.
     pub stream_name: String,
+    /// The name of the topic in the origin, 1 to 255 bytes of UTF-8.
     pub topic_name: String,
+    /// The partitions of the topic, which keep their ids in every cluster.
     pub partition_count: u32,
+    /// The codec of the topic's stored batches.
     pub compression: TopicCompression,
     /// The largest wire message that the origin takes, in bytes. No batch
     /// that a reader finds is larger.
@@ -156,12 +165,14 @@ pub struct TopicObject {
     pub message_expiry: u64,
     /// The most bytes that the topic holds, `u64::MAX` without a limit.
     pub max_topic_size: u64,
+    /// Whether a batch reaches the store before or after it commits.
     pub geo_mode: TopicGeoMode,
     /// When the origin created the topic, in microseconds since the Unix
     /// epoch, like the next timestamp.
     pub created_at: u64,
     /// When the origin built this object.
     pub published_at: u64,
+    /// Whether the origin still has the topic.
     pub state: TopicState,
     /// How long the origin keeps the topic's objects after it writes the
     /// tombstone, in microseconds, as the topic sets it. Zero when the topic
@@ -177,24 +188,53 @@ pub struct TopicObject {
     pub read_ahead: Option<u64>,
 }
 
+/// Why the bytes of a topic object are not a [`TopicObject`] that this build
+/// reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TopicObjectError {
+    /// The object ends before its fields do, or is empty. It holds the
+    /// object's length.
     #[error("the topic object is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The magic names a version that this build does not read. It holds the
+    /// magic.
     #[error("the topic object starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The object's length is not the length of its fields and checksum.
     #[error("the topic object is {len} bytes, and its fields take {expected}")]
-    WrongLength { len: usize, expected: usize },
+    WrongLength {
+        /// The bytes of the object.
+        len: usize,
+        /// The bytes that its fields and checksum take.
+        expected: usize,
+    },
+    /// The object's bytes do not hash to the checksum at its end.
     #[error(
         "the topic object's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}"
     )]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum that the object carries.
+        stored: u32,
+        /// The CRC32C of the bytes before it.
+        computed: u32,
+    },
+    /// A name that is empty, longer than `MAX_TOPIC_NAME_LEN` bytes or not
+    /// UTF-8. It holds the name of the field.
     #[error("the topic object's {0} is empty, longer than 255 bytes or not UTF-8")]
     InvalidName(&'static str),
+    /// A field whose value this build does not know, such as a state or a
+    /// codec code, or a size that is not zero without its bit in
+    /// `read_cache_keys`. It holds the name of the field.
     #[error("the topic object's {0} holds a value that this build does not know")]
     InvalidField(&'static str),
+    /// The object describes another topic incarnation than its key names.
     #[error("the topic object under the key of {expected:?} describes {found:?}")]
-    KeyMismatch { expected: TopicKey, found: TopicKey },
+    KeyMismatch {
+        /// The incarnation of the key that the object was read under.
+        expected: TopicKey,
+        /// The incarnation that the object describes.
+        found: TopicKey,
+    },
 }
 
 /// What a read of a geo topic object found.
@@ -202,6 +242,7 @@ pub enum TopicObjectError {
 pub enum TopicRead {
     /// No object is under the key.
     Missing,
+    /// The object under the key, which describes the topic of the key.
     Found(TopicObject),
     /// Bytes that this build cannot read as the object of the topic under
     /// the key.
@@ -578,6 +619,10 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::cell::RefCell;
     use std::ops::Range;

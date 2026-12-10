@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! How the server spreads partitions over shards: the packed
+//! [`IggyNamespace`], shard and slot ids, where a partition lives, and the
+//! limits and timeouts of the shard pump.
+
 mod local_idx;
 mod namespace;
 mod partition_location;
@@ -39,6 +43,8 @@ pub const LIST_CLIENTS_GATHER_TIMEOUT: std::time::Duration = std::time::Duration
 pub const CONSUMER_SESSION_REPORT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(100);
 
+/// The smallest frame that holds one consumer-session heartbeat: a message
+/// header and one encoded `ConsumerSession`.
 pub const MIN_CONSUMER_SESSION_HEARTBEAT_SIZE: usize =
     iggy_binary_protocol::HEADER_SIZE + iggy_binary_protocol::ConsumerSession::ENCODED_SIZE;
 

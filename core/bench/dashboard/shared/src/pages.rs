@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The paths of the dashboard pages. The frontend router and the server routes must name the same
-//! pages: a page that only the router knows works under `trunk serve`, but the server answers 404
-//! for it. A test on each side compares its routes with [`PAGE_PATHS`].
+//! The paths of the dashboard pages.
+//!
+//! The frontend router and the server routes must name the same pages: a page that only the router
+//! knows works under `trunk serve`, but the server answers 404 for it. A test on each side
+//! compares its routes with [`PAGE_PATHS`].
 
 use crate::omb::id::OmbRunId;
 use std::fmt;
@@ -44,6 +46,7 @@ pub const PAGE_PATHS: [&str; 12] = [
 
 /// Whether `path` has the form of a page path. It checks only the form, so `/runs/x` matches
 /// although no run has the id `x`.
+#[must_use]
 pub fn is_page_path(path: &str) -> bool {
     PAGE_PATHS
         .iter()
@@ -51,11 +54,13 @@ pub fn is_page_path(path: &str) -> bool {
 }
 
 /// The page of an iggy-bench run.
+#[must_use]
 pub fn run_path(uuid: &Uuid) -> String {
     format!("/runs/{uuid}")
 }
 
 /// The page of an OMB run.
+#[must_use]
 pub fn omb_run_path(id: OmbRunId) -> String {
     format!("/omb/runs/{id}")
 }
@@ -67,6 +72,7 @@ pub enum ExploreScope {
     /// The runs whose suite the dashboard configuration names.
     #[default]
     Official,
+    /// Every iggy-bench run, official or not.
     All,
 }
 
@@ -76,6 +82,7 @@ pub enum ExploreScope {
 pub struct UnknownExploreScope(pub String);
 
 impl ExploreScope {
+    /// Every scope, the default first.
     pub const ALL: [Self; 2] = [Self::Official, Self::All];
     /// The query parameter that holds the scope.
     pub const PARAM: &'static str = "scope";
@@ -92,6 +99,7 @@ impl ExploreScope {
     }
 
     /// The value of [`Self::PARAM`].
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Official => "official",
@@ -101,6 +109,7 @@ impl ExploreScope {
 
     /// The list of the scope without a search or a filter. It is a page of its own, and the
     /// canonical link of every filtered view of the scope.
+    #[must_use]
     pub const fn path(self) -> &'static str {
         match self {
             Self::Official => "/explore",
@@ -108,6 +117,8 @@ impl ExploreScope {
         }
     }
 
+    /// The name of the scope on the scope switch of the Explore page, for example `All runs`.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Official => "Official",
@@ -115,6 +126,9 @@ impl ExploreScope {
         }
     }
 
+    /// Whether the scope lists a run, where `official` tells whether the dashboard configuration
+    /// names the suite of the run.
+    #[must_use]
     pub const fn includes(self, official: bool) -> bool {
         official || matches!(self, Self::All)
     }
