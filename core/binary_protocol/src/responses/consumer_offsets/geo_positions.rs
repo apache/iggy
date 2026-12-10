@@ -28,6 +28,15 @@ use twox_hash::XxHash3_64;
 /// offsets of groups and plain consumers, 4,096 of each.
 pub const GEO_POSITIONS_PER_PARTITION_MAX: usize = 3 * 4_096;
 
+/// The most bytes of partitions one answer holds. An answer holds at least
+/// one partition, and the rest of the log follows in further pages.
+pub const GEO_POSITIONS_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest partition: every holder a group with the longest name.
+const PARTITION_MAX_SIZE: usize =
+    PARTITION_HEADER_SIZE + GEO_POSITIONS_PER_PARTITION_MAX * (1 + 1 + 255 + 8 + 1 + 8);
+const _: () = assert!(PARTITION_MAX_SIZE <= GEO_POSITIONS_PAGE_BYTES);
+
 const STATE_NOT_HELD: u8 = 0;
 const STATE_UNCHANGED: u8 = 1;
 const STATE_POSITIONS: u8 = 2;
@@ -49,7 +58,7 @@ const PARTITION_HEADER_SIZE: usize = 4 + 4;
 /// [state:1]
 /// state 0, the node holds no such log: nothing more
 /// state 1, the positions still carry the caller's marker: [marker:8 LE]
-/// state 2: [marker:8 LE][partition_count:4 LE]
+/// state 2: [marker:8 LE][more:1][next_partition_id:4 LE][partition_count:4 LE]
 ///   per partition, ids ascending: [partition_id:4 LE][entry_count:4 LE]
 ///     per entry, holders ascending:
 ///       [holder:1] then [name_len:1][name:N] for a group, or [consumer_id:4 LE]
@@ -60,6 +69,12 @@ const PARTITION_HEADER_SIZE: usize = 4 + 4;
 /// a consumer group and 2 for a plain consumer. The kind is 0 for a deleted
 /// group, 1 for a deleted offset and 2 for an offset, and the offset is zero
 /// unless the kind is 2. A marker is never zero, see [`positions_marker`].
+///
+/// State 2 carries one page: the partitions from the request's
+/// `from_partition_id`, at most [`GEO_POSITIONS_PAGE_BYTES`] of them past the
+/// first. `more` is 1 when partitions from `next_partition_id` follow, and 0
+/// with `next_partition_id` zero on the last page. The marker is that of every
+/// partition the node holds of the log, whatever page carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeoPositionsResponse {
     /// The node holds no topic of the log for the cluster the request names.
@@ -71,6 +86,8 @@ pub enum GeoPositionsResponse {
     Positions {
         marker: u64,
         partitions: Vec<GeoPartitionPositions>,
+        /// Where the next page starts, `None` on the last page.
+        next_partition_id: Option<u32>,
     },
 }
 
@@ -124,6 +141,19 @@ pub fn positions_marker(partitions: &[GeoPartitionPositions]) -> u64 {
     hasher.finish().max(1)
 }
 
+impl GeoPartitionPositions {
+    /// The bytes of the partition in an answer.
+    #[must_use]
+    pub fn encoded_size(&self) -> usize {
+        PARTITION_HEADER_SIZE
+            + self
+                .entries
+                .iter()
+                .map(|entry| entry.holder.encoded_size() + 8 + 1 + 8)
+                .sum::<usize>()
+    }
+}
+
 impl GeoHolder {
     const fn encoded_size(&self) -> usize {
         match self {
@@ -155,14 +185,7 @@ impl GeoPositionValue {
 fn partitions_size(partitions: &[GeoPartitionPositions]) -> usize {
     4 + partitions
         .iter()
-        .map(|partition| {
-            PARTITION_HEADER_SIZE
-                + partition
-                    .entries
-                    .iter()
-                    .map(|entry| entry.holder.encoded_size() + 8 + 1 + 8)
-                    .sum::<usize>()
-        })
+        .map(GeoPartitionPositions::encoded_size)
         .sum::<usize>()
 }
 
@@ -203,7 +226,7 @@ impl WireEncode for GeoPositionsResponse {
         match self {
             Self::NotHeld => 1,
             Self::Unchanged { .. } => 1 + 8,
-            Self::Positions { partitions, .. } => 1 + 8 + partitions_size(partitions),
+            Self::Positions { partitions, .. } => 1 + 8 + 1 + 4 + partitions_size(partitions),
         }
     }
 
@@ -214,9 +237,15 @@ impl WireEncode for GeoPositionsResponse {
                 buf.put_u8(STATE_UNCHANGED);
                 buf.put_u64_le(*marker);
             }
-            Self::Positions { marker, partitions } => {
+            Self::Positions {
+                marker,
+                partitions,
+                next_partition_id,
+            } => {
                 buf.put_u8(STATE_POSITIONS);
                 buf.put_u64_le(*marker);
+                buf.put_u8(u8::from(next_partition_id.is_some()));
+                buf.put_u32_le(next_partition_id.unwrap_or(0));
                 put_partitions(buf, partitions);
             }
         }
@@ -236,8 +265,33 @@ impl WireDecode for GeoPositionsResponse {
         match state {
             STATE_UNCHANGED => Ok((Self::Unchanged { marker }, 9)),
             STATE_POSITIONS => {
-                let (partitions, consumed) = decode_partitions(buf, 9)?;
-                Ok((Self::Positions { marker, partitions }, consumed))
+                let next_partition_id = match (read_u8(buf, 9)?, read_u32_le(buf, 10)?) {
+                    (0, 0) => None,
+                    (1, next) => Some(next),
+                    _ => {
+                        return Err(WireError::Validation(
+                            "invalid next page of positions".into(),
+                        ));
+                    }
+                };
+                let (partitions, consumed) = decode_partitions(buf, 14)?;
+                if let Some(next) = next_partition_id
+                    && partitions
+                        .last()
+                        .is_none_or(|last| last.partition_id >= next)
+                {
+                    return Err(WireError::Validation(
+                        "the next page of positions does not follow this one".into(),
+                    ));
+                }
+                Ok((
+                    Self::Positions {
+                        marker,
+                        partitions,
+                        next_partition_id,
+                    },
+                    consumed,
+                ))
             }
             other => Err(WireError::Validation(
                 format!("unknown positions state {other}").into(),
@@ -380,10 +434,17 @@ mod tests {
             GeoPositionsResponse::Positions {
                 marker,
                 partitions: partitions(),
+                next_partition_id: None,
+            },
+            GeoPositionsResponse::Positions {
+                marker,
+                partitions: partitions(),
+                next_partition_id: Some(5),
             },
             GeoPositionsResponse::Positions {
                 marker: 1,
                 partitions: Vec::new(),
+                next_partition_id: None,
             },
         ] {
             let bytes = response.to_bytes();
@@ -409,9 +470,12 @@ mod tests {
                     entry(GeoHolder::Consumer(3), 0, GeoPositionValue::Deleted),
                 ],
             }],
+            next_partition_id: Some(8),
         };
         let mut expected = vec![2];
         expected.extend_from_slice(&9_u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&8_u32.to_le_bytes());
         expected.extend_from_slice(&1_u32.to_le_bytes());
         expected.extend_from_slice(&1_u32.to_le_bytes());
         expected.extend_from_slice(&2_u32.to_le_bytes());
@@ -433,6 +497,7 @@ mod tests {
         let bytes = GeoPositionsResponse::Positions {
             marker: 3,
             partitions: partitions(),
+            next_partition_id: Some(9),
         }
         .to_bytes();
         for end in 0..bytes.len() {
@@ -453,6 +518,7 @@ mod tests {
             let bytes = GeoPositionsResponse::Positions {
                 marker: 1,
                 partitions,
+                next_partition_id: None,
             }
             .to_bytes();
             assert!(GeoPositionsResponse::decode(&bytes).is_err());
@@ -472,16 +538,45 @@ mod tests {
                 partition_id: 0,
                 entries: vec![entry(GeoHolder::Consumer(1), 0, GeoPositionValue::Unset)],
             }],
+            next_partition_id: None,
         }
         .to_bytes()
         .to_vec();
         // The kind byte follows the holder and the reset of the only entry.
-        let kind_at = 1 + 8 + 4 + 8 + 5 + 8;
+        let kind_at = 1 + 8 + 5 + 4 + 8 + 5 + 8;
         kind[kind_at] = 9;
         let mut unset_with_offset = kind.clone();
         unset_with_offset[kind_at] = KIND_UNSET;
         unset_with_offset[kind_at + 1] = 1;
         for bytes in [state, zero.to_vec(), kind, unset_with_offset] {
+            assert!(GeoPositionsResponse::decode(&bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_next_page_that_does_not_follow_when_decoding_should_fail() {
+        let page = |next_partition_id| GeoPositionsResponse::Positions {
+            marker: 1,
+            partitions: partitions(),
+            next_partition_id,
+        };
+        let mut no_more_with_next = page(None).to_bytes().to_vec();
+        no_more_with_next[10] = 7;
+        let mut unknown_flag = page(Some(5)).to_bytes().to_vec();
+        unknown_flag[9] = 2;
+        let empty_with_next = GeoPositionsResponse::Positions {
+            marker: 1,
+            partitions: Vec::new(),
+            next_partition_id: Some(0),
+        }
+        .to_bytes();
+        for bytes in [
+            page(Some(4)).to_bytes().to_vec(),
+            page(Some(1)).to_bytes().to_vec(),
+            no_more_with_next,
+            unknown_flag,
+            empty_with_next.to_vec(),
+        ] {
             assert!(GeoPositionsResponse::decode(&bytes).is_err(), "{bytes:?}");
         }
     }

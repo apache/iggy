@@ -1999,7 +1999,8 @@ per peer:
   each manifest that changed;
 - every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a
   `geo_link` topic or of a linked shadow topic sends each node of each linked peer one
-  `GetGeoPositions` per such log. An answer that did not change since the last one is 9 bytes;
+  `GetGeoPositions` per such log, and one more per 4 MiB page of an answer that changed. An
+  answer that did not change since the last one is 9 bytes;
 - gets for the segments and indexes that polls of the shadow topics read.
 
 Only the last item grows with what consumers read. The others stand, whether or not anyone reads
