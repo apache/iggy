@@ -101,11 +101,15 @@ async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_s
 async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_should_be_refused_by_the_dialer()
  {
     install_default_crypto_provider();
-    let [voter_key, learner_key] = [(); 2].map(|()| self_signed_for_loopback());
-    let roots = trusted_roots([&voter_key, &learner_key]);
+    let [voter_key, learner_key, former_key] = [(); 3].map(|()| self_signed_for_loopback());
+    let roots = trusted_roots([&voter_key, &learner_key, &former_key]);
     let mut pins = vec![None; usize::from(VOTER) + 1];
     pins[usize::from(VOTER)] = Some(fingerprint(&voter_key));
-    for (acceptor_key, accepted) in [(&learner_key, true), (&voter_key, false)] {
+    for (acceptor_key, accepted) in [
+        (&learner_key, true),
+        (&voter_key, false),
+        (&former_key, false),
+    ] {
         let voter = spawn_node(
             VOTER,
             Some(cluster_auth()),
@@ -119,7 +123,12 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
             Some(mutual_tls(&roots, acceptor_key, Vec::new())),
         )
         .await;
-        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        voter.bus.set_directory_peers(vec![DirectoryPeer {
+            slot: LEARNER,
+            endpoint: learner.addr,
+            storage_incarnation: StorageIncarnation::from(INCARNATION),
+            certificate: Some(fingerprint(&learner_key)),
+        }]);
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
         } else {
@@ -400,6 +409,7 @@ fn mutual_tls(
 /// Make `peer`, at its own address, the only directory peer of `node`.
 fn set_peer(node: &Node, slot: u8, peer: &Node, incarnation: u128) {
     node.bus.set_directory_peers(vec![DirectoryPeer {
+        certificate: None,
         slot,
         endpoint: peer.addr,
         storage_incarnation: StorageIncarnation::from(incarnation),

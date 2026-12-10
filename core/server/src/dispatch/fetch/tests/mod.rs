@@ -206,7 +206,7 @@ impl Fixture {
         fetch_messages(
             &self.shard,
             &self.sessions,
-            &request,
+            (ClientOrigin::capture(&self.bus, TRANSPORT), &request),
             (wire, None),
             (CLIENT, &self.attachment, DEFAULT_ROOT_USER_ID),
         )
@@ -235,6 +235,7 @@ impl Fixture {
                 user_id: Some(DEFAULT_ROOT_USER_ID),
                 address: None,
                 metadata_watermark: 0,
+                protocol_version: 0,
             },
             MAX_RECORD_REPLY_SIZE,
         )

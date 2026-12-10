@@ -45,6 +45,7 @@ internal enum VsrOperation : byte
     ShadowTopic = 76,
     ManageClusterResolved = 77,
     BindClusterNode = 78,
+    ReportClusterTransition = 79,
 
     CreateStream = 128,
     // 129 was UpdateStream. Never reuse it.

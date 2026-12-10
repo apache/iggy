@@ -491,7 +491,7 @@ async fn given_a_followed_peer_when_its_store_holds_a_regressing_manifest_should
 }
 
 /// The single node of `dc-a`, whose store is the `fs` root `store`.
-fn origin_cluster(store: &Path) -> TestHarness {
+pub(crate) fn origin_cluster(store: &Path) -> TestHarness {
     let extra_envs = HashMap::from([
         ("IGGY_GEO_ORIGIN".to_owned(), "dc-a".to_owned()),
         ("IGGY_TIERED_STORAGE_BACKEND".to_owned(), "fs".to_owned()),
@@ -508,7 +508,7 @@ fn origin_cluster(store: &Path) -> TestHarness {
 }
 
 /// `nodes` nodes of `dc-b`, which reads `dc-a` from the `fs` root `store`.
-fn follower_cluster(store: &Path, nodes: usize) -> TestHarness {
+pub(crate) fn follower_cluster(store: &Path, nodes: usize) -> TestHarness {
     let extra_envs = HashMap::from([
         ("IGGY_GEO_ORIGIN".to_owned(), "dc-b".to_owned()),
         ("IGGY_GEO_TOMBSTONE_GRACE".to_owned(), "2s".to_owned()),
@@ -584,7 +584,7 @@ async fn create_topics(origin: &IggyClient) -> u32 {
 
 /// Waits until `dc-b` serves the shadow topic `topic_id`, and returns its
 /// shadow stream.
-async fn wait_for_shadow_topic(follower: &IggyClient, topic_id: u32) -> StreamDetails {
+pub(crate) async fn wait_for_shadow_topic(follower: &IggyClient, topic_id: u32) -> StreamDetails {
     let deadline = Instant::now() + ADOPT_DEADLINE;
     loop {
         if let Some(stream) = follower
@@ -869,7 +869,7 @@ async fn serves_shadow_topic(client: &IggyClient, stream_id: u32, topic_id: u32)
 
 /// Creates the stream `orders` in `dc-a` with a geo topic of `partitions`
 /// partitions, and returns the topic's id.
-async fn create_geo_topic(origin: &IggyClient, partitions: u32) -> u32 {
+pub(crate) async fn create_geo_topic(origin: &IggyClient, partitions: u32) -> u32 {
     create_geo_topic_with(
         origin,
         TopicCreateOptions {
@@ -924,7 +924,7 @@ fn payload(index: u64) -> Vec<u8> {
 }
 
 /// Sends one message for each index to partition 0 of the geo topic.
-async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range<u64>) {
+pub(crate) async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range<u64>) {
     for index in indexes {
         let mut messages = [IggyMessage::builder()
             .payload(payload(index).into())
@@ -944,7 +944,7 @@ async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range<u64>) {
 
 /// Polls the next messages of `consumer` from partition 0 of the shadow
 /// topic, committing its offset, until `count` arrived.
-async fn read_next(
+pub(crate) async fn read_next(
     follower: &IggyClient,
     topic_id: u32,
     consumer: &Consumer,
@@ -988,7 +988,7 @@ async fn read_next(
 }
 
 /// Every message of partition 0 from its first offset.
-async fn read_from_start(
+pub(crate) async fn read_from_start(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
@@ -1062,7 +1062,7 @@ async fn wait_for_manifest_with_segments(store: &Path) -> (String, PartitionMani
 /// The key and the content of the one manifest of stream 0 in the `fs`
 /// store at `store`. The provider runs on compio, not on the harness's
 /// runtime.
-async fn read_manifest(store: &Path) -> Option<(String, PartitionManifest)> {
+pub(crate) async fn read_manifest(store: &Path) -> Option<(String, PartitionManifest)> {
     let path = store.to_owned();
     tokio::task::spawn_blocking(move || {
         compio::runtime::Runtime::new()

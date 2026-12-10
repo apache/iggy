@@ -83,6 +83,25 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .map(|adopted| (adopted.view, adopted.op_head))
     }
 
+    /// The minimum advertised commit for a freshness probe in this view.
+    #[must_use]
+    pub fn probe_commit_floor(&self, view: u32) -> Option<u64> {
+        if self.view() != view {
+            return None;
+        }
+        match self.adopted_view_head() {
+            Some((adopted, head)) => (adopted == view).then_some(head),
+            None if view == 0 => Some(0),
+            // Entry adopts the committed cut directly, without exchanging StartView.
+            None => self
+                .installed
+                .borrow()
+                .as_ref()
+                .filter(|installed| installed.entry_view == Some(view))
+                .map(|_| self.view_start_head.get()),
+        }
+    }
+
     /// Mark only the evidence captured by the completed write. Adoption may have
     /// advanced while the writer awaited disk I/O.
     pub fn mark_adopted_view_durable(&self, written: Option<&crate::AdoptedView>) {
@@ -346,7 +365,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     fn pending_view_sources(&self, serves: impl Fn(&StoredDvc) -> bool) -> Vec<u8> {
         let quorum = self.dvc_quorum();
         let mut sources: Vec<(u32, u8)> = dvc_iter(&quorum)
-            .filter(|dvc| dvc.replica != self.replica)
+            .filter(|dvc| dvc.replica != self.replica.get())
             .filter(|dvc| serves(dvc))
             .map(|dvc| (dvc.log_view, dvc.replica))
             .collect();
