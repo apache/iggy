@@ -267,6 +267,7 @@ impl CreateFixture {
             },
             derived_options: WireOptions::empty(),
             partitions,
+            initial_segments_count: 1,
         };
         Self {
             shard: Rc::new(shard),

@@ -718,6 +718,7 @@ fn create_topic_in_view(inner: &mut StreamsInner, view: u32) {
                 initial_view: view,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         },
         inner,
         IggyTimestamp::now(),
@@ -1499,6 +1500,7 @@ fn commit_topic(mux: &TestMux, op: u64, stream_id: u32, name: &str) {
             consensus_group_id: CATALOG_FIRST_GROUP + op,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     commit_at(
         mux,

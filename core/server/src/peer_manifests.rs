@@ -644,6 +644,7 @@ pub mod selection_fixtures {
                                 initial_view: 0,
                                 members: Vec::new(),
                             }],
+                            initial_segments_count: 1,
                         }),
                         retention: ShadowRetention::default(),
                         geo_mode: GeoMode::Geo,

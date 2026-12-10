@@ -229,6 +229,7 @@ where
                     request,
                     derived_options,
                     partitions,
+                    initial_segments_count: iggy_common::MATERIALIZED_SEGMENTS_FLOOR,
                 }
                 .to_bytes();
                 Ok(build_prepare_message(

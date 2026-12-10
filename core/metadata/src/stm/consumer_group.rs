@@ -2426,6 +2426,7 @@ pub(crate) mod tests {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
         let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
         inner

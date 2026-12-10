@@ -713,6 +713,7 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     apply_shadow_topic(
         &owner,

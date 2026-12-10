@@ -178,6 +178,7 @@ fn record_sizes(replica: &mut Replica) {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
     );
     let user = replica.commit(

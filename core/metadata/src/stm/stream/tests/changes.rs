@@ -246,6 +246,7 @@ fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         };
         let apply = crate::stm::lifecycle::apply_with_lifecycle_completion(
             &create_topic,
@@ -596,6 +597,7 @@ fn given_non_zero_base_partition_ids_when_apply_delete_partitions_should_keep_th
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,
@@ -666,6 +668,7 @@ fn given_many_counted_partitions_when_apply_delete_topic_should_roll_all_of_them
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,
@@ -749,6 +752,7 @@ fn given_a_counted_stream_when_apply_delete_stream_should_evict_its_whole_subtre
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,

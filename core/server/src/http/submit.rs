@@ -815,6 +815,7 @@ mod tests {
                     consensus_group_id: 1,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             };
             let fixture = Self {
                 state,

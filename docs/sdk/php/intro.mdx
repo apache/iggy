@@ -125,7 +125,7 @@ try {
 - `PollingStrategy::timestamp()` and `timestampMicros()` expect microseconds since the Unix epoch. Use `PollingStrategy::timestampSeconds()` for PHP `time()` values.
 - Message IDs and checksums are returned as decimal strings. Offset and timestamp getters return PHP integers and are limited to `PHP_INT_MAX`.
 - `new SendMessage($data, [new UserHeader('attempt', 3, value_kind: 'uint8')], id: 42)` sets user headers and an id. `ReceiveMessage` returns them with `userHeaders()` and `id()`. Each header key and value has a kind, by default that of its PHP type.
-- `createStream()`, `createTopic()`, `createConsumerGroup()` and `createUser()` return the details of what they create, with its numeric id. The counters of a new topic are 0 in this reply, so read them with `getTopic()`.
+- `createStream()`, `createTopic()`, `createConsumerGroup()` and `createUser()` return the details of what they create, with its numeric id. The topic reply matches an immediate `getTopic()`: every partition reports one empty segment, with its offset, size and message count at 0.
 - `getConnectionInfo()` returns the protocol and the server address of the client, and `getClusterMetadata()` returns the nodes of the cluster.
 - Errors are thrown as exceptions under `Iggy\Exception`: `AuthenticationException`, `ConnectionException`, `NotFoundException`, `TransientException`, and the `IggyException` base.
 - TLS uses the Rust SDK connection-string format, for example `iggy+tcp://user:pass@host:port?tls=true&tls_domain=localhost&tls_ca_file=/path/to/ca.pem`.

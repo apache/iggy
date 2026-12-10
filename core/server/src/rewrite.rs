@@ -1636,6 +1636,7 @@ mod tests {
                 consensus_group_id: 1 << 20,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes();
         let applied = shard
@@ -2359,6 +2360,7 @@ mod tests {
                     },
                     derived_options: WireOptions::empty(),
                     partitions: Vec::new(),
+                    initial_segments_count: 1,
                 }
                 .to_bytes(),
             ))

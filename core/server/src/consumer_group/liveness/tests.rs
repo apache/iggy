@@ -194,6 +194,7 @@ async fn membership_epochs_do_not_replace_the_durable_session_registry() {
             consensus_group_id: 2,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let group = CreateConsumerGroupRequest {
         stream_id: WireIdentifier::numeric(0),
@@ -471,6 +472,7 @@ async fn shard_with_members_on_partitions(
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     let create_group = CreateConsumerGroupRequest {
         stream_id: WireIdentifier::numeric(0),

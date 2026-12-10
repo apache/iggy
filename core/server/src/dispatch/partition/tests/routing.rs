@@ -88,6 +88,7 @@ async fn unroutable_partition_send_must_reply_transient_error_not_success() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(

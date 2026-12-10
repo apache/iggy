@@ -569,6 +569,7 @@ fn given_a_reused_topic_id_when_sorting_by_creation_should_list_the_new_topic_la
                 consensus_group_id: micros,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
         let reply = crate::stm::lifecycle::apply_with_lifecycle_completion(
             &create,

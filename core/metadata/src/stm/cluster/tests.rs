@@ -2011,6 +2011,7 @@ pub fn learner_fixture() -> StreamsInner {
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     assert_eq!(apply_at(&mut inner, &topic, server(2)).code, 0);
     assert_eq!(partition(&inner, 0).created_revision, PARTITION_INCARNATION);

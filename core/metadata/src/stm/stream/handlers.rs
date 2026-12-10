@@ -580,6 +580,7 @@ pub fn create_topic(
             topic_id,
             topic,
             state.apply_context.metadata_op,
+            request.initial_segments_count,
         ))
     }
 }
@@ -598,14 +599,20 @@ pub fn public_reply_options(
 
 /// Encode the `CreateTopic` reply as `[TopicResponse][PartitionResponse]*`,
 /// the `GetTopicResponse` shape the SDK already decodes, so the create
-/// reply deserializes without a schema break. Returns empty bytes on a
-/// `u32` overflow (same contract as a validation rejection) rather than
-/// saturating to `u32::MAX`.
+/// reply deserializes without a schema break. The partitions have not been
+/// materialized yet, so they carry the count the committed create recorded,
+/// the same count an immediate `GetTopic` reports for a partition whose
+/// storage is still absent. The count travels in the replicated body: a
+/// create committed before that field existed decodes it as zero, so replay
+/// reproduces the reply those builds recorded rather than this build's floor.
+/// Returns empty bytes on a `u32` overflow (same contract as a validation
+/// rejection) rather than saturating to `u32::MAX`.
 fn encode_create_topic_reply(
     name: &WireName,
     topic_id: usize,
     topic: &Topic,
     metadata_op: u64,
+    initial_segments_count: u32,
 ) -> Bytes {
     let Ok(topic_id_u32) = u32::try_from(topic_id) else {
         return Bytes::new();
@@ -631,7 +638,7 @@ fn encode_create_topic_reply(
             u32::try_from(p.id).map(|id| PartitionResponse {
                 id,
                 created_at: p.created_at.into(),
-                segments_count: 0,
+                segments_count: initial_segments_count,
                 current_offset: 0,
                 size_bytes: 0,
                 messages_count: 0,

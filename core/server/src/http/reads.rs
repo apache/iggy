@@ -1772,6 +1772,7 @@ pub(in crate::http) mod tests {
                     consensus_group_id,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             },
         );
         GetTopicResponse::decode_from(&reply).unwrap().topic.id as usize

@@ -256,6 +256,7 @@ fn seed_topic(
         },
         derived_options: WireOptions::empty(),
         partitions: assignments,
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         op,

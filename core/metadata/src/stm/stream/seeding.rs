@@ -31,7 +31,7 @@ use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
 use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
-use iggy_common::IggyTimestamp;
+use iggy_common::{IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR};
 
 use server_common::sharding::IggyNamespace;
 
@@ -121,6 +121,7 @@ impl Streams {
                         },
                         derived_options: WireOptions::empty(),
                         partitions,
+                        initial_segments_count: MATERIALIZED_SEGMENTS_FLOOR,
                     },
                     IggyTimestamp::from(1),
                     ApplyContext::default(),
