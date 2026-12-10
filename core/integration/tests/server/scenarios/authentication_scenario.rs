@@ -257,6 +257,10 @@ async fn call_system_command(
             )
             .await
             .map(|_| ()),
+        GET_IPC_KEY_CODE => client
+            .send_binary_request(code, Bytes::new())
+            .await
+            .map(|_| ()),
         _ => return None,
     };
     Some(result)
