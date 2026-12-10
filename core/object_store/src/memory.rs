@@ -365,7 +365,7 @@ mod tests {
         let store = MemoryStore::new();
         let before = SystemTime::now();
         let put = |bytes: &'static [u8]| {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 "a/b",
                 PutBody::from_bytes(Bytes::from_static(bytes)),
                 &PutOptions::default(),
@@ -405,7 +405,7 @@ mod tests {
         assert!(refused(put(b"none", PutMode::IfMatch("0".to_owned()))));
         let first = put(b"first", PutMode::Overwrite).unwrap().etag.unwrap();
         assert_eq!(block_on(store.head("a/b")).unwrap().etag, first);
-        put(b"second", PutMode::IfMatch(first.clone())).unwrap();
+        let _: crate::PutOutcome = put(b"second", PutMode::IfMatch(first.clone())).unwrap();
 
         assert!(refused(put(b"stale", PutMode::IfMatch(first))));
         let stored = block_on(store.get_range("a/b", 0..u64::MAX)).unwrap();
@@ -416,7 +416,7 @@ mod tests {
     fn given_foreign_continuation_when_listing_should_stay_inside_prefix() {
         let store = MemoryStore::new();
         for key in ["a/1", "b/1", "b/2"] {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 key,
                 PutBody::from_bytes(Bytes::from_static(b"x")),
                 &PutOptions::default(),

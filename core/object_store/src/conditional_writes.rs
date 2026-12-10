@@ -295,7 +295,7 @@ mod tests {
     }
 
     async fn check_passes<S: ObjectStore>(store: &S) {
-        THEIRS.claim(store, &layout()).await.unwrap();
+        let _: bool = THEIRS.claim(store, &layout()).await.unwrap();
 
         check_conditional_writes(store, &layout(), 0).await.unwrap();
 
@@ -308,7 +308,7 @@ mod tests {
             store: MemoryStore::new(),
             honors_if_absent: false,
         };
-        block_on(THEIRS.claim(&store, &layout())).unwrap();
+        let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
 
         let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
@@ -325,7 +325,7 @@ mod tests {
             store: MemoryStore::new(),
             honors_if_absent: true,
         };
-        block_on(THEIRS.claim(&store, &layout())).unwrap();
+        let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
 
         let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn given_store_that_refuses_its_own_etags_when_checking_should_refuse_as_unsupported() {
         let store = RefusesIfMatch(MemoryStore::new());
-        block_on(THEIRS.claim(&store, &layout())).unwrap();
+        let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
 
         let result = block_on(check_conditional_writes(&store, &layout(), 0));
 
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn given_a_claimed_root_when_checking_should_never_write_the_identity_object() {
         let store = RecordingStore::new(MemoryStore::new());
-        block_on(THEIRS.claim(&store, &layout())).unwrap();
+        let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
         let claimed = store.calls().mutations().len();
 
         block_on(check_conditional_writes(&store, &layout(), 0)).unwrap();
@@ -367,7 +367,10 @@ mod tests {
             let keys = match call {
                 StoreCall::Put { key, .. } => vec![key.clone()],
                 StoreCall::Delete { keys } => keys.clone(),
-                other => panic!("the check sent {other:?}"),
+                other @ (StoreCall::GetRange { .. }
+                | StoreCall::Head { .. }
+                | StoreCall::List { .. }
+                | StoreCall::Copy { .. }) => panic!("the check sent {other:?}"),
             };
             assert!(!keys.contains(&identity_key), "{call:?}");
         }
@@ -385,7 +388,7 @@ mod tests {
 
         crate::contract::shard_runtime().block_on(async {
             let layout = layout();
-            THEIRS.claim(&store, &layout).await.unwrap();
+            let _: bool = THEIRS.claim(&store, &layout).await.unwrap();
 
             let results = futures::future::join_all(
                 (0..3).map(|replica| check_conditional_writes(&store, &layout, replica)),
@@ -403,8 +406,9 @@ mod tests {
     #[test]
     fn given_a_probe_left_by_an_earlier_check_when_checking_should_pass_and_leave_no_probe() {
         let store = MemoryStore::new();
-        block_on(THEIRS.claim(&store, &layout())).unwrap();
-        block_on(put(&store, &layout().probe_key(0), PutMode::Overwrite)).unwrap();
+        let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
+        let _: Option<String> =
+            block_on(put(&store, &layout().probe_key(0), PutMode::Overwrite)).unwrap();
 
         block_on(check_conditional_writes(&store, &layout(), 0)).unwrap();
 
@@ -419,7 +423,7 @@ mod tests {
         let fs = FsStore::new(directory.path());
 
         crate::contract::shard_runtime().block_on(async {
-            THEIRS.claim(&fs, &layout()).await.unwrap();
+            let _: bool = THEIRS.claim(&fs, &layout()).await.unwrap();
             for _ in 0..3 {
                 for replica in 0..2 {
                     check_conditional_writes(&fs, &layout(), replica)
@@ -465,7 +469,7 @@ mod tests {
                 _ => false,
             };
             if lands {
-                put(&self.store, key, PutMode::Overwrite).await?;
+                let _: Option<String> = put(&self.store, key, PutMode::Overwrite).await?;
             }
             self.store.put(key, body, options).await
         }
@@ -501,7 +505,7 @@ mod tests {
                 store: MemoryStore::new(),
                 lands_before: lands_before.clone(),
             };
-            block_on(THEIRS.claim(&store.store, &layout())).unwrap();
+            let _: bool = block_on(THEIRS.claim(&store.store, &layout())).unwrap();
 
             let result = block_on(check_conditional_writes(&store, &layout(), 0));
 

@@ -287,7 +287,7 @@ impl PartitionManifest {
                 cluster_uid: u128::from_le_bytes(reader.take()),
                 view: reader.u32(),
             };
-            reader.u32();
+            let _: u32 = reader.u32();
             writer
         } else {
             ManifestWriter::default()

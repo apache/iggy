@@ -214,7 +214,7 @@ mod tests {
             let (missing, missing_took) = timed(store.get_range("a/missing", 0..1)).await;
             let (deleted, delete_took) = timed(store.delete(&["a/b".to_owned()])).await;
 
-            put.unwrap();
+            let _: crate::PutOutcome = put.unwrap();
             assert_eq!(read.unwrap().bytes, "bytes");
             assert_eq!(head.unwrap().size, 5);
             assert_eq!(page.unwrap().objects.len(), 1);
@@ -299,7 +299,7 @@ mod tests {
         let bytes = Bytes::from(vec![7u8; 4096]);
 
         let read = shard_runtime().block_on(async {
-            store
+            let _: crate::PutOutcome = store
                 .put(
                     "a/b",
                     PutBody::from_bytes(bytes.clone()),
@@ -329,7 +329,7 @@ mod tests {
             })
             .collect();
         for writer in writers {
-            writer.join().unwrap().unwrap();
+            let _: crate::PutOutcome = writer.join().unwrap().unwrap();
         }
 
         let reader = store.clone();

@@ -716,6 +716,7 @@ pub struct PutOutcome {
 }
 
 impl PutOutcome {
+    /// The outcome of a put whose answer named `etag`.
     #[must_use]
     pub fn with_etag(etag: impl Into<String>) -> Self {
         Self {

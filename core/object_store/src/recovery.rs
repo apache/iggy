@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn given_bytes_no_record_wrote_when_reading_should_return_invalid() {
         let store = MemoryStore::new();
-        block_on(store.put(
+        let _: crate::PutOutcome = block_on(store.put(
             &layout().recovery_key(RETIRED),
             PutBody::from_bytes(Bytes::from_static(b"not a record")),
             &PutOptions::default(),

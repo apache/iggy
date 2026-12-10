@@ -317,7 +317,7 @@ pub async fn given_streamed_body_when_putting_should_store_pieces_in_order(
     };
     let body = PutBody::from_stream(whole.len() as u64, stream::iter(pieces.into_iter().map(Ok)));
 
-    store.put(&key, body, &options).await.expect("put");
+    let _: crate::PutOutcome = store.put(&key, body, &options).await.expect("put");
 
     assert_eq!(
         store.head(&key).await.expect("head").size,
@@ -347,7 +347,7 @@ pub async fn given_large_body_when_putting_should_hold_few_pieces_at_once(
     let pieces = stream::iter(fills)
         .map(move |fill| Ok(counted.piece(Bytes::from(vec![fill; LARGE_PIECE_LEN]))));
 
-    store
+    let _: crate::PutOutcome = store
         .put(
             &key,
             PutBody::from_stream(whole.len() as u64, pieces),
@@ -1728,7 +1728,7 @@ async fn sweep_all(store: &impl ObjectStore, layout: &KeyLayout, older_than: Dur
 }
 
 async fn put(store: &impl ObjectStore, key: &str, bytes: Bytes, options: &PutOptions) {
-    store
+    let _: crate::PutOutcome = store
         .put(key, PutBody::from_bytes(bytes), options)
         .await
         .unwrap_or_else(|error| panic!("put {key:?}: {error}"));
