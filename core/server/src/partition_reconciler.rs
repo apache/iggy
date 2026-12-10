@@ -1669,7 +1669,7 @@ async fn visit_pending(
             })
         });
         let actions = counters.actions();
-        if reconcile_namespace(ctx, dates, ns, counters).await == Convergence::Converged {
+        if Box::pin(reconcile_namespace(ctx, dates, ns, counters)).await == Convergence::Converged {
             ctx.pending.borrow_mut().remove(&ns);
         }
         if counters.actions() > actions {

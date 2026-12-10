@@ -1095,7 +1095,7 @@ mod tests {
         );
         assert_eq!(
             cfg.geo.link_hold_max_age.get_duration(),
-            Duration::from_secs(3 * 24 * 60 * 60)
+            Duration::from_hours(3 * 24)
         );
         assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
         for secret in [

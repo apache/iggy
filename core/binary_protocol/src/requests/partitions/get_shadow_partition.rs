@@ -47,6 +47,7 @@ pub struct GetShadowPartitionRequest {
     /// The `cluster_uid` of the cluster that recovers it. A shadow stream
     /// that follows it already came from `origin_cluster_uid` too.
     pub successor_cluster_uid: u128,
+    /// The partition id in the origin.
     pub partition_id: u32,
 }
 
@@ -59,7 +60,10 @@ impl WireEncode for GetShadowPartitionRequest {
         FIXED_SIZE + self.origin.len()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an origin name holds 1 to 255 bytes"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.origin.len() as u8);
         buf.put_slice(self.origin.as_bytes());

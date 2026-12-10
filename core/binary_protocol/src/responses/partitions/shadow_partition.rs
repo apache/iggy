@@ -32,13 +32,17 @@ const STATE_HELD: u8 = 1;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowPartitionResponse {
+    /// The cluster holds no linked shadow of the partition.
     NotHeld,
     /// The shadow partition, by the ids of its stream and topic in the
     /// answering cluster and the revision it created the partition at,
     /// which a fetch pins as the partition's incarnation.
     Held {
+        /// The id of the shadow stream in the answering cluster.
         stream_id: u32,
+        /// The id of the shadow topic in the answering cluster.
         topic_id: u32,
+        /// The revision the answering cluster created the partition at.
         incarnation: u64,
     },
 }

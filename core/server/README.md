@@ -1603,7 +1603,9 @@ REST has no version handshake, so a 0.11 HTTP client is not refused at login. A 
 
 Metadata snapshot formats 21 through 25 are readable, and this build writes 25. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, and a revision 12 build fails when it decodes a format 25 snapshot. Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, and a revision 12 build fails when it decodes a format 25 snapshot.
+
+Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
 
 Each node keeps its format 21, 22, 23 or 24 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 25 snapshot. Until then a state transfer can ship the older snapshot.
 

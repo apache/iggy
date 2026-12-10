@@ -1239,12 +1239,12 @@ mod tests {
 
         assert_eq!(
             defaults.link_hold_max_age.get_duration(),
-            Duration::from_secs(7 * 24 * 60 * 60)
+            Duration::from_hours(7 * 24)
         );
         assert_eq!(defaults.link_hold_max_size.as_bytes_u64(), 0);
         assert_eq!(
             tuned.link_hold_max_age.get_duration(),
-            Duration::from_secs(2 * 60 * 60)
+            Duration::from_hours(2)
         );
         assert_eq!(tuned.link_hold_max_size.as_bytes_u64(), 10 << 30);
         assert!(unlimited.link_hold_max_age.is_zero());

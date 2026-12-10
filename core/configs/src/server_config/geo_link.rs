@@ -46,10 +46,10 @@ pub const LINK_REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(1);
 /// `FetchMessages` request carries.
 pub const LINK_PARTITIONS_PER_READ_MAX: u32 = 1000;
 
-/// The most reads of one partition that the link keeps at the origin at
-/// once. Each one waits there as a deferred poll of the link's session,
-/// which the origin's `sharding.deferred_poll_max_pending_per_session`
-/// bounds as well.
+/// The most reads of one partition that the link keeps at the origin at once.
+///
+/// Each one waits there as a deferred poll of the link's session, which the
+/// origin's `sharding.deferred_poll_max_pending_per_session` bounds as well.
 pub const LINK_READS_IN_FLIGHT_MAX: u32 = 32;
 
 /// How this cluster dials one peer cluster.
@@ -191,6 +191,7 @@ pub enum GeoPeerLinkFault {
     RequestTimeoutTooShort,
     /// `accept_successor_uid` is not 32 lowercase hex digits.
     SuccessorUid {
+        /// The configured value.
         uid: String,
     },
 }
@@ -488,7 +489,9 @@ pub enum GeoLinkPullFault {
         /// The configured count.
         count: u32,
     },
+    /// `link_reads_in_flight` is outside 1 to [`LINK_READS_IN_FLIGHT_MAX`].
     ReadsInFlight {
+        /// The configured count.
         count: u32,
     },
 }
