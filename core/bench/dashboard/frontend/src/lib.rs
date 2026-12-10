@@ -18,6 +18,23 @@
 //! The dashboard app. The browser binary renders it, or hydrates the HTML that the dashboard
 //! server rendered. With the `ssr` feature, the server renders it to HTML through [`ssr`].
 
+#![expect(
+    clippy::future_not_send,
+    reason = "the app runs on the one thread of the browser, and its futures hold JS values, which are not Send"
+)]
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "yew html! checks each closing tag of a component with `let _ = |_: Tag| {}`"
+)]
+#![expect(
+    clippy::option_if_let_else,
+    reason = "yew html! turns `if let .. { } else { }` into a Rust if let with an else"
+)]
+#![expect(
+    clippy::type_repetition_in_bounds,
+    reason = "yew #[function_component] adds `T: 'static` to the where clause of a generic component"
+)]
+
 mod api;
 mod components;
 mod config;
@@ -54,6 +71,7 @@ use state::selection::{OmbSelectionProvider, SelectionProvider};
 use std::rc::Rc;
 use uuid::Uuid;
 use web_sys::{Document, Element};
+use yew::AppHandle;
 use yew::prelude::*;
 use yew_router::{BrowserRouter, Switch};
 
@@ -64,7 +82,7 @@ const ROOT_ID: &str = "app";
 pub const START_DATA_ID: &str = "start-data";
 
 #[derive(Properties, PartialEq)]
-pub struct AppProps {
+struct AppProps {
     /// The data that the server rendered the page with. `None` for a page that the browser renders
     /// alone.
     #[prop_or_default]
@@ -72,7 +90,7 @@ pub struct AppProps {
 }
 
 #[function_component(App)]
-pub fn app(props: &AppProps) -> Html {
+fn app(props: &AppProps) -> Html {
     html! {
         <BrowserRouter>
             { shell(props.start.clone()) }
@@ -95,18 +113,20 @@ pub fn start() {
 fn mount(root: Element, start: Option<Rc<StartData>>) {
     let hydrate = start.is_some();
     let renderer = yew::Renderer::<App>::with_root_and_props(root, AppProps { start });
-    if hydrate {
-        renderer.hydrate();
+    // The app lives as long as the page, so nothing destroys it through its handle.
+    let _: AppHandle<App> = if hydrate {
+        renderer.hydrate()
     } else {
-        renderer.render();
-    }
+        renderer.render()
+    };
 }
 
 /// Without hydration, the app replaces the HTML of the server, so a build without the feature still
 /// works on a rendered page.
 #[cfg(not(feature = "hydration"))]
 fn mount(root: Element, start: Option<Rc<StartData>>) {
-    yew::Renderer::<App>::with_root_and_props(root, AppProps { start }).render();
+    let _: AppHandle<App> =
+        yew::Renderer::<App>::with_root_and_props(root, AppProps { start }).render();
 }
 
 /// `None` for a page that the server did not render, and for start data that does not parse.

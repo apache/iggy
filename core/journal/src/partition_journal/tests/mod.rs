@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards results it does not check and reuses names for each step"
+)]
+
 use super::*;
 use compio::fs::File;
 use compio::io::AsyncWriteAtExt;

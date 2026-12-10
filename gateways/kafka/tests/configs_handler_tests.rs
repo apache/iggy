@@ -208,6 +208,7 @@ async fn incremental_alter_configs_requires_manage_topics_before_the_stub() {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     };
 
     let denied = incremental_alter(

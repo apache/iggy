@@ -57,8 +57,8 @@ pub fn Streams() -> Element {
         }
         if creating() {
             NewStreamForm {
-                on_close: move |_| creating.set(false),
-                on_created: move |_| {
+                on_close: move |()| creating.set(false),
+                on_created: move |()| {
                     creating.set(false);
                     streams.restart();
                 },
@@ -122,9 +122,9 @@ fn StreamView(stream_id: u32) -> Element {
     let mut dialog = use_signal(|| None::<StreamDialog>);
     let mut stream =
         use_resource(move || async move { api_client(session).stream(stream_id).await });
-    let close = move |_| dialog.set(None);
+    let close = move |()| dialog.set(None);
     // Cleared before the reload, so no action opens on the old stream.
-    let saved = move |_| {
+    let saved = move |()| {
         dialog.set(None);
         stream.clear();
         stream.restart();

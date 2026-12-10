@@ -64,26 +64,41 @@ impl TryFrom<u8> for HeartbeatState {
     }
 }
 
-/// One group's `Commit` in a batch. 40 bytes.
+/// One group's `Commit` in a batch. 48 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitEntry {
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Commit point that the primary announces for this group.
     pub commit: u64,
+    /// Monotonic heartbeat stamp of the primary. A backup echoes it in its [`CommitReplyEntry`],
+    /// which proves that the backup still answers.
     pub timestamp_monotonic: u64,
+    /// View of the primary in this group.
     pub view: u32,
     /// A [`HeartbeatState`]. Raw, so the receiver rejects an unknown value in
     /// this entry alone.
     pub heartbeat_state: u8,
     /// Member index of the sender in this group.
     pub replica: u8,
+    /// Zero padding to 40 bytes.
     pub reserved: [u8; 2],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 }
-const _: () = assert!(size_of::<CommitEntry>() == 40);
+const _: () = assert!(size_of::<CommitEntry>() == 48);
 
 impl CommitEntry {
+    /// Build an entry with zero reserved bytes. `heartbeat_state` is stored as its raw byte.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the wire entry"
+    )]
     pub const fn new(
         group: u64,
         partition_incarnation: u64,
@@ -92,6 +107,7 @@ impl CommitEntry {
         timestamp_monotonic: u64,
         heartbeat_state: HeartbeatState,
         replica: u8,
+        configuration_epoch: u64,
     ) -> Self {
         Self {
             group,
@@ -102,6 +118,7 @@ impl CommitEntry {
             heartbeat_state: heartbeat_state as u8,
             replica,
             reserved: [0; 2],
+            configuration_epoch,
         }
     }
 
@@ -112,13 +129,18 @@ impl CommitEntry {
     }
 }
 
-/// One group's `CommitReply` in a batch. 32 bytes.
+/// One group's `CommitReply` in a batch. 40 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitReplyEntry {
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Echo of the [`CommitEntry::timestamp_monotonic`] that this entry answers.
     pub timestamp_monotonic: u64,
+    /// View of the backup in this group.
     pub view: u32,
     /// Member index of the sender in this group.
     pub replica: u8,
@@ -128,10 +150,13 @@ pub struct CommitReplyEntry {
     /// acknowledges nothing in this one, so it keeps no write quorum alive.
     /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
     pub flags: u8,
+    /// Zero: [`Self::validate`] refuses a nonzero byte.
     pub reserved: [u8; 2],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 }
 const _: () = {
-    assert!(size_of::<CommitReplyEntry>() == 32);
+    assert!(size_of::<CommitReplyEntry>() == 40);
     assert!(std::mem::offset_of!(CommitReplyEntry, flags) == 29);
 };
 
@@ -143,6 +168,7 @@ impl CommitReplyEntry {
     /// The sender is leaving and cannot accept a handoff.
     pub const LEAVING: u8 = 1 << 2;
 
+    /// Build an entry with no flags and zero reserved bytes.
     #[must_use]
     pub const fn new(
         group: u64,
@@ -150,6 +176,7 @@ impl CommitReplyEntry {
         view: u32,
         timestamp_monotonic: u64,
         replica: u8,
+        configuration_epoch: u64,
     ) -> Self {
         Self {
             group,
@@ -159,12 +186,14 @@ impl CommitReplyEntry {
             replica,
             flags: 0,
             reserved: [0; 2],
+            configuration_epoch,
         }
     }
 
     /// Every flag bit this build understands.
     pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
 
+    /// Whether the sender is leaving the cluster. See [`Self::flags`].
     #[must_use]
     pub const fn leaving(&self) -> bool {
         self.flags & Self::LEAVING != 0
@@ -225,7 +254,7 @@ mod tests {
 
     #[test]
     fn given_a_commit_reply_entry_when_validating_should_refuse_unknown_flags_and_reserved_bytes() {
-        let valid = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        let valid = CommitReplyEntry::new(7, 1, 2, 3, 1, 0);
         assert_eq!(valid.validate(), Ok(()));
         let flagged = CommitReplyEntry {
             flags: CommitReplyEntry::FLAGS_KNOWN,
@@ -248,7 +277,7 @@ mod tests {
     /// fenced, bit 2 leaving.
     #[test]
     fn given_one_flag_bit_when_reading_a_commit_reply_entry_should_report_only_that_flag() {
-        let entry = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        let entry = CommitReplyEntry::new(7, 1, 2, 3, 1, 0);
         for (flags, expected) in [
             (0b001, (true, false, false)),
             (0b010, (false, true, false)),
@@ -282,8 +311,8 @@ mod tests {
     #[test]
     fn given_entries_when_encoded_should_round_trip_through_the_body() {
         let entries = [
-            CommitEntry::new(1, 2, 3, 4, 5, HeartbeatState::Idle, 1),
-            CommitEntry::new(6, 0, 7, 8, 9, HeartbeatState::Eager, 2),
+            CommitEntry::new(1, 2, 3, 4, 5, HeartbeatState::Idle, 1, 0),
+            CommitEntry::new(6, 0, 7, 8, 9, HeartbeatState::Eager, 2, 3),
         ];
         let body: Vec<u8> = bytemuck::cast_slice(&entries).to_vec();
         let decoded: Vec<CommitEntry> = batch_entries(&body).collect();
@@ -294,18 +323,19 @@ mod tests {
     fn given_the_frame_limit_when_sizing_should_refuse_one_entry_past_it() {
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX).is_some());
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX + 1).is_none());
-        assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_677_715);
+        assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_398_096);
     }
 
-    /// 2,097,144 replies of 32 bytes and the 256-byte header fill 64 MiB
-    /// exactly, so the largest reply batch sits on the frame limit.
     #[test]
-    fn given_a_reply_batch_that_fills_the_frame_exactly_when_sizing_should_accept_it() {
-        assert_eq!(COMMIT_REPLY_BATCH_ENTRIES_MAX, 2_097_144);
+    fn given_the_reply_frame_limit_when_sizing_should_refuse_one_entry_past_it() {
+        assert_eq!(COMMIT_REPLY_BATCH_ENTRIES_MAX, 1_677_715);
         assert_eq!(
-            batch_frame_size::<CommitReplyEntry>(2_097_144),
-            Some(64 * 1024 * 1024)
+            batch_frame_size::<CommitReplyEntry>(COMMIT_REPLY_BATCH_ENTRIES_MAX),
+            Some(64 * 1024 * 1024 - 8)
         );
-        assert_eq!(batch_frame_size::<CommitReplyEntry>(2_097_145), None);
+        assert_eq!(
+            batch_frame_size::<CommitReplyEntry>(COMMIT_REPLY_BATCH_ENTRIES_MAX + 1),
+            None
+        );
     }
 }

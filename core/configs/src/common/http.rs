@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `[http]` section: the REST API listener, CORS, JWT, metrics and TLS.
+
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::IggyByteSize;
 use iggy_common::IggyDuration;
@@ -39,74 +41,126 @@ pub const HMAC_JWT_ALGORITHMS: [(&str, Algorithm); 3] = [
     ("HS512", Algorithm::HS512),
 ];
 
+/// An outside token issuer whose JWTs the HTTP API accepts, one entry of
+/// `http.jwt.trusted_issuers` (application-to-application authentication).
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct TrustedIssuerConfig {
+    /// The `iss` claim that tokens of this issuer carry.
     pub issuer: String,
+    /// The `aud` claim that tokens of this issuer must carry.
     pub audience: String,
+    /// URL of the JWKS document with the public keys of this issuer. The
+    /// server fetches it on a key id that it does not know yet.
     pub jwks_url: String,
     /// The iggy user every token from this issuer acts as.
     #[serde(default)]
     pub username: String,
 }
 
+/// The `[http]` section: the REST API listener.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpConfig {
+    /// Start the HTTP listener.
     pub enabled: bool,
+    /// Bind address as `HOST:PORT`. In cluster mode the port comes from the
+    /// `ports.http` entry of this node in `cluster.nodes`.
     pub address: String,
+    /// Largest request body the server accepts. It also bounds the largest
+    /// batch that an HTTP produce request can carry.
     #[config_env(leaf)]
     pub max_request_size: IggyByteSize,
+    /// Serve the embedded web UI at `/ui`. It needs a server built with the
+    /// `iggy-web` feature.
     pub web_ui: bool,
+    /// Cross-origin resource sharing rules.
     pub cors: HttpCorsConfig,
+    /// Signing and checking of the JWTs that the API issues.
     pub jwt: HttpJwtConfig,
+    /// The metrics endpoint.
     pub metrics: HttpMetricsConfig,
+    /// TLS for the HTTP listener.
     pub tls: HttpTlsConfig,
 }
 
+/// The `[http.cors]` section: cross-origin resource sharing (CORS) rules.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpCorsConfig {
+    /// Answer cross-origin requests with the rules below.
     pub enabled: bool,
+    /// HTTP methods that a cross-origin request may use.
     pub allowed_methods: Vec<String>,
+    /// Origins that may send cross-origin requests. `*` as the first entry
+    /// allows every origin, and `*` in any other position fails validation.
     pub allowed_origins: Vec<String>,
+    /// Request headers that a cross-origin request may send.
     pub allowed_headers: Vec<String>,
+    /// Response headers that a browser may read on a cross-origin response.
     pub exposed_headers: Vec<String>,
+    /// Allow cookies and HTTP authentication on cross-origin requests. It
+    /// needs explicit origins, allowed headers and exposed headers, with no
+    /// wildcard.
     pub allow_credentials: bool,
+    /// Allow requests from private networks.
     pub allow_private_network: bool,
 }
 
+/// The `[http.jwt]` section: the JWTs that the HTTP API issues and checks.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpJwtConfig {
+    /// Signing algorithm, one of the names in [`HMAC_JWT_ALGORITHMS`].
     pub algorithm: String,
+    /// The `iss` claim of issued tokens.
     pub issuer: String,
+    /// The `aud` claim of issued tokens.
     pub audience: String,
+    /// `iss` claims that a token may carry to pass validation.
     pub valid_issuers: Vec<String>,
+    /// `aud` claims that a token may carry to pass validation.
     pub valid_audiences: Vec<String>,
+    /// Lifetime of an issued access token.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub access_token_expiry: IggyExpiry,
+    /// Clock difference between nodes and clients that token validation
+    /// tolerates.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub clock_skew: IggyDuration,
+    /// Delay after issue before a token becomes valid (the `nbf` claim).
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub not_before: IggyDuration,
     // skip_serializing keeps the secrets out of the runtime current_config.toml
     // (and the diagnostic snapshot that cats it). The live secrets are read from
     // env / on-disk config at boot, never from the snapshot.
+    /// Secret that signs tokens. When empty, the server uses
+    /// `decoding_secret`. With both empty, the server derives a key from
+    /// `cluster.auth.shared_secret` when clustering and cluster authentication
+    /// are enabled. Otherwise it generates a key at startup.
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub encoding_secret: String,
+    /// Secret that checks token signatures, with the same fallback as
+    /// `encoding_secret`.
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub decoding_secret: String,
+    /// Read both secrets as base64. When false, they are plain text.
     pub use_base64_secret: bool,
+    /// Outside issuers whose tokens the API accepts. `None` accepts only
+    /// tokens that this server signed.
     #[serde(default)]
     pub trusted_issuers: Option<Vec<TrustedIssuerConfig>>,
 }
 
+/// The `[http.metrics]` section: the Prometheus metrics endpoint.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpMetricsConfig {
+    /// Serve the metrics endpoint.
     pub enabled: bool,
+    /// Route of the metrics endpoint, for example `/metrics`. A scrape needs
+    /// a bearer credential, as every other read does.
     pub endpoint: String,
     /// Export the per-topic series. A scrape walks every topic to build them,
     /// so a node with many topics can turn them off.
@@ -118,20 +172,32 @@ fn default_topic_gauges() -> bool {
     SERVER_CONFIG.http.metrics.topic_gauges
 }
 
+/// A JWT secret and how to turn it into key bytes.
 #[derive(Debug)]
 pub enum JwtSecret {
+    /// The secret text is the key.
     Default(String),
+    /// The secret text is base64, and its decoded bytes are the key.
     Base64(String),
 }
 
+/// The `[http.tls]` section: TLS for the HTTP listener.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpTlsConfig {
+    /// Serve HTTPS in place of plain HTTP.
     pub enabled: bool,
+    /// Path of the PEM certificate file.
     pub cert_file: String,
+    /// Path of the PEM private key file.
     pub key_file: String,
 }
 
 impl HttpJwtConfig {
+    /// The `jsonwebtoken` algorithm that `algorithm` names.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::InvalidJwtAlgorithm`] when `algorithm` is not in
+    /// [`HMAC_JWT_ALGORITHMS`].
     pub fn get_algorithm(&self) -> Result<Algorithm, IggyError> {
         HMAC_JWT_ALGORITHMS
             .iter()
@@ -140,14 +206,23 @@ impl HttpJwtConfig {
             .ok_or_else(|| IggyError::InvalidJwtAlgorithm(self.algorithm.clone()))
     }
 
+    /// `decoding_secret`, tagged by `use_base64_secret`.
+    #[must_use]
     pub fn get_decoding_secret(&self) -> JwtSecret {
         self.get_secret(&self.decoding_secret)
     }
 
+    /// `encoding_secret`, tagged by `use_base64_secret`.
+    #[must_use]
     pub fn get_encoding_secret(&self) -> JwtSecret {
         self.get_secret(&self.encoding_secret)
     }
 
+    /// The key that checks token signatures, built from `decoding_secret`.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::InvalidJwtSecret`] when `decoding_secret` is empty
+    /// or is not valid base64 while `use_base64_secret` is set.
     pub fn get_decoding_key(&self) -> Result<DecodingKey, IggyError> {
         if self.decoding_secret.is_empty() {
             return Err(IggyError::InvalidJwtSecret);
@@ -160,6 +235,11 @@ impl HttpJwtConfig {
         .map_err(|_| IggyError::InvalidJwtSecret)
     }
 
+    /// The key that signs tokens, built from `encoding_secret`.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::InvalidJwtSecret`] when `encoding_secret` is empty
+    /// or is not valid base64 while `use_base64_secret` is set.
     pub fn get_encoding_key(&self) -> Result<EncodingKey, IggyError> {
         if self.encoding_secret.is_empty() {
             return Err(IggyError::InvalidJwtSecret);

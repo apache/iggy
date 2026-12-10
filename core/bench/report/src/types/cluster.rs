@@ -17,7 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+/// The cluster that a run measured, as the server reported it after the run.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct BenchmarkClusterInfo {
     /// Human-friendly cluster name
     pub name: String,
@@ -25,7 +26,8 @@ pub struct BenchmarkClusterInfo {
     pub nodes: Vec<BenchmarkClusterNode>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+/// One node of the cluster.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct BenchmarkClusterNode {
     /// Node name as reported by the roster
     pub name: String,
@@ -39,6 +41,7 @@ impl BenchmarkClusterInfo {
     /// Human display label such as `3-node cluster`. The roles stay out: a node's role is its role
     /// in the metadata consensus when the benchmark ran, and partition primaries spread over all
     /// nodes, so "1 leader" would read as a single-leader cluster.
+    #[must_use]
     pub fn label(&self) -> String {
         if self.nodes.is_empty() {
             return format!("cluster '{}'", self.name);

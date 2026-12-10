@@ -100,6 +100,54 @@ func isSameAddress(_ lhs: String, _ rhs: String, resolve: @Sendable (String) asy
     return !leftAddresses.isDisjoint(with: rightAddresses)
 }
 
+/// Whether `peer`, the numeric address a connection reached, is the endpoint
+/// `address` names: the same IP and port for a literal, else one of the
+/// addresses the name resolves to. Unlike ``isSameSpelling(_:_:)`` it keeps
+/// the loopback addresses apart, as separate replicas can share a port on
+/// 127.0.0.1 and ::1.
+func isPeer(_ peer: String, of address: String, resolve: @Sendable (String) async -> Set<String>? = resolveAddresses) async -> Bool {
+    guard let target = try? Endpoint(parsing: address) else {
+        return false
+    }
+    if target.isIPLiteral {
+        return isSameSocket(peer, address)
+    }
+    guard let reached = socketAddress(peer), let addresses = await resolve(target.host) else {
+        return false
+    }
+    return addresses.contains { (try? SocketAddress(ipAddress: $0, port: target.port)) == reached }
+}
+
+/// Whether a connection dialed at `dialed` stands at the roster entry
+/// `entry`. `reached` is the address the connection reached, nil while it is
+/// not known. A literal entry is compared as a socket address with that
+/// address, else with a literal `dialed`, which keeps the loopback addresses
+/// apart: separate replicas can share a port on 127.0.0.1 and ::1. A name in
+/// the roster is not looked up here. It is compared with the spelling the
+/// connection was dialed at, and so is any entry while only a dialed name is
+/// known.
+func stands(at entry: String, dialed: String, reached: String?) -> Bool {
+    if let target = socketAddress(entry), let socket = reached.flatMap(socketAddress) ?? socketAddress(dialed) {
+        return target == socket
+    }
+    return isSameSpelling(entry, dialed)
+}
+
+/// Whether two literal addresses are one socket address. A name is none.
+func isSameSocket(_ lhs: String, _ rhs: String) -> Bool {
+    guard let left = socketAddress(lhs), let right = socketAddress(rhs) else {
+        return false
+    }
+    return left == right
+}
+
+private func socketAddress(_ address: String) -> SocketAddress? {
+    guard let endpoint = try? Endpoint(parsing: address) else {
+        return nil
+    }
+    return try? SocketAddress(ipAddress: endpoint.host, port: endpoint.port)
+}
+
 /// The numeric addresses of a host, or nil when it has none or the resolver
 /// does not answer within ``resolveTimeout``.
 ///

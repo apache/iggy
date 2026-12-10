@@ -35,7 +35,7 @@ const API_BASE_URL: &str = match option_env!("IGGY_WEB_UI_API_URL") {
     None => "",
 };
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     /// The session is not valid any more.
     #[error("session expired or not authorized")]

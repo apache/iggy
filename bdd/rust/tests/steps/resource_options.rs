@@ -85,7 +85,7 @@ pub async fn then_stream_reports_fingerprint(world: &mut GlobalContext) {
 #[then("the stream should report at least one KEK fingerprint")]
 pub async fn then_stream_reports_kek(world: &mut GlobalContext) {
     let stream = fetch_stream(world).await;
-    assert!(!stream.encryption_kek_fingerprints().is_empty());
+    assert_ne!(stream.encryption_kek_fingerprints(), Vec::<String>::new());
 }
 
 #[then("the stream should expose no encryption key material")]
@@ -206,7 +206,7 @@ pub async fn when_reset_stream_option(world: &mut GlobalContext, key: String) {
 }
 
 #[then("the stream update should be rejected")]
-pub async fn then_stream_update_rejected(world: &mut GlobalContext) {
+pub fn then_stream_update_rejected(world: &mut GlobalContext) {
     assert!(world.last_update_error.is_some(), "the update must fail");
 }
 
@@ -220,19 +220,19 @@ pub async fn when_describe_stream_options(world: &mut GlobalContext) {
 }
 
 #[then(regex = r#"^the stream option "([^"]+)" should be updatable and not secret$"#)]
-pub async fn then_option_updatable(world: &mut GlobalContext, key: String) {
+pub fn then_option_updatable(world: &mut GlobalContext, key: String) {
     let spec = option_spec(world, &key);
     assert!(spec.updatable && !spec.secret && !spec.read_only);
 }
 
 #[then(regex = r#"^the stream option "([^"]+)" should be create only and secret$"#)]
-pub async fn then_option_create_only_secret(world: &mut GlobalContext, key: String) {
+pub fn then_option_create_only_secret(world: &mut GlobalContext, key: String) {
     let spec = option_spec(world, &key);
     assert!(!spec.updatable && !spec.resettable && spec.secret && !spec.read_only);
 }
 
 #[then(regex = r#"^the stream option "([^"]+)" should be read only$"#)]
-pub async fn then_option_read_only(world: &mut GlobalContext, key: String) {
+pub fn then_option_read_only(world: &mut GlobalContext, key: String) {
     let spec = option_spec(world, &key);
     assert!(spec.read_only && !spec.updatable && !spec.secret);
 }

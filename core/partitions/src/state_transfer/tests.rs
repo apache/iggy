@@ -20,13 +20,16 @@ use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn given_a_cancelled_receive_when_staging_still_owns_its_buffer_should_keep_the_node_slot() {
-    let available = Arc::new(AtomicUsize::new(0));
+    let available = Arc::new(AtomicUsize::new(1));
     let inflight = Rc::new(Cell::new(0));
-    let session = TransferSlot::with_permit(&inflight, Some(Arc::clone(&available)));
-    let staging = session.node.clone();
+    let session = TransferSlot::try_acquire(&inflight, None, Some(&available), 1).unwrap();
+    let staging = session.node_permit.clone();
     drop(session);
     assert_eq!(inflight.get(), 0);
     assert_eq!(available.load(Ordering::Relaxed), 0);
@@ -49,7 +52,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             &snapshot[..8],
             geo_positions[0],
         ),
-        (11, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (13, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
     );
 }
 

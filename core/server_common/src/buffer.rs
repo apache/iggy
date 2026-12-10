@@ -48,6 +48,7 @@ impl PooledBuffer {
     /// # Arguments
     ///
     /// * `capacity` - The capacity of the buffer
+    #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         let (buffer, was_pool_allocated) = memory_pool().acquire_buffer(capacity.max(ALIGNMENT));
         let original_capacity = buffer.capacity();
@@ -60,8 +61,7 @@ impl PooledBuffer {
         debug_assert_eq!(
             buffer.as_ptr() as usize % ALIGNMENT,
             0,
-            "PooledBuffer not aligned to {} bytes",
-            ALIGNMENT
+            "PooledBuffer not aligned to {ALIGNMENT} bytes"
         );
 
         Self {
@@ -77,6 +77,7 @@ impl PooledBuffer {
     /// # Arguments
     ///
     /// * `existing` - The existing `AlignedBuffer` buffer
+    #[must_use]
     pub fn from_existing(existing: AlignedBuffer) -> Self {
         Self {
             from_pool: false,
@@ -87,6 +88,7 @@ impl PooledBuffer {
     }
 
     /// Creates an empty pooled buffer.
+    #[must_use]
     pub fn empty() -> Self {
         Self {
             from_pool: false,
@@ -136,12 +138,18 @@ impl PooledBuffer {
         }
     }
 
-    /// Split the buffer at given position, returning a new PooledBuffer
+    /// Split the buffer at given position, returning a new `PooledBuffer`
     /// containing byte [0, at) and leaving [at, len)
     ///
-    /// # Panic
+    /// # Panics
     /// Panics if at > len
-    pub fn split_to(&mut self, at: usize) -> PooledBuffer {
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "the copy moves `[at, len)` to the front of the same allocation, inside its \
+                  capacity, and `set_len` then covers only those initialized bytes"
+    )]
+    pub fn split_to(&mut self, at: usize) -> Self {
         assert!(
             at <= self.len(),
             "split_to out of bounds: at={}, len={}",
@@ -149,7 +157,7 @@ impl PooledBuffer {
             self.len()
         );
 
-        let mut new_buff = PooledBuffer::with_capacity(at);
+        let mut new_buff = Self::with_capacity(at);
         new_buff.inner.extend_from_slice(&self.inner[..at]);
 
         // SAFETY:
@@ -178,11 +186,12 @@ impl PooledBuffer {
         new_buff
     }
 
+    /// Appends the bytes of `src`, as [`Self::extend_from_slice`] does.
     pub fn put<T: AsRef<[u8]>>(&mut self, src: T) {
         self.extend_from_slice(src.as_ref());
     }
 
-    /// Wrapper for extend_from_slice which might cause resize
+    /// Wrapper for `extend_from_slice` which might cause resize
     pub fn extend_from_slice(&mut self, extend_from: &[u8]) {
         let before_cap = self.inner.capacity();
         self.inner.extend_from_slice(extend_from);
@@ -192,7 +201,7 @@ impl PooledBuffer {
         }
     }
 
-    /// Wrapper for put_bytes which might cause resize
+    /// Wrapper for `put_bytes` which might cause resize
     pub fn put_bytes(&mut self, byte: u8, len: usize) {
         let before_cap = self.inner.capacity();
 
@@ -204,7 +213,7 @@ impl PooledBuffer {
         }
     }
 
-    /// Wrapper for put_slice which might cause resize
+    /// Wrapper for `put_slice` which might cause resize
     pub fn put_slice(&mut self, src: &[u8]) {
         self.extend_from_slice(src);
         // let before_cap = self.inner.capacity();
@@ -214,7 +223,7 @@ impl PooledBuffer {
         // }
     }
 
-    /// Wrapper for put_u32_le which might cause resize
+    /// Wrapper for `put_u32_le` which might cause resize
     pub fn put_u32_le(&mut self, value: u32) {
         let before_cap = self.inner.capacity();
         self.inner.extend_from_slice(&value.to_le_bytes());
@@ -224,7 +233,7 @@ impl PooledBuffer {
         }
     }
 
-    /// Wrapper for put_u64_le which might cause resize
+    /// Wrapper for `put_u64_le` which might cause resize
     pub fn put_u64_le(&mut self, value: u64) {
         let before_cap = self.inner.capacity();
         self.inner.extend_from_slice(&value.to_le_bytes());
@@ -235,22 +244,26 @@ impl PooledBuffer {
     }
 
     /// Returns the capacity of the inner buffer
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.inner.capacity()
     }
 
     /// Returns the length of the inner buffer
+    #[must_use]
     pub fn len(&self) -> usize {
         self.inner.len()
     }
 
     /// Returns true if the buffer is empty
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
-    /// Consumes the PooledBuffer and returns the inner AlignedBuffer.
+    /// Consumes the `PooledBuffer` and returns the inner `AlignedBuffer`.
     /// Note: This bypasses pool return logic, use with caution.
+    #[must_use]
     pub fn into_inner(self) -> AlignedBuffer {
         let mut this = std::mem::ManuallyDrop::new(self);
 
@@ -259,7 +272,7 @@ impl PooledBuffer {
 
     /// Freezes the buffer, converting it to an immutable `Bytes`.
     ///
-    /// After calling this method, the PooledBuffer becomes empty and will not
+    /// After calling this method, the `PooledBuffer` becomes empty and will not
     /// return memory to the pool on drop (the frozen Bytes owns the allocation).
     /// The returned `Bytes` is Arc-backed, allowing cheap clones.
     pub fn freeze(&mut self) -> Bytes {
@@ -306,7 +319,7 @@ impl Drop for PooledBuffer {
 
 impl From<&[u8]> for PooledBuffer {
     fn from(slice: &[u8]) -> Self {
-        let mut buf = PooledBuffer::with_capacity(slice.len());
+        let mut buf = Self::with_capacity(slice.len());
         buf.inner.extend_from_slice(slice);
         buf
     }
@@ -324,6 +337,11 @@ impl From<AlignedBuffer> for PooledBuffer {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`set_len` forwards to the inner buffer under the same contract: the caller \
+              initialized the first `len` bytes"
+)]
 impl SetLen for PooledBuffer {
     unsafe fn set_len(&mut self, len: usize) {
         unsafe { self.inner.set_len(len) };
@@ -337,6 +355,11 @@ impl IoBuf for PooledBuffer {
 }
 
 impl IoBufMut for PooledBuffer {
+    #[expect(
+        unsafe_code,
+        reason = "the slice covers exactly the allocated capacity of the inner buffer, as \
+                  uninitialized bytes"
+    )]
     fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         let ptr = self.inner.as_mut_ptr().cast::<MaybeUninit<u8>>();
         let cap = self.inner.capacity();
@@ -345,6 +368,10 @@ impl IoBufMut for PooledBuffer {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod miri_tests {
     //! Miri targets the 3 unsafe sites: `IoBufMut::as_uninit`
     //! (`from_raw_parts_mut` ptr cast), `SetLen::set_len`, `split_to`
@@ -386,6 +413,10 @@ mod miri_tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the loop initializes the first 16 bytes before `set_len`"
+    )]
     fn as_uninit_write_then_set_len_observes_writes() {
         let mut buf = pool_free_with_capacity(128);
         {
@@ -405,6 +436,10 @@ mod miri_tests {
     // SetLen::set_len
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the loop initializes every byte up to the capacity before `set_len`"
+    )]
     fn set_len_to_full_capacity_after_uninit_fill() {
         // Fill entire capacity then `set_len(cap)`: Miri verifies every
         // byte initialized before read via `as_init()`.

@@ -17,6 +17,7 @@
 
 mod create_topic;
 mod delete_topic;
+/// `GetTopic`, code 300: one topic with its partitions.
 pub mod get_topic;
 
 pub use super::EmptyResponse;

@@ -35,16 +35,18 @@ use configs::{ConfigEnv, DisplayFromStrOrNumber};
 pub use cpu_allocation::{CpuAllocation, NumaConfig};
 
 /// Maximum permitted capacity of an inbox or completion lane on each shard.
+///
 /// Channels are allocated at boot, so a runaway value can exhaust memory.
 /// `1 << 20` (~1M frames) is several orders of magnitude above any
 /// realistic backpressure target and still fits comfortably in process
 /// address space.
 pub const INBOX_CAPACITY_MAX: usize = 1 << 20;
 
-/// Hard upper bound on `shutdown_drain_timeout`. A drain that never
-/// completes wedges process exit; capping at 10 minutes guarantees the
-/// watchdog eventually force-tears the bus even with a pathological
-/// config typo.
+/// Hard upper bound on `shutdown_drain_timeout`.
+///
+/// A drain that never completes wedges process exit; capping at 10 minutes
+/// guarantees the watchdog eventually force-tears the bus even with a
+/// pathological config typo.
 pub const SHUTDOWN_DRAIN_TIMEOUT_MAX: Duration = Duration::from_secs(600);
 
 /// Hard upper bound on `shutdown_poll_interval`. A poll interval longer
@@ -59,12 +61,13 @@ pub const SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX: Duration = Duration::from_secs(6
 /// Hard upper bound on `shutdown_join_timeout`. Comfortably above the
 /// drain cap so a full drain always fits inside the join budget, while
 /// still guaranteeing process exit against a pathological config typo.
-pub const SHUTDOWN_JOIN_TIMEOUT_MAX: Duration = Duration::from_secs(900);
+pub const SHUTDOWN_JOIN_TIMEOUT_MAX: Duration = Duration::from_mins(15);
 
-/// Hard upper bound on `reconcile_periodic_interval`. A tick longer
-/// than ~30s makes post-failure recovery latency operator-visible; the
-/// cap reins in pathological typos without disturbing reasonable
-/// production values.
+/// Hard upper bound on `reconcile_periodic_interval`.
+///
+/// A tick longer than ~30s makes post-failure recovery latency
+/// operator-visible; the cap reins in pathological typos without disturbing
+/// reasonable production values.
 pub const RECONCILE_PERIODIC_INTERVAL_MAX: Duration = Duration::from_secs(30);
 
 /// Hard upper bound on `deferred_poll_max_inflight_bytes`, the read memory
@@ -74,10 +77,14 @@ pub const DEFERRED_POLL_INFLIGHT_BYTES_MAX: u64 = 1024 * 1024 * 1024;
 // Every omitted field falls back to the frozen `Default`, so a partial
 // `[sharding]` table resolves each key independently instead of
 // failing on the first missing one (parity with the legacy type).
+/// The `[sharding]` section: the shard threads, their channels, polls and
+/// shutdown budgets.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(default)]
 pub struct ShardingConfig {
+    /// The CPU cores that get a shard: `all`, a count, a range such as
+    /// `5..8`, or a NUMA setting such as `numa:auto`.
     #[serde(default)]
     #[config_env(leaf)]
     pub cpu_allocation: CpuAllocation,
@@ -190,6 +197,15 @@ pub struct ShardingConfig {
 }
 
 impl Default for ShardingConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
     fn default() -> Self {
         Self {
             cpu_allocation: CpuAllocation::default(),
@@ -250,6 +266,16 @@ impl Default for ShardingConfig {
 
 impl Validatable<ConfigurationError> for ShardingConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_channel_capacities()?;
+        self.validate_deferred_polls()?;
+        self.validate_shutdown_and_reconcile_timers()?;
+        validate_cpu_allocation(&self.cpu_allocation, self.pin_cores)
+    }
+}
+
+impl ShardingConfig {
+    /// The per-shard channels and lanes, which each shard preallocates.
+    fn validate_channel_capacities(&self) -> Result<(), ConfigurationError> {
         if self.partition_io_capacity == 0 || self.partition_io_capacity > PARTITION_IO_CAPACITY_MAX
         {
             eprintln!(
@@ -315,7 +341,11 @@ impl Validatable<ConfigurationError> for ShardingConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The limits of polls that wait for data.
+    fn validate_deferred_polls(&self) -> Result<(), ConfigurationError> {
         let max_wait = IggyDuration::from(Duration::from_micros(MAX_DEFERRED_POLL_WAIT_US));
         if self.deferred_poll_max_wait.is_zero()
             || self.deferred_poll_max_wait.get_duration() > max_wait.get_duration()
@@ -357,7 +387,11 @@ impl Validatable<ConfigurationError> for ShardingConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The shutdown budgets and the periodic reconcile tick.
+    fn validate_shutdown_and_reconcile_timers(&self) -> Result<(), ConfigurationError> {
         let drain = self.shutdown_drain_timeout.get_duration();
         if drain.is_zero() {
             eprintln!(
@@ -368,9 +402,8 @@ impl Validatable<ConfigurationError> for ShardingConfig {
         }
         if drain > SHUTDOWN_DRAIN_TIMEOUT_MAX {
             eprintln!(
-                "Invalid sharding configuration: shutdown_drain_timeout {:?} exceeds the {:?} \
-                 cap (an unbounded drain wedges process exit on bus stall)",
-                drain, SHUTDOWN_DRAIN_TIMEOUT_MAX
+                "Invalid sharding configuration: shutdown_drain_timeout {drain:?} exceeds the {SHUTDOWN_DRAIN_TIMEOUT_MAX:?} \
+                 cap (an unbounded drain wedges process exit on bus stall)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -385,18 +418,16 @@ impl Validatable<ConfigurationError> for ShardingConfig {
         }
         if poll > SHUTDOWN_POLL_INTERVAL_MAX {
             eprintln!(
-                "Invalid sharding configuration: shutdown_poll_interval {:?} exceeds the {:?} \
-                 cap (a coarse cadence stalls Ctrl-C handling and metadata handoff abort)",
-                poll, SHUTDOWN_POLL_INTERVAL_MAX
+                "Invalid sharding configuration: shutdown_poll_interval {poll:?} exceeds the {SHUTDOWN_POLL_INTERVAL_MAX:?} \
+                 cap (a coarse cadence stalls Ctrl-C handling and metadata handoff abort)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         if poll > drain {
             eprintln!(
-                "Invalid sharding configuration: shutdown_poll_interval {:?} must be <= \
-                 shutdown_drain_timeout {:?} (a poll cadence coarser than the drain budget makes \
-                 the shutdown flag effectively unobservable)",
-                poll, drain
+                "Invalid sharding configuration: shutdown_poll_interval {poll:?} must be <= \
+                 shutdown_drain_timeout {drain:?} (a poll cadence coarser than the drain budget makes \
+                 the shutdown flag effectively unobservable)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -404,10 +435,9 @@ impl Validatable<ConfigurationError> for ShardingConfig {
         let handoff = self.shutdown_primary_handoff_timeout.get_duration();
         if handoff > SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX {
             eprintln!(
-                "Invalid sharding configuration: shutdown_primary_handoff_timeout {:?} exceeds the \
-                 {:?} cap (the handoff runs before the shutdown starts, so a long one delays process \
-                 exit)",
-                handoff, SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX
+                "Invalid sharding configuration: shutdown_primary_handoff_timeout {handoff:?} exceeds the \
+                 {SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX:?} cap (the handoff runs before the shutdown starts, so a long one delays process \
+                 exit)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -415,18 +445,16 @@ impl Validatable<ConfigurationError> for ShardingConfig {
         let join = self.shutdown_join_timeout.get_duration();
         if join < drain {
             eprintln!(
-                "Invalid sharding configuration: shutdown_join_timeout {:?} must be >= \
-                 shutdown_drain_timeout {:?} (a join budget shorter than the drain abandons \
-                 shards mid-drain, interrupting the WAL fsync / replica drain)",
-                join, drain
+                "Invalid sharding configuration: shutdown_join_timeout {join:?} must be >= \
+                 shutdown_drain_timeout {drain:?} (a join budget shorter than the drain abandons \
+                 shards mid-drain, interrupting the WAL fsync / replica drain)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         if join > SHUTDOWN_JOIN_TIMEOUT_MAX {
             eprintln!(
-                "Invalid sharding configuration: shutdown_join_timeout {:?} exceeds the {:?} \
-                 cap (an unbounded join budget wedges process exit on a stuck shard)",
-                join, SHUTDOWN_JOIN_TIMEOUT_MAX
+                "Invalid sharding configuration: shutdown_join_timeout {join:?} exceeds the {SHUTDOWN_JOIN_TIMEOUT_MAX:?} \
+                 cap (an unbounded join budget wedges process exit on a stuck shard)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -443,14 +471,12 @@ impl Validatable<ConfigurationError> for ShardingConfig {
         }
         if reconcile > RECONCILE_PERIODIC_INTERVAL_MAX {
             eprintln!(
-                "Invalid sharding configuration: reconcile_periodic_interval {:?} exceeds the \
-                 {:?} cap (a long tick makes post-failure convergence latency operator-visible)",
-                reconcile, RECONCILE_PERIODIC_INTERVAL_MAX
+                "Invalid sharding configuration: reconcile_periodic_interval {reconcile:?} exceeds the \
+                 {RECONCILE_PERIODIC_INTERVAL_MAX:?} cap (a long tick makes post-failure convergence latency operator-visible)"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
-
-        validate_cpu_allocation(&self.cpu_allocation, self.pin_cores)
+        Ok(())
     }
 }
 

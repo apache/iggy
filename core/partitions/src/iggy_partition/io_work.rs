@@ -111,7 +111,7 @@ where
     }
 
     #[must_use]
-    pub(crate) fn namespace(&self) -> IggyNamespace {
+    pub(crate) const fn namespace(&self) -> IggyNamespace {
         IggyNamespace::from_raw(self.consensus.group())
     }
 
@@ -247,6 +247,8 @@ where
     fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
         request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
+            // A grant computed before a move names a view of the old voter set.
+            && request.configuration_epoch == self.consensus.configuration_epoch()
             && request.expected_view == self.consensus.view()
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
@@ -1424,7 +1426,7 @@ where
     /// exit over it. A fault the commit path already recorded is kept, since
     /// it names the op that first diverged; `commit_min` here only bounds
     /// where the unpersisted prefix ends.
-    pub fn fence_flush_failure(&mut self) {
+    pub const fn fence_flush_failure(&mut self) {
         if self.fatal.is_none() {
             self.fatal = Some(FatalCommit {
                 namespace_raw: self.namespace().inner(),

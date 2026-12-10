@@ -36,14 +36,17 @@ pub struct DedicatedThread<J, R> {
 impl<J: Send + 'static, R: Send + 'static> DedicatedThread<J, R> {
     pub fn start(name: &str, mut handle: impl FnMut(J) -> R + Send + 'static) -> io::Result<Self> {
         let (jobs, mut queue) = mpsc::channel::<(J, oneshot::Sender<R>)>(QUEUE_LEN);
-        thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                while let Some((job, reply)) = queue.blocking_recv() {
-                    // A caller that left dropped the receiver.
-                    let _ = reply.send(handle(job));
-                }
-            })?;
+        // The thread ends when the last sender drops, so nothing joins it.
+        drop(
+            thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || {
+                    while let Some((job, reply)) = queue.blocking_recv() {
+                        // A caller that left dropped the receiver.
+                        let _: Option<()> = reply.send(handle(job)).ok();
+                    }
+                })?,
+        );
         Ok(Self { jobs })
     }
 
@@ -75,12 +78,12 @@ mod tests {
             .expect("the thread starts"),
         );
 
-        let callers: Vec<_> = (0..CALLERS)
-            .map(|job| {
-                let runner = Arc::clone(&runner);
-                tokio::spawn(async move { runner.run(job).await })
-            })
-            .collect();
+        // Every caller starts before the first await, so more callers than queue slots wait at once.
+        let mut callers = Vec::with_capacity(CALLERS);
+        for job in 0..CALLERS {
+            let runner = Arc::clone(&runner);
+            callers.push(tokio::spawn(async move { runner.run(job).await }));
+        }
 
         for (job, caller) in callers.into_iter().enumerate() {
             let (answered, ran_on) = caller

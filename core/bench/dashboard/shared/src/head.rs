@@ -16,9 +16,11 @@
 // under the License.
 
 //! The head of each page: its title, description, canonical link, link preview and structured
-//! data. The server writes the tags into the page that it sends, because link previews and most
-//! crawlers do not run the app. The app writes the tags of the same [`PageHead`] when the reader
-//! moves to another page, so the head of a page does not depend on how the reader got there.
+//! data.
+//!
+//! The server writes the tags into the page that it sends, because link previews and most crawlers
+//! do not run the app. The app writes the tags of the same [`PageHead`] when the reader moves to
+//! another page, so the head of a page does not depend on how the reader got there.
 
 use crate::card::{CARD_FILE, RunCard};
 use crate::config::DashboardConfig;
@@ -44,14 +46,17 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub const SITE_NAME: &str = "Apache Iggy Benchmarks";
+pub(crate) const SITE_NAME: &str = "Apache Iggy Benchmarks";
 /// The comments around the head tags of the page. The server writes the tags of the page between
 /// them, and the app replaces the tags between them when the reader moves to another page.
 pub const HEAD_START: &str = "<!-- page-head-start -->";
+/// The comment after the head tags of the page. See [`HEAD_START`].
 pub const HEAD_END: &str = "<!-- page-head-end -->";
 /// The name of the meta element that holds the public address of the dashboard, from
-/// `--public-url`. The server writes it in front of [`HEAD_START`], so the app writes absolute
-/// links on the same origin as the server, and none when the server has no public address.
+/// `--public-url`.
+///
+/// The server writes it in front of [`HEAD_START`], so the app writes absolute links on the same
+/// origin as the server, and none when the server has no public address.
 pub const PUBLIC_URL_META: &str = "dashboard-public-url";
 /// For the pages whose query picks the runs. Their links repeat each other, but they link to the
 /// run pages.
@@ -83,22 +88,24 @@ const PUBLISH_LATENCY_VARIABLE: &str = "Publish latency";
 const END_TO_END_LATENCY_VARIABLE: &str = "End-to-end latency";
 
 /// The head of one page.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageHead {
+    /// The page title, as the browser tab and the link preview show it, before escaping.
     pub title: String,
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
     /// The path of the one link of the page. It has a query only when the query makes a page of
     /// its own, as `/explore?scope=all` does. A search or a filter never does. `None` for a page
     /// without a link of its own: the not-found page, and the compare pages, whose query picks
     /// the runs.
     pub path: Option<String>,
+    /// The link preview image. `None` for the not-found page.
     pub image: Option<PageImage>,
     /// The robots meta value, for a page that crawlers must not index.
     pub robots: Option<&'static str>,
     /// The trail from the Overview to this page, this page included. Empty for a page without
     /// breadcrumbs.
     pub crumbs: Vec<Crumb>,
-    pub schema: Option<Schema>,
+    pub(crate) schema: Option<Schema>,
 }
 
 /// A link preview image of [`PngSize::OPEN_GRAPH`].
@@ -106,17 +113,18 @@ pub struct PageHead {
 pub struct PageImage {
     /// The path on this host, with the query.
     pub path: String,
-    pub alt: String,
+    pub(crate) alt: String,
 }
 
+/// One step of the breadcrumbs: the name of a page and its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crumb {
-    pub name: String,
-    pub path: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
 }
 
 /// The structured data that describes the page as a whole.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Schema {
     /// The site, on the Overview.
     WebSite,
@@ -124,7 +132,8 @@ pub enum Schema {
     Dataset(Dataset),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// The structured data of a run page, as a schema.org `Dataset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dataset {
     /// The day of the run, for example `2026-11-13`.
     pub created: Option<String>,
@@ -145,16 +154,19 @@ pub struct HeadTags<'a> {
 
 impl PageHead {
     /// The Overview names the latest release and the numbers of its headline cards.
+    #[must_use]
     pub fn overview(summaries: &[BenchmarkSummary], config: &DashboardConfig) -> Self {
         let official = official_runs(summaries, config);
         let release = newest_release(official.iter().copied());
-        let title = match release {
-            Some(release) => format!(
-                "Apache Iggy benchmarks: throughput and latency of {}",
-                version_tag(release)
-            ),
-            None => "Apache Iggy benchmarks: throughput and latency".to_owned(),
-        };
+        let title = release.map_or_else(
+            || "Apache Iggy benchmarks: throughput and latency".to_owned(),
+            |release| {
+                format!(
+                    "Apache Iggy benchmarks: throughput and latency of {}",
+                    version_tag(release)
+                )
+            },
+        );
         let description = release
             .and_then(|release| headline_sentences(summaries, config, &release.version))
             .unwrap_or_else(|| OVERVIEW_FALLBACK.to_owned());
@@ -171,6 +183,7 @@ impl PageHead {
 
     /// The list of `scope`. Each scope is a page of its own, so crawlers reach every run page
     /// through the links of the lists.
+    #[must_use]
     pub fn explore(
         summaries: &[BenchmarkSummary],
         config: &DashboardConfig,
@@ -200,6 +213,8 @@ impl PageHead {
         Self::listing(title, description, scope.path(), EXPLORE_CRUMB)
     }
 
+    /// The Methodology page, with its lead as the description.
+    #[must_use]
     pub fn methodology() -> Self {
         Self::listing(
             "How the Apache Iggy benchmarks work",
@@ -209,6 +224,8 @@ impl PageHead {
         )
     }
 
+    /// The list of OMB runs. The description counts the runs, versions and environments of
+    /// `list`, or describes the page in general when `list` has no run.
     pub fn omb_runs(list: &OmbRunList) -> Self {
         let description = if list.runs.is_empty() {
             "OpenMessaging Benchmark runs of Apache Iggy, with the publish rate, the latency and \
@@ -282,10 +299,10 @@ impl PageHead {
             });
         }
         sentences.push(format!("{}.", conditions(summary)));
-        sentences.push(match start {
-            Some(start) => format!("iggy-bench run of {}.", start.format(DAY_FORMAT)),
-            None => "iggy-bench run.".to_owned(),
-        });
+        sentences.push(start.map_or_else(
+            || "iggy-bench run.".to_owned(),
+            |start| format!("iggy-bench run of {}.", start.format(DAY_FORMAT)),
+        ));
         if let Some(cpu) = CpuName::of(&summary.hardware) {
             sentences.push(format!("Bench host: {cpu}."));
         }
@@ -374,6 +391,8 @@ impl PageHead {
         }
     }
 
+    /// The page that compares the picked iggy-bench runs, each against the first.
+    #[must_use]
     pub fn compare_runs() -> Self {
         Self::compare(
             "Compare iggy-bench runs of Apache Iggy",
@@ -382,6 +401,8 @@ impl PageHead {
         )
     }
 
+    /// The page that compares the official iggy-bench runs of two versions, workload by workload.
+    #[must_use]
     pub fn compare_releases() -> Self {
         Self::compare(
             "Compare Apache Iggy releases",
@@ -389,6 +410,8 @@ impl PageHead {
         )
     }
 
+    /// The page that compares the picked OMB runs, each against the first.
+    #[must_use]
     pub fn omb_compare() -> Self {
         Self::compare(
             "Compare OpenMessaging Benchmark runs of Apache Iggy",
@@ -398,6 +421,7 @@ impl PageHead {
     }
 
     /// The server answers 404 with this head, so it needs no robots value.
+    #[must_use]
     pub fn not_found() -> Self {
         Self {
             title: format!("Page not found: {SITE_NAME}"),
@@ -412,7 +436,8 @@ impl PageHead {
 
     /// The tags with absolute links on `origin`, the public address of the dashboard. Without it,
     /// the tags leave out the canonical link, the page URL, the image and the structured data.
-    pub fn tags<'a>(&'a self, origin: Option<&'a str>) -> HeadTags<'a> {
+    #[must_use]
+    pub const fn tags<'a>(&'a self, origin: Option<&'a str>) -> HeadTags<'a> {
         HeadTags { head: self, origin }
     }
 
@@ -603,7 +628,7 @@ fn headline_sentences(
             let (version, run) = line.newest_release()?;
             let metric = line.config.metric;
             let value = headline_value(metric, version.median(metric)?);
-            machines.insert(run.machine.as_str());
+            let _: bool = machines.insert(run.machine.as_str());
             // A card shows the newest release that ran its workload, which can be older than the
             // latest release.
             Some(if version.version == latest_release {
@@ -627,7 +652,7 @@ fn headline_sentences(
 fn headline_value(metric: Metric, value: f64) -> String {
     match metric {
         Metric::Throughput => metric_value_text(metric, value),
-        _ => format!(
+        Metric::P50 | Metric::P90 | Metric::P95 | Metric::P99 | Metric::P999 => format!(
             "{} {}",
             metric_name(metric),
             metric_value_text(metric, value)
@@ -805,7 +830,7 @@ mod tests {
             "{description}"
         );
         assert_eq!(
-            uncapped_head.image.map(|image| image.alt),
+            uncapped_head.image.map(|uncapped_image| uncapped_image.alt),
             Some(RunCard::run(&uncapped).alt())
         );
     }

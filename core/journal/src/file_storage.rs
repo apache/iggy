@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! [`FileStorage`], the single file under the metadata WAL, with its append
+//! cursor.
+
 use crate::Storage;
 use compio::buf::IoBuf;
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
@@ -38,7 +41,6 @@ pub struct FileStorage {
     path: PathBuf,
 }
 
-#[allow(clippy::future_not_send)]
 impl FileStorage {
     /// Open or create the file at `path` in read-write mode, setting
     /// `write_offset` to current file length.
@@ -167,7 +169,6 @@ impl FileStorage {
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl Storage for FileStorage {
     type Buffer = Vec<u8>;
 
@@ -190,6 +191,10 @@ impl Storage for FileStorage {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards results it does not check"
+)]
 mod tests {
     use super::FileStorage;
     use crate::Storage;

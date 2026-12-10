@@ -638,9 +638,16 @@ where
     if !cluster.auth.enabled {
         return Err(IggyError::ClusterJoinRequiresAuth);
     }
+    let released = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| inner.cluster.released_slots());
     let conflicts = cluster.roster_replica_endpoints().any(|(slot, endpoint)| {
-        admission.requested_slot == Some(slot)
-            || (endpoint.ip() == ip && endpoint.port() == admission.endpoint.replica)
+        released & (1 << slot) == 0
+            && (admission.requested_slot == Some(slot)
+                || (endpoint.ip() == ip && endpoint.port() == admission.endpoint.replica))
     });
     if conflicts {
         return Err(IggyError::ClusterNodeConflict);

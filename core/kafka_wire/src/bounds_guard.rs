@@ -1679,13 +1679,13 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
     guard_version(API_KEY_DESCRIBE_ACLS, version)?;
     let mut c = ShapeCursor::new(body.clone(), usize::MAX);
     let flexible = version >= 2;
-    c.read_i8()?;
+    let _resource_type_filter = c.read_i8()?;
     if flexible {
         c.compact_string(true)?;
     } else {
         c.legacy_string(true)?;
     }
-    c.read_i8()?;
+    let _pattern_type_filter = c.read_i8()?;
     if flexible {
         c.compact_string(true)?;
         c.compact_string(true)?;
@@ -1693,8 +1693,8 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
         c.legacy_string(true)?;
         c.legacy_string(true)?;
     }
-    c.read_i8()?;
-    c.read_i8()?;
+    let _operation = c.read_i8()?;
+    let _permission_type = c.read_i8()?;
     if flexible {
         c.tagged_fields()?;
     }
@@ -1712,12 +1712,12 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
 pub fn validate_describe_cluster_shape(version: i16, body: &Bytes) -> Result<()> {
     guard_version(API_KEY_DESCRIBE_CLUSTER, version)?;
     let mut c = ShapeCursor::new(body.clone(), usize::MAX);
-    c.read_bool()?;
+    let _include_cluster_authorized_operations = c.read_bool()?;
     if version >= 1 {
-        c.read_i8()?;
+        let _endpoint_type = c.read_i8()?;
     }
     if version >= 2 {
-        c.read_bool()?;
+        let _include_fenced_brokers = c.read_bool()?;
     }
     c.tagged_fields()?;
     Ok(())
@@ -1750,7 +1750,7 @@ pub fn validate_describe_log_dirs_shape(version: i16, body: &Bytes) -> Result<()
             c.legacy_array_count()?
         };
         for _ in 0..partitions_count {
-            c.read_i32()?;
+            let _partition = c.read_i32()?;
         }
         if flexible {
             c.tagged_fields()?;
@@ -1829,6 +1829,10 @@ fn walk_offset_fetch_topics(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code decodes a body only to prove that kafka_protocol accepts it"
+)]
 mod tests {
     use bytes::BytesMut;
     use kafka_protocol::messages::{

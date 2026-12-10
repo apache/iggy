@@ -42,7 +42,10 @@ where
 /// # Panics
 /// Never: a zeroed buffer of the right size is a valid `StartViewHeader`.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 pub fn make_start_view(
     view: u32,
     op: u64,
@@ -79,13 +82,14 @@ pub const fn make_commit(view: u32, replica: u8, counter: u64) -> CommitEntry {
         counter,
         HeartbeatState::Busy,
         replica,
+        0,
     )
 }
 
 /// A `CommitReply` entry from member `replica` echoing `counter` in `view`.
 #[must_use]
 pub const fn make_commit_reply(view: u32, replica: u8, counter: u64) -> CommitReplyEntry {
-    CommitReplyEntry::new(METADATA_GROUP, 0, view, counter, replica)
+    CommitReplyEntry::new(METADATA_GROUP, 0, view, counter, replica, 0)
 }
 
 /// A `StartViewChange` from `replica` that votes for `view`.
@@ -109,6 +113,10 @@ pub fn make_start_view_change(view: u32, replica: u8) -> Message<StartViewChange
 /// A [`MessageBus`] that accepts everything and remembers nothing.
 pub struct NoopBus;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
 impl MessageBus for NoopBus {
     async fn send_to_client(
         &self,

@@ -375,7 +375,7 @@ async fn source_with_a_renamed_root() -> (tempfile::TempDir, ConsensusMetadata) 
 #[compio::test]
 async fn given_a_root_write_that_failed_after_its_rename_when_offering_should_ship_the_root_on_disk_with_the_files_that_it_lists()
  {
-    let (_directory, source) = source_with_a_renamed_root().await;
+    let (_directory, source) = Box::pin(source_with_a_renamed_root()).await;
     let coordinator = source.coordinator.as_ref().unwrap();
     let root = coordinator.snapshot_path();
     let recorded = coordinator.checkpoint_segments.borrow().clone();
@@ -422,7 +422,7 @@ async fn given_a_root_write_that_failed_after_its_rename_when_offering_should_sh
 #[compio::test]
 async fn given_a_holder_of_the_checkpoint_lock_that_starts_during_the_root_read_when_offering_a_root_that_is_not_the_recorded_one_should_refuse_as_replaced()
  {
-    let (_directory, source) = source_with_a_renamed_root().await;
+    let (_directory, source) = Box::pin(source_with_a_renamed_root()).await;
     let mut offer = Box::pin(source.state_transfer_offer());
     assert!(
         futures::poll!(&mut offer).is_pending(),

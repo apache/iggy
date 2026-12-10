@@ -15,47 +15,82 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Command codes: the `code` of a client request.
+//!
+//! [`COMMAND_TABLE`](crate::dispatch::COMMAND_TABLE) names each code, and the operation of each
+//! replicated one. A retired code is never reused, because released clients still send some.
+
 use crate::WireError;
 
 // TODO: consider converting these constants into a `#[repr(u32)]` enum with `TryFrom<u32>`
 // for type safety at conversion boundaries (see PR #2946 discussion).
 
 // -- System --
+/// Liveness check. Empty body.
 pub const PING_CODE: u32 = 1;
+/// Server statistics. Empty body.
 pub const GET_STATS_CODE: u32 = 10;
+/// A diagnostic snapshot archive of the server.
 pub const GET_SNAPSHOT_FILE_CODE: u32 = 11;
+/// The configured roster of the cluster. Empty body.
 pub const GET_CLUSTER_METADATA_CODE: u32 = 12;
+/// The option catalog of a resource scope: keys, value kinds, defaults and descriptions.
 pub const DESCRIBE_OPTIONS_CODE: u32 = 13;
 // Code 14 is retired.
+/// Authenticates another connection for a retained session.
 pub const BIND_SESSION_CODE: u32 = 15;
+/// Patches the options of a stream, topic or user. Replicated.
 pub const UPDATE_RESOURCE_CODE: u32 = 16;
+/// A page of the metadata change log or of current state.
 pub const GET_METADATA_CHANGES_CODE: u32 = 17;
+/// Stops following a geo peer. Replicated.
 pub const RETIRE_GEO_ORIGIN_CODE: u32 = 18;
+/// The name, geo origin and change log id of this cluster. Empty body.
 pub const GET_CLUSTER_IDENTITY_CODE: u32 = 19;
+/// The client of this connection. Empty body.
 pub const GET_ME_CODE: u32 = 20;
+/// One client, by client id.
 pub const GET_CLIENT_CODE: u32 = 21;
+/// All clients. Empty body.
 pub const GET_CLIENTS_CODE: u32 = 22;
 
 // -- Users --
+/// One user, by numeric id or by name.
 pub const GET_USER_CODE: u32 = 31;
+/// One page of the users.
 pub const GET_USERS_CODE: u32 = 32;
+/// Creates a user. Replicated.
 pub const CREATE_USER_CODE: u32 = 33;
+/// Deletes a user. Replicated.
 pub const DELETE_USER_CODE: u32 = 34;
+/// Replaces the permission set of a user. Replicated.
 pub const UPDATE_PERMISSIONS_CODE: u32 = 36;
+/// Changes the password of a user. Replicated.
 pub const CHANGE_PASSWORD_CODE: u32 = 37;
+/// The legacy password login.
 pub const LOGIN_USER_CODE: u32 = 38;
+/// Ends the session of the connection, committed as operation 3 (`Logout`).
 pub const LOGOUT_USER_CODE: u32 = 39;
+/// A password login that registers a session, committed as operation 1 (`Register`).
 pub const LOGIN_REGISTER_CODE: u32 = 40;
+/// A personal access token login that registers a session, committed as operation 1
+/// (`Register`).
 pub const LOGIN_REGISTER_WITH_PAT_CODE: u32 = 45;
 
 // -- Personal Access Tokens --
+/// The personal access tokens of the session's user. Empty body.
 pub const GET_PERSONAL_ACCESS_TOKENS_CODE: u32 = 41;
+/// Creates a personal access token. Replicated.
 pub const CREATE_PERSONAL_ACCESS_TOKEN_CODE: u32 = 42;
+/// Deletes a personal access token. Replicated.
 pub const DELETE_PERSONAL_ACCESS_TOKEN_CODE: u32 = 43;
+/// The legacy personal access token login.
 pub const LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE: u32 = 44;
 
 // -- Messages --
+/// Reads messages from one partition.
 pub const POLL_MESSAGES_CODE: u32 = 100;
+/// Appends a batch of messages to one partition. Replicated.
 pub const SEND_MESSAGES_CODE: u32 = 101;
 // 102 was FLUSH_UNSAVED_BUFFER. Never reuse it: older clients still send it.
 // 103 was GET_POLL_ROUTING. Never reuse it: released clients still send it.
@@ -63,6 +98,7 @@ pub const SEND_MESSAGES_CODE: u32 = 101;
 /// The route of one partition: its incarnation, the group view and the primary
 /// of that view. Sends, polls and consumer offsets all route with it.
 pub const GET_PARTITION_ROUTE_CODE: u32 = 105;
+/// Reads messages from one partition, and waits for them when there are none yet.
 pub const POLL_MESSAGES_DEFERRED_CODE: u32 = 106;
 // 107 was WAIT_FOR_MESSAGES. Never reuse it: older clients still send it.
 /// Cancels a deferred request on the same authenticated connection.
@@ -73,10 +109,16 @@ pub const POLL_MESSAGES_DEFERRED_CODE: u32 = 106;
 pub const CANCEL_DEFERRED_REQUEST_CODE: u32 = 108;
 /// Waits on many partitions of one topic and reads them into one reply.
 pub const FETCH_MESSAGES_CODE: u32 = 109;
+/// Reads a partition route with its configuration epoch.
+pub const GET_PARTITION_EPOCH_ROUTE_CODE: u32 = 110;
 
 // -- Consumer Offsets --
+/// The stored offset of a consumer or consumer group in one partition.
 pub const GET_CONSUMER_OFFSET_CODE: u32 = 120;
+/// Stores the offset of a consumer or consumer group in one partition. Replicated.
 pub const STORE_CONSUMER_OFFSET_CODE: u32 = 121;
+/// Deletes the stored offset of a consumer or consumer group in one partition.
+/// Replicated.
 pub const DELETE_CONSUMER_OFFSET_CODE: u32 = 122;
 // 123 was GET_CONSUMER_OFFSET_ROUTING. Never reuse it: released clients still send it.
 // 124 was DELETE_CONSUMER_OFFSET_2. Never reuse it.
@@ -85,39 +127,61 @@ pub const DELETE_CONSUMER_OFFSET_CODE: u32 = 122;
 pub const GET_GEO_POSITIONS_CODE: u32 = 125;
 
 // -- Streams --
+/// One stream with its topics.
 pub const GET_STREAM_CODE: u32 = 200;
+/// One page of the streams.
 pub const GET_STREAMS_CODE: u32 = 201;
+/// Creates a stream. Replicated.
 pub const CREATE_STREAM_CODE: u32 = 202;
+/// Deletes a stream. Replicated.
 pub const DELETE_STREAM_CODE: u32 = 203;
 // 205 was PURGE_STREAM. Never reuse it.
 
 // -- Topics --
+/// One topic with its partitions.
 pub const GET_TOPIC_CODE: u32 = 300;
+/// One page of the topics of a stream.
 pub const GET_TOPICS_CODE: u32 = 301;
+/// Creates a topic. Replicated.
 pub const CREATE_TOPIC_CODE: u32 = 302;
+/// Deletes a topic. Replicated.
 pub const DELETE_TOPIC_CODE: u32 = 303;
 // 305 was PURGE_TOPIC. Never reuse it.
 
 // -- Partitions --
+/// Adds partitions to a topic. Replicated.
 pub const CREATE_PARTITIONS_CODE: u32 = 402;
+/// Deletes partitions of a topic, from the highest ids. Replicated.
 pub const DELETE_PARTITIONS_CODE: u32 = 403;
+/// One page of the partitions of a topic.
 pub const GET_PARTITIONS_CODE: u32 = 404;
 
 // -- Segments --
+/// Deletes the oldest sealed segments of a partition, never the active one. Replicated.
 pub const DELETE_SEGMENTS_CODE: u32 = 503;
 
 // -- Consumer Groups --
+/// One consumer group with its members.
 pub const GET_CONSUMER_GROUP_CODE: u32 = 600;
+/// One page of the consumer groups of a topic.
 pub const GET_CONSUMER_GROUPS_CODE: u32 = 601;
+/// Creates a consumer group. Replicated.
 pub const CREATE_CONSUMER_GROUP_CODE: u32 = 602;
+/// Deletes a consumer group. Replicated.
 pub const DELETE_CONSUMER_GROUP_CODE: u32 = 603;
+/// Adds the client to a consumer group. Replicated.
 pub const JOIN_CONSUMER_GROUP_CODE: u32 = 604;
+/// Removes the client from a consumer group. Replicated.
 pub const LEAVE_CONSUMER_GROUP_CODE: u32 = 605;
+/// A member reads its partition assignment.
 pub const SYNC_CONSUMER_GROUP_CODE: u32 = 606;
 
 // -- Cluster --
+/// One page of the cluster nodes.
 pub const GET_CLUSTER_MEMBERS_CODE: u32 = 700;
+/// One cluster operation with a page of its group progress.
 pub const GET_CLUSTER_OPERATION_CODE: u32 = 701;
+/// Admits a node to the cluster or cancels an admission. Replicated.
 pub const MANAGE_CLUSTER_CODE: u32 = 702;
 
 /// Lookup the human-readable name for a command code.
@@ -170,6 +234,7 @@ mod tests {
         POLL_MESSAGES_DEFERRED_CODE,
         CANCEL_DEFERRED_REQUEST_CODE,
         FETCH_MESSAGES_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         SEND_MESSAGES_CODE,
         GET_CONSUMER_OFFSET_CODE,
         STORE_CONSUMER_OFFSET_CODE,

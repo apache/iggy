@@ -44,10 +44,9 @@ pub const RESOURCE_EXHAUSTION_BACKOFF: Duration = Duration::from_secs(1);
 /// so an accept reaches `EMFILE` only when that cap is off or set too high, or
 /// when storage holds the descriptors. A process exit here would let clients
 /// stop the node in the first two cases.
-#[allow(clippy::future_not_send)]
 pub async fn pause_after_accept_error(error: &io::Error, shutdown: &ShutdownToken) {
     if is_resource_exhaustion(error) {
-        shutdown
+        let _: bool = shutdown
             .sleep_or_shutdown(RESOURCE_EXHAUSTION_BACKOFF)
             .await;
     }

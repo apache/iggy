@@ -20,7 +20,7 @@ use clap::{Args, Subcommand};
 use iggy::prelude::Identifier;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ConsumerGroupAction {
+pub enum ConsumerGroupAction {
     /// Create consumer group with given name for given stream ID and topic ID.
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -83,7 +83,7 @@ pub(crate) enum ConsumerGroupAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupCreateArgs {
+pub struct ConsumerGroupCreateArgs {
     /// Stream ID to create consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -99,7 +99,11 @@ pub(crate) struct ConsumerGroupCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupDeleteArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap shows the field names as the value names in the help text"
+)]
+pub struct ConsumerGroupDeleteArgs {
     /// Stream ID to delete consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -118,7 +122,11 @@ pub(crate) struct ConsumerGroupDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupGetArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap shows the field names as the value names in the help text"
+)]
+pub struct ConsumerGroupGetArgs {
     /// Stream ID to get consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -137,7 +145,7 @@ pub(crate) struct ConsumerGroupGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupListArgs {
+pub struct ConsumerGroupListArgs {
     /// Stream ID to list consumer groups
     ///
     /// Stream ID can be specified as a stream name or ID

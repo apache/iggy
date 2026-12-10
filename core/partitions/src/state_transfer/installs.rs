@@ -23,6 +23,7 @@ use super::{
 };
 use crate::IggyPartition;
 use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
+use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
 use consensus::{Consensus as _, Sequencer as _};
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -97,6 +98,14 @@ where
         ));
         self.notify_io();
         Ok(())
+    }
+
+    pub fn hold_install_slot(&mut self, slot: TransferSlot) {
+        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
+            &mut self.transition
+        {
+            pending.transfer_slot = Some(slot);
+        }
     }
 
     pub(crate) fn install_io_charge(&self) -> Option<usize> {
@@ -1256,7 +1265,9 @@ where
             .map_err(PartitionInstallError::RetryProtection)?;
         if self.persistence.is_some()
             && (offsets_wire.prepare_checksum.is_none()
-                || (commit_op > 0 && offsets_wire.checkpoint_prepare.is_empty()))
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && offsets_wire.checkpoint_prepare.is_empty()))
         {
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
@@ -1380,6 +1391,7 @@ where
             Vec::new()
         };
         Ok(PendingInstall {
+            transfer_slot: None,
             commit_op,
             cleared_journal_head: 0,
             peer,

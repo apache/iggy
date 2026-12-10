@@ -25,10 +25,5 @@ publish = false
 [dependencies]
 iggy_common = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = "deny"
-nursery = "warn"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

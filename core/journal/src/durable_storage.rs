@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! The filesystem seam of the journals.
+//!
+//! [`DurableStorage`] covers paths and directories, [`DurableFile`] one open
+//! file, and [`DiskStorage`] is the compio implementation the server runs on.
+//! The simulator supplies its own, simulated implementation.
 
 use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
@@ -40,10 +44,14 @@ static FILE_DIRECTORY_READERS: Semaphore = Semaphore::const_new(4);
 /// Dropping the stream may cancel enumeration without waiting for its worker.
 pub type RegularFiles = Pin<Box<dyn Stream<Item = io::Result<PathBuf>>>>;
 
+/// How [`DurableStorage::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenMode {
+    /// Open an existing file for reading only.
     Read,
+    /// Open an existing file for reading and writing.
     ReadWrite,
+    /// Create the file, or truncate it to zero length if it exists.
     Create,
     /// Create or truncate a file without requiring read permission.
     CreateWriteOnly,
@@ -51,8 +59,11 @@ pub enum OpenMode {
     CreateOrOpen,
 }
 
+/// One entry of a directory listing from [`DurableStorage::entries`].
 pub struct StorageEntry {
+    /// File name of the entry, without its directory.
     pub name: OsString,
+    /// Whether the entry is a directory.
     pub directory: bool,
 }
 
@@ -64,6 +75,7 @@ pub struct StorageEntry {
 /// sync makes changes to that directory's entries durable. Syncing a parent
 /// directory does not sync changes inside its child directories.
 pub trait DurableStorage {
+    /// Handle of one file this storage opened.
     type File: DurableFile;
 
     /// Process-local identity for exclusive writer ownership.
@@ -141,6 +153,8 @@ pub trait DurableStorage {
     fn remove_tree(&self, path: &Path) -> impl Future<Output = io::Result<()>>;
 }
 
+/// An open file of a [`DurableStorage`]. Writes become durable only through
+/// [`Self::sync`].
 pub trait DurableFile {
     /// Best-effort reservation that must not change bytes or logical length.
     /// Backends without physical allocation may ignore this hint. Returns how
@@ -244,6 +258,7 @@ pub trait DurableFile {
     fn sync(&self) -> impl Future<Output = io::Result<()>>;
 }
 
+/// [`DurableStorage`] on the local filesystem through compio.
 #[derive(Clone, Copy, Default)]
 pub struct DiskStorage;
 
@@ -261,9 +276,11 @@ impl DurableStorage for DiskStorage {
             match component {
                 std::path::Component::CurDir => {}
                 std::path::Component::ParentDir => {
-                    normalized.pop();
+                    let _: bool = normalized.pop();
                 }
-                component => normalized.push(component.as_os_str()),
+                component @ (std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::Normal(_)) => normalized.push(component.as_os_str()),
             }
         }
         Ok(Some(normalized))
@@ -271,14 +288,14 @@ impl DurableStorage for DiskStorage {
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
         let mut options = OpenOptions::new();
-        options
+        let _: &mut OpenOptions = options
             .read(mode != OpenMode::CreateWriteOnly)
             .write(mode != OpenMode::Read);
         if matches!(
             mode,
             OpenMode::Create | OpenMode::CreateWriteOnly | OpenMode::CreateOrOpen
         ) {
-            options
+            let _: &mut OpenOptions = options
                 .create(true)
                 .truncate(matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly));
         }
@@ -347,7 +364,7 @@ impl DurableStorage for DiskStorage {
             .map_err(io::Error::other)?;
         let (sender, receiver) = mpsc::channel(FILE_DIRECTORY_BUFFER);
         let directory = path.to_path_buf();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("iggy-file-scan".to_owned())
             .spawn(move || {
                 let _permit = permit;
@@ -358,7 +375,7 @@ impl DurableStorage for DiskStorage {
                             Ok(entry) => entry,
                             Err(error) => {
                                 warn!(path = %directory.display(), %error, "failed to read directory entry");
-                                scan_error.get_or_insert(error);
+                                let _: &mut io::Error = scan_error.get_or_insert(error);
                                 continue;
                             }
                         };
@@ -366,7 +383,7 @@ impl DurableStorage for DiskStorage {
                             Ok(file_type) => file_type.is_file(),
                             Err(error) => {
                                 warn!(path = %directory.display(), %error, "failed to read entry type");
-                                scan_error.get_or_insert(error);
+                                let _: &mut io::Error = scan_error.get_or_insert(error);
                                 continue;
                             }
                         };
@@ -378,14 +395,16 @@ impl DurableStorage for DiskStorage {
                 })();
                 // Explicit completion distinguishes an empty directory from an
                 // interrupted worker. Closed receivers abandon enumeration.
-                let _ = sender.blocking_send(result.map(|()| None));
+                let _: Option<()> = sender.blocking_send(result.map(|()| None)).ok();
             })?;
+        // The worker reports through the channel, so it runs detached.
+        drop(worker);
         Ok(Box::pin(stream::unfold(
             Some(receiver),
             |receiver| async move {
                 let mut receiver = receiver?;
                 match receiver.recv().await {
-                    Some(Ok(Some(path))) => Some((Ok(path), Some(receiver))),
+                    Some(Ok(Some(file_path))) => Some((Ok(file_path), Some(receiver))),
                     Some(Ok(None)) => None,
                     Some(Err(error)) => Some((Err(error), None)),
                     None => Some((Err(io::Error::other("directory reader stopped")), None)),
@@ -396,23 +415,23 @@ impl DurableStorage for DiskStorage {
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
         let mut pending = vec![(path.to_path_buf(), false)];
-        while let Some((path, visited)) = pending.pop() {
-            let metadata = match compio::fs::symlink_metadata(&path).await {
+        while let Some((current, visited)) = pending.pop() {
+            let metadata = match compio::fs::symlink_metadata(&current).await {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             let result = if !metadata.is_dir() {
-                compio::fs::remove_file(&path).await
+                compio::fs::remove_file(&current).await
             } else if visited {
-                compio::fs::remove_dir(&path).await
+                compio::fs::remove_dir(&current).await
             } else {
-                let entries = self.entries(&path).await?;
-                pending.push((path.clone(), true));
+                let entries = self.entries(&current).await?;
+                pending.push((current.clone(), true));
                 pending.extend(
                     entries
                         .into_iter()
-                        .map(|entry| (path.join(entry.name), false)),
+                        .map(|entry| (current.join(entry.name), false)),
                 );
                 continue;
             };
@@ -525,6 +544,11 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards results it does not check"
+)]
 mod tests {
     use super::{
         DiskStorage, DurableFile, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry,
@@ -728,8 +752,8 @@ mod tests {
         let tree = directory.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(tree.join("leaf"), []).unwrap();
-        let error = DiskStorage.remove_tree(&tree.join(".")).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let dot_error = DiskStorage.remove_tree(&tree.join(".")).await.unwrap_err();
+        assert_eq!(dot_error.kind(), io::ErrorKind::InvalidInput);
         assert!(!tree.join("leaf").exists());
     }
 

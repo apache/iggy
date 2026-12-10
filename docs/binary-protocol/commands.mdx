@@ -48,6 +48,7 @@ GET_PARTITION_ROUTE = 105                 # non-replicated
 POLL_MESSAGES_DEFERRED = 106              # non-replicated
 CANCEL_DEFERRED_REQUEST = 108             # non-replicated
 FETCH_MESSAGES = 109                     # non-replicated
+GET_PARTITION_EPOCH_ROUTE = 110          # non-replicated
 
 # Consumer offsets
 GET_CONSUMER_OFFSET = 120                 # non-replicated
@@ -88,6 +89,10 @@ GET_CLUSTER_MEMBERS = 700                 # non-replicated
 GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
 ```
+
+With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. Any other operation, or an admission state or blocker that layout cannot carry, is refused with `ReplyNeedsNewerProtocol` (99), so the client must read it with protocol 0.12.4. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
+
+An absent blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
 
 Codes 14, 35, 102, 103, 104, 107, 123, 124, 204, 205, 304 and 305 are retired. They are not alternate names for current commands. Use UpdateResource for resource patches and topic durability for persistence requirements.
 
@@ -457,6 +462,17 @@ GetPartitionRoute is code 105. Its request contains stream and topic identifiers
 
 The primary value is a configured replica ID, not a roster position. Retain the incarnation and metadata operation when constructing a request. Group ownership adds its own generation.
 
+GetPartitionEpochRoute is code 110. It takes the same request and answers exactly 33 bytes:
+
+```text
+[incarnation: u64][configuration_epoch: u64][metadata_op: u64][view: u32]
+[partitions_count: u32][primary_replica: u8]
+```
+
+A partition moved to another voter set starts a new configuration epoch, and its views can be lower than those of the old voter set. Order routes of one incarnation by configuration epoch, then by view.
+
+A client declares support for code 110 by setting bit 30 (`ROUTES_BY_EPOCH`) in its login or session bind. For a partition at a nonzero configuration epoch, or one being moved, the server refuses code 105 and every partition request on a connection without that bit with `EpochRoutesRequired` (98). Partitions that never moved answer both codes at configuration epoch 0.
+
 ### Deferred polls
 
 PollMessagesDeferred is code 106. It extends the PollMessages body:
@@ -523,7 +539,7 @@ Node ids are below 32 and can be sparse. Intent 1 is a voter, 2 a learner. Commi
 
 `answer_age_us` is `u64::MAX` without an answer in the observation's metadata view. A port of 0 is not served. `revision` is the expected revision of the next ManageCluster request, and `active_operation` is 0 without an operation in progress.
 
-The legacy GetClusterMetadata reply (code 12) is unchanged: it lists only the configured roster and reports each node from configuration.
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the IP and client ports of its admission. That IP is the replica-plane address the admission names, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
 
 GetClusterOperation is code 701:
 
@@ -541,6 +557,36 @@ Selector kind 0 is the operation in progress with an empty selector, 1 an `opera
 
 The groups are what the observer last heard of each partition group, in ascending namespace order. No grant, verifier or secret is part of the reply. An unknown operation is refused with `ClusterOperationNotFound` (15003).
 
+Protocol 0.12.4 inserts the following blocks immediately after the observation and appends movement to each group. Each presence flag is one byte. A zero flag omits its block. Numbers below give byte widths. Integers use little-endian order.
+
+```text
+[has_placement:1][placement if present][has_metadata:1][metadata if present]
+placement (104 bytes):
+  [phase:1][operation_revision:8][subject_nodes:4][awaiting_voters:4]
+  [groups_remaining:8][moves_in_flight:4][moves_started:8][moves_completed:8]
+  [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
+  [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
+  [safe:1][incarnation:16][primaries:4][decided_op:8]
+metadata (38 bytes):
+  [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
+  [staged_nodes:4][cut_op:8][confirm_op:8]
+movement (61 bytes):
+  [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
+  [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
+  [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
+```
+
+Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+
+| Field | Codes |
+| --- | --- |
+| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership |
+| Operation state | 1 Pending, 2 Bound, 3 Cancelled, 4 Expired, 8 InProgress, 9 Completed, 10 Abandoned |
+| Blocker | 0 None, 1 AwaitingJoiner, 2 Expired, 8 NoEligibleDestination, 9 FailureBudget, 10 GroupBusy, 11 AwaitingMetadataMembership, 12 AwaitingMoves, 13 StorageUnknown, 14 HistoryFull, 15 PrimaryDuties, 16 UnavailableVoter, 17 RackLoss, 18 UniqueRepairSource, 19 StoreDuty, 20 ConfigurationEpochExhausted |
+| Placement phase | 1 AwaitingMetadataMembership, 2 Moving, 3 Completed, 4 Cancelled, 5 Maintaining |
+| Move phase | 0 None, 1 Planned, 2 Staging, 3 CutCommitted, 4 Confirmed, 5 Completed, 6 Abandoned |
+| Stop kind | 0 None, 1 Removed, 2 Assessed |
+
 ManageCluster is code 702, operation 152:
 
 ```text
@@ -549,10 +595,19 @@ AdmitNode (1):       [requested_slot: u8][name: Name][ip: Name][tcp: u16][quic: 
                      [http: u16][websocket: u16][replica: u16][rack: Name or 0]
                      [grant_verifier: 32 bytes][expires_at_us: u64]
 CancelAdmission (2): [operation_id: u64]
+MovePartition (3):   [stream_id: u32][topic_id: u32][partition_id: u32][count: u8][target_node: u8] x count [primary_node: u8]
+EvacuateNode (8):    [node: u8]
+RedistributeNodes (9): [count: u8][node: u8] x count
+ReplaceNode (10):    [node: u8][spare: u8]
+MaintainNode (11):   [node: u8]
+PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
+RemoveMetadataVoter (17): [node: u8][primary_node: u8]
 reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u8]
 ```
 
-Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77. A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. Clients send neither.
+Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
+
+A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. The internal bind body carries the operation ID (u64) and disk identity (u128). When the seed authenticated a replica TLS client certificate, the bind appends its 32-byte SHA-256 digest.
 
 `request_id` is a nonzero random identity the client keeps across retries, reconnects and new logins. The request identity is checked before the expected revision: the same request returns its operation with `existing = 1` even after the revision moved, the same identity with other parameters is refused with `ClusterRequestMismatch` (15001), and a new request against a stale revision with `ClusterRevisionChanged` (15000).
 

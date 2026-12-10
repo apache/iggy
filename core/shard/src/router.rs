@@ -593,6 +593,10 @@ where
                     // partition-ref-across-`.await` UB this fold closed.
                     self.tick_metadata().await;
                     self.tick_primary_handoff();
+                    for request in self.handover_submissions() {
+                        let (reply, _unread) = crate::channel(1);
+                        self.dispatch_partition_submit(request, reply, None, None).await;
+                    }
                     if let Some(fault) = self.tick_partitions(&mut namespace_scratch).await {
                         fatal = Some(fault);
                         break;
@@ -2076,7 +2080,7 @@ mod tests {
         let on_zero = groups_on(0).next().unwrap();
         let on_one: Vec<u64> = groups_on(1).take(2).collect();
 
-        let commit = |group| CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 0);
+        let commit = |group| CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 0, 0);
         let one_owner = [commit(METADATA_GROUP), commit(on_zero)];
         let two_owners = [commit(on_zero), commit(on_one[0]), commit(METADATA_GROUP)];
         for entries in [&one_owner[..], &two_owners] {
@@ -2092,7 +2096,7 @@ mod tests {
         );
         assert_eq!(routed(&inboxes[1]), [(SENDER, vec![commit(on_one[0])])]);
 
-        let reply = |group| CommitReplyEntry::new(group, 1, 2, 3, 0);
+        let reply = |group| CommitReplyEntry::new(group, 1, 2, 3, 0, 0);
         let one_owner = [reply(on_one[0]), reply(on_one[1])];
         let two_owners = [reply(on_one[1]), reply(METADATA_GROUP), reply(on_one[0])];
         for entries in [&one_owner[..], &two_owners] {

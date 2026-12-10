@@ -23,6 +23,8 @@ use iggy_common::Identifier;
 use passterm::{Stream, isatty, prompt_password_tty};
 use tracing::{Level, event};
 
+/// Changes the password of a user. A password that is not given is read
+/// from the terminal, or from a line of stdin.
 pub struct ChangePasswordCmd {
     user_id: Identifier,
     current_password: Option<String>,
@@ -30,7 +32,9 @@ pub struct ChangePasswordCmd {
 }
 
 impl ChangePasswordCmd {
-    pub fn new(
+    /// Creates the command for the user `user_id`.
+    #[must_use]
+    pub const fn new(
         user_id: Identifier,
         current_password: Option<String>,
         new_password: Option<String>,
@@ -42,7 +46,7 @@ impl ChangePasswordCmd {
         }
     }
 
-    fn use_tracing(&self) -> bool {
+    const fn use_tracing(&self) -> bool {
         self.current_password.is_some() || self.new_password.is_some()
     }
 }
@@ -50,7 +54,7 @@ impl ChangePasswordCmd {
 #[async_trait]
 impl CliCommand for ChangePasswordCmd {
     fn explain(&self) -> String {
-        format!("change password for user with ID: {}", self.user_id,)
+        format!("change password for user with ID: {}", self.user_id)
     }
 
     fn use_tracing(&self) -> bool {
@@ -65,7 +69,7 @@ impl CliCommand for ChangePasswordCmd {
                     prompt_password_tty(Some("Current password: "))?
                 } else {
                     let mut pwd = String::new();
-                    std::io::stdin().read_line(&mut pwd)?;
+                    let _: usize = std::io::stdin().read_line(&mut pwd)?;
                     pwd.trim_end_matches(['\n', '\r']).to_string()
                 }
             }
@@ -78,7 +82,7 @@ impl CliCommand for ChangePasswordCmd {
                     prompt_password_tty(Some("New password: "))?
                 } else {
                     let mut pwd = String::new();
-                    std::io::stdin().read_line(&mut pwd)?;
+                    let _: usize = std::io::stdin().read_line(&mut pwd)?;
                     pwd.trim_end_matches(['\n', '\r']).to_string()
                 }
             }

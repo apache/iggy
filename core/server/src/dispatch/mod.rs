@@ -1022,13 +1022,39 @@ async fn handle_client_request<B, MJ, S, SB>(
         user_id,
         address: client_address,
         metadata_watermark,
+        protocol_version,
     } = touched.unwrap_or_default();
+    let origin = if iggy_binary_protocol::routes_by_epoch(protocol_version) {
+        origin
+    } else {
+        origin.routing_by_view()
+    };
 
     // Borrowed, not copied: the 256-byte header is only worth a by-value
     // snapshot where an arm rewrites it (`ReplicatedMetadata`) and still has
     // to echo the client's original fields on a deny.
     let header = request.header();
-    match classify(header, bound.is_some()) {
+    let class = classify(header, bound.is_some());
+    if (class == RequestClass::ReplicatedMetadata
+        || (class == RequestClass::NonReplicatedRead
+            && bound.is_some()
+            && !matches!(
+                non_replicated_code(header),
+                PING_CODE
+                    | BIND_SESSION_CODE
+                    | iggy_binary_protocol::codes::GET_CLUSTER_METADATA_CODE
+            )))
+        && shard.plane.metadata().mux_stm.streams().read(|streams| {
+            streams
+                .cluster
+                .removed_metadata_voter(shard.replica_topology().self_replica_id)
+                .is_some()
+        })
+    {
+        send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
+        return;
+    }
+    match class {
         RequestClass::LegacyLogin => {
             // Legacy (pre-register) login codes. The server authenticates only via
             // the Register handshake (LOGIN_REGISTER / LOGIN_REGISTER_WITH_PAT,
@@ -1093,6 +1119,7 @@ async fn handle_client_request<B, MJ, S, SB>(
                 user_id,
                 address: client_address,
                 metadata_watermark,
+                protocol_version,
             };
             // `ClientDrain` says which frames stay on the drain.
             if matches!(

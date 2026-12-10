@@ -15,5 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy client get`: the details of one client.
 pub mod get_client;
+/// `iggy client list`: all clients.
 pub mod get_clients;

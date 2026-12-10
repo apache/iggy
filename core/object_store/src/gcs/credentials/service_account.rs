@@ -47,7 +47,7 @@ const PEM_END: &str = "-----END PRIVATE KEY-----";
 /// account and the id of the key, never the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServiceAccountKey {
-    pub client_email: String,
+    pub(crate) client_email: String,
     /// The id of the key, which the JWT names so that the endpoint finds the
     /// public half without trying each key of the account.
     pub private_key_id: Option<String>,
@@ -60,20 +60,35 @@ pub struct ServiceAccountKey {
 /// Why a key file cannot sign a token request.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyFileError {
+    /// The key file could not be read.
     #[error("the service account key file {path:?} cannot be read")]
     Read {
+        /// The path of the key file.
         path: PathBuf,
+        /// Why the read failed.
         #[source]
         source: std::io::Error,
     },
+    /// The key file is not a service account key that can sign, such as one
+    /// without a `client_email` or with a key that is not RSA.
     #[error("the service account key file {path:?} {reason}")]
-    Invalid { path: PathBuf, reason: &'static str },
+    Invalid {
+        /// The path of the key file.
+        path: PathBuf,
+        /// What is wrong with the file, worded to follow its path.
+        reason: &'static str,
+    },
     /// A file of another kind of credentials, such as the `authorized_user`
     /// file of `gcloud auth application-default login`.
     #[error(
         "the key file {path:?} holds {kind:?} credentials; only a service_account key is supported"
     )]
-    Unsupported { path: PathBuf, kind: String },
+    Unsupported {
+        /// The path of the key file.
+        path: PathBuf,
+        /// The `type` that the file names.
+        kind: String,
+    },
 }
 
 /// The fields of a key file that a token request needs.
@@ -127,7 +142,7 @@ impl ServiceAccountKey {
             .private_key
             .ok_or_else(|| invalid("has no private_key"))?;
         let pkcs8 = pem_body(&pem).ok_or_else(|| invalid("has no PKCS#8 private_key in PEM"))?;
-        RsaKeyPair::from_pkcs8(&pkcs8)
+        let _: RsaKeyPair = RsaKeyPair::from_pkcs8(&pkcs8)
             .map_err(|_| invalid("has a private_key that is not an RSA key that can sign"))?;
         Ok(Self {
             client_email,
@@ -235,6 +250,10 @@ fn pem_body(pem: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 pub mod tests {
     use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
     use serde_json::Value;

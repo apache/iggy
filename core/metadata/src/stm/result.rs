@@ -361,7 +361,8 @@ result_enum!(LeaveConsumerGroupResult {
     ConsumerGroupMemberNotFound = 5006,
 });
 
-// Cluster membership. `InvalidCommand` is an action that cannot apply.
+// Cluster membership. `InvalidCommand` is an action that cannot apply, and
+// `LifecycleBusy` a move of a partition that a pending delete holds.
 result_enum!(ManageClusterResult {
     InvalidCommand = 3,
     RevisionChanged = 15000,
@@ -372,12 +373,43 @@ result_enum!(ManageClusterResult {
     HistoryFull = 15005,
     AdmissionRefused = 15007,
     InvalidAdmissionExpiry = 15008,
+    StreamNotFound = 1009,
+    TopicNotFound = 2010,
+    PartitionNotFound = 3007,
+    LifecycleBusy = 88,
+    InvalidReplicationFactor = 2018,
+    MoveTargetUnchanged = 15009,
+    MovePrimaryNotInTarget = 15010,
+    NodeStorageUnknown = 15011,
+    ConfigurationEpochExhausted = 15012,
+    NodeUnknown = 15031,
+    SpareInUse = 15033,
+    OperationFinished = 15034,
+    NotMetadataVoter = 15040,
+    NotBoundLearner = 15041,
+    MetadataGroupTooSmall = 15042,
+    MetadataPrimaryNotInTarget = 15043,
+    NodeHoldsCopies = 15045,
+    StoreClaimHeld = 15051,
+    StoreObjectsHeld = 15052,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
     Unauthorized = 41,
     OperationNotFound = 15003,
     AdmissionRefused = 15007,
+});
+// `Unauthorized` is a report proposed by anything but the server.
+result_enum!(ReportClusterTransitionResult {
+    InvalidCommand = 3,
+    Unauthorized = 41,
+    OperationNotFound = 15003,
+    StaticDiskConflict = 15013,
+    TransitionMismatch = 15014,
+    TransitionOutOfOrder = 15015,
+    PlacementStale = 15030,
+    PlacementRefused = 15032,
+    MoveTargetNotMetadataVoter = 15044,
 });
 
 /// `IggyError::Unauthorized`. Any control-plane op can commit as an in-apply
@@ -452,6 +484,9 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
             ManageClusterResult::from_u32(code).is_some()
         }
         Operation::BindClusterNode => BindClusterNodeResult::from_u32(code).is_some(),
+        Operation::ReportClusterTransition => {
+            ReportClusterTransitionResult::from_u32(code).is_some()
+        }
         _ => true,
     }
 }
@@ -743,6 +778,25 @@ mod tests {
             ManageClusterResult::HistoryFull,
             ManageClusterResult::AdmissionRefused,
             ManageClusterResult::InvalidAdmissionExpiry,
+            ManageClusterResult::StreamNotFound,
+            ManageClusterResult::TopicNotFound,
+            ManageClusterResult::PartitionNotFound,
+            ManageClusterResult::LifecycleBusy,
+            ManageClusterResult::InvalidReplicationFactor,
+            ManageClusterResult::MoveTargetUnchanged,
+            ManageClusterResult::MovePrimaryNotInTarget,
+            ManageClusterResult::NodeStorageUnknown,
+            ManageClusterResult::ConfigurationEpochExhausted,
+            ManageClusterResult::NodeUnknown,
+            ManageClusterResult::SpareInUse,
+            ManageClusterResult::OperationFinished,
+            ManageClusterResult::NotMetadataVoter,
+            ManageClusterResult::NotBoundLearner,
+            ManageClusterResult::MetadataGroupTooSmall,
+            ManageClusterResult::MetadataPrimaryNotInTarget,
+            ManageClusterResult::NodeHoldsCopies,
+            ManageClusterResult::StoreClaimHeld,
+            ManageClusterResult::StoreObjectsHeld,
         ]
         .map(u32::from);
         let manage_errors = [
@@ -755,6 +809,25 @@ mod tests {
             IggyError::ClusterHistoryFull,
             IggyError::ClusterAdmissionRefused,
             IggyError::ClusterInvalidAdmissionExpiry,
+            IggyError::StreamIdNotFound(Identifier::default()),
+            IggyError::TopicIdNotFound(Identifier::default(), Identifier::default()),
+            IggyError::PartitionNotFound(0, Identifier::default(), Identifier::default()),
+            IggyError::LifecycleBusy,
+            IggyError::InvalidReplicationFactor,
+            IggyError::ClusterMoveTargetUnchanged,
+            IggyError::ClusterMovePrimaryNotInTarget,
+            IggyError::ClusterNodeStorageUnknown,
+            IggyError::ClusterConfigurationEpochExhausted,
+            IggyError::ClusterNodeUnknown,
+            IggyError::ClusterSpareInUse,
+            IggyError::ClusterOperationFinished,
+            IggyError::ClusterNotMetadataVoter,
+            IggyError::ClusterNotBoundLearner,
+            IggyError::ClusterMetadataGroupTooSmall,
+            IggyError::ClusterMetadataPrimaryNotInTarget,
+            IggyError::ClusterNodeHoldsCopies,
+            IggyError::ClusterStoreClaimHeld,
+            IggyError::ClusterStoreObjectsHeld,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
         let bind = [
@@ -779,19 +852,62 @@ mod tests {
         for code in bind {
             assert!(result_code_recognized(Operation::BindClusterNode, code));
         }
+    }
+
+    #[test]
+    fn given_cluster_results_of_another_operation_then_should_not_recognize_them() {
         let stream_not_found = IggyError::StreamIdNotFound(Identifier::default()).as_code();
         for operation in [
-            Operation::ManageCluster,
-            Operation::ManageClusterResolved,
             Operation::BindClusterNode,
+            Operation::ReportClusterTransition,
         ] {
             assert!(!result_code_recognized(operation, stream_not_found));
         }
+        let join_requires_auth = IggyError::ClusterJoinRequiresAuth.as_code();
+        for operation in [Operation::ManageCluster, Operation::ManageClusterResolved] {
+            assert!(!result_code_recognized(operation, join_requires_auth));
+        }
         let node_conflict = IggyError::ClusterNodeConflict.as_code();
-        assert!(!result_code_recognized(
+        for operation in [
             Operation::BindClusterNode,
-            node_conflict
-        ));
+            Operation::ReportClusterTransition,
+        ] {
+            assert!(!result_code_recognized(operation, node_conflict));
+        }
+    }
+
+    #[test]
+    fn given_cluster_transition_results_then_match_iggy_error_codes() {
+        let report = [
+            ReportClusterTransitionResult::InvalidCommand,
+            ReportClusterTransitionResult::Unauthorized,
+            ReportClusterTransitionResult::OperationNotFound,
+            ReportClusterTransitionResult::StaticDiskConflict,
+            ReportClusterTransitionResult::TransitionMismatch,
+            ReportClusterTransitionResult::TransitionOutOfOrder,
+            ReportClusterTransitionResult::PlacementStale,
+            ReportClusterTransitionResult::PlacementRefused,
+            ReportClusterTransitionResult::MoveTargetNotMetadataVoter,
+        ]
+        .map(u32::from);
+        let report_errors = [
+            IggyError::InvalidCommand,
+            IggyError::Unauthorized,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterStaticDiskConflict,
+            IggyError::ClusterTransitionMismatch,
+            IggyError::ClusterTransitionOutOfOrder,
+            IggyError::ClusterPlacementStale,
+            IggyError::ClusterPlacementRefused,
+            IggyError::ClusterMoveTargetNotMetadataVoter,
+        ];
+        assert_eq!(report, report_errors.map(|error| error.as_code()));
+        for code in report {
+            assert!(result_code_recognized(
+                Operation::ReportClusterTransition,
+                code
+            ));
+        }
     }
 
     // Pins every result-enum discriminant to the `IggyError` variant its doc

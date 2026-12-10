@@ -56,6 +56,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     // 107 was wait_for_messages and must never be reused.
     case cancelDeferredRequest = 108
     case fetchMessages = 109
+    case getPartitionEpochRoute = 110
     case getConsumerOffset = 120
     case storeConsumerOffset = 121
     case deleteConsumerOffset = 122
@@ -119,6 +120,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .pollMessages: "message.poll"
         case .sendMessages: "message.send"
         case .getPartitionRoute: "partition.route"
+        case .getPartitionEpochRoute: "partition.epoch_route"
         case .pollMessagesDeferred: "message.poll_deferred"
         case .cancelDeferredRequest: "message.cancel_deferred"
         case .fetchMessages: "message.fetch"

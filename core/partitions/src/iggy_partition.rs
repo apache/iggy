@@ -28,7 +28,11 @@ use crate::producer_state::ProducerTable;
 use crate::remote_segments::IndexFetches;
 use crate::segment::{RetainedSegment, Segment};
 use crate::state_machine::StateMachines;
-use crate::state_transfer::{PartitionTransferSession, PendingTransferRearm, TransferPlanSlot};
+
+use crate::state_transfer::{
+    PartitionTransferSession, PendingTransferRearm, ServedRepairTail, TransferPeer,
+    TransferPlanSlot,
+};
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairSession};
 use crate::view_fence::ViewFence;
 use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingConsumer};
@@ -217,7 +221,7 @@ where
     pub(crate) long_term_deletes: Box<crate::long_term_delete::LongTermDeletes>,
     /// What this replica publishes of the partition's manifest while it is
     /// the primary.
-    pub(crate) manifest_publishes: crate::manifest_publish::ManifestPublishes,
+    pub(crate) manifest_publishes: Option<Box<crate::manifest_publish::ManifestPublishes>>,
     /// The rewrite of this partition's placed batches into long-term
     /// segments, while this replica is the primary. Behind a pointer, as the
     /// merges are.
@@ -355,6 +359,14 @@ where
     pub(crate) io_active: Rc<crate::io::PartitionIoQuiescence>,
     pub(crate) transition: Option<PendingPartitionTransition>,
     deferred_views: Vec<server_common::MessageBag>,
+    /// Monotonic deadline of the drain before this source's cut.
+    pub(crate) handover_drain: Option<std::time::Instant>,
+    /// Per staged learner node, the op through which the primary served it.
+    #[expect(
+        clippy::box_collection,
+        reason = "an idle partition stores only the pointer"
+    )]
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
@@ -379,7 +391,7 @@ where
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
-    pub(crate) served_repair_tails: RefCell<HashMap<u8, crate::state_transfer::ServedRepairTail>>,
+    pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
