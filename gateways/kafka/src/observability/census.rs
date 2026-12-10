@@ -72,6 +72,8 @@ pub enum Pool {
     Authentication,
     /// Lookups of the Iggy user a client certificate names.
     CertificateLookup,
+    /// Waits in Iggy for the next record of a topic that Fetches wait on.
+    RecordWait,
 }
 
 impl Pool {
@@ -81,6 +83,7 @@ impl Pool {
             Self::ProduceLarge => "produce_large",
             Self::Authentication => "authentication",
             Self::CertificateLookup => "certificate_lookup",
+            Self::RecordWait => "record_wait",
         }
     }
 }

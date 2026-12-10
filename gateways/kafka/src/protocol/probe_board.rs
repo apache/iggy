@@ -19,11 +19,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::bridge::iggy_bridge::TopicProbe;
 
@@ -112,8 +114,13 @@ struct Topic {
     newest: watch::Sender<Option<Arc<Snapshot>>>,
     /// Held by the refresh that runs.
     refresh: Arc<AsyncMutex<()>>,
-    /// When the last gateway write ended, so a Fetch that waits can probe at once.
+    /// When the last write ended, through this gateway or seen by the record watch, so a Fetch
+    /// that waits can probe at once. Each waiting Fetch holds a receiver.
     written: watch::Sender<Option<Instant>>,
+    /// Notified each time a Fetch starts to wait on the topic.
+    waited_on: Notify,
+    /// Whether a record watch of the topic runs. See [`ProbeBoard::watch`].
+    watched: AtomicBool,
 }
 
 impl Topic {
@@ -124,15 +131,10 @@ impl Topic {
             .as_ref()
             .is_some_and(|snapshot| snapshot.started >= since)
     }
-}
 
-impl ProbeBoard {
-    /// A probe of `topic` that started at `since` or later. `None` if none comes by `deadline`.
-    ///
-    /// Runs `load` in a task when no refresh of `topic` runs.
-    pub async fn probe<F, Fut>(
-        &self,
-        topic: &str,
+    /// A probe of the topic that started at `since` or later. See [`ProbeBoard::probe`].
+    async fn probe<F, Fut>(
+        self: &Arc<Self>,
         since: Instant,
         deadline: Instant,
         load: F,
@@ -141,8 +143,7 @@ impl ProbeBoard {
         F: FnOnce() -> Fut,
         Fut: Future<Output = TopicProbed> + Send + 'static,
     {
-        let topic = self.topic(topic);
-        let mut newest = topic.newest.subscribe();
+        let mut newest = self.newest.subscribe();
         let mut load = Some(load);
         loop {
             if let Some(snapshot) = newest
@@ -156,10 +157,10 @@ impl ProbeBoard {
                 return None;
             }
             if load.is_some()
-                && let Ok(running) = Arc::clone(&topic.refresh).try_lock_owned()
+                && let Ok(running) = Arc::clone(&self.refresh).try_lock_owned()
                 && let Some(load) = load.take()
             {
-                let topic = Arc::clone(&topic);
+                let topic = Arc::clone(self);
                 let pending = load();
                 tokio::spawn(async move {
                     let started = Instant::now();
@@ -186,6 +187,30 @@ impl ProbeBoard {
         }
     }
 
+    /// Whether a Fetch waits on the topic now.
+    fn waiting(&self) -> bool {
+        self.written.receiver_count() > 0
+    }
+}
+
+impl ProbeBoard {
+    /// A probe of `topic` that started at `since` or later. `None` if none comes by `deadline`.
+    ///
+    /// Runs `load` in a task when no refresh of `topic` runs.
+    pub async fn probe<F, Fut>(
+        &self,
+        topic: &str,
+        since: Instant,
+        deadline: Instant,
+        load: F,
+    ) -> Option<Arc<Snapshot>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = TopicProbed> + Send + 'static,
+    {
+        self.topic(topic).probe(since, deadline, load).await
+    }
+
     /// The newest probe of `topic`, however old. Loads nothing.
     pub fn newest(&self, topic: &str) -> Option<Arc<Snapshot>> {
         let topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
@@ -201,8 +226,39 @@ impl ProbeBoard {
     }
 
     /// Changes on each [`Self::wrote`] for `topic` after this call, to the time of that write.
+    /// A Fetch that holds it waits on `topic`, and a record watch of `topic` serves it.
     pub fn writes(&self, topic: &str) -> watch::Receiver<Option<Instant>> {
-        self.topic(topic).written.subscribe()
+        let topic = self.topic(topic);
+        let writes = topic.written.subscribe();
+        topic.waited_on.notify_waiters();
+        writes
+    }
+
+    /// Runs `run` on a task of its own as the record watch of `topic`, unless one runs. Call it
+    /// after [`Self::writes`], so that a watch that ends meanwhile sees the new wait.
+    pub fn watch<F, Fut>(&self, topic: &str, run: F)
+    where
+        F: FnOnce(TopicWatch) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let topic = self.topic(topic);
+        if topic.watched.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::spawn(run(TopicWatch {
+            topic,
+            released: false,
+        }));
+    }
+
+    /// Whether a record watch of `topic` runs.
+    #[cfg(test)]
+    pub(crate) fn watching(&self, topic: &str) -> bool {
+        let topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
+        topics
+            .by_name
+            .get(topic)
+            .is_some_and(|topic| topic.watched.load(Ordering::SeqCst))
     }
 
     fn topic(&self, name: &str) -> Arc<Topic> {
@@ -214,6 +270,77 @@ impl ProbeBoard {
             topics.sweep(Instant::now());
         }
         Arc::clone(topics.by_name.entry(name.to_owned()).or_default())
+    }
+}
+
+/// The record watch of one topic. While it lives, the topic stays on the board and no other
+/// watch of it starts.
+pub struct TopicWatch {
+    topic: Arc<Topic>,
+    /// Set when [`Self::release`] gave the watch up, so the drop leaves the mark alone.
+    released: bool,
+}
+
+impl TopicWatch {
+    /// [`ProbeBoard::probe`] for this topic.
+    pub async fn probe<F, Fut>(
+        &self,
+        since: Instant,
+        deadline: Instant,
+        load: F,
+    ) -> Option<Arc<Snapshot>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = TopicProbed> + Send + 'static,
+    {
+        self.topic.probe(since, deadline, load).await
+    }
+
+    /// Marks a write to the topic that Iggy committed by now, and wakes the Fetches that wait on
+    /// it, as [`ProbeBoard::wrote`] does. Returns the time it marks.
+    pub fn wrote(&self) -> Instant {
+        let now = Instant::now();
+        self.topic.written.send_replace(Some(now));
+        now
+    }
+
+    /// Whether a Fetch waits on the topic now.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.topic.waiting()
+    }
+
+    /// Waits up to `limit` for a Fetch to wait on the topic. Whether one does.
+    pub async fn until_waiting(&self, limit: Duration) -> bool {
+        let mut waited_on = pin!(self.topic.waited_on.notified());
+        waited_on.as_mut().enable();
+        if self.waiting() {
+            return true;
+        }
+        let _ = timeout(limit, waited_on).await;
+        self.waiting()
+    }
+
+    /// Ends the watch, unless a Fetch waits on the topic and no new watch started: then it hands
+    /// the watch back. A Fetch subscribes before it starts a watch, so each one that waits finds
+    /// a watch, this one or a new one.
+    #[must_use]
+    pub fn release(mut self) -> Option<Self> {
+        self.topic.watched.store(false, Ordering::SeqCst);
+        if self.topic.waiting() && !self.topic.watched.swap(true, Ordering::SeqCst) {
+            return Some(self);
+        }
+        self.released = true;
+        None
+    }
+}
+
+impl Drop for TopicWatch {
+    fn drop(&mut self) {
+        // A watch that ends without `release`, as when its task stops, frees its mark too.
+        if !self.released {
+            self.topic.watched.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -450,6 +577,52 @@ mod tests {
                 .expect("a newer probe before the deadline");
             assert!(snapshot.started >= since);
         }
+    }
+
+    /// Starts a watch of `topic` and hands it to the test.
+    async fn watch_of(board: &ProbeBoard, topic: &str) -> TopicWatch {
+        let (handed, watch) = tokio::sync::oneshot::channel();
+        board.watch(topic, move |watch| async move {
+            let _ = handed.send(watch);
+        });
+        watch.await.expect("the watch starts")
+    }
+
+    #[tokio::test]
+    async fn given_a_watch_when_it_ends_while_a_fetch_waits_should_hand_it_back() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        // A Fetch that waits now finds the watch running and starts none.
+        let writes = board.writes("a");
+        let started = AtomicUsize::new(0);
+        board.watch("a", |_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        assert_eq!(started.load(Ordering::SeqCst), 0, "one watch at a time");
+
+        let watch = watch.release().expect("the waiting Fetch keeps it");
+        assert!(board.watching("a"));
+        drop(writes);
+        assert!(watch.release().is_none(), "no Fetch waits any more");
+        assert!(!board.watching("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_watch_when_a_fetch_starts_to_wait_should_see_it() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        assert!(
+            !watch.until_waiting(Duration::from_secs(1)).await,
+            "none waits"
+        );
+
+        let (seen, _writes) = tokio::join!(watch.until_waiting(Duration::from_secs(60)), async {
+            sleep(Duration::from_millis(10)).await;
+            board.writes("a")
+        });
+        assert!(seen);
+        assert!(watch.waiting());
     }
 
     #[tokio::test]

@@ -366,6 +366,11 @@ impl TopicProbe {
     pub fn partitions_count(&self) -> u32 {
         u32::try_from(self.partitions.len()).unwrap_or(u32::MAX)
     }
+
+    /// The ids of the partitions, in order.
+    pub fn partition_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.partitions.iter().map(|&(id, _)| id)
+    }
 }
 
 impl FromIterator<(u32, PartitionProbe)> for TopicProbe {

@@ -50,6 +50,7 @@ mod offsets;
 mod produce;
 mod producer_ids;
 mod reach;
+mod record_waits;
 mod shadows;
 mod topics;
 
@@ -73,6 +74,8 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
+use record_waits::RecordWaits;
+pub use record_waits::{Arrivals, MAX_RECORD_WAITS, RecordWaitPlace};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
@@ -173,10 +176,10 @@ async fn permit_by(turn: &Arc<Semaphore>, deadline: Instant) -> Option<OwnedSema
 ///
 /// Each producer sends on a client of its own, one request at a time. Producers past the session
 /// limit share one more. Metadata, `CreateTopics`, `DeleteTopics`, `CreatePartitions`,
-/// `DescribeConfigs` and `AlterConfigs` share another. Topic probes, certificate user lookups and
-/// `Metadata`'s auto topic creations each use a client of their own, Fetch polls one per read
-/// slot, offset calls two per offset slot, the change log follower one, and the scan for the
-/// groups that hold offsets one more.
+/// `DescribeConfigs` and `AlterConfigs` share another. Topic probes, record waits, certificate user
+/// lookups and `Metadata`'s auto topic creations each use a client of their own, Fetch polls one
+/// per read slot, offset calls two per offset slot, the change log follower one, and the scan for
+/// the groups that hold offsets one more.
 ///
 /// Each client signs in at the metadata leader, and a view change or a refused call can move it to
 /// another node. So in a cluster, two clients can read replicas that are not at the same offset.
@@ -191,6 +194,9 @@ pub struct IggyBridge {
     fetch_pool: Arc<FetchPool>,
     /// The client of every topic probe, Fetch's and `ListOffsets`'. See `probe`.
     probe_client: LazyClient,
+    /// The waits in Iggy for the next record of a topic, on a client of their own. See
+    /// `wait_for_records`.
+    record_waits: RecordWaits,
     /// The client of every certificate user lookup. See `resolve`.
     lookup_client: LazyClient,
     /// The client of every auto topic creation. See `auto_create_kafka_topic`.
@@ -303,6 +309,7 @@ impl IggyBridge {
             config,
             produce_pool,
             probe_client: LazyClient::default(),
+            record_waits: RecordWaits::default(),
             lookup_client: LazyClient::default(),
             auto_create_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
@@ -543,6 +550,7 @@ impl IggyBridge {
             produce_clients,
             fetch_clients,
             probe_client,
+            record_wait_client,
             lookup_client,
             auto_create_client,
             offset_clients,
@@ -556,6 +564,7 @@ impl IggyBridge {
             self.produce_pool.close(),
             self.fetch_pool.close(),
             self.probe_client.close(),
+            self.record_waits.close(),
             self.lookup_client.close(),
             self.auto_create_client.close(),
             self.offset_pool.close(),
@@ -569,6 +578,7 @@ impl IggyBridge {
         produce_clients
             .and(fetch_clients)
             .and(probe_client)
+            .and(record_wait_client)
             .and(lookup_client)
             .and(auto_create_client)
             .and(offset_clients)
@@ -732,6 +742,7 @@ impl IggyBridge {
             fetch_pool: Arc::new(FetchPool::new(config.fetch_slots)),
             config,
             probe_client: LazyClient::default(),
+            record_waits: RecordWaits::default(),
             lookup_client: LazyClient::default(),
             offset_pool: OffsetPool::new(),
             group_index: GroupIndex::new(),

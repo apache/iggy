@@ -55,7 +55,8 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, COPY_OFF_WORKER_BYTES, decode_guarded, decode_request, encode_message,
     off_worker, respond_or_close,
 };
-use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, recent};
+use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, TopicProbed, recent};
+use crate::protocol::record_watch;
 use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
 };
@@ -313,6 +314,19 @@ fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
     (start..start + MAX_ROUND_TOPICS.min(count)).map(move |topic| topic % count)
 }
 
+/// A load of a probe of `topic`, for [`ProbeBoard::probe`](crate::protocol::probe_board::ProbeBoard::probe).
+/// A failed probe is the Kafka code that Fetch answers for it.
+pub(crate) fn probe_load(
+    bridge: &Arc<IggyBridge>,
+    topic: &str,
+) -> impl Future<Output = TopicProbed> + Send + 'static {
+    let (bridge, name) = (Arc::clone(bridge), topic.to_owned());
+    async move {
+        let probe = bridge.probe(&name).await;
+        probe.map(Arc::new).map_err(|error| refusal(&name, &error))
+    }
+}
+
 /// Waits for the next gateway write to any of the topics behind `writes`, then returns the topics
 /// written, at most [`MAX_ROUND_TOPICS`], each with the time of its write, and marks them seen.
 /// Pends while no write can come.
@@ -445,13 +459,7 @@ impl<'a> Fetch<'a> {
         since: Instant,
         deadline: Instant,
     ) -> Option<Arc<Snapshot>> {
-        let load = || {
-            let (bridge, name) = (Arc::clone(self.bridge), topic.to_owned());
-            async move {
-                let probe = bridge.probe(&name).await;
-                probe.map(Arc::new).map_err(|error| refusal(&name, &error))
-            }
-        };
+        let load = || probe_load(self.bridge, topic);
         self.state
             .probe_board
             .probe(topic, since, deadline, load)
@@ -510,6 +518,10 @@ impl<'a> Fetch<'a> {
             .iter()
             .map(|&topic| board.writes(topic))
             .collect();
+        // After the writes, so a watch that ends meanwhile sees this wait. See `record_watch`.
+        for &topic in &self.topics {
+            record_watch::start(self.bridge, board, topic);
+        }
         let mut missed = writes_since(&writes, probed_since);
         let mut turn = 0;
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.

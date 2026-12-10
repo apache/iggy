@@ -836,8 +836,13 @@ Limits:
   After that, Fetch polls it and the log warns once. Counters that drift read the same way.
   `ListOffsets` answers 6 for it all along, and warns too.
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
-  Produce that ends during the Fetch's first read. A native Iggy write wakes it at the next probe,
-  within about 200 ms.
+  Produce that ends during the Fetch's first read.
+- Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
+  soon as Iggy commits it. For each topic that Fetches wait on, the gateway holds a wait in Iggy
+  for the next record: one for each group of partitions with the same Iggy primary. A gateway
+  holds at most 32 of these record waits, on 1 more Iggy client. A topic without one, or whose
+  wait fails, sees the write at the next probe, within about 200 ms. A topic keeps its wait until
+  no Fetch waits on it for 2 s, plus up to 5 s while the wait is in Iggy.
 
 ### Connection config
 
@@ -1052,7 +1057,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot, and a `ListOffsets` request with lookups
   by time borrows one of those slots. The re-checks of stalled partitions run on the same clients,
   at most 32 at once on each, with no slot. Topic probes use 1
-  more. With auto topic creation on, creations use 1 more, opened at the first one.
+  more. Record waits use 1 more, opened at the first one. With auto topic creation on, creations
+  use 1 more, opened at the first one.
   Offset calls use 8 more: a commit client and a read client per offset slot. Reading Iggy's
   metadata change log uses 1 more, opened at startup. It reads the log every 250 ms. The listing of
   `DeleteGroups` uses 1 more, opened at the first one. Without `manage_servers`, the scan for the
@@ -1080,6 +1086,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 Fetches share topic probes: one `get_topic` per topic at a time, for all consumers together, on
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
+Each record that a record wait sees costs one more probe of its topic, shared with the Fetches
+that it wakes, and one new wait.
 
 ### Error mapping
 

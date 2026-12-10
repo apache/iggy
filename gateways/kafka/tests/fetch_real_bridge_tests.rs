@@ -544,6 +544,47 @@ async fn given_a_write_during_the_wait_when_fetching_should_return_early() {
     assert_eq!(values(partition), vec![Some(Bytes::from_static(b"late"))]);
 }
 
+/// Rounds of [`given_native_writes_during_waits_when_fetching_should_wake_at_once`].
+const WAKE_ROUNDS: i64 = 10;
+/// Half the probe interval. The probe rounds alone see a write up to 100 ms later, or more, so
+/// about half their wakes come later than this.
+const PROMPT_WAKE: Duration = Duration::from_millis(50);
+
+/// A write that does not come through this gateway, here from a native Iggy client, wakes a
+/// waiting Fetch through the record wait that the gateway holds in Iggy, not at the next probe.
+#[tokio::test]
+#[serial]
+async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = gateway_with_topic(&server, 1).await;
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    let mut late = Vec::new();
+    for offset in 0..WAKE_ROUNDS {
+        let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
+        let (response, written) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+            tokio::time::timeout(PROMPT, async {
+                while bridge.record_wait_use().0 == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the waiting Fetch gets a record wait");
+            // Time for the Fetch to wait and for the record wait to reach Iggy.
+            tokio::time::sleep(PROMPT_WAKE).await;
+            store(&server, 0, &[keyed(b"native")]).await;
+            Instant::now()
+        });
+        assert_eq!(offsets(only(&response)), vec![offset]);
+        let woke = written.elapsed();
+        if woke >= PROMPT_WAKE {
+            late.push(woke);
+        }
+    }
+    assert!(late.len() <= 2, "late wakes: {late:?}");
+}
+
 #[tokio::test]
 #[serial]
 async fn given_a_message_that_does_not_map_when_fetching_should_answer_minus_one_after_the_wait() {
