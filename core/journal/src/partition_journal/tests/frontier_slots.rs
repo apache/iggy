@@ -67,7 +67,10 @@ async fn the_two_slot_frontier_shares_no_magic_with_the_single_block_layout() {
 /// must refuse a frontier that gets either one wrong while the other holds.
 #[compio::test]
 async fn given_a_frontier_head_that_disagrees_with_the_data_when_reopening_should_refuse() {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let edits: [(&str, fn(&mut JournalState)); 2] = [
         ("head op", |state| state.head += 1),
         ("head checksum", |state| state.head_checksum ^= 1),

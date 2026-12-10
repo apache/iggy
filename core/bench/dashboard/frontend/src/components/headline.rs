@@ -53,11 +53,7 @@ pub fn headline_card(
         || NO_VALUE.to_owned(),
         |value| metric_value_text(headline.metric, value),
     );
-    let change = headline
-        .change
-        .as_ref()
-        .map(change_chip)
-        .unwrap_or_default();
+    let change = headline.change.as_ref().map_or_default(change_chip);
     kpi_card(
         label,
         Some(metric_hint(headline.metric)),

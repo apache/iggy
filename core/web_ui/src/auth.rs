@@ -23,7 +23,7 @@ use crate::models::IdentityInfo;
 const SESSION_KEY: &str = "iggy_session";
 
 /// The signed-in user's token, persisted so a reload keeps the session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub user_id: u32,
     pub access_token: String,
@@ -39,7 +39,8 @@ impl Session {
         let stored = storage.get_item(SESSION_KEY).ok()??;
         let session: Self = serde_json::from_str(&stored).ok()?;
         if session.is_expired() {
-            let _ = storage.remove_item(SESSION_KEY);
+            // An entry that stays is still expired, so the next restore drops it too.
+            let _: Option<()> = storage.remove_item(SESSION_KEY).ok();
             return None;
         }
         Some(session)
@@ -50,7 +51,7 @@ impl Session {
         let (Some(storage), Ok(json)) = (local_storage(), serde_json::to_string(self)) else {
             return;
         };
-        let _ = storage.set_item(SESSION_KEY, &json);
+        let _: Option<()> = storage.set_item(SESSION_KEY, &json).ok();
     }
 
     /// Removes this session from storage. Tabs share the stored session, so
@@ -65,10 +66,18 @@ impl Session {
             .flatten()
             .and_then(|stored| serde_json::from_str::<Self>(&stored).ok());
         if stored.is_none_or(|stored| stored.access_token == self.access_token) {
-            let _ = storage.remove_item(SESSION_KEY);
+            // Nothing else can clear an entry the browser refuses to remove, so
+            // a failure only means the next reload restores this session.
+            let _: Option<()> = storage.remove_item(SESSION_KEY).ok();
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Date::now is a positive millisecond count below 2^53, and the \
+                  cast drops the fraction of a second on purpose"
+    )]
     fn is_expired(&self) -> bool {
         let now_secs = (js_sys::Date::now() / 1000.0) as u64;
         self.expiry <= now_secs

@@ -15,5 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy message poll`: read messages from a partition or a consumer group.
 pub mod poll_messages;
+/// `iggy message send`.
 pub mod send_messages;

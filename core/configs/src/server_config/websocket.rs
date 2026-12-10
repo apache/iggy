@@ -33,10 +33,14 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::fmt::{Display, Formatter};
 
+/// The `[websocket]` section: the binary protocol listener over
+/// WebSocket.
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct WebSocketConfig {
+    /// Start the WebSocket listener.
     pub enabled: bool,
+    /// Bind address as `HOST:PORT`.
     pub address: String,
 
     /// Target minimum size of the frame read buffer. `None` keeps the
@@ -85,15 +89,22 @@ pub struct WebSocketConfig {
     #[serde(default)]
     pub accept_unmasked_frames: bool,
 
+    /// TLS for the WebSocket listener (WSS).
     #[serde(default)]
     pub tls: WebSocketTlsConfig,
 }
 
+/// The `[websocket.tls]` section.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct WebSocketTlsConfig {
+    /// Serve WSS in place of plain WebSocket.
     pub enabled: bool,
+    /// Make a temporary loopback certificate while `cert_file` does not
+    /// exist. When false, `cert_file` and `key_file` must both exist.
     pub self_signed: bool,
+    /// Path of the PEM certificate file, loaded when it exists.
     pub cert_file: String,
+    /// Path of the PEM private key file, read with `cert_file`.
     pub key_file: String,
 }
 

@@ -19,6 +19,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Generates a self-signed certificate for the given domain.
 /// Returns a tuple of (certificate chain, private key).
+///
+/// # Errors
+///
+/// Returns an error if `rcgen` cannot generate the certificate or if the
+/// generated key is not a valid private key.
 pub fn generate_self_signed_certificate(
     domain: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error>> {

@@ -31,7 +31,8 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use iggy::prelude::{
     DEFAULT_POLL_MAX_BYTES, DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, IggyByteSize,
-    IggyDuration, IggyError, IggyExpiry, MaxTopicSize, PollOptions, TransportProtocol,
+    IggyDuration, IggyError, IggyExpiry, MAX_PAYLOAD_SIZE, MaxTopicSize, PollOptions,
+    TransportProtocol,
 };
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE};
 use iggy_binary_protocol::requests::messages::{
@@ -44,7 +45,10 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag, not a state"
+)]
 pub struct IggyBenchArgs {
     /// Benchmark kind
     #[command(subcommand)]
@@ -175,6 +179,10 @@ impl IggyBenchArgs {
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only three of the many `IggyError` variants get a message that names the flag"
+    )]
     fn poll_options_error(&self, error: &IggyError) -> String {
         let duration = |micros| IggyDuration::from(Duration::from_micros(micros));
         match error {
@@ -216,10 +224,6 @@ impl IggyBenchArgs {
 
     pub fn transport(&self) -> &TransportProtocol {
         self.benchmark_kind.transport_command().transport()
-    }
-
-    pub fn nodelay(&self) -> bool {
-        self.benchmark_kind.transport_command().nodelay()
     }
 
     pub fn server_address(&self) -> &str {
@@ -283,6 +287,15 @@ impl IggyBenchArgs {
             }
         }
 
+        if self.producers() > 0 && self.message_size.max() > MAX_PAYLOAD_SIZE {
+            Self::command()
+                .error(
+                    ErrorKind::ValueValidation,
+                    format!("--message-size must be at most {MAX_PAYLOAD_SIZE} bytes"),
+                )
+                .exit();
+        }
+
         if self.high_level_api && !self.messages_per_batch.is_fixed() {
             Self::command()
                 .error(
@@ -312,6 +325,10 @@ impl IggyBenchArgs {
     }
 
     // Used only for generation of unique directory name
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`IggyBenchArgs::validate` sets `message_batches` when `total_data` is unset"
+    )]
     pub fn data_volume_identifier(&self) -> String {
         self.total_data().map_or_else(
             || self.message_batches().unwrap().to_string(),

@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -41,6 +40,8 @@ from .utils import (
     MAX_USERNAME_BYTES,
     MIN_PASSWORD_BYTES,
     MIN_USERNAME_BYTES,
+    NEVER_EXPIRE,
+    create_personal_access_token,
     get_http_server_config,
     get_quic_server_config,
     get_server_config,
@@ -49,38 +50,6 @@ from .utils import (
     wait_for_ping,
     wait_for_server,
 )
-
-# IggyExpiry::NeverExpire serializes as u64::MAX.
-NEVER_EXPIRE = 18446744073709551615
-
-
-def _create_personal_access_token(
-    api: str,
-    username: str,
-    password: str,
-    name: str,
-    expiry: int,
-) -> tuple[str, str]:
-    login_req = urllib.request.Request(  # noqa: S310
-        f"{api}/users/login",
-        data=json.dumps({"username": username, "password": password}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(login_req, timeout=10) as response:  # noqa: S310
-        jwt = json.loads(response.read())["access_token"]["token"]
-    create_req = urllib.request.Request(  # noqa: S310
-        f"{api}/personal-access-tokens",
-        data=json.dumps({"name": name, "expiry": expiry}).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {jwt}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(create_req, timeout=10) as response:  # noqa: S310
-        personal_access_token = json.loads(response.read())["token"]
-    return jwt, personal_access_token
 
 
 def _delete_personal_access_token(api: str, jwt: str, name: str) -> None:
@@ -337,7 +306,7 @@ class TestLoginIdentity:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        jwt, personal_access_token = _create_personal_access_token(
+        jwt, personal_access_token = create_personal_access_token(
             api, "iggy", "iggy", name, NEVER_EXPIRE
         )
 
@@ -379,7 +348,7 @@ class TestLoginIdentity:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        jwt, personal_access_token = _create_personal_access_token(
+        jwt, personal_access_token = create_personal_access_token(
             api, "iggy", "iggy", name, 1
         )
 
@@ -403,7 +372,7 @@ class TestLoginIdentity:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        jwt, personal_access_token = _create_personal_access_token(
+        jwt, personal_access_token = create_personal_access_token(
             api, "iggy", "iggy", name, NEVER_EXPIRE
         )
         _delete_personal_access_token(api, jwt, name)
@@ -425,7 +394,7 @@ class TestLoginIdentity:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        _, personal_access_token = _create_personal_access_token(
+        _, personal_access_token = create_personal_access_token(
             api, username, password, name, NEVER_EXPIRE
         )
 
@@ -451,7 +420,7 @@ class TestLoginIdentity:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        _, personal_access_token = _create_personal_access_token(
+        _, personal_access_token = create_personal_access_token(
             api, username, password, name, NEVER_EXPIRE
         )
 

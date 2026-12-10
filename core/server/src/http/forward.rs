@@ -32,7 +32,11 @@
 //! `iggy-partition-route` header only after the owner refused it without
 //! admitting it and the partition's view names another primary. The hop target
 //! serves exactly that partition or refuses with `NotPrimary`, which proves
-//! nothing was admitted, and never relays. A write whose caller holds no
+//! nothing was admitted, and never relays. The route names the configuration
+//! epoch of the primary it was chosen by, and a hop target of a partition that
+//! moved refuses a route of another epoch than its own the same way, so a
+//! target that lags a move never serves for the voters that replaced it. A
+//! write whose caller holds no
 //! session on the contacted node looks the primary up first instead, because
 //! serving it there would first Register a session. A hop target's
 //! `NotPrimary` names the primary of its own view of the group, so a contacted
@@ -104,6 +108,8 @@ use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::{IggyError, IggyTimestamp, erase_buffer};
 use message_bus::MessageBus;
 use message_bus::transports::tls::load_pem;
+
+use metadata::impls::metadata::StreamsFrontend;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -118,7 +124,7 @@ use crate::dispatch::reads::hold_for_frontier;
 use crate::http::admission::{RelayTargetRefusal, RelayTargets};
 use crate::http::error::{
     CustomError, PartitionWriteError, ReadError, coded_error_response, error_response,
-    forward_busy, gateway_timeout_response, primary_http_socket, relay_refused, with_retry_after,
+    forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
 use crate::http::extractor::{bearer_token, credential_key, resolve_credential};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
@@ -139,7 +145,7 @@ const FORWARDED_HEADER: HeaderName = HeaderName::from_static("iggy-forwarded");
 const FORWARDED_VALUE: HeaderValue = HeaderValue::from_static("1");
 
 /// The relay inputs a contacted node chose for a partition request, as
-/// `<partition_id>,<incarnation>,<owner_generation>,<metadata_op>,<budget_ms>`.
+/// `<partition_id>,<incarnation>,<owner_generation>,<metadata_op>,<configuration_epoch>,<budget_ms>`.
 const PARTITION_ROUTE_HEADER: HeaderName = HeaderName::from_static("iggy-partition-route");
 
 /// The contacted node's proof of the route, the method, the path and query,
@@ -151,8 +157,9 @@ const RELAY_PROOF_HEADER: HeaderName = HeaderName::from_static("iggy-relay-proof
 /// it can tell a cluster misconfiguration from the caller's own 403.
 const RELAY_REFUSAL_HEADER: HeaderName = HeaderName::from_static("iggy-relay-refusal");
 
-/// The view and primary of a partition group as a hop target that refused a
-/// relay with `NotPrimary` sees them, as `<view>,<replica>`.
+/// The configuration epoch, view and primary of a partition group as a hop
+/// target that refused a relay with `NotPrimary` sees them, as
+/// `<configuration_epoch>,<view>,<replica>`.
 const PARTITION_PRIMARY_HEADER: HeaderName = HeaderName::from_static("iggy-partition-primary");
 
 /// Internal route on which the metadata primary answers its commit floor to
@@ -238,6 +245,8 @@ const RELAYED_RESPONSE_HEADERS: [HeaderName; 5] = [
 pub(in crate::http) struct PartitionRoute {
     pub(in crate::http) partition_id: u32,
     pub(in crate::http) context: PartitionContext,
+    /// The epoch of the primary the contacted node relayed to.
+    configuration_epoch: u64,
     budget: Duration,
 }
 
@@ -245,11 +254,12 @@ impl fmt::Display for PartitionRoute {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{},{},{},{},{}",
+            "{},{},{},{},{},{}",
             self.partition_id,
             self.context.incarnation,
             self.context.owner_generation,
             self.context.metadata_op,
+            self.configuration_epoch,
             self.budget.as_millis()
         )
     }
@@ -259,20 +269,16 @@ impl FromStr for PartitionRoute {
     type Err = IggyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        fn number<T: FromStr>(field: Option<&str>) -> Result<T, IggyError> {
-            field
-                .and_then(parse_decimal)
-                .ok_or(IggyError::InvalidCommand)
-        }
         let mut fields = value.split(',');
         let route = Self {
-            partition_id: number(fields.next())?,
+            partition_id: decimal_field(fields.next())?,
             context: PartitionContext {
-                incarnation: number(fields.next())?,
-                owner_generation: number(fields.next())?,
-                metadata_op: number(fields.next())?,
+                incarnation: decimal_field(fields.next())?,
+                owner_generation: decimal_field(fields.next())?,
+                metadata_op: decimal_field(fields.next())?,
             },
-            budget: Duration::from_millis(number(fields.next())?),
+            configuration_epoch: decimal_field(fields.next())?,
+            budget: Duration::from_millis(decimal_field(fields.next())?),
         };
         if fields.next().is_some() {
             return Err(IggyError::InvalidCommand);
@@ -281,23 +287,31 @@ impl FromStr for PartitionRoute {
     }
 }
 
-/// The primary of one view of a partition group.
+/// The primary of one view of one voter set of a partition group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartitionPrimary {
+    configuration_epoch: u64,
     view: u32,
     replica: u8,
 }
 
 impl PartitionPrimary {
-    /// `hint` when it names a newer view than this one.
+    /// `hint` when it names a newer epoch, or a newer view of this epoch. A
+    /// sealed source can pass the views of the voters that replaced it.
     fn newer(self, hint: Option<Self>) -> Option<Self> {
-        hint.filter(|hint| hint.view > self.view)
+        hint.filter(|hint| {
+            (hint.configuration_epoch, hint.view) > (self.configuration_epoch, self.view)
+        })
     }
 }
 
 impl fmt::Display for PartitionPrimary {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{},{}", self.view, self.replica)
+        write!(
+            formatter,
+            "{},{},{}",
+            self.configuration_epoch, self.view, self.replica
+        )
     }
 }
 
@@ -305,11 +319,16 @@ impl FromStr for PartitionPrimary {
     type Err = IggyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (view, replica) = value.split_once(',').ok_or(IggyError::InvalidCommand)?;
-        Ok(Self {
-            view: parse_decimal(view).ok_or(IggyError::InvalidCommand)?,
-            replica: parse_decimal(replica).ok_or(IggyError::InvalidCommand)?,
-        })
+        let mut fields = value.split(',');
+        let primary = Self {
+            configuration_epoch: decimal_field(fields.next())?,
+            view: decimal_field(fields.next())?,
+            replica: decimal_field(fields.next())?,
+        };
+        if fields.next().is_some() {
+            return Err(IggyError::InvalidCommand);
+        }
+        Ok(primary)
     }
 }
 
@@ -561,6 +580,20 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
     if request.hop == PartitionHop::Unrouted {
         return serve_locally().await;
     }
+    if let PartitionHop::Target(route) = request.hop
+        && (route.configuration_epoch != 0
+            || state
+                .shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .requires_epoch_routes(namespace))
+        && let Some(primary) = partition_primary(state, namespace, request.deadline).await
+        && primary.configuration_epoch != route.configuration_epoch
+    {
+        return Ok(not_primary(Some(primary)));
+    }
     let target = matches!(request.hop, PartitionHop::Target(_));
     let mut local_first = target || first == FirstAttempt::Local;
     let out_of_time =
@@ -611,13 +644,7 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
             let mut primary = primary;
             loop {
                 let relayed = relay_to_primary(
-                    state,
-                    request,
-                    namespace,
-                    primary.replica,
-                    context,
-                    effect,
-                    &mut guard,
+                    state, request, namespace, primary, context, effect, &mut guard,
                 )
                 .await;
                 match relayed {
@@ -656,7 +683,7 @@ pub(in crate::http) async fn require_local_primary(
 }
 
 /// Relay a request the owner here refused to `primary`, the partition primary
-/// of this replica's view. [`AttemptOutcome::Retry`] when the roster has no
+/// of this replica's view, under its epoch. [`AttemptOutcome::Retry`] when the roster has no
 /// HTTP address for it, or when the target proved it admitted nothing: the
 /// caller then serves the request here again, or relays it to the primary of
 /// the newer view the target named.
@@ -664,7 +691,7 @@ async fn relay_to_primary(
     state: &HttpInner,
     request: &PartitionRequest,
     namespace: IggyNamespace,
-    primary: u8,
+    primary: PartitionPrimary,
     context: PartitionContext,
     effect: PartitionEffect,
     guard: &mut Option<ForwardGuard>,
@@ -672,7 +699,7 @@ async fn relay_to_primary(
     let Some(relay_key) = &state.forward.relay_key else {
         return AttemptOutcome::Relay(not_admitted());
     };
-    let Some(socket) = primary_http_socket(&state.roster, primary) else {
+    let Some(socket) = state.node_http_socket(primary.replica) else {
         return AttemptOutcome::Retry(None);
     };
     let Ok(partition_id) = u32::try_from(namespace.partition_id()) else {
@@ -711,6 +738,7 @@ async fn relay_to_primary(
     let route = PartitionRoute {
         partition_id,
         context,
+        configuration_epoch: primary.configuration_epoch,
         budget: remaining.saturating_sub(RELAY_MARGIN),
     };
     let url = format!(
@@ -1465,9 +1493,7 @@ fn error_code(body: &[u8]) -> Option<u32> {
 /// and the static roster. `None` mid-election or when the roster has no HTTP
 /// address for the primary.
 fn primary_socket(state: &HttpInner) -> Option<SocketAddr> {
-    let consensus = state.shard.plane.metadata().consensus.as_ref()?;
-    let primary_index = consensus.primary_index(consensus.view());
-    primary_http_socket(&state.roster, primary_index)
+    state.node_http_socket(state.metadata_primary_node()?)
 }
 
 /// Read the relay marker and the partition route of a request. Only a marked
@@ -1544,7 +1570,12 @@ async fn partition_primary(
         .await
         .ok()??
     {
-        PartitionReadReply::Primary { view, primary } => Some(PartitionPrimary {
+        PartitionReadReply::Primary {
+            configuration_epoch,
+            view,
+            primary,
+        } => Some(PartitionPrimary {
+            configuration_epoch,
             view,
             replica: primary,
         }),
@@ -1559,7 +1590,7 @@ fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
         .metadata()
         .consensus
         .as_ref()
-        .is_none_or(|consensus| consensus.replica() == replica)
+        .is_none_or(|consensus| consensus.node_id() == replica)
 }
 
 /// The refusal that proves nothing was admitted, safe to re-issue anywhere.
@@ -1683,6 +1714,13 @@ impl Drop for ForwardGuard {
 struct PinnedCertVerifier {
     pinned: CertificateDer<'static>,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+/// One comma-separated field of a relay header, as [`parse_decimal`] reads it.
+fn decimal_field<T: FromStr>(field: Option<&str>) -> Result<T, IggyError> {
+    field
+        .and_then(parse_decimal)
+        .ok_or(IggyError::InvalidCommand)
 }
 
 impl ServerCertVerifier for PinnedCertVerifier {

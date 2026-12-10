@@ -52,7 +52,9 @@ pub const S3_SERVICE: &str = "s3";
 /// `Debug` shows no value, so the keys never reach a log line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
+    /// The public id of the key, which each request names.
     pub access_key_id: String,
+    /// The secret key, which derives the signing key and is never sent.
     pub secret_access_key: String,
     /// The token of temporary credentials, which the store checks together
     /// with the keys.
@@ -139,7 +141,7 @@ pub fn authorization(
     let mut canonical_headers = String::new();
     for (name, value) in &headers {
         // Writing to a `String` cannot fail.
-        let _ = writeln!(canonical_headers, "{name}:{value}");
+        let _: Option<()> = writeln!(canonical_headers, "{name}:{value}").ok();
     }
     let canonical_request = format!(
         "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",

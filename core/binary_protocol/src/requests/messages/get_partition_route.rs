@@ -25,8 +25,11 @@ use crate::{WireError, WireIdentifier};
 /// [`PartitionRouteResponse`](crate::responses::messages::PartitionRouteResponse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetPartitionRouteRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition id within the topic.
     pub partition_id: u32,
 }
 

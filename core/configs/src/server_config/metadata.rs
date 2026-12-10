@@ -92,10 +92,11 @@ pub const DEFAULT_METADATA_CLIENTS_TABLE_MAX: usize = 8192;
 /// register no sessions at all.
 pub const MIN_METADATA_CLIENTS_TABLE_MAX: usize = 2;
 
-/// Upper bound on `clients_table_max`. Every slot is preallocated for the
-/// table's whole lifetime whether or not it holds a live client, so this caps
-/// fixed per-shard table memory; 8x the default is far past any real client
-/// population and a likely unit typo.
+/// Upper bound on `clients_table_max`.
+///
+/// Every slot is preallocated for the table's whole lifetime whether or not it
+/// holds a live client, so this caps fixed per-shard table memory; 8x the
+/// default is far past any real client population and a likely unit typo.
 pub const MAX_METADATA_CLIENTS_TABLE_MAX: usize = 1 << 16;
 
 /// Mirrors `metadata::change_log::DEFAULT_RESOURCE_CAPACITY`, the records of
@@ -138,8 +139,8 @@ pub struct MetadataConfig {
     /// committed registry limit.
     pub clients_table_max: usize,
 
-    /// Cap on the partitions of all streams and topics. A CreateTopic or
-    /// CreatePartitions that would exceed it is rejected with
+    /// Cap on the partitions of all streams and topics. A `CreateTopic` or
+    /// `CreatePartitions` that would exceed it is rejected with
     /// `PartitionsLimitReached` before it enters consensus. Zero is no cap.
     ///
     /// The metadata primary checks it with its own value, so every node needs
@@ -246,10 +247,20 @@ impl Validatable<ConfigurationError> for MetadataConfig {
 }
 
 /// Zero fails validation, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_change_log_resource_capacity() -> usize {
     SERVER_CONFIG.metadata.change_log_resource_capacity as usize
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_change_log_activity_capacity() -> usize {
     SERVER_CONFIG.metadata.change_log_activity_capacity as usize
 }

@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use super::*;
 
 fn node(name: &str, id: u8) -> ClusterNodeConfig {
@@ -111,29 +116,29 @@ fn given_join_with_one_malformed_field_when_validating_should_refuse() {
     type BreakField = fn(&mut ClusterJoinConfig);
     let cases: [(&str, BreakField); 13] = [
         ("hostname seed", |join| {
-            join.seeds[0] = "node-0:18070".to_owned()
+            join.seeds[0] = "node-0:18070".to_owned();
         }),
         ("seed without port", |join| {
-            join.seeds[0] = "127.0.0.1".to_owned()
+            join.seeds[0] = "127.0.0.1".to_owned();
         }),
         ("seed port 0", |join| {
-            join.seeds[0] = "127.0.0.1:0".to_owned()
+            join.seeds[0] = "127.0.0.1:0".to_owned();
         }),
         ("unspecified seed", |join| {
-            join.seeds[0] = "0.0.0.0:18070".to_owned()
+            join.seeds[0] = "0.0.0.0:18070".to_owned();
         }),
         ("no seed", |join| join.seeds.clear()),
         ("duplicate seed", |join| {
-            join.seeds[1] = "127.0.0.1:18070".to_owned()
+            join.seeds[1] = "127.0.0.1:18070".to_owned();
         }),
         ("hostname endpoint", |join| {
-            join.endpoint = "node-2:18072".to_owned()
+            join.endpoint = "node-2:18072".to_owned();
         }),
         ("unspecified endpoint", |join| {
-            join.endpoint = "[::]:18072".to_owned()
+            join.endpoint = "[::]:18072".to_owned();
         }),
         ("endpoint of a roster node", |join| {
-            join.endpoint = "127.0.0.1:18071".to_owned()
+            join.endpoint = "127.0.0.1:18071".to_owned();
         }),
         ("endpoint of a mapped roster node", |join| {
             join.endpoint = "[::ffff:127.0.0.1]:18070".to_owned();

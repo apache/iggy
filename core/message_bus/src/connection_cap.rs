@@ -21,10 +21,10 @@
 //! socket therefore carries a [`ConnectionPermit`] to its owning shard, and
 //! the permit frees its slot on drop.
 //!
-//! The count is a process-wide static, because one node runs per process. A
-//! permit that pointed at its count would add 16 bytes to the client setup
-//! frames, and every slot of every shard inbox pays for the largest frame.
+//! One node runs per process. Its cap uses a single static counter. After
+//! delegation the permit also holds the gauge of the shard serving the socket.
 
+use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,9 +77,9 @@ impl ConnectionCap {
                 return None;
             }
         } else {
-            LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+            let _: usize = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         }
-        Some(ConnectionPermit { _private: () })
+        Some(ConnectionPermit { shard: None })
     }
 
     fn log_refusal(&self, live: usize, max: usize, now: Instant) {
@@ -110,12 +110,27 @@ impl ConnectionCap {
 #[derive(Debug)]
 #[must_use = "dropping the permit frees the slot at once"]
 pub struct ConnectionPermit {
-    _private: (),
+    shard: Option<Gauge>,
+}
+
+impl ConnectionPermit {
+    /// # Panics
+    ///
+    /// Panics if the socket already has an assigned shard.
+    pub fn on_shard(mut self, gauge: &Gauge) -> Self {
+        assert!(self.shard.is_none(), "socket already assigned to a shard");
+        self.shard = Some(gauge.clone());
+        let _: i64 = gauge.inc();
+        self
+    }
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        if let Some(shard) = &self.shard {
+            let _: i64 = shard.dec();
+        }
+        let _: usize = LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -162,16 +177,16 @@ mod tests {
             "the first refusal warns"
         );
 
-        let events = logged_events(|| cap.log_refusal(2, 2, just_before));
+        let just_before_events = logged_events(|| cap.log_refusal(2, 2, just_before));
         assert_eq!(
-            refusal_warnings(&events),
+            refusal_warnings(&just_before_events),
             [],
             "a refusal 1 ns before the interval ends is only counted"
         );
 
-        let events = logged_events(|| cap.log_refusal(3, 2, at_interval));
+        let at_interval_events = logged_events(|| cap.log_refusal(3, 2, at_interval));
         assert_eq!(
-            refusal_warnings(&events),
+            refusal_warnings(&at_interval_events),
             [(Level::WARN, [Some("3"), Some("2"), Some("2")])],
             "a refusal at the end of the interval warns with both refusals since the last warning"
         );

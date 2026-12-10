@@ -37,7 +37,8 @@ pub fn PermissionsEditor(
 ) -> Element {
     let session = use_session();
     let streams = use_resource(move || async move {
-        lists_generation();
+        // Read to subscribe, so a new generation reloads the list.
+        let _: u32 = lists_generation();
         let mut streams = api_client(session).streams().await?;
         streams.sort_by_key(|stream| stream.id);
         Ok::<_, ApiError>(streams)
@@ -70,9 +71,12 @@ pub fn PermissionsEditor(
     });
     let topic = use_memo(move || {
         let topics = topics.read();
-        let topics = topics_of(&topics, stream().map(|stream| stream.id))?
-            .as_ref()
-            .ok()?;
+        let topics = topics_of(
+            topics.as_ref().and_then(Option::as_ref),
+            stream().map(|stream| stream.id),
+        )?
+        .as_ref()
+        .ok()?;
         chosen_topic()
             .and_then(|chosen| find_by_id(topics, chosen, |topic| topic.id))
             .or_else(|| topics.first())
@@ -88,15 +92,15 @@ pub fn PermissionsEditor(
     let (stream_list, stream_status) = match &*streams_read {
         None => (&[][..], Some(rsx! { Loading {} })),
         Some(Err(error)) => (&[][..], Some(rsx! { ErrorView { error: error.clone() } })),
-        Some(Ok(streams)) => (streams.as_slice(), None),
+        Some(Ok(loaded)) => (loaded.as_slice(), None),
     };
     let customized: Vec<String> = draft
         .read()
         .customized_streams()
         .into_iter()
         .map(|id| {
-            find_by_id(stream_list, id, |stream: &Stream| stream.id)
-                .map_or_else(|| format!("#{id}"), |stream| stream.name.clone())
+            find_by_id(stream_list, id, |listed: &Stream| listed.id)
+                .map_or_else(|| format!("#{id}"), |listed| listed.name.clone())
         })
         .collect();
     let topics_read = topics.read();
@@ -161,17 +165,17 @@ pub fn PermissionsEditor(
         if let Some(stream) = stream() {
             fieldset { class: "permissions",
                 legend { "Topic permissions" }
-                match topics_of(&topics_read, Some(stream.id)) {
+                match topics_of(topics_read.as_ref().and_then(Option::as_ref), Some(stream.id)) {
                     None => rsx! { Loading {} },
                     Some(Err(error)) => rsx! { ErrorView { error: error.clone() } },
-                    Some(Ok(topics)) if topics.is_empty() => rsx! {
+                    Some(Ok(loaded)) if loaded.is_empty() => rsx! {
                         p { class: "muted", "This stream has no topics." }
                     },
-                    Some(Ok(topics)) => rsx! {
+                    Some(Ok(loaded)) => rsx! {
                         select {
                             aria_label: "Topic",
                             onchange: move |event| chosen_topic.set(event.value().parse().ok()),
-                            for listed in topics {
+                            for listed in loaded {
                                 option {
                                     key: "{listed.id}",
                                     value: "{listed.id}",
@@ -238,11 +242,11 @@ fn find_by_id<T>(items: &[T], id: u32, item_id: impl Fn(&T) -> u32) -> Option<&T
 /// topics stay until the new ones arrive, and a click on them would grant on
 /// the wrong topic.
 fn topics_of(
-    loaded: &Option<Option<StreamTopics>>,
+    loaded: Option<&StreamTopics>,
     stream_id: Option<u32>,
 ) -> Option<&Result<Vec<Topic>, ApiError>> {
     match loaded {
-        Some(Some((owner, topics))) if Some(*owner) == stream_id => Some(topics),
+        Some((owner, topics)) if Some(*owner) == stream_id => Some(topics),
         _ => None,
     }
 }

@@ -15,12 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreatePartitions`, code 402.
 pub mod create_partitions;
+/// `CreatePartitionsWithAssignments`, operation 65: a `CreatePartitions` request with the
+/// assignments that the metadata primary chose. No client sends it.
 pub mod create_partitions_with_assignments;
+/// `DeletePartitions`, code 403.
 pub mod delete_partitions;
+/// `GetPartitions`, code 404: one page of the partitions of a topic.
 pub mod get_partitions;
+/// `InstallConsumerGroupOwner`, operation 167: a partition fence that names the owner of a
+/// consumer group partition. No client sends it.
 pub mod install_consumer_group_owner;
+/// `RetireConsumerGroupOwners`, operation 169: the live consumer group catalog that retires the
+/// fences of deleted groups. No client sends it.
 pub mod retire_consumer_group_owners;
+/// `TransitionPartitionHistory`, operation 168: the terminal fence of a partition incarnation
+/// that metadata deletes. No client sends it.
 pub mod transition_partition_history;
 
 pub use crate::primitives::partition_assignment::CreatedPartitionAssignment;

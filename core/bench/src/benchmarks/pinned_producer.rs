@@ -25,7 +25,7 @@ use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::{IggyError, MaxTopicSize};
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct PinnedProducerBenchmark {
@@ -56,7 +56,7 @@ impl Benchmarkable for PinnedProducerBenchmark {
         let producer_futures = build_producer_futures(client_factory, &args, warmup);
 
         for fut in producer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

@@ -205,6 +205,25 @@ pub fn test_partition_with_replicas(replica_count: u8) -> IggyPartition<IggyMess
     test_partition_with_pipeline(replica_count, LocalPipeline::new())
 }
 
+/// On a cloneable bus, as entering a configuration needs one.
+pub fn test_partition_on_shared_bus(replica_count: u8) -> IggyPartition<Rc<IggyMessageBus>> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        replica_count,
+        namespace.inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    )
+}
+
 pub fn test_partition_with_pipeline(
     replica_count: u8,
     pipeline: LocalPipeline,
@@ -713,6 +732,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
     const TEST_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
     crate::PreparedPrimaryTransfer {
         created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
@@ -760,7 +780,7 @@ async fn commit_on_heartbeat(
     commit: u64,
 ) {
     let group = partition.namespace().inner();
-    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0);
+    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0, 0);
     assert!(matches!(
         partition.consensus().handle_commit(&heartbeat),
         consensus::CommitOutcome::Advanced

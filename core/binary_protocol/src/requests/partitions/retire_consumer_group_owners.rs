@@ -20,6 +20,7 @@ use bytes::{BufMut, BytesMut};
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
 
+/// Most live group ids that one catalog carries. Decode refuses a larger count.
 pub const CONSUMER_GROUP_OWNERS_MAX: u32 = 1 << 20;
 
 /// Committed metadata proves IDs below the allocation boundary absent from the
@@ -32,15 +33,23 @@ pub const CONSUMER_GROUP_OWNERS_MAX: u32 = 1 << 20;
 /// catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetireConsumerGroupOwnersRequest {
+    /// Partition incarnation that the catalog applies to.
     pub incarnation: u64,
+    /// Metadata op that committed the catalog. Decode refuses zero.
     pub metadata_op: u64,
+    /// Allocation boundary: every group id below it was allocated.
     pub next_group_id: u64,
+    /// Group ids that still live, strictly ascending and below `next_group_id`, at most
+    /// [`CONSUMER_GROUP_OWNERS_MAX`].
     pub live_group_ids: Vec<u64>,
 }
 
 impl RetireConsumerGroupOwnersRequest {
+    /// Wire size in bytes before the id list: three little-endian `u64` fields and the `u32`
+    /// count.
     pub const PREFIX_SIZE: usize = 3 * size_of::<u64>() + size_of::<u32>();
 
+    /// Whether the catalog proves `group_id` deleted: below `next_group_id` and not live.
     #[must_use]
     pub fn retires(&self, group_id: u64) -> bool {
         group_id < self.next_group_id && self.live_group_ids.binary_search(&group_id).is_err()
@@ -56,6 +65,11 @@ impl WireEncode for RetireConsumerGroupOwnersRequest {
         buf.put_u64_le(self.incarnation);
         buf.put_u64_le(self.metadata_op);
         buf.put_u64_le(self.next_group_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "the catalog holds the live consumer groups of one topic, far below \
+                      `u32::MAX`, and `encode` has no error path"
+        )]
         buf.put_u32_le(
             u32::try_from(self.live_group_ids.len()).expect("bounded live group catalog"),
         );

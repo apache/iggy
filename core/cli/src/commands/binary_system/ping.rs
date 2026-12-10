@@ -24,12 +24,15 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use tracing::{Level, event};
 
+/// Pings the server and prints the round-trip times.
 pub struct PingCmd {
     count: u32,
 }
 
 impl PingCmd {
-    pub fn new(count: u32) -> Self {
+    /// Creates the command that sends `count` pings.
+    #[must_use]
+    pub const fn new(count: u32) -> Self {
         Self { count }
     }
 }
@@ -39,7 +42,7 @@ struct PingStats {
 }
 
 impl PingStats {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { samples: vec![] }
     }
 
@@ -47,7 +50,7 @@ impl PingStats {
         self.samples.push(ping_duration.as_nanos());
     }
 
-    fn count(&self) -> usize {
+    const fn count(&self) -> usize {
         self.samples.len()
     }
 
@@ -63,6 +66,12 @@ impl PingStats {
         (min, avg, max)
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "ping times in nanoseconds and the sample count stay far below 2^52, and a standard deviation is not negative and not above the largest ping"
+    )]
     fn get_stats(&self) -> (u128, u128, u128, u128) {
         let (min, avg, max) = self.get_min_avg_max();
 
@@ -82,6 +91,10 @@ impl PingStats {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "ping times in nanoseconds stay far below 2^52"
+)]
 fn nano_to_ms(nanoseconds: u128) -> f64 {
     nanoseconds as f64 / 1_000_000.0
 }
@@ -160,7 +173,10 @@ mod tests {
         ping_stats.add(&Duration::from_millis(9));
 
         assert_eq!(ping_stats.count(), 2);
-        assert_eq!(ping_stats.get_min_avg_max(), (1000000, 5000000, 9000000));
+        assert_eq!(
+            ping_stats.get_min_avg_max(),
+            (1_000_000, 5_000_000, 9_000_000)
+        );
     }
 
     #[test]
@@ -181,10 +197,10 @@ mod tests {
     fn should_format_stats() {
         let mut ping_stats = PingStats::new();
 
-        ping_stats.add(&Duration::from_nanos(1322444));
-        ping_stats.add(&Duration::from_nanos(3457432));
-        ping_stats.add(&Duration::from_nanos(5343270));
-        ping_stats.add(&Duration::from_nanos(7837541));
+        ping_stats.add(&Duration::from_nanos(1_322_444));
+        ping_stats.add(&Duration::from_nanos(3_457_432));
+        ping_stats.add(&Duration::from_nanos(5_343_270));
+        ping_stats.add(&Duration::from_nanos(7_837_541));
 
         assert_eq!(
             format!("{ping_stats}"),

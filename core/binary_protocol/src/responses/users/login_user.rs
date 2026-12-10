@@ -27,6 +27,7 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityResponse {
+    /// Id of the authenticated user.
     pub user_id: u32,
 }
 

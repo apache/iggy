@@ -29,6 +29,7 @@ use crate::transports::{ActorContext, TransportConn};
 use crate::{ConnectionPermit, IggyMessageBus};
 use async_channel::Receiver;
 use compio::net::TcpStream;
+use compio::runtime::JoinHandle;
 use futures::FutureExt;
 use iggy_binary_protocol::{Command, GenericHeader};
 use server_common::Message;
@@ -41,7 +42,6 @@ use tracing::{debug, info, warn};
 ///
 /// The replica plane applies the same socket options inside its install
 /// scaffold (`super::replica::install_replica_inbound` / `_outbound`).
-#[allow(clippy::future_not_send)]
 pub fn install_client_tcp(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,
@@ -74,7 +74,6 @@ pub fn install_client_tcp(
 /// `permit` is the connection's slot in the node's connection cap, or `None`
 /// for a connection that does not count (QUIC). The transport task holds it,
 /// so the slot frees on every exit path once the socket is closed.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub fn install_client_conn<C: TransportConn>(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,
@@ -122,101 +121,26 @@ pub fn install_client_conn<C: TransportConn>(
         peer: peer_fmt,
     };
 
-    let bus_for_transport = Rc::clone(bus);
-    let aborted_transport = Rc::clone(&install_aborted);
-    let token_for_transport = Rc::clone(&install_token);
-    let transport_handle = compio::runtime::spawn(async move {
-        // Bound first so it drops last, after `conn` has closed the socket.
-        let _permit = permit;
-        // Scopeguard so the registry slot is evicted on PANIC as well as
-        // clean exit. compio's `spawn` wraps the future with
-        // `AssertUnwindSafe(future).catch_unwind()` which silently swallows
-        // panics; without this guard a panicking client transport would
-        // leak its slot and the next reconnect from the same client id
-        // would be rejected as a duplicate.
-        let _cleanup = scopeguard::guard((), |()| {
-            if aborted_transport.get() || bus_for_transport.is_shutting_down() {
-                return;
-            }
-            let Some(token) = token_for_transport.get() else {
-                return;
-            };
-            bus_for_transport
-                .clients()
-                .remove_if_token_matches(client_id, token);
-            bus_for_transport.remove_client_meta(client_id, token);
-        });
-        conn.run(ctx).await;
-    });
+    let transport_handle = spawn_client_transport(
+        bus,
+        client_id,
+        conn,
+        ctx,
+        permit,
+        &install_aborted,
+        &install_token,
+    );
 
-    let bus_for_dispatch = Rc::clone(bus);
-    let bus_for_dispatch_guard = Rc::clone(bus);
-    let bus_token_dispatch = bus.token();
-    let bus_token_dispatch_guard = bus.token();
-    let conn_token_dispatch = conn_token;
-    let aborted_dispatch = Rc::clone(&install_aborted);
-    let aborted_dispatch_guard = Rc::clone(&install_aborted);
-    let token_for_dispatch = Rc::clone(&install_token);
-    let token_for_dispatch_guard = Rc::clone(&install_token);
+    let dispatch_handle = spawn_client_dispatch(
+        bus,
+        client_id,
+        in_rx,
+        on_request,
+        conn_token,
+        &install_aborted,
+        &install_token,
+    );
     let close_peer_timeout = bus.config().close_peer_timeout;
-    let dispatch_handle = compio::runtime::spawn(async move {
-        // Scopeguard mirroring the transport-side cleanup so a panic
-        // inside the dispatch loop (most likely from a panicking
-        // `on_request` handler) still evicts the registry slot and the
-        // `client_meta` entry. compio's `spawn` wraps the future in
-        // `AssertUnwindSafe(future).catch_unwind()` which silently
-        // swallows panics; without this guard a panicking handler would
-        // leave an orphan registry slot + `client_meta` until the
-        // transport noticed a half-open socket.
-        //
-        // Sync subset only: drop the registry entry (its stored
-        // `Shutdown` drops with it, closing the per-connection broadcast
-        // channel and waking the transport's `FusedShutdown.wait()`),
-        // and remove this installation's `client_meta`. The async drain
-        // (`close_peer_if_token_matches`, awaiting the writer handle
-        // under `close_peer_timeout`) runs only on clean exit below;
-        // when both paths run, the second observes the registry slot
-        // already gone.
-        let _dispatch_cleanup = scopeguard::guard((), |()| {
-            if aborted_dispatch_guard.get() || bus_token_dispatch_guard.is_triggered() {
-                return;
-            }
-            let Some(token) = token_for_dispatch_guard.get() else {
-                return;
-            };
-            bus_for_dispatch_guard
-                .clients()
-                .remove_if_token_matches(client_id, token);
-            bus_for_dispatch_guard.remove_client_meta(client_id, token);
-        });
-
-        client_dispatch_loop(
-            client_id,
-            in_rx,
-            &on_request,
-            &bus_token_dispatch,
-            &conn_token_dispatch,
-            &aborted_dispatch,
-        )
-        .await;
-        if aborted_dispatch.get() {
-            debug!(
-                client = client_id,
-                "aborted client install: skipping post-loop cleanup"
-            );
-            return;
-        }
-        if !bus_token_dispatch.is_triggered() {
-            let Some(token) = token_for_dispatch.get() else {
-                return;
-            };
-            bus_for_dispatch
-                .clients()
-                .close_peer_if_token_matches(client_id, token, close_peer_timeout)
-                .await;
-        }
-        info!(client = client_id, "consensus client disconnected");
-    });
 
     match bus.clients().insert(
         client_id,
@@ -251,6 +175,127 @@ pub fn install_client_conn<C: TransportConn>(
     }
 }
 
+/// Spawn the transport task of a client connection. It holds `permit`
+/// until the socket is closed, and on exit, also on a panic, it evicts
+/// the registry slot and the `client_meta` entry of this installation.
+fn spawn_client_transport<C: TransportConn>(
+    bus: &Rc<IggyMessageBus>,
+    client_id: u128,
+    conn: C,
+    ctx: ActorContext,
+    permit: Option<ConnectionPermit>,
+    install_aborted: &Rc<Cell<bool>>,
+    install_token: &Rc<Cell<Option<InstanceToken>>>,
+) -> JoinHandle<()> {
+    let bus_for_transport = Rc::clone(bus);
+    let aborted_transport = Rc::clone(install_aborted);
+    let token_for_transport = Rc::clone(install_token);
+    compio::runtime::spawn(async move {
+        // Bound first so it drops last, after `conn` has closed the socket.
+        let _permit = permit;
+        // Scopeguard so the registry slot is evicted on PANIC as well as
+        // clean exit. compio's `spawn` wraps the future with
+        // `AssertUnwindSafe(future).catch_unwind()` which silently swallows
+        // panics; without this guard a panicking client transport would
+        // leak its slot and the next reconnect from the same client id
+        // would be rejected as a duplicate.
+        let _cleanup = scopeguard::guard((), |()| {
+            if aborted_transport.get() || bus_for_transport.is_shutting_down() {
+                return;
+            }
+            let Some(token) = token_for_transport.get() else {
+                return;
+            };
+            let _: bool = bus_for_transport
+                .clients()
+                .remove_if_token_matches(client_id, token);
+            bus_for_transport.remove_client_meta(client_id, token);
+        });
+        conn.run(ctx).await;
+    })
+}
+
+/// Spawn the dispatch task of a client connection: it hands each request
+/// to `on_request` and closes the connection when the loop ends.
+fn spawn_client_dispatch(
+    bus: &Rc<IggyMessageBus>,
+    client_id: u128,
+    in_rx: Receiver<Message<GenericHeader>>,
+    on_request: RequestHandler,
+    conn_token: ShutdownToken,
+    install_aborted: &Rc<Cell<bool>>,
+    install_token: &Rc<Cell<Option<InstanceToken>>>,
+) -> JoinHandle<()> {
+    let bus_for_dispatch = Rc::clone(bus);
+    let bus_for_dispatch_guard = Rc::clone(bus);
+    let bus_token_dispatch = bus.token();
+    let bus_token_dispatch_guard = bus.token();
+    let conn_token_dispatch = conn_token;
+    let aborted_dispatch = Rc::clone(install_aborted);
+    let aborted_dispatch_guard = Rc::clone(install_aborted);
+    let token_for_dispatch = Rc::clone(install_token);
+    let token_for_dispatch_guard = Rc::clone(install_token);
+    let close_peer_timeout = bus.config().close_peer_timeout;
+    compio::runtime::spawn(async move {
+        // Scopeguard mirroring the transport-side cleanup so a panic
+        // inside the dispatch loop (most likely from a panicking
+        // `on_request` handler) still evicts the registry slot and the
+        // `client_meta` entry. compio's `spawn` wraps the future in
+        // `AssertUnwindSafe(future).catch_unwind()` which silently
+        // swallows panics; without this guard a panicking handler would
+        // leave an orphan registry slot + `client_meta` until the
+        // transport noticed a half-open socket.
+        //
+        // Sync subset only: drop the registry entry (its stored
+        // `Shutdown` drops with it, closing the per-connection broadcast
+        // channel and waking the transport's `FusedShutdown.wait()`),
+        // and remove this installation's `client_meta`. The async drain
+        // (`close_peer_if_token_matches`, awaiting the writer handle
+        // under `close_peer_timeout`) runs only on clean exit below;
+        // when both paths run, the second observes the registry slot
+        // already gone.
+        let _dispatch_cleanup = scopeguard::guard((), |()| {
+            if aborted_dispatch_guard.get() || bus_token_dispatch_guard.is_triggered() {
+                return;
+            }
+            let Some(token) = token_for_dispatch_guard.get() else {
+                return;
+            };
+            let _: bool = bus_for_dispatch_guard
+                .clients()
+                .remove_if_token_matches(client_id, token);
+            bus_for_dispatch_guard.remove_client_meta(client_id, token);
+        });
+
+        client_dispatch_loop(
+            client_id,
+            in_rx,
+            &on_request,
+            &bus_token_dispatch,
+            &conn_token_dispatch,
+            &aborted_dispatch,
+        )
+        .await;
+        if aborted_dispatch.get() {
+            debug!(
+                client = client_id,
+                "aborted client install: skipping post-loop cleanup"
+            );
+            return;
+        }
+        if !bus_token_dispatch.is_triggered() {
+            let Some(token) = token_for_dispatch.get() else {
+                return;
+            };
+            let _: bool = bus_for_dispatch
+                .clients()
+                .close_peer_if_token_matches(client_id, token, close_peer_timeout)
+                .await;
+        }
+        info!(client = client_id, "consensus client disconnected");
+    })
+}
+
 /// Dispatch loop for a delegated client connection. Rejects any command
 /// other than `Request` (the client side of the consensus protocol only
 /// speaks request/reply).
@@ -264,7 +309,6 @@ pub fn install_client_conn<C: TransportConn>(
 /// from the insert-race path; alongside the bus-wide token, both wake
 /// this loop without waiting for the transport to drop its
 /// `Sender<Message>`.
-#[allow(clippy::future_not_send)]
 async fn client_dispatch_loop(
     client_id: u128,
     in_rx: Receiver<Message<GenericHeader>>,

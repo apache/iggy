@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::used_underscore_binding,
+    reason = "the cucumber step attributes bind each capture to a local named as the parameter and pass it on, so the unused `_port` capture is used in their output"
+)]
+
 use crate::common::leader_context::LeaderContext;
 use crate::helpers::cluster;
 use crate::helpers::env::{root_password, root_username};
@@ -28,13 +33,13 @@ use tokio::time::sleep;
 // ============================================================================
 
 #[given(regex = r"^I have cluster configuration enabled with (\d+) nodes$")]
-async fn given_cluster_config(world: &mut LeaderContext, node_count: usize) {
+fn given_cluster_config(world: &mut LeaderContext, node_count: usize) {
     world.cluster.enabled = true;
     world.cluster.nodes = Vec::with_capacity(node_count);
 }
 
 #[given(regex = r"^node (\d+) is configured on port (\d+)$")]
-async fn given_node_configured(world: &mut LeaderContext, node_id: u8, port: u16) {
+fn given_node_configured(world: &mut LeaderContext, node_id: u8, port: u16) {
     let (quic_port, http_port, ws_port) = match port {
         8091 => (8081, 3001, 8071),               // Leader ports
         8092 => (8082, 3002, 8072),               // Follower ports
@@ -43,7 +48,7 @@ async fn given_node_configured(world: &mut LeaderContext, node_id: u8, port: u16
 
     let node = ClusterNode {
         replica_id: node_id,
-        name: format!("node-{}", node_id),
+        name: format!("node-{node_id}"),
         ip: "iggy-server".to_string(),
         endpoints: TransportEndpoints::new(
             port,      // TCP port
@@ -58,28 +63,22 @@ async fn given_node_configured(world: &mut LeaderContext, node_id: u8, port: u16
 }
 
 #[given(regex = r"^I start server (\d+) on port (\d+) as (leader|follower)$")]
-async fn given_start_clustered_server(
-    world: &mut LeaderContext,
-    node_id: u32,
-    port: u16,
-    role: String,
-) {
+fn given_start_clustered_server(world: &mut LeaderContext, node_id: u32, port: u16, role: String) {
     // Clustered server (leader or follower)
     let addr = cluster::resolve_server_address(&role, port);
-    world.store_server_addr(role.clone(), addr);
-
-    // Update node role in cluster configuration
     let node_role = match role.as_str() {
         "leader" => ClusterNodeRole::Leader,
         "follower" => ClusterNodeRole::Follower,
         _ => unreachable!("Regex ensures only leader or follower"),
     };
+    world.store_server_addr(role, addr);
 
+    // Update node role in cluster configuration
     cluster::update_node_role(&mut world.cluster.nodes, node_id, port, node_role);
 }
 
 #[given(regex = r"^I start a single server on port (\d+) without clustering enabled$")]
-async fn given_start_single_server(world: &mut LeaderContext, port: u16) {
+fn given_start_single_server(world: &mut LeaderContext, port: u16) {
     // Single server without clustering
     let addr = cluster::resolve_server_address("single", port);
     world.store_server_addr("single".to_string(), addr);
@@ -90,7 +89,7 @@ async fn given_start_single_server(world: &mut LeaderContext, port: u16) {
 async fn when_create_client_to_role(world: &mut LeaderContext, role: String, _port: u16) {
     let addr = world
         .get_server_addr(&role)
-        .unwrap_or_else(|| panic!("{} server should be configured", role))
+        .unwrap_or_else(|| panic!("{role} server should be configured"))
         .clone();
 
     let client = cluster::create_and_connect_client(&addr).await;
@@ -111,10 +110,8 @@ async fn when_create_client_direct_to_leader(world: &mut LeaderContext, port: u1
 
     // Verify the leader is on the expected port
     assert!(
-        addr.contains(&format!(":{}", port)),
-        "Leader should be on port {}, but address is {}",
-        port,
-        addr
+        addr.contains(&format!(":{port}")),
+        "Leader should be on port {port}, but address is {addr}"
     );
 
     let client = cluster::create_and_connect_client(&addr).await;
@@ -127,7 +124,7 @@ async fn when_create_client_to_port(world: &mut LeaderContext, port: u16) {
     let role = cluster::server_type_from_port(port);
     let addr = world
         .get_server_addr(role)
-        .unwrap_or_else(|| panic!("Server on port {} should be configured", port))
+        .unwrap_or_else(|| panic!("Server on port {port} should be configured"))
         .clone();
 
     let client = cluster::create_and_connect_client(&addr).await;
@@ -140,7 +137,7 @@ async fn when_create_named_client(world: &mut LeaderContext, client_name: String
     let role = cluster::server_type_from_port(port);
     let addr = world
         .get_server_addr(role)
-        .unwrap_or_else(|| panic!("Server on port {} should be configured", port))
+        .unwrap_or_else(|| panic!("Server on port {port} should be configured"))
         .clone();
 
     let client = cluster::create_and_connect_client(&addr).await;
@@ -159,7 +156,7 @@ async fn when_authenticate_root(world: &mut LeaderContext) {
     for client_name in client_names {
         let client = world
             .get_client(&client_name)
-            .unwrap_or_else(|| panic!("Client {} should be created", client_name));
+            .unwrap_or_else(|| panic!("Client {client_name} should be created"));
 
         client
             .login_user(&root_username(), &root_password())
@@ -185,11 +182,11 @@ async fn when_create_stream(world: &mut LeaderContext, stream_name: String) {
         .expect("Should be able to create stream");
 
     world.test_state.last_stream_id = Some(stream.id);
-    world.test_state.last_stream_name = Some(stream.name.clone());
+    world.test_state.last_stream_name = Some(stream.name);
 }
 
 #[then("the stream should be created successfully on the leader")]
-async fn then_stream_created_successfully(world: &mut LeaderContext) {
+fn then_stream_created_successfully(world: &mut LeaderContext) {
     assert!(
         world.test_state.last_stream_id.is_some(),
         "Stream should have been created on leader"
@@ -224,28 +221,22 @@ async fn then_verify_named_client_port(
 ) {
     let client = world
         .get_client(&client_name)
-        .unwrap_or_else(|| panic!("Client {} should exist", client_name));
+        .unwrap_or_else(|| panic!("Client {client_name} should exist"));
 
     cluster::verify_client_connection(client, expected_port)
         .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "Client {} connection verification should succeed",
-                client_name
-            )
-        });
+        .unwrap_or_else(|_| panic!("Client {client_name} connection verification should succeed"));
 
     if let Ok(Some(leader)) = cluster::verify_leader_in_metadata(client).await {
         assert!(
             leader.endpoints.tcp > 0,
-            "Client {} should find valid leader TCP port in cluster metadata",
-            client_name
+            "Client {client_name} should find valid leader TCP port in cluster metadata"
         );
     }
 }
 
 #[then("the client should not perform any redirection")]
-async fn then_no_redirection(world: &mut LeaderContext) {
+fn then_no_redirection(world: &mut LeaderContext) {
     assert!(
         !world.test_state.redirection_occurred,
         "No redirection should occur when connecting directly to leader"

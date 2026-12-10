@@ -26,13 +26,17 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use tracing::{Level, event};
 
+/// Creates a stream.
 pub struct CreateStreamCmd {
     name: String,
     stream_key_file: Option<PathBuf>,
 }
 
 impl CreateStreamCmd {
-    pub fn new(name: String, stream_key_file: Option<PathBuf>) -> Self {
+    /// Creates the command for the stream `name`. `stream_key_file` names a
+    /// file with the encryption key of the stream, standard base64 of 32 bytes.
+    #[must_use]
+    pub const fn new(name: String, stream_key_file: Option<PathBuf>) -> Self {
         Self {
             name,
             stream_key_file,

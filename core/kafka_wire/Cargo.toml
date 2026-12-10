@@ -51,7 +51,5 @@ crc32c = { workspace = true }
 # The client half, so a test encodes requests the way a Kafka client does.
 kafka-protocol = { workspace = true, features = ["client"] }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = "deny"
-nursery = "warn"
+[lints]
+workspace = true

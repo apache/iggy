@@ -128,6 +128,10 @@ fn no_points_status(drawn: bool) -> Html {
 /// On a line in version order, a dot per run and a line through the median of each version, as on
 /// the iggy-bench run page. On a line in time order, a line through the runs.
 fn runs_options(chart: &HistoryChart) -> Chart {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the index of a run on one chart, far below 2^52"
+    )]
     let named = |point: &HistoryPoint| (vec![point.index as f64, point.value], point.name.clone());
     let named_all =
         |points: &mut dyn Iterator<Item = &HistoryPoint>| -> Vec<_> { points.map(named).collect() };

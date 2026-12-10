@@ -264,13 +264,16 @@ pub mod frame_drop_reason {
     pub const SENDER_UNBOUND: &str = "sender_unbound";
     /// The frame was queued before its group installed its configuration.
     pub const STALE_CONFIGURATION: &str = "stale_configuration";
+    /// The frame names another configuration epoch of its group than the one
+    /// installed here.
+    pub const EPOCH_MISMATCH: &str = "epoch_mismatch";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 13;
+const REASON_COUNT: usize = 14;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -299,6 +302,7 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::SUBMIT_TIMEOUT,
     frame_drop_reason::SENDER_UNBOUND,
     frame_drop_reason::STALE_CONFIGURATION,
+    frame_drop_reason::EPOCH_MISMATCH,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -539,6 +543,7 @@ impl DeferredPollMetrics {
 /// resolved at scrape time via the per-shard registry, not as a label.
 #[derive(Clone)]
 pub struct ShardMetrics {
+    pub placement: Arc<crate::coordinator::ShardPlacement>,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -833,9 +838,13 @@ impl ShardMetrics {
     /// virtue of being constructed once per shard; the shard id does not
     /// appear in the label set (see [`FrameDropLabel`] doc).
     #[must_use]
-    // One line per metric, and nothing else.
-    #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        Self::with_placement(Arc::default())
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn with_placement(placement: Arc<crate::coordinator::ShardPlacement>) -> Self {
         let partitions_awaiting_load = Gauge::default();
         partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
@@ -872,6 +881,7 @@ impl ShardMetrics {
                 .clone()
         });
         Self {
+            placement,
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),

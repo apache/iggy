@@ -712,6 +712,7 @@ fn deliver_commit(shard: &Replica, namespace: IggyNamespace, commit: u64) {
         commit,
         iggy_binary_protocol::HeartbeatState::Busy,
         0,
+        0,
     );
     let message = commit_batch::encode_commit_batch(1, 0, &[entry]).unwrap();
     futures::executor::block_on(shard.on_message(MessageBag::Commit(message)));
