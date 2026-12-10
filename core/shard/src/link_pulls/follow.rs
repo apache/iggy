@@ -430,6 +430,14 @@ impl PartitionFollow {
         Step::without_batches(self.on_link_failed())
     }
 
+    /// A record failed its checksums. A partition refuses such a batch, so
+    /// it is read again.
+    fn on_damaged(&mut self) -> Step {
+        self.assembler.reset();
+        self.failures = self.failures.saturating_add(1);
+        Step::without_batches(NextRead::AfterBackoff)
+    }
+
     fn lost_tail(&mut self) -> NextRead {
         self.assembler.reset();
         self.state = Some(PullState::OriginLostTail);
@@ -450,11 +458,16 @@ impl PartitionFollow {
     /// Turn the records of `fetched` into the whole batches that continue
     /// the shadow's log.
     fn hand_over(&mut self, shadow_next: u64, requested: u64, fetched: FetchedPartition) -> Step {
-        let lead = fetched
-            .batches
-            .first()
-            .map_or(fetched.next_offset, FetchedBatch::first_offset);
         let held_before = self.assembler.held().is_some();
+        // The first record's offset proves the offsets below it gone, so a
+        // damaged header must not get to claim a later one.
+        let lead = match fetched.batches.first() {
+            Some(record) if !held_before && record.verify().is_err() => {
+                return self.on_damaged();
+            }
+            Some(record) => record.first_offset(),
+            None => fetched.next_offset,
+        };
         let mut whole = Vec::new();
         if self.assembler.push(fetched, &mut whole).is_err() {
             self.gap = None;
@@ -481,6 +494,16 @@ impl PartitionFollow {
             if end <= cursor {
                 continue;
             }
+            if batch.verify().is_err() {
+                // Checked before its offsets move the cursor: a damaged
+                // header would otherwise prove offsets gone that it never
+                // held.
+                self.assembler.reset();
+                self.failures = self.failures.saturating_add(1);
+                skips.step.next = NextRead::AfterBackoff;
+                broke = true;
+                break;
+            }
             if first > cursor {
                 if first > proven_to {
                     // Not proven gone: read again from the log's end, which
@@ -496,15 +519,6 @@ impl PartitionFollow {
                 skips.report(cursor, end, SkipReason::InsideBatch);
                 cursor = end;
                 continue;
-            }
-            if batch.verify().is_err() {
-                // A partition refuses a batch whose checksums fail, so it is
-                // read again.
-                self.assembler.reset();
-                self.failures = self.failures.saturating_add(1);
-                skips.step.next = NextRead::AfterBackoff;
-                broke = true;
-                break;
             }
             let gap = if cursor > log_next {
                 HandoverGap::AfterGap { from: log_next }

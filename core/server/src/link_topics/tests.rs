@@ -38,6 +38,8 @@ struct FakePeer {
     revisions: BTreeMap<(u32, u32), u64>,
     /// Topics whose `GetTopic` the user may not read.
     forbidden: BTreeSet<(u32, u32)>,
+    /// Topics whose `GetTopic` reply is too large to send.
+    too_large: BTreeSet<(u32, u32)>,
     /// Streams that `GetStreams` does not list.
     hidden: BTreeSet<u32>,
     /// What `GetTopic` finds at the ids of a topic that `GetStream` lists:
@@ -100,6 +102,8 @@ impl PeerCatalog for FakePeer {
             Err(LinkError::Unreachable)
         } else if self.forbidden.contains(&(stream_id, topic_id)) {
             Err(LinkError::Permission(IggyError::Unauthorized))
+        } else if self.too_large.contains(&(stream_id, topic_id)) {
+            Err(LinkError::from(IggyError::ReplyTooLarge))
         } else {
             Ok(self.topic_of(stream_id, topic_id))
         };
@@ -363,6 +367,26 @@ fn given_known_topics_that_the_user_cannot_list_or_read_when_listed_should_keep_
     assert_eq!(listing.topics, Vec::<TopicObject>::new());
     assert_eq!(listing.gone, Vec::<TopicKey>::new());
     assert_eq!(listing.unlisted, vec![key(1, 1, 41), key(2, 1, 42)]);
+}
+
+#[test]
+fn given_a_topic_too_large_to_read_when_listed_should_list_the_others_and_keep_it_unlisted() {
+    let linked = geo(GeoMode::GeoLink);
+    let mut peer = FakePeer::default()
+        .with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)])
+        .with_stream(
+            2,
+            "billing",
+            vec![(topic(1, "b", &linked), 42), (topic(2, "c", &linked), 43)],
+        );
+    peer.too_large.insert((2, 1));
+
+    let listing = run(&peer, &[key(2, 1, 42)], &mut Incarnations::default()).unwrap();
+
+    let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
+    assert_eq!(listed, vec![key(1, 1, 41), key(2, 2, 43)]);
+    assert_eq!(listing.gone, Vec::<TopicKey>::new());
+    assert_eq!(listing.unlisted, vec![key(2, 1, 42)]);
 }
 
 #[test]
