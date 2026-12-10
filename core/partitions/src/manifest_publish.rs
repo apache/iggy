@@ -262,30 +262,47 @@ enum StoredManifest {
 /// Read the manifest under `key` whole, with the etag of the object its bytes
 /// come from. The primary wrote it, so it is no larger than the body the
 /// primary is about to put.
+///
+/// # Errors
+/// [`ObjectStoreError::PreconditionFailed`] when the object turned from
+/// empty to not empty between a read and a head on every attempt, and any
+/// other error of a read or a head.
 async fn read_stored_manifest<S: ObjectStore>(
     store: &S,
     key: &str,
 ) -> Result<StoredManifest, ObjectStoreError> {
-    match store.get_range(key, 0..u64::MAX).await {
-        Ok(read) => Ok(StoredManifest::Present {
-            etag: read.etag,
-            writer: PartitionManifest::decode(&read.bytes)
-                .ok()
-                .map(|manifest| manifest.writer),
-        }),
-        Err(ObjectStoreError::NotFound { .. }) => Ok(StoredManifest::Absent),
-        // An empty object has no readable range, and only a head gives its
-        // etag.
-        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => match store.head(key).await {
-            Ok(head) => Ok(StoredManifest::Present {
-                etag: head.etag,
-                writer: None,
-            }),
-            Err(ObjectStoreError::NotFound { .. }) => Ok(StoredManifest::Absent),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(error),
+    for _ in 0..MANIFEST_PUT_ATTEMPTS {
+        match store.get_range(key, 0..u64::MAX).await {
+            Ok(read) => {
+                return Ok(StoredManifest::Present {
+                    etag: read.etag,
+                    writer: PartitionManifest::decode(&read.bytes)
+                        .ok()
+                        .map(|manifest| manifest.writer),
+                });
+            }
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredManifest::Absent),
+            // An empty object has no readable range, and only a head gives
+            // its etag. A head that finds bytes found a manifest stored after
+            // the read, maybe by a later primary, so its writer must be read
+            // before a put may replace it.
+            Err(ObjectStoreError::InvalidRange { start: 0, .. }) => match store.head(key).await {
+                Ok(head) if head.size == 0 => {
+                    return Ok(StoredManifest::Present {
+                        etag: head.etag,
+                        writer: None,
+                    });
+                }
+                Ok(_) => {}
+                Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredManifest::Absent),
+                Err(error) => return Err(error),
+            },
+            Err(error) => return Err(error),
+        }
     }
+    Err(ObjectStoreError::PreconditionFailed {
+        key: key.to_owned(),
+    })
 }
 
 /// What a manifest says the store holds: its floor, its trim point and how
@@ -925,6 +942,10 @@ mod tests {
         gate: RefCell<Option<oneshot::Receiver<()>>>,
         puts: Cell<u32>,
         lost_answers: Cell<u32>,
+        /// A body that replaces the object right after the next read
+        /// returns, as a put of another primary does that lands between a
+        /// read and the head after it.
+        replace_after_read: RefCell<Option<Bytes>>,
     }
 
     impl Wire {
@@ -970,7 +991,14 @@ mod tests {
             key: &str,
             range: Range<u64>,
         ) -> Result<ObjectRange, ObjectStoreError> {
-            self.store.get_range(key, range).await
+            let read = self.store.get_range(key, range).await;
+            let replacement = self.replace_after_read.borrow_mut().take();
+            if let Some(body) = replacement {
+                self.store
+                    .put(key, PutBody::from_bytes(body), &PutOptions::default())
+                    .await?;
+            }
+            read
         }
 
         async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
@@ -984,6 +1012,41 @@ mod tests {
         async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
             self.store.list(request).await
         }
+    }
+
+    /// The primary of view 1 read an empty object. The primary of view 2
+    /// stored its manifest before the head that gives the empty object's
+    /// etag, so that head gives the etag of the newer manifest. The primary
+    /// of view 1 reads it again and stops instead of putting over it.
+    #[compio::test]
+    async fn given_an_empty_manifest_replaced_between_the_read_and_the_head_when_publishing_should_read_it_again_and_stop()
+     {
+        let wire = Wire::default();
+        wire.store
+            .put(
+                KEY,
+                PutBody::from_bytes(Bytes::new()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        wire.replace_after_read.replace(Some(manifest_of(2, 20)));
+
+        let published = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 10),
+            writer(1),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert_eq!(
+            published.unwrap(),
+            ManifestPublished::Deposed { by: writer(2) }
+        );
+        assert_eq!(stored(&wire).await.writer, writer(2));
+        assert_eq!(wire.puts.get(), 0);
     }
 
     /// The deposed primary of view 1 read no manifest and sent its put. The
