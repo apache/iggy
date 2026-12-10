@@ -32,6 +32,7 @@ use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, POLL_MESSAGES_DEFERRED_CODE,
     STORE_CONSUMER_OFFSET_CODE,
 };
+use iggy_binary_protocol::consensus::EvictionReason;
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_binary_protocol::{WireConsumer, WireIdentifier, WirePollingStrategy};
@@ -882,6 +883,78 @@ async fn given_reconnection_off_when_the_dial_after_a_shared_memory_close_fails_
 
     assert_eq!(cluster.dials_to(&endpoint(1))[1..], [closed_at]);
     assert_eq!(links.ready_replicas(), [0]);
+}
+
+/// A dial at once after an eviction would bind the session again and undo
+/// the eviction, so the slot follows the rules of a TCP link.
+#[tokio::test(start_paused = true)]
+async fn given_reconnection_off_when_the_server_evicts_the_shared_memory_link_should_stop_the_slot()
+{
+    let cluster = FakeCluster::new(2);
+    let off = ReconnectPolicy {
+        enabled: false,
+        ..policy()
+    };
+    let links = upgrading_with(
+        &cluster,
+        1,
+        [ScriptedUpgrade::Link, ScriptedUpgrade::Link],
+        off,
+    );
+    links.connect().await.unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+    let link = slot_link(&links, 1).unwrap();
+    cluster.script(
+        &shm(1),
+        PING_CODE,
+        [Answer::Evict(EvictionReason::StaleClient)],
+    );
+
+    assert_eq!(
+        ping(&links, &link).await.unwrap_err(),
+        IggyError::Disconnected
+    );
+    eventually("slot 1 stops", || !slot_task_runs(&links, 1)).await;
+    sleep(QUIET).await;
+
+    assert_eq!(cluster.dials_to(&endpoint(1)).len(), 1);
+    assert_eq!(attempts(&links, 1).len(), 1);
+    assert_eq!(links.ready_replicas(), [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stable_shared_memory_link_when_the_server_evicts_it_should_jitter_the_redial_and_move_again()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
+    links.connect().await.unwrap();
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
+    })
+    .await;
+    sleep(REESTABLISH_AFTER).await;
+    let link = slot_link(&links, 1).unwrap();
+    cluster.script(
+        &shm(1),
+        PING_CODE,
+        [Answer::Evict(EvictionReason::StaleClient)],
+    );
+    let evicted_at = Instant::now();
+
+    assert_eq!(
+        ping(&links, &link).await.unwrap_err(),
+        IggyError::Disconnected
+    );
+    eventually("slot 1 moves to shared memory again", || {
+        attempts(&links, 1).len() == 2 && is_shared_memory(&links, 1)
+    })
+    .await;
+
+    let delay = backoff(0, INTERVAL, RECONNECT_BACKOFF_MAX, TEST_JITTER_DRAW);
+    assert_eq!(cluster.dials_to(&endpoint(1))[1..], [evicted_at + delay]);
 }
 
 #[tokio::test(start_paused = true)]

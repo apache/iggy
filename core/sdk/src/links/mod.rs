@@ -149,6 +149,15 @@ impl Link {
         }
     }
 
+    /// True when the server ended the link with an eviction. An eviction is
+    /// a decision about the session, not a fault of the link.
+    pub(crate) fn evicted(&self) -> bool {
+        match self {
+            Self::Mux(link) => link.evicted(),
+            Self::Quic(link) => link.evicted(),
+        }
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         match self {
             Self::Mux(link) => link.no_session_eviction(),

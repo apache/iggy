@@ -1329,10 +1329,12 @@ impl LinksShared {
     }
 
     /// A new slot dials at once, because requests wait for its link. So does
-    /// a slot whose shared memory link closed, also with reconnection off,
-    /// because it cannot tell a close by the server from a fault of the link.
-    /// Every other dial waits its jitter, including the first redial after a
-    /// stable link resets the backoff.
+    /// a slot whose shared memory link closed without an eviction, also with
+    /// reconnection off, because it cannot tell a server restart from a fault
+    /// of the link. After an eviction the slot follows the rules of a TCP
+    /// link: a dial at once would bind the session again and undo the
+    /// eviction. Every other dial waits its jitter, including the first
+    /// redial after a stable link resets the backoff.
     async fn run_slot(self: Arc<Self>, id: u8, endpoint: String, start: SlotStart) {
         let mut signs_in_at = None;
         let mut retry = 0_u32;
@@ -1364,7 +1366,7 @@ impl LinksShared {
                 .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES)
                 .await;
             let runs = self.slot_down(id, &link);
-            if runs && matches!(link.transport(), Transport::SharedMemory) {
+            if runs && matches!(link.transport(), Transport::SharedMemory) && !link.evicted() {
                 // A stable link ends an outage, as a stable TCP link does. A
                 // short one says nothing about the TCP path, so neither it nor
                 // the dial below adds to `retry`. With a `reestablish_after`

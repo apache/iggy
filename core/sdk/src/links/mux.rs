@@ -89,6 +89,7 @@ pub struct MuxLink {
 #[derive(Debug)]
 struct MuxShared {
     peer: SocketAddr,
+    evicted: AtomicBool,
     no_session_eviction: AtomicBool,
     pending: StdMutex<Pending>,
     permits: Semaphore,
@@ -182,6 +183,10 @@ impl Spanning {
 }
 
 impl MuxLink {
+    pub(crate) fn evicted(&self) -> bool {
+        self.shared.evicted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         self.shared.no_session_eviction.load(Ordering::Acquire)
     }
@@ -423,6 +428,7 @@ impl MuxLink {
     {
         let shared = Arc::new(MuxShared {
             peer,
+            evicted: AtomicBool::new(false),
             no_session_eviction: AtomicBool::new(false),
             pending: StdMutex::new(Pending {
                 open: true,
@@ -584,6 +590,7 @@ impl MuxShared {
                 Ok(())
             }
             Command::Eviction => {
+                self.evicted.store(true, Ordering::Release);
                 self.no_session_eviction.store(
                     eviction_reason(&reply.header) == Some(EvictionReason::NoSession),
                     Ordering::Release,
