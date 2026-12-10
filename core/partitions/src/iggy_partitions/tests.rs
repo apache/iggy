@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+
+use crate::FreeSpaceReserve;
 use crate::journal::{BodyPosition, EvictedHeader, MessageLookup};
 use crate::repair_memory::LOW_WATERMARK_DIVISOR;
 use crate::{RepairRingBudget, Segment};
@@ -25,6 +27,8 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy};
 use journal::Journal as _;
 use message_bus::IggyMessageBus;
+
+use server_common::DiskUsage;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, PREPARE_SPLIT_POINT, SendMessagesOwned,
     stamp_prepare_for_persistence,
@@ -63,6 +67,56 @@ fn partitions() -> IggyPartitions<IggyMessageBus> {
             path_layout: crate::PartitionPathLayout::default(),
         },
     )
+}
+
+#[test]
+fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_disk_until_release() {
+    const RESERVE: u64 = 1024;
+    const USED: u64 = 1 << 30;
+    static USAGE: DiskUsage = DiskUsage::new();
+    USAGE.rebase(|| Some(((), USED)));
+    let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
+    node.observe(RESERVE + 100, USED);
+    let shard = |id| {
+        IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
+            .with_transfer_space(Some(Arc::clone(&node)))
+    };
+    let first = shard(0);
+    let second = shard(1);
+    let active = first.try_transfer_slot(2).expect("first shard starts");
+    let stalled = second.try_transfer_slot(2).expect("second shard starts");
+    assert!(
+        second.try_transfer_slot(2).is_none(),
+        "two transfers already own the node slots"
+    );
+    assert!(active.reserve(70, 7, 10));
+    assert!(
+        !stalled.reserve(31, 1, 10),
+        "two shards cannot reserve the same space"
+    );
+    assert!(
+        !stalled.reserve(30, 4, 10),
+        "buffer bytes are shared across shards"
+    );
+    assert!(stalled.reserve(30, 3, 10));
+    assert_eq!(node.pending_bytes(), 100);
+    let pending_io = stalled.clone();
+    drop(stalled);
+    assert!(second.try_transfer_slot(2).is_none());
+    assert_eq!(node.pending_bytes(), 100);
+    drop(pending_io);
+    let retry = second
+        .try_transfer_slot(2)
+        .expect("a failed transfer returns its node slot");
+    assert!(retry.reserve(30, 3, 10));
+    drop((retry, active));
+    assert_eq!(node.pending_bytes(), 0);
+    assert!(
+        first
+            .try_transfer_slot(2)
+            .expect("subsequent transfer")
+            .reserve(100, 10, 10)
+    );
 }
 
 #[test]

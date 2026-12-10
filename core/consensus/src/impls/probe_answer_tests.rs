@@ -47,7 +47,10 @@ fn primary_with_suffix(head: u64, commit: u64) -> VsrConsensus<NoopBus, LocalPip
     consensus
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn probe(view: u32) -> RequestStartViewHeader {
     RequestStartViewHeader {
         checksum: 0,
@@ -58,7 +61,8 @@ fn probe(view: u32) -> RequestStartViewHeader {
         release: 0,
         command: Command::RequestStartView,
         replica: PROBER,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         group: METADATA_GROUP,
         partition_incarnation: 0,
         reserved: [0; 96],

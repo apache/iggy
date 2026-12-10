@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `GetStream` request. Wire format: `[identifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetStreamRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
 }
 

@@ -28,7 +28,6 @@ use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
 use iggy_common::IggyDuration;
-use metadata::impls::metadata::StreamsFrontend;
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use shard::{LifecycleFrame, ShardFrame, shard_channel};
@@ -73,9 +72,10 @@ fn partition_route_header_round_trips() {
             owner_generation: 0,
             metadata_op: 41,
         },
+        configuration_epoch: 2,
         budget: Duration::from_millis(9_900),
     };
-    assert_eq!(route.to_string(), "3,7,0,41,9900");
+    assert_eq!(route.to_string(), "3,7,0,41,2,9900");
     assert_eq!(route.to_string().parse::<PartitionRoute>(), Ok(route));
 }
 
@@ -83,16 +83,18 @@ fn partition_route_header_round_trips() {
 fn partition_route_header_refuses_malformed_values() {
     for malformed in [
         "",
-        "3,7,0,41",
-        "3,7,0,41,9900,1",
-        "3,7,0,41,soon",
-        "-3,7,0,41,9900",
-        "3,,0,41,9900",
-        "4294967296,7,0,41,9900",
-        "+3,7,0,41,9900",
-        "3,7,0,+41,9900",
-        "03,7,0,41,9900",
-        "3,7,0,41,09900",
+        "3,7,0,41,9900",
+        "3,7,0,41,2,9900,1",
+        "3,7,0,41,2,soon",
+        "-3,7,0,41,2,9900",
+        "3,,0,41,2,9900",
+        "4294967296,7,0,41,2,9900",
+        "+3,7,0,41,2,9900",
+        "3,7,0,+41,2,9900",
+        "3,7,0,41,+2,9900",
+        "03,7,0,41,2,9900",
+        "3,7,0,41,02,9900",
+        "3,7,0,41,2,09900",
     ] {
         assert_eq!(
             malformed.parse::<PartitionRoute>(),
@@ -185,6 +187,7 @@ async fn given_expired_metadata_when_contacted_or_relayed_partition_requests_arr
                 owner_generation: 0,
                 metadata_op: 0,
             },
+            configuration_epoch: 0,
             budget: PARTITION_REQUEST_DEADLINE,
         }
         .to_string(),
@@ -267,7 +270,7 @@ fn only_a_marked_and_proven_request_reads_its_partition_route() {
             now,
         )
     };
-    let route = HeaderValue::from_static("3,7,0,41,9900");
+    let route = HeaderValue::from_static("3,7,0,41,0,9900");
     let mut headers = marked(&route, Some(&send_proof(&key, &route, now)));
     headers.remove(FORWARDED_HEADER);
     assert_eq!(hop(&headers), Ok(PartitionHop::Contacted));
@@ -292,8 +295,8 @@ fn given_relay_fields_without_a_valid_proof_when_reading_the_hop_should_refuse_t
     let key = RelayKey::derive(KEY_MATERIAL);
     let now = IggyTimestamp::now();
     let later = now + IggyDuration::from(RELAY_PROOF_LIFETIME + Duration::from_secs(1));
-    let genuine = HeaderValue::from_static("3,7,0,41,9900");
-    let unreachable_frontier = HeaderValue::from_static("3,7,0,18446744073709551615,9900");
+    let genuine = HeaderValue::from_static("3,7,0,41,0,9900");
+    let unreachable_frontier = HeaderValue::from_static("3,7,0,18446744073709551615,0,9900");
     let proof = send_proof(&key, &genuine, now);
     let early = send_proof(&key, &genuine, later);
     for (case, method, headers, relay_key, at, refusal) in [
@@ -373,6 +376,7 @@ fn given_relay_headers_of_an_attempt_when_the_hop_target_reads_them_should_prove
             owner_generation: 0,
             metadata_op: 41,
         },
+        configuration_epoch: 0,
         budget: Duration::from_millis(9_900),
     };
     let url = format!("http://127.0.0.1:3000{}", request.path_and_query);
@@ -409,7 +413,7 @@ async fn given_relay_fields_without_a_valid_proof_when_answering_should_name_the
         None,
         false,
     ));
-    let route = HeaderValue::from_static("3,7,0,41,9900");
+    let route = HeaderValue::from_static("3,7,0,41,0,9900");
     for request in [
         received(Method::POST, SEND_PATH, marked(&route, None)),
         received(Method::GET, METADATA_FLOOR_PATH, HeaderMap::new()),
@@ -684,6 +688,7 @@ async fn given_a_relay_from_an_account_its_op_created_when_the_hop_target_lags_s
             .poll_metadata(namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
             .expect("the partition resolves")
             .context(READER_CREATED_AT),
+        configuration_epoch: 0,
         budget: PARTITION_REQUEST_DEADLINE,
     };
     let route = HeaderValue::try_from(route.to_string()).expect("a route is a header value");
@@ -828,6 +833,7 @@ async fn refused_relayed_poll(
             .poll_metadata(namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
             .expect("the partition resolves")
             .context(READER_CREATED_AT),
+        configuration_epoch: 0,
         budget: PARTITION_REQUEST_DEADLINE,
     };
     let route = HeaderValue::try_from(route.to_string()).expect("a route is a header value");
@@ -1196,6 +1202,7 @@ fn target() -> PartitionHop {
     PartitionHop::Target(PartitionRoute {
         partition_id: 0,
         context: NO_CONTEXT,
+        configuration_epoch: 0,
         budget: BUDGET,
     })
 }
@@ -1241,6 +1248,64 @@ async fn given_a_request_its_owner_serves_when_routing_should_take_no_primary_lo
             "{hop:?}"
         );
         assert_eq!((attempts, probes), (1, 0), "{hop:?}");
+    }
+}
+
+/// A hop target that lags a move still sees itself as a primary of the
+/// sealed source, so it must not serve a route chosen for the new voters.
+#[compio::test]
+async fn given_a_route_of_another_epoch_when_a_hop_target_serves_should_refuse_with_its_own_primary()
+ {
+    for (local_epoch, served) in [(0, false), (1, true)] {
+        let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+        let state = read_state_on(Some(sender), None);
+        let request = partition_request(
+            PartitionHop::Target(PartitionRoute {
+                partition_id: 0,
+                context: NO_CONTEXT,
+                configuration_epoch: 1,
+                budget: BUDGET,
+            }),
+            BUDGET,
+        );
+        let attempts = Cell::new(0);
+        let mut answer = pin!(serve_partition(
+            &state,
+            &request,
+            IggyNamespace::new(1, 1, 0),
+            NO_CONTEXT,
+            PartitionEffect::Write,
+            FirstAttempt::Local,
+            async || -> Result<Response, PartitionWriteError> {
+                attempts.set(attempts.get() + 1);
+                Ok(StatusCode::CREATED.into_response())
+            },
+        ));
+        assert!(poll!(answer.as_mut()).is_pending());
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+            owner_inbox.try_recv()
+        else {
+            panic!("a hop target of a moved partition looks its own epoch up");
+        };
+        reply
+            .try_send(PartitionReadReply::Primary {
+                configuration_epoch: local_epoch,
+                view: 9,
+                primary: 0,
+            })
+            .unwrap();
+        let response = answer.await.expect("the hop target answers");
+        if served {
+            assert_eq!(response.status(), StatusCode::CREATED);
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers().get(PARTITION_PRIMARY_HEADER),
+                Some(&HeaderValue::from_static("0,9,0")),
+                "the refusal names the primary of its own epoch"
+            );
+        }
+        assert_eq!(attempts.get(), u32::from(served), "epoch {local_epoch}");
     }
 }
 
@@ -1300,6 +1365,7 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
 #[test]
 fn partition_primary_header_round_trips_and_refuses_malformed_values() {
     let primary = PartitionPrimary {
+        configuration_epoch: 1,
         view: 7,
         replica: 2,
     };
@@ -1308,7 +1374,7 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
         .headers()
         .get(PARTITION_PRIMARY_HEADER)
         .expect("the refusal names its primary");
-    assert_eq!(header, "7,2");
+    assert_eq!(header, "1,7,2");
     assert_eq!(header.to_str().unwrap().parse(), Ok(primary));
     assert!(
         !not_primary(None)
@@ -1316,7 +1382,8 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
             .contains_key(PARTITION_PRIMARY_HEADER)
     );
     for malformed in [
-        "", "7", "7,", ",2", "7,2,1", "7,256", "-1,2", "x,2", "+7,2", "7,+2", "07,2",
+        "", "7,2", "1,7,", "1,,2", "1,7,2,1", "1,7,256", "1,-1,2", "1,x,2", "1,+7,2", "1,7,+2",
+        "1,07,2", "+1,7,2", "01,7,2",
     ] {
         assert_eq!(
             malformed.parse::<PartitionPrimary>(),
@@ -1329,19 +1396,45 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
 #[test]
 fn given_a_refusal_hint_when_choosing_the_next_hop_should_follow_only_a_newer_view() {
     let relayed_by = PartitionPrimary {
+        configuration_epoch: 0,
         view: 5,
         replica: 1,
     };
-    let at = |view| PartitionPrimary { view, replica: 2 };
+    let at = |view| PartitionPrimary {
+        configuration_epoch: 0,
+        view,
+        replica: 2,
+    };
     assert_eq!(relayed_by.newer(Some(at(6))), Some(at(6)));
     assert_eq!(relayed_by.newer(Some(at(5))), None);
     assert_eq!(relayed_by.newer(Some(at(4))), None);
     assert_eq!(relayed_by.newer(None), None);
 }
 
+/// A sealed source keeps running view changes after its cut, so its views
+/// can pass those of the voters that replaced it.
+#[test]
+fn given_a_refusal_hint_across_a_move_when_choosing_the_next_hop_should_follow_only_a_newer_epoch()
+{
+    let at = |configuration_epoch, view| PartitionPrimary {
+        configuration_epoch,
+        view,
+        replica: 2,
+    };
+    let target = at(1, 3);
+    assert_eq!(at(0, 9).newer(Some(target)), Some(target));
+    assert_eq!(
+        target.newer(Some(at(0, 9))),
+        None,
+        "a higher view of the sealed source"
+    );
+    assert_eq!(target.newer(Some(at(1, 4))), Some(at(1, 4)));
+}
+
 #[test]
 fn given_a_not_primary_refusal_with_a_hint_when_classifying_should_retry_by_it() {
     let hint = PartitionPrimary {
+        configuration_epoch: 0,
         view: 9,
         replica: 0,
     };

@@ -37,6 +37,7 @@ const CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 /// credentials. `Debug` does not show the external ID.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AssumeRole {
+    /// The ARN of the role whose credentials STS hands out.
     pub role_arn: String,
     /// The `ExternalId` that the role's trust policy asks for.
     pub external_id: Option<String>,
@@ -71,12 +72,14 @@ impl AssumeRole {
     ) -> Result<CredentialRequest, CredentialError> {
         let target = target(&self.endpoint)?;
         let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("Action", "AssumeRole")
+        let _: &mut url::form_urlencoded::Serializer<'_, String> = form
+            .append_pair("Action", "AssumeRole")
             .append_pair("Version", "2011-06-15")
             .append_pair("RoleArn", &self.role_arn)
             .append_pair("RoleSessionName", &self.session_name);
         if let Some(external_id) = &self.external_id {
-            form.append_pair("ExternalId", external_id);
+            let _: &mut url::form_urlencoded::Serializer<'_, String> =
+                form.append_pair("ExternalId", external_id);
         }
         let body = form.finish();
         let amz_date = sigv4::amz_date(now);

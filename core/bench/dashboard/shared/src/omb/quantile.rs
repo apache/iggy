@@ -16,8 +16,10 @@
 // under the License.
 
 //! The latency quantile curves of OMB runs: the value at every percentile of a merged histogram, on
-//! a log axis, against a percentile axis that counts nines. The run page, the compare page and the
-//! embeds draw them here, so a run's curve has the same axis on each.
+//! a log axis, against a percentile axis that counts nines.
+//!
+//! The run page, the compare page and the embeds draw them here, so a run's curve has the same
+//! axis on each.
 
 use bench_report::plotting::chart::IggyChart;
 use charming::Chart;
@@ -37,7 +39,7 @@ const NINES_LABEL: &str =
 /// The longest label sits at the end of the axis, where the card has no room for it, so that tick
 /// stays unlabeled. The axis ends past the last point, so no point loses its label.
 const LAST_NINE_LABEL: &str = "if (value >= {max}) { return ''; }";
-/// The same for the pointer, which ECharts hands its value inside `params`. Six digits tell the
+/// The same for the pointer, which `ECharts` hands its value inside `params`. Six digits tell the
 /// points of a curve apart.
 const NINES_POINTER_LABEL: &str =
     "return 'P' + parseFloat((100 - 100 / Math.pow(10, params.value)).toPrecision(6));";
@@ -45,6 +47,7 @@ const NINES_POINTER_LABEL: &str =
 /// One curve of a quantile chart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuantileCurve {
+    /// The legend name, for example `Publish` or a run label on the compare page.
     pub name: String,
     /// `[nines, value]` points from [`curve_points`].
     pub points: Vec<Vec<f64>>,
@@ -71,19 +74,22 @@ impl QuantileCurve {
 /// The curves on `chart` with a log y axis named `axis_name`, for example
 /// [`crate::omb::chart::LATENCY_AXIS_NAME`]. The x axis ends at the first whole nine past the last
 /// point of any curve.
+#[must_use]
 pub fn quantile_options(chart: IggyChart, axis_name: &str, curves: &[QuantileCurve]) -> Chart {
     let base = chart.with_log_y_axis(axis_name);
-    let mut chart = IggyChart {
+    let mut plotted = IggyChart {
         inner: base.inner.x_axis(nines_axis(axis_end(curves))),
     };
     for curve in curves {
-        chart = chart.add_time_series(&curve.name, curve.points.clone(), curve.color, LINE_OPACITY);
+        plotted =
+            plotted.add_time_series(&curve.name, curve.points.clone(), curve.color, LINE_OPACITY);
     }
-    chart.inner
+    plotted.inner
 }
 
 /// How many nines `percentile` has: 1 for P90, 2 for P99, 3 for P99.9. `None` for P100 and above,
 /// which are infinitely far out, and for a percentile that isn't a number.
+#[must_use]
 pub fn nines(percentile: f64) -> Option<f64> {
     (percentile.is_finite() && percentile < PERCENT)
         .then(|| -(1.0 - percentile.max(0.0) / PERCENT).log10())
@@ -91,6 +97,7 @@ pub fn nines(percentile: f64) -> Option<f64> {
 
 /// A log axis has no place for 0, which the fastest messages can round to, and P100 has no place on
 /// the nines axis.
+#[must_use]
 pub fn curve_points(curve: &[OmbQuantile]) -> Vec<Vec<f64>> {
     curve
         .iter()
@@ -105,7 +112,7 @@ fn axis_end(curves: &[QuantileCurve]) -> f64 {
         .iter()
         .flat_map(|curve| curve.points.iter().map(|point| point[0]))
         .fold(0.0, f64::max);
-    (last / NINES_STEP).floor() * NINES_STEP + NINES_STEP
+    (last / NINES_STEP).floor().mul_add(NINES_STEP, NINES_STEP)
 }
 
 fn nines_axis(end: f64) -> Axis {

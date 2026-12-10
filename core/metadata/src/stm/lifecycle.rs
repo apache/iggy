@@ -410,6 +410,22 @@ impl StreamsInner {
         }
     }
 
+    /// Whether a pending intent holds the partition. Its completion counts
+    /// the partition's members, which a move would change under it.
+    pub(crate) fn lifecycle_holds_partition(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        partition_id: usize,
+    ) -> bool {
+        let (Ok(topic), Ok(partition)) = (u32::try_from(topic_id), u32::try_from(partition_id))
+        else {
+            return false;
+        };
+        self.lifecycle_blockers(stream_id, Some(topic_id))
+            .any(|intent| intent.partition_index.contains_key(&(topic, partition)))
+    }
+
     /// A topic-scoped intent leaves the rest of its stream writable, so only a
     /// stream-wide intent blocks a new topic. Admission and apply share this rule.
     pub(crate) fn lifecycle_blocks_topic_creation(&self, stream_id: usize) -> bool {

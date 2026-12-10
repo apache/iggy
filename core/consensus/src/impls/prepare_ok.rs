@@ -34,7 +34,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Panics
     /// - If `header.command` is not `Command::PrepareOk`.
-    /// - If `header.replica >= self.replica_count`.
+    /// - If `header.replica >= self.replica_count.get()`.
     pub fn handle_prepare_ok(
         &self,
         plane: PlaneKind,
@@ -42,7 +42,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ) -> PrepareOkOutcome {
         assert_eq!(header.command, Command::PrepareOk);
         assert!(
-            header.replica < self.replica_count,
+            header.replica < self.replica_count.get(),
             "handle_prepare_ok: invalid replica {}",
             header.replica
         );
@@ -141,7 +141,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Record that `replica` holds `op`, and wake the next tick if that makes
     /// it owed a `Commit`.
     pub(crate) fn note_backup_ack(&self, replica: u8, op: u64) {
-        if replica == self.replica {
+        if replica == self.replica.get() {
             return;
         }
         let mut announcements = self.commit_announcements.borrow_mut();
@@ -228,19 +228,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Whether self-addressed messages wait in the loopback queue for the
+    /// owner to drain.
     #[must_use]
     pub fn has_loopback(&self) -> bool {
         !self.loopback_queue.borrow().is_empty()
     }
 
     /// Send a message to `target`, routing self-addressed messages through the loopback queue.
-    // VsrConsensus uses Cell/RefCell for single-threaded compio shards; futures are intentionally !Send.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn send_or_loopback(&self, target: u8, message: Message<GenericHeader>) -> bool
     where
         B: MessageBus,
     {
-        if target == self.replica {
+        if target == self.replica.get() {
             self.push_loopback(message);
             return true;
         }
@@ -249,7 +249,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Err(error) => {
                 tracing::warn!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     target,
                     "send_or_loopback failed: {error}"
                 );
@@ -263,14 +263,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// The bus error, or `ReplicaNotConnected` when `member` is outside the group.
-    // VsrConsensus uses Cell/RefCell for single-threaded compio shards; futures are intentionally !Send.
-    #[allow(clippy::future_not_send)]
     pub async fn send_to_member(
         &self,
         member: u8,
         message: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
-        let Some(node) = self.members.node(member) else {
+        let Some(node) = self.members.get().node(member) else {
             return Err(SendError::ReplicaNotConnected(member));
         };
         let sent = self.message_bus.send_to_replica(node, message).await;
@@ -295,6 +293,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// The transport to the other replicas and to clients.
     #[must_use]
     pub const fn message_bus(&self) -> &B {
         &self.message_bus

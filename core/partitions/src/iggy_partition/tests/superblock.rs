@@ -340,3 +340,61 @@ async fn given_an_undurable_view_when_its_superblock_write_passes_the_lane_shoul
     assert!(!partition.view_persist_pending(), "the write landed");
     assert!(partition.persist_superblock_if_needed().await);
 }
+
+#[compio::test]
+async fn given_a_source_superblock_write_when_entering_a_late_view_should_persist_the_target_epoch()
+{
+    let mut group = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    group.set_view(8);
+    group.set_log_view(8);
+    group.init_as_backup();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        group,
+        IggyByteSize::from(1024 * 1024),
+    );
+    let store = Rc::new(RecordingSuperblock::default());
+    partition.set_superblock(Rc::clone(&store), None);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(!partition.persist_superblock_if_needed().await);
+    let config = repair_config();
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("expected source superblock write");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    let target = consensus::GroupConfiguration::new(
+        1.into(),
+        consensus::ReplicaSet::new(&[0, 1, 3]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 4_u128.into()],
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(target, 5)
+        .unwrap();
+    let result = captured.job.execute().await;
+    partition.accept_io(captured.identity, result).unwrap();
+    captured.gate.unwrap().release();
+    assert!(partition.consensus().needs_superblock_persist());
+    assert!(!partition.persist_superblock_if_needed().await);
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("expected target superblock write");
+    };
+    execute_partition_io_plan(&mut partition, &config, plan).await;
+    assert!(partition.persist_superblock_if_needed().await);
+    let writes = store.writes.borrow();
+    assert_eq!(writes.len(), 2);
+    let written = consensus::VsrState::try_from(writes[1].as_slice()).unwrap();
+    assert_eq!(written.configuration.unwrap().configuration, target);
+    assert_eq!((written.view, written.log_view), (8, 5));
+}

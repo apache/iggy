@@ -19,7 +19,8 @@
 //!
 //! The gateway keeps no credential store and no user mapping. A Kafka principal's username and
 //! password are an Iggy username and password, so authenticating is forwarding them to an Iggy
-//! login and seeing whether it succeeds. `docs/AUTHENTICATION.md` has the reasoning.
+//! login and seeing whether it succeeds. [`CachedAuthenticator`] answers a repeat of a login that
+//! succeeded without a new Iggy login. `docs/AUTHENTICATION.md` has the reasoning.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
@@ -32,12 +33,18 @@ use iggy::prelude::{
     TcpClientConfigBuilder, UserClient, UserInfoDetails, UserStatus,
 };
 use tokio::sync::SemaphorePermit;
+use tokio::time::error::Elapsed;
 use tracing::{debug, warn};
 
 use crate::bridge::config::{DEFAULT_IGGY_ADDR, IggyTls};
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::sign_ins::SignIns;
 use crate::protocol::acl::PrincipalPermissions;
 use crate::protocol::sasl::PlainCredentials;
+
+mod credential_cache;
+
+pub use credential_cache::{CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIME};
 
 /// Bound on one credential verification.
 ///
@@ -221,6 +228,12 @@ pub struct AuthenticatedPrincipal {
     /// This matters more once Produce and Fetch consume the snapshot: nothing may authorize off a
     /// value that was never read.
     pub permissions_known: bool,
+    /// Set when the SASL credential cache admitted the connection: the board's revision from
+    /// before the Iggy login whose password the cache matched. The connection closes at its next
+    /// request while the bridge does not follow the change log, and once the bridge finds a gap
+    /// in it or stops reading it, since a password change can then go unseen. Its client then
+    /// signs in again. `None` when Iggy checked the credentials of this connection itself.
+    pub cached_login: Option<u64>,
 }
 
 impl AuthenticatedPrincipal {
@@ -238,6 +251,7 @@ impl AuthenticatedPrincipal {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         }
     }
 
@@ -311,22 +325,21 @@ pub trait PrincipalResolver: Send + Sync + std::fmt::Debug {
 /// Verifies credentials by logging into a real Iggy server with them.
 ///
 /// Every verification opens its own connection, logs in, and shuts down again. That is one Argon2
-/// verify and one replicated `Register` per authenticated Kafka connection, which is the cost
-/// `docs/AUTHENTICATION.md` describes and does not hide.
-///
-/// It is also why there is no credential cache here. Caching a verification keyed on the username
-/// alone would let a second connection present any password for a principal already seen, which
-/// is an authentication bypass rather than an optimisation. Caching it keyed on the credential
-/// means storing something password-equivalent in gateway memory. Neither is worth doing before
-/// there is a handler whose throughput the login cost actually limits, and today Produce and Fetch
-/// are still stubs, so no verified session has a consumer to be held for.
+/// verify, one replicated `Register` and one replicated `Logout` per verification, which is the
+/// cost `docs/AUTHENTICATION.md` describes and does not hide. [`CachedAuthenticator`] in front of
+/// it keeps that to one verification per user while the change log shows no change of the user.
 #[derive(Debug)]
 pub struct IggyAuthenticator {
     address: String,
     tls: IggyTls,
     /// The nodes a login dials after `address`. Empty unless the bridge shares its roster.
     nodes: KnownNodes,
+    /// The gate each login waits at. Its own unless the bridge shares its gate.
+    sign_ins: SignIns,
 }
+
+/// The verification client of the node that ended the dial, and what its sign-in gave.
+type Attempt = (TcpClient, Result<Result<(), IggyError>, Elapsed>);
 
 impl IggyAuthenticator {
     /// The complete set of `IGGY_KAFKA_*` vars this type reads, for `main`'s unknown-var guard.
@@ -352,6 +365,7 @@ impl IggyAuthenticator {
                 ca_file: None,
             },
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
         }
     }
 
@@ -360,6 +374,14 @@ impl IggyAuthenticator {
     #[must_use]
     pub fn with_nodes(mut self, nodes: KnownNodes) -> Self {
         self.nodes = nodes;
+        self
+    }
+
+    /// Waits at `sign_ins` before each login, so that the logins and the bridge's own sign-ins
+    /// take turns. `main` passes the bridge's gate.
+    #[must_use]
+    pub fn with_sign_ins(mut self, sign_ins: SignIns) -> Self {
+        self.sign_ins = sign_ins;
         self
     }
 
@@ -421,6 +443,31 @@ impl IggyAuthenticator {
             .build()
             .and_then(|config| TcpClient::create(Arc::new(config)))
     }
+
+    /// Signs in to the configured node first, then the others, with `credentials`. A node that
+    /// answers ends the dial, whatever it says about the credentials, since every node would say
+    /// the same. [`AuthError::Unavailable`] when no node was tried.
+    async fn dial(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
+        let mut attempt = None;
+        for address in self.nodes.dial_order(&self.address) {
+            let client = self
+                .verifier(&address, credentials)
+                .map_err(|error| classify(&error))?;
+            let connected = tokio::time::timeout(VERIFY_TIMEOUT, client.connect()).await;
+            let answered =
+                matches!(&connected, Ok(result) if !result.as_ref().is_err_and(is_unreachable));
+            if answered {
+                self.nodes.mark_reachable(&address);
+            } else {
+                self.nodes.mark_unreachable(&address);
+            }
+            attempt = Some((client, connected));
+            if answered {
+                break;
+            }
+        }
+        attempt.ok_or(AuthError::Unavailable)
+    }
 }
 
 impl std::fmt::Display for IggyAuthenticator {
@@ -440,29 +487,7 @@ impl SaslAuthenticator for IggyAuthenticator {
         credentials: &PlainCredentials,
         slot: SemaphorePermit<'_>,
     ) -> Result<AuthenticatedPrincipal, AuthError> {
-        // The configured node first, then the others. A node that answers ends the dial, whatever
-        // it says about the credentials, since every node would say the same.
-        let mut attempt = None;
-        for address in self.nodes.dial_order(&self.address) {
-            let client = self
-                .verifier(&address, credentials)
-                .map_err(|error| classify(&error))?;
-            let connected = tokio::time::timeout(VERIFY_TIMEOUT, client.connect()).await;
-            let answered =
-                matches!(&connected, Ok(result) if !result.as_ref().is_err_and(is_unreachable));
-            if answered {
-                self.nodes.mark_reachable(&address);
-            } else {
-                self.nodes.mark_unreachable(&address);
-            }
-            attempt = Some((client, connected));
-            if answered {
-                break;
-            }
-        }
-        let Some((client, connected)) = attempt else {
-            return Err(AuthError::Unavailable);
-        };
+        let (client, connected) = self.sign_ins.run(self.dial(credentials)).await?;
         // The password verify the slot bounds is done. Holding it across the permission read and
         // teardown would keep a slot busy for two more round trips per login.
         drop(slot);
@@ -509,6 +534,7 @@ impl SaslAuthenticator for IggyAuthenticator {
             permissions: grants.permissions,
             topic_reads: grants.topic_reads,
             permissions_known: user.is_some(),
+            cached_login: None,
         })
     }
 }
@@ -570,6 +596,7 @@ pub(crate) async fn resolve_principal(
         permissions: grants.permissions,
         topic_reads: grants.topic_reads,
         permissions_known: true,
+        cached_login: None,
     })
 }
 

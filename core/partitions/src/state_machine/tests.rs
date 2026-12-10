@@ -18,7 +18,7 @@
 use consensus::{LocalPipeline, PIPELINE_PREPARE_QUEUE_MAX, PIPELINE_REQUEST_QUEUE_MAX, Sequencer};
 use iggy_binary_protocol::{Operation, RoutedRequestHeader};
 use iggy_common::IggyError;
-use message_bus::IggyMessageBus;
+use message_bus::{IggyMessageBus, MessageBus};
 
 use super::registry::tests::CounterMachine;
 use super::{
@@ -49,7 +49,7 @@ fn with_counter(partition: IggyPartition<IggyMessageBus>) -> Box<IggyPartition<I
     partition
 }
 
-pub fn head(partition: &IggyPartition<IggyMessageBus>) -> u64 {
+pub fn head<B: MessageBus>(partition: &IggyPartition<B>) -> u64 {
     partition.consensus().sequencer().current_sequence()
 }
 
@@ -82,7 +82,7 @@ async fn send(partition: &mut IggyPartition<IggyMessageBus>, offset: u64, client
     Box::pin(partition.on_request(send, None)).await;
 }
 
-pub async fn commit_all(partition: &mut IggyPartition<IggyMessageBus>) {
+pub async fn commit_all<B: MessageBus>(partition: &mut IggyPartition<B>) {
     let config = repair_config();
     partition.consensus().advance_commit_max(head(partition));
     for _ in 0..4 {
@@ -93,8 +93,8 @@ pub async fn commit_all(partition: &mut IggyPartition<IggyMessageBus>) {
 }
 
 /// The status a refused request gets back.
-pub async fn refusal(
-    partition: &mut IggyPartition<IggyMessageBus>,
+pub async fn refusal<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
     request: server_common::Message<RoutedRequestHeader>,
 ) -> u32 {
     let (sender, receiver) = consensus::oneshot_channel();

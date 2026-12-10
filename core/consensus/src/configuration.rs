@@ -27,6 +27,7 @@ use std::{error::Error, fmt};
 pub struct ConfigurationEpoch(u64);
 
 impl ConfigurationEpoch {
+    /// Epoch 0, the configuration a static roster derives.
     pub const STATIC: Self = Self(0);
 }
 
@@ -107,11 +108,13 @@ impl GroupConfiguration {
         }
     }
 
+    /// Revision of this voter set.
     #[must_use]
     pub const fn epoch(&self) -> ConfigurationEpoch {
         self.epoch
     }
 
+    /// The voters, in member order.
     #[must_use]
     pub const fn members(&self) -> ReplicaSet {
         self.members
@@ -146,15 +149,23 @@ impl GroupConfiguration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupRole {
     /// A voter, addressed by its member index.
-    Voter { member: u8 },
+    Voter {
+        /// Index of the node in the member order.
+        member: u8,
+    },
     /// Holds no member index, so nothing of it enters a member-indexed collection.
-    Learner { incarnation: StorageIncarnation },
+    Learner {
+        /// Storage incarnation of the disk the learner was admitted with.
+        incarnation: StorageIncarnation,
+    },
 }
 
 /// One node that copies a group's state without voting in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learner {
+    /// Node id of the learner.
     pub node: u8,
+    /// Storage incarnation of the disk it was admitted with. Always bound.
     pub incarnation: StorageIncarnation,
 }
 
@@ -165,6 +176,7 @@ pub struct LearnerSet {
 }
 
 impl LearnerSet {
+    /// An installed configuration without any learners.
     pub const EMPTY: Self = Self {
         learners: Vec::new(),
     };
@@ -202,16 +214,43 @@ impl LearnerSet {
         })
     }
 
+    /// The nodes `target` adds to the group of `voters`, each staged as a
+    /// learner on the disk `target` binds to it.
+    ///
+    /// # Errors
+    /// If `target` binds no disk to an incoming node, or the group would
+    /// exceed [`REPLICAS_MAX`].
+    pub fn incoming(
+        voters: &ReplicaSet,
+        target: &GroupConfiguration,
+    ) -> Result<Self, ConfigurationError> {
+        let learners: Vec<Learner> = target
+            .members()
+            .nodes()
+            .iter()
+            .zip(target.incarnations())
+            .filter(|(node, _)| voters.member(**node).is_none())
+            .map(|(node, incarnation)| Learner {
+                node: *node,
+                incarnation: *incarnation,
+            })
+            .collect();
+        Self::new(voters, &learners)
+    }
+
+    /// The learners, in the order they were given.
     #[must_use]
     pub fn learners(&self) -> &[Learner] {
         &self.learners
     }
 
+    /// The learner bound to this node, when present.
     #[must_use]
     pub fn learner(&self, node: u8) -> Option<&Learner> {
         self.learners.iter().find(|learner| learner.node == node)
     }
 
+    /// Whether the group has no learner.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.learners.is_empty()
@@ -222,9 +261,11 @@ impl LearnerSet {
 /// superblock records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordedConfiguration {
+    /// Id of the consensus group.
     pub group: u64,
     /// Partition incarnation of the group, zero for metadata.
     pub partition_incarnation: u64,
+    /// The voter set of the group.
     pub configuration: GroupConfiguration,
 }
 
@@ -299,29 +340,222 @@ impl RecordedConfiguration {
     }
 }
 
+/// What committed metadata, proven before any copy of the group loads, says
+/// about one group. A restored record is judged against it, never against
+/// another copy of itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupAuthority {
+    /// Namespace of the group this authority describes.
+    pub group: u64,
+    /// Partition incarnation of the group, zero for metadata.
+    pub partition_incarnation: u64,
+    /// The configuration of the committed assignment.
+    pub committed: GroupConfiguration,
+    /// The transition metadata authorized for the group, if one is open.
+    pub transition: Option<AuthorizedTransition>,
+}
+
+/// A transition of one group that metadata authorized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorizedTransition {
+    /// Configuration the group is authorized to enter.
+    pub target: GroupConfiguration,
+    /// Whether metadata holds the proof that the source committed its cut.
+    pub cut_committed: bool,
+}
+
+/// The role a restored copy takes in its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredRole {
+    /// Votes in this configuration.
+    Voter(GroupConfiguration),
+    /// Copies this configuration without a vote, as a target of its transition.
+    Learner(GroupConfiguration),
+    /// Holds a copy no configuration lists. It never votes and waits for its release.
+    Retiring,
+}
+
+impl GroupAuthority {
+    /// The role the copy on this node's disk takes, given the record its
+    /// superblock holds. `None` is a record of the static epoch 0.
+    ///
+    /// A record of the target epoch restores only once metadata holds the
+    /// cut, because no target enters before it. A record older than the
+    /// committed configuration restores as a voter of the committed one when
+    /// that lists this node, which then rejoins as a backup and catches up.
+    ///
+    /// # Errors
+    /// If the record belongs to another group or partition incarnation,
+    /// names an epoch metadata never authorized, differs from the
+    /// configuration metadata holds for its epoch, or if the configuration
+    /// this node takes a role in binds another disk to it.
+    pub fn restore(
+        &self,
+        node: u8,
+        storage: StorageIncarnation,
+        recorded: Option<&RecordedConfiguration>,
+    ) -> Result<RestoredRole, ConfigurationMismatch> {
+        if let Some(recorded) = recorded {
+            if recorded.group != self.group {
+                return Err(ConfigurationMismatch::Group {
+                    expected: self.group,
+                    recorded: recorded.group,
+                });
+            }
+            if recorded.partition_incarnation != self.partition_incarnation {
+                return Err(ConfigurationMismatch::PartitionIncarnation {
+                    expected: self.partition_incarnation,
+                    recorded: recorded.partition_incarnation,
+                });
+            }
+        }
+        let committed = &self.committed;
+        if committed.epoch == ConfigurationEpoch::STATIC && !committed.is_static_derivation() {
+            return Err(ConfigurationMismatch::NotStaticDerivation);
+        }
+        let recorded_configuration = recorded.map(|recorded| &recorded.configuration);
+        let recorded_epoch =
+            recorded_configuration.map_or(ConfigurationEpoch::STATIC, GroupConfiguration::epoch);
+        let role = if recorded_epoch > committed.epoch {
+            let Some(target) = self
+                .transition
+                .filter(|transition| {
+                    transition.cut_committed && transition.target.epoch == recorded_epoch
+                })
+                .map(|transition| transition.target)
+            else {
+                return Err(ConfigurationMismatch::Epoch {
+                    expected: committed.epoch,
+                    recorded: recorded_epoch,
+                });
+            };
+            target.matches(recorded_configuration)?;
+            if target.members.member(node).is_none() {
+                return Err(ConfigurationMismatch::LocalNodeMissing { node });
+            }
+            RestoredRole::Voter(target)
+        } else {
+            if recorded_epoch == committed.epoch {
+                committed.matches(recorded_configuration)?;
+            }
+            // After the cut the sealed source appends nothing, and a restart
+            // lost the in-memory journal anyway, so a target member rejoins
+            // the target and fills its history from target peers.
+            if let Some(transition) = self.transition.filter(|transition| {
+                transition.cut_committed && transition.target.members.member(node).is_some()
+            }) {
+                RestoredRole::Voter(transition.target)
+            } else if committed.members.member(node).is_some() {
+                RestoredRole::Voter(*committed)
+            } else if let Some(transition) = self
+                .transition
+                .filter(|transition| transition.target.members.member(node).is_some())
+            {
+                transition.target.binds(node, storage)?;
+                RestoredRole::Learner(*committed)
+            } else {
+                RestoredRole::Retiring
+            }
+        };
+        if let RestoredRole::Voter(configuration) = role {
+            configuration.binds(node, storage)?;
+        }
+        Ok(role)
+    }
+}
+
+impl GroupConfiguration {
+    /// Whether a record of this configuration's epoch holds exactly it.
+    /// `None` is a record of the static epoch.
+    fn matches(&self, recorded: Option<&Self>) -> Result<(), ConfigurationMismatch> {
+        let Some(recorded) = recorded else {
+            return Ok(());
+        };
+        if recorded.epoch == ConfigurationEpoch::STATIC && !recorded.is_static_derivation() {
+            return Err(ConfigurationMismatch::NotStaticDerivation);
+        }
+        if recorded.members != self.members {
+            return Err(ConfigurationMismatch::Members {
+                expected: self.members,
+                recorded: recorded.members,
+            });
+        }
+        if let Some((member, (expected, found))) = self
+            .incarnations()
+            .iter()
+            .zip(recorded.incarnations())
+            .enumerate()
+            .find(|(_, (expected, found))| expected != found)
+        {
+            return Err(ConfigurationMismatch::Incarnation {
+                node: self.members.nodes()[member],
+                expected: *expected,
+                recorded: *found,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether this configuration binds `node` to the disk `storage`. A
+    /// static configuration binds no disk.
+    pub(crate) fn binds(
+        &self,
+        node: u8,
+        storage: StorageIncarnation,
+    ) -> Result<(), ConfigurationMismatch> {
+        let Some(member) = self.members.member(node) else {
+            return Ok(());
+        };
+        let expected = self.incarnations[usize::from(member)];
+        if !expected.is_bound() || expected == storage {
+            return Ok(());
+        }
+        Err(ConfigurationMismatch::ForeignDisk {
+            node,
+            expected,
+            found: storage,
+        })
+    }
+}
+
 /// Why a [`GroupConfiguration`] or [`LearnerSet`] cannot be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationError {
+    /// An epoch 0 configuration whose nodes are not in ascending order.
     NotStaticDerivation,
+    /// A learner names a node id that no member set can hold.
     Members(ReplicaSetError),
+    /// The incarnations do not pair one to one with the members.
     IncarnationCount {
+        /// Number of members.
         members: u8,
+        /// Number of incarnations given.
         incarnations: usize,
     },
     /// A static epoch names a bound disk, or a later epoch an unbound slot.
     Incarnation {
+        /// Node whose incarnation does not fit the epoch.
         node: u8,
+        /// The epoch of the configuration.
         epoch: ConfigurationEpoch,
     },
+    /// A learner without a bound disk.
     UnboundLearner {
+        /// The learner.
         node: u8,
     },
+    /// The epoch is `u64::MAX`, which no transition can reach.
     EpochExhausted,
+    /// A node is a learner and a voter, or a learner twice.
     LearnerConflict {
+        /// The node listed twice.
         node: u8,
     },
+    /// Voters and learners together exceed [`REPLICAS_MAX`].
     TooManyNodes {
+        /// Number of voters.
         voters: u8,
+        /// Number of learners.
         learners: usize,
     },
 }
@@ -367,25 +601,56 @@ impl Error for ConfigurationError {}
 pub enum ConfigurationMismatch {
     /// An epoch-0 configuration that no static roster derives.
     NotStaticDerivation,
+    /// The expected configuration does not list the local node as a voter.
     LocalNodeMissing {
+        /// The local node.
         node: u8,
     },
+    /// The record belongs to another group.
     Group {
+        /// Id of the expected group.
         expected: u64,
+        /// Id of the group in the record.
         recorded: u64,
     },
+    /// The record belongs to another incarnation of the partition.
     PartitionIncarnation {
+        /// The expected partition incarnation.
         expected: u64,
+        /// The partition incarnation in the record.
         recorded: u64,
     },
+    /// The record names another epoch, or an epoch past the static one.
     Epoch {
+        /// The epoch the record must name.
         expected: ConfigurationEpoch,
+        /// The epoch the record names.
         recorded: ConfigurationEpoch,
     },
-    /// Two epoch 0 configurations with different voters.
+    /// Two configurations of one epoch with different voters.
     Members {
+        /// The expected voters.
         expected: ReplicaSet,
+        /// The voters in the record.
         recorded: ReplicaSet,
+    },
+    /// Two configurations of one epoch bind different disks to `node`.
+    Incarnation {
+        /// Slot whose storage binding differs.
+        node: u8,
+        /// Disk bound by the expected configuration.
+        expected: StorageIncarnation,
+        /// Disk named by the recorded configuration.
+        recorded: StorageIncarnation,
+    },
+    /// The configuration binds another disk to this node than the one it runs on.
+    ForeignDisk {
+        /// Slot whose storage binding differs.
+        node: u8,
+        /// Disk bound by the expected configuration.
+        expected: StorageIncarnation,
+        /// Disk on which the node is running.
+        found: StorageIncarnation,
     },
 }
 
@@ -417,6 +682,22 @@ impl fmt::Display for ConfigurationMismatch {
                 "record lists voters {:?}, expected {:?}",
                 recorded.nodes(),
                 expected.nodes()
+            ),
+            Self::Incarnation {
+                node,
+                expected,
+                recorded,
+            } => write!(
+                formatter,
+                "record binds disk {recorded} to node {node}, expected {expected}"
+            ),
+            Self::ForeignDisk {
+                node,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "node {node} runs on disk {found}, its configuration binds {expected}"
             ),
         }
     }
@@ -477,6 +758,42 @@ mod tests {
             GroupConfiguration::new(ConfigurationEpoch::from(1), members, &bound).expect("valid");
         assert_eq!(configuration.incarnations(), &bound);
         assert!(!configuration.is_static_derivation());
+    }
+
+    #[test]
+    fn given_a_disjoint_target_when_staging_should_make_every_incoming_node_a_bound_learner() {
+        let source = ReplicaSet::new(&[0, 1, 2]).expect("source");
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[3, 1, 4]).expect("target"),
+            &[
+                StorageIncarnation::from(30),
+                StorageIncarnation::from(10),
+                StorageIncarnation::from(40),
+            ],
+        )
+        .expect("target configuration");
+
+        let learners = LearnerSet::incoming(&source, &target).expect("learners");
+
+        assert_eq!(
+            learners.learners(),
+            &[
+                Learner {
+                    node: 3,
+                    incarnation: StorageIncarnation::from(30),
+                },
+                Learner {
+                    node: 4,
+                    incarnation: StorageIncarnation::from(40),
+                },
+            ]
+        );
+        assert!(
+            LearnerSet::incoming(&target.members(), &target)
+                .expect("no incoming node")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -646,6 +963,228 @@ mod tests {
             static_expected.check_restored(0, Some(&static_expected)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn given_an_entered_target_record_when_metadata_holds_the_cut_should_vote_in_the_target() {
+        let target = configuration(1, &[0, 1, 3]);
+        let authority = moving(&[0, 1, 2], &target, true);
+        let record = recorded(1, &[0, 1, 3]);
+
+        for node in [0, 3] {
+            assert_eq!(
+                authority.restore(node, disk(node), Some(&record)),
+                Ok(RestoredRole::Voter(target))
+            );
+        }
+        // Publication committed the target before this copy restarted.
+        let published = GroupAuthority {
+            committed: target,
+            transition: None,
+            ..authority
+        };
+        assert_eq!(
+            published.restore(3, disk(3), Some(&record)),
+            Ok(RestoredRole::Voter(target))
+        );
+    }
+
+    #[test]
+    fn given_a_target_record_without_a_committed_cut_when_restoring_should_refuse() {
+        let target = configuration(1, &[0, 1, 3]);
+        let record = recorded(1, &[0, 1, 3]);
+        let expected = Err(ConfigurationMismatch::Epoch {
+            expected: ConfigurationEpoch::STATIC,
+            recorded: ConfigurationEpoch::from(1),
+        });
+
+        assert_eq!(
+            moving(&[0, 1, 2], &target, false).restore(3, disk(3), Some(&record)),
+            expected
+        );
+        assert_eq!(
+            static_authority(&[0, 1, 2]).restore(0, disk(0), Some(&record)),
+            expected
+        );
+        let skipped = recorded(2, &[0, 1, 3]);
+        assert!(matches!(
+            moving(&[0, 1, 2], &target, true).restore(3, disk(3), Some(&skipped)),
+            Err(ConfigurationMismatch::Epoch { .. })
+        ));
+    }
+
+    #[test]
+    fn given_a_same_size_reorder_when_restoring_should_accept_only_the_authorized_order() {
+        let target = configuration(1, &[2, 0, 1]);
+        let authority = moving(&[0, 1, 2], &target, true);
+
+        assert_eq!(
+            authority.restore(1, disk(1), Some(&recorded(1, &[2, 0, 1]))),
+            Ok(RestoredRole::Voter(target))
+        );
+        assert_eq!(
+            authority.restore(1, disk(1), Some(&recorded(1, &[1, 2, 0]))),
+            Err(ConfigurationMismatch::Members {
+                expected: ReplicaSet::new(&[2, 0, 1]).expect("members"),
+                recorded: ReplicaSet::new(&[1, 2, 0]).expect("members")
+            })
+        );
+    }
+
+    #[test]
+    fn given_a_foreign_disk_group_or_incarnation_when_restoring_should_refuse_before_any_vote() {
+        let target = configuration(1, &[0, 1, 3]);
+        let authority = moving(&[0, 1, 2], &target, true);
+        let record = recorded(1, &[0, 1, 3]);
+
+        assert_eq!(
+            authority.restore(3, disk(7), Some(&record)),
+            Err(ConfigurationMismatch::ForeignDisk {
+                node: 3,
+                expected: disk(3),
+                found: disk(7)
+            })
+        );
+        let mut other_disks = record;
+        other_disks.configuration = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            target.members(),
+            &[disk(0), disk(1), disk(9)],
+        )
+        .expect("configuration");
+        assert_eq!(
+            authority.restore(0, disk(0), Some(&other_disks)),
+            Err(ConfigurationMismatch::Incarnation {
+                node: 3,
+                expected: disk(3),
+                recorded: disk(9)
+            })
+        );
+        let foreign_group = RecordedConfiguration {
+            group: GROUP + 1,
+            ..record
+        };
+        assert!(matches!(
+            authority.restore(0, disk(0), Some(&foreign_group)),
+            Err(ConfigurationMismatch::Group { .. })
+        ));
+        let stale_incarnation = RecordedConfiguration {
+            partition_incarnation: PARTITION_INCARNATION - 1,
+            ..record
+        };
+        assert!(matches!(
+            authority.restore(0, disk(0), Some(&stale_incarnation)),
+            Err(ConfigurationMismatch::PartitionIncarnation { .. })
+        ));
+        // A staging target is bound to its disk before it copies.
+        let staging = moving(&[0, 1, 2], &target, false);
+        assert!(matches!(
+            staging.restore(3, disk(7), None),
+            Err(ConfigurationMismatch::ForeignDisk { .. })
+        ));
+    }
+
+    #[test]
+    fn given_source_copies_when_restoring_should_stage_targets_and_retire_removed_nodes() {
+        let source = GroupConfiguration::derived(ReplicaSet::new(&[0, 1, 2]).expect("members"));
+        let target = configuration(1, &[0, 1, 3]);
+
+        assert_eq!(
+            moving(&[0, 1, 2], &target, false).restore(3, disk(3), None),
+            Ok(RestoredRole::Learner(source))
+        );
+        // A source voter the target drops keeps its vote in the sealed source.
+        assert_eq!(
+            moving(&[0, 1, 2], &target, true).restore(2, disk(2), None),
+            Ok(RestoredRole::Voter(source))
+        );
+        // Once the cut committed, a target member rejoins the target whatever
+        // configuration it recorded last.
+        for node in [0, 3] {
+            assert_eq!(
+                moving(&[0, 1, 2], &target, true).restore(node, disk(node), None),
+                Ok(RestoredRole::Voter(target))
+            );
+        }
+        assert_eq!(
+            moving(&[0, 1, 2], &target, true).restore(0, disk(1), None),
+            Err(ConfigurationMismatch::ForeignDisk {
+                node: 0,
+                expected: disk(0),
+                found: disk(1),
+            })
+        );
+        let published = GroupAuthority {
+            committed: target,
+            transition: None,
+            ..static_authority(&[0, 1, 2])
+        };
+        assert_eq!(
+            published.restore(2, disk(2), None),
+            Ok(RestoredRole::Retiring)
+        );
+        // An overlap voter that never entered rejoins the published target.
+        assert_eq!(
+            published.restore(0, disk(0), None),
+            Ok(RestoredRole::Voter(target))
+        );
+    }
+
+    #[test]
+    fn given_a_static_group_when_restoring_should_keep_the_epoch_zero_rules() {
+        let authority = static_authority(&[0, 1, 2]);
+        let derived = GroupConfiguration::derived(ReplicaSet::new(&[0, 1, 2]).expect("members"));
+
+        assert_eq!(
+            authority.restore(1, StorageIncarnation::UNBOUND, None),
+            Ok(RestoredRole::Voter(derived))
+        );
+        assert_eq!(
+            authority.restore(1, disk(1), Some(&static_recorded(&[0, 1, 2]))),
+            Ok(RestoredRole::Voter(derived))
+        );
+        assert!(matches!(
+            authority.restore(1, disk(1), Some(&static_recorded(&[0, 1, 3]))),
+            Err(ConfigurationMismatch::Members { .. })
+        ));
+        let unordered = GroupAuthority {
+            committed: GroupConfiguration {
+                members: ReplicaSet::new(&[2, 0, 1]).expect("members"),
+                ..derived
+            },
+            ..authority
+        };
+        assert_eq!(
+            unordered.restore(1, disk(1), None),
+            Err(ConfigurationMismatch::NotStaticDerivation)
+        );
+    }
+
+    fn disk(node: u8) -> StorageIncarnation {
+        StorageIncarnation::from(u128::from(node) + 100)
+    }
+
+    fn configuration(epoch: u64, nodes: &[u8]) -> GroupConfiguration {
+        recorded(epoch, nodes).configuration
+    }
+
+    fn static_authority(nodes: &[u8]) -> GroupAuthority {
+        GroupAuthority {
+            group: GROUP,
+            partition_incarnation: PARTITION_INCARNATION,
+            committed: GroupConfiguration::derived(ReplicaSet::new(nodes).expect("members")),
+            transition: None,
+        }
+    }
+
+    fn moving(source: &[u8], target: &GroupConfiguration, cut_committed: bool) -> GroupAuthority {
+        GroupAuthority {
+            transition: Some(AuthorizedTransition {
+                target: *target,
+                cut_committed,
+            }),
+            ..static_authority(source)
+        }
     }
 
     fn incarnations(nodes: &[u8]) -> Vec<StorageIncarnation> {

@@ -33,7 +33,9 @@ pub struct GetMetadataChangesCmd {
 }
 
 impl GetMetadataChangesCmd {
-    pub fn new(query: MetadataChangesQuery, follow: bool, interval: IggyDuration) -> Self {
+    /// Creates the command that reads from `query`. With `follow` it keeps
+    /// reading and waits `interval` between reads that find nothing new.
+    pub const fn new(query: MetadataChangesQuery, follow: bool, interval: IggyDuration) -> Self {
         Self {
             query,
             follow,
@@ -91,7 +93,9 @@ impl GetMetadataChangesCmd {
                 groups: self.scan_groups(),
                 ..self.query.clone()
             },
-            _ => self.query.clone(),
+            MetadataChangeStart::Earliest
+            | MetadataChangeStart::Latest
+            | MetadataChangeStart::After(_) => self.query.clone(),
         }
     }
 
@@ -300,7 +304,7 @@ mod tests {
             step,
             Step::Read(MetadataChangesQuery {
                 start: MetadataChangeStart::After(anchor),
-                ..command.query.clone()
+                ..command.query
             })
         );
     }

@@ -58,13 +58,13 @@ pub fn embed_provider(props: &EmbedProviderProps) -> Html {
         let remembered = remembered.clone();
         let open = open.clone();
         Callback::from(move |chart: EmbedChart| {
-            let options = match &*remembered {
-                Some(options) => EmbedOptions {
+            let options = remembered.as_ref().map_or_else(
+                || EmbedOptions::new(chart, EmbedTheme::of_page(is_dark)),
+                |options| EmbedOptions {
                     chart,
                     ..options.clone()
                 },
-                None => EmbedOptions::new(chart, EmbedTheme::of_page(is_dark)),
-            };
+            );
             remembered.set(Some(options));
             open.set(true);
         })
@@ -101,7 +101,7 @@ pub fn embed_provider(props: &EmbedProviderProps) -> Html {
     }
 }
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct EmbedButtonProps {
     pub chart: EmbedChart,
 }

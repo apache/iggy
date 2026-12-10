@@ -103,7 +103,10 @@ pub struct Placement {
 /// A decoded placed batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacedBatch {
+    /// Header of the batch that the blob belongs to, with the stamped fields and a zero
+    /// `batch_checksum`.
     pub header: BatchHeader,
+    /// Where the blob lies in the object store.
     pub placement: Placement,
 }
 

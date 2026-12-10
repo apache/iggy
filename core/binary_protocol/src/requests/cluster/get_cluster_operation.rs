@@ -29,6 +29,7 @@ const REQUEST_KIND: u8 = 2;
 pub enum WireClusterOperationSelector {
     /// The operation still in progress, if any.
     Active,
+    /// Kind 1: the operation with this id.
     Operation(u64),
     /// The operation a request started, found from any login.
     Request(u128),
@@ -81,7 +82,10 @@ impl WireDecode for WireClusterOperationSelector {
 /// `request_id:16` for kind 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetClusterOperationRequest {
+    /// Which operation to read.
     pub selector: WireClusterOperationSelector,
+    /// Page block over the observed group progress, in namespace order. The server refuses a
+    /// creation order, a name filter, a creation cursor and a descending page.
     pub page: WirePageQuery,
 }
 

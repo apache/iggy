@@ -33,9 +33,12 @@
 /// the fields above them and rewrites every group id on the wire, needing a
 /// version fence and a re-shard.
 pub const MAX_STREAMS: usize = 1 << 20;
+/// Topic ids of a stream are below this value.
 pub const MAX_TOPICS: usize = 4096;
+/// Partition ids of a topic are below this value.
 pub const MAX_PARTITIONS: usize = 1_000_000;
 
+/// Bits needed to write `n` in binary, at least 1.
 #[must_use]
 pub const fn bits_required(mut n: u64) -> u32 {
     if n == 0 {
@@ -49,16 +52,26 @@ pub const fn bits_required(mut n: u64) -> u32 {
     b
 }
 
+/// Width of the stream id field of a packed group id: 20 bits.
 pub const STREAM_BITS: u32 = bits_required((MAX_STREAMS - 1) as u64);
+/// Width of the topic id field of a packed group id: 12 bits.
 pub const TOPIC_BITS: u32 = bits_required((MAX_TOPICS - 1) as u64);
+/// Width of the partition id field of a packed group id: 20 bits.
 pub const PARTITION_BITS: u32 = bits_required((MAX_PARTITIONS - 1) as u64);
 
+/// Bit position of the partition id field: the lowest bits.
 pub const PARTITION_SHIFT: u32 = 0;
+/// Bit position of the topic id field, above the partition id.
 pub const TOPIC_SHIFT: u32 = PARTITION_SHIFT + PARTITION_BITS;
+/// Bit position of the stream id field, above the topic id.
 pub const STREAM_SHIFT: u32 = TOPIC_SHIFT + TOPIC_BITS;
 
+/// Mask of the partition id field after the shift. It admits ids up to `2^20 - 1`, more than
+/// [`MAX_PARTITIONS`] allows, so bound checks compare against [`MAX_PARTITIONS`].
 pub const PARTITION_MASK: u64 = (1u64 << PARTITION_BITS) - 1;
+/// Mask of the topic id field after the shift.
 pub const TOPIC_MASK: u64 = (1u64 << TOPIC_BITS) - 1;
+/// Mask of the stream id field after the shift.
 pub const STREAM_MASK: u64 = (1u64 << STREAM_BITS) - 1;
 
 /// Total bits used by the packed namespace layout (stream | topic | partition).

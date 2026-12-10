@@ -933,6 +933,7 @@ mod tests {
 
         built
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -1001,6 +1002,7 @@ mod tests {
         };
         owner
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })

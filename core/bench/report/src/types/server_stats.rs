@@ -18,12 +18,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// This file is a big workaround - struct `Stats` exists in `iggy` crate and this crate needs it.
-/// However, this crate is being compiled to wasm and `iggy` can't be compiled for this target.
-/// To workaround this, we need just maintain a copy of the `Stats` struct in this crate.
-///
-/// Hopefully, one day we will have a separate crate for iggy models and this file can be removed.
+// This file is a big workaround - struct `Stats` exists in `iggy` crate and this crate needs it.
+// However, this crate is being compiled to wasm and `iggy` can't be compiled for this target.
+// To workaround this, we need just maintain a copy of the `Stats` struct in this crate.
+//
+// Hopefully, one day we will have a separate crate for iggy models and this file can be removed.
 
+/// Server statistics at the end of a run, a copy of `Stats` from the `iggy` crate.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct BenchmarkServerStats {
     /// The unique identifier of the process.
@@ -91,7 +92,7 @@ pub struct BenchmarkCacheMetricsKey {
 }
 
 impl BenchmarkCacheMetricsKey {
-    pub fn to_string_key(&self) -> String {
+    fn to_string_key(&self) -> String {
         format!("{}-{}-{}", self.stream_id, self.topic_id, self.partition_id)
     }
 }
@@ -108,8 +109,8 @@ pub struct BenchmarkCacheMetrics {
 }
 
 mod cache_metrics_serializer {
-    use super::*;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use super::{BenchmarkCacheMetrics, BenchmarkCacheMetricsKey};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::HashMap;
 
     pub fn serialize<S>(
@@ -150,7 +151,9 @@ mod cache_metrics_serializer {
                     topic_id,
                     partition_id,
                 };
-                result.insert(key, value);
+                // Two keys that parse to the same partition, such as `1-1-1` and `01-1-1`, come
+                // only from a hand-edited file, and one of them is kept.
+                let _: Option<BenchmarkCacheMetrics> = result.insert(key, value);
             }
         }
         Ok(result)

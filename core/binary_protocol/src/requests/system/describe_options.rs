@@ -22,7 +22,9 @@ use std::borrow::Cow;
 
 /// Resource whose option catalog is being described.
 pub const OPTIONS_SCOPE_TOPIC: u8 = 1;
+/// Options scope code of a stream.
 pub const OPTIONS_SCOPE_STREAM: u8 = 2;
+/// Options scope code of a user.
 pub const OPTIONS_SCOPE_USER: u8 = 3;
 
 /// `DescribeOptions` request. Wire format: `[scope:u8]`
@@ -31,6 +33,8 @@ pub const OPTIONS_SCOPE_USER: u8 = 3;
 /// support by trying; this read-only command serves the catalog instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescribeOptionsRequest {
+    /// Options scope code: [`OPTIONS_SCOPE_TOPIC`], [`OPTIONS_SCOPE_STREAM`] or
+    /// [`OPTIONS_SCOPE_USER`]. Decode refuses any other.
     pub scope: u8,
 }
 

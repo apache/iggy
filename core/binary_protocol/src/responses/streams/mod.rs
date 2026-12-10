@@ -17,6 +17,7 @@
 
 mod create_stream;
 mod delete_stream;
+/// `GetStream`, code 200: one stream with its topics, and [`TopicResponse`].
 pub mod get_stream;
 mod stream_response;
 

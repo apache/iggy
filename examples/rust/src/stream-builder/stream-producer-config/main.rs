@@ -15,8 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends a message with `IggyStreamProducer`, and explains each option of
+//! `IggyProducerConfig`.
+
 use iggy::prelude::*;
 use std::str::FromStr;
+use std::time::Duration;
 
 const IGGY_URL: &str = "iggy://iggy:iggy@localhost:8090";
 
@@ -39,7 +43,7 @@ async fn main() -> Result<(), IggyError> {
         // Note, there is a tradeoff between batch size and latency, so you want to benchmark your setup.
         .batch_length(100)
         // Minimum gap between sequential direct sends, measured from the previous successful send.
-        .linger_time(IggyDuration::from_str("5ms").unwrap())
+        .linger_time(IggyDuration::new(Duration::from_millis(5)))
         // `Partitioning` is used to specify to which partition the messages should be sent.
         // It has the following kinds:
         // - `Balanced` - the binary client selects a partition with its round-robin cursor.
@@ -55,7 +59,7 @@ async fn main() -> Result<(), IggyError> {
     let (client, producer) = IggyStreamProducer::with_client_from_url(IGGY_URL, &config).await?;
 
     println!("Send 3 test messages...");
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hello World")?)
         .await?;
 

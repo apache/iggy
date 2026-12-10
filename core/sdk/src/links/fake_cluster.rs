@@ -18,15 +18,15 @@
 //! Fake replicas over in-memory streams, for the tests of the links and the
 //! driver.
 
-use super::dial::test_support::ScriptedDialer;
-use super::test_support::{DUPLEX_CAPACITY, read_request_header, refusal, reply};
+use super::dial::test_support::{Accepted, ScriptedDialer};
+use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
     FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
     STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{
@@ -34,8 +34,9 @@ use iggy_binary_protocol::consensus::{
     PrepareHeader, REJECTION_SECTION_LEN, ReplyHeader, RequestHeader, write_rejection_section,
 };
 use iggy_binary_protocol::requests::messages::FetchMessagesRequest;
+use iggy_binary_protocol::requests::system::BindSessionRequest;
 use iggy_binary_protocol::requests::users::LoginRegisterRequest;
-use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_binary_protocol::responses::streams::get_stream::TopicResponse;
 use iggy_binary_protocol::responses::system::{ClusterMetadataResponse, ClusterNodeResponse};
 use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
@@ -103,6 +104,7 @@ pub(crate) struct Received {
 /// rejection with `StaleClient` ends it.
 #[derive(Default)]
 pub(crate) struct FakeCluster {
+    pub(crate) protocol_version: std::sync::atomic::AtomicU32,
     pub(crate) nodes: Mutex<Vec<ClusterNodeResponse>>,
     /// Endpoints that refuse each dial.
     pub(crate) down: Mutex<HashSet<String>>,
@@ -110,6 +112,9 @@ pub(crate) struct FakeCluster {
     pub(crate) silent: Mutex<HashSet<String>>,
     /// Endpoints that close the connection on a Register.
     pub(crate) hang_up_on_register: Mutex<HashSet<String>>,
+    /// Names that a dial resolves to the endpoint of a replica, as DNS would.
+    /// The dial counts under the name, and its requests under the replica.
+    pub(crate) aliases: Mutex<HashMap<String, String>>,
     /// Usernames whose Register registers a session at once, but whose reply
     /// waits until the name leaves the set.
     pub(crate) held_registers: Mutex<HashSet<String>>,
@@ -121,7 +126,7 @@ pub(crate) struct FakeCluster {
     /// eviction.
     registered_users: Mutex<HashMap<u128, String>>,
     /// The answer of every replica to a route lookup without a script.
-    pub(crate) route: Mutex<Option<PartitionRouteResponse>>,
+    pub(crate) route: Mutex<Option<PartitionEpochRouteResponse>>,
     /// The owner of every group partition, set by [`Self::install_owner`].
     owner: Mutex<Option<PartitionContext>>,
     /// Answers by endpoint and code, used before the answer by code.
@@ -172,6 +177,10 @@ impl FakeCluster {
     /// `count` replicas, the first one the metadata primary.
     pub(crate) fn new(count: u8) -> Arc<Self> {
         let cluster = Self::default();
+        cluster.protocol_version.store(
+            iggy_binary_protocol::IGGY_PROTOCOL_VERSION,
+            Ordering::Release,
+        );
         *cluster.nodes.lock().unwrap() = (0..count)
             .map(|id| node(id, &ip(id), PORT, id == 0))
             .collect();
@@ -284,11 +293,19 @@ impl FakeCluster {
             .collect()
     }
 
-    async fn accept(self: Arc<Self>, endpoint: String) -> Result<DuplexStream, IggyError> {
+    async fn accept(self: Arc<Self>, dialed: String) -> Result<Accepted, IggyError> {
         self.dials
             .lock()
             .unwrap()
-            .push((endpoint.clone(), Instant::now()));
+            .push((dialed.clone(), Instant::now()));
+        let endpoint = self
+            .aliases
+            .lock()
+            .unwrap()
+            .get(&dialed)
+            .cloned()
+            .unwrap_or(dialed);
+        let peer = endpoint.parse().unwrap_or(LOCALHOST);
         if self.silent.lock().unwrap().contains(&endpoint) {
             let _open = OpenDial::new(&self);
             return std::future::pending().await;
@@ -302,7 +319,7 @@ impl FakeCluster {
             .lock()
             .unwrap()
             .push((endpoint, served.abort_handle()));
-        Ok(client)
+        Ok((client, peer))
     }
 
     async fn serve(self: Arc<Self>, endpoint: String, stream: DuplexStream) {
@@ -317,6 +334,10 @@ impl FakeCluster {
                     return;
                 }
                 let code = request_code(&request);
+                let binding_session = (code == BIND_SESSION_CODE)
+                    .then(|| BindSessionRequest::decode_from(&body).ok())
+                    .flatten()
+                    .map(|bind| bind.identity.session);
                 let username = register_username(code, &body);
                 // The server refuses a fetch that does not validate, for example a fetch from a
                 // start other than an offset or `Next`.
@@ -333,7 +354,13 @@ impl FakeCluster {
                 let answer = if invalid {
                     Answer::Refuse(IggyError::InvalidCommand)
                 } else {
-                    self.answer(&endpoint, &request, code, username.as_deref())
+                    self.answer(
+                        &endpoint,
+                        &request,
+                        code,
+                        username.as_deref(),
+                        binding_session,
+                    )
                 };
                 let frame = match answer {
                     Answer::Body(body) => reply(request.request, &body),
@@ -397,6 +424,7 @@ impl FakeCluster {
         request: &RequestHeader,
         code: u32,
         username: Option<&str>,
+        binding_session: Option<u64>,
     ) -> Answer {
         let scripted = self
             .script
@@ -432,14 +460,20 @@ impl FakeCluster {
                         .unwrap()
                         .insert(request.client, username.to_owned());
                 }
-                Answer::Body(binding(registered))
+                Answer::Body(binding(
+                    registered,
+                    self.protocol_version.load(Ordering::Acquire),
+                ))
             }
-            BIND_SESSION_CODE if *session == Some(request.session) => {
-                Answer::Body(binding(request.session))
+            BIND_SESSION_CODE if binding_session.is_some() && *session == binding_session => {
+                Answer::Body(binding(
+                    binding_session.unwrap(),
+                    self.protocol_version.load(Ordering::Acquire),
+                ))
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),
-            GET_PARTITION_ROUTE_CODE => match *self.route.lock().unwrap() {
+            GET_PARTITION_EPOCH_ROUTE_CODE => match *self.route.lock().unwrap() {
                 Some(route) => Answer::Body(route.to_bytes().to_vec()),
                 None => Answer::Refuse(IggyError::TransientNotAccepted),
             },
@@ -630,11 +664,11 @@ pub(crate) async fn eventually(what: &str, condition: impl Fn() -> bool) {
     assert!(waited.is_ok(), "{what}");
 }
 
-fn binding(session: u64) -> Vec<u8> {
+fn binding(session: u64, server_protocol_version: u32) -> Vec<u8> {
     LoginRegisterResponse {
         user_id: USER_ID,
         session,
-        server_protocol_version: 1,
+        server_protocol_version,
         server_version: WireName::new("fake").unwrap(),
     }
     .to_bytes()

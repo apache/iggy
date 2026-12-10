@@ -72,6 +72,12 @@
 //! transport (TCP, TCP-TLS, WS, WSS, QUIC) plugs in behind the same
 //! registry, fencing, and dispatch logic.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "every bus lives on one compio shard thread, and its futures borrow `Rc`, \
+              `Cell` and `RefCell` state that never crosses threads"
+)]
+
 pub mod accept;
 pub mod client_listener;
 pub mod config;
@@ -176,7 +182,14 @@ const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 /// Where shard 0 sends an accepted replica socket. A join link stays on shard 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboundPlacement {
-    Link { link: ReplicaLinkId, owner: u16 },
+    /// A replica link, delegated to the shard that owns it.
+    Link {
+        /// The peer, the link index and the epoch the preamble named.
+        link: ReplicaLinkId,
+        /// The shard that runs the handshake and the I/O of the link.
+        owner: u16,
+    },
+    /// A join link of a node outside the roster.
     Join,
 }
 
@@ -214,7 +227,7 @@ impl Drop for JoinSlot<'_> {
 /// link) is refused and never replaces the live one. A release only frees
 /// the claim it made, so a late release never frees a newer link.
 ///
-/// Only shard 0 writes the Up flags (see [`replica::bundle`]). Every shard
+/// Only shard 0 writes the Up flags (see `replica::bundle`). Every shard
 /// reads them on each send, so a peer gets frames only while all the links
 /// of its bundle are installed.
 ///
@@ -238,6 +251,7 @@ impl ReplicaOwnerTable {
         Self::with_layout(LinkLayout::default())
     }
 
+    /// A table with a slot for each link of `layout` to every possible peer.
     #[must_use]
     pub fn with_layout(layout: LinkLayout) -> Self {
         let slots = MAX_REPLICAS * usize::from(layout.links());
@@ -250,6 +264,7 @@ impl ReplicaOwnerTable {
         }
     }
 
+    /// The link layout the table was built for.
     #[must_use]
     pub const fn layout(&self) -> LinkLayout {
         self.layout
@@ -334,7 +349,11 @@ const fn pack_claim(owner: u16, epoch: u32) -> u64 {
     ((epoch as u64) << LINK_EPOCH_SHIFT) | owner as u64
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`pack_claim` stores the owner in the low 16 bits and the `u32` epoch above \
+              `LINK_EPOCH_SHIFT`; the casts take those fields back"
+)]
 const fn unpack_claim(slot: u64) -> Option<LinkClaim> {
     let owner = slot as u16;
     if owner == OWNER_NONE {
@@ -523,7 +542,7 @@ pub type AcceptedWssClientFn = std::rc::Rc<dyn Fn(compio::net::TcpStream, Shared
 /// The link's writer / reader tasks invoke this once, after the owner
 /// shard released the link's owner-table slot. The shard bootstrap wraps
 /// this closure around a `try_send` into shard 0's inbox, where the close
-/// tears the bundle of the peer down (see [`replica::bundle`]).
+/// tears the bundle of the peer down (see `replica::bundle`).
 pub type ConnectionLostFn = std::rc::Rc<dyn Fn(ReplicaLinkId)>;
 
 /// Socket-read accounting for this shard's plaintext replica links.
@@ -575,7 +594,9 @@ impl ReplicaReadStats {
 /// costs two reads for one frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaReadMetrics {
+    /// Completed socket reads on the replica read halves.
     pub reads: u64,
+    /// Frames decoded out of those reads.
     pub frames: u64,
 }
 
@@ -586,6 +607,7 @@ pub struct ReplicaReadMetrics {
 /// report zero for those fields.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaLinkMetrics {
+    /// Bundles that left Forming or Up, so every link to the peer closed.
     pub bundle_teardowns: u64,
     /// Accepted sockets closed before delegation: no preamble in time, or
     /// a preamble this node refuses.
@@ -674,6 +696,9 @@ pub trait MessageBus {
         data: impl Into<BusMessage>,
     ) -> impl Future<Output = Result<(), SendError>>;
 
+    /// Queue one consensus frame for `replica`. A frame for a link that
+    /// another shard owns goes through the replica forward fn; a peer
+    /// without a complete bundle of links refuses it.
     fn send_to_replica(
         &self,
         replica: u8,
@@ -1068,6 +1093,8 @@ impl IggyMessageBus {
         }
     }
 
+    /// Counts the replica links that this bus installs in `gauge`, the metric
+    /// `replica_links_installed` of its shard, instead of in a private gauge.
     #[must_use]
     pub fn with_installed_replica_links(mut self, gauge: Gauge) -> Self {
         self.installed_replica_links = gauge;
@@ -1097,7 +1124,7 @@ impl IggyMessageBus {
     pub fn mark_replica_owned(&self, link: ReplicaLinkId) -> bool {
         let claimed = self.owner_table.try_claim(link, self.shard_id);
         if claimed {
-            self.installed_replica_links.inc();
+            let _: i64 = self.installed_replica_links.inc();
         }
         claimed
     }
@@ -1107,7 +1134,7 @@ impl IggyMessageBus {
     pub fn clear_replica_owned(&self, link: ReplicaLinkId) -> bool {
         let released = self.owner_table.release(link, self.shard_id);
         if released {
-            self.installed_replica_links.dec();
+            let _: i64 = self.installed_replica_links.dec();
         }
         released
     }
@@ -1163,7 +1190,7 @@ impl IggyMessageBus {
         }
         let slot = self.replica_slot_seq.get();
         self.replica_slot_seq.set(slot.wrapping_add(1));
-        slots.insert(slot, self.replica_handshake_deadline());
+        let _: Option<Instant> = slots.insert(slot, self.replica_handshake_deadline());
         Some(slot)
     }
 
@@ -1194,7 +1221,7 @@ impl IggyMessageBus {
             .front()
             .is_some_and(|last| now.duration_since(*last) >= JOIN_RATE_WINDOW)
         {
-            accepts.pop_front();
+            let _: Option<Instant> = accepts.pop_front();
         }
         if accepts.len() >= MAX_INFLIGHT_JOINS {
             return Err(JoinSlotRefusal::Rate);
@@ -1204,6 +1231,7 @@ impl IggyMessageBus {
         Ok(JoinSlot { bus: self })
     }
 
+    /// Join links that hold a slot on this shard and have not ended yet.
     #[must_use]
     pub const fn inflight_joins(&self) -> usize {
         self.inflight_joins.get()
@@ -1236,22 +1264,26 @@ impl IggyMessageBus {
     /// Replace the peers outside the static roster this node links to, on shard 0.
     /// A removed or changed peer has its bundle torn down so the next sweep redials it.
     pub fn set_directory_peers(&self, peers: Vec<DirectoryPeer>) {
-        let (self_id, replica_count) = self
-            .replica_handshake_ctx()
-            .map_or((None, 0), |ctx| (Some(ctx.self_id), ctx.replica_count));
+        self.set_placement_directory(peers, 0);
+    }
+
+    /// Replace the peer directory and close links for changed peers and released slots.
+    pub fn set_placement_directory(&self, peers: Vec<DirectoryPeer>, released_slots: u32) {
+        let self_id = self.replica_handshake_ctx().map(|ctx| ctx.self_id);
         let admitted = peers.into_iter().filter(|peer| {
-            let admitted = Some(peer.slot) != self_id
-                && peer.slot >= replica_count
-                && peer.storage_incarnation.is_bound();
+            let admitted = Some(peer.slot) != self_id && peer.storage_incarnation.is_bound();
             if !admitted {
                 warn!(
                     replica = peer.slot,
-                    "ignoring directory peer that is this node, a roster member or unbound"
+                    "ignoring directory peer that is this node or unbound"
                 );
             }
             admitted
         });
-        for replica in self.peer_directory().replace(admitted) {
+        for replica in self
+            .peer_directory()
+            .replace_with_releases(admitted, released_slots)
+        {
             info!(
                 replica,
                 "directory peer removed or changed, closing its replica links"
@@ -1279,7 +1311,8 @@ impl IggyMessageBus {
     /// handshake-outcome ack ([`Self::clear_dial_pending`]) or expires
     /// on its own after `handshake_grace` plus margin.
     pub fn mark_dial_pending(&self, replica_id: u8, link: u16) {
-        self.pending_dials
+        let _: Option<Instant> = self
+            .pending_dials
             .borrow_mut()
             .insert((replica_id, link), self.replica_handshake_deadline());
     }
@@ -1293,7 +1326,7 @@ impl IggyMessageBus {
         match pending.get(&(replica_id, link)) {
             Some(deadline) if *deadline > self.monotonic_now() => true,
             Some(_) => {
-                pending.remove(&(replica_id, link));
+                let _: Option<Instant> = pending.remove(&(replica_id, link));
                 false
             }
             None => false,
@@ -1319,7 +1352,6 @@ impl IggyMessageBus {
     /// # Errors
     ///
     /// See [`PreambleError`]. The caller closes the socket.
-    #[allow(clippy::future_not_send)]
     pub async fn place_replica_inbound(
         &self,
         stream: &mut compio::net::TcpStream,
@@ -1332,7 +1364,6 @@ impl IggyMessageBus {
         placed
     }
 
-    #[allow(clippy::future_not_send)]
     async fn read_and_place_preamble(
         &self,
         stream: &mut compio::net::TcpStream,
@@ -1596,7 +1627,6 @@ impl IggyMessageBus {
     ///
     /// The errors of [`Self::send_to_client_instance`]. `Backpressure` means
     /// the wait stalled and the connection was closed.
-    #[allow(clippy::future_not_send)]
     pub async fn send_to_client_instance_waiting(
         &self,
         client_id: u128,
@@ -1650,7 +1680,8 @@ impl IggyMessageBus {
     }
 
     pub(crate) fn insert_client_meta(&self, meta: Rc<ClientConnMeta>, instance: InstanceToken) {
-        self.client_meta
+        let _: Option<_> = self
+            .client_meta
             .borrow_mut()
             .insert(meta.client_id, (instance, meta));
     }
@@ -1672,6 +1703,8 @@ impl IggyMessageBus {
         }
     }
 
+    /// Install the callback that runs when the metadata of a client
+    /// connection is removed. A second install replaces the first.
     pub fn set_client_connection_lost_fn(&self, f: ClientConnectionLostFn) {
         *self.client_connection_lost_fn.borrow_mut() = Some(f);
     }
@@ -1707,7 +1740,7 @@ impl IggyMessageBus {
     pub(crate) fn notify_connection_lost(&self, link: ReplicaLinkId, reason: &'static str) {
         // Release first so any reader racing the callback already sees the
         // slot vacated.
-        self.clear_replica_owned(link);
+        let _: bool = self.clear_replica_owned(link);
         warn!(
             shard_id = self.shard_id,
             replica_id = link.replica,
@@ -1740,6 +1773,11 @@ impl IggyMessageBus {
     /// Panics if called more than once on the same bus. The bootstrap is
     /// the sole caller and runs exactly once per bus; a second install
     /// signals a wiring bug we want to surface loudly.
+    #[expect(
+        clippy::expect_used,
+        reason = "the bootstrap installs the forward fn once per bus; a second install is a \
+                  wiring bug"
+    )]
     pub fn set_replica_forward_fn(&self, f: ReplicaForwardFn) {
         self.replica_forward_fn
             .set(f)
@@ -1759,6 +1797,7 @@ impl IggyMessageBus {
             .map(|claim| claim.owner)
     }
 
+    /// The shard this bus runs on.
     #[must_use]
     pub const fn shard_id(&self) -> u16 {
         self.shard_id
@@ -1873,7 +1912,6 @@ impl IggyMessageBus {
     /// accept / reconnect / refresh periodic consumes it. Background
     /// tasks hold no in-flight wire frames, so force-cancelling them
     /// cannot truncate a frame on the wire.
-    #[allow(clippy::future_not_send)]
     pub async fn shutdown(&self, timeout: Duration) -> DrainOutcome {
         self.shutdown.trigger();
 
@@ -1883,8 +1921,8 @@ impl IggyMessageBus {
         let clients_outcome = self.clients.drain(remaining).await;
         // Connection tasks skip per-client cleanup during bus shutdown.
         self.client_meta.borrow_mut().clear();
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let replicas_outcome = self.replicas.drain(remaining).await;
+        let replicas_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let replicas_outcome = self.replicas.drain(replicas_remaining).await;
 
         let mut background_clean = 0usize;
         let mut background_force = 0usize;
@@ -1894,13 +1932,13 @@ impl IggyMessageBus {
                 break;
             }
             for handle in batch {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
+                let task_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if task_remaining.is_zero() {
                     drop(handle);
                     background_force += 1;
                     continue;
                 }
-                match compio::time::timeout(remaining, handle).await {
+                match compio::time::timeout(task_remaining, handle).await {
                     Ok(_) => background_clean += 1,
                     Err(_) => background_force += 1,
                 }
@@ -1919,7 +1957,6 @@ impl IggyMessageBus {
 /// Forwarding impl so `VsrConsensus<Rc<IggyMessageBus>>` (two consensus
 /// planes sharing one bus) type-checks without duplicating the bus or
 /// taking it by value.
-#[allow(clippy::future_not_send)]
 impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     fn send_to_client(
         &self,
@@ -1991,8 +2028,12 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl MessageBus for IggyMessageBus {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "must be ready on the first poll: consensus relies on it for reentrancy, \
+                  see the crate docs"
+    )]
     async fn send_to_client(
         &self,
         client_id: u128,
@@ -2004,6 +2045,11 @@ impl MessageBus for IggyMessageBus {
         Err(SendError::ClientNotFound(client_id))
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "must be ready on the first poll: consensus relies on it for reentrancy, \
+                  see the crate docs"
+    )]
     async fn send_to_replica(
         &self,
         replica: u8,
@@ -2121,7 +2167,6 @@ fn routes_to_metadata(message: &Frozen<MESSAGE_ALIGN>) -> bool {
 /// that needs to reply to this client uses this accessor to decide between
 /// the fast path (local) and the slow path (forward via inter-shard).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
 pub const fn client_id_owning_shard(client_id: u128) -> u16 {
     (client_id >> 112) as u16
 }
@@ -2161,7 +2206,10 @@ pub const fn is_auto_commit_client(client_id: u128) -> bool {
 ///
 /// Shape-matches `Result::map_err` (takes the error by value) so it can be
 /// used directly as a function reference rather than a closure.
-#[allow(clippy::needless_pass_by_value)] // signature required by map_err
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "`Result::map_err` passes the error by value, and this fn is its argument"
+)]
 fn map_try_send_err(e: async_channel::TrySendError<BusMessage>) -> SendError {
     match e {
         async_channel::TrySendError::Full(_) => SendError::Backpressure,
@@ -2186,6 +2234,13 @@ fn reply_request_id(reply: &BusMessage) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
@@ -2242,7 +2297,7 @@ mod tests {
         assert!(!is_server_internal_client(SERVER_INTERNAL_CLIENT_HIGH - 1));
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn command_message(command: Command) -> Message<GenericHeader> {
         Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
             h.command = command;
@@ -2360,7 +2415,10 @@ mod tests {
     /// the shard and server crates do.
     struct ProvidedMethodsBus;
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the stub refuses every send at once and never waits"
+    )]
     impl MessageBus for ProvidedMethodsBus {
         async fn send_to_client(
             &self,
@@ -2396,7 +2454,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_sleep_when_awaited_should_advance_monotonic_micros_by_at_least_its_duration() {
         const NAP: Duration = Duration::from_millis(20);
         let bus = IggyMessageBus::new(0);
@@ -2413,7 +2470,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_spawned_future_when_detached_should_still_run() {
         let bus = IggyMessageBus::new(0);
         let (done, ran) = futures::channel::oneshot::channel();
@@ -2486,7 +2542,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_forward_fn_installed_through_rc_when_sending_to_another_shard_should_forward() {
         let bus = Rc::new(IggyMessageBus::new(0));
         let forwards = capture_forwards(&bus);
@@ -2512,22 +2567,20 @@ mod tests {
 
     fn directory_peer(slot: u8, incarnation: u128) -> DirectoryPeer {
         DirectoryPeer {
+            certificate: None,
             slot,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot))),
             storage_incarnation: StorageIncarnation::from(incarnation),
         }
     }
 
-    /// Each row breaks one admission rule: the node itself, a static roster
-    /// member and a peer that has no bound storage. Each refused peer gets
-    /// its own warning, the admitted one none.
     #[test]
-    fn given_directory_peers_when_set_should_keep_only_bound_peers_outside_the_roster() {
+    fn given_directory_peers_when_set_should_keep_bound_peers_other_than_self() {
         const SELF_ID: u8 = 4;
         const REPLICA_COUNT: u8 = 3;
         const BOUND: u128 = 9;
-        const REFUSED_MESSAGE: &str =
-            "ignoring directory peer that is this node, a roster member or unbound";
+        const REFUSED_MESSAGE: &str = "ignoring directory peer that is this node or unbound";
+        let roster_peer = directory_peer(REPLICA_COUNT - 1, BOUND);
         let admitted = directory_peer(5, BOUND);
         let bus = IggyMessageBus::new(0);
         bus.set_replica_handshake_ctx(handshake_ctx(SELF_ID, REPLICA_COUNT));
@@ -2535,13 +2588,13 @@ mod tests {
         let events = logged_events(|| {
             bus.set_directory_peers(vec![
                 directory_peer(SELF_ID, BOUND),
-                directory_peer(REPLICA_COUNT - 1, BOUND),
+                roster_peer,
                 directory_peer(6, 0),
                 admitted,
             ]);
         });
 
-        assert_eq!(bus.peer_directory().peers(), [admitted]);
+        assert_eq!(bus.peer_directory().peers(), [roster_peer, admitted]);
         let refused: Vec<_> = events
             .iter()
             .filter(|event| event.field("message") == Some(REFUSED_MESSAGE))
@@ -2549,11 +2602,7 @@ mod tests {
             .collect();
         assert_eq!(
             refused,
-            [
-                (Level::WARN, Some("4")),
-                (Level::WARN, Some("2")),
-                (Level::WARN, Some("6")),
-            ]
+            [(Level::WARN, Some("4")), (Level::WARN, Some("6")),]
         );
     }
 
@@ -2639,7 +2688,6 @@ mod tests {
     /// A waiting reply lands in the queue of its installation, needs one to
     /// be captured, and closes a connection whose queue stays full.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_client_queue_when_sending_waiting_replies_should_deliver_then_close_on_stall() {
         const STALL: Duration = Duration::from_millis(20);
         const CLIENT: u128 = 7;
@@ -2672,7 +2720,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_sleep_built_before_a_wait_when_polled_should_count_from_its_creation() {
         let duration = Duration::from_millis(50);
         let bus = IggyMessageBus::new(0);
@@ -2690,7 +2737,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_fast_path_hits_local_when_owning_shard_matches() {
         // shard_id == top-16-bits => fast path, registry miss => ClientNotFound
         let bus = IggyMessageBus::new(3);
@@ -2702,7 +2748,7 @@ mod tests {
         assert!(matches!(err, SendError::ClientNotFound(_)));
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn reply_message(request: u64) -> Message<ReplyHeader> {
         Message::<ReplyHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut ReplyHeader| {
             h.command = Command::Reply;
@@ -2714,7 +2760,6 @@ mod tests {
     /// An HTTP reply needs its captured installation as well as the request
     /// id. A raw client id must leave the legitimate waiter untouched.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_in_process_fires_matching_reply_slot() {
         let bus = IggyMessageBus::new(0);
         let client_id = 1u128;
@@ -2741,7 +2786,6 @@ mod tests {
     /// Reply whose request id has no waiter (timed-out caller already
     /// removed its slot): shed as `ClientNotFound`, nothing panics.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_in_process_sheds_reply_without_waiter() {
         let bus = IggyMessageBus::new(0);
         let client_id = 1u128;
@@ -2764,7 +2808,6 @@ mod tests {
     /// when it registers, so it must neither reach a socket installed under
     /// that id nor close it on a full queue.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_socket_client_when_replying_by_client_id_should_neither_deliver_nor_close() {
         const STALLED_QUEUE_CAPACITY: usize = 1;
         let bus = IggyMessageBus::new(0);
@@ -2816,7 +2859,6 @@ mod tests {
     /// The owning shard refuses a frame without its installation too, so a
     /// by-id frame for a client homed elsewhere is refused here, not forwarded.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_client_homed_on_another_shard_when_sending_by_id_should_refuse_without_forwarding()
      {
         let bus = IggyMessageBus::new(0);
@@ -2829,7 +2871,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_slow_path_uses_owner_table_and_forwards() {
         let bus = IggyMessageBus::new(0);
         let forwards = capture_forwards(&bus);
@@ -2847,7 +2888,6 @@ mod tests {
     /// frame takes the link of the sending shard's range, and a frame the
     /// peer routes to its metadata group takes link 0.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_waits_for_the_bundle_and_routes_metadata_over_link_0() {
         const PEER: u8 = 1;
         // 4 shards, 2 links: range 0 = shards {0, 1}, range 1 = {2, 3}.
@@ -2880,7 +2920,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_no_mapping_returns_not_connected() {
         let bus = IggyMessageBus::new(0);
         let err = bus
@@ -2896,7 +2935,6 @@ mod tests {
     /// self-owner as not connected rather than forwarding the frame onto
     /// its own inbox - mirrors the `send_to_client` self-owner guard.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_slow_path_self_owner_returns_not_connected() {
         let bus = IggyMessageBus::new(3);
         assert!(bus.owner_table().try_claim(link(5, 0, 0), 3));
@@ -2910,7 +2948,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn client_id_owning_shard_extracts_top_16_bits() {
         assert_eq!(client_id_owning_shard((7u128 << 112) | 0x2a), 7);
         assert_eq!(client_id_owning_shard(0), 0);
@@ -2921,7 +2958,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn track_background_queues_handles() {
         let bus = IggyMessageBus::new(0);
 
@@ -2939,7 +2975,6 @@ mod tests {
     /// upgrade task per WS connect) without needing an end-to-end WS
     /// roundtrip.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn track_background_reaps_finished_handles_on_push() {
         let bus = IggyMessageBus::new(0);
 
@@ -2982,7 +3017,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn notify_connection_lost_handles_reentrant_install() {
         // Closure swaps itself out via `set_connection_lost_fn`, which
         // calls `borrow_mut`. The pre-fix code held a `Ref` across the
@@ -3064,7 +3098,6 @@ mod tests {
     /// The owner closes a link only while it holds the link in the epoch of
     /// the request, so a late request never closes a newer link.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn close_replica_link_closes_only_the_held_epoch() {
         let bus = IggyMessageBus::new(2);
         let conn_token = insert_replica_entry(&bus, 4);
@@ -3083,7 +3116,6 @@ mod tests {
     /// Shard 0 reads exactly the preamble and leaves the next bytes, the TLS
     /// `ClientHello` or the hello, to the owner shard.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn place_replica_inbound_reads_only_the_preamble() {
         const NEXT: &[u8] = b"hello";
         let bus = bus_with_layout(0, 4, 2);
@@ -3124,7 +3156,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn shutdown_loop_drains_tasks_added_during_shutdown() {
         // Models the real race: a background task spawned after shutdown
         // has been triggered but before the loop-drain catches it up. The
@@ -3155,7 +3186,6 @@ mod tests {
     /// and drops every task. Each registry forces its writer and keeps the
     /// reader floor, and the outcome adds up both registries.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_no_time_left_when_shutting_down_should_force_writers_and_tasks_of_both_planes() {
         let bus = IggyMessageBus::new(0);
         let (_instance, client_queue) = insert_client_entry(&bus, 1, 1);
