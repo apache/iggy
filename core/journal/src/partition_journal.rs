@@ -283,6 +283,17 @@ impl PartitionPrepareJournal {
             .map(|segments| segments.tail.position)
     }
 
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
+    }
+
     /// The data file under `directory` that the same slot names, and the
     /// length it publishes. The bytes of that file past the length are the
     /// unpublished tail. `None` when no slot verifies.

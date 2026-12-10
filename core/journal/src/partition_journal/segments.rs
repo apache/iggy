@@ -497,6 +497,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             Err(error) => return Err(error),
         }
         self.poisoned = true;
+        self.truncated_tail_name = None;
         self.open_segment_file(generation, initial.start_offset, initial.length, None)
             .await?;
         let installed = self
@@ -943,12 +944,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         self.poisoned = true;
         let parent = self.segment_directory()?.to_path_buf();
+        let checkpoint = segments.checkpoint.position;
         let cursor = segments.tail;
+
         let public = parent.join(format!("{:020}.log", cursor.position.start_offset));
         // Retention may remove a fully checkpointed sealed segment. Its private
         // checkpoint prepare remains available without restoring polled data.
         let restore = cursor.position.length < segments.max_size
-            || cursor.position.next_offset > segments.checkpoint.position.next_offset
+            || cursor.position.next_offset > checkpoint.next_offset
             || self.storage.exists(&public).await?;
         if restore {
             // Reserve after the truncation below, not here: cutting the file
@@ -1009,25 +1012,64 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Renaming two links to the same inode leaves both names intact.
             self.remove_segment_name(&temporary).await?;
         }
-        for entry in self.storage.entries(&parent).await? {
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let offset = name
-                .strip_suffix(".log")
-                .or_else(|| name.strip_suffix(".index"))
-                .and_then(|offset| offset.parse::<u64>().ok());
-            if !entry.directory
-                && offset.is_some_and(|offset| {
-                    offset > cursor.position.start_offset && offset >= cursor.position.next_offset
-                })
-            {
-                self.storage.remove_file(&parent.join(entry.name)).await?;
-            }
-        }
+        self.remove_unowned_segment_files(&parent, segments).await?;
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
+        Ok(())
+    }
+
+    async fn remove_unowned_segment_files(
+        &self,
+        parent: &Path,
+        segments: SegmentState,
+    ) -> io::Result<()> {
+        let checkpoint = segments.checkpoint.position;
+        let cursor = segments.tail;
+        let mut owned_segments: BTreeSet<u64> = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .filter_map(|(_, entry)| entry.reference.map(|reference| reference.start_offset))
+            .collect();
+        let _: bool = owned_segments.insert(checkpoint.start_offset);
+        let _: bool = owned_segments.insert(cursor.position.start_offset);
+
+        for entry in self.storage.entries(parent).await? {
+            if entry.directory {
+                continue;
+            }
+            let Some(name) = entry.name.to_str() else {
+                continue;
+            };
+            let Some(offset) = name
+                .strip_suffix(".log")
+                .or_else(|| name.strip_suffix(".index"))
+                .and_then(|offset| offset.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if offset < checkpoint.next_offset || owned_segments.contains(&offset) {
+                continue;
+            }
+            let path = parent.join(&entry.name);
+            if offset < cursor.position.next_offset {
+                let length = self
+                    .storage
+                    .open(&path, OpenMode::Read)
+                    .await?
+                    .length()
+                    .await?;
+                tracing::warn!(
+                    group = self.state.group,
+                    incarnation = self.state.incarnation,
+                    start_offset = offset,
+                    path = %path.display(),
+                    length,
+                    "removing unowned segment file inside the WAL tail"
+                );
+            }
+            self.remove_segment_name(&path).await?;
+        }
         Ok(())
     }
 

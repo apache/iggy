@@ -181,3 +181,61 @@ async fn a_lowered_capacity_still_reopens_history_through_a_damaged_slot() {
     assert_eq!(journal.head(), 3);
     assert!(journal.size_bytes() > PARTITION_WAL_CAPACITY_MIN);
 }
+
+#[compio::test]
+async fn published_segment_checkpoint_matches_active_frontier_slot() {
+    const BODY_BYTES: usize = 8192;
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&[]),
+        None
+    );
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&[0_u8; 64]),
+        None
+    );
+
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    let frontier_path = directory.join(FRONTIER_FILE_NAME);
+    let bytes = std::fs::read(&frontier_path).unwrap();
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&bytes),
+        None
+    );
+
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+
+    journal.checkpoint(1).await.unwrap();
+    let frontier = std::fs::read(&frontier_path).unwrap();
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&frontier),
+        journal.segment_checkpoint()
+    );
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&frontier)
+            .map(|position| position.next_offset),
+        Some(1)
+    );
+
+    journal.checkpoint(2).await.unwrap();
+    let frontier = std::fs::read(&frontier_path).unwrap();
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&frontier),
+        journal.segment_checkpoint()
+    );
+    assert_eq!(
+        PartitionPrepareJournal::published_segment_checkpoint(&frontier)
+            .map(|position| position.next_offset),
+        Some(2)
+    );
+}
