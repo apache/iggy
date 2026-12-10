@@ -63,6 +63,10 @@ pub enum LinkError {
     /// what the peer holds.
     #[error("the peer read nothing of the partition")]
     NotRead,
+    /// The link was bound to a session it no longer holds, so it sent
+    /// nothing. The caller checks the peer again in the new session.
+    #[error("the link no longer holds the session the call was bound to")]
+    SessionChanged,
     /// The peer refused the credentials, or the user may not do this.
     #[error("the peer refused the credentials or the permission: {0}")]
     Permission(IggyError),
@@ -93,6 +97,7 @@ impl LinkError {
                 | Self::Timeout
                 | Self::Unreachable
                 | Self::NotRead
+                | Self::SessionChanged
         )
     }
 

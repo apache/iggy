@@ -24,9 +24,11 @@
 //! and stops at the first that does not: the store's end. The shadow topics
 //! of the linked peers hold what the retired cluster committed past it, the
 //! tail, with the origin's offsets and timestamps. The recovery reads the
-//! tail from the peer that holds the most and stores it next to the plan in
-//! pages, so neither the recovery nor an install holds more than one page of
-//! it, whatever its size.
+//! tail from the peer that holds the most and stores it in pages that the
+//! plan names, so neither the recovery nor an install holds more than one
+//! page of it, whatever its size. The plan and its pages are under the
+//! recovering cluster's own prefix, see [`KeyLayout::recovered_prefix`], and
+//! the pages of each attempt under keys of their own.
 //!
 //! Every replica installs the same plan at op 0: the walked segments as
 //! remote segments of the chain, the tiered floor at the store's end, and
@@ -70,8 +72,8 @@ pub const LINK_RECOVERY_TAIL_PAGES_MAX: usize = 1024 * 1024;
 /// The most segments one plan lists.
 pub const LINK_RECOVERY_SEGMENTS_MAX: usize = 1024 * 1024;
 
-const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP2");
-const LINK_PLAN_HEADER_LEN: usize = 8 + 16 + 4 * 8 + 4;
+const LINK_PLAN_MAGIC: u64 = u64::from_le_bytes(*b"IGGYLRP3");
+const LINK_PLAN_HEADER_LEN: usize = 8 + 16 + 16 + 4 * 8 + 4;
 const LINK_PLAN_CHECKSUM_LEN: usize = 4;
 
 /// HEADs of `.log` objects one walk has in flight at once.
@@ -90,12 +92,15 @@ const STORE_WALK_HEAD_BACKOFF: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRecoveryPlan {
     pub retired_cluster_uid: u128,
+    /// The attempt of the recovery that stored the tail pages, which their
+    /// keys name.
+    pub attempt: u128,
     pub prefix: ObjectPrefix,
     /// The segments the store holds, in offset order.
     pub segments: Vec<SegmentRecord>,
     /// The pages of the batches from the store's end on, back to back, as
-    /// the retired cluster committed them. Each page is an object of its own
-    /// next to the plan, see [`KeyLayout::recovery_tail_key`].
+    /// the retired cluster committed them. Each page is an object of its own,
+    /// see [`KeyLayout::recovery_tail_key`].
     pub tail: Vec<TailPage>,
 }
 
@@ -170,8 +175,8 @@ pub enum StoredRecoveryPlan {
 }
 
 impl StoredRecoveryPlan {
-    /// The plan of `prefix` that the recovery of `retired_cluster_uid`
-    /// stored, `None` when it stored none.
+    /// The plan of `prefix` that `successor_cluster_uid` stored in its
+    /// recovery of `retired_cluster_uid`, `None` when it stored none.
     ///
     /// # Errors
     /// Any error of the read but a missing object, and a plan that does not
@@ -180,10 +185,10 @@ impl StoredRecoveryPlan {
     pub async fn read<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
-        retired_cluster_uid: u128,
+        (successor_cluster_uid, retired_cluster_uid): (u128, u128),
         prefix: &ObjectPrefix,
     ) -> Result<Option<Self>, ObjectStoreError> {
-        let key = layout.recovery_plan_key(retired_cluster_uid, prefix);
+        let key = layout.recovery_plan_key(successor_cluster_uid, prefix);
         let size = match store.head(&key).await {
             Ok(head) => head.size,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
@@ -220,7 +225,8 @@ impl StoredRecoveryPlan {
     }
 }
 
-/// Walk the segments the store holds of `prefix`: see the module docs.
+/// Walk the segments the store holds of `prefix` above `trim_point`, the
+/// trim point of the partition's manifest: see the module docs.
 ///
 /// A failed HEAD says nothing of the store, so it never ends the walk: the
 /// walk sends the HEAD of a segment it needs again after a backoff, and
@@ -234,8 +240,12 @@ pub async fn walk_stored_segments<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: ObjectPrefix,
+    trim_point: Option<u64>,
 ) -> Result<StoreWalk, ObjectStoreError> {
-    let listed = list_incarnation(store, layout, &prefix).await?.segments;
+    let listed = above_trim_point(
+        list_incarnation(store, layout, &prefix).await?.segments,
+        trim_point,
+    );
     let complete: Vec<u64> = listed
         .iter()
         .filter(|(_, segment)| segment.log_size.is_some() && segment.index_size.is_some())
@@ -254,6 +264,20 @@ pub async fn walk_stored_segments<S: ObjectStore>(
         let log = head_again(store, layout, prefix, start).await?;
         logs.insert(start, log);
     }
+}
+
+/// The listed segments that start above `trim_point`. Retention trims whole
+/// segments, and the objects of a trimmed one stay in the store for
+/// [`crate::RETIRED_OBJECT_GRACE`] after the trim.
+#[must_use]
+fn above_trim_point(
+    mut listed: BTreeMap<u64, ListedSegment>,
+    trim_point: Option<u64>,
+) -> BTreeMap<u64, ListedSegment> {
+    if let Some(trim_point) = trim_point {
+        listed.retain(|&start, _| start > trim_point);
+    }
+    listed
 }
 
 /// The HEAD of the `.log` object of the segment keyed `start`, whose first
@@ -385,8 +409,8 @@ impl TailPage {
     /// `first_offset u64 | end_offset u64 | len u64 | crc32c u32`.
     const RECORD_LEN: usize = 8 * 3 + 4;
 
-    /// The bytes of this page, the page `index` of the plan of `prefix`
-    /// that the recovery of `retired_cluster_uid` stored, checked against
+    /// The bytes of this page, the page `index` that the attempt `attempt`
+    /// of the recovery by `successor_cluster_uid` stored, checked against
     /// what the plan names of it.
     ///
     /// # Errors
@@ -396,9 +420,9 @@ impl TailPage {
         &self,
         store: &S,
         layout: &KeyLayout,
-        (retired_cluster_uid, prefix, index): (u128, &ObjectPrefix, usize),
+        (successor_cluster_uid, attempt, index): (u128, u128, usize),
     ) -> Result<Bytes, ObjectStoreError> {
-        let key = layout.recovery_tail_key(retired_cluster_uid, prefix, index);
+        let key = layout.recovery_tail_key(successor_cluster_uid, attempt, index);
         let read = store.get_range(&key, 0..self.len).await?;
         let crc32c = crc32c::crc32c(&read.bytes);
         if read.size != self.len || read.bytes.len() as u64 != self.len || crc32c != self.crc32c {
@@ -453,7 +477,8 @@ impl LinkRecoveryPlan {
         !self.segments.is_empty() || !self.tail.is_empty()
     }
 
-    /// `magic u64 "IGGYLRP2" | retired_cluster_uid u128 | stream_id u64 |
+    /// `magic u64 "IGGYLRP3" | retired_cluster_uid u128 | attempt u128 |
+    /// stream_id u64 |
     /// topic_id u64 | partition_id u64 | created_revision u64 | segment count
     /// u32 | remote chain records | page count u32 | tail pages | crc32c
     /// u32`, little-endian.
@@ -475,6 +500,7 @@ impl LinkRecoveryPlan {
         );
         bytes.extend_from_slice(&LINK_PLAN_MAGIC.to_le_bytes());
         bytes.extend_from_slice(&self.retired_cluster_uid.to_le_bytes());
+        bytes.extend_from_slice(&self.attempt.to_le_bytes());
         for value in [
             self.prefix.stream_id,
             self.prefix.topic_id,
@@ -515,6 +541,7 @@ impl LinkRecoveryPlan {
             return Err(LinkRecoveryPlanError::ChecksumMismatch { stored, computed });
         }
         let retired_cluster_uid = fields.u128().ok_or_else(truncated)?;
+        let attempt = fields.u128().ok_or_else(truncated)?;
         let prefix = ObjectPrefix {
             stream_id: fields.u64().ok_or_else(truncated)?,
             topic_id: fields.u64().ok_or_else(truncated)?,
@@ -552,6 +579,7 @@ impl LinkRecoveryPlan {
         }
         let plan = Self {
             retired_cluster_uid,
+            attempt,
             prefix,
             segments,
             tail,
@@ -560,8 +588,9 @@ impl LinkRecoveryPlan {
         Ok(plan)
     }
 
-    /// Store the plan under its key, over any object there. Its tail pages
-    /// must be stored before it, see [`TailPageWriter`].
+    /// Store the plan of the recovery by `successor_cluster_uid` under its
+    /// key, over any object there. Its tail pages must be stored before it,
+    /// see [`TailPageWriter`].
     ///
     /// # Errors
     /// The refusals of [`Self::encode`] as
@@ -570,13 +599,14 @@ impl LinkRecoveryPlan {
         &self,
         store: &S,
         layout: &KeyLayout,
+        successor_cluster_uid: u128,
     ) -> Result<(), ObjectStoreError> {
         let bytes = self
             .encode()
             .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?;
         put_overwrite(
             store,
-            &layout.recovery_plan_key(self.retired_cluster_uid, &self.prefix),
+            &layout.recovery_plan_key(successor_cluster_uid, &self.prefix),
             bytes,
         )
         .await
@@ -654,7 +684,8 @@ impl LinkRecoveryPlan {
 /// [`LINK_RECOVERY_TAIL_PAGE_BYTES`], so a recovery holds one page of it at
 /// a time, whatever the tail's size.
 pub struct TailPageWriter {
-    retired_cluster_uid: u128,
+    successor_cluster_uid: u128,
+    attempt: u128,
     prefix: ObjectPrefix,
     page_bytes: usize,
     next: u64,
@@ -664,11 +695,18 @@ pub struct TailPageWriter {
 }
 
 impl TailPageWriter {
-    /// A tail of the partition `prefix` that starts at `store_end`.
+    /// A tail of the partition `prefix` that starts at `store_end`, which
+    /// the attempt `attempt` of the recovery by `successor_cluster_uid`
+    /// stores. An attempt stores no other tail.
     #[must_use]
-    pub const fn new(retired_cluster_uid: u128, prefix: ObjectPrefix, store_end: u64) -> Self {
+    pub const fn new(
+        (successor_cluster_uid, attempt): (u128, u128),
+        prefix: ObjectPrefix,
+        store_end: u64,
+    ) -> Self {
         Self {
-            retired_cluster_uid,
+            successor_cluster_uid,
+            attempt,
             prefix,
             page_bytes: LINK_RECOVERY_TAIL_PAGE_BYTES,
             next: store_end,
@@ -753,7 +791,7 @@ impl TailPageWriter {
             crc32c: crc32c::crc32c(&bytes),
         };
         let key =
-            layout.recovery_tail_key(self.retired_cluster_uid, &self.prefix, self.pages.len());
+            layout.recovery_tail_key(self.successor_cluster_uid, self.attempt, self.pages.len());
         put_overwrite(store, &key, bytes).await?;
         self.pages.push(page);
         self.page_first = self.next;

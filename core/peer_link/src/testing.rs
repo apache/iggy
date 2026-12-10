@@ -94,6 +94,27 @@ pub fn fetched_batch(base_offset: u64, first_delta: u32, payloads: &[&str]) -> F
     FetchedBatch::from_buffer(buffer).unwrap()
 }
 
+/// [`fetched_batch`] with its header changed by `edit`. `resign` gives the
+/// piece a checksum that matches the changed header.
+pub fn fetched_batch_with(
+    base_offset: u64,
+    first_delta: u32,
+    payloads: &[&str],
+    resign: bool,
+    edit: impl FnOnce(&mut BatchHeader),
+) -> FetchedBatch {
+    let mut record = batch_record(TEST_PARTITION, base_offset, first_delta, payloads);
+    let mut header = BatchHeader::decode(&record).unwrap();
+    edit(&mut header);
+    if resign {
+        header.batch_checksum = calculate_batch_checksum(&header, &record[BATCH_HEADER_SIZE..]);
+    }
+    header.encode_into(&mut record[..BATCH_HEADER_SIZE]);
+    let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+    buffer.extend_from_slice(&record);
+    FetchedBatch::from_buffer(buffer).unwrap()
+}
+
 pub fn partition_of(
     batches: Vec<FetchedBatch>,
     current_offset: u64,

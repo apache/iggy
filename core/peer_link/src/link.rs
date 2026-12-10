@@ -65,6 +65,9 @@ const FETCH_REPLY_SLACK: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct PeerLink {
     inner: Rc<Inner>,
+    /// Set on a clone from [`Self::bound_to`]: its calls go out only in this
+    /// session.
+    bound_to: Option<PeerSession>,
 }
 
 struct Inner {
@@ -156,6 +159,7 @@ impl PeerLink {
                 metadata_lane: Lane::default(),
                 partition_lanes: RefCell::new(HashMap::new()),
             }),
+            bound_to: None,
         })
     }
 
@@ -187,6 +191,18 @@ impl PeerLink {
     #[must_use]
     pub fn session(&self) -> Option<PeerSession> {
         self.inner.session.borrow().current()
+    }
+
+    /// A clone whose calls go out only in `session`. Once the link holds
+    /// another session, its calls fail with [`LinkError::SessionChanged`]
+    /// before they reach the peer, so what a caller checked about the peer in
+    /// `session` holds for every request it sends.
+    #[must_use]
+    pub fn bound_to(&self, session: PeerSession) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            bound_to: Some(session),
+        }
     }
 
     /// The host names under which the peer cluster last listed nodes that
@@ -443,6 +459,31 @@ impl PeerLink {
                 (node.address, decoded)
             })
             .collect())
+    }
+
+    /// Sends a request of command `code` to the node at `address`, one that
+    /// [`Self::call_each_node`] answered for, and decodes the reply as `S`.
+    /// The call does not retry.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Unreachable`] when the roster no longer lists the
+    /// node, else the error of the request.
+    pub async fn call_node<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        address: SocketAddr,
+        request: &R,
+    ) -> Result<S, LinkError> {
+        let deadline = self.deadline();
+        let node = self
+            .roster_nodes()
+            .into_iter()
+            .find(|node| node.address == address)
+            .ok_or(LinkError::Unreachable)?;
+        let payload = self
+            .node_request(&node, code, self.read_context(), (request, None), deadline)
+            .await?;
+        Ok(S::decode_from(payload.bytes())?)
     }
 }
 
@@ -708,6 +749,7 @@ impl PeerLink {
             limit: wire.reply_limit(),
         };
         let connection = self.connection(node).await?;
+        self.check_bound_session()?;
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
             connection.request(
@@ -789,6 +831,7 @@ impl PeerLink {
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
         let connection = self.connection(node).await?;
+        self.check_bound_session()?;
         let request_id = match write {
             Some(write) => Some(write.for_attempt(connection.bound(), &self.inner.session)?),
             None => None,
@@ -869,6 +912,16 @@ impl PeerLink {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Opening a connection can register a new session, possibly on another
+    /// cluster at the same address, so this runs after it and before the
+    /// request goes out.
+    fn check_bound_session(&self) -> Result<(), LinkError> {
+        match self.bound_to {
+            Some(bound_to) if self.session() != Some(bound_to) => Err(LinkError::SessionChanged),
+            _ => Ok(()),
         }
     }
 

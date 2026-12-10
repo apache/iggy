@@ -181,11 +181,13 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// the shadow streams of a peer to the cluster that took back the peer's
 /// store in an origin recovery, and a partition that such a recovery restores
 /// from a `geo_link` topic installs a plan of its stored segments and of the
-/// tail a linked peer held. An earlier build cannot decode the mode or kind
-/// 12, refuses the flags, stamps such a batch with offsets of its own, gives
-/// those partitions another revision, and reads no such plan. Revision 11
-/// also admits the `geo_tiered` mode and lets an `UpdateTopicResolved` switch
-/// a geo topic between `geo` and `geo_tiered`, so a partition of a geo topic
+/// tail a linked peer held. Revision 11 also raises the metadata snapshot to
+/// format 24, which records the clusters an origin recovery took over. An
+/// earlier build cannot decode the mode or kind 12, refuses the flags, stamps
+/// such a batch with offsets of its own, gives those partitions another
+/// revision, and reads no such plan and no such snapshot. Revision 11 also
+/// admits the `geo_tiered` mode and lets an `UpdateTopicResolved` switch a
+/// geo topic between `geo` and `geo_tiered`, so a partition of a geo topic
 /// holds segments of placed batches and segments of whole batches side by
 /// side, and a state transfer ships each segment in its own shape. The
 /// `ShadowTopic` kind 13 makes a shadow topic follow its peer's switch

@@ -71,10 +71,10 @@ use iggy_common::{
     IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
 };
 use iggy_object_store::{
-    KeyLayout, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest,
-    PutBody, PutMode, PutOptions, RecoveredCutover, RecoveryRead, RecoveryRecord, StoreIdentity,
-    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicObjectError, TopicRead, TopicState,
-    UserMetadata,
+    KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, RecoveredCutover, RecoveryRead,
+    RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
+    TopicObjectError, TopicRead, TopicState, UserMetadata,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
 use metadata::stm::shadow::{
@@ -351,11 +351,17 @@ impl OriginRecovery {
         }
         let mut linked = Vec::with_capacity(probed.len());
         for partition in probed {
-            linked.push(self.take_linked(store, layout, &links, partition).await?);
+            linked.push(
+                self.take_linked((store, layout), successor_cluster_uid, &links, partition)
+                    .await?,
+            );
         }
         for recovery in &recoveries {
             if recovery.plan.holds_anything() {
-                recovery.plan.store(store, layout).await?;
+                recovery
+                    .plan
+                    .store(store, layout, successor_cluster_uid)
+                    .await?;
             }
         }
         let report = self.report(
@@ -505,7 +511,7 @@ impl OriginRecovery {
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
-    /// `topic`, and ask every linked peer what its shadow holds past them.
+    /// `topic` above the trim point of its manifest, and ask every linked peer what its shadow holds past them.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -518,7 +524,16 @@ impl OriginRecovery {
         topic: &RetiredTopic,
         prefix: ObjectPrefix,
     ) -> Result<ProbedPartition, OriginRecoveryError> {
-        let walk = walk_stored_segments(store, layout, prefix).await?;
+        let trim_point = match read_manifest(store, layout, &prefix).await? {
+            Some(manifest) if manifest.prefix != prefix => {
+                return Err(OriginRecoveryError::LinkPlan {
+                    prefix,
+                    reason: format!("its manifest is of {:?}", manifest.prefix),
+                });
+            }
+            manifest => manifest.and_then(|manifest| manifest.trim_point),
+        };
+        let walk = walk_stored_segments(store, layout, prefix, trim_point).await?;
         let store_end = walk.end();
         let partition_id = u32::try_from(prefix.partition_id)
             .map_err(|_| OriginRecoveryError::Unrestorable(topic.key))?;
@@ -552,13 +567,14 @@ impl OriginRecovery {
         })
     }
 
-    /// Take the tail that `probed` chose, stored in pages, and store the
-    /// plan of its partition. A plan that an earlier attempt stored of the
-    /// same segments up to the same cutover holds that tail already.
+    /// Take the tail that `probed` chose, stored in pages of this attempt,
+    /// and store the plan of its partition. A plan that an earlier attempt
+    /// stored of the same segments up to the same cutover holds that tail
+    /// already. The pages of a plan this one replaces are deleted.
     async fn take_linked<S: ObjectStore>(
         &self,
-        store: &S,
-        layout: &KeyLayout,
+        (store, layout): (&S, &KeyLayout),
+        successor_cluster_uid: u128,
         links: &PeerLinks,
         probed: ProbedPartition,
     ) -> Result<LinkedRecovery, OriginRecoveryError> {
@@ -583,7 +599,14 @@ impl OriginRecovery {
         let cutover = source.map_or(target.store_end, |(_, end)| end);
         // A plan that does not decode, as one of an older format, is
         // replaced.
-        let stored = match StoredRecoveryPlan::read(store, layout, retired, &prefix).await {
+        let stored = match StoredRecoveryPlan::read(
+            store,
+            layout,
+            (successor_cluster_uid, retired),
+            &prefix,
+        )
+        .await
+        {
             Ok(Some(StoredRecoveryPlan::Linked(plan))) => Some(plan),
             Ok(Some(StoredRecoveryPlan::Placed(_)) | None)
             | Err(ObjectStoreError::Malformed(_)) => None,
@@ -593,13 +616,18 @@ impl OriginRecovery {
         let plan = match stored {
             Some(plan) if plan.segments == walk.segments && plan.cutover() == cutover => plan,
             stale => {
+                let attempt = rand::random::<u128>();
                 let tail = match source {
                     Some((peer, end)) => {
                         let (origin, answer) = &peers[peer];
                         let PeerAnswer::Holds { incarnation, .. } = answer else {
                             unreachable!("a tail comes only from a peer that holds one");
                         };
-                        let pages = TailPageWriter::new(retired, prefix, target.store_end);
+                        let pages = TailPageWriter::new(
+                            (successor_cluster_uid, attempt),
+                            prefix,
+                            target.store_end,
+                        );
                         link_tail::pull(
                             links,
                             (origin, &target),
@@ -619,14 +647,18 @@ impl OriginRecovery {
                 };
                 let plan = LinkRecoveryPlan {
                     retired_cluster_uid: retired,
+                    attempt,
                     prefix,
                     segments: walk.segments.clone(),
                     tail,
                 };
                 if plan.holds_anything() {
-                    plan.store(store, layout).await?;
+                    plan.store(store, layout, successor_cluster_uid).await?;
                 } else if stale.is_some() {
-                    delete_plan(store, layout, retired, &prefix).await?;
+                    delete_plan(store, layout, successor_cluster_uid, &prefix).await?;
+                }
+                if let Some(stale) = stale {
+                    delete_tail_pages(store, layout, successor_cluster_uid, &stale).await;
                 }
                 plan
             }
@@ -646,14 +678,45 @@ impl OriginRecovery {
 async fn delete_plan<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
-    retired_cluster_uid: u128,
+    successor_cluster_uid: u128,
     prefix: &ObjectPrefix,
 ) -> Result<(), OriginRecoveryError> {
-    let key = layout.recovery_plan_key(retired_cluster_uid, prefix);
+    let key = layout.recovery_plan_key(successor_cluster_uid, prefix);
     let outcome = store.delete(std::slice::from_ref(&key)).await?;
     match outcome.failed.into_iter().next() {
         None => Ok(()),
         Some(failure) => Err(failure.error.into()),
+    }
+}
+
+/// Delete the tail pages of `stale`, a plan that this attempt replaced.
+/// Nothing reads them any more, so a page the delete leaves stays only as
+/// garbage, which the log names.
+async fn delete_tail_pages<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    successor_cluster_uid: u128,
+    stale: &LinkRecoveryPlan,
+) {
+    let keys: Vec<String> = (0..stale.tail.len())
+        .map(|index| layout.recovery_tail_key(successor_cluster_uid, stale.attempt, index))
+        .collect();
+    for batch in keys.chunks(MAX_KEYS_PER_REQUEST) {
+        let failed = match store.delete(batch).await {
+            Ok(outcome) => outcome
+                .failed
+                .first()
+                .map(|failure| failure.error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(error) = failed {
+            warn!(
+                attempt = format!("{:032x}", stale.attempt),
+                %error,
+                "the tail pages of a replaced recovery plan could not all be deleted"
+            );
+            return;
+        }
     }
 }
 
