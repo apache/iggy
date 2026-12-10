@@ -426,6 +426,10 @@ details summary {
   margin: 0;
 }
 
+.raw-id {
+  display: block;
+}
+
 .form-actions {
   display: flex;
   justify-content: flex-end;

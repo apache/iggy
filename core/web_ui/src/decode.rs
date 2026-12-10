@@ -27,10 +27,12 @@ use serde::de::IgnoredAny;
 use crate::format;
 use crate::models::{HeaderField, UserHeaders};
 
-/// How deep the JSON decoder expands documents stored as text. Each one
-/// starts a fresh parser depth budget, so without this the output, and the
-/// recursion that writes it, could grow far past what one parse allows.
-const MAX_UNNEST_DEPTH: usize = 128;
+/// How deep the JSON decoder writes arrays and objects, counting those in
+/// documents it expands from strings. The writer recurses once per level,
+/// and serde_json checks the payload without a depth limit, so this keeps a
+/// deeply nested payload from exhausting the stack. It matches the limit
+/// serde_json sets when it parses into a value.
+pub const MAX_JSON_DEPTH: usize = 128;
 
 /// The whitespace JSON allows between tokens.
 const JSON_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -72,12 +74,15 @@ impl Decoder {
             Self::String => Ok(Decoded::cut(text, limit)),
             // A byte order mark is not JSON, but browsers drop it when they
             // read text, so the Svelte UI accepted it.
-            Self::Json => pretty_json(
-                text.strip_prefix('\u{feff}').unwrap_or(text),
-                MAX_UNNEST_DEPTH,
-            )
-            .map(|pretty| Decoded::owned(pretty, limit))
-            .map_err(|error| invalid(error.to_string())),
+            Self::Json => {
+                let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+                // Checked first, so errors keep serde_json's line and column
+                // and the writer only meets well-formed input.
+                serde_json::from_str::<IgnoredAny>(text)
+                    .map_err(|error| invalid(error.to_string()))?;
+                pretty_json(text, MAX_JSON_DEPTH, limit.unwrap_or(usize::MAX))
+                    .ok_or(DecodeError::TooDeep)
+            }
             // A DTD stays refused, because entity expansion can blow up a
             // small payload. The reason then says so.
             Self::Xml => roxmltree::Document::parse(text)
@@ -106,14 +111,6 @@ impl Decoded {
             text: text[..end].to_owned(),
             total_len: text.len(),
         }
-    }
-
-    fn owned(mut text: String, limit: Option<usize>) -> Self {
-        let total_len = text.len();
-        if let Some(limit) = limit {
-            text.truncate(text.floor_char_boundary(limit));
-        }
-        Self { text, total_len }
     }
 
     /// Formats only the bytes that fit the limit, because the hex of a large
@@ -145,6 +142,8 @@ pub enum DecodeError {
     NotUtf8(Decoder),
     #[error("the payload is not valid {}: {reason}", .decoder.as_str().to_uppercase())]
     Invalid { decoder: Decoder, reason: String },
+    #[error("the payload nests deeper than {MAX_JSON_DEPTH} levels, so it cannot be shown as JSON")]
+    TooDeep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -193,47 +192,55 @@ impl fmt::Display for HeaderField {
     }
 }
 
-/// Indents JSON as `serde_json::to_string_pretty` does, but copies numbers
-/// and strings as written: a `serde_json::Value` would round integers past
-/// 64 bits and long decimals to the nearest `f64`. Strings that hold a JSON
-/// object or array are written as that document, so one stored inside
-/// another as text reads as a document. Other strings stay strings, so
-/// `"123"` is not turned into a number.
-fn pretty_json(text: &str, unnest_depth: usize) -> Result<String, serde_json::Error> {
-    // Checked first, so errors keep serde_json's line and column and the
-    // writer below only meets well-formed input.
-    serde_json::from_str::<IgnoredAny>(text)?;
+/// Indents well-formed JSON as `serde_json::to_string_pretty` does, but
+/// copies numbers and strings as written: a `serde_json::Value` would round
+/// integers past 64 bits and long decimals to the nearest `f64`. Strings that
+/// hold a JSON object or array are written as that document, so one stored
+/// inside another as text reads as a document. Other strings stay strings, so
+/// `"123"` is not turned into a number. Only the first `limit` bytes of the
+/// output are kept, and the rest is only counted. `None` when the payload
+/// nests deeper than `max_depth`.
+fn pretty_json(text: &str, max_depth: usize, limit: usize) -> Option<Decoded> {
     let mut writer = PrettyJson {
-        out: String::with_capacity(text.len()),
+        out: String::with_capacity(text.len().min(limit)),
+        total_len: 0,
+        limit,
+        cut: false,
     };
-    match writer.value(text, 0, unnest_depth) {
-        Some(_) => Ok(writer.out),
-        // Unreachable for checked input, but the text is still worth showing.
-        None => Ok(text.to_owned()),
-    }
+    writer.value(text, 0, max_depth)?;
+    Some(Decoded {
+        text: writer.out,
+        total_len: writer.total_len,
+    })
 }
 
 struct PrettyJson {
     out: String,
+    /// The length of the whole output, kept or not.
+    total_len: usize,
+    limit: usize,
+    /// Set once a piece did not fit, so later pieces do not follow a gap.
+    cut: bool,
 }
 
 impl PrettyJson {
-    /// Writes the value at the start of `rest` and returns the text after it.
-    fn value<'a>(&mut self, rest: &'a str, indent: usize, unnest_depth: usize) -> Option<&'a str> {
+    /// Writes the value at the start of `rest` and returns the text after it,
+    /// or `None` when it nests deeper than `depth_left` levels.
+    fn value<'a>(&mut self, rest: &'a str, indent: usize, depth_left: usize) -> Option<&'a str> {
         let rest = rest.trim_start_matches(JSON_SPACE);
         match rest.as_bytes().first()? {
-            b'{' => self.container(&rest[1..], '}', indent, unnest_depth),
-            b'[' => self.container(&rest[1..], ']', indent, unnest_depth),
+            b'{' => self.container(&rest[1..], '}', indent, depth_left),
+            b'[' => self.container(&rest[1..], ']', indent, depth_left),
             b'"' => {
                 let (token, after) = rest.split_at(string_token_len(rest)?);
-                self.string(token, indent, unnest_depth);
+                self.string(token, indent, depth_left);
                 Some(after)
             }
             _ => {
                 let end = rest
                     .find(|c: char| matches!(c, ',' | ']' | '}') || JSON_SPACE.contains(&c))
                     .unwrap_or(rest.len());
-                self.out.push_str(&rest[..end]);
+                self.push(&rest[..end]);
                 Some(&rest[end..])
             }
         }
@@ -244,13 +251,14 @@ impl PrettyJson {
         rest: &'a str,
         close: char,
         indent: usize,
-        unnest_depth: usize,
+        depth_left: usize,
     ) -> Option<&'a str> {
+        let inner_depth = depth_left.checked_sub(1)?;
         let object = close == '}';
-        self.out.push(if object { '{' } else { '[' });
+        self.push(if object { "{" } else { "[" });
         let mut rest = rest.trim_start_matches(JSON_SPACE);
         if let Some(after) = rest.strip_prefix(close) {
-            self.out.push(close);
+            self.push(if object { "}" } else { "]" });
             return Some(after);
         }
         loop {
@@ -258,44 +266,62 @@ impl PrettyJson {
             if object {
                 rest = rest.trim_start_matches(JSON_SPACE);
                 let (key, after) = rest.split_at(string_token_len(rest)?);
-                self.out.push_str(key);
-                self.out.push_str(": ");
+                self.push(key);
+                self.push(": ");
                 rest = after.trim_start_matches(JSON_SPACE).strip_prefix(':')?;
             }
             rest = self
-                .value(rest, indent + 1, unnest_depth.saturating_sub(1))?
+                .value(rest, indent + 1, inner_depth)?
                 .trim_start_matches(JSON_SPACE);
             match rest.strip_prefix(',') {
                 Some(after) => {
-                    self.out.push(',');
+                    self.push(",");
                     rest = after;
                 }
                 None => break,
             }
         }
         self.newline(indent);
-        self.out.push(close);
+        self.push(if object { "}" } else { "]" });
         rest.strip_prefix(close)
     }
 
-    fn string(&mut self, token: &str, indent: usize, unnest_depth: usize) {
-        if unnest_depth > 0
-            && let Ok(inner) = serde_json::from_str::<String>(token)
+    /// A document in the string counts toward the same depth, and one that
+    /// would nest too deep stays a string.
+    fn string(&mut self, token: &str, indent: usize, depth_left: usize) {
+        if let Ok(inner) = serde_json::from_str::<String>(token)
             && inner.trim_start().starts_with(['{', '['])
             && serde_json::from_str::<IgnoredAny>(&inner).is_ok()
         {
-            let start = self.out.len();
-            if self.value(&inner, indent, unnest_depth - 1).is_some() {
+            let saved = (self.out.len(), self.total_len, self.cut);
+            if self.value(&inner, indent, depth_left).is_some() {
                 return;
             }
-            self.out.truncate(start);
+            (self.total_len, self.cut) = (saved.1, saved.2);
+            self.out.truncate(saved.0);
         }
-        self.out.push_str(token);
+        self.push(token);
     }
 
     fn newline(&mut self, indent: usize) {
-        self.out.push('\n');
-        self.out.extend(std::iter::repeat_n("  ", indent));
+        self.push("\n");
+        for _ in 0..indent {
+            self.push("  ");
+        }
+    }
+
+    fn push(&mut self, piece: &str) {
+        self.total_len += piece.len();
+        if self.cut {
+            return;
+        }
+        let room = self.limit - self.out.len();
+        if piece.len() <= room {
+            self.out.push_str(piece);
+        } else {
+            self.out.push_str(&piece[..piece.floor_char_boundary(room)]);
+            self.cut = true;
+        }
     }
 }
 
@@ -404,8 +430,45 @@ mod tests {
     #[test]
     fn given_nesting_past_the_budget_should_leave_strings_as_text() {
         let payload = r#"["[1]"]"#;
-        assert_eq!(pretty_json(payload, 1).unwrap(), "[\n  \"[1]\"\n]");
-        assert_eq!(pretty_json(payload, 2).unwrap(), "[\n  [\n    1\n  ]\n]");
+        let pretty = |depth| pretty_json(payload, depth, usize::MAX).unwrap().text;
+        assert_eq!(pretty(1), "[\n  \"[1]\"\n]");
+        assert_eq!(pretty(2), "[\n  [\n    1\n  ]\n]");
+    }
+
+    #[test]
+    fn given_json_nested_past_the_limit_should_refuse_it_without_recursing() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert_eq!(
+            Decoder::Json.decode(deep.as_bytes(), None),
+            Err(DecodeError::TooDeep)
+        );
+        let at_limit = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(Decoder::Json.decode(at_limit.as_bytes(), None).is_ok());
+    }
+
+    #[test]
+    fn given_limit_should_keep_only_the_shown_json() {
+        let payload = br#"{"name":"caf\u00e9","list":[1,2,3],"doc":"{\"a\":[1]}"}"#;
+        let full = text(Decoder::Json, payload);
+        for limit in [0, 1, 7, 20, full.len() - 1] {
+            let shown = Decoder::Json.decode(payload, Some(limit)).unwrap();
+            assert_eq!(shown.total_len, full.len(), "{limit}");
+            assert_eq!(
+                shown.text,
+                full[..full.floor_char_boundary(limit)],
+                "{limit}"
+            );
+        }
+        assert!(
+            !Decoder::Json
+                .decode(payload, Some(full.len()))
+                .unwrap()
+                .is_cut()
+        );
     }
 
     #[test]

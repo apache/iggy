@@ -94,7 +94,14 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
             div { class: "inspector",
                 dl { class: "details",
                     dt { "ID" }
-                    dd { class: "mono", {format::message_id(header.id)} }
+                    dd { class: "mono",
+                        {format::message_id(header.id)}
+                        // The API returns the ID in decimal, so that form
+                        // stays visible for comparing.
+                        if format::is_uuid_like(header.id) {
+                            span { class: "muted raw-id", "{header.id}" }
+                        }
+                    }
                     dt { "Offset" }
                     dd { "{header.offset}" }
                     dt { "Timestamp" }
@@ -165,6 +172,14 @@ pub fn MessageInspector(message: Rc<IggyMessage>, on_close: EventHandler<()>) ->
                     }
                     if show_raw() {
                         pre { "{message.payload}" }
+                    }
+                }
+                div { class: "form-actions",
+                    button {
+                        r#type: "button",
+                        class: "secondary",
+                        onclick: move |_| on_close.call(()),
+                        "Close"
                     }
                 }
             }

@@ -195,8 +195,13 @@ pub fn payload_preview(base64_payload: &str, max_chars: usize) -> String {
     }
 }
 
-/// Message IDs are 128-bit and usually UUIDs, so they read best in that form.
+/// Message IDs are 128-bit. One past the 64-bit range is usually a UUID and
+/// reads best in that form. A smaller one is usually a producer's own number,
+/// shown in decimal as the API returns it.
 pub fn message_id(id: u128) -> String {
+    if !is_uuid_like(id) {
+        return id.to_string();
+    }
     let hex = format!("{id:032x}");
     format!(
         "{}-{}-{}-{}-{}",
@@ -206,6 +211,11 @@ pub fn message_id(id: u128) -> String {
         &hex[16..20],
         &hex[20..]
     )
+}
+
+/// Whether [`message_id`] shows `id` as a UUID rather than in decimal.
+pub fn is_uuid_like(id: u128) -> bool {
+    id > u128::from(u64::MAX)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -435,12 +445,17 @@ mod tests {
     }
 
     #[test]
-    fn given_message_id_should_render_uuid_form() {
+    fn given_message_id_should_render_decimal_or_uuid_form() {
         assert_eq!(
             message_id(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
             "01234567-89ab-cdef-0123-456789abcdef"
         );
-        assert_eq!(message_id(1), "00000000-0000-0000-0000-000000000001");
+        assert_eq!(message_id(42), "42");
+        assert_eq!(message_id(u128::from(u64::MAX)), "18446744073709551615");
+        assert_eq!(
+            message_id(u128::from(u64::MAX) + 1),
+            "00000000-0000-0001-0000-000000000000"
+        );
     }
 
     #[test]
