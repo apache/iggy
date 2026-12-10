@@ -2704,8 +2704,13 @@ pub fn push_selected_batch_fragments(
     if full_body_selected && linked::carries_linked_flags(&source[batch_base..]) {
         // Only the server reads the linked mark. The header written here is
         // the one the batch had in the cluster that wrote it.
+        let mut unlinked = batch.header.unlinked(batch.blob());
+        if batch.header.checksum_for_blob(batch.blob()) != batch.header.batch_checksum {
+            // Keep the stored checksum: a fresh one would sign the damage.
+            unlinked.batch_checksum = batch.header.batch_checksum;
+        }
         fragments.push(Fragment::whole(send_messages::frozen_batch_header(
-            &batch.header.unlinked(batch.blob()),
+            &unlinked,
         )));
         fragments.push(Fragment::slice(
             source.clone(),
