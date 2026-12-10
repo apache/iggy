@@ -33,7 +33,7 @@ use iggy_binary_protocol::codes::{
     STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
-use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_binary_protocol::{WireConsumer, WireIdentifier, WirePollingStrategy};
 use iggy_common::{DeferredPollOptions, Identifier, TcpClientConfig};
 use std::net::SocketAddr;
@@ -54,8 +54,9 @@ const TOPIC_ID: u32 = 2;
 const PARTITION_ID: u32 = 1;
 const CONSUMER_ID: u32 = 1;
 /// Every replica routes the partitions to replica 1, whose slot moves.
-const ROUTE: PartitionRouteResponse = PartitionRouteResponse {
+const ROUTE: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
     incarnation: 7,
+    configuration_epoch: 0,
     metadata_op: 10,
     view: 1,
     partitions_count: 3,
