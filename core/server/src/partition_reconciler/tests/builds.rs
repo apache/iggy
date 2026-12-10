@@ -538,15 +538,16 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             created_revision: snapshot_epoch,
             delete_watermark: 0,
         };
-        let convergence = reconcile_target(
+        let dates = StorageDates::read(&ctx.config.get_system_path())
+            .await
+            .unwrap();
+        let convergence = Box::pin(reconcile_target(
             &ctx,
-            StorageDates::read(&ctx.config.get_system_path())
-                .await
-                .unwrap(),
+            dates,
             ns,
             target,
             &mut PassCounters::default(),
-        )
+        ))
         .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");

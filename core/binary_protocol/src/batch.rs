@@ -711,6 +711,7 @@ struct OpenMessage {
 }
 
 impl<'a> BatchVerifier<'a> {
+    /// The header fields hashed, and no stretch of `blob` taken yet.
     #[must_use]
     pub fn new(header: &BatchHeader, blob: &'a [u8]) -> Self {
         let mut hasher = XxHash3_64::new();

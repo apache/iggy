@@ -1699,7 +1699,7 @@ async fn reconcile_namespace(
         ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
-        Some(target) => reconcile_target(ctx, dates, ns, target, counters).await,
+        Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters)).await,
         None => match source_copy_duty(ctx, ns) {
             SourceCopyDuty::Hold => Convergence::Pending,
             SourceCopyDuty::Release(record) => {

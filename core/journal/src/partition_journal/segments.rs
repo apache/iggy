@@ -237,17 +237,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .max()
             .map_or(Some(0), |generation| generation.checked_add(1))
             .ok_or_else(|| invalid("segment generation exhausted"))?;
-        let placed = match bodies {
-            SegmentBodies::Whole => false,
-            SegmentBodies::Placed => true,
-            SegmentBodies::Either => {
-                initial.length > 0 && self.public_segment_placed(initial.start_offset).await?
-            }
-        };
         let cursor = SegmentCursor {
             generation,
             position: initial,
-            placed,
+            placed: self.installed_segment_placed(bodies, initial).await?,
         };
         let segments = SegmentState {
             bodies,
@@ -316,6 +309,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.durable_head = state.head;
         self.poisoned = false;
         Ok(())
+    }
+
+    /// Whether the segment at `initial` holds placed batches: what its layout
+    /// says, or for a layout of either shape, what its first batch says.
+    async fn installed_segment_placed(
+        &self,
+        bodies: SegmentBodies,
+        initial: SegmentPosition,
+    ) -> io::Result<bool> {
+        Ok(match bodies {
+            SegmentBodies::Whole => false,
+            SegmentBodies::Placed => true,
+            SegmentBodies::Either => {
+                initial.length > 0 && self.public_segment_placed(initial.start_offset).await?
+            }
+        })
     }
 
     /// Whether the first batch of the segment named `start_offset` is
@@ -459,17 +468,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .state
             .segment_storage
             .map_or(0, |segments| segments.next_generation);
-        let placed = match bodies {
-            SegmentBodies::Whole => false,
-            SegmentBodies::Placed => true,
-            SegmentBodies::Either => {
-                initial.length > 0 && self.public_segment_placed(initial.start_offset).await?
-            }
-        };
         let cursor = SegmentCursor {
             generation,
             position: initial,
-            placed,
+            placed: self.installed_segment_placed(bodies, initial).await?,
         };
         let mut segments = SegmentState {
             bodies,
