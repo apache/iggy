@@ -15,11 +15,93 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the frame and the typed view it checks next"
+)]
+
 use std::mem::offset_of;
 
 // The byte-level twin exists for frames whose operation byte does not
 // cast; if it ever disagrees with the typed method, a genuine
 // newer-release prepare would be reported as corruption.
+#[test]
+fn given_a_prepare_restamped_with_another_epoch_when_hashing_should_keep_its_identity() {
+    let header = PrepareHeader {
+        command: Command::Prepare,
+        view: 3,
+        op: 11,
+        parent: 0xBEEF,
+        operation: Operation::SendMessages,
+        size: u32::try_from(HEADER_SIZE).expect("header size fits in u32"),
+        ..Default::default()
+    };
+    let moved = PrepareHeader {
+        configuration_epoch: 4,
+        view: 1,
+        ..header
+    };
+
+    assert_eq!(header.identity_checksum(), moved.identity_checksum());
+    assert_eq!(
+        prepare_identity_checksum_bytes(
+            bytemuck::bytes_of(&moved)
+                .try_into()
+                .expect("prepare is one header")
+        ),
+        moved.identity_checksum()
+    );
+    let other_op = PrepareHeader { op: 12, ..moved };
+    assert_ne!(header.identity_checksum(), other_op.identity_checksum());
+}
+
+#[test]
+fn given_every_replica_header_when_read_as_generic_should_expose_the_same_epoch_offset() {
+    const {
+        assert!(offset_of!(PrepareHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(offset_of!(PrepareOkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(
+            offset_of!(PrepareProgressHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(StartViewChangeHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(offset_of!(DoViewChangeHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(offset_of!(StartViewHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(
+            offset_of!(RequestStartViewHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestPreparesHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RepairRangeReplyHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestStateTransferHeader, configuration_epoch)
+                == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(StateTransferTargetHeader, configuration_epoch)
+                == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestStateChunkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(offset_of!(StateChunkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+    }
+    let prepare = PrepareHeader {
+        command: Command::Prepare,
+        configuration_epoch: 7,
+        ..Default::default()
+    };
+    let generic: &GenericHeader = bytemuck::checked::from_bytes(bytemuck::bytes_of(&prepare));
+    assert_eq!(generic.configuration_epoch, 7);
+    let request = RequestHeader::default();
+    let generic: &GenericHeader = bytemuck::checked::from_bytes(bytemuck::bytes_of(&request));
+    assert_eq!(generic.configuration_epoch, 0);
+}
+
 #[test]
 fn byte_level_identity_checksum_matches_the_typed_method() {
     let mut header = PrepareHeader {
@@ -41,6 +123,10 @@ fn byte_level_identity_checksum_matches_the_typed_method() {
         header.identity_checksum()
     );
 }
+use super::CONFIGURATION_EPOCH_OFFSET;
+
+use super::ReportClusterTransitionRequest;
+
 use super::prepare_identity_checksum_bytes;
 use super::{
     Command, CommitHeader, CommitReplyHeader, ConsensusError, ConsensusHeader, DoViewChangeHeader,
@@ -52,7 +138,10 @@ use super::{
     ReplyHeader, RequestHeader, RequestPreparesHeader, RequestStartViewHeader,
     RequestStateChunkHeader, RequestStateTransferHeader, RoutedRequestHeader,
     StartViewChangeHeader, StartViewHeader, StateChunkHeader, StateTransferTargetHeader,
+    frame_body, read_size_field,
 };
+
+use crate::WireEncode;
 use aligned_vec::{AVec, ConstAlign};
 
 // bytemuck requires 16-byte alignment (see `ConsensusHeader` trait doc).
@@ -700,7 +789,8 @@ fn reply_from_prepare_echoes_the_prepare_and_positions_at_its_op() {
         release: 6,
         command: Command::Prepare,
         replica: 7,
-        reserved_frame: [8; 66],
+        reserved_frame: [8; 58],
+        configuration_epoch: 0,
         client: 9,
         parent: 10,
         request_checksum: 11,
@@ -1266,17 +1356,24 @@ fn forward_logout_outcome_discriminants_pinned() {
     assert_eq!(ForwardLogoutOutcome::OperationMismatch as u8, 6);
 }
 
-/// A revocation, a retention truncation, or else a lifecycle batch of one
-/// completion.
+fn static_disk_report() -> ReportClusterTransitionRequest {
+    ReportClusterTransitionRequest::BindStaticDisk {
+        slot: 2,
+        incarnation: 7,
+    }
+}
+
+/// A revocation, a retention truncation, a transition report, or else a
+/// lifecycle batch of one completion.
 fn forward_completion(operation: Operation) -> ForwardCompletionHeader {
-    let (body_size, reporter) = match operation {
-        Operation::CompleteConsumerGroupRevocation => {
-            (ForwardCompletionHeader::REVOCATION_BODY_SIZE, 0)
-        }
-        Operation::TruncatePartition => {
-            (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
-        }
-        _ => (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5),
+    let (body_size, reporter) = if operation == Operation::CompleteConsumerGroupRevocation {
+        (ForwardCompletionHeader::REVOCATION_BODY_SIZE, 0)
+    } else if operation == Operation::TruncatePartition {
+        (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
+    } else if operation == Operation::ReportClusterTransition {
+        (static_disk_report().to_bytes().len(), 0)
+    } else {
+        (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5)
     };
     let mut header = ForwardCompletionHeader {
         checksum: 0,
@@ -1302,6 +1399,7 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
         Operation::CompleteLifecycle,
         Operation::CompleteConsumerGroupRevocation,
         Operation::TruncatePartition,
+        Operation::ReportClusterTransition,
     ] {
         let header = forward_completion(operation);
         let mut bytes = aligned_zeroed(HEADER_SIZE);
@@ -1319,6 +1417,10 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "malformed cases share one forward-completion validation fixture"
+)]
 fn given_forward_completion_when_malformed_should_fail_validation() {
     let mut header = forward_completion(Operation::CompleteLifecycle);
     header.command = Command::ForwardLogout;
@@ -1356,7 +1458,26 @@ fn given_forward_completion_when_malformed_should_fail_validation() {
     let lifecycle_body =
         |completions| LIFECYCLE_BATCH_HEADER_SIZE + completions * LIFECYCLE_COMPLETION_SIZE;
     let revocation_body = ForwardCompletionHeader::REVOCATION_BODY_SIZE;
+    let static_disk_body = static_disk_report().to_bytes().len();
+    let confirmed_body = ReportClusterTransitionRequest::Confirmed {
+        operation_id: 9,
+        namespace: 1,
+        partition_incarnation: 1,
+        target_epoch: 1,
+        confirm_op: 4,
+        acked_nodes: 0b10,
+    }
+    .to_bytes()
+    .len();
     for (operation, body_size, fits) in [
+        (Operation::ReportClusterTransition, static_disk_body, true),
+        (Operation::ReportClusterTransition, confirmed_body, true),
+        (
+            Operation::ReportClusterTransition,
+            static_disk_body + 1,
+            false,
+        ),
+        (Operation::ReportClusterTransition, 1, false),
         (Operation::CompleteLifecycle, lifecycle_body(1), true),
         (
             Operation::CompleteLifecycle,
@@ -1445,4 +1566,773 @@ fn given_forward_retention_truncation_when_malformed_should_fail_validation() {
         matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
         "a forward truncation carries nothing in the reserved bytes"
     );
+}
+
+/// Builds `H` from bytes holding `command`, a size and, where `H` has an
+/// operation field, `CreateStream`, then reads each accessor back. An
+/// accessor that answers a constant instead of its own field fails here.
+fn assert_accessors<H: ConsensusHeader>(command: Command) {
+    const CHECKSUM: u128 = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+    const SIZE: u32 = 0x0001_0300;
+    let mut frame = AlignedFrame([0u8; HEADER_SIZE]);
+    frame.0[offset_of!(GenericHeader, command)] = command as u8;
+    let size_at = offset_of!(GenericHeader, size);
+    frame.0[size_at..size_at + size_of::<u32>()].copy_from_slice(&SIZE.to_le_bytes());
+    let operation = H::OPERATION_OFFSET.map_or(Operation::Reserved, |offset| {
+        frame.0[offset] = Operation::CreateStream as u8;
+        Operation::CreateStream
+    });
+    let mut header = *bytemuck::checked::try_from_bytes::<H>(&frame.0)
+        .expect("a frame with a known command and operation is a valid header");
+
+    assert_eq!(header.command(), command);
+    assert_eq!(header.size(), SIZE);
+    assert_eq!(header.operation(), operation);
+    header.set_checksum(CHECKSUM);
+    assert_eq!(
+        bytemuck::bytes_of(&header)[..size_of::<u128>()],
+        CHECKSUM.to_le_bytes()
+    );
+    assert_eq!(header.checksum(), CHECKSUM);
+}
+
+#[test]
+fn given_each_header_type_when_reading_its_accessors_should_return_its_own_fields() {
+    // The type-erased header carries any command, so it gets one other than
+    // its own `Reserved`.
+    assert_accessors::<GenericHeader>(Command::Prepare);
+    assert_accessors::<RequestHeader>(RequestHeader::COMMAND);
+    assert_accessors::<RoutedRequestHeader>(RoutedRequestHeader::COMMAND);
+    assert_accessors::<ReplyHeader>(ReplyHeader::COMMAND);
+    assert_accessors::<EvictionHeader>(EvictionHeader::COMMAND);
+    assert_accessors::<PrepareHeader>(PrepareHeader::COMMAND);
+    assert_accessors::<RepairPrepareHeader>(RepairPrepareHeader::COMMAND);
+    assert_accessors::<PrepareOkHeader>(PrepareOkHeader::COMMAND);
+    assert_accessors::<CommitHeader>(CommitHeader::COMMAND);
+    assert_accessors::<CommitReplyHeader>(CommitReplyHeader::COMMAND);
+    assert_accessors::<PrepareProgressHeader>(PrepareProgressHeader::COMMAND);
+    assert_accessors::<StartViewChangeHeader>(StartViewChangeHeader::COMMAND);
+    assert_accessors::<DoViewChangeHeader>(DoViewChangeHeader::COMMAND);
+    assert_accessors::<StartViewHeader>(StartViewHeader::COMMAND);
+    assert_accessors::<RequestStartViewHeader>(RequestStartViewHeader::COMMAND);
+    assert_accessors::<RequestPreparesHeader>(RequestPreparesHeader::COMMAND);
+    assert_accessors::<RepairRangeReplyHeader>(Command::RangeEvicted);
+    assert_accessors::<RequestStateTransferHeader>(RequestStateTransferHeader::COMMAND);
+    assert_accessors::<StateTransferTargetHeader>(StateTransferTargetHeader::COMMAND);
+    assert_accessors::<RequestStateChunkHeader>(RequestStateChunkHeader::COMMAND);
+    assert_accessors::<StateChunkHeader>(StateChunkHeader::COMMAND);
+    assert_accessors::<ForwardRegisterHeader>(ForwardRegisterHeader::COMMAND);
+    assert_accessors::<ForwardRegisterResultHeader>(ForwardRegisterResultHeader::COMMAND);
+    assert_accessors::<ForwardLogoutHeader>(ForwardLogoutHeader::COMMAND);
+    assert_accessors::<ForwardLogoutResultHeader>(ForwardLogoutResultHeader::COMMAND);
+    assert_accessors::<ForwardCompletionHeader>(ForwardCompletionHeader::COMMAND);
+}
+
+// Transports read the size before they know the header type, so the raw
+// read must agree with the typed field: four little-endian bytes at 48.
+#[test]
+fn given_raw_header_bytes_when_reading_the_size_field_should_decode_bytes_48_to_51() {
+    let mut bytes = [0u8; HEADER_SIZE];
+    bytes[48..52].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+    assert_eq!(read_size_field(&bytes), Some(0x1234_5678));
+    assert_eq!(read_size_field(&bytes[..52]), Some(0x1234_5678));
+    assert_eq!(read_size_field(&bytes[..51]), None);
+}
+
+#[test]
+fn given_a_command_when_typing_a_frame_should_accept_only_the_header_commands() {
+    assert!(PrepareHeader::accepts(Command::Prepare));
+    assert!(!PrepareHeader::accepts(Command::RepairPrepare));
+    assert!(RepairRangeReplyHeader::accepts(Command::RepairDone));
+    assert!(RepairRangeReplyHeader::accepts(Command::RangeEvicted));
+    assert!(!RepairRangeReplyHeader::accepts(Command::RequestPrepares));
+}
+
+/// The wire header length as `size` carries it.
+const HEADER_BYTES: u32 = 256;
+
+/// A case name, a patch that breaks or relaxes one rule, and the verdict.
+type Rule<H> = (&'static str, fn(&mut H), Result<(), ConsensusError>);
+
+/// Validates `valid`, then each row applied to its own copy of it. A row
+/// touches the fields of one rule only, so its verdict names that rule.
+fn assert_rules<H: ConsensusHeader>(valid: H, rows: &[Rule<H>]) {
+    assert_eq!(
+        valid.validate(),
+        Ok(()),
+        "the unchanged frame must be valid"
+    );
+    for (case, patch, verdict) in rows {
+        let mut header = valid;
+        patch(&mut header);
+        assert_eq!(&header.validate(), verdict, "{case}");
+    }
+}
+
+fn invalid_field(reason: &str) -> Result<(), ConsensusError> {
+    Err(ConsensusError::InvalidField(reason.to_owned()))
+}
+
+const fn invalid_command(expected: Command, found: Command) -> Result<(), ConsensusError> {
+    Err(ConsensusError::InvalidCommand { expected, found })
+}
+
+#[test]
+fn given_a_client_frame_breaking_one_rule_when_validating_should_name_that_rule() {
+    let request = RequestHeader {
+        command: Command::Request,
+        client: 0xCAFE,
+        operation: Operation::SendMessages,
+        session: 10,
+        request: 1,
+        ..RequestHeader::default()
+    };
+    assert_rules(
+        request,
+        &[
+            (
+                "another command",
+                |header| header.command = Command::Reply,
+                invalid_command(Command::Request, Command::Reply),
+            ),
+            (
+                "a zero client",
+                |header| header.client = 0,
+                invalid_field("request: client must be != 0"),
+            ),
+            (
+                "a reserved operation",
+                |header| header.operation = Operation::Reserved,
+                invalid_field("operation must not be Reserved"),
+            ),
+            (
+                "a zero session",
+                |header| header.session = 0,
+                invalid_field("non-register: session must be > 0"),
+            ),
+            (
+                "a zero request",
+                |header| header.request = 0,
+                invalid_field("non-register: request must be > 0"),
+            ),
+            (
+                "a sessionless non-replicated request",
+                |header| {
+                    header.operation = Operation::NonReplicated;
+                    header.session = 0;
+                    header.request = 0;
+                },
+                Ok(()),
+            ),
+            (
+                "a register with a session",
+                |header| {
+                    header.operation = Operation::Register;
+                    header.request = 0;
+                },
+                invalid_field("register: session must be 0"),
+            ),
+            (
+                "a register with a request",
+                |header| {
+                    header.operation = Operation::Register;
+                    header.session = 0;
+                },
+                invalid_field("register: request must be 0"),
+            ),
+        ],
+    );
+    assert_rules(
+        control_header::<ReplyHeader>(),
+        &[(
+            "another command",
+            |header| header.command = Command::Request,
+            Err(ConsensusError::ReplyInvalidCommand),
+        )],
+    );
+    // A window of one version: the server accepts exactly the client's.
+    let eviction = EvictionHeader::incompatible_protocol(0, 0, 0, 0xCAFE, 3, 3);
+    assert_eq!(eviction.validate(), Ok(()));
+}
+
+#[test]
+fn given_a_prepare_breaking_one_rule_when_validating_should_name_that_rule() {
+    assert_rules(
+        control_header::<PrepareHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::RepairPrepare,
+                invalid_command(Command::Prepare, Command::RepairPrepare),
+            ),
+            (
+                "a dirty reserved_frame byte",
+                |header| header.reserved_frame[57] = 1,
+                invalid_field("prepare: reserved_frame bytes must be zero"),
+            ),
+            (
+                "a dirty reserved byte",
+                |header| header.reserved[7] = 1,
+                invalid_field("prepare: reserved bytes must be zero"),
+            ),
+        ],
+    );
+    assert_rules(
+        control_header::<RepairPrepareHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.0.command = Command::Prepare,
+                invalid_command(Command::RepairPrepare, Command::Prepare),
+            ),
+            (
+                "a dirty reserved_frame byte",
+                |header| header.0.reserved_frame[0] = 1,
+                invalid_field("repair_prepare: reserved_frame bytes must be zero"),
+            ),
+            (
+                "a dirty reserved byte",
+                |header| header.0.reserved[0] = 1,
+                invalid_field("repair_prepare: reserved bytes must be zero"),
+            ),
+        ],
+    );
+}
+
+// `checksum_body` covers exactly `size` bytes, so the body must end there
+// and not at the end of a longer buffer.
+#[test]
+fn given_a_frame_when_slicing_its_body_should_end_at_size() {
+    let mut frame = [0u8; 300];
+    frame[HEADER_SIZE..].fill(0xAB);
+    let rows: [(u32, &[u8], &str); 5] = [
+        (300, &[0xAB; 44], "a size equal to the buffer"),
+        (280, &[0xAB; 24], "a size short of the buffer"),
+        (301, &[], "a size past the buffer"),
+        (HEADER_BYTES, &[], "a header-only frame"),
+        (200, &[], "a size short of the header"),
+    ];
+    for (size, body, case) in rows {
+        assert_eq!(frame_body(&frame, size), body, "{case}");
+    }
+}
+
+#[test]
+fn given_a_prepare_when_checking_its_chain_anchor_should_need_a_seal_and_a_parent_or_op_one() {
+    let prepare = |checksum, parent, op| PrepareHeader {
+        checksum,
+        parent,
+        op,
+        ..PrepareHeader::default()
+    };
+    for (header, anchors, case) in [
+        (prepare(5, 7, 3), true, "a sealed prepare with a parent"),
+        (prepare(0, 7, 3), false, "an unsealed prepare"),
+        (prepare(5, 0, 1), true, "op 1, whose parent is zero"),
+        (prepare(5, 0, 2), false, "a zero parent past op 1"),
+    ] {
+        assert_eq!(header.anchors_chain(), anchors, "{case}");
+    }
+}
+
+#[test]
+fn given_a_header_only_vote_breaking_one_rule_when_validating_should_name_that_rule() {
+    assert_rules(
+        control_header::<PrepareOkHeader>(),
+        &[(
+            "another command",
+            |header| header.command = Command::Commit,
+            invalid_command(Command::PrepareOk, Command::Commit),
+        )],
+    );
+    assert_rules(
+        control_header::<StartViewChangeHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::DoViewChange,
+                invalid_command(Command::StartViewChange, Command::DoViewChange),
+            ),
+            (
+                "a release",
+                |header| header.release = 1,
+                invalid_field("release != 0"),
+            ),
+        ],
+    );
+    assert_rules(
+        control_header::<RequestStartViewHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::StartView,
+                invalid_command(Command::RequestStartView, Command::StartView),
+            ),
+            (
+                "a release",
+                |header| header.release = 1,
+                invalid_field("release must be 0"),
+            ),
+        ],
+    );
+}
+
+// A `CommitEntry` is 48 bytes and a `CommitReplyEntry` 40.
+#[test]
+fn given_a_commit_batch_breaking_one_rule_when_validating_should_name_that_rule() {
+    let mut commit = control_header::<CommitHeader>();
+    commit.entry_count = 1;
+    commit.size = HEADER_BYTES + 48;
+    assert_rules(
+        commit,
+        &[
+            (
+                "another command",
+                |header| header.command = Command::CommitReply,
+                Err(ConsensusError::CommitInvalidCommand),
+            ),
+            (
+                "two entries",
+                |header| {
+                    header.entry_count = 2;
+                    header.size = HEADER_BYTES + 96;
+                },
+                Ok(()),
+            ),
+            (
+                "no entries",
+                |header| {
+                    header.entry_count = 0;
+                    header.size = HEADER_BYTES;
+                },
+                invalid_field("batch of 0 entries cannot be 256 bytes"),
+            ),
+            (
+                "a count past the body",
+                |header| header.entry_count = 2,
+                invalid_field("batch of 2 entries cannot be 304 bytes"),
+            ),
+            (
+                "a byte past the last entry",
+                |header| header.size += 1,
+                invalid_field("batch of 1 entries cannot be 305 bytes"),
+            ),
+        ],
+    );
+    let mut reply = control_header::<CommitReplyHeader>();
+    reply.entry_count = 1;
+    reply.size = HEADER_BYTES + 40;
+    assert_rules(
+        reply,
+        &[
+            (
+                "another command",
+                |header| header.command = Command::Commit,
+                invalid_command(Command::CommitReply, Command::Commit),
+            ),
+            (
+                "a release",
+                |header| header.release = 1,
+                invalid_field("release != 0"),
+            ),
+            (
+                "no entries",
+                |header| {
+                    header.entry_count = 0;
+                    header.size = HEADER_BYTES;
+                },
+                invalid_field("batch of 0 entries cannot be 256 bytes"),
+            ),
+        ],
+    );
+}
+
+// The flag bits are wire values: a reply may carry bits 0 to 2, a probe
+// bit 3.
+#[test]
+fn given_each_recovery_flag_bit_when_validating_should_accept_it_on_its_own_kind() {
+    let probe = PrepareProgressHeader::RECOVERY_PROBE;
+    let reply = PrepareProgressHeader::RECOVERY_REPLY;
+    for (kind, flags) in [
+        (reply, 0b0001),
+        (reply, 0b0010),
+        (reply, 0b0100),
+        (probe, 0b1000),
+    ] {
+        let mut header = recovery_progress(kind);
+        header.recovery_flags = flags;
+        assert_eq!(header.validate(), Ok(()), "kind {kind}, flags {flags:#06b}");
+    }
+}
+
+// `do_view_change` stamps view 7, log view 5, op 42 and commit 40.
+#[test]
+fn given_a_do_view_change_breaking_one_rule_when_validating_should_name_that_rule() {
+    assert_rules(
+        do_view_change(0),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::StartView,
+                invalid_command(Command::DoViewChange, Command::StartView),
+            ),
+            (
+                "a release",
+                |header| header.release = 1,
+                invalid_field("release must be 0"),
+            ),
+            (
+                "a log view at the view",
+                |header| header.log_view = 7,
+                Ok(()),
+            ),
+            (
+                "a log view past the view",
+                |header| header.log_view = 8,
+                invalid_field("log_view cannot exceed view"),
+            ),
+            ("a commit at the op", |header| header.commit = 42, Ok(())),
+            (
+                "a commit past the op",
+                |header| header.commit = 43,
+                invalid_field("commit cannot exceed op"),
+            ),
+        ],
+    );
+}
+
+// Each suffix entry adds one 256-byte header to `size`, and bit `i` of a
+// bitset speaks for entry `i`.
+#[test]
+fn given_a_do_view_change_suffix_when_validating_should_bound_it_and_its_bitsets() {
+    let past_empty = "do_view_change: bitset bits set past the 0-entry suffix";
+    let past_two = "do_view_change: bitset bits set past the 2-entry suffix";
+    let rows: [Rule<DoViewChangeHeader>; 9] = [
+        (
+            "a nack past an empty suffix",
+            |header| header.nack_bitset = 1,
+            invalid_field(past_empty),
+        ),
+        (
+            "a present bit past an empty suffix",
+            |header| header.present_bitset = 1,
+            invalid_field(past_empty),
+        ),
+        (
+            "both bitsets inside a two-entry suffix",
+            |header| {
+                header.size = 3 * HEADER_BYTES;
+                header.nack_bitset = 0b11;
+                header.present_bitset = 0b11;
+            },
+            Ok(()),
+        ),
+        (
+            "a nack past a two-entry suffix",
+            |header| {
+                header.size = 3 * HEADER_BYTES;
+                header.nack_bitset = 0b100;
+            },
+            invalid_field(past_two),
+        ),
+        (
+            "a present bit past a two-entry suffix",
+            |header| {
+                header.size = 3 * HEADER_BYTES;
+                header.present_bitset = 0b100;
+            },
+            invalid_field(past_two),
+        ),
+        (
+            "every bit of a full 128-entry suffix",
+            |header| {
+                header.size = 129 * HEADER_BYTES;
+                header.nack_bitset = u128::MAX;
+                header.present_bitset = u128::MAX;
+            },
+            Ok(()),
+        ),
+        (
+            "a suffix past the maximum",
+            |header| header.size = 130 * HEADER_BYTES,
+            invalid_field("do_view_change: 129 suffix entries exceeds the maximum 128"),
+        ),
+        (
+            "a partial suffix entry",
+            |header| header.size = HEADER_BYTES + 44,
+            invalid_field("do_view_change: body of 44 bytes is not a whole number of headers"),
+        ),
+        (
+            "a size short of the header",
+            |header| header.size = HEADER_BYTES - 1,
+            invalid_field("do_view_change: size 255 is shorter than the 256-byte header"),
+        ),
+    ];
+    assert_rules(do_view_change(0), &rows);
+}
+
+// Bit 0 marks an untrusted log, bit 1 a scanned log, bit 2 no history
+// record and bit 3 a copy gone from its disk.
+#[test]
+fn given_one_do_view_change_flag_bit_when_reading_the_flags_should_report_only_that_flag() {
+    for (flags, expected) in [
+        (0b0000, [false, false, false, false]),
+        (0b0001, [true, false, false, false]),
+        (0b0010, [false, true, false, false]),
+        (0b0100, [false, false, true, false]),
+        (0b1000, [false, false, false, true]),
+    ] {
+        let header = do_view_change(flags);
+        let read = [
+            header.untrusted_log(),
+            header.log_scanned(),
+            header.no_history_record(),
+            header.copy_gone(),
+        ];
+        assert_eq!(read, expected, "flags {flags:#06b}");
+    }
+}
+
+#[test]
+fn given_a_start_view_breaking_one_rule_when_validating_should_name_that_rule() {
+    let mut start_view = control_header::<StartViewHeader>();
+    start_view.op = 42;
+    start_view.commit = 40;
+    assert_rules(
+        start_view,
+        &[
+            (
+                "another command",
+                |header| header.command = Command::DoViewChange,
+                invalid_command(Command::StartView, Command::DoViewChange),
+            ),
+            (
+                "a release",
+                |header| header.release = 1,
+                invalid_field("release must be 0"),
+            ),
+            ("a commit at the op", |header| header.commit = 42, Ok(())),
+            (
+                "a commit past the op",
+                |header| header.commit = 43,
+                invalid_field("commit cannot exceed op"),
+            ),
+            (
+                "a two-entry suffix",
+                |header| header.size = 3 * HEADER_BYTES,
+                Ok(()),
+            ),
+            (
+                "a partial suffix entry",
+                |header| header.size = HEADER_BYTES + 44,
+                invalid_field("start_view: body of 44 bytes is not a whole number of headers"),
+            ),
+        ],
+    );
+    for (size, suffix_len) in [
+        (HEADER_BYTES, 0),
+        (3 * HEADER_BYTES, 2),
+        (129 * HEADER_BYTES, 128),
+    ] {
+        start_view.size = size;
+        assert_eq!(start_view.suffix_len(), Ok(suffix_len), "size {size}");
+    }
+}
+
+#[test]
+fn given_a_repair_request_or_reply_breaking_one_rule_when_validating_should_name_that_rule() {
+    let range = "repair range must be non-empty and 1-based";
+    let mut request = control_header::<RequestPreparesHeader>();
+    request.from_op = 1;
+    request.to_op = 1;
+    let rows: [Rule<RequestPreparesHeader>; 4] = [
+        (
+            "another command",
+            |header| header.command = Command::RepairDone,
+            invalid_command(Command::RequestPrepares, Command::RepairDone),
+        ),
+        ("a longer range", |header| header.to_op = 5, Ok(())),
+        (
+            "a zero first op",
+            |header| header.from_op = 0,
+            invalid_field(range),
+        ),
+        (
+            "an inverted range",
+            |header| header.from_op = 2,
+            invalid_field(range),
+        ),
+    ];
+    assert_rules(request, &rows);
+    assert_rules(
+        control_header::<RepairRangeReplyHeader>(),
+        &[
+            (
+                "range evicted",
+                |header| header.command = Command::RangeEvicted,
+                Ok(()),
+            ),
+            (
+                "another command",
+                |header| header.command = Command::RequestPrepares,
+                invalid_command(Command::RepairDone, Command::RequestPrepares),
+            ),
+        ],
+    );
+}
+
+// The unchanged descriptor is a bare refusal: unavailable, not transient,
+// header-only.
+#[test]
+fn given_a_state_transfer_target_breaking_one_rule_when_validating_should_name_that_rule() {
+    assert_rules(
+        control_header::<StateTransferTargetHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::StateChunk,
+                invalid_command(Command::StateTransferTarget, Command::StateChunk),
+            ),
+            ("an offer", |header| header.available = 1, Ok(())),
+            (
+                "an offer with a manifest body",
+                |header| {
+                    header.available = 1;
+                    header.size = 2 * HEADER_BYTES;
+                },
+                Ok(()),
+            ),
+            (
+                "available above one",
+                |header| header.available = 2,
+                invalid_field("available must be 0 or 1"),
+            ),
+            (
+                "a transient refusal",
+                |header| header.unavailable_transient = 1,
+                Ok(()),
+            ),
+            (
+                "transient above one",
+                |header| header.unavailable_transient = 2,
+                invalid_field("unavailable_transient must be 0 or 1"),
+            ),
+            (
+                "a transient offer",
+                |header| {
+                    header.available = 1;
+                    header.unavailable_transient = 1;
+                },
+                invalid_field("unavailable_transient must be 0 on an available offer"),
+            ),
+            (
+                "a refusal with a body",
+                |header| header.size = 2 * HEADER_BYTES,
+                invalid_field("unavailable descriptor must be header-only"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn given_a_state_transfer_request_or_chunk_breaking_one_rule_when_validating_should_name_that_rule()
+{
+    let with_body = Err(ConsensusError::InvalidSize {
+        expected: HEADER_BYTES,
+        found: 2 * HEADER_BYTES,
+    });
+    let rows: [Rule<RequestStateTransferHeader>; 2] = [
+        (
+            "another command",
+            |header| header.command = Command::RequestStateChunk,
+            invalid_command(Command::RequestStateTransfer, Command::RequestStateChunk),
+        ),
+        (
+            "a body",
+            |header| header.size = 2 * HEADER_BYTES,
+            with_body.clone(),
+        ),
+    ];
+    assert_rules(control_header::<RequestStateTransferHeader>(), &rows);
+    let mut chunk_request = control_header::<RequestStateChunkHeader>();
+    chunk_request.len = 1;
+    let rows: [Rule<RequestStateChunkHeader>; 3] = [
+        (
+            "another command",
+            |header| header.command = Command::StateChunk,
+            invalid_command(Command::RequestStateChunk, Command::StateChunk),
+        ),
+        (
+            "a zero length",
+            |header| header.len = 0,
+            invalid_field("chunk len must be non-zero"),
+        ),
+        ("a body", |header| header.size = 2 * HEADER_BYTES, with_body),
+    ];
+    assert_rules(chunk_request, &rows);
+    assert_rules(
+        control_header::<StateChunkHeader>(),
+        &[
+            (
+                "another command",
+                |header| header.command = Command::RequestStateChunk,
+                invalid_command(Command::StateChunk, Command::RequestStateChunk),
+            ),
+            (
+                "a one-byte payload",
+                |header| header.size = HEADER_BYTES + 1,
+                Ok(()),
+            ),
+            (
+                "a size short of the header",
+                |header| header.size = HEADER_BYTES - 1,
+                invalid_field("state chunk size below header size"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn given_a_failed_forward_register_result_with_half_a_bind_when_validating_should_reject() {
+    let bind = "forward register result bind must be zero on failure";
+    let rows: [Rule<ForwardRegisterResultHeader>; 2] = [
+        (
+            "an epoch alone",
+            |header| header.epoch = 91,
+            invalid_field(bind),
+        ),
+        (
+            "a watermark alone",
+            |header| header.watermark = 12,
+            invalid_field(bind),
+        ),
+    ];
+    assert_rules(
+        forward_register_result(ForwardRegisterOutcome::NotPrimary),
+        &rows,
+    );
+}
+
+// A lifecycle batch is a 16-byte prefix (metadata op, stream id, count)
+// and 16 bytes per completion (topic id, partition id, partition op). A
+// revocation is two 6-byte numeric identifiers, a partition id, a 56-byte
+// installation and a partition op.
+#[test]
+fn given_completion_bodies_in_wire_bytes_when_validating_should_accept_only_their_layout() {
+    let misfit = invalid_field("forward completion body must have the size of its operation");
+    for (operation, body_size, verdict) in [
+        (Operation::CompleteLifecycle, 16 + 16, Ok(())),
+        (Operation::CompleteLifecycle, 16 + 16 * 1024, Ok(())),
+        (Operation::CompleteLifecycle, 16, misfit.clone()),
+        (Operation::CompleteLifecycle, 16 + 16 * 1025, misfit),
+        (Operation::CompleteConsumerGroupRevocation, 80, Ok(())),
+    ] {
+        let mut header = forward_completion(operation);
+        header.size = HEADER_BYTES + body_size;
+        assert_eq!(
+            header.validate(),
+            verdict,
+            "{operation:?} with a body of {body_size} bytes"
+        );
+    }
 }

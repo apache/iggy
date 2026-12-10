@@ -410,6 +410,22 @@ impl StreamsInner {
         }
     }
 
+    /// Whether a pending intent holds the partition. Its completion counts
+    /// the partition's members, which a move would change under it.
+    pub(crate) fn lifecycle_holds_partition(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+        partition_id: usize,
+    ) -> bool {
+        let (Ok(topic), Ok(partition)) = (u32::try_from(topic_id), u32::try_from(partition_id))
+        else {
+            return false;
+        };
+        self.lifecycle_blockers(stream_id, Some(topic_id))
+            .any(|intent| intent.partition_index.contains_key(&(topic, partition)))
+    }
+
     /// A topic-scoped intent leaves the rest of its stream writable, so only a
     /// stream-wide intent blocks a new topic. Admission and apply share this rule.
     pub(crate) fn lifecycle_blocks_topic_creation(&self, stream_id: usize) -> bool {
@@ -1061,23 +1077,28 @@ mod tests {
         streams
     }
 
+    fn snapshot_group(snapshot: &mut StreamsSnapshot) -> &mut ConsumerGroupSnapshot {
+        &mut snapshot.items[0].1.topics[0].1.consumer_groups[0].1
+    }
+
     fn snapshot_assignment(
         snapshot: &mut StreamsSnapshot,
         partition_id: usize,
     ) -> &mut ConsumerGroupAssignment {
-        snapshot.items[0].1.topics[0].1.consumer_groups[0]
-            .1
+        snapshot_group(snapshot)
             .assignments
             .get_mut(&partition_id)
             .unwrap()
     }
 
-    fn snapshot_deletion_fence(snapshot: &mut StreamsSnapshot) -> &mut ConsumerGroupOwner {
+    fn snapshot_deletion_fence(
+        snapshot: &mut StreamsSnapshot,
+    ) -> &mut InstallConsumerGroupOwnerRequest {
         let intent = snapshot.lifecycle_intents.get_mut(&INTENT_OP).unwrap();
         let LifecycleFence::Owner(installation) = &mut intent.partitions[0].fence else {
             panic!("a group deletion fences owners");
         };
-        &mut installation.owner
+        installation
     }
 
     #[test]
@@ -1188,10 +1209,10 @@ mod tests {
                     .generation = OWNER_OP + 1;
             }),
             ("deletion fence below its op", |snapshot| {
-                snapshot_deletion_fence(snapshot).generation = INTENT_OP - 1;
+                snapshot_deletion_fence(snapshot).owner.generation = INTENT_OP - 1;
             }),
             ("deletion fence above its op", |snapshot| {
-                snapshot_deletion_fence(snapshot).generation = INTENT_OP + 1;
+                snapshot_deletion_fence(snapshot).owner.generation = INTENT_OP + 1;
             }),
         ];
         for (label, mutate) in mutations {
@@ -1199,6 +1220,88 @@ mod tests {
             mutate(&mut invalid);
             assert!(restore(invalid).is_err(), "{label}");
         }
+    }
+
+    /// Each row breaks one rule that no other rule of the check covers, so
+    /// the check must reject it by that rule alone.
+    #[test]
+    fn given_one_broken_ownership_rule_when_validating_history_should_reject() {
+        const OWNER_OP: u64 = INTENT_OP - 1;
+        let valid = pending_owned_group_deletion(OWNER_OP).to_snapshot();
+        assert!(valid.validate_ownership_history(INTENT_OP).is_ok());
+        #[allow(clippy::type_complexity)]
+        let mutations: &[(&str, fn(&mut StreamsSnapshot))] = &[
+            ("group id differs from its key", |snapshot| {
+                snapshot_group(snapshot).id += 1;
+            }),
+            ("members without assignments", |snapshot| {
+                snapshot_group(snapshot).assignments.clear();
+            }),
+            ("member without a client", |snapshot| {
+                let group = snapshot_group(snapshot);
+                let mut member = group.members[0].1.clone();
+                member.client_id = 0;
+                group.members.push((1, member));
+            }),
+            ("installed owner without a client", |snapshot| {
+                let mut owner = snapshot_assignment(snapshot, 0).owner.unwrap();
+                owner.client_id = 0;
+                owner.generation = OWNER_OP - 1;
+                snapshot_assignment(snapshot, 1).owner = Some(owner);
+            }),
+            ("pending owner minted above the snapshot", |snapshot| {
+                let pending = snapshot_assignment(snapshot, 1).pending.as_mut().unwrap();
+                pending.metadata_op = INTENT_OP + 1;
+                pending.owner.generation = INTENT_OP + 1;
+            }),
+            ("lifecycle context names another op", |snapshot| {
+                let intent = snapshot.lifecycle_intents.get_mut(&INTENT_OP).unwrap();
+                intent.context.metadata_op = INTENT_OP + 1;
+            }),
+            ("deletion fence installed at another op", |snapshot| {
+                snapshot_deletion_fence(snapshot).metadata_op = INTENT_OP + 1;
+            }),
+            ("installed owner without a session", |snapshot| {
+                let mut owner = snapshot_assignment(snapshot, 0).owner.unwrap();
+                owner.session = 0;
+                owner.generation = OWNER_OP - 1;
+                snapshot_assignment(snapshot, 1).owner = Some(owner);
+            }),
+            ("lifecycle intent above the snapshot", |snapshot| {
+                let mut intent = snapshot.lifecycle_intents.remove(&INTENT_OP).unwrap();
+                intent.context.metadata_op = INTENT_OP + 1;
+                for target in &mut intent.partitions {
+                    if let LifecycleFence::Owner(installation) = &mut target.fence {
+                        installation.metadata_op = INTENT_OP + 1;
+                        installation.owner.generation = INTENT_OP + 1;
+                    }
+                }
+                snapshot.lifecycle_intents.insert(INTENT_OP + 1, intent);
+            }),
+            ("deletion fence naming an owner", |snapshot| {
+                let owner = snapshot_assignment(snapshot, 0).owner.unwrap();
+                let fence = &mut snapshot_deletion_fence(snapshot).owner;
+                fence.client_id = owner.client_id;
+                fence.session = owner.session;
+            }),
+        ];
+        for (label, mutate) in mutations {
+            let mut invalid = valid.clone();
+            mutate(&mut invalid);
+            assert!(
+                invalid.validate_ownership_history(INTENT_OP).is_err(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_owner_awaiting_a_newer_pending_owner_when_validating_history_should_accept() {
+        let mut snapshot = pending_owned_group_deletion(INTENT_OP - 1).to_snapshot();
+        let mut owner = snapshot_assignment(&mut snapshot, 0).owner.unwrap();
+        owner.generation -= 1;
+        snapshot_assignment(&mut snapshot, 1).owner = Some(owner);
+        assert!(snapshot.validate_ownership_history(INTENT_OP).is_ok());
     }
 
     #[test]
@@ -1827,6 +1930,46 @@ mod tests {
     /// it must not keep its topic from being deleted: the topic delete takes
     /// it over and removes the group with the topic.
     #[test]
+    fn given_a_pending_group_deletion_when_preflighting_its_stream_should_admit_only_the_delete() {
+        let streams = pending_owned_group_deletion(INTENT_OP - 1);
+        let delete = DeleteStreamRequest {
+            stream_id: WireIdentifier::numeric(0),
+        };
+        let patch = UpdateResourceRequest {
+            target: ResourceTarget::Stream {
+                stream_id: WireIdentifier::numeric(0),
+            },
+            reset: WireResetKeys::try_from(vec![WireName::new("message_expiry").unwrap()]).unwrap(),
+            options: WireOptions::empty(),
+        };
+
+        assert!(!streams.request_lifecycle_blocked(Operation::DeleteStream, &delete.to_bytes()));
+        assert!(streams.request_lifecycle_blocked(Operation::UpdateResource, &patch.to_bytes()));
+    }
+
+    #[test]
+    fn given_no_intent_or_only_completed_ones_when_asking_for_pending_lifecycles_should_find_none()
+    {
+        let streams = streams();
+        assert!(!streams.has_pending_lifecycles());
+        let reply = apply(
+            &streams,
+            Operation::DeleteTopic,
+            &DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+            },
+            context(),
+        );
+        assert_eq!(reply.code, 0);
+        assert!(streams.has_pending_lifecycles());
+
+        complete(&streams, 0, 7);
+        complete(&streams, 1, 7);
+        assert!(!streams.has_pending_lifecycles());
+    }
+
+    #[test]
     fn given_a_pending_group_deletion_when_deleting_its_topic_should_take_it_over() {
         const TOPIC_DELETE_OP: u64 = INTENT_OP + 10;
         let streams = pending_owned_group_deletion(INTENT_OP - 1);
@@ -1903,6 +2046,9 @@ mod tests {
         assert_eq!(retiring_member(retired_member_op(5)), Some(5));
         assert_eq!(retiring_member(RETIRED_PARTITION_OP), None);
         assert_eq!(retiring_member(12), None);
+        // `retired_members` is a u32 mask, so node 31 is the last one it holds.
+        assert_eq!(retiring_member(u64::MAX - 32), Some(31));
+        assert_eq!(retiring_member(u64::MAX - 33), None);
         let streams = streams();
         let reply = apply(
             &streams,
@@ -1979,7 +2125,10 @@ mod tests {
                 .unwrap();
         let decoded = CompleteLifecycleRequest::decode_from(&batch.to_bytes()).unwrap();
         assert_eq!((decoded.metadata_op, decoded.stream_id), (INTENT_OP, 3));
-        assert_eq!(decoded.completions(), batch.completions());
+        assert_eq!(
+            decoded.completions(),
+            [completion(0, 12), completion(1, 23)]
+        );
 
         let encode = |metadata_op: u64, completions: &[LifecycleCompletion]| {
             let mut buf = BytesMut::new();

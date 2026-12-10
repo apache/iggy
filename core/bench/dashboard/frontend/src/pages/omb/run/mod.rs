@@ -168,7 +168,7 @@ static PLAIN_SECTIONS: [NavSection; 8] = [
     ADVANCED,
 ];
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct OmbRunPageProps {
     /// As written in the URL.
     pub id: AttrValue,
@@ -243,10 +243,10 @@ impl Lookup {
         let Loadable::Ready(list) = runs else {
             return Self::Pending;
         };
-        match id.and_then(|id| list.runs.iter().find(|run| run.id == id)) {
-            Some(run) => Self::Found(Box::new(RunView::new(run, &list.runs))),
-            None => Self::Missing,
-        }
+        id.and_then(|id| list.runs.iter().find(|run| run.id == id))
+            .map_or(Self::Missing, |run| {
+                Self::Found(Box::new(RunView::new(run, &list.runs)))
+            })
     }
 }
 
@@ -320,7 +320,9 @@ fn with_detail(
 ) -> Html {
     match detail {
         Loadable::Ready(detail) => ready(&DetailRef(Rc::clone(detail))),
-        loading_or_failed => loadable(loading_or_failed, DETAIL_WHAT, reload, |_| Html::default()),
+        loading_or_failed @ (Loadable::Loading | Loadable::Failed(_)) => {
+            loadable(loading_or_failed, DETAIL_WHAT, reload, |_| Html::default())
+        }
     }
 }
 
@@ -532,8 +534,7 @@ fn headline_strip(view: &RunView) -> Html {
                     let change = baseline
                         .as_ref()
                         .and_then(|baseline| kpi.change(run, baseline))
-                        .map(|change| change.chip())
-                        .unwrap_or_default();
+                        .map_or_default(|change| change.chip());
                     kpi_card(
                         kpi.label(),
                         Some(kpi.hint()),
@@ -580,7 +581,7 @@ fn latency_charts(detail: &DetailRef, run: &OmbRunSummary) -> Html {
     }
 }
 
-fn window_card(detail: &DetailRef, metric: WindowMetric, note: Option<&'static str>) -> Html {
+fn window_card(detail: &DetailRef, metric: WindowMetric, caption: Option<&'static str>) -> Html {
     html! {
         <article class="card run-chart-card">
             <h3>{ metric.title() }</h3>
@@ -588,8 +589,8 @@ fn window_card(detail: &DetailRef, metric: WindowMetric, note: Option<&'static s
                 <EmbedButton chart={EmbedChart::Omb(chart)} />
             }
             <WindowChart detail={detail.clone()} {metric} />
-            if let Some(note) = note {
-                <p class="card-note">{ note }</p>
+            if let Some(caption) = caption {
+                <p class="card-note">{ caption }</p>
             }
         </article>
     }
@@ -610,7 +611,7 @@ fn latency_cards(view: &RunView) -> Html {
             &end_to_end_side(run, &latency),
             CLOCK_NOTE,
         ),
-        missing => html! {
+        missing @ (EndToEnd::NoConsumers | EndToEnd::NotInFile) => html! {
             <article class="card">
                 <h3>{ END_TO_END_TITLE }</h3>
                 <p>
@@ -630,7 +631,12 @@ fn latency_cards(view: &RunView) -> Html {
 }
 
 /// The headline numbers above show the changes, so the rungs have none.
-fn ladder_card(title: &str, latency: &OmbPercentiles, side: &[Fact], note: &'static str) -> Html {
+fn ladder_card(
+    title: &str,
+    latency: &OmbPercentiles,
+    side: &[Fact],
+    caption: &'static str,
+) -> Html {
     let rungs: Vec<Rung> = ladder(latency)
         .into_iter()
         .map(|row| Rung {
@@ -649,7 +655,7 @@ fn ladder_card(title: &str, latency: &OmbPercentiles, side: &[Fact], note: &'sta
             { percentile_ladder(&rungs, false) }
             <div>
                 { fact_list(side) }
-                <p class="card-note">{ note }</p>
+                <p class="card-note">{ caption }</p>
             </div>
         </article>
     }
@@ -736,7 +742,7 @@ fn rate_rows(view: &RunView) -> [RateRow; 2] {
 }
 
 fn configuration(run: &OmbRunSummary) -> Html {
-    let groups = run.setup.as_ref().map(property_groups).unwrap_or_default();
+    let groups = run.setup.as_ref().map_or_default(property_groups);
     html! {
         <>
             if run.setup.is_none() {
@@ -1004,7 +1010,7 @@ mod tests {
         };
 
         assert_eq!(view.baseline(), None);
-        assert!(view.related.is_empty());
+        assert_eq!(view.related, Vec::new());
         assert!(view.run.setup.is_none());
         assert!(!PLAIN_SECTIONS.contains(&ENVIRONMENT));
         assert!(SIDECAR_SECTIONS.contains(&ENVIRONMENT));

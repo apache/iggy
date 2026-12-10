@@ -115,15 +115,18 @@ pub struct StateArtifactHasher {
 }
 
 impl StateArtifactHasher {
+    /// A hasher over no bytes yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Feed the next chunk of the artifact.
     pub fn update(&mut self, bytes: &[u8]) {
         self.inner.write(bytes);
     }
 
+    /// The stamp of every byte fed so far. The hasher stays usable.
     #[must_use]
     pub fn finish(&self) -> u64 {
         self.inner.finish()
@@ -138,12 +141,23 @@ pub enum StateManifestError {
     /// Leading magic is not [`STATE_MANIFEST_MAGIC`].
     BadMagic,
     /// Trailing hash does not match the content.
-    ChecksumMismatch { expected: u64, actual: u64 },
+    ChecksumMismatch {
+        /// Hash the trailer carries.
+        expected: u64,
+        /// Hash of the content.
+        actual: u64,
+    },
     /// Entry count exceeds [`STATE_MANIFEST_ENTRIES_MAX`].
-    TooManyEntries { count: u32 },
+    TooManyEntries {
+        /// The declared entry count.
+        count: u32,
+    },
     /// Declared per-entry length is below this version's field set (a
     /// FUTURE-shrunk entry; longer entries are fine, the tail is skipped).
-    EntryTooShort { entry_len: u8 },
+    EntryTooShort {
+        /// The declared per-entry length, in bytes.
+        entry_len: u8,
+    },
 }
 
 impl std::fmt::Display for StateManifestError {
@@ -219,7 +233,11 @@ pub const METADATA_MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
 /// If `artifacts.len()` exceeds [`STATE_MANIFEST_ENTRIES_MAX`] (a serving
 /// peer offering that many artifacts is a bug, not an input).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assert bounds the entry count by `STATE_MANIFEST_ENTRIES_MAX` (2^16), which \
+              fits both a `u32` and a `usize`"
+)]
 pub fn encode_state_manifest(artifacts: &[StateArtifact]) -> Vec<u8> {
     assert!(
         artifacts.len() <= STATE_MANIFEST_ENTRIES_MAX as usize,
@@ -337,7 +355,10 @@ mod tests {
         // Re-encode by hand with entry_len + 7 trailing bytes per entry.
         let mut out = Vec::new();
         out.extend_from_slice(&STATE_MANIFEST_MAGIC);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the sample holds two artifacts"
+        )]
         out.extend_from_slice(&(artifacts.len() as u32).to_le_bytes());
         out.push(STATE_MANIFEST_ENTRY_LEN + 7);
         for artifact in &artifacts {
@@ -367,5 +388,41 @@ mod tests {
             decode_state_manifest(&out),
             Err(StateManifestError::EntryTooShort { .. })
         ));
+    }
+
+    #[test]
+    fn given_bytes_fed_in_chunks_when_hashing_should_match_the_one_shot_stamp() {
+        // XXH3-64 with seed 0 of b"snapshot-bytes", computed outside this crate.
+        const STAMP: u64 = 0x298e_ac84_0308_9f0b;
+        let mut hasher = StateArtifactHasher::new();
+        hasher.update(b"snap");
+        hasher.update(b"");
+        hasher.update(b"shot-bytes");
+        assert_eq!(hasher.finish(), STAMP);
+        assert_eq!(state_artifact_checksum(b"snapshot-bytes"), STAMP);
+    }
+
+    #[test]
+    fn given_an_entry_count_at_and_past_the_ceiling_when_decoding_should_refuse_only_past_it() {
+        let sealed_header = |count: u32| {
+            let mut out = STATE_MANIFEST_MAGIC.to_vec();
+            out.extend_from_slice(&count.to_le_bytes());
+            out.push(STATE_MANIFEST_ENTRY_LEN);
+            let trailer = state_artifact_checksum(&out);
+            out.extend_from_slice(&trailer.to_le_bytes());
+            out
+        };
+        // At the ceiling the count passes, and the missing entries are what fails.
+        assert!(matches!(
+            decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX)),
+            Err(StateManifestError::Truncated)
+        ));
+        let error = decode_state_manifest(&sealed_header(STATE_MANIFEST_ENTRIES_MAX + 1))
+            .expect_err("a count past the ceiling is corruption");
+        assert!(matches!(
+            error,
+            StateManifestError::TooManyEntries { count: 65_537 }
+        ));
+        assert!(error.to_string().contains("65537"), "{error}");
     }
 }

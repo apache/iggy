@@ -23,12 +23,15 @@ use iggy_common::update_permissions::UpdatePermissions;
 use iggy_common::{Identifier, Permissions};
 use tracing::{Level, event};
 
+/// Replaces the permissions of a user.
 pub struct UpdatePermissionsCmd {
     update_permissions: UpdatePermissions,
 }
 
 impl UpdatePermissionsCmd {
-    pub fn new(user_id: Identifier, permissions: Option<Permissions>) -> Self {
+    /// Creates the command that gives the user `user_id` the `permissions`.
+    #[must_use]
+    pub const fn new(user_id: Identifier, permissions: Option<Permissions>) -> Self {
         Self {
             update_permissions: UpdatePermissions {
                 user_id,

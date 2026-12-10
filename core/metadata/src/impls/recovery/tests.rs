@@ -48,7 +48,11 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod reports;
+
 type TestStm = MuxStateMachine<()>;
+
+mod bootstrap;
 
 const HEADER_SIZE: usize = size_of::<PrepareHeader>();
 
@@ -2456,18 +2460,15 @@ async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recoveri
             ..vsr_state_with_checkpoint(0, 0)
         }
     };
+    // Without a bootstrap record a dynamic configuration leaves nothing to
+    // vote in, whatever the roster says.
     let cases = [
-        // The roster derives epoch 0, so a record ahead of it is stale
-        // bootstrap input or another cluster's history.
+        (configured(METADATA_GROUP, &[0, 1, 2]), None),
+        (configured(METADATA_GROUP, &[2, 0, 1]), None),
         (
-            configured(METADATA_GROUP, &[0, 1, 2]),
-            IdentityField::ConfigurationEpoch,
+            configured(7, &[0, 1, 2]),
+            Some(IdentityField::ConfigurationGroup),
         ),
-        (
-            configured(METADATA_GROUP, &[2, 0, 1]),
-            IdentityField::ConfigurationEpoch,
-        ),
-        (configured(7, &[0, 1, 2]), IdentityField::ConfigurationGroup),
     ];
 
     for (state, expected_field) in cases {
@@ -2488,12 +2489,15 @@ async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recoveri
             ChangeLogCapacities::default(),
         )
         .await;
-        match result {
-            Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
-                assert_eq!(field, expected_field);
+        match (result, expected_field) {
+            (Err(RecoveryError::SuperblockIdentityMismatch { field, .. }), Some(expected)) => {
+                assert_eq!(field, expected);
             }
-            Err(other) => panic!("expected a configuration mismatch, got {other}"),
-            Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
+            (Err(RecoveryError::MetadataRepairPending { recorded_epoch, .. }), None) => {
+                assert_eq!(recorded_epoch, 1);
+            }
+            (Err(other), _) => panic!("unexpected refusal {other}"),
+            (Ok(_), _) => panic!("expected {expected_field:?} to refuse boot"),
         }
     }
 }
@@ -2652,37 +2656,4 @@ async fn recover_accepts_matching_superblock_identity() {
     .await
     .unwrap();
     assert_eq!(recovered.recovered_state, Some(state));
-}
-
-#[test]
-fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
-    let identity = ReplicaIdentity {
-        replica_id: 3,
-        ..CLUSTERED
-    };
-    let mut state = VsrState {
-        replica_id: 3,
-        ..vsr_state_with_checkpoint(0, 0)
-    };
-    let dir = Path::new("metadata");
-    assert!(verify_configuration(&state, identity, true, dir).is_ok());
-    assert!(matches!(
-        verify_configuration(&state, identity, false, dir),
-        Err(RecoveryError::SuperblockIdentityMismatch {
-            field: IdentityField::ReplicaId,
-            ..
-        })
-    ));
-    state.configuration = Some(Box::new(RecordedConfiguration {
-        group: 7,
-        partition_incarnation: 0,
-        configuration: GroupConfiguration::derived(ReplicaSet::all(3)),
-    }));
-    assert!(matches!(
-        verify_configuration(&state, identity, true, dir),
-        Err(RecoveryError::SuperblockIdentityMismatch {
-            field: IdentityField::ConfigurationGroup,
-            ..
-        })
-    ));
 }

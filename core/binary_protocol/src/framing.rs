@@ -37,8 +37,11 @@ pub const STATUS_OK: u32 = 0;
 /// where `length` = 4 (code) + 8 (`request_id`) + N (payload).
 #[derive(Debug)]
 pub struct RequestFrame<'a> {
+    /// Command code, one of the `*_CODE` constants of [`crate::codes`].
     pub code: u32,
+    /// Id that the client picks for the request. The response frame carries it back.
     pub request_id: u64,
+    /// Request body, `length - 12` bytes.
     pub payload: &'a [u8],
 }
 
@@ -135,8 +138,11 @@ impl<'a> RequestFrame<'a> {
 /// where `status` = 0 for success, non-zero for error code.
 #[derive(Debug)]
 pub struct ResponseFrame<'a> {
+    /// [`STATUS_OK`] on success, else an error code. An error frame has an empty payload.
     pub status: u32,
+    /// Id of the request that the frame answers.
     pub request_id: u64,
+    /// Response body, `length - 8` bytes.
     pub payload: &'a [u8],
 }
 
@@ -370,5 +376,26 @@ mod tests {
         assert_eq!(ResponseFrame::encoded_size(0), Some(16));
         assert_eq!(ResponseFrame::encoded_size(256), Some(272));
         assert_eq!(ResponseFrame::encoded_size(usize::MAX), None);
+    }
+
+    /// The encoders reserve the frame once before writing it, and not much
+    /// more than the frame: a 64 MB payload must not reserve a multiple of it.
+    #[test]
+    fn given_a_payload_longer_than_the_header_when_encoding_should_reserve_about_the_frame() {
+        let payload = [7u8; 100];
+        let mut request = BytesMut::new();
+        RequestFrame::encode(42, 7, &payload, &mut request).unwrap();
+        let mut response = BytesMut::new();
+        ResponseFrame::encode_ok(7, &payload, &mut response).unwrap();
+
+        for frame in [&request, &response] {
+            assert_eq!(frame.len(), 116);
+            assert_eq!(&frame[16..], payload.as_slice());
+            assert!(
+                frame.capacity() < 2 * frame.len(),
+                "capacity {}",
+                frame.capacity()
+            );
+        }
     }
 }

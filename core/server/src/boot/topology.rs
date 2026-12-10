@@ -18,7 +18,7 @@
 //! Listener topology and the cluster roster, resolved from config.
 
 use crate::cluster_meta::{
-    BoundPorts, ClusterRoster, METADATA_VIEW_UNKNOWN, SINGLE_NODE_REPLICA_ID,
+    BoundPorts, ClusterRoster, METADATA_PRIMARY_UNKNOWN, SINGLE_NODE_REPLICA_ID,
     resolved_roster_nodes, self_advertised_address,
 };
 use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
@@ -30,8 +30,11 @@ use message_bus::replica::auth;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use tracing::warn;
+use std::sync::atomic::AtomicU8;
+use tracing::{info, warn};
+
+const MIN_SHARDS_PER_LINK: usize = 4;
+const MAX_AUTOMATIC_LINKS: usize = 8;
 
 /// Placement of this node's replica links. A node outside a cluster has no
 /// peer, so it ignores the link count.
@@ -43,13 +46,28 @@ pub(in crate::boot) fn replica_link_layout(
         return Ok(LinkLayout::default());
     }
     let coordinator = &config.cluster.coordinator;
-    LinkLayout::new(
+    let roster = config.cluster.nodes.len();
+    let peers = roster.saturating_sub(1);
+    let links = coordinator.replica_connections_per_peer.unwrap_or_else(|| {
+        let per_range = usize::from(total_shards) / roster.max(MIN_SHARDS_PER_LINK);
+        u16::try_from(per_range.clamp(1, MAX_AUTOMATIC_LINKS))
+            .expect("bounded automatic link count")
+    });
+    let layout = LinkLayout::new(
         total_shards,
-        coordinator.replica_connections_per_peer,
+        links,
         coordinator.skip_shard_zero_for_replicas,
-        config.cluster.nodes.len().saturating_sub(1),
+        peers,
     )
-    .map_err(ServerError::ReplicaLinkLayout)
+    .map_err(ServerError::ReplicaLinkLayout)?;
+    info!(
+        total_shards,
+        roster,
+        links,
+        automatic = coordinator.replica_connections_per_peer.is_none(),
+        "replica links per peer"
+    );
+    Ok(layout)
 }
 
 pub(in crate::boot) struct TcpTopology {
@@ -76,7 +94,7 @@ pub(in crate::boot) struct TcpTopology {
 /// one the OS picked on every transport.
 #[derive(Clone)]
 pub(in crate::boot) struct RosterCells {
-    pub(in crate::boot) metadata_view: Arc<AtomicU64>,
+    pub(in crate::boot) metadata_primary: Arc<AtomicU8>,
     pub(in crate::boot) bound_ports: Arc<BoundPorts>,
 }
 
@@ -84,7 +102,7 @@ pub(in crate::boot) struct RosterCells {
 impl Default for RosterCells {
     fn default() -> Self {
         Self {
-            metadata_view: Arc::new(AtomicU64::new(METADATA_VIEW_UNKNOWN)),
+            metadata_primary: Arc::new(AtomicU8::new(METADATA_PRIMARY_UNKNOWN)),
             bound_ports: Arc::default(),
         }
     }
@@ -132,7 +150,7 @@ pub(in crate::boot) fn build_cluster_roster(
             tcp_replica: None,
         },
         bound_ports: Arc::clone(&cells.bound_ports),
-        metadata_view: Arc::clone(&cells.metadata_view),
+        metadata_primary: Arc::clone(&cells.metadata_primary),
     })
 }
 
@@ -184,23 +202,7 @@ pub(in crate::boot) fn resolve_tcp_topology(
         }
     })?;
 
-    let Some(self_node) = config
-        .cluster
-        .nodes
-        .iter()
-        .find(|node| node.replica_id == self_replica_id)
-    else {
-        if !join::joins(config, Some(self_replica_id)) {
-            return Err(ServerError::ClusterNodeNotFound {
-                replica_id: self_replica_id,
-            });
-        }
-        // Clients reach a learner at its own listeners, since no roster entry
-        // names ports for it.
-        let admission = admission.ok_or_else(|| JoinError::NotAdmitted {
-            slot: self_replica_id,
-            path: PathBuf::from(config.get_system_path()).join(JOIN_RECORD_FILE),
-        })?;
+    if let Some(admission) = admission {
         return Ok(TcpTopology {
             self_replica_id,
             replica_count,
@@ -208,6 +210,24 @@ pub(in crate::boot) fn resolve_tcp_topology(
             peers: resolve_cluster_replica_peers(&config.cluster.nodes, self_replica_id)?,
             admission: Some(admission),
             ..defaults
+        });
+    }
+    let Some(self_node) = config
+        .cluster
+        .nodes
+        .iter()
+        .find(|node| node.replica_id == self_replica_id)
+    else {
+        return Err(if join::joins(config, Some(self_replica_id)) {
+            JoinError::NotAdmitted {
+                slot: self_replica_id,
+                path: PathBuf::from(config.get_system_path()).join(JOIN_RECORD_FILE),
+            }
+            .into()
+        } else {
+            ServerError::ClusterNodeNotFound {
+                replica_id: self_replica_id,
+            }
         });
     };
     let ClusterClientAddrs {
@@ -527,6 +547,51 @@ fn socket_addr_from_parts(
 mod tests {
     use super::*;
 
+    #[test]
+    fn given_shipped_config_when_resolving_replica_links_should_size_by_shards_and_roster() {
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        assert_eq!(
+            config.cluster.coordinator.replica_connections_per_peer,
+            None
+        );
+        assert_eq!(replica_link_layout(&config, 32).unwrap().links(), 1);
+        config.cluster.enabled = true;
+        for (nodes, shards, expected) in [
+            (3, 1, 1),
+            (3, 7, 1),
+            (3, 8, 2),
+            (3, 16, 4),
+            (3, 32, 8),
+            (5, 32, 6),
+            (5, 64, 8),
+        ] {
+            config
+                .cluster
+                .nodes
+                .resize(nodes, cluster_node("127.0.0.1", None));
+            for skip in [false, true] {
+                config.cluster.coordinator.skip_shard_zero_for_replicas = skip;
+                assert_eq!(
+                    replica_link_layout(&config, shards).unwrap().links(),
+                    expected
+                );
+            }
+        }
+        let custom = include_str!("../../config.toml").replace(
+            "# replica_connections_per_peer = 1",
+            "replica_connections_per_peer = 1",
+        );
+        let mut config: ServerConfig = toml::from_str(&custom).unwrap();
+        config.cluster.enabled = true;
+        for shards in [8, 32] {
+            assert_eq!(replica_link_layout(&config, shards).unwrap().links(), 1);
+        }
+        for invalid in [0, 33] {
+            config.cluster.coordinator.replica_connections_per_peer = Some(invalid);
+            assert!(replica_link_layout(&config, 32).is_err());
+        }
+    }
+
     fn cluster_node(ip: &str, http: Option<u16>) -> configs::cluster::ClusterNodeConfig {
         cluster_node_with_ports(ip, Some(18070), http)
     }
@@ -826,6 +891,7 @@ mod tests {
         );
 
         let admission = JoinRecord {
+            configuration: None,
             cluster: auth::cluster_domain_id(&config.cluster.name),
             operation_id: 9,
             slot: 2,

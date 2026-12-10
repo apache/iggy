@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use compio::fs::OpenOptions;
+use compio::fs::{File, OpenOptions};
 use err_trail::ErrContext;
 use iggy_common::IggyError;
 use tracing::trace;
@@ -23,7 +23,9 @@ use tracing::trace;
 use crate::fatal::NoteDescriptorExhaustion;
 
 /// Path handle for a segment's messages file, validated openable at segment
-/// build. Reads go through the partition's own sealed-segment handles; this
+/// build.
+///
+/// Reads go through the partition's own sealed-segment handles; this
 /// exists so storage plumbing (bootstrap, state transfer) can resolve the
 /// segment path.
 #[derive(Debug)]
@@ -34,9 +36,12 @@ pub struct MessagesReader {
 impl MessagesReader {
     /// Opens the messages file read-only to prove it exists, then drops the
     /// descriptor: nothing reads through this type.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::CannotReadFile`] if the file cannot be opened.
     pub async fn new(file_path: &str) -> Result<Self, IggyError> {
         // Read-only, but one step of segment setup, so it counts like a write open.
-        OpenOptions::new()
+        let _: File = OpenOptions::new()
             .read(true)
             .open(file_path)
             .await
@@ -47,6 +52,8 @@ impl MessagesReader {
         Ok(Self::from_validated_path(file_path))
     }
 
+    /// The path of the messages file.
+    #[must_use]
     pub fn path(&self) -> String {
         self.file_path.clone()
     }

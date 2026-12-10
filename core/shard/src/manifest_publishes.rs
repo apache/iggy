@@ -157,6 +157,7 @@ where
             }
             return;
         };
+        let receipt = partition.manifest_receipt();
         let undelivered = Rc::clone(&self.undelivered_manifest_publishes);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -165,7 +166,9 @@ where
                 namespace,
                 created_revision,
                 id,
-                outcome: publisher.publish(manifest, scope).await,
+                outcome: publisher
+                    .publish_with_receipt(manifest, scope, receipt)
+                    .await,
             });
             let frame = ShardFrame::lifecycle(LifecycleFrame::ManifestPublishFinished(finished));
             // The partition starts no other publish until it sees this

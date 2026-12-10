@@ -297,6 +297,11 @@ impl FrameSize {
             }
             FrameWidth::Full => {
                 let scale = Size::new(room.width.max(1), self.height).fit_scale(room);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the width is rounded and not negative, because the scale is positive, and `as` saturates above u32::MAX"
+                )]
                 let width = (f64::from(room.width) / scale).round() as u32;
                 (Size::new(width, self.height), scale)
             }
@@ -315,7 +320,7 @@ impl fmt::Display for FrameSize {
 
 /// Every choice of the dialog. The choices of the other format stay, so switching back restores
 /// them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbedOptions {
     pub chart: EmbedChart,
     pub format: EmbedFormat,
@@ -486,7 +491,7 @@ mod tests {
         };
         let full = EmbedOptions {
             frame: FRAME_SIZES[2],
-            ..fixed.clone()
+            ..fixed
         };
         let url = format!("{ORIGIN}/embed/omb/{OMB_ID}?type=end_to_end_latency&theme=dark");
 
@@ -507,7 +512,7 @@ mod tests {
         let image = options(EmbedChart::IggyBench(ChartType::Throughput));
         let interactive = EmbedOptions {
             format: EmbedFormat::Interactive,
-            ..image.clone()
+            ..image
         };
 
         assert_eq!(image.code_kind(), CodeKind::Markdown);

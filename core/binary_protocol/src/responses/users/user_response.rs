@@ -36,11 +36,17 @@ use bytes::{BufMut, BytesMut};
 /// server filled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserResponse {
+    /// Numeric id of the user.
     pub id: u32,
+    /// Creation time of the user in microseconds.
     pub created_at: u64,
+    /// User status code: 1 active, 2 inactive. Not checked by the decoder.
     pub status: u8,
+    /// User name, 1 to 255 bytes.
     pub username: WireName,
+    /// Options that the client set.
     pub options: WireOptions,
+    /// Options that the server filled.
     pub derived_options: WireOptions,
 }
 

@@ -817,6 +817,66 @@ fn given_partitions_of_two_creates_when_listing_those_of_one_op_should_keep_what
     );
 }
 
+/// The SDK partitions keyed sends with the same `XxHash32` (seed 0) modulo
+/// the partition count, so these key mappings must never change.
+#[test]
+fn given_three_partitions_when_routing_sends_should_rotate_balanced_and_hash_keyed_ones() {
+    let streams = Streams::default();
+    let timestamp = IggyTimestamp::from(1);
+    let stream = WireIdentifier::String(WireName::new("orders").unwrap());
+    let topic = WireIdentifier::String(WireName::new("events").unwrap());
+    let assignment = |partition_id| CreatedPartitionAssignment {
+        initial_view: 0,
+        partition_id,
+        consensus_group_id: u64::from(partition_id) + 1,
+        members: vec![0, 1],
+    };
+    let commands = [
+        StreamsCommand::CreateStream(
+            CreateStreamRequest {
+                name: WireName::new("orders").unwrap(),
+                options: WireOptions::empty(),
+            },
+            timestamp,
+            ApplyContext::default(),
+        ),
+        StreamsCommand::CreateTopicWithAssignments(
+            CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: stream.clone(),
+                    partitions_count: 3,
+                    name: WireName::new("events").unwrap(),
+                    options: TopicCreateOptions {
+                        replication_factor: Some(2),
+                        ..Default::default()
+                    }
+                    .to_wire()
+                    .unwrap(),
+                },
+                derived_options: WireOptions::empty(),
+                partitions: (0..3).map(assignment).collect(),
+            },
+            timestamp,
+            ApplyContext::default(),
+        ),
+    ];
+    for command in commands {
+        streams.inner.try_apply(command).unwrap();
+    }
+
+    let balanced: Vec<_> = (0..4)
+        .map(|_| streams.next_balanced_partition(&stream, &topic))
+        .collect();
+    assert_eq!(balanced, [Some(0), Some(1), Some(2), Some(0)]);
+    for (key, partition) in [(&b"order-1"[..], 2), (b"order-2", 0), (b"order-4", 1)] {
+        assert_eq!(
+            streams.partition_by_messages_key(&stream, &topic, key),
+            Some(partition),
+            "key {key:?}"
+        );
+    }
+}
+
 #[test]
 fn given_rename_only_patch_when_applying_should_preserve_options_and_provenance() {
     let mut inner = StreamsInner::new();

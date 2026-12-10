@@ -22,15 +22,21 @@ use crate::individual_metrics::BenchmarkIndividualMetrics;
 use crate::types::hardware::BenchmarkHardware;
 use crate::types::params::BenchmarkParams;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::Path;
 use uuid::Uuid;
 
+/// File name of the report in the output directory of a run.
+const REPORT_FILE_NAME: &str = "report.json";
+
+/// The whole report of one run. `iggy-bench` writes it as `report.json`, and the dashboard reads
+/// back the reports of every earlier tool version.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct BenchmarkReport {
     /// Benchmark unique identifier
     pub uuid: Uuid,
 
-    /// Timestamp when the benchmark was finished
+    /// RFC 3339 time at which the report was built after the run, or `unknown`
     pub timestamp: String,
 
     /// Benchmark server statistics
@@ -54,13 +60,19 @@ pub struct BenchmarkReport {
 }
 
 impl BenchmarkReport {
-    pub fn dump_to_json(&self, output_dir: &str) {
-        // Create the output directory
-        std::fs::create_dir_all(output_dir).expect("Failed to create output directory");
+    /// Writes the report as `report.json` into `output_dir`, and creates the directory first if it
+    /// is missing.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be created, the report cannot be serialized, or the file cannot be
+    /// written.
+    pub fn dump_to_json(&self, output_dir: &str) -> io::Result<()> {
+        std::fs::create_dir_all(output_dir)?;
 
-        let report_path = Path::new(output_dir).join("report.json");
-        let report_json = serde_json::to_string(self).unwrap();
-        std::fs::write(report_path, report_json).expect("Failed to write report to file");
+        let report_path = Path::new(output_dir).join(REPORT_FILE_NAME);
+        let report_json = serde_json::to_string(self)?;
+        std::fs::write(report_path, report_json)
     }
 }
 

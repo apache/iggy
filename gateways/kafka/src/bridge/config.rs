@@ -25,6 +25,7 @@ use tracing::warn;
 
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::KnownNodes;
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::{TopicMapping, validate_identifier_name};
 use crate::bridge::topic_settings::TopicDefaults;
 use crate::env::parse_bool;
@@ -182,6 +183,9 @@ pub struct IggyBridgeConfig {
     /// The nodes of the last roster the bridge read, which each new client dials after `address`.
     /// No variable sets it: the bridge fills it, and every clone of this config shares it.
     pub nodes: KnownNodes,
+    /// The gate of the sign-ins of the bridge's clients. [`SignIns`] names the two that skip it.
+    /// No variable sets it, and every clone of this config shares it.
+    pub sign_ins: SignIns,
     /// Settings of the topics the gateway creates, where the request names none.
     pub topic_defaults: TopicDefaults,
 }
@@ -358,6 +362,7 @@ impl IggyBridgeConfig {
             produce_sessions,
             idempotent_producers,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults,
         })
     }
@@ -407,6 +412,7 @@ mod tests {
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         }
     }

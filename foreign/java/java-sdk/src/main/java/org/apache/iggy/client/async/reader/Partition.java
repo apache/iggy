@@ -89,6 +89,8 @@ final class Partition {
     boolean restartsDelivery;
     Checkpoint counted;
     Checkpoint stored;
+    // The last offset delivered when the membership was lost. No owner can store up to it after the partition left.
+    BigInteger deliveredAtLoss;
     long sinceStore;
 
     Partition(long id) {
@@ -124,6 +126,8 @@ final class Partition {
             firstDelivered = null;
             committed = null;
             counted = null;
+            stored = null;
+            deliveredAtLoss = null;
             sinceStore = 0;
         }
         if (firstDelivered == null) {

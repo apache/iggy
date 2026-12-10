@@ -55,10 +55,17 @@ const FETCH_STRATEGY_KINDS: [u8; 2] = [
 /// Partition ids are unique, and there are 1 to `MAX_PARTITIONS_PER_REQUEST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMessagesRequest {
+    /// Consumer or group, see [`WireConsumer`].
     pub consumer: WireConsumer,
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Longest wait for `min_count` messages in microseconds, at most
+    /// [`MAX_DEFERRED_POLL_WAIT_US`].
     pub wait_us: u64,
+    /// Request deadline in microseconds, at most [`MAX_DEFERRED_POLL_TIMEOUT_US`] and at least
+    /// [`MIN_DEFERRED_POLL_REPLY_MARGIN_US`] after the wait, also for a zero wait.
     pub request_timeout_us: u64,
     /// The wait ends once the targets hold this many messages, 1 to `count`.
     pub min_count: u32,
@@ -66,13 +73,17 @@ pub struct FetchMessagesRequest {
     pub count: u32,
     /// Caps the records of all sections together.
     pub max_bytes: u32,
+    /// Store the offset of the last message that each section returns. Wire byte 0 for false, any
+    /// other for true.
     pub auto_commit: bool,
+    /// The partitions to read, 1 to [`MAX_PARTITIONS_PER_REQUEST`], each partition once.
     pub targets: Vec<FetchMessagesTarget>,
 }
 
 /// One partition to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMessagesTarget {
+    /// Partition id within the topic.
     pub partition_id: u32,
     /// An offset, or the next one after the stored offset.
     pub strategy: WirePollingStrategy,
@@ -81,6 +92,7 @@ pub struct FetchMessagesTarget {
     /// With `owner_generation`, the partition fence that a deferred poll
     /// carries in its request header.
     pub incarnation: u64,
+    /// Consumer group owner generation of the partition fence, zero without a group.
     pub owner_generation: u64,
 }
 
@@ -93,7 +105,11 @@ impl WireEncode for FetchMessagesRequest {
             + self.targets.len() * TARGET_SIZE
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "senders call `validate` before encoding, which keeps at most \
+                  `MAX_PARTITIONS_PER_REQUEST` (1000) targets"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         self.consumer.encode(buf);
         self.stream_id.encode(buf);
@@ -118,10 +134,10 @@ impl WireEncode for FetchMessagesRequest {
 impl WireDecode for FetchMessagesRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let (consumer, mut pos) = WireConsumer::decode(buf)?;
-        let (stream_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
+        let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += stream_id_size;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
         let wait_us = read_u64_le(buf, pos)?;
         pos += size_of::<u64>();
         let request_timeout_us = read_u64_le(buf, pos)?;
@@ -146,9 +162,9 @@ impl WireDecode for FetchMessagesRequest {
         for _ in 0..targets_count {
             let partition_id = read_u32_le(buf, pos)?;
             pos += size_of::<u32>();
-            let (strategy, n) = WirePollingStrategy::decode(&buf[pos..])?;
-            pos += n;
-            let max_bytes = read_u32_le(buf, pos)?;
+            let (strategy, strategy_size) = WirePollingStrategy::decode(&buf[pos..])?;
+            pos += strategy_size;
+            let target_max_bytes = read_u32_le(buf, pos)?;
             pos += size_of::<u32>();
             let incarnation = read_u64_le(buf, pos)?;
             pos += size_of::<u64>();
@@ -157,7 +173,7 @@ impl WireDecode for FetchMessagesRequest {
             targets.push(FetchMessagesTarget {
                 partition_id,
                 strategy,
-                max_bytes,
+                max_bytes: target_max_bytes,
                 incarnation,
                 owner_generation,
             });
@@ -287,7 +303,10 @@ const fn timers_are_valid(wait_us: u64, request_timeout_us: u64) -> bool {
 mod tests {
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`MIN_DEFERRED_POLL_MAX_BYTES` is the sum of three header sizes, 344 bytes"
+    )]
     const MIN_BYTES: u32 = MIN_DEFERRED_POLL_MAX_BYTES as u32;
     const MAX_BYTES: u32 = 4 * MIN_BYTES;
 
@@ -549,6 +568,19 @@ mod tests {
                 "peek of the first {end} bytes"
             );
         }
+    }
+
+    #[test]
+    fn given_the_least_byte_limit_when_peeking_should_return_its_reply_limit() {
+        let request = FetchMessagesRequest {
+            max_bytes: MIN_BYTES,
+            ..request(vec![target(1)])
+        };
+        // The 4-byte count and one 56-byte table row, then the 344 record bytes.
+        assert_eq!(
+            FetchMessagesRequest::peek_reply_limit(&request.to_bytes()),
+            Some(4 + 56 + 344)
+        );
     }
 
     #[test]

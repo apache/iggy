@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admission::primary_with_clients;
+use super::topic_options::update_resource_request;
 use super::*;
 
-fn placement_request(client: u128, name: &str, count: u32) -> Message<RoutedRequestHeader> {
+pub(super) fn placement_request(
+    client: u128,
+    name: &str,
+    count: u32,
+) -> Message<RoutedRequestHeader> {
     create_topic_request_with_count(client, 0, WireIdentifier::numeric(0), name, count)
 }
 
@@ -106,6 +112,33 @@ fn given_a_configured_default_factor_when_admitting_a_create_without_one_should_
     }
 }
 
+/// Nodes 0 and 1 share a rack, so each partition with two copies keeps one
+/// in node 2, the only node of the other rack, to survive the loss of either.
+#[test]
+fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
+    const PARTITIONS: u32 = 3;
+    const LONE_RACK_NODE: u8 = 2;
+    let metadata = placement_metadata();
+    let rack = |name: &str| Some(name.to_owned());
+    metadata.set_node_racks(&[rack("a"), rack("a"), rack("b")]);
+    metadata.set_default_replication_factor(Some(2));
+
+    let prepare = metadata
+        .prepare_request(placement_request(1, "topic", PARTITIONS))
+        .unwrap();
+
+    let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+    assert_eq!(request.partitions.len(), PARTITIONS as usize);
+    for partition in &request.partitions {
+        assert_eq!(partition.members.len(), 2);
+        assert!(
+            partition.members.contains(&LONE_RACK_NODE),
+            "members {:?}",
+            partition.members
+        );
+    }
+}
+
 #[test]
 fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
     let metadata = placement_metadata();
@@ -148,6 +181,40 @@ fn given_pending_placement_when_admitting_another_batch_should_spread_before_wal
         "admitted assignments reserve load before append can yield"
     );
     assert!(metadata.journal.is_none());
+}
+
+#[test]
+fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_factor_after_growth()
+ {
+    for (mut inner, expected_members) in [(learner_fixture(), 0), (movable(), 3)] {
+        let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+        };
+        metadata.allocator.observe(2);
+        let prepare = metadata
+            .prepare_request(pat_request(
+                2,
+                1,
+                Operation::CreatePartitions,
+                &extension.to_bytes(),
+            ))
+            .expect("prepare extension");
+        let assignments = PersistedCreatePartitionsRequest::decode_from(prepare.body())
+            .expect("assigned extension");
+        assert_eq!(assignments.partitions[0].members.len(), expected_members);
+        assert_eq!(
+            assignments.apply(&mut inner, IggyTimestamp::from(20)).code,
+            0
+        );
+        let stored = inner.items[0].topics[0].partitions[2].members;
+        assert_eq!(
+            stored.map_or(0, |members| usize::from(members.len())),
+            expected_members
+        );
+    }
 }
 
 #[test]
@@ -198,6 +265,10 @@ fn given_rolled_back_placement_when_admitting_another_batch_should_release_reser
         .prepare_request(placement_request(2, "second", 1))
         .unwrap();
     assert_eq!(assigned_views(&second), [0]);
+    assert!(
+        !metadata.placement.borrow().contains(first.header()),
+        "a create that left the pipeline must not keep its reservation"
+    );
 }
 
 #[test]
@@ -479,21 +550,25 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 6,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 4,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision - 1,
+            configuration_epoch: 0,
             view: 100,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision + 1,
+            configuration_epoch: 0,
             view: 101,
         },
     ]);
@@ -531,6 +606,7 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
     metadata.observe_partition_views(&[PartitionPlacementView {
         namespace,
         created_revision: revision,
+        configuration_epoch: 0,
         view: 102,
     }]);
     let next = metadata
@@ -635,6 +711,47 @@ async fn given_missing_placement_summary_when_wire_or_queue_submits_should_reply
         resolve_acting_user_id(Operation::CreateTopic, 3, &metadata.client_table).unwrap(),
         Some(0)
     );
+}
+
+/// A body the primary cannot decode is no admission refusal: a result code
+/// would only make the client resend it, so the client is evicted.
+#[compio::test]
+async fn given_an_undecodable_request_when_received_should_evict_the_client() {
+    const CLIENT: u128 = 1;
+    let metadata = placement_metadata_with_bus(ClientSendSpyBus::default());
+
+    metadata
+        .on_request(update_resource_request(CLIENT, &[u8::MAX]))
+        .await;
+    let relayed = metadata
+        .submit_request_in_process(update_resource_request(CLIENT + 1, &[u8::MAX]))
+        .await
+        .unwrap();
+    assert_eq!(
+        relayed.header().command,
+        Command::Eviction,
+        "a relayed request gets the eviction for its home shard to send"
+    );
+    // Queued requests are projected only at promotion.
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let queued = consensus::RequestEntry::new(update_resource_request(CLIENT + 2, &[u8::MAX]));
+    assert!(consensus.push_queued_request(queued).is_ok());
+    metadata.drain_request_queue_into_prepares().await;
+
+    let bus = consensus.message_bus();
+    let commands: Vec<Command> = bus
+        .client_replies
+        .borrow()
+        .iter()
+        .map(|reply| {
+            let frame = reply.first();
+            bytemuck::checked::from_bytes::<GenericHeader>(&frame[..size_of::<GenericHeader>()])
+                .command
+        })
+        .collect();
+    assert_eq!(commands, [Command::Eviction, Command::Eviction]);
+    assert_eq!(*bus.client_sends.borrow(), [CLIENT, CLIENT + 2]);
+    assert_eq!(consensus.pipeline_len(), 0);
 }
 
 #[compio::test]

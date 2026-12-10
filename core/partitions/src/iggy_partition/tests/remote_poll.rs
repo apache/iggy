@@ -970,7 +970,9 @@ async fn given_an_index_fetch_that_fails_when_a_poll_waits_for_it_should_remembe
     // The fetch that failed is over, so the next poll starts another.
     outage.failure.set(None);
     forget_failures(&partition);
-    let result = polled_briefly(&mut partition).await;
+    let result = plan(&mut partition, PollingStrategy::offset(0))
+        .execute()
+        .await;
     assert_eq!(accepted(&mut partition, result), local[0]);
     assert!(index_path(directory.path(), 0).exists());
 }

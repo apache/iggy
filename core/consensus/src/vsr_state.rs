@@ -32,7 +32,7 @@ use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader};
 use iggy_common::StorageIncarnation;
 
 use crate::{
-    ConfigurationEpoch, DVC_HEADERS_MAX, DvcHeaderKind, GroupConfiguration, MergedLog,
+    ConfigurationEpoch, DVC_HEADERS_MAX, DvcHeaderKind, DvcSuffix, GroupConfiguration, MergedLog,
     RecordedConfiguration, ReplicaSet, dvc_header_kind, dvc_suffix_decode,
 };
 
@@ -84,6 +84,9 @@ pub const ENCODED_LEN_WITHOUT_RESERVATION: usize = 66;
 /// an old view and split the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsrState {
+    /// The replica may have acknowledged prepares its storage no longer holds,
+    /// so a restart resumes storage recovery. Only the metadata plane records
+    /// it: a partition copy is fenced again from its own files on every load.
     pub storage_recovering: bool,
     /// Cluster this superblock belongs to. Recovery rejects a mismatch: a copied or
     /// misplaced data directory. Catches misplacement only, never staleness -- an
@@ -159,15 +162,23 @@ pub struct VsrState {
 /// Persisted with the replica's view before it can vote under this log's view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedView {
+    /// View of the `StartView` that announced the log.
     pub view: u32,
+    /// Group the log belongs to.
     pub group: u64,
+    /// Creation revision of the partition, zero for the metadata group.
     pub partition_incarnation: u64,
+    /// Head op of the announced log.
     pub op_head: u64,
+    /// Commit point the primary announced.
     pub commit_max: u64,
+    /// The announced headers, head first, in the order of a `DoViewChange`
+    /// suffix.
     pub headers: Vec<PrepareHeader>,
 }
 
 impl AdoptedView {
+    /// The announced log as a merge result, with no op committed elsewhere.
     #[must_use]
     pub fn merged_log(&self) -> MergedLog {
         MergedLog {
@@ -204,8 +215,9 @@ impl AdoptedView {
         if self.view > view || self.commit_max > self.op_head {
             return Err(VsrStateError::InvalidAdoptedView);
         }
-        dvc_suffix_decode(bytemuck::cast_slice(&self.headers), self.op_head, 0, 0)
-            .map_err(|_| VsrStateError::InvalidAdoptedView)?;
+        let _: DvcSuffix =
+            dvc_suffix_decode(bytemuck::cast_slice(&self.headers), self.op_head, 0, 0)
+                .map_err(|_| VsrStateError::InvalidAdoptedView)?;
         if self.headers.iter().any(|header| {
             dvc_header_kind(header) == DvcHeaderKind::Valid
                 && (header.cluster != cluster
@@ -230,6 +242,7 @@ impl AdoptedView {
 /// made durable after the binding: see [`HistoryRecovery`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryCertificate {
+    /// The view whose log the WAL holds.
     pub view: u32,
     /// The WAL head the certificate is bound to.
     pub op: u64,
@@ -241,8 +254,13 @@ pub struct HistoryCertificate {
 }
 
 impl HistoryCertificate {
+    /// The certificate of `view` bound to the WAL head `op`, whose entry has
+    /// `checksum`. It keeps the low 32 bits of `checksum`.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the record has room for the low 32 bits of the checksum only, see `checksum`"
+    )]
     pub const fn new(view: u32, op: u64, checksum: u128) -> Self {
         Self {
             view,
@@ -264,7 +282,9 @@ pub enum HistoryRecovery {
     /// The original prefix is `view` history. Entries from `truncate_from` up have
     /// neither that proof nor a matching adopted identity and must be dropped.
     Certified {
+        /// The view the original prefix belongs to.
         view: u32,
+        /// The first op to drop, `None` when every entry is proven.
         truncate_from: Option<u64>,
     },
     /// Nothing proves which view the WAL holds: the record predates certificates, or
@@ -375,7 +395,10 @@ impl VsrState {
     /// in its high half and the bound checksum in its low half. The plus one keeps a
     /// certificate for view 0 apart from an old record's zero.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`offset_reserved` packs the view plus one and the checksum, 32 bits each"
+    )]
     pub const fn history_certificate(&self) -> Option<HistoryCertificate> {
         let view = (self.offset_reserved >> 32) as u32;
         if view == 0 {
@@ -555,18 +578,18 @@ impl TryFrom<&[u8]> for VsrState {
                 });
             }
         }
-        let bytes = &padded;
+        let record = &padded;
         let state = Self {
-            cluster: u128::from_le_bytes(field(bytes, 0)),
-            replica_id: bytes[16],
-            replica_count: bytes[17],
-            view: u32::from_le_bytes(field(bytes, 18)),
-            log_view: u32::from_le_bytes(field(bytes, 22)),
-            commit_max: u64::from_le_bytes(field(bytes, 26)),
-            checkpoint_op: u64::from_le_bytes(field(bytes, 34)),
-            checkpoint_checksum: u128::from_le_bytes(field(bytes, 42)),
-            offset_frontier: u64::from_le_bytes(field(bytes, 58)),
-            offset_reserved: u64::from_le_bytes(field(bytes, 66)),
+            cluster: u128::from_le_bytes(field(record, 0)),
+            replica_id: record[16],
+            replica_count: record[17],
+            view: u32::from_le_bytes(field(record, 18)),
+            log_view: u32::from_le_bytes(field(record, 22)),
+            commit_max: u64::from_le_bytes(field(record, 26)),
+            checkpoint_op: u64::from_le_bytes(field(record, 34)),
+            checkpoint_checksum: u128::from_le_bytes(field(record, 42)),
+            offset_frontier: u64::from_le_bytes(field(record, 58)),
+            offset_reserved: u64::from_le_bytes(field(record, 66)),
             adopted_view,
             configuration,
             storage_recovering,
@@ -686,19 +709,28 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
 pub enum VsrStateError {
     /// The record did not match any supported fixed or extended layout.
     WrongLength {
+        /// Length of the current fixed layout, in bytes.
         expected: usize,
+        /// Length of the record, in bytes.
         actual: usize,
     },
     /// The record violates `log_view <= view`, so it cannot be a state any replica
     /// reached.
     LogViewAheadOfView {
+        /// The recorded view.
         view: u32,
+        /// The recorded `log_view`.
         log_view: u32,
     },
+    /// The recovery section has a version this build cannot read.
     UnsupportedVersion {
+        /// The recorded version.
         version: u16,
     },
+    /// The adopted view evidence is malformed, or cannot describe the
+    /// recorded view.
     InvalidAdoptedView,
+    /// The adopted view belongs to another group or partition incarnation.
     AdoptedGroupMismatch,
     /// The configuration section is malformed or contradicts the record.
     InvalidConfiguration,
@@ -734,8 +766,15 @@ impl fmt::Display for VsrStateError {
 impl std::error::Error for VsrStateError {}
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
+    use crate::dvc_blank;
 
     #[test]
     fn given_distinct_fields_when_to_bytes_should_pin_offsets_and_round_trip() {
@@ -936,12 +975,17 @@ mod tests {
         assert_eq!(bytes[66], 11, "offset_reserved must occupy bytes 66..74");
         bytes[22] = 5; // log_view = 5, view stays 4
 
+        let error = VsrState::try_from(&bytes[..]).expect_err("log_view past view");
         assert_eq!(
-            VsrState::try_from(&bytes[..]),
-            Err(VsrStateError::LogViewAheadOfView {
+            error,
+            VsrStateError::LogViewAheadOfView {
                 view: 4,
                 log_view: 5
-            })
+            }
+        );
+        assert!(
+            error.to_string().contains("log_view 5 exceeds view 4"),
+            "{error}"
         );
     }
 
@@ -1080,6 +1124,18 @@ mod tests {
     }
 
     #[test]
+    fn given_an_adopted_view_of_every_addressable_header_when_persisted_should_round_trip() {
+        let full_width = u64::try_from(DVC_HEADERS_MAX).expect("fits");
+        let mut state = adopted_record();
+        let adopted = state.adopted_view.as_mut().expect("adopted view");
+        adopted.op_head = full_width;
+        adopted.headers = (0..full_width)
+            .map(|back| dvc_blank(full_width - back))
+            .collect();
+        assert_eq!(VsrState::try_from(state.to_bytes().as_slice()), Ok(state));
+    }
+
+    #[test]
     fn given_malformed_adopted_evidence_when_decoding_should_refuse_before_recovery() {
         let original = adopted_record();
         for corrupt in 0..7 {
@@ -1127,6 +1183,16 @@ mod tests {
                 version: CONFIGURED_RECOVERY_VERSION + 1
             })
         );
+        // Version 2 carries no section but the adopted view.
+        for flag in [CONFIGURATION_PRESENT, STORAGE_RECOVERING, 8] {
+            let mut bytes = metadata_record(9, 8, 3).to_bytes();
+            bytes[76..78].copy_from_slice(&flag.to_le_bytes());
+            assert_eq!(
+                VsrState::try_from(bytes.as_slice()),
+                Err(VsrStateError::InvalidAdoptedView),
+                "version 2 with flag {flag}"
+            );
+        }
     }
 
     #[test]
@@ -1179,6 +1245,12 @@ mod tests {
         );
         assert_eq!(VsrState::try_from(bytes.as_slice()), Ok(both));
 
+        let every_node = configured_record(&(0..32).collect::<Vec<u8>>());
+        assert_eq!(
+            VsrState::try_from(every_node.to_bytes().as_slice()),
+            Ok(every_node)
+        );
+
         let largest = 32 + 32 * CONFIGURATION_MEMBER_LEN;
         assert!(
             RECOVERY_PREFIX_LEN
@@ -1227,6 +1299,19 @@ mod tests {
         longer.push(0);
         refused(&longer, "trailing byte");
         refused(&encoded[..encoded.len() - 1], "missing byte");
+        refused(
+            &encoded[..RECOVERY_PREFIX_LEN + CONFIGURATION_FIELDS_LEN - 1],
+            "configuration fields cut short",
+        );
+
+        let mut bare = metadata_record(9, 8, 3).to_bytes();
+        bare[74..76].copy_from_slice(&CONFIGURED_RECOVERY_VERSION.to_le_bytes());
+        refused(
+            &bare,
+            "version 3 without a configuration or a storage recovery",
+        );
+        bare[76..78].copy_from_slice(&STORAGE_RECOVERING.to_le_bytes());
+        assert!(VsrState::try_from(bare.as_slice()).is_ok());
 
         let mut foreign = original;
         foreign.view = 14;

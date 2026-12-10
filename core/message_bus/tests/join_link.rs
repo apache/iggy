@@ -19,23 +19,40 @@
 //! operation once: the first valid bind is answered `Pending`, a later one
 //! with the same incarnation gets the committed slot.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
-    header_only, install_dialed_replicas_locally, install_replicas_locally, loopback,
-    self_signed_replica_tls_ctx, set_replica_ctx, set_replica_ctx_with_tls,
+    TestRelease, compatible_release, header_only, install_dialed_replicas_locally,
+    install_replicas_locally, loopback, release_identity, self_signed_replica_tls_ctx,
+    set_replica_ctx, set_replica_ctx_of_release, set_replica_ctx_with_tls,
 };
 use compio::io::AsyncReadExt;
 use compio::net::{TcpListener, TcpStream};
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-use iggy_common::StorageIncarnation;
+use iggy_common::{IggyError, StorageIncarnation};
 use message_bus::connector::start as start_connector;
 use message_bus::framing;
-use message_bus::replica::auth::{self, HandshakeStatus, HeartbeatTimings, ReplicaAuth};
-use message_bus::replica::handshake::ReplicaTlsCtx;
+use message_bus::replica::auth::{
+    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, JoinFrameSender, LinkExtension,
+    LinkPlacement, ReplicaAuth, Transcript,
+};
+use message_bus::replica::handshake::{MAX_COMPATIBLE_RELEASES, ReplicaTlsCtx};
 use message_bus::replica::join::{
     DirectoryMember, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAcceptance, JoinAuthority, JoinDecision,
-    JoinHello, JoinRefusal, JoinRequest,
+    JoinHello, JoinRefusal, JoinRequest, encode_endpoint,
 };
 use message_bus::replica::join_handshake::{JoinRequestError, JoinerCtx, join_seed};
 use message_bus::replica::listener::{MessageHandler, bind, run};
@@ -60,6 +77,18 @@ const ROSTER: u8 = 3;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The build identity `set_replica_ctx` gives a test node.
 const TEST_IDENTITY: [u8; 32] = [0x5a; 32];
+const JOIN_HELLO: JoinHello = JoinHello {
+    operation_id: OPERATION,
+    storage_incarnation: INCARNATION,
+};
+/// A join link has no link placement, so both ends bind these zero values.
+const JOIN_PLACEMENT: LinkPlacement = LinkPlacement { links: 0, link: 0 };
+const OTHER_CLUSTER: u128 = 0xDEAD;
+/// Long enough for a refused link to be closed, short enough that waiting it
+/// out on an admitted link keeps the test fast.
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
+const OLDER_RELEASE: &str = "1.0.0";
+const NEWER_RELEASE: &str = "1.0.1";
 
 /// The seed, its replica port, its authority and the frames that reached dispatch.
 type Seed = (
@@ -175,12 +204,8 @@ async fn given_joiner_the_seed_cannot_authenticate_when_joining_should_refuse_be
 async fn given_join_hello_without_a_nonce_when_the_seed_runs_auth_should_close_without_a_frame() {
     let (seed, addr, authority, _) = spawn_seed(Some(cluster_auth()), None).await;
 
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    compio::io::AsyncWriteExt::write_all(&mut stream, JOIN_PREAMBLE.to_vec())
-        .await
-        .0
-        .expect("preamble");
-    framing::write_message(&mut stream, join_hello_without_nonce())
+    let mut stream = open_join_link(addr).await;
+    framing::write_message(&mut stream, join_hello(None, 0))
         .await
         .expect("hello");
     let compio::BufResult(read, answer) = stream.read_to_end(Vec::new()).await;
@@ -221,7 +246,8 @@ async fn given_listener_without_the_cluster_secret_when_joiner_dials_should_rece
         let hello = framing::read_message(&mut stream, 64 * 1024)
             .await
             .expect("hello");
-        framing::write_message(&mut stream, impostor_challenge())
+        let challenge = seed_challenge(CLUSTER, &[0x33; auth::NONCE_LEN], &[0x44; auth::MAC_LEN]);
+        framing::write_message(&mut stream, challenge)
             .await
             .expect("challenge");
         let compio::BufResult(_, rest) = stream.read_to_end(Vec::new()).await;
@@ -259,12 +285,7 @@ async fn given_full_join_cap_when_one_more_joiner_dials_should_close_it_and_stil
 
     let mut stalled = Vec::new();
     for _ in 0..MAX_INFLIGHT_JOINS {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        compio::io::AsyncWriteExt::write_all(&mut stream, JOIN_PREAMBLE.to_vec())
-            .await
-            .0
-            .expect("preamble");
-        stalled.push(stream);
+        stalled.push(open_join_link(addr).await);
     }
     wait_until(|| seed.inflight_joins() == MAX_INFLIGHT_JOINS).await;
 
@@ -327,6 +348,216 @@ async fn given_tls_seed_when_joining_should_bind_over_the_same_session() {
     seed.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A seed reads a join hello before it authenticates the joiner, so it reads
+/// at most `MAX_COMPATIBLE_RELEASES` listed identities and closes a longer
+/// hello without a frame.
+#[compio::test]
+async fn given_join_hello_at_or_past_the_identity_limit_when_read_should_answer_only_the_one_at_the_limit()
+ {
+    let (seed, addr, authority, _) = spawn_seed(Some(cluster_auth()), None).await;
+    for (listed, answered) in [
+        (MAX_COMPATIBLE_RELEASES, true),
+        (MAX_COMPATIBLE_RELEASES + 1, false),
+    ] {
+        let mut stream = open_join_link(addr).await;
+        let nonce = auth::random_nonce().expect("nonce");
+        framing::write_message(&mut stream, join_hello(Some(&nonce), listed))
+            .await
+            .expect("hello");
+        let response =
+            compio::time::timeout(CLOSE_WAIT, framing::read_message(&mut stream, HEADER_SIZE))
+                .await
+                .expect("the seed answers or closes at once");
+        if answered {
+            let challenge = response.expect("challenge");
+            let header = challenge.header();
+            assert_eq!(header.command, Command::ReplicaChallenge);
+            assert_eq!(
+                auth::read_status(&header.reserved_command),
+                HandshakeStatus::Ok
+            );
+        } else {
+            // The seed closes with the rest of the hello unread, so the
+            // joiner sees the end of the stream or a reset, never a frame.
+            let closed = response.err();
+            assert!(
+                matches!(
+                    closed,
+                    Some(IggyError::ConnectionClosed | IggyError::TcpError)
+                ),
+                "{closed:?}"
+            );
+        }
+    }
+    assert_eq!(authority.calls.get(), 0);
+    seed.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The MAC does not cover the header of the finish, so the seed checks that
+/// header itself. Each refused finish carries a valid MAC and differs from the
+/// admitted one in one field. Only after a finish it admits does the seed read
+/// the bind request and ask the authority.
+#[compio::test]
+async fn given_join_finish_that_differs_in_one_field_when_read_should_close_the_link() {
+    const OTHER_IDENTITY: [u8; auth::IDENTITY_LEN] = [0xa5; auth::IDENTITY_LEN];
+    for (case, command, cluster, replica, identity, admitted) in [
+        (
+            "valid",
+            Command::ReplicaFinish,
+            CLUSTER,
+            JOIN_DIALER_ID,
+            TEST_IDENTITY,
+            true,
+        ),
+        (
+            "command",
+            Command::Prepare,
+            CLUSTER,
+            JOIN_DIALER_ID,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "cluster",
+            Command::ReplicaFinish,
+            OTHER_CLUSTER,
+            JOIN_DIALER_ID,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "replica",
+            Command::ReplicaFinish,
+            CLUSTER,
+            SLOT,
+            TEST_IDENTITY,
+            false,
+        ),
+        (
+            "identity",
+            Command::ReplicaFinish,
+            CLUSTER,
+            JOIN_DIALER_ID,
+            OTHER_IDENTITY,
+            false,
+        ),
+    ] {
+        // A seed per row keeps the rows under the join rate limit.
+        let (seed, addr, authority, _) = spawn_seed(Some(cluster_auth()), None).await;
+        let mut stream = open_join_link(addr).await;
+        let nonce = auth::random_nonce().expect("nonce");
+        let hello = join_hello(Some(&nonce), 0);
+        let mut transcript = join_transcript(&hello, [0; auth::NONCE_LEN]);
+        framing::write_message(&mut stream, hello)
+            .await
+            .expect("hello");
+        let challenge = framing::read_message(&mut stream, HEADER_SIZE)
+            .await
+            .expect("challenge");
+        transcript.nonce_a = auth::read_nonce(&challenge.header().reserved_command);
+        let mac = cluster_auth().dialer_mac(&transcript);
+        let finish = with_mac(header_only(command, cluster, replica), &identity, &mac);
+        framing::write_message(&mut stream, finish)
+            .await
+            .expect("finish");
+        if admitted {
+            compio::io::AsyncWriteExt::write_all(&mut stream, bind_request_frame(&transcript))
+                .await
+                .0
+                .expect("bind request");
+            wait_until(|| authority.calls.get() == 1).await;
+        } else {
+            let closed = compio::time::timeout(CLOSE_WAIT, stream.read_to_end(Vec::new()))
+                .await
+                .is_ok();
+            assert!(closed, "{case}");
+            assert_eq!(authority.calls.get(), 0, "{case}");
+        }
+        drop(stream);
+        seed.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
+/// A joiner links only with a seed of its own cluster. The refused seed signs
+/// the challenge with the cluster secret as the admitted one does.
+#[compio::test]
+async fn given_seed_that_answers_from_another_cluster_when_joining_should_refuse_it() {
+    for (case, cluster, finished) in [
+        ("own cluster", CLUSTER, true),
+        ("other cluster", OTHER_CLUSTER, false),
+    ] {
+        let listener = TcpListener::bind(loopback()).await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let seed = compio::runtime::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            read_preamble(&mut stream, JOIN_TIMEOUT)
+                .await
+                .expect("preamble");
+            let hello = framing::read_message(&mut stream, 64 * 1024)
+                .await
+                .expect("hello");
+            let nonce_a = [0x33; auth::NONCE_LEN];
+            let mac_a = cluster_auth().acceptor_mac(&join_transcript(&hello, nonce_a));
+            framing::write_message(&mut stream, seed_challenge(cluster, &nonce_a, &mac_a))
+                .await
+                .expect("challenge");
+            framing::read_message(&mut stream, HEADER_SIZE)
+                .await
+                .is_ok_and(|finish| finish.header().command == Command::ReplicaFinish)
+        });
+        let refused = join(addr, &joiner_ctx(CLUSTER_SECRET), &request(INCARNATION))
+            .await
+            .expect_err("the seed never answers the bind request");
+        assert_eq!(seed.await.expect("seed task"), finished, "{case}");
+        assert_eq!(
+            matches!(refused, JoinRequestError::IncompatibleSeed),
+            !finished,
+            "{case}: {refused}"
+        );
+    }
+}
+
+/// A joiner of a newer release lists the release of the seed in its hello, so
+/// a seed that does not know the newer release still answers it.
+#[compio::test]
+async fn given_joiner_of_a_newer_release_when_it_lists_the_release_of_the_seed_should_be_answered()
+{
+    let seed = Rc::new(IggyMessageBus::new(0));
+    set_replica_ctx_of_release(
+        &seed,
+        CLUSTER,
+        SEED_ID,
+        ROSTER,
+        Some(cluster_auth()),
+        None,
+        TestRelease {
+            release: OLDER_RELEASE,
+            compatible_with: &[],
+        },
+    );
+    seed.set_join_authority(Rc::new(FakeAuthority::default()));
+    let addr = spawn_listener(&seed, Rc::new(|_, _| {})).await;
+    for (listed, refusal) in [
+        (&[OLDER_RELEASE][..], None),
+        (&[][..], Some(HandshakeStatus::IncompatibleBuild)),
+    ] {
+        let ctx = JoinerCtx {
+            binary_identity: release_identity(NEWER_RELEASE),
+            compatible_releases: listed.iter().copied().map(compatible_release).collect(),
+            ..joiner_ctx(CLUSTER_SECRET)
+        };
+        let answer = join(addr, &ctx, &request(INCARNATION)).await;
+        match refusal {
+            None => assert_eq!(answer.expect("answer"), JoinDecision::Pending),
+            Some(status) => assert!(
+                matches!(answer, Err(JoinRequestError::Rejected(refused)) if refused == status),
+                "{listed:?}: {answer:?}"
+            ),
+        }
+    }
+    seed.shutdown(Duration::from_secs(2)).await;
+}
+
 /// One admission of [`OPERATION`] for [`SLOT`], bound to the first incarnation presenting it.
 #[derive(Default)]
 struct FakeAuthority {
@@ -335,7 +566,7 @@ struct FakeAuthority {
 }
 
 impl JoinAuthority for FakeAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = secret().verifier(CLUSTER);
         if request.operation_id != OPERATION {
@@ -356,6 +587,7 @@ impl JoinAuthority for FakeAuthority {
             }
             Some(incarnation) if incarnation == presented => {
                 JoinDecision::Accepted(JoinAcceptance {
+                    configuration: None,
                     slot: SLOT,
                     endpoint: request.endpoint,
                     directory_revision: 9,
@@ -406,7 +638,6 @@ fn joiner_ctx(cluster_secret: &[u8]) -> JoinerCtx {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn join(
     addr: SocketAddr,
     ctx: &JoinerCtx,
@@ -415,7 +646,6 @@ async fn join(
     join_seed(addr, ctx, request, JOIN_TIMEOUT).await
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -> Seed {
     let seed = Rc::new(IggyMessageBus::new(0));
     match tls {
@@ -430,7 +660,6 @@ async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -
     (seed, addr, authority, frames)
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_listener(bus: &Rc<IggyMessageBus>, on_message: MessageHandler) -> SocketAddr {
     let (listener, addr) = bind(loopback()).await.expect("bind seed");
     let token = bus.token();
@@ -442,22 +671,88 @@ async fn spawn_listener(bus: &Rc<IggyMessageBus>, on_message: MessageHandler) ->
     addr
 }
 
-/// A challenge with a MAC its sender could not compute without the cluster secret.
-fn impostor_challenge() -> Message<GenericHeader> {
-    let challenge = header_only(Command::ReplicaChallenge, CLUSTER, SEED_ID);
-    challenge.transmute_header(|old, header: &mut GenericHeader| {
+/// The challenge of the seed of `cluster`, under the test identity.
+fn seed_challenge(
+    cluster: u128,
+    nonce_a: &[u8; auth::NONCE_LEN],
+    mac_a: &[u8; auth::MAC_LEN],
+) -> Message<GenericHeader> {
+    let challenge = header_only(Command::ReplicaChallenge, cluster, SEED_ID);
+    with_mac(challenge, &TEST_IDENTITY, mac_a).transmute_header(
+        |old, header: &mut GenericHeader| {
+            *header = old;
+            header.reserved_command[..auth::NONCE_LEN].copy_from_slice(nonce_a);
+        },
+    )
+}
+
+/// `frame` with `mac` and `identity` where a challenge and a finish carry them.
+fn with_mac(
+    frame: Message<GenericHeader>,
+    identity: &[u8; auth::IDENTITY_LEN],
+    mac: &[u8; auth::MAC_LEN],
+) -> Message<GenericHeader> {
+    frame.transmute_header(|old, header: &mut GenericHeader| {
         *header = old;
-        header.reserved_command[..auth::NONCE_LEN].fill(0x33);
-        header.reserved_command[auth::NONCE_LEN..auth::NONCE_LEN + auth::MAC_LEN].fill(0x44);
+        header.reserved_command[auth::NONCE_LEN..auth::NONCE_LEN + auth::MAC_LEN]
+            .copy_from_slice(mac);
         header.reserved_command[auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]
-            .copy_from_slice(&TEST_IDENTITY);
+            .copy_from_slice(identity);
     })
 }
 
-/// A join hello as a joiner sends it, without the nonce that opens the MAC exchange.
-#[allow(clippy::cast_possible_truncation)]
-fn join_hello_without_nonce() -> Message<GenericHeader> {
-    let size = HEADER_SIZE + JOIN_BLOCK_LEN;
+/// The transcript of a join link between a joiner and the seed, both ends
+/// on the test identity.
+fn join_transcript(hello: &Message<GenericHeader>, nonce_a: [u8; auth::NONCE_LEN]) -> Transcript {
+    Transcript {
+        hello_hash: blake3::hash(hello.as_slice()),
+        binary_identity: TEST_IDENTITY,
+        placement: JOIN_PLACEMENT,
+        cluster_id: CLUSTER,
+        dialer_id: JOIN_DIALER_ID,
+        acceptor_id: SEED_ID,
+        nonce_d: auth::read_nonce(&hello.header().reserved_command),
+        nonce_a,
+        binding: ChannelBinding::Plaintext,
+        extension: Some(LinkExtension::Join(JOIN_HELLO)),
+    }
+}
+
+/// The bind request of [`request`] as a joiner frames it after its finish:
+/// the length, the body and the MAC of the joiner over the body.
+fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
+    let request = request(INCARNATION);
+    let mut body = request.secret.expose_bytes().to_vec();
+    body.push(request.slot);
+    body.extend_from_slice(&encode_endpoint(request.endpoint));
+    let mac = cluster_auth().join_frame_mac(transcript, JoinFrameSender::Joiner, &body);
+    let mut frame = u32::try_from(body.len())
+        .expect("body length")
+        .to_le_bytes()
+        .to_vec();
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&mac);
+    frame
+}
+
+/// Connect to the replica port at `addr` and open a join link on it.
+async fn open_join_link(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    compio::io::AsyncWriteExt::write_all(&mut stream, JOIN_PREAMBLE.to_vec())
+        .await
+        .0
+        .expect("preamble");
+    stream
+}
+
+/// A join hello as a joiner sends it, with `nonce` when it opens the MAC
+/// exchange and `listed` identities of other releases after the join block.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a hello lists at most `MAX_COMPATIBLE_RELEASES` + 1 identities, 4,416 bytes"
+)]
+fn join_hello(nonce: Option<&[u8; auth::NONCE_LEN]>, listed: usize) -> Message<GenericHeader> {
+    let size = HEADER_SIZE + JOIN_BLOCK_LEN + listed * auth::IDENTITY_LEN;
     let mut hello =
         Message::<GenericHeader>::new(size).transmute_header(|_, header: &mut GenericHeader| {
             header.command = Command::ReplicaHello;
@@ -467,18 +762,15 @@ fn join_hello_without_nonce() -> Message<GenericHeader> {
             header.reserved_command
                 [auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]
                 .copy_from_slice(&TEST_IDENTITY);
+            if let Some(nonce) = nonce {
+                header.reserved_command[..auth::NONCE_LEN].copy_from_slice(nonce);
+            }
         });
-    hello.as_mut_slice()[HEADER_SIZE..].copy_from_slice(
-        &JoinHello {
-            operation_id: OPERATION,
-            storage_incarnation: INCARNATION,
-        }
-        .encode(),
-    );
+    hello.as_mut_slice()[HEADER_SIZE..HEADER_SIZE + JOIN_BLOCK_LEN]
+        .copy_from_slice(&JOIN_HELLO.encode());
     hello
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {

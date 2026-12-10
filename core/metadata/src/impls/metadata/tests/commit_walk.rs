@@ -582,6 +582,88 @@ fn sent_prepare_ops(bus: &ReplicaSendSpyBus, replica: u8) -> Vec<u64> {
         .collect()
 }
 
+/// A node that entered a configuration in place may hold, past its head,
+/// an uncommitted prepare an older view journaled. The primary of the
+/// current view decides that op: the backup journals and acks its prepare
+/// in place of the stale one.
+#[compio::test]
+async fn given_a_stale_uncommitted_prepare_at_the_next_op_when_the_primary_sends_another_should_replace_and_ack_it()
+ {
+    const CLIENT: u128 = 1;
+    const PRIMARY: u8 = 0;
+
+    let dir = tempfile::tempdir().expect("directory");
+    std::fs::create_dir_all(dir.path().join(crate::impls::METADATA_DIR))
+        .expect("metadata directory");
+    let journal =
+        journal::prepare_journal::PrepareJournal::open(&dir.path().join("journal.wal"), 0)
+            .await
+            .expect("journal");
+    // Replica 1 of 3 at view 3: a backup of replica 0.
+    let mut consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        server_common::sharding::METADATA_GROUP,
+        ReplicaSendSpyBus::default(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    consensus.set_view(3);
+    let md: IggyMetadata<_, journal::prepare_journal::PrepareJournal, (), TestMux> =
+        IggyMetadata::new(
+            Some(consensus),
+            Some(journal),
+            None,
+            None,
+            TestMux::default(),
+            Some(dir.path().to_path_buf()),
+        );
+    let consensus = md.consensus.as_ref().expect("consensus");
+    md.client_table
+        .borrow_mut()
+        .commit_register(CLIENT, 7, [0x5a; 32], register_reply(CLIENT, 1))
+        .expect("register");
+
+    let current = md
+        .prepare_request(create_stream_request(CLIENT, 1, "s1"))
+        .expect("CreateStream is client-allowed");
+    let op = current.header().op;
+    let stale = consensus::seal_prepare_checksum(current.clone().transmute_header(
+        |old, header: &mut PrepareHeader| {
+            *header = old;
+            header.view = 2;
+            header.timestamp += 1;
+        },
+    ));
+    md.journal
+        .as_ref()
+        .expect("journal")
+        .handle()
+        .append(stale)
+        .await
+        .expect("the stale prepare");
+    consensus.sequencer().set_sequence(op - 1);
+
+    md.on_replicate(current.clone()).await;
+
+    assert_eq!(
+        sent_prepare_oks(consensus.message_bus()),
+        vec![(PRIMARY, op, current.header().checksum)],
+        "the backup must ack the current view's prepare"
+    );
+    assert_eq!(
+        md.journal
+            .as_ref()
+            .expect("journal")
+            .handle()
+            .header(usize::try_from(op).expect("op"))
+            .map(|header| header.checksum),
+        Some(current.header().checksum),
+        "the journal must hold the current view's prepare"
+    );
+}
+
 /// A backup re-acks the retransmit of an op it already applied.
 ///
 /// A `DoViewChange` caps its commit at the sender's head, so a backup that
@@ -1417,7 +1499,8 @@ async fn given_a_submit_inside_its_append_when_a_view_is_adopted_meanwhile_shoul
         release: 0,
         command: Command::StartViewChange,
         replica: 1,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         group: server_common::sharding::METADATA_GROUP,
         partition_incarnation: 0,
         reserved: [0; 112],
@@ -1521,7 +1604,7 @@ async fn commit_on_spy_bus_primary(
 
 /// Adopts `view` from its primary with a log that ends at the committed
 /// `head`, as the shard does on a `StartView`.
-fn adopt_view(consensus: &VsrConsensus<ReplicaSendSpyBus>, view: u32, head: u64) {
+pub(super) fn adopt_view<B: MessageBus>(consensus: &VsrConsensus<B>, view: u32, head: u64) {
     let start_view = StartViewHeader {
         checksum: 0,
         checksum_body: 0,
@@ -1531,7 +1614,8 @@ fn adopt_view(consensus: &VsrConsensus<ReplicaSendSpyBus>, view: u32, head: u64)
         release: 0,
         command: Command::StartView,
         replica: consensus.primary_index(view),
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         op: head,
         commit: head,
         group: server_common::sharding::METADATA_GROUP,

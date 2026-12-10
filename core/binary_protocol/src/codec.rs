@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The [`WireEncode`] and [`WireDecode`] traits, and the bounds-checked little-endian readers
+//! that the decoders use.
+
 use crate::WireError;
 use bytes::{Bytes, BytesMut};
 
@@ -31,10 +34,18 @@ pub trait WireEncode {
     fn encoded_size(&self) -> usize;
 
     /// Convenience: allocate a new [`Bytes`] and encode into it.
+    ///
+    /// Debug builds check that `encode` wrote exactly `encoded_size()` bytes.
     #[must_use]
     fn to_bytes(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(self.encoded_size());
+        let size = self.encoded_size();
+        let mut buf = BytesMut::with_capacity(size);
         self.encode(&mut buf);
+        debug_assert_eq!(
+            buf.len(),
+            size,
+            "encoded_size() must equal the encoded length"
+        );
         buf.freeze()
     }
 }
@@ -79,78 +90,27 @@ pub fn read_u8(buf: &[u8], offset: usize) -> Result<u8, WireError> {
 ///
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than 2 bytes remain.
-#[allow(clippy::missing_panics_doc)]
 #[inline]
 pub fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, WireError> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 2,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 2,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    Ok(u16::from_le_bytes(
-        slice.try_into().expect("slice is exactly 2 bytes"),
-    ))
+    read_array(buf, offset).map(u16::from_le_bytes)
 }
 
 /// Helper to read a `u32` LE from `buf` at `offset`.
 ///
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than 4 bytes remain.
-#[allow(clippy::missing_panics_doc)]
 #[inline]
 pub fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, WireError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 4,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 4,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    Ok(u32::from_le_bytes(
-        slice.try_into().expect("slice is exactly 4 bytes"),
-    ))
+    read_array(buf, offset).map(u32::from_le_bytes)
 }
 
 /// Helper to read a `u64` LE from `buf` at `offset`.
 ///
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than 8 bytes remain.
-#[allow(clippy::missing_panics_doc)]
 #[inline]
 pub fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, WireError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 8,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 8,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    Ok(u64::from_le_bytes(
-        slice.try_into().expect("slice is exactly 8 bytes"),
-    ))
+    read_array(buf, offset).map(u64::from_le_bytes)
 }
 
 /// Helper to read a UTF-8 string of `len` bytes from `buf` at `offset`.
@@ -182,52 +142,18 @@ pub fn read_str(buf: &[u8], offset: usize, len: usize) -> Result<String, WireErr
 ///
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than 16 bytes remain.
-#[allow(clippy::missing_panics_doc)]
 #[inline]
 pub fn read_u128_le(buf: &[u8], offset: usize) -> Result<u128, WireError> {
-    let end = offset
-        .checked_add(16)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 16,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 16,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    Ok(u128::from_le_bytes(
-        slice.try_into().expect("slice is exactly 16 bytes"),
-    ))
+    read_array(buf, offset).map(u128::from_le_bytes)
 }
 
 /// Helper to read an `f32` LE from `buf` at `offset`.
 ///
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than 4 bytes remain.
-#[allow(clippy::missing_panics_doc)]
 #[inline]
 pub fn read_f32_le(buf: &[u8], offset: usize) -> Result<f32, WireError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 4,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    let slice = buf
-        .get(offset..end)
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: 4,
-            have: buf.len().saturating_sub(offset),
-        })?;
-    Ok(f32::from_le_bytes(
-        slice.try_into().expect("slice is exactly 4 bytes"),
-    ))
+    read_array(buf, offset).map(f32::from_le_bytes)
 }
 
 /// Helper to read a byte slice of `len` bytes from `buf` at `offset`.
@@ -268,6 +194,22 @@ pub fn read_bytes(buf: &[u8], offset: usize, len: usize) -> Result<&[u8], WireEr
 #[inline]
 pub fn bounded_capacity(count: usize, remaining: usize, min_element_size: usize) -> usize {
     count.min(remaining / min_element_size.max(1))
+}
+
+/// The `N` bytes of `buf` at `offset`, for the fixed-width readers.
+///
+/// # Errors
+/// Returns `WireError::UnexpectedEof` if fewer than `N` bytes remain.
+#[inline]
+fn read_array<const N: usize>(buf: &[u8], offset: usize) -> Result<[u8; N], WireError> {
+    buf.get(offset..)
+        .and_then(<[u8]>::first_chunk::<N>)
+        .copied()
+        .ok_or_else(|| WireError::UnexpectedEof {
+            offset,
+            need: N,
+            have: buf.len().saturating_sub(offset),
+        })
 }
 
 #[cfg(test)]

@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Write-ahead journals of the Iggy server.
+//!
+//! [`prepare_journal::PrepareJournal`] is the metadata WAL of a replica, in
+//! one file. [`PartitionPrepareJournal`] is the prepare WAL of one partition
+//! log, on a [`durable_storage::DurableStorage`]. [`superblock`] keeps one
+//! small record durable across crashes. Each journal belongs to one shard.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every journal lives on one compio shard thread, and its futures borrow `Cell`, \
+              `RefCell` and `Rc` state that never crosses threads"
+)]
+
 use std::io;
 use std::ops::{Deref, RangeInclusive};
 use std::rc::Rc;
@@ -29,19 +42,35 @@ pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
 pub mod superblock;
+#[cfg(test)]
+mod test_process;
 mod write_back;
 
+/// The log of prepares a consensus replica appends to and repairs from.
 pub trait Journal {
+    /// Header of an entry, which carries its op, checksum and parent.
     type Header;
+    /// A whole entry: its header and body.
     type Entry;
+    /// Borrow of a header the journal holds. An implementation may block
+    /// changes to its index while one is alive.
     type HeaderRef<'a>: Deref<Target = Self::Header>
     where
         Self: 'a;
 
+    /// The header stored under `idx`, or `None` if there is none.
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>>;
+    /// The header of the op just below `header`, or `None` at op 0 or when the
+    /// journal does not hold that op.
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>>;
 
+    /// Store `entry`.
+    ///
+    /// # Errors
+    /// I/O error if the entry cannot be stored.
     fn append(&self, entry: Self::Entry) -> impl Future<Output = io::Result<()>>;
+    /// Read back the entry that `header` names, or `None` when the journal
+    /// does not hold it or cannot read it.
     fn entry(&self, header: &Self::Header) -> impl Future<Output = Option<Self::Entry>>;
 
     /// Number of entries that can be appended before the journal would need
@@ -110,9 +139,12 @@ pub trait Journal {
     fn set_snapshot_op(&self, op: u64);
 }
 
+/// Access to the [`Journal`] of a replica through whatever owns it.
 pub trait JournalHandle {
+    /// The journal behind the handle.
     type Target: Journal;
 
+    /// Borrow the journal.
     fn handle(&self) -> &Self::Target;
 }
 
@@ -125,5 +157,53 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
 
     fn handle(&self) -> &Self::Target {
         (**self).handle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Journal;
+    use std::future::ready;
+    use std::io;
+    use std::ops::RangeInclusive;
+
+    /// A journal that keeps every default of the trait.
+    struct DefaultJournal;
+
+    impl Journal for DefaultJournal {
+        type Header = u64;
+        type Entry = u64;
+        type HeaderRef<'a> = &'a u64;
+
+        fn header(&self, _: usize) -> Option<&u64> {
+            None
+        }
+        fn previous_header(&self, _: &u64) -> Option<&u64> {
+            None
+        }
+        fn append(&self, _: u64) -> impl Future<Output = io::Result<()>> {
+            ready(Ok(()))
+        }
+        fn entry(&self, _: &u64) -> impl Future<Output = Option<u64>> {
+            ready(None)
+        }
+        fn remove_range(&self, _: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>> {
+            ready(Ok(0))
+        }
+        fn last_op(&self) -> Option<u64> {
+            None
+        }
+        fn snapshot_op(&self) -> u64 {
+            0
+        }
+        fn set_snapshot_op(&self, _: u64) {}
+    }
+
+    /// A bound of 0 or 1 would read as a full journal and stall the appends
+    /// of a journal that never fills.
+    #[test]
+    fn given_a_journal_without_slots_when_asking_for_capacity_should_report_no_bound() {
+        assert_eq!(DefaultJournal.slot_count(), None);
+        assert_eq!(DefaultJournal.remaining_capacity(), None);
     }
 }

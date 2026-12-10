@@ -19,7 +19,7 @@ use clap::{Args, Subcommand};
 use iggy::prelude::{ConsumerKind, Identifier};
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ConsumerOffsetAction {
+pub enum ConsumerOffsetAction {
     /// Retrieve the offset of a consumer for a given partition from the server
     ///
     /// Consumer ID can be specified as a consumer name or ID
@@ -58,7 +58,7 @@ pub(crate) enum ConsumerOffsetAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerOffsetGetArgs {
+pub struct ConsumerOffsetGetArgs {
     /// Consumer for which the offset is retrieved
     ///
     /// Consumer ID can be specified as a consumer name or ID
@@ -85,7 +85,7 @@ pub(crate) struct ConsumerOffsetGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerOffsetSetArgs {
+pub struct ConsumerOffsetSetArgs {
     /// Consumer for which the offset is set
     ///
     /// Consumer ID can be specified as a consumer name or ID

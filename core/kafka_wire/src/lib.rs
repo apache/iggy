@@ -30,7 +30,7 @@ pub mod consumer_offsets;
 pub mod dedup;
 pub mod describe_log_dirs;
 
-pub mod error;
+mod error;
 pub mod header;
 pub mod records;
 pub mod sasl;

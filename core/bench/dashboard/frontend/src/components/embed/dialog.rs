@@ -64,7 +64,7 @@ pub fn embed_dialog(props: &EmbedDialogProps) -> Html {
             {
                 // It fails only for a dialog that is open or not in the document, and then there is
                 // nothing to show.
-                let _ = dialog.show_modal();
+                let _: Option<()> = dialog.show_modal().ok();
             }
         });
     }
@@ -200,7 +200,7 @@ fn controls(props: &ControlsProps) -> Html {
             label,
             options.transparent == transparent,
             change(options, onchange, move |next| {
-                next.transparent = transparent
+                next.transparent = transparent;
             }),
         )
     });
@@ -371,7 +371,8 @@ fn custom_size(props: &CustomSizeProps) -> Html {
         let onchange = props.onchange.clone();
         let current = props.size;
         Callback::from(move |size: Option<Size>| {
-            pending.borrow_mut().take();
+            // Dropping the timeout cancels it.
+            drop(pending.borrow_mut().take());
             if let Some(size) = size.filter(|size| *size != current) {
                 onchange.emit(size);
             }
@@ -408,7 +409,7 @@ fn custom_size(props: &CustomSizeProps) -> Html {
         }
     });
     let invalid = parsed.is_none();
-    let field = |label: &'static str, value: &str, oninput: Callback<InputEvent>| {
+    let field = |label: &'static str, value: &str, on_input: Callback<InputEvent>| {
         html! {
             <label>
                 <span>{ label }</span>
@@ -420,7 +421,7 @@ fn custom_size(props: &CustomSizeProps) -> Html {
                     step="1"
                     value={value.to_owned()}
                     aria-invalid={invalid.to_string()}
-                    {oninput}
+                    oninput={on_input}
                     onblur={onblur.clone()}
                     onkeydown={onkeydown.clone()}
                 />
@@ -485,14 +486,8 @@ fn preview(props: &PreviewProps) -> Html {
     } else {
         LoadState::Loading
     };
-    let onload = {
-        let loaded = loaded.clone();
-        Callback::from(move |event: Event| loaded.set(source(&event)))
-    };
-    let onerror = {
-        let failed = failed.clone();
-        Callback::from(move |event: Event| failed.set(source(&event)))
-    };
+    let onload = Callback::from(move |event: Event| loaded.set(source(&event)));
+    let onerror = Callback::from(move |event: Event| failed.set(source(&event)));
 
     let image = options.format == EmbedFormat::Image;
     let (drawn, scale) = if image {

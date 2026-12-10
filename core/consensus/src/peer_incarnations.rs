@@ -91,9 +91,9 @@ struct PeerIncarnation {
 /// Unique across lives whatever scheme picks incarnations, and never zero.
 fn mint_challenge(own_incarnation: u128, minted: u64, member: u8) -> u128 {
     let mut hasher = blake3::Hasher::new_derive_key("apache.iggy recovery challenge v1");
-    hasher.update(&own_incarnation.to_le_bytes());
-    hasher.update(&minted.to_le_bytes());
-    hasher.update(&[member]);
+    let _: &mut blake3::Hasher = hasher.update(&own_incarnation.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&minted.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&[member]);
     let mut challenge = [0; 16];
     challenge.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     u128::from_le_bytes(challenge) | 1

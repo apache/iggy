@@ -743,16 +743,17 @@ skip_shard_zero_for_replicas = true
 
 # TCP links to each peer replica, at most the shard count. Link j carries the
 # frames of the shards in range j, so more links spread replication over more
-# shards. Every node must run the same value: the replica handshake refuses a
-# peer that differs. Shard counts may differ between nodes. A range with fewer
+# shards. Every node must use the same effective count. If nodes with different
+# shard counts derive different values, set a common count. A range with fewer
 # shards than there are peers puts links to two peers on one shard. With
 # skip_shard_zero_for_replicas on, range 0 keeps its links off shard 0, so it
 # needs one shard more than there are peers.
-replica_connections_per_peer = 1
+# Leave commented for automatic sizing from the allocated shards and cluster roster.
+# Uncomment to use exactly one link per peer. An environment override takes precedence.
+# replica_connections_per_peer = 1
 
 # When the server runs more than one shard, exclude shard 0 from client
-# placement. Off by default: client connections are short-lived and benefit
-# from shard-0 parallelism more than replicas do.
+# placement. By default, every shard can accept delegated client sockets.
 skip_shard_zero_for_clients = false
 
 # Place no partition on shard 0, so a stall of the metadata plane there cannot
@@ -818,9 +819,10 @@ skip_shard_zero_for_partitions = false
 # Every 'address' must be routable from inside its own 'client_cidr':
 # leader-aware SDK clients redial whatever address metadata advertises,
 # so a selector pointing at a host its own clients cannot reach strands
-# them mid-redirect. Prefer literal IPs over hostnames - the SDKs differ
-# in how they compare an advertised hostname against the address they
-# dialed, and a mismatch costs a reconnect on every fresh connect.
+# them mid-redirect. Prefer literal IPs over hostnames. Some SDKs resolve
+# an advertised hostname and compare its addresses with the address their
+# connection reached. Others compare only the spelling. A mismatch costs a
+# reconnect on every fresh connect.
 #
 # Note for rolling upgrades: older server binaries reject a TOML config
 # containing 'advertised_addresses' but silently ignore the equivalent

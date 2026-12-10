@@ -49,6 +49,12 @@
 //!      full ordered 200 'A' bytes. The Pending-state cancel did not
 //!      poison the TLS session.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 use std::time::Duration;
 
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};

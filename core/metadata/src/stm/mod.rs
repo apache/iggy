@@ -22,11 +22,13 @@ pub mod id_slab;
 pub mod lifecycle;
 pub mod mux;
 pub mod partition_directory;
+pub mod placement_operation;
 pub mod result;
 pub mod segment;
 pub mod shadow;
 pub mod snapshot;
 pub mod stamped_slab;
+pub mod store_duties;
 pub mod stream;
 pub mod user;
 pub mod walk;
@@ -707,5 +709,28 @@ mod tests {
             "readers must see no command of the batch before all of them apply"
         );
         assert_eq!(lr.read(|probe| probe.applied), 3);
+    }
+
+    #[test]
+    fn given_a_writer_and_a_reader_when_formatting_should_show_which_holds_the_write_handle() {
+        let writer: LeftRight<Counter, CounterCmd> = Counter::default().into();
+        let reader = LeftRight::<Counter, CounterCmd>::from_factory(writer.factory());
+
+        assert!(format!("{writer:?}").contains("WriteCell"), "{writer:?}");
+        assert!(!format!("{reader:?}").contains("WriteCell"), "{reader:?}");
+        let refusal = reader.try_apply(CounterCmd::Inc).unwrap_err().to_string();
+        assert!(refusal.contains("reader-only"), "{refusal}");
+    }
+
+    #[test]
+    fn given_observed_ids_when_allocating_should_hand_out_only_ids_above_every_one_seen() {
+        let allocator = ConsensusGroupAllocator::new(5);
+        assert_eq!(allocator.highest(), 5);
+
+        allocator.observe(7);
+        allocator.observe(6);
+        assert_eq!(allocator.highest(), 7, "a lower id must not lower the mark");
+        assert_eq!(allocator.allocate_many(2), [8, 9]);
+        assert_eq!(allocator.highest(), 9);
     }
 }

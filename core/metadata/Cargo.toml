@@ -62,6 +62,8 @@ twox-hash = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+clock = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
 # Seeds root the way the simulator does, so it needs that feature.

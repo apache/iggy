@@ -39,6 +39,7 @@ use std::io;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Length of every preamble, in bytes.
 pub const PREAMBLE_LEN: usize = 8;
 const PREAMBLE_MAGIC: u32 = u32::from_le_bytes(*b"IGRL");
 const PREAMBLE_VERSION: u8 = 1;
@@ -54,46 +55,67 @@ pub const JOIN_PREAMBLE: [u8; PREAMBLE_LEN] = {
 /// magic `u32`, version `u8`, dialer replica id `u8`, link index `u16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preamble {
+    /// Replica id of the dialer, lower than the acceptor's.
     pub dialer: u8,
+    /// Index of the link the connection carries.
     pub link: u16,
 }
 
 /// What an accepted socket opens: a static replica link or a join link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboundPreamble {
+    /// A replica link of a roster or directory peer.
     Link(Preamble),
+    /// A join link, which shard 0 serves itself.
     Join,
 }
 
 /// Why an acceptor closed a connection before delegating it.
 #[derive(Debug, Error)]
 pub enum PreambleError {
+    /// Shard 0 has no handshake context yet, so it cannot place a link.
     #[error("replica handshake context not installed on shard 0")]
     NoHandshakeContext,
+    /// Reading the preamble bytes failed.
     #[error("preamble read failed: {0}")]
     Read(#[source] io::Error),
+    /// The preamble did not arrive within the given time.
     #[error("no preamble within {0:?}")]
     TimedOut(Duration),
+    /// The first four bytes are not the preamble magic.
     #[error("not a replica link preamble (magic {0:#010x}), likely a peer on an older build")]
     BadMagic(u32),
+    /// The version byte is neither 1 nor, on the join path, 2.
     #[error("unsupported preamble version {0}")]
     BadVersion(u8),
+    /// A version 2 preamble with nonzero dialer or link bytes.
     #[error("join preamble contains nonzero dialer or link bytes")]
     InvalidJoinPreamble,
+    /// The dialer id is not lower than this node's, or is not a known peer.
     #[error(
         "dialer {dialer} is not a lower replica id of this {replica_count}-node cluster \
          (own id {self_id})"
     )]
     UnknownDialer {
+        /// Dialer id the preamble names.
         dialer: u8,
+        /// Replica id of this node.
         self_id: u8,
+        /// Upper bound of the admitted dialer ids.
         replica_count: u8,
     },
+    /// The link index is at or above the link count of this node.
     #[error("link {link} out of range, this node runs {links} links per peer")]
-    LinkOutOfRange { link: u16, links: u16 },
+    LinkOutOfRange {
+        /// Link index the preamble names.
+        link: u16,
+        /// Links per peer of this node.
+        links: u16,
+    },
 }
 
 impl Preamble {
+    /// The version 1 bytes the owner shard of the dialer writes.
     #[must_use]
     pub fn encode(self) -> [u8; PREAMBLE_LEN] {
         let mut bytes = [0u8; PREAMBLE_LEN];
@@ -176,7 +198,6 @@ impl InboundPreamble {
 /// # Errors
 ///
 /// Returns the socket error.
-#[allow(clippy::future_not_send)]
 pub async fn write_preamble(stream: &mut TcpStream, preamble: Preamble) -> io::Result<()> {
     stream.write_all(preamble.encode().to_vec()).await.0
 }
@@ -191,7 +212,6 @@ pub async fn write_preamble(stream: &mut TcpStream, preamble: Preamble) -> io::R
 ///
 /// Returns [`PreambleError::TimedOut`] past `timeout` and
 /// [`PreambleError::Read`] on a socket error or an early EOF.
-#[allow(clippy::future_not_send)]
 pub async fn read_preamble(
     stream: &mut TcpStream,
     timeout: Duration,
@@ -207,6 +227,11 @@ pub async fn read_preamble(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::replica::directory::DirectoryPeer;
@@ -318,6 +343,7 @@ mod tests {
         const LEARNER_ID: u8 = 6;
         let directory = PeerDirectory::default();
         directory.replace([5, 7].map(|slot| DirectoryPeer {
+            certificate: None,
             slot,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 1)),
             storage_incarnation: StorageIncarnation::from(7),

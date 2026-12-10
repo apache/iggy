@@ -42,9 +42,13 @@ pub const CONFIRMATION_SIZE: usize = 20;
 /// Replicated topics accept these writes; Persisted adds crash-safe receipts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendMessagesConfirmationResponse {
+    /// Numeric id of the stream.
     pub stream_id: u32,
+    /// Numeric id of the topic within the stream.
     pub topic_id: u32,
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Offset of the first message written to the partition.
     pub base_offset: u64,
 }
 
@@ -95,6 +99,7 @@ impl WireDecode for SendMessagesConfirmationResponse {
 /// entry itself being frozen at 20 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendMessagesResponse {
+    /// One confirmation per written partition. Empty supplies no offsets.
     pub confirmations: Vec<SendMessagesConfirmationResponse>,
 }
 
@@ -103,7 +108,11 @@ impl WireEncode for SendMessagesResponse {
         4 + self.confirmations.len() * CONFIRMATION_SIZE
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server sends one confirmation per written partition, at most one per \
+                  request, and a decoded list came with a u32 count"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.confirmations.len() as u32);
         for confirmation in &self.confirmations {

@@ -239,8 +239,8 @@ pub enum PrimaryLookup {
 
 /// The primary of `namespace`'s group. A node storing the partition answers
 /// from its own replica, as `lookup` says. Any other node answers with the
-/// view the group's primary last reported, or the committed initial view
-/// before any report.
+/// committed epoch and the view the group's primary last reported in it, or
+/// the view the epoch started in before any report.
 #[allow(clippy::future_not_send)]
 pub async fn partition_primary<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -261,8 +261,10 @@ where
         .mux_stm
         .streams()
         .partition_route_inputs(namespace);
-    let stored = route.as_ref().is_none_or(|(members, _, _)| {
-        members.is_none_or(|members| members.member(topology.self_replica_id).is_some())
+    let stored = route.as_ref().is_none_or(|route| {
+        route
+            .members
+            .is_none_or(|members| members.member(topology.self_replica_id).is_some())
     });
     if stored {
         let read = match lookup {
@@ -271,11 +273,15 @@ where
         };
         return shard.partition_read(namespace, read).await;
     }
-    let (members, created_view, reported) = route?;
-    // A stale view costs one NotPrimary hop; no view leaves the route empty.
-    let view = reported.unwrap_or(created_view);
-    let primary = metadata::stm::stream::primary_of(members, view, topology.replica_count)?;
-    Some(PartitionReadReply::Primary { view, primary })
+    let route = route?;
+    // A stale view costs one NotPrimary hop, no view leaves the route empty.
+    let primary =
+        metadata::stm::stream::primary_of(route.members, route.view, topology.replica_count)?;
+    Some(PartitionReadReply::Primary {
+        configuration_epoch: route.configuration_epoch,
+        view: route.view,
+        primary,
+    })
 }
 
 pub fn resolve_partition_namespace<B, MJ, S, SB>(
@@ -540,6 +546,7 @@ mod tests {
             matches!(
                 route,
                 Some(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: CREATED_VIEW,
                     primary: 2,
                 })
