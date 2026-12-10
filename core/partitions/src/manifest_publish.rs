@@ -38,16 +38,18 @@
 //! interval is stored once the interval passed, with or without another
 //! change.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, ObjectStore, ObjectStoreError, PartitionManifest, PutBody,
-    PutOptions, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
-    TierScopeToken,
+    KeyLayout, ManifestError, ManifestSegment, ObjectPrefix, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -81,6 +83,9 @@ pub const MANIFEST_RETRY_AFTER_MAX: Duration = Duration::from_mins(1);
 /// cancelled first.
 pub type ManifestPublishOutcome = Result<Result<(), ObjectStoreError>, TierJobCancelled>;
 
+#[derive(Clone, Default)]
+pub struct ManifestReceipt(Rc<RefCell<Option<(ObjectPrefix, ManifestProgress, String)>>>);
+
 /// Stores the manifests of a shard's partitions, behind a pointer, so the
 /// shard does not carry the executor's type.
 pub trait ManifestPublisher {
@@ -91,6 +96,15 @@ pub trait ManifestPublisher {
         manifest: PartitionManifest,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome>;
+
+    fn publish_with_receipt(
+        &self,
+        manifest: PartitionManifest,
+        scope: TierScopeToken,
+        _receipt: ManifestReceipt,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish(manifest, scope)
+    }
 }
 
 /// Publishes through a tier executor, in its upload class.
@@ -116,11 +130,60 @@ impl<E> ExecutorManifestPublisher<E> {
     }
 }
 
+impl<E> ExecutorManifestPublisher<E> {
+    #[allow(clippy::future_not_send)]
+    async fn publication_mode(
+        store: &impl ObjectStore,
+        key: &str,
+        manifest: &PartitionManifest,
+    ) -> Result<PutMode, ObjectStoreError> {
+        let read = match store.get_range(key, 0..u64::MAX).await {
+            Ok(read) => read,
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(PutMode::IfAbsent),
+            Err(ObjectStoreError::InvalidRange { .. }) => {
+                let head = store.head(key).await?;
+                if head.size == 0 {
+                    return Ok(PutMode::IfMatch(head.etag));
+                }
+                return Err(ObjectStoreError::PreconditionFailed {
+                    key: key.to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        match PartitionManifest::decode(&read.bytes) {
+            Ok(stored) if stored.prefix == manifest.prefix => {
+                if stored.trim_point > manifest.trim_point
+                    || ManifestProgress::from(&stored) > ManifestProgress::from(manifest)
+                {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Err(error @ ManifestError::UnsupportedVersion(_)) => {
+                return Err(ObjectStoreError::Malformed(error.to_string()));
+            }
+            _ => warn!(%key, "replacing a damaged or misplaced partition manifest"),
+        }
+        Ok(PutMode::IfMatch(read.etag))
+    }
+}
+
 impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
     fn publish(
         &self,
         manifest: PartitionManifest,
         scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish_with_receipt(manifest, scope, ManifestReceipt::default())
+    }
+
+    fn publish_with_receipt(
+        &self,
+        manifest: PartitionManifest,
+        scope: TierScopeToken,
+        receipt: ManifestReceipt,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
         let key = self.layout.manifest_key(&manifest.prefix);
         let body = manifest.encode();
@@ -128,11 +191,30 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
+                let progress = ManifestProgress::from(&manifest);
+                let cached = receipt
+                    .0
+                    .borrow_mut()
+                    .take()
+                    .filter(|(prefix, _, _)| *prefix == manifest.prefix);
+                let mode = if let Some((_, stored, etag)) = cached {
+                    if stored > progress || stored.trim_point > progress.trim_point {
+                        return Err(ObjectStoreError::PreconditionFailed { key });
+                    }
+                    PutMode::IfMatch(etag)
+                } else {
+                    Self::publication_mode(&*store, &key, &manifest).await?
+                };
                 let options = PutOptions {
+                    mode,
                     crc32c: Some(crc32c::crc32c(&body)),
                     ..PutOptions::default()
                 };
-                store.put(&key, PutBody::from_bytes(body), &options).await
+                let etag = store
+                    .put_with_etag(&key, PutBody::from_bytes(body), &options)
+                    .await?;
+                *receipt.0.borrow_mut() = etag.map(|etag| (manifest.prefix, progress, etag));
+                Ok(())
             })
             .boxed_local()
     }
@@ -192,6 +274,7 @@ impl PartialOrd for ManifestProgress {
 /// Nothing here is persisted.
 #[derive(Default)]
 pub struct ManifestPublishes {
+    receipt: Option<ManifestReceipt>,
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
@@ -367,6 +450,15 @@ where
             && self.takes_messages_of_its_topic()
     }
 
+    #[must_use]
+    pub fn manifest_receipt(&mut self) -> ManifestReceipt {
+        self.manifest_publishes
+            .get_or_insert_default()
+            .receipt
+            .get_or_insert_default()
+            .clone()
+    }
+
     /// Whether this replica is the primary of a partition that places its
     /// batches and no pass ran over it in this view. Until its first publish,
     /// a reader finds the manifest an earlier primary stored, which may list
@@ -375,7 +467,7 @@ where
     pub fn manifest_awaits_first_pass(&self) -> bool {
         self.places_batches()
             && self.publishes_manifest()
-            && self.manifest_publishes.view != Some(self.consensus().view())
+            && self.manifest_publishes_in_current_view().is_none()
     }
 
     /// When this replica, the primary of a partition that places its
@@ -388,11 +480,9 @@ where
     /// not publish.
     #[must_use]
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
-        let publishes = &self.manifest_publishes;
-        let owes = publishes.running.is_none()
-            && self.places_batches()
-            && publishes.view == Some(self.consensus().view())
-            && self.publishes_manifest();
+        let publishes = self.manifest_publishes_in_current_view()?;
+        let owes =
+            publishes.running.is_none() && self.places_batches() && self.publishes_manifest();
         if !owes {
             return None;
         }
@@ -405,10 +495,11 @@ where
     /// passed by `now` since the last store started.
     #[must_use]
     pub fn manifest_store_held(&self, now: IggyTimestamp) -> bool {
-        let publishes = &self.manifest_publishes;
+        let Some(publishes) = self.manifest_publishes_in_current_view() else {
+            return false;
+        };
         publishes.running.is_none()
             && self.places_batches()
-            && publishes.view == Some(self.consensus().view())
             && publishes
                 .next_store_at()
                 .is_some_and(|next| now.as_micros() < next)
@@ -431,13 +522,20 @@ where
         now: IggyTimestamp,
     ) -> Option<(u64, PartitionManifest, TierScopeToken)> {
         if !self.publishes_manifest() {
-            self.manifest_publishes = ManifestPublishes::default();
+            self.manifest_publishes = None;
             return None;
         }
         let manifest = self.manifest(now)?;
         let progress = ManifestProgress::from(&manifest);
         let paced = self.places_batches();
-        let publishes = self.manifest_publishes_of_this_view();
+        let view = self.consensus().view();
+        let publishes = self.manifest_publishes.get_or_insert_default();
+        if publishes.view != Some(view) {
+            **publishes = ManifestPublishes {
+                view: Some(view),
+                ..ManifestPublishes::default()
+            };
+        }
         if publishes.running.is_some()
             || (publishes.published == Some(progress) && !publishes.repeat_due(now))
             || (paced
@@ -451,8 +549,8 @@ where
         let token = scope.token();
         self.manifest_publish_jobs += 1;
         let id = self.manifest_publish_jobs;
-        self.manifest_publishes.running = Some((id, progress, scope));
-        self.manifest_publishes.started_at = Some(now);
+        publishes.running = Some((id, progress, scope));
+        publishes.started_at = Some(now);
         Some((id, manifest, token))
     }
 
@@ -470,24 +568,26 @@ where
         outcome: &ManifestPublishOutcome,
         now: IggyTimestamp,
     ) -> bool {
-        let awaited = self
-            .manifest_publishes
+        let Some(publishes) = &self.manifest_publishes else {
+            return false;
+        };
+        let awaited = publishes
             .running
             .as_ref()
             .is_some_and(|(running, _, _)| *running == id);
         if !awaited {
             return false;
         }
-        if !self.publishes_manifest()
-            || self.manifest_publishes.view != Some(self.consensus().view())
-        {
-            self.manifest_publishes = ManifestPublishes::default();
+        if !self.publishes_manifest() || publishes.view != Some(self.consensus().view()) {
+            self.manifest_publishes = None;
             return false;
         }
         let namespace_raw = self.namespace().inner();
         let view = self.consensus().view();
         let long_term = self.places_batches().then(|| self.long_term_progress());
-        let publishes = &mut self.manifest_publishes;
+        let Some(publishes) = &mut self.manifest_publishes else {
+            return false;
+        };
         let Some((_, progress, _scope)) = publishes.running.take() else {
             return false;
         };
@@ -536,7 +636,8 @@ where
         let now = now.as_micros();
         IggyTimestamp::from(
             self.manifest_publishes
-                .next_store_at()
+                .as_deref()
+                .and_then(ManifestPublishes::next_store_at)
                 .map_or(now, |next| next.max(now)),
         )
     }
@@ -544,9 +645,7 @@ where
     /// What the manifest this view last stored holds, `None` before its
     /// first one.
     pub(crate) fn stored_manifest_progress(&self) -> Option<ManifestProgress> {
-        self.manifest_publishes
-            .published
-            .filter(|_| self.manifest_publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes_in_current_view()?.published
     }
 
     /// Whether the manifest this view last stored already leaves out every
@@ -556,11 +655,8 @@ where
         let Some(trim_point) = self.chain_trim_point() else {
             return true;
         };
-        self.manifest_publishes.view == Some(self.consensus().view())
-            && self
-                .manifest_publishes
-                .published
-                .is_some_and(|published| published.trim_point >= Some(trim_point))
+        self.stored_manifest_progress()
+            .is_some_and(|published| published.trim_point >= Some(trim_point))
     }
 
     /// Whether this replica is the one that deletes the partition's objects
@@ -571,17 +667,10 @@ where
         self.deletes_objects() && !self.manifest_covers_trim_point()
     }
 
-    /// The publish state of the current view. What an earlier view left is
-    /// dropped, and its job cancelled.
-    fn manifest_publishes_of_this_view(&mut self) -> &mut ManifestPublishes {
-        let view = self.consensus().view();
-        if self.manifest_publishes.view != Some(view) {
-            self.manifest_publishes = ManifestPublishes {
-                view: Some(view),
-                ..ManifestPublishes::default()
-            };
-        }
-        &mut self.manifest_publishes
+    fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
+        self.manifest_publishes
+            .as_deref()
+            .filter(|publishes| publishes.view == Some(self.consensus().view()))
     }
 }
 

@@ -5745,7 +5745,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.4"
+version = "0.12.1-edge.5"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -5848,7 +5848,7 @@ dependencies = [
 
 [[package]]
 name = "iggy-cli"
-version = "0.15.1-edge.3"
+version = "0.15.1-edge.4"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -5912,6 +5912,7 @@ name = "iggy-gateway-kafka"
 version = "0.2.1-edge.2"
 dependencies = [
  "arc-swap",
+ "argon2",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -6000,7 +6001,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_binary_protocol"
-version = "0.12.1-edge.4"
+version = "0.12.1-edge.5"
 dependencies = [
  "aligned-vec",
  "bytemuck",
@@ -6015,7 +6016,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_common"
-version = "0.12.1-edge.4"
+version = "0.12.1-edge.5"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -10080,7 +10081,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.3"
+version = "0.10.1-edge.4"
 dependencies = [
  "ahash",
  "arc-swap",

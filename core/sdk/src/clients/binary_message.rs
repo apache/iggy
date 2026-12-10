@@ -192,7 +192,7 @@ mod tests {
     use iggy_binary_protocol::codes::POLL_MESSAGES_DEFERRED_CODE;
     use iggy_binary_protocol::requests::messages::DeferredPollMessagesRequest;
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, PollMessagesResponseHeader,
+        PartitionEpochRouteResponse, PollMessagesResponseHeader,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode};
     use iggy_common::{Aes256GcmEncryptor, EncryptorKind, IggyDuration, PartitionContext};
@@ -207,8 +207,9 @@ mod tests {
     /// A cluster of one replica that routes the partition.
     fn routed_cluster() -> Arc<FakeCluster> {
         let cluster = FakeCluster::new(1);
-        *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             incarnation: 7,
+            configuration_epoch: 0,
             metadata_op: 11,
             view: 0,
             partitions_count: 1,

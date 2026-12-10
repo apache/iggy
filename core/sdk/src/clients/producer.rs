@@ -1180,7 +1180,7 @@ mod tests {
     };
     use iggy_binary_protocol::requests::messages::SendMessagesHeader;
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, SendMessagesConfirmationResponse,
+        PartitionEpochRouteResponse, SendMessagesConfirmationResponse,
         SendMessagesResponse as WireSendMessagesResponse,
     };
     use iggy_binary_protocol::responses::streams::StreamResponse;
@@ -1199,8 +1199,9 @@ mod tests {
 
     async fn connected_producer() -> (Arc<FakeCluster>, IggyProducer) {
         let cluster = FakeCluster::new(1);
-        *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             incarnation: 7,
+            configuration_epoch: 0,
             metadata_op: 11,
             view: 0,
             partitions_count: 1,

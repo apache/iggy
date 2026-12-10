@@ -79,13 +79,14 @@ pub const fn make_commit(view: u32, replica: u8, counter: u64) -> CommitEntry {
         counter,
         HeartbeatState::Busy,
         replica,
+        0,
     )
 }
 
 /// A `CommitReply` entry from member `replica` echoing `counter` in `view`.
 #[must_use]
 pub const fn make_commit_reply(view: u32, replica: u8, counter: u64) -> CommitReplyEntry {
-    CommitReplyEntry::new(METADATA_GROUP, 0, view, counter, replica)
+    CommitReplyEntry::new(METADATA_GROUP, 0, view, counter, replica, 0)
 }
 
 /// A `StartViewChange` from `replica` that votes for `view`.

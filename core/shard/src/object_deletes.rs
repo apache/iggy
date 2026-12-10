@@ -28,10 +28,11 @@
 
 use crate::shards_table::ShardsTable;
 use crate::{FinishedObjectDelete, IggyShard, LifecycleFrame, ShardFrame};
-use consensus::PartitionsHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::ObjectDeleter;
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
@@ -84,7 +85,9 @@ where
         created_revision: u64,
         now: IggyTimestamp,
         committed_up_to: u64,
-    ) {
+    ) where
+        M: StreamsFrontend,
+    {
         let Some(deleter) = self.object_deleter.borrow().clone() else {
             return;
         };
@@ -95,6 +98,13 @@ where
             self.on_object_delete_finished(finished);
         }
 
+        if self.plane.metadata().mux_stm.streams().read(|inner| {
+            inner
+                .partition_transition(namespace, created_revision)
+                .is_some()
+        }) {
+            return;
+        }
         // Looked up first: a job that cannot report back is not started.
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;

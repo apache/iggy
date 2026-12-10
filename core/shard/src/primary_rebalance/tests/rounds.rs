@@ -33,6 +33,7 @@ fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiv
             PartitionPlacementView {
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
                 view: PARTITION_VIEW,
             }
         })
@@ -119,6 +120,7 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
         .map(|plan| PartitionPlacementView {
             namespace: plan.namespace,
             created_revision: plan.created_revision,
+            configuration_epoch: 0,
             view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
         })
         .collect();
@@ -301,6 +303,7 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
                             0,
                             HeartbeatState::Busy,
                             1,
+                            0,
                         )],
                     )
                     .unwrap(),
@@ -424,7 +427,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             _ => unreachable!(),
         }
         invalid.tiered_storage_ready = 1;
-        state.observe_peer(consensus.members(), &invalid, Instant::now());
+        state.observe_peer(&consensus.members(), &invalid, Instant::now());
         assert_eq!(
             state.peers[usize::from(TARGET)].ready_at,
             Some(previous),
@@ -441,12 +444,12 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             "{changed}"
         );
         state.peers[usize::from(TARGET)].sent_at = Some(Instant::now());
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         let accepted_at = state.peers[usize::from(TARGET)].ready_at;
         assert!(accepted_at.is_some_and(|ready| ready > previous));
         assert_eq!(state.peers[usize::from(TARGET)].nonce, None);
         reply.ready = 0;
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         assert_eq!(state.peers[usize::from(TARGET)].ready_at, accepted_at);
         reply.ready = 1;
     }
