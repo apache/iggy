@@ -40,7 +40,6 @@ async fn given_the_shared_memory_link_when_the_server_boots_should_keep_its_umas
     // The name is part of a key that the whole host shares.
     let name = format!("boot-{}", std::process::id());
     let overrides = HashMap::from([
-        ("ipc.enabled".to_owned(), "true".to_owned()),
         ("ipc.name".to_owned(), name),
         ("sharding.cpu_allocation".to_owned(), SHARDS.to_owned()),
     ]);

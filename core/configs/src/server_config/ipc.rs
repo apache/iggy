@@ -36,9 +36,10 @@ use std::fmt::{Display, Formatter};
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(default, deny_unknown_fields)]
 pub struct IpcConfig {
-    /// Whether the server opens the link. Off by default, and Linux only.
-    /// It needs `tcp.enabled`, because a client joins the link through its
-    /// TCP connection.
+    /// Whether the server opens the link. On by default. The link stays off
+    /// on a system that is not Linux, without `tcp.enabled` (a client joins
+    /// the link through its TCP connection), and with a TCP port of 0 and an
+    /// empty [`Self::name`]. The boot logs a warning for each of these.
     pub enabled: bool,
     /// Replaces the TCP port in the name of the link. Empty leaves the port
     /// in the name. At most [`MAX_IPC_NAME_LEN`] bytes of ASCII letters,
@@ -87,11 +88,6 @@ impl Validatable<ConfigurationError> for IpcConfig {
             eprintln!("{COMPONENT} ipc.chunk_size ({chunk_size} bytes) does not fit in u32");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
-
-        if self.enabled && cfg!(not(target_os = "linux")) {
-            eprintln!("{COMPONENT} ipc.enabled = true is supported on Linux only");
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
         Ok(())
     }
 }
@@ -132,7 +128,7 @@ mod tests {
     fn given_no_keys_when_taking_the_default_should_match_the_shipped_config() {
         let config = IpcConfig::default();
 
-        assert!(!config.enabled);
+        assert!(config.enabled);
         assert_eq!(config.name, "");
         assert_eq!(config.chunk_size.as_bytes_u64(), 64 * 1024);
         config.validate().expect("the shipped section validates");
@@ -194,20 +190,13 @@ mod tests {
     }
 
     #[test]
-    fn given_an_enabled_link_when_validating_should_accept_on_linux_only() {
-        let config = IpcConfig {
-            enabled: true,
-            ..IpcConfig::default()
+    fn given_a_disabled_link_with_a_bad_value_when_validating_should_reject() {
+        let disabled = |config: IpcConfig| IpcConfig {
+            enabled: false,
+            ..config
         };
 
-        assert_eq!(config.validate().is_ok(), cfg!(target_os = "linux"));
-    }
-
-    #[test]
-    fn given_a_disabled_link_with_a_bad_value_when_validating_should_reject() {
-        assert!(!IpcConfig::default().enabled);
-
-        assert!(named("orders 1").validate().is_err());
-        assert!(with_chunk_size(0).validate().is_err());
+        assert!(disabled(named("orders 1")).validate().is_err());
+        assert!(disabled(with_chunk_size(0)).validate().is_err());
     }
 }

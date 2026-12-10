@@ -74,13 +74,6 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.ipc.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
         })?;
-        if self.ipc.enabled && !self.tcp.enabled {
-            eprintln!(
-                "{COMPONENT} ipc.enabled = true requires tcp.enabled = true, because a client \
-                 joins the link through its TCP connection"
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
         self.validate_session_timeouts()
     }
 }
@@ -729,23 +722,16 @@ mod tests {
         }
     }
 
+    /// The link is on by default, and the boot keeps it off without the TCP
+    /// listener and on a system that is not Linux. So neither case may refuse
+    /// boot.
     #[test]
-    fn given_an_enabled_ipc_link_when_validating_should_require_the_tcp_listener() {
-        const TCP_OFF: &str = "[tcp]\nenabled = false\n";
-        const IPC_ON: &str = "[ipc]\nenabled = true\n";
+    fn given_the_link_on_without_the_tcp_listener_when_validating_should_accept() {
+        let config = config_with_override("[tcp]\nenabled = false\n[ipc]\nenabled = true\n");
 
-        // TCP off alone is valid, so the next row fails for the pair only.
-        assert!(config_with_override(TCP_OFF).validate().is_ok());
-        assert!(
-            config_with_override(&format!("{TCP_OFF}{IPC_ON}"))
-                .validate()
-                .is_err(),
-            "no client can reach a link without the TCP listener"
-        );
-        assert_eq!(
-            config_with_override(IPC_ON).validate().is_ok(),
-            cfg!(target_os = "linux")
-        );
+        config
+            .validate()
+            .expect("the boot keeps the link off without the TCP listener");
     }
 
     #[test]

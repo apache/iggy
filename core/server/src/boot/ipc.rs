@@ -17,8 +17,8 @@
 
 //! Boot hooks of the shared memory link for local clients.
 //!
-//! The link exists on Linux only. On another target the configuration
-//! refuses `ipc.enabled`, so the hooks do nothing there.
+//! The link exists on Linux only. On another target [`prepare`] logs a
+//! warning when `ipc.enabled` is set, and the hooks do nothing.
 
 // On another target each hook keeps the signature of Linux over an empty
 // body.
@@ -46,6 +46,8 @@ use shard::coordinator::ShardZeroCoordinator;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+#[cfg(not(target_os = "linux"))]
+use tracing::warn;
 
 /// The boot value of the link, and the side of one shard in the wait of
 /// shard 0 for the endpoints of its peers.
@@ -71,7 +73,9 @@ pub(in crate::boot) fn prepare(config: &ServerConfig) -> Result<Option<u64>, Ser
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = config;
+        if config.ipc.enabled {
+            warn!("the shared memory link stays off: it works on Linux only");
+        }
         Ok(None)
     }
 }

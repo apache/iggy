@@ -1241,12 +1241,12 @@ mod tests {
     /// The shipped file sets `[ipc]`, so the table is taken out to stand for a
     /// file written before the section.
     #[test]
-    fn given_a_config_file_without_ipc_when_loading_should_leave_the_link_off() {
+    fn given_a_config_file_without_ipc_when_loading_should_turn_the_link_on() {
         let cfg: ServerConfig = Figment::from(Serialized::defaults(shipped_without_ipc()))
             .extract()
             .expect("a file without [ipc] deserializes");
 
-        assert!(!cfg.ipc.enabled);
+        assert!(cfg.ipc.enabled);
         assert_eq!(cfg.ipc.name, "");
         assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 64 * 1024);
         cfg.validate().expect("a config without ipc validates");
@@ -1259,7 +1259,7 @@ mod tests {
             .extract()
             .expect("a partial [ipc] table deserializes");
 
-        assert!(!cfg.ipc.enabled);
+        assert!(cfg.ipc.enabled);
         assert_eq!(cfg.ipc.name, "orders-1");
         assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 64 * 1024);
     }
@@ -1278,16 +1278,16 @@ mod tests {
     #[serial_test::serial]
     fn given_ipc_env_vars_when_loading_should_override_the_file() {
         let cfg = load_with_env_vars(&[
-            ("IGGY_IPC_ENABLED", "true"),
+            ("IGGY_IPC_ENABLED", "false"),
             ("IGGY_IPC_NAME", "orders-1"),
             ("IGGY_IPC_CHUNK_SIZE", "128 KiB"),
         ])
         .expect("config with the ipc env overrides deserializes");
 
-        assert!(cfg.ipc.enabled);
+        assert!(!cfg.ipc.enabled);
         assert_eq!(cfg.ipc.name, "orders-1");
         assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 128 * 1024);
-        assert_eq!(cfg.validate().is_ok(), cfg!(target_os = "linux"));
+        cfg.validate().expect("the ipc env overrides validate");
     }
 
     #[test]

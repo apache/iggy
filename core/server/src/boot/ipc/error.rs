@@ -32,10 +32,6 @@ use thiserror::Error;
 pub enum IpcBootError {
     #[error("the key of the shared memory link is invalid: {0}")]
     Name(#[from] NameError),
-    #[error(
-        "ipc.enabled needs ipc.name when the TCP port is 0, because the port names the link before a listener binds"
-    )]
-    PortUnknown,
     #[error("ipc.chunk_size of {0} bytes does not fit this target")]
     ChunkSize(u64),
     #[error("ipc.chunk_size gives invalid limits for the shared memory link: {0}")]

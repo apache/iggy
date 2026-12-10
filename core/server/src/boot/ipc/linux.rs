@@ -70,6 +70,13 @@ pub(super) fn prepare(config: &ServerConfig) -> Result<Option<u64>, ServerError>
     if !config.ipc.enabled {
         return Ok(None);
     }
+    if !config.tcp.enabled {
+        warn!(
+            "the shared memory link stays off: it needs tcp.enabled, because a client joins \
+             the link through its TCP connection"
+        );
+        return Ok(None);
+    }
     let ipc_config = server_config();
     let sweep = sweep_dead_nodes::<ServerService>(&ipc_config).map_err(IpcBootError::Nodes)?;
     if sweep.cleaned > 0 || sweep.failed > 0 {
@@ -112,7 +119,15 @@ pub(super) async fn start_shard(
     let Some((boot, endpoints)) = boot else {
         return Ok(None);
     };
-    let key = server_key(config, topology)?;
+    let Some(key) = server_key(config, topology)? else {
+        if bus.shard_id() == 0 {
+            warn!(
+                "the shared memory link stays off: with a TCP port of 0 it needs ipc.name, \
+                 because the port names the link before a listener binds"
+            );
+        }
+        return Ok(None);
+    };
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
     match endpoints {
         BootstrapBarrier::Waiter { ready_tx } => {
@@ -201,18 +216,21 @@ pub(super) fn start_listener(
 /// A client builds the key from the roster reply, so the key has the
 /// cluster name and the replica id of that reply. The key needs its
 /// instance before any listener binds, so a TCP port that the OS picks
-/// cannot name the link.
-fn server_key(config: &ServerConfig, topology: &TcpTopology) -> Result<ServerKey, IpcBootError> {
+/// cannot name the link. `None` then, unless `ipc.name` names it.
+fn server_key(
+    config: &ServerConfig,
+    topology: &TcpTopology,
+) -> Result<Option<ServerKey>, IpcBootError> {
     let port = topology.client_listen_addr.port();
     if config.ipc.name.is_empty() && port == 0 {
-        return Err(IpcBootError::PortUnknown);
+        return Ok(None);
     }
     let instance = Instance::new(&config.ipc.name, port)?;
-    Ok(ServerKey::new(
+    Ok(Some(ServerKey::new(
         advertised_cluster_name(&config.cluster),
         topology.self_replica_id,
         &instance,
-    )?)
+    )?))
 }
 
 fn stream_limits(config: &ServerConfig) -> Result<StreamLimits, IpcBootError> {

@@ -153,7 +153,7 @@ For the full getting started tutorial, see [Getting Started](/docs/introduction/
 
 ## Shared memory link
 
-A TCP client can move its connection to a server on the same host to shared memory. The link is off by default. It needs Linux and the cargo feature `ipc`:
+A TCP client can move its connection to a server on the same host to shared memory. By default, the client does not ask for the link. It needs Linux and the cargo feature `ipc`:
 
 ```bash
 cargo add iggy --features ipc
@@ -174,7 +174,7 @@ let client = IggyClientBuilder::new()
     .build()?;
 ```
 
-The server must have the link on. Client and server must meet the [requirements](/docs/server/networking#requirements) of the link.
+The server has the link on by default. Client and server must meet the [requirements](/docs/server/networking#requirements) of the link.
 
 The client always connects and signs in over TCP first. In a cluster, the client has one connection to each server. These connections then try to move to the link, one at a time. After one of them moved, the others stay on TCP and do not try. A client shares a host with at most one server of a cluster, for example a gateway or a connectors runtime next to one server, so it keeps at most one connection on the link. `disconnect()` followed by `connect()` lets the connections try again. Requests keep using TCP until the link is ready. The link is independent of TLS. The TCP connection still authenticates first, but the link does not encrypt data. Every process that runs under the same OS user can read the shared memory of a connection.
 
