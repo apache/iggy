@@ -23,12 +23,16 @@ use iggy_common::Identifier;
 use iggy_common::delete_partitions::DeletePartitions;
 use tracing::{Level, event};
 
+/// Deletes partitions of a topic.
 pub struct DeletePartitionsCmd {
     delete_partitions: DeletePartitions,
 }
 
 impl DeletePartitionsCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, partitions_count: u32) -> Self {
+    /// Creates the command that deletes `partitions_count` partitions of topic
+    /// `topic_id` of stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier, partitions_count: u32) -> Self {
         Self {
             delete_partitions: DeletePartitions {
                 stream_id,
@@ -45,7 +49,7 @@ impl CliCommand for DeletePartitionsCmd {
         let mut partitions = String::from("partition");
         if self.delete_partitions.partitions_count > 1 {
             partitions.push('s');
-        };
+        }
 
         format!(
             "delete {} {partitions} for topic with ID: {} and stream with ID: {}",
@@ -59,7 +63,7 @@ impl CliCommand for DeletePartitionsCmd {
         let mut partitions = String::from("partition");
         if self.delete_partitions.partitions_count > 1 {
             partitions.push('s');
-        };
+        }
 
         client
             .delete_partitions(

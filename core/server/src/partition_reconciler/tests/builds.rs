@@ -365,15 +365,15 @@ async fn given_only_backed_off_add_when_reconciling_should_skip_until_retry_is_d
             .sum::<u32>()
     };
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "the stream key does not open here");
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "a backed-off build must wait for its retry");
 
     for record in ctx.failure_state.borrow_mut().values_mut() {
         record.next_retry_at = Instant::now();
     }
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 2, "a due retry must build again");
 }
 
@@ -619,7 +619,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let stats = fetch_partition_build_inputs(&ctx, ns)
         .expect("materialised namespace has stats")
@@ -633,7 +633,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     stats.increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert_eq!(
@@ -661,7 +661,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let inputs = fetch_partition_build_inputs(&ctx, ns).expect("materialised namespace has stats");
     let (stats, partition) = (inputs.stats, inputs.metadata);
@@ -681,7 +681,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
         .increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert!(
@@ -721,7 +721,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         ctx.shard.has_staged_insert_owned(ns),
         "the first pass must leave an unapplied InsertOwned to guard against"
@@ -729,7 +729,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
 
     // Second pass while that op is still queued: `partitions.contains(ns)`
     // is false, so only the staged-op guard can stop the rebuild.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
 
     ctx.shard.apply_reconcile_ops();
     assert_eq!(

@@ -558,8 +558,11 @@ async fn given_a_caller_that_gave_up_after_a_refusal_when_entering_the_lane_shou
     f.script_sends([Answer::Refuse(IggyError::TransientNotAccepted)]);
     // The lookup after the refusal never ends, so the caller gives up
     // there.
-    f.cluster
-        .script(&endpoint(2), GET_PARTITION_ROUTE_CODE, [Answer::Silence]);
+    f.cluster.script(
+        &endpoint(2),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [Answer::Silence],
+    );
 
     let gave_up = timeout(CALLER_TIMEOUT, f.send_messages()).await;
     f.send_messages().await.unwrap();
@@ -577,7 +580,7 @@ async fn given_replicas_that_refuse_every_lookup_when_the_deadline_passes_should
         for replica in 0..REPLICAS {
             f.cluster.script(
                 &endpoint(replica),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 repeat_n(Answer::Refuse(refusal.clone()), ENDLESS),
             );
         }

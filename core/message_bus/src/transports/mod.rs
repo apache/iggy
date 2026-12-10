@@ -96,7 +96,11 @@ use std::net::SocketAddr;
 /// Inbound listener. The accept loops in [`crate::replica::listener`]
 /// and [`crate::client_listener`] invoke `accept` inside a `select!`
 /// against the bus-wide shutdown token.
-#[allow(async_fn_in_trait)]
+#[expect(
+    async_fn_in_trait,
+    reason = "implementors and callers run on one compio shard thread, so the futures need \
+              no `Send` bound"
+)]
 pub trait TransportListener {
     /// Connection type produced by this listener.
     type Conn: TransportConn;
@@ -170,7 +174,11 @@ pub struct ActorContext {
 ///
 /// `'static` so the conn can move into a `compio::runtime::spawn`'d
 /// task.
-#[allow(async_fn_in_trait)]
+#[expect(
+    async_fn_in_trait,
+    reason = "implementors and callers run on one compio shard thread, so the futures need \
+              no `Send` bound"
+)]
 pub trait TransportConn: 'static {
     /// Take ownership of the connection, drive its internal reader and
     /// writer tasks until shutdown, EOF, or an unrecoverable I/O error.
@@ -240,6 +248,11 @@ pub(crate) mod batch_test_support {
 
     /// Every later write on `fd` fails with `EPIPE`, while reads still wait
     /// for the peer.
+    #[expect(
+        unsafe_code,
+        reason = "shutdown(2) changes only the state of the socket that the caller's stream \
+                  owns and keeps open"
+    )]
     pub fn shut_down_writes(fd: RawFd) {
         // SAFETY: shutdown(2) changes only the state of the socket that the
         // caller's stream owns and keeps open.

@@ -106,7 +106,66 @@ pub async fn init(
         transport(&config),
     );
 
-    if !config.path.starts_with("/") {
+    let (address, auth_token) = address_and_auth_token(&config)?;
+
+    let mut app = Router::new()
+        .route("/", get(|| async { "Iggy MCP Server" }))
+        .route(
+            "/health",
+            get(|| async { Json(serde_json::json!({ "status": "healthy" })) }),
+        )
+        .nest_service(&config.path, authenticated(service, auth_token));
+
+    if config.cors.enabled {
+        app = app.layer(configure_cors(&config.cors)?);
+    }
+
+    if !config.tls.enabled {
+        return serve_plain(address, app, &config.path);
+    }
+
+    let tls_config = RustlsConfig::from_pem_file(
+        PathBuf::from(&config.tls.cert_file),
+        PathBuf::from(&config.tls.key_file),
+    )
+    .await
+    .map_err(|error| {
+        error!("Failed to load TLS certificate or key file: {error}");
+        McpRuntimeError::HttpTls(error)
+    })?;
+
+    let listener = create_reusable_listener(address)?;
+    let local_address = listener.local_addr().map_err(|error| {
+        error!("Failed to get local address for HTTPS / TLS server: {error}");
+        McpRuntimeError::FailedToStartHttpServer
+    })?;
+    let server = axum_server::from_tcp_rustls(listener, tls_config).map_err(|error| {
+        error!("Failed to start HTTP server, error: {error}");
+        McpRuntimeError::FailedToStartHttpServer
+    })?;
+
+    info!(
+        "HTTP API (TLS) listening on: {local_address}, MCP path: {}",
+        config.path
+    );
+
+    drop(spawn(async move {
+        if let Err(error) = server
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+        {
+            error!("Failed to start MCP server, error: {error}");
+        }
+    }));
+    Ok(())
+}
+
+/// Checks the HTTP configuration. Returns the listen address and the bearer
+/// token, if the configuration has one.
+fn address_and_auth_token(
+    config: &HttpConfig,
+) -> Result<(SocketAddr, Option<BearerToken>), McpRuntimeError> {
+    if !config.path.starts_with('/') {
         error!("HTTP API path must start with '/'");
         return Err(McpRuntimeError::InvalidApiPath);
     }
@@ -138,79 +197,30 @@ pub async fn init(
         return Err(McpRuntimeError::EmptyAllowedHosts);
     }
 
-    let mut app = Router::new()
-        .route("/", get(|| async { "Iggy MCP Server" }))
-        .route(
-            "/health",
-            get(|| async { Json(serde_json::json!({ "status": "healthy" })) }),
+    Ok((address, auth_token))
+}
+
+fn serve_plain(address: SocketAddr, app: Router, path: &str) -> Result<(), McpRuntimeError> {
+    let std_listener = create_reusable_listener(address)?;
+    let local_address = std_listener.local_addr().map_err(|error| {
+        error!("Failed to get local address for HTTP server: {error}");
+        McpRuntimeError::FailedToStartHttpServer
+    })?;
+    let listener = tokio::net::TcpListener::from_std(std_listener).map_err(|e| {
+        error!("Failed to convert to tokio listener: {e}");
+        McpRuntimeError::FailedToStartHttpServer
+    })?;
+    info!("HTTP API listening on: {local_address}, MCP path: {path}");
+    drop(spawn(async move {
+        if let Err(error) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .nest_service(&config.path, authenticated(service, auth_token));
-
-    if config.cors.enabled {
-        app = app.layer(configure_cors(&config.cors)?);
-    }
-
-    if !config.tls.enabled {
-        let std_listener = create_reusable_listener(address)?;
-        let address = std_listener.local_addr().map_err(|error| {
-            error!("Failed to get local address for HTTP server: {error}");
-            McpRuntimeError::FailedToStartHttpServer
-        })?;
-        let listener = tokio::net::TcpListener::from_std(std_listener).map_err(|e| {
-            error!("Failed to convert to tokio listener: {e}");
-            McpRuntimeError::FailedToStartHttpServer
-        })?;
-        info!(
-            "HTTP API listening on: {address}, MCP path: {}",
-            config.path
-        );
-        spawn(async move {
-            if let Err(error) = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                error!("Failed to start MCP server, error: {error}");
-            }
-        });
-        return Ok(());
-    }
-
-    let tls_config = RustlsConfig::from_pem_file(
-        PathBuf::from(&config.tls.cert_file),
-        PathBuf::from(&config.tls.key_file),
-    )
-    .await
-    .map_err(|error| {
-        error!("Failed to load TLS certificate or key file: {error}");
-        McpRuntimeError::HttpTls(error)
-    })?;
-
-    let listener = create_reusable_listener(address)?;
-    let address = listener.local_addr().map_err(|error| {
-        error!("Failed to get local address for HTTPS / TLS server: {error}");
-        McpRuntimeError::FailedToStartHttpServer
-    })?;
-    let server = axum_server::from_tcp_rustls(listener, tls_config).map_err(|error| {
-        error!("Failed to start HTTP server, error: {error}");
-        McpRuntimeError::FailedToStartHttpServer
-    })?;
-
-    info!(
-        "HTTP API (TLS) listening on: {address}, MCP path: {}",
-        config.path
-    );
-
-    spawn(async move {
-        if let Err(error) = server
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
+        .await
         {
             error!("Failed to start MCP server, error: {error}");
         }
-    });
-
+    }));
     Ok(())
 }
 
@@ -307,7 +317,8 @@ mod tests {
         for (values, admitted) in cases {
             let mut headers = HeaderMap::new();
             for value in values.iter().copied() {
-                headers.append(header::AUTHORIZATION, HeaderValue::from_static(value));
+                let _: bool =
+                    headers.append(header::AUTHORIZATION, HeaderValue::from_static(value));
             }
             assert_eq!(auth_token.admits(&headers), admitted, "{values:?}");
         }

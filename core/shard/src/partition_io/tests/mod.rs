@@ -164,6 +164,7 @@ fn metadata_prepares(head: u64, view: u32) -> Vec<Message<PrepareHeader>> {
                 header.op = op;
                 header.parent = parent;
                 header.timestamp = op;
+                header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
                 header.size = u32::try_from(size).unwrap();
                 header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
                 header.checksum = header.identity_checksum();
@@ -430,11 +431,32 @@ fn test_owner_of_geo_topic<B: MessageBus + Clone + 'static>(
 fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
-    (repair_memory, repair_rings): (
+    budgets: (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut Topic),
+) -> (IoTestShard<B>, TaggedSender) {
+    test_owner_of_metadata(bus, store, budgets, |inner| {
+        shape(
+            &mut inner
+                .items
+                .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+                .expect("the stream")
+                .topics[0],
+        );
+    })
+}
+
+/// The test owner, its committed metadata shaped by `shape`.
+fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    (repair_memory, repair_rings): (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
 ) -> (IoTestShard<B>, TaggedSender) {
     let shard_id = ShardId::new(0);
     let config = PartitionsConfig {
@@ -457,7 +479,6 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     let mut inner = StreamsInner::default();
     let mut stream = Stream::default();
     let mut topic = Topic::default();
-    shape(&mut topic);
     for partition_id in 0..TEST_PARTITIONS {
         let namespace = IggyNamespace::new(0, 0, partition_id);
         let consensus = VsrConsensus::new(
@@ -491,6 +512,7 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     }
     stream.topics.insert(topic);
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
+    shape(&mut inner);
     let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);

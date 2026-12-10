@@ -16,11 +16,11 @@
   },
   "constants": {
     "protocol_version": {
-      "packed": 12291,
-      "text": "0.12.3",
+      "packed": 12292,
+      "text": "0.12.4",
       "major": 0,
       "minor": 12,
-      "patch": 3
+      "patch": 4
     },
     "protocol_version_min": {
       "packed": 12291,

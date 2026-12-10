@@ -137,7 +137,7 @@ impl ExploreQuery {
             let (key, value) = (key.as_ref(), value.as_ref());
             match key {
                 Scope::PARAM => query.scope = value.parse().unwrap_or(query.scope),
-                SEARCH_PARAM => query.search = value.to_owned(),
+                SEARCH_PARAM => value.clone_into(&mut query.search),
                 SORT_PARAM => query.sort = from_api_name(value).unwrap_or(query.sort),
                 _ => {
                     if let Some(facet) = Facet::ALL.into_iter().find(|facet| facet.param() == key)

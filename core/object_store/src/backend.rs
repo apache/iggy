@@ -38,9 +38,13 @@ use crate::store::{
 /// sit behind `dyn`. The set of providers is closed, so an enum dispatches
 /// each call instead.
 pub enum Backend {
+    /// Objects as files in a directory.
     Fs(FsStore),
+    /// Objects in an S3 bucket.
     S3(S3Store),
+    /// Objects in a Google Cloud Storage bucket.
     Gcs(GcsStore),
+    /// Objects in memory, answered after the latency of a remote store.
     MockS3(MockS3Store),
 }
 
@@ -56,6 +60,20 @@ impl ObjectStore for Backend {
             Self::S3(store) => store.put(key, body, options).await,
             Self::Gcs(store) => store.put(key, body, options).await,
             Self::MockS3(store) => store.put(key, body, options).await,
+        }
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
+        match self {
+            Self::Fs(store) => store.put_with_etag(key, body, options).await,
+            Self::S3(store) => store.put_with_etag(key, body, options).await,
+            Self::Gcs(store) => store.put_with_etag(key, body, options).await,
+            Self::MockS3(store) => store.put_with_etag(key, body, options).await,
         }
     }
 

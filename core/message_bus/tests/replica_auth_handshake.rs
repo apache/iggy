@@ -25,6 +25,18 @@
 //! possession of the cluster PSK is installed (membership, not
 //! per-replica identity).
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -78,7 +90,6 @@ fn noop_handler() -> MessageHandler {
 /// into its bus ctx, returning its bound address. Replica 1 is the
 /// acceptor (higher id) of the pair; the acceptor handshake runs in the
 /// local install path, mirroring the production owning shard.
-#[allow(clippy::future_not_send)]
 async fn spawn_acceptor(
     bus: &Rc<IggyMessageBus>,
     auth: Option<ReplicaAuth>,
@@ -88,7 +99,6 @@ async fn spawn_acceptor(
 
 /// [`spawn_acceptor`] for replica `self_id` of a `replica_count`-node
 /// cluster.
-#[allow(clippy::future_not_send)]
 async fn spawn_acceptor_as(
     bus: &Rc<IggyMessageBus>,
     self_id: u8,
@@ -101,7 +111,6 @@ async fn spawn_acceptor_as(
 
 /// Build a dialer bus (replica 0) with the given auth and start its
 /// connector toward `addr`.
-#[allow(clippy::future_not_send)]
 async fn spawn_dialer(
     bus: &Rc<IggyMessageBus>,
     auth: Option<ReplicaAuth>,
@@ -587,7 +596,10 @@ fn oversized_release_row_is_rejected_at_installation() {
 /// dialer lists. The acceptor still finds its own identity there and answers,
 /// but its MAC covers the hello it received, so the dialer refuses it.
 #[compio::test]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the altered hello is a header and one identity, 288 bytes"
+)]
 async fn authenticated_handshake_fails_when_a_relay_alters_the_hello() {
     let acceptor = Rc::new(IggyMessageBus::new(0));
     let acceptor_addr = spawn_acceptor_of_release(
@@ -1170,7 +1182,6 @@ async fn acceptor_closes_a_slow_link_one_grace_after_connect() {
 
 /// [`spawn_acceptor`] for a node that runs `release` and lists
 /// `compatible_with`.
-#[allow(clippy::future_not_send)]
 async fn spawn_acceptor_of_release(
     bus: &Rc<IggyMessageBus>,
     auth: Option<ReplicaAuth>,
@@ -1194,7 +1205,6 @@ async fn spawn_acceptor_of_release(
 
 /// [`spawn_dialer`] for a node that runs `release` and lists
 /// `compatible_with`.
-#[allow(clippy::future_not_send)]
 async fn spawn_dialer_of_release(
     bus: &Rc<IggyMessageBus>,
     auth: Option<ReplicaAuth>,
@@ -1219,7 +1229,6 @@ async fn spawn_dialer_of_release(
 
 /// Run the inbound listener on `bus`, whose handshake context
 /// is already set, and return its address.
-#[allow(clippy::future_not_send)]
 async fn spawn_listener(bus: &Rc<IggyMessageBus>) -> std::net::SocketAddr {
     let (listener, addr) = bind(loopback()).await.expect("bind acceptor");
     let token = bus.token();
@@ -1233,7 +1242,6 @@ async fn spawn_listener(bus: &Rc<IggyMessageBus>) -> std::net::SocketAddr {
 
 /// Start the connector of replica 0 on `bus`, whose handshake context is
 /// already set, toward replica 1 at `addr`.
-#[allow(clippy::future_not_send)]
 async fn spawn_connector(bus: &Rc<IggyMessageBus>, addr: std::net::SocketAddr) {
     start_connector(
         bus,
@@ -1247,7 +1255,6 @@ async fn spawn_connector(bus: &Rc<IggyMessageBus>, addr: std::net::SocketAddr) {
 
 /// Connect to `addr` and send `preamble`, the way the owner shard of a
 /// dialer starts a link.
-#[allow(clippy::future_not_send)]
 async fn connect_link(addr: std::net::SocketAddr, preamble: Preamble) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     write_preamble(&mut stream, preamble)
@@ -1259,7 +1266,7 @@ async fn connect_link(addr: std::net::SocketAddr, preamble: Preamble) -> TcpStre
 /// Build a raw `ReplicaHello` frame for link 0 for the wire-level reject
 /// tests. With `nonce` set it opens the authenticated handshake
 /// (`reserved_command[0..32]`); without, it is a legacy plaintext announce.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
 fn build_hello(
     cluster_id: u128,
     replica_id: u8,
@@ -1282,7 +1289,10 @@ fn build_hello(
 /// Build a raw unauthenticated `ReplicaHello` of replica 0 for link 0 that
 /// carries `identity` in its header and `listed`, the identities of the
 /// releases its sender lists, as its body.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the callers list a few identities, far below 4 GiB"
+)]
 fn build_hello_of_release(
     identity: [u8; auth::IDENTITY_LEN],
     listed: &[u8],
@@ -1304,7 +1314,7 @@ fn build_hello_of_release(
 
 /// Build a raw frame with an arbitrary command for the wire-level tests (used to
 /// send a wrong-command third frame in place of a `ReplicaFinish`).
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
 fn build_raw(cluster_id: u128, replica_id: u8, command: Command) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
         h.command = command;
@@ -1333,7 +1343,6 @@ fn finish_frame(
 /// handshake of replica `self_id` of a three-node cluster against
 /// `expected_peer`, the dialer a placement preamble named. The test drives
 /// the returned dialing end.
-#[allow(clippy::future_not_send)]
 async fn acceptor_link(
     self_id: u8,
     auth: Option<ReplicaAuth>,
@@ -1382,7 +1391,6 @@ fn handshake_frame_with_body(
     })
 }
 
-#[allow(clippy::future_not_send)]
 async fn assert_handshake_closed(stream: &mut TcpStream) {
     let response = compio::time::timeout(
         PREAMBLE_WAIT,
@@ -1397,12 +1405,10 @@ async fn assert_handshake_closed(stream: &mut TcpStream) {
 }
 
 /// Let an in-flight (failing) handshake run to completion on loopback.
-#[allow(clippy::future_not_send)]
 async fn settle() {
     compio::time::sleep(Duration::from_millis(400)).await;
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

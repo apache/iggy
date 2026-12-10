@@ -51,6 +51,7 @@ pub struct InlineTierExecutor<S> {
 }
 
 impl<S> InlineTierExecutor<S> {
+    /// An executor that runs every job against `store`.
     #[must_use]
     pub fn new(store: S) -> Self {
         Self {
@@ -124,6 +125,10 @@ struct WaitingJob<T: 'static> {
 impl<T: 'static> Future for WaitingJob<T> {
     type Output = Result<T, TierJobCancelled>;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a future is never polled again after it returned Ready"
+    )]
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let run = self
             .run

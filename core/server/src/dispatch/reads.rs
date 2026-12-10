@@ -39,7 +39,8 @@ use crate::dispatch::failure::{
 use crate::dispatch::fetch::fetch_messages;
 use crate::dispatch::metadata_changes::metadata_changes_reply;
 use crate::dispatch::partition::{
-    handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, resolve_deferred_poll,
+    handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
+    resolve_deferred_poll,
 };
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
@@ -61,9 +62,10 @@ use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
     GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
     GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-    GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
-    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE,
-    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
+    GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
@@ -78,7 +80,9 @@ use iggy_binary_protocol::responses::clients::client_response::ConsumerGroupInfo
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
-use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::{
+    PartitionEpochRouteResponse, PartitionRouteResponse,
+};
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
@@ -442,6 +446,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         user_id,
         address: client_address,
         metadata_watermark: watermark,
+        protocol_version,
     }: ConnectionContext,
     reply_cap: usize,
 ) where
@@ -644,11 +649,11 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 }
             }
         }
-        BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE => {
+        BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => {
             let result = if code == BIND_SESSION_CODE {
                 bind_session(shard, sessions, origin, &request).await
             } else {
-                partition_route(shard, &request, user_id, attachment, watermark).await
+                partition_route(shard, code, &request, user_id, attachment, watermark).await
             };
             match result {
                 Ok(bytes) => {
@@ -734,13 +739,20 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             // The evidence hops to shard 0, and the session can end during the
             // hop.
             let roster = sessions.borrow().cluster_roster();
-            let reply =
-                cluster_read_reply(shard, &roster, code, rule, request_body(&request), user_id)
-                    .await
-                    .and_then(|bytes| {
-                        authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-                            .map(|()| bytes)
-                    });
+            let reply = cluster_read_reply(
+                shard,
+                &roster,
+                code,
+                rule,
+                request_body(&request),
+                user_id,
+                protocol_version,
+            )
+            .await
+            .and_then(|bytes| {
+                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+                    .map(|()| bytes)
+            });
             match reply {
                 Ok(bytes) => {
                     if deny_oversized_reply(shard, &request, origin, code, bytes.len(), reply_cap)
@@ -876,6 +888,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
                         request.header(),
                         (consumer_client_id, attachment.clone(), user_id),
                     )?;
+                    refuse_view_routes(shard, origin, namespace)?;
                     resolved.commit_gate = commit_gate;
                     read_deferred_poll(
                         shard,
@@ -890,7 +903,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
                     Box::pin(fetch_messages(
                         shard,
                         sessions,
-                        request,
+                        (origin, request),
                         (&fetch, commit_gate),
                         (origin.id, consumer_client_id, attachment, user_id),
                     ))
@@ -1022,6 +1035,9 @@ where
         wire.bind_secret,
     )
     .await?;
+    sessions
+        .borrow_mut()
+        .record_protocol_version(transport_client_id, version_info.protocol_version);
     Ok(LoginRegisterResponse {
         user_id,
         session,
@@ -1033,8 +1049,10 @@ where
 }
 
 /// One replica's route to a partition: the incarnation and partition count
-/// from metadata at or above `watermark`, and this replica's view of the
-/// partition group with the primary of that view.
+/// from metadata at or above `watermark`, and this replica's epoch and view of
+/// the partition group with the primary of that view. `GetPartitionRoute`
+/// carries no epoch, so it refuses a partition whose voter set moved or is
+/// moving: its view could name the primary of the sealed source.
 ///
 /// Any bound replica answers, so a client finds the primary without knowing
 /// one. Send or poll permission on the topic is enough, because every
@@ -1044,6 +1062,7 @@ where
 #[allow(clippy::future_not_send)]
 async fn partition_route<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    code: u32,
     request: &Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
@@ -1072,14 +1091,7 @@ where
         )
         .map_or(Ok(()), |code| Err(IggyError::from_code(code)))
     };
-    authorize_and_hold_read(
-        shard,
-        attachment,
-        GET_PARTITION_ROUTE_CODE,
-        watermark,
-        &authorize,
-    )
-    .await?;
+    authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await?;
     let metadata_op = shard.plane.metadata().applied_frontier().get();
     let namespace = resolve_partition_namespace(
         shard,
@@ -1087,17 +1099,24 @@ where
         &wire.topic_id,
         Some(wire.partition_id),
     )?;
-    let (incarnation, partitions_count) = shard
+    let committed = shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .partition_route(namespace)
         .ok_or(IggyError::TransientNotAccepted)?;
+    if code == GET_PARTITION_ROUTE_CODE && committed.requires_epoch_routes {
+        return Err(IggyError::EpochRoutesRequired);
+    }
+    let incarnation = committed.incarnation;
     let partitions_count =
-        u32::try_from(partitions_count).map_err(|_| IggyError::TransientNotAccepted)?;
-    let Some(PartitionReadReply::Primary { view, primary }) =
-        crate::namespace::partition_primary(shard, namespace, PrimaryLookup::Hold).await
+        u32::try_from(committed.partitions_count).map_err(|_| IggyError::TransientNotAccepted)?;
+    let Some(PartitionReadReply::Primary {
+        configuration_epoch,
+        view,
+        primary,
+    }) = crate::namespace::partition_primary(shard, namespace, PrimaryLookup::Hold).await
     else {
         return Err(IggyError::TransientNotAccepted);
     };
@@ -1112,18 +1131,30 @@ where
                 .or_else(|_| permissioner.poll_messages(user_id, stream_id, topic_id))
         },
     )?;
-    if shard
+    let current = shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .partition_route(namespace)
-        .is_none_or(|(current, _)| current != incarnation)
-    {
-        return Err(IggyError::TransientNotAccepted);
+        .filter(|current| current.incarnation == incarnation)
+        .ok_or(IggyError::TransientNotAccepted)?;
+    if code == GET_PARTITION_ROUTE_CODE && current.requires_epoch_routes {
+        return Err(IggyError::EpochRoutesRequired);
     }
-    Ok(PartitionRouteResponse {
+    if code == GET_PARTITION_ROUTE_CODE {
+        return Ok(PartitionRouteResponse {
+            incarnation,
+            metadata_op,
+            view,
+            partitions_count,
+            primary_replica: primary,
+        }
+        .to_bytes());
+    }
+    Ok(PartitionEpochRouteResponse {
         incarnation,
+        configuration_epoch,
         metadata_op,
         view,
         partitions_count,

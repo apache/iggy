@@ -112,23 +112,23 @@ pub async fn then_followed_kinds(world: &mut GlobalContext, kinds: String) {
         assert!(world.last_change_groups.contains(&group), "{record:?}");
     }
     let mine = records_of_stream(&records, stream_id);
-    let kinds: Vec<MetadataChangeKind> = mine
+    let followed_kinds: Vec<MetadataChangeKind> = mine
         .iter()
         .filter_map(|record| record.change.kind())
         .collect();
-    assert_eq!(kinds, expected);
+    assert_eq!(followed_kinds, expected);
     world.last_changes = mine;
 }
 
 #[then("each followed change should name the root user as its actor")]
-pub async fn then_root_actor(world: &mut GlobalContext) {
+pub fn then_root_actor(world: &mut GlobalContext) {
     for record in &world.last_changes {
         assert_eq!(record.actor_user_id, Some(ROOT_USER_ID), "{record:?}");
     }
 }
 
 #[then(regex = r#"^the followed "([^"]+)" change should carry a requested op before its own op$"#)]
-pub async fn then_requested_op(world: &mut GlobalContext, kind: String) {
+pub fn then_requested_op(world: &mut GlobalContext, kind: String) {
     let record = followed(world, &kind);
     let MetadataChange::StreamDeleted(deleted) = &record.change else {
         panic!("expected a stream deletion, got {record:?}");
@@ -138,7 +138,7 @@ pub async fn then_requested_op(world: &mut GlobalContext, kind: String) {
 }
 
 #[then(regex = r#"^the followed "([^"]+)" change should report encryption key source "([^"]+)"$"#)]
-pub async fn then_change_key_source(world: &mut GlobalContext, kind: String, source: String) {
+pub fn then_change_key_source(world: &mut GlobalContext, kind: String, source: String) {
     let options = followed_stream_options(world, &kind);
     let expected: &'static str = StreamEncryptionSource::from_str(&source)
         .expect("known source")
@@ -150,7 +150,7 @@ pub async fn then_change_key_source(world: &mut GlobalContext, kind: String, sou
 }
 
 #[then(regex = r#"^the followed "([^"]+)" change should carry the stream key fingerprint$"#)]
-pub async fn then_change_fingerprint(world: &mut GlobalContext, kind: String) {
+pub fn then_change_fingerprint(world: &mut GlobalContext, kind: String) {
     let options = followed_stream_options(world, &kind);
     let key = world.last_stream_key.as_ref().expect("stream key");
     let reported = options
@@ -160,7 +160,7 @@ pub async fn then_change_fingerprint(world: &mut GlobalContext, kind: String) {
 }
 
 #[then("the followed changes should expose no encryption key material")]
-pub async fn then_changes_hide_keys(world: &mut GlobalContext) {
+pub fn then_changes_hide_keys(world: &mut GlobalContext) {
     for record in &world.last_changes {
         let (MetadataChange::StreamCreated(stream) | MetadataChange::StreamUpdated(stream)) =
             &record.change
@@ -185,7 +185,7 @@ pub async fn then_follow_status(world: &mut GlobalContext, status: String) {
         .expect("change page");
     assert_eq!(page.status, expected);
     if expected != MetadataChangeStatus::Ok {
-        assert!(page.records.is_empty());
+        assert_eq!(page.records, Vec::new());
         assert_eq!(page.next, None);
     }
 }
@@ -202,12 +202,11 @@ pub async fn when_read_current(world: &mut GlobalContext, groups: String) {
         let page = read_changes(world, start).await.expect("current page");
         assert_eq!(page.status, MetadataChangeStatus::Ok);
         items.extend(page.items);
-        match page.current_page_token {
-            Some(token) => start = MetadataChangeStart::Current(Some(token)),
-            None => {
-                world.last_change_cursor = Some(page.next.expect("anchor"));
-                break;
-            }
+        if let Some(token) = page.current_page_token {
+            start = MetadataChangeStart::Current(Some(token));
+        } else {
+            world.last_change_cursor = Some(page.next.expect("anchor"));
+            break;
         }
     }
     world.last_current_items = items;
@@ -226,9 +225,12 @@ pub async fn then_current_matches_list(world: &mut GlobalContext) {
     let projected: BTreeMap<u32, String> = world
         .last_current_items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::Stream(stream) => Some((stream.stream_id, stream.name.clone())),
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::Stream(stream) = item {
+                Some((stream.stream_id, stream.name.clone()))
+            } else {
+                None
+            }
         })
         .collect();
     assert_eq!(projected, listed);
@@ -326,15 +328,15 @@ fn records_of_stream(
     records: &[MetadataChangeRecord],
     stream_id: u32,
 ) -> Vec<MetadataChangeRecord> {
-    let created_op = records
-        .iter()
-        .rev()
-        .find_map(|record| match &record.change {
-            MetadataChange::StreamCreated(stream) if stream.stream_id == stream_id => {
-                Some(stream.stream_created_op)
-            }
-            _ => None,
-        });
+    let created_op = records.iter().rev().find_map(|record| {
+        if let MetadataChange::StreamCreated(stream) = &record.change
+            && stream.stream_id == stream_id
+        {
+            Some(stream.stream_created_op)
+        } else {
+            None
+        }
+    });
     records
         .iter()
         .filter(|record| change_stream_id(record) == Some(stream_id))
@@ -354,7 +356,22 @@ const fn change_stream_id(record: &MetadataChangeRecord) -> Option<u32> {
         }
         MetadataChange::TopicDeleted(topic) => Some(topic.stream_id),
         MetadataChange::PartitionsChanged(partitions) => Some(partitions.stream_id),
-        _ => None,
+        MetadataChange::ConsumerGroupCreated(_)
+        | MetadataChange::ConsumerGroupDeleted(_)
+        | MetadataChange::ConsumerGroupMemberJoined(_)
+        | MetadataChange::ConsumerGroupMemberLeft(_)
+        | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+        | MetadataChange::UserCreated(_)
+        | MetadataChange::UserUpdated(_)
+        | MetadataChange::UserDeleted(_)
+        | MetadataChange::UserPasswordChanged(_)
+        | MetadataChange::UserPermissionsUpdated(_)
+        | MetadataChange::PersonalAccessTokenCreated(_)
+        | MetadataChange::PersonalAccessTokenDeleted(_)
+        | MetadataChange::SessionRegistered(_)
+        | MetadataChange::SessionClosed(_)
+        | MetadataChange::Unknown { .. }
+        | MetadataChange::UnknownJson { .. } => None,
     }
 }
 
@@ -369,6 +386,21 @@ const fn change_stream_created_op(record: &MetadataChangeRecord) -> Option<u64> 
         }
         MetadataChange::TopicDeleted(topic) => Some(topic.stream_created_op),
         MetadataChange::PartitionsChanged(partitions) => Some(partitions.stream_created_op),
-        _ => None,
+        MetadataChange::ConsumerGroupCreated(_)
+        | MetadataChange::ConsumerGroupDeleted(_)
+        | MetadataChange::ConsumerGroupMemberJoined(_)
+        | MetadataChange::ConsumerGroupMemberLeft(_)
+        | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+        | MetadataChange::UserCreated(_)
+        | MetadataChange::UserUpdated(_)
+        | MetadataChange::UserDeleted(_)
+        | MetadataChange::UserPasswordChanged(_)
+        | MetadataChange::UserPermissionsUpdated(_)
+        | MetadataChange::PersonalAccessTokenCreated(_)
+        | MetadataChange::PersonalAccessTokenDeleted(_)
+        | MetadataChange::SessionRegistered(_)
+        | MetadataChange::SessionClosed(_)
+        | MetadataChange::Unknown { .. }
+        | MetadataChange::UnknownJson { .. } => None,
     }
 }

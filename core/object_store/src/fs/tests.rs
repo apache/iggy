@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use std::fmt::Debug;
 use std::future;
 use std::rc::Rc;
@@ -323,6 +331,20 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
     });
 
     assert!(names(&parent).is_empty(), "{:?}", names(&parent));
+}
+
+#[test]
+fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+    let (directory, store) = store();
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"first").await;
+        put(&store, "a/object", b"second").await;
+        let deleted = store.delete(&keys(&["a/object", "a/missing"])).await;
+
+        assert!(deleted.is_ok(), "{deleted:?}");
+    });
+
+    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
 }
 
 #[test]

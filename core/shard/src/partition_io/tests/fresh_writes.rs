@@ -27,10 +27,12 @@ use crate::{FRESH_OBJECT_BYTES, FRESH_PENDING_BYTES_MAX};
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_object_store::{
-    FreshIndex, FreshObjectId, InlineTierExecutor, KeyLayout, MemoryStore, ObjectStore,
-    ObjectStoreError, PartitionManifest, RecordingStore, StoreCall, StoreCalls, TierScopeToken,
-    is_fresh_object,
+    FreshBatch, FreshIndex, FreshObjectHeader, FreshObjectId, FreshPartition, InlineTierExecutor,
+    KeyLayout, MemoryStore, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutOptions,
+    RecordingStore, SealedFreshObject, StoreCall, StoreCalls, TierScopeToken, is_fresh_object,
 };
+use metadata::stm::store_duties::StoreRelease;
+
 use partitions::{
     ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorObjects,
     FRESH_DELETES_PER_BATCH, FRESH_OBJECTS_PER_SWEEP, FreshDeleteOutcome, FreshListOutcome,

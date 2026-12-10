@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! [`ServerConfig`], the root of the `iggy-server` config, and its loader.
+
 use super::COMPONENT;
 use super::cluster::ClusterConfig;
 use super::external_auth::ExternalAuthConfig;
@@ -175,42 +177,71 @@ const RELOCATED_CONFIG_KEYS: &[RelocatedKey] = &[
 #[config_env(prefix = "IGGY_", name = "iggy-server-config")]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// The `[consumer_group]` section.
     pub consumer_group: ConsumerGroupConfig,
+    /// The `[data_maintenance]` section.
     pub data_maintenance: DataMaintenanceConfig,
+    /// The `[node]` section, the settings of this node alone.
     #[serde(default)]
     pub node: NodeConfig,
+    /// The `[personal_access_token]` section.
     #[serde(default)]
     pub personal_access_token: PersonalAccessTokenConfig,
+    /// The `[heartbeat]` section.
     pub heartbeat: HeartbeatConfig,
+    /// Root directory of the server data. The other data paths are relative
+    /// to it.
     pub path: String,
+    /// The `[runtime]` section.
     pub runtime: RuntimeConfig,
+    /// The `[logging]` section.
     pub logging: LoggingConfig,
+    /// The `[encryption]` section.
     pub encryption: EncryptionConfig,
+    /// The `[memory_pool]` section.
     pub memory_pool: MemoryPoolConfig,
+    /// The `[sharding]` section.
     pub sharding: ShardingConfig,
+    /// The `[quic]` section.
     pub quic: QuicConfig,
+    /// The `[tcp]` section.
     pub tcp: TcpConfig,
+    /// The `[http]` section.
     pub http: HttpConfig,
+    /// The `[websocket]` section.
     pub websocket: WebSocketConfig,
+    /// The `[telemetry]` section.
     pub telemetry: TelemetryConfig,
+    /// The `[cluster]` section.
     pub cluster: ClusterConfig,
+    /// The `[metadata]` section.
     pub metadata: MetadataConfig,
+    /// The `[partition]` section.
     pub partition: PartitionConfig,
+    /// The `[message_bus]` section.
     pub message_bus: MessageBusConfig,
+    /// The `[external_auth]` section.
     #[serde(default)]
     pub external_auth: ExternalAuthConfig,
+    /// The `[tiered_storage]` section.
     #[serde(default)]
     pub tiered_storage: TieredStorageConfig,
+    /// The `[geo]` section.
     #[serde(default)]
     pub geo: GeoConfig,
 }
 
 /// One client-facing listener, as the client-facing address derivation and
-/// boot validation see it: the config key naming its bind address, that
-/// address as written, and whether the listener is switched on.
+/// boot validation see it.
+///
+/// It holds the config key naming its bind address, that address as written,
+/// and whether the listener is switched on.
 pub struct ClientListener<'a> {
+    /// Config key of the bind address, for example `tcp.address`.
     pub key: &'static str,
+    /// The bind address as written in the config.
     pub address: &'a str,
+    /// Whether the listener is on.
     pub enabled: bool,
 }
 
@@ -268,25 +299,32 @@ impl ServerConfig {
     /// # Errors
     /// Returns [`ConfigurationError`] when the config cannot be parsed
     /// from the configured source(s) or fails [`Validatable::validate`].
-    pub async fn load() -> Result<ServerConfig, ConfigurationError> {
-        let config_path =
-            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-        let provider = ServerConfig::config_provider(&config_path);
-        let cfg: ServerConfig =
-            provider
-                .load_config()
-                .await
-                .error(|e: &configs::ConfigurationError| {
-                    format!("{COMPONENT} (error: {e}) - failed to load server config")
-                })?;
+    pub async fn load() -> Result<Self, ConfigurationError> {
+        let cfg = Self::read().await?;
         cfg.validate().error(|e: &configs::ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate server config")
         })?;
         Ok(cfg)
     }
 
+    /// Reads the configured settings before boot resolves a durable cluster roster.
+    ///
+    /// # Errors
+    /// Returns the provider's error if the configuration cannot be parsed.
+    pub async fn read() -> Result<Self, ConfigurationError> {
+        let config_path =
+            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+        Self::config_provider(&config_path)
+            .load_config()
+            .await
+            .error(|e: &configs::ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to load server config")
+            })
+    }
+
     /// Build the file-backed config provider with the embedded default
     /// TOML and the type-safe env-var provider attached.
+    #[must_use]
     pub fn config_provider(config_path: &str) -> FileConfigProvider<ServerConfigEnvProvider> {
         let default_config = Toml::string(include_str!("../../../server/config.toml"));
         FileConfigProvider::new(
@@ -295,7 +333,7 @@ impl ServerConfig {
             true,
             Some(default_config),
         )
-        .with_relocated_keys(ServerConfig::ENV_PREFIX, RELOCATED_CONFIG_KEYS)
+        .with_relocated_keys(Self::ENV_PREFIX, RELOCATED_CONFIG_KEYS)
         .with_known_env_names(
             Self::all_env_var_names()
                 .into_iter()
@@ -306,8 +344,9 @@ impl ServerConfig {
     }
 
     /// All recognised env var names for [`ServerConfig`].
+    #[must_use]
     pub fn all_env_var_names() -> Vec<&'static str> {
-        <ServerConfig as ConfigEnvMappings>::all_env_var_names()
+        <Self as ConfigEnvMappings>::all_env_var_names()
     }
 }
 
@@ -346,49 +385,74 @@ impl Provider for ServerConfigEnvProvider {
 }
 
 impl ServerConfig {
+    /// The root data directory, `path`.
+    #[must_use]
     pub fn get_system_path(&self) -> String {
-        self.path.to_string()
+        self.path.clone()
     }
 
+    /// `{path}/state`, the directory of the state files.
+    #[must_use]
     pub fn get_state_path(&self) -> String {
         format!("{}/state", self.get_system_path())
     }
 
+    /// `{path}/state/log`, the state log file.
+    #[must_use]
     pub fn get_state_messages_file_path(&self) -> String {
         format!("{}/log", self.get_state_path())
     }
 
+    /// `{path}/state/info`.
+    #[must_use]
     pub fn get_state_info_path(&self) -> String {
         format!("{}/info", self.get_state_path())
     }
+
+    /// `{path}/state/tokens`.
+    #[must_use]
     pub fn get_state_tokens_path(&self) -> String {
         format!("{}/tokens", self.get_state_path())
     }
 
+    /// `{path}/{runtime.path}`, the directory of the runtime data.
+    #[must_use]
     pub fn get_runtime_path(&self) -> String {
         format!("{}/{}", self.get_system_path(), self.runtime.path)
     }
 
+    /// `{path}/streams`, the parent directory of all stream data.
+    #[must_use]
     pub fn get_streams_path(&self) -> String {
         format!("{}/streams", self.get_system_path())
     }
 
+    /// `{path}/streams/{stream_id}`, the data directory of one stream.
+    #[must_use]
     pub fn get_stream_path(&self, stream_id: usize) -> String {
         format!("{}/{}", self.get_streams_path(), stream_id)
     }
 
+    /// The `topics` directory inside the directory of stream `stream_id`.
+    #[must_use]
     pub fn get_topics_path(&self, stream_id: usize) -> String {
         format!("{}/topics", self.get_stream_path(stream_id))
     }
 
+    /// The data directory of topic `topic_id` of stream `stream_id`.
+    #[must_use]
     pub fn get_topic_path(&self, stream_id: usize, topic_id: usize) -> String {
         format!("{}/{}", self.get_topics_path(stream_id), topic_id)
     }
 
+    /// The `partitions` directory inside the directory of one topic.
+    #[must_use]
     pub fn get_partitions_path(&self, stream_id: usize, topic_id: usize) -> String {
         format!("{}/partitions", self.get_topic_path(stream_id, topic_id))
     }
 
+    /// The data directory of partition `partition_id` of one topic.
+    #[must_use]
     pub fn get_partition_path(
         &self,
         stream_id: usize,
@@ -405,27 +469,31 @@ impl ServerConfig {
 
 impl SystemPaths for ServerConfig {
     fn get_system_path(&self) -> String {
-        ServerConfig::get_system_path(self)
+        Self::get_system_path(self)
     }
 
     fn get_state_path(&self) -> String {
-        ServerConfig::get_state_path(self)
+        Self::get_state_path(self)
     }
 
     fn get_state_messages_file_path(&self) -> String {
-        ServerConfig::get_state_messages_file_path(self)
+        Self::get_state_messages_file_path(self)
     }
 
     fn get_streams_path(&self) -> String {
-        ServerConfig::get_streams_path(self)
+        Self::get_streams_path(self)
     }
 
     fn get_runtime_path(&self) -> String {
-        ServerConfig::get_runtime_path(self)
+        Self::get_runtime_path(self)
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "serial_test runs the tests that change the environment alone, so no other thread reads the environment meanwhile"
+)]
 mod tests {
     use super::super::geo::GeoPeerConfig;
     use super::super::tiered_storage::{GcsAuth, S3UrlStyle, TieredStorageBackend};
@@ -823,7 +891,7 @@ mod tests {
             .extract()
             .expect("embedded TOML deserializes");
 
-        assert!(cfg.geo.origin.is_empty());
+        assert_eq!(cfg.geo.origin, "");
         assert!(cfg.geo.peers.is_empty());
         assert_eq!(cfg.geo.tombstone_grace.get_duration().as_secs(), 24 * 3600);
         assert_eq!(
@@ -1027,7 +1095,7 @@ mod tests {
         );
         assert_eq!(
             cfg.geo.link_hold_max_age.get_duration(),
-            Duration::from_secs(3 * 24 * 60 * 60)
+            Duration::from_hours(3 * 24)
         );
         assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
         for secret in [

@@ -16,7 +16,7 @@
 // under the License.
 
 //! Marks that name the benchmark framework behind a page's numbers. iggy-bench and the
-//! OpenMessaging Benchmark measure differently, so every page says which one it shows, and a
+//! `OpenMessaging` Benchmark measure differently, so every page says which one it shows, and a
 //! screenshot of an OMB page carries its own accent.
 
 use yew::prelude::*;
@@ -38,7 +38,7 @@ const OMB_BANNER_LINK: &str = "How OMB measures";
 pub enum Framework {
     /// The benchmark tool in the Apache Iggy repository.
     IggyBench,
-    /// The OpenMessaging Benchmark.
+    /// The `OpenMessaging` Benchmark.
     Omb,
 }
 

@@ -1285,14 +1285,20 @@ final class PollRouter: Sendable {
     }
 
     /// The coordinator connection while it stands at the address the roster
-    /// lists for the metadata primary. A coordinator dialed at another
-    /// spelling of the address, such as a host name, is not taken for it.
+    /// lists for the metadata primary. A literal address in the roster is
+    /// compared with the address the connection reached, as a host name with
+    /// an address for each node reaches any of them. A host name in the
+    /// roster is compared with the spelling the connection was dialed at: a
+    /// lookup on every send costs too much. A coordinator dialed at an
+    /// address of that name is therefore not taken for the metadata primary.
     private func coordinatorAtMetadataPrimary(_ coordinator: ClientCore) async -> CoordinatorPin? {
         guard let standing = await coordinator.standingConnection else {
             return nil
         }
         return state.withLockedValue { state in
-            guard let replica = state.metadataPrimary, let node = state.nodes[replica], isSameSpelling(node.tcpAddress, standing.address) else {
+            guard let replica = state.metadataPrimary, let node = state.nodes[replica],
+                stands(at: node.tcpAddress, dialed: standing.address, reached: standing.reached)
+            else {
                 return nil
             }
             return CoordinatorPin(replica: replica, epoch: standing.epoch)

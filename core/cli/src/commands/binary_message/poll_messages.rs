@@ -46,6 +46,8 @@ const GROUP_POLL_WAIT: Duration = Duration::from_secs(1);
 const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 const ROW_HEADER: &str = "Offset\tPartition\tTimestamp\tID\tLength\tPayload";
 
+/// Polls messages from a partition or as a member of a consumer group, and
+/// prints them or stores them in a file.
 pub struct PollMessagesCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -61,7 +63,19 @@ pub struct PollMessagesCmd {
 }
 
 impl PollMessagesCmd {
-    #[allow(clippy::too_many_arguments)]
+    /// Creates the command for topic `topic_id` of stream `stream_id`.
+    ///
+    /// `message_count` is the number of messages to poll; with `follow` the
+    /// command keeps polling and uses the batch size of the SDK. `consumer` is
+    /// the consumer id, and `consumer_group` names a group to join in place of
+    /// one partition. `auto_commit` stores the offset of the messages it read.
+    /// `output_file` takes the messages in place of stdout, and `show_headers`
+    /// adds the user headers to the printed rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor of the published library, and a params struct would change its signature"
+    )]
+    #[must_use]
     pub fn new(
         stream_id: Identifier,
         topic_id: Identifier,
@@ -141,6 +155,10 @@ impl PollMessagesCmd {
         })
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the output file and the consumer stay open until the group leave ends, and an earlier drop would reorder the file close and the leave"
+    )]
     async fn poll_consumer_group(&self, client: &IggyClient, group: &str) -> anyhow::Result<()> {
         // Opened before the join, so a bad path costs no join and no rebalance.
         let mut output = match self.output_file.as_deref() {
@@ -213,21 +231,16 @@ impl PollMessagesCmd {
             let partition_id = received.partition_id;
             let checkpoint = received.checkpoint();
             let message = received.message;
-            match output.as_mut() {
-                Some(output) => {
-                    let saved = output
-                        .store(std::slice::from_ref(&message))
-                        .await
-                        .with_context(|| {
-                            format!("Problem writing message to file: {}", output.path)
-                        })?;
-                    polled_size += saved;
-                }
-                None => {
-                    write_line(&row(self.show_headers, partition_id, &message))
-                        .context("Problem writing to standard output")?;
-                    polled_size += message.get_size_bytes();
-                }
+            if let Some(output) = output.as_mut() {
+                let saved = output
+                    .store(std::slice::from_ref(&message))
+                    .await
+                    .with_context(|| format!("Problem writing message to file: {}", output.path))?;
+                polled_size += saved;
+            } else {
+                write_line(&row(self.show_headers, partition_id, &message))
+                    .context("Problem writing to standard output")?;
+                polled_size += message.get_size_bytes();
             }
             if self.auto_commit {
                 consumer
@@ -301,8 +314,7 @@ impl PollMessagesCmd {
             let mut table = Table::new();
             let table_header = Self::create_table_header(&message_header_keys);
             let table_content = Self::create_table_content(messages, &message_header_keys);
-            table.set_header(table_header);
-            table.add_rows(table_content);
+            let _: &mut Table = table.set_header(table_header).add_rows(table_content);
 
             event!(target: PRINT_TARGET, Level::INFO, "{table}");
         }
@@ -321,10 +333,13 @@ impl PollMessagesCmd {
         polled_messages
             .iter()
             .flat_map(|m| {
-                if let Some(user_headers) = &m.user_headers {
-                    match WireUserHeaders::from_bytes(user_headers.clone())
-                        .map_err(|_| iggy_common::IggyError::InvalidHeaderKey)
-                        .and_then(|w| user_headers_from_wire(&w))
+                m.user_headers
+                    .as_ref()
+                    .map_or_else(Vec::new, |user_headers| match WireUserHeaders::from_bytes(
+                        user_headers.clone(),
+                    )
+                    .map_err(|_| iggy_common::IggyError::InvalidHeaderKey)
+                    .and_then(|w| user_headers_from_wire(&w))
                     {
                         Ok(headers) => headers
                             .iter()
@@ -334,10 +349,7 @@ impl PollMessagesCmd {
                             tracing::error!("Failed to parse user headers, error: {e}");
                             vec![]
                         }
-                    }
-                } else {
-                    vec![]
-                }
+                    })
             })
             .collect::<HashSet<_>>()
     }
@@ -388,7 +400,7 @@ impl PollMessagesCmd {
                             .map(|h| {
                                 h.get(key)
                                     .filter(|v| v.kind() == *kind)
-                                    .map(|v| v.to_string_value())
+                                    .map(iggy_common::HeaderField::to_string_value)
                                     .unwrap_or_default()
                             })
                             .unwrap_or_default()
@@ -468,7 +480,12 @@ impl CliCommand for PollMessagesCmd {
             if polled_messages.messages.is_empty() {
                 break;
             }
-            polled_count += polled_messages.messages.len() as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the poll asks for at most the u32 count that is left, and the server returns no more than it asks for"
+            )]
+            let batch_count = polled_messages.messages.len() as u32;
+            polled_count += batch_count;
             strategy = polled_messages.continuation();
         }
 
@@ -573,6 +590,10 @@ impl<'a> OutputFile<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 
@@ -587,7 +608,7 @@ mod tests {
         batches
             .iter()
             .flat_map(|batch| batch.iter())
-            .flat_map(|message| message.to_bytes())
+            .flat_map(iggy_common::IggyMessage::to_bytes)
             .collect()
     }
 

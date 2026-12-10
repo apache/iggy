@@ -15,9 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-#![allow(clippy::struct_field_names)]
-
 use super::latency_distribution::compute_latency_distribution;
 use crate::analytics::time_series::{
     calculator::TimeSeriesCalculator,
@@ -52,13 +49,10 @@ pub fn from_individual_metrics(
     stats: &[BenchmarkIndividualMetrics],
     moving_average_window: u32,
 ) -> Option<BenchmarkGroupMetrics> {
-    if stats.is_empty() {
-        return None;
-    }
-
+    let first = stats.first()?;
     let throughput_metrics = calculate_throughput_metrics(stats);
     let latency_metrics = calculate_latency_metrics(stats);
-    let kind = determine_group_kind(stats);
+    let kind = determine_group_kind(first);
     let time_series = calculate_group_time_series(stats, moving_average_window);
     let (min_latency_ms, max_latency_ms) = calculate_min_max_latencies(stats);
 
@@ -66,7 +60,7 @@ pub fn from_individual_metrics(
         .iter()
         .flat_map(|s| s.raw_latencies_ms.iter().copied())
         .collect();
-    all_latencies.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    all_latencies.sort_unstable_by(f64::total_cmp);
 
     let latency_distribution = if all_latencies.is_empty() {
         None
@@ -80,14 +74,14 @@ pub fn from_individual_metrics(
         total_throughput_messages_per_second: throughput_metrics.total_messages_per_sec,
         average_throughput_megabytes_per_second: throughput_metrics.average_megabytes_per_sec,
         average_throughput_messages_per_second: throughput_metrics.average_messages_per_sec,
-        average_p50_latency_ms: latency_metrics.p50_latency,
-        average_p90_latency_ms: latency_metrics.p90_latency,
-        average_p95_latency_ms: latency_metrics.p95_latency,
-        average_p99_latency_ms: latency_metrics.p99_latency,
-        average_p999_latency_ms: latency_metrics.p999_latency,
-        average_p9999_latency_ms: latency_metrics.p9999_latency,
-        average_latency_ms: latency_metrics.average_latency,
-        average_median_latency_ms: latency_metrics.median_latency,
+        average_p50_latency_ms: latency_metrics.p50,
+        average_p90_latency_ms: latency_metrics.p90,
+        average_p95_latency_ms: latency_metrics.p95,
+        average_p99_latency_ms: latency_metrics.p99,
+        average_p999_latency_ms: latency_metrics.p999,
+        average_p9999_latency_ms: latency_metrics.p9999,
+        average_latency_ms: latency_metrics.average,
+        average_median_latency_ms: latency_metrics.median,
         min_latency_ms,
         max_latency_ms,
         std_dev_latency_ms: std_dev_values(&all_latencies).unwrap_or(0.0),
@@ -102,6 +96,10 @@ pub fn from_individual_metrics(
     })
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "the shared `per_sec` postfix is the unit of every field"
+)]
 struct ThroughputMetrics {
     total_megabytes_per_sec: f64,
     total_messages_per_sec: f64,
@@ -109,6 +107,10 @@ struct ThroughputMetrics {
     average_messages_per_sec: f64,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn calculate_throughput_metrics(stats: &[BenchmarkIndividualMetrics]) -> ThroughputMetrics {
     let count = stats.len() as f64;
     let total_mb_per_sec = stats
@@ -129,32 +131,36 @@ fn calculate_throughput_metrics(stats: &[BenchmarkIndividualMetrics]) -> Through
 }
 
 struct LatencyMetrics {
-    p50_latency: f64,
-    p90_latency: f64,
-    p95_latency: f64,
-    p99_latency: f64,
-    p999_latency: f64,
-    p9999_latency: f64,
-    average_latency: f64,
-    median_latency: f64,
+    p50: f64,
+    p90: f64,
+    p95: f64,
+    p99: f64,
+    p999: f64,
+    p9999: f64,
+    average: f64,
+    median: f64,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+)]
 fn calculate_latency_metrics(stats: &[BenchmarkIndividualMetrics]) -> LatencyMetrics {
     let count = stats.len() as f64;
 
     LatencyMetrics {
-        p50_latency: stats.iter().map(|r| r.summary.p50_latency_ms).sum::<f64>() / count,
-        p90_latency: stats.iter().map(|r| r.summary.p90_latency_ms).sum::<f64>() / count,
-        p95_latency: stats.iter().map(|r| r.summary.p95_latency_ms).sum::<f64>() / count,
-        p99_latency: stats.iter().map(|r| r.summary.p99_latency_ms).sum::<f64>() / count,
-        p999_latency: stats.iter().map(|r| r.summary.p999_latency_ms).sum::<f64>() / count,
-        p9999_latency: stats
+        p50: stats.iter().map(|r| r.summary.p50_latency_ms).sum::<f64>() / count,
+        p90: stats.iter().map(|r| r.summary.p90_latency_ms).sum::<f64>() / count,
+        p95: stats.iter().map(|r| r.summary.p95_latency_ms).sum::<f64>() / count,
+        p99: stats.iter().map(|r| r.summary.p99_latency_ms).sum::<f64>() / count,
+        p999: stats.iter().map(|r| r.summary.p999_latency_ms).sum::<f64>() / count,
+        p9999: stats
             .iter()
             .map(|r| r.summary.p9999_latency_ms)
             .sum::<f64>()
             / count,
-        average_latency: stats.iter().map(|r| r.summary.avg_latency_ms).sum::<f64>() / count,
-        median_latency: stats
+        average: stats.iter().map(|r| r.summary.avg_latency_ms).sum::<f64>() / count,
+        median: stats
             .iter()
             .map(|r| r.summary.median_latency_ms)
             .sum::<f64>()
@@ -162,14 +168,18 @@ fn calculate_latency_metrics(stats: &[BenchmarkIndividualMetrics]) -> LatencyMet
     }
 }
 
-fn determine_group_kind(stats: &[BenchmarkIndividualMetrics]) -> GroupMetricsKind {
-    match stats.iter().next().unwrap().summary.actor_kind {
+const fn determine_group_kind(first: &BenchmarkIndividualMetrics) -> GroupMetricsKind {
+    match first.summary.actor_kind {
         ActorKind::Producer => GroupMetricsKind::Producers,
         ActorKind::Consumer => GroupMetricsKind::Consumers,
         ActorKind::ProducingConsumer => GroupMetricsKind::ProducingConsumers,
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a worker panics only on a bug, and the report has no time series without it"
+)]
 fn calculate_group_time_series(
     stats: &[BenchmarkIndividualMetrics],
     moving_average_window: u32,
@@ -224,6 +234,10 @@ fn calculate_group_time_series(
     })
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the three workers of `calculate_group_time_series` return one series of each kind while the first actor of the group has records"
+)]
 fn extract_time_series_of_kind(
     ts_vec: &mut Vec<TimeSeries>,
     target_kind: TimeSeriesKind,

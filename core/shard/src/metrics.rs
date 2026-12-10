@@ -276,13 +276,16 @@ pub mod frame_drop_reason {
     pub const SENDER_UNBOUND: &str = "sender_unbound";
     /// The frame was queued before its group installed its configuration.
     pub const STALE_CONFIGURATION: &str = "stale_configuration";
+    /// The frame names another configuration epoch of its group than the one
+    /// installed here.
+    pub const EPOCH_MISMATCH: &str = "epoch_mismatch";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 13;
+const REASON_COUNT: usize = 14;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -311,6 +314,7 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::SUBMIT_TIMEOUT,
     frame_drop_reason::SENDER_UNBOUND,
     frame_drop_reason::STALE_CONFIGURATION,
+    frame_drop_reason::EPOCH_MISMATCH,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {

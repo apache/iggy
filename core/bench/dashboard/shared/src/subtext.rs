@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The subtext of the embed charts: the parameters of a run and the latency and throughput of
+//! each actor group.
+
 use crate::metrics::{GroupMetrics, is_member};
 use crate::{BenchmarkGroupMetricsLight, BenchmarkIndividualMetricsLight, BenchmarkReportLight};
 use bench_report::{
@@ -25,6 +28,7 @@ use human_repr::HumanCount;
 impl BenchmarkReportLight {
     /// The subtext of the embed charts. The throughput lines give the group rates of the dashboard
     /// pages, not the report's sums of the actors' own rates.
+    #[must_use]
     pub fn subtext(&self) -> String {
         let params_text = self.format_params();
         let mut stats = Vec::new();
@@ -58,20 +62,11 @@ impl BenchmarkReportLight {
         format!("{params_text}\n{stats_text}")
     }
 
-    pub fn identifier_with_cpu_and_version(&self) -> String {
-        format!(
-            "{} @ {} (server {})",
-            self.hardware.identifier.as_deref().unwrap_or("identifier"),
-            self.hardware.cpu_name,
-            self.params.gitref.as_deref().unwrap_or("version")
-        )
-    }
-
     fn format_latency_stats(&self) -> String {
         self.group_metrics
             .iter()
             .filter(|s| s.summary.kind != GroupMetricsKind::ProducersAndConsumers) // Skip total summary
-            .map(|summary| summary.format_latency())
+            .map(BenchmarkGroupMetricsLight::format_latency)
             .collect::<Vec<String>>()
             .join("\n")
     }
@@ -85,7 +80,7 @@ impl BenchmarkReportLight {
             .join("\n")
     }
 
-    pub fn format_params(&self) -> String {
+    fn format_params(&self) -> String {
         let actors_info = self.params.format_actors_info();
         let message_batches = self.params.message_batches;
         let messages_per_batch = self.params.messages_per_batch;
@@ -95,54 +90,45 @@ impl BenchmarkReportLight {
         let polled_msgs = self.total_messages_received();
         let total_bytes = self.total_bytes();
 
-        let mut user_data_print = String::new();
-
-        if sent_msgs > 0 && polled_msgs > 0 {
-            user_data_print.push_str(&format!(
+        let user_data_print = if sent_msgs > 0 && polled_msgs > 0 {
+            format!(
                 "Sent {} Messages, Polled {} Messages, {} in Total",
                 sent_msgs.human_count_bare(),
                 polled_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
+            )
         } else if polled_msgs > 0 {
-            user_data_print.push_str(&format!(
+            format!(
                 "Polled {} Messages, {} in Total",
                 polled_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
+            )
         } else {
-            user_data_print.push_str(&format!(
+            format!(
                 "Sent {} Messages, {} in Total",
                 sent_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
-        }
+            )
+        };
 
         let topics = "1 Topic per Stream".to_owned();
         let partitions = if self.params.partitions == 0 {
-            "".to_owned()
+            String::new()
         } else {
             format!("  •  {} Partitions per Topic", self.params.partitions)
         };
         let streams = format!("{} Streams", self.params.streams);
-        let cluster = match &self.cluster {
-            Some(info) => format!("  •  {}", info.label()),
-            None => String::new(),
-        };
+        let cluster = self
+            .cluster
+            .as_ref()
+            .map_or_else(String::new, |info| format!("  •  {}", info.label()));
 
         format!(
             "{actors_info}  •  {streams}  •  {topics}{partitions}  •  {messages_per_batch} Msg/batch  •  {message_batches} Batches  •  {message_size} Bytes/msg  •  {user_data_print}{cluster}",
         )
     }
 
-    pub fn total_messages(&self) -> u64 {
-        self.individual_metrics
-            .iter()
-            .map(|s| s.summary.total_messages)
-            .sum()
-    }
-
-    pub fn total_messages_sent(&self) -> u64 {
+    fn total_messages_sent(&self) -> u64 {
         self.individual_metrics
             .iter()
             .filter(|s| s.summary.actor_kind != ActorKind::Consumer)
@@ -150,7 +136,7 @@ impl BenchmarkReportLight {
             .sum()
     }
 
-    pub fn total_messages_received(&self) -> u64 {
+    fn total_messages_received(&self) -> u64 {
         self.individual_metrics
             .iter()
             .filter(|s| s.summary.actor_kind != ActorKind::Producer)
@@ -158,47 +144,21 @@ impl BenchmarkReportLight {
             .sum()
     }
 
-    pub fn total_bytes_sent(&self) -> u64 {
-        self.individual_metrics
-            .iter()
-            .filter(|s| s.summary.actor_kind != ActorKind::Consumer)
-            .map(|s| s.summary.total_user_data_bytes)
-            .sum()
-    }
-
-    pub fn total_bytes_received(&self) -> u64 {
-        self.individual_metrics
-            .iter()
-            .filter(|s| s.summary.actor_kind != ActorKind::Producer)
-            .map(|s| s.summary.total_user_data_bytes)
-            .sum()
-    }
-
-    pub fn total_bytes(&self) -> u64 {
+    fn total_bytes(&self) -> u64 {
         self.individual_metrics
             .iter()
             .map(|s| s.summary.total_user_data_bytes)
             .sum()
-    }
-
-    pub fn total_message_batches(&self) -> u64 {
-        let batches = self
-            .individual_metrics
-            .iter()
-            .map(|s| s.summary.total_message_batches)
-            .sum();
-
-        if batches == 0 {
-            self.params.message_batches
-        } else {
-            batches
-        }
     }
 }
 
 impl BenchmarkGroupMetricsLight {
     /// The average is the group rate divided by the number of actors in the group, so the averages
     /// add up to the total.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the number of actors in a group is far below 2^53, so `f64` holds it exactly"
+    )]
     fn format_throughput_per_actor_kind(
         &self,
         actors: &[BenchmarkIndividualMetricsLight],

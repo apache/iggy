@@ -58,7 +58,10 @@ impl WireEncode for ClusterIdentityResponse {
         FIXED_SIZE + self.name.len() + self.geo_origin.len() + self.predecessors.len() * 16
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "cluster and origin names are far below 4 GiB"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.name.len() as u32);
         buf.put_slice(self.name.as_bytes());

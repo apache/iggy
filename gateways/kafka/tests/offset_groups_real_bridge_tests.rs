@@ -728,8 +728,17 @@ async fn given_iggy_unreachable_should_answer_from_the_live_groups_once_a_scan_f
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     let state = connected_state(&server).await;
-    join(&state, "live-app").await;
-    drop(server);
+    join_with(
+        &state,
+        &JoinGroupParams {
+            group_id: "live-app",
+            session_timeout_ms: 60_000,
+            rebalance_timeout_ms: 60_000,
+            ..JoinGroupParams::default()
+        },
+    )
+    .await;
+    let _port_guard = server.stop();
 
     assert_eq!(
         list(&state, &["Stable"], &[]).await,

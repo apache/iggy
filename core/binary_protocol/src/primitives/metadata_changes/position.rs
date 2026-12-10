@@ -39,9 +39,14 @@ pub const MAX_PAGE_TOKEN_SIZE: usize =
 /// Wire format: `[log_id:u128][op:u64][checksum:u128][ordinal:u32]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct WireMetadataChangeCursor {
+    /// Checksum of the prepare of op 1, which names one history of the log. A cursor of another
+    /// history gets `Reset`.
     pub log_id: u128,
+    /// Metadata op of the record. 0 names the beginning of the history.
     pub op: u64,
+    /// Prepare checksum of `op`. Zero at op 0.
     pub checksum: u128,
+    /// Index of the record among the records of `op`, from 0. Zero at op 0.
     pub ordinal: u32,
 }
 
@@ -103,9 +108,9 @@ impl WireDecode for WireMetadataChangeCursor {
 /// Continuation of a current state scan.
 ///
 /// The page token names the anchor captured before the first page, the
-/// highest head any previous page reported, the requested groups and the key
-/// of the last item returned, so any node that covers `required_head` can
-/// serve the next page.
+/// highest head any previous page reported, and the exclusive scan position.
+/// The scan can advance past items outside the reply. Pass the token unchanged
+/// to any node that covers `required_head` to continue.
 ///
 /// Wire format:
 /// ```text
@@ -118,10 +123,18 @@ impl WireDecode for WireMetadataChangeCursor {
 /// personal access tokens `[user_id:u32][name]`, sessions `[epoch:u64]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMetadataCurrentPageToken {
+    /// Change log position captured before the first page. Changes are followed from here.
     pub anchor: WireMetadataChangeCursor,
+    /// Highest head op that any previous page reported. A node serves the next page only when it
+    /// covers this op.
     pub required_head: u64,
+    /// The requested groups, one bit per group, see
+    /// [`WireMetadataChangeGroup::mask_bit`].
     pub groups_mask: u8,
+    /// Group of the scan position. [`Self::validate`] requires it in `groups_mask`.
     pub group: WireMetadataChangeGroup,
+    /// Exclusive scan key, in the layout of `group` (see the type docs), at most
+    /// [`MAX_PAGE_TOKEN_KEY_SIZE`] bytes.
     pub last_key: Bytes,
 }
 
@@ -175,8 +188,10 @@ impl WireEncode for WireMetadataCurrentPageToken {
         buf.put_u64_le(self.required_head);
         buf.put_u8(self.groups_mask);
         buf.put_u8(self.group.as_u8());
-        // Keys are at most `MAX_PAGE_TOKEN_KEY_SIZE` bytes, see `validate`.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`validate` and `decode` keep a key within `MAX_PAGE_TOKEN_KEY_SIZE` (260) bytes"
+        )]
         buf.put_u16_le(self.last_key.len() as u16);
         buf.put_slice(&self.last_key);
     }

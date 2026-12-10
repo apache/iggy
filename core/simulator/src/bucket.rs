@@ -446,11 +446,21 @@ mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_object_store::{
-        ErrorClass, ObjectStore, PutBody, PutMode, PutOptions, ReadOnlyStore, StoreCall,
+        ErrorClass, GeoLog, GeoPosition, InlineTierExecutor, ObjectPrefix, ObjectStore,
+        PartitionManifest, PositionHolder, PositionValue, PositionsKey, PositionsObject, PutBody,
+        PutMode, PutOptions, ReadOnlyStore, StoreCall, TierScope,
     };
 
     use super::{Access, BucketFaults, BucketHandle, ClusterId, SimBucket};
+    use crate::client::SimClient;
     use crate::executor::{DetExecutor, RunOutcome};
+    use crate::geo_world::{GeoWorld, GeoWorldOptions};
+    use crate::membership_growth_tests::{drive_membership, manage, streams, wait};
+    use iggy_binary_protocol::requests::cluster::WireClusterAction;
+    use metadata::stm::placement_operation::PlacementPhase;
+    use partitions::{
+        ExecutorManifestPublisher, ExecutorTopicObjects, ManifestPublisher, TopicObjects,
+    };
 
     const OWNER: ClusterId = ClusterId(0);
     const PEER: ClusterId = ClusterId(1);
@@ -507,6 +517,7 @@ mod tests {
 
     iggy_object_store::contract_cases!(sim_bucket);
     iggy_object_store::if_absent_contract_cases!(sim_bucket);
+    sim_bucket!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
 
     #[test]
     fn given_a_put_when_heading_should_stamp_the_virtual_clock_of_the_writer() {
@@ -558,6 +569,194 @@ mod tests {
 
         assert!(matches!(*put.borrow(), Some(Ok(()))));
         assert_eq!(bucket.keys(), ["a/b"]);
+    }
+
+    #[test]
+    fn given_a_former_primary_with_an_accepted_manifest_when_its_put_lands_late_should_keep_the_successors_manifest()
+     {
+        let mut executor = DetExecutor::new(4);
+        let client = SimClient::new(71);
+        let mut world = GeoWorld::new(&GeoWorldOptions::new(4, 1, 3, &[client.client_id()]));
+        let bucket = world.bucket(0).clone();
+        world.sim_mut(0).bind_static_disks();
+        world.shell_login(0, &client);
+        let sim = world.sim_mut(0);
+        for node in 0..3 {
+            drive_membership(sim, node);
+        }
+        wait(sim, |sim| {
+            streams(sim, 0).cluster_state().store.claim.is_some()
+        });
+        let layout = sim.geo().expect("geo").layout().clone();
+        let publisher = ExecutorManifestPublisher::new(
+            InlineTierExecutor::new(bucket.handle(OWNER, executor.timer())),
+            layout.clone(),
+        );
+        let scope = TierScope::new();
+        let key = layout.manifest_key(&manifest(1).prefix);
+        block_on(publisher.publish(manifest(1), scope.token()))
+            .expect("job")
+            .expect("initial manifest");
+        let positions = ExecutorTopicObjects::new(
+            InlineTierExecutor::new(bucket.handle(OWNER, executor.timer())),
+            layout.clone(),
+        );
+        let store_position = |replica, offset| {
+            let position = position(replica, offset);
+            block_on(positions.put_positions(
+                position.key.clone(),
+                position.encode().expect("positions"),
+                scope.token(),
+            ))
+            .expect("job")
+            .expect("store position");
+            position
+        };
+        let old_position = store_position(0, 7);
+        let latency = Duration::from_secs(2);
+        bucket.set_faults(BucketFaults {
+            latency_min: latency,
+            latency_max: latency,
+            ..BucketFaults::default()
+        });
+        let consumed = bucket.accesses().len();
+        let old = spawned(&mut executor, publisher.publish(manifest(2), scope.token()));
+        await_accepted_put(&bucket, &mut executor, consumed, latency);
+        assert!(old.borrow().is_none());
+        bucket.set_faults(BucketFaults {
+            latency_min: latency,
+            latency_max: latency,
+            lost_answer_probability: 1.0,
+            ..BucketFaults::default()
+        });
+        let delete = spawned(
+            &mut executor,
+            positions.delete_positions(old_position.key.clone(), scope.token()),
+        );
+        settle(&mut executor);
+        assert!(delete.borrow().is_none());
+        assert!(matches!(
+            bucket.accesses().last().map(|access| &access.call),
+            Some(StoreCall::Delete { .. })
+        ));
+        bucket.set_faults(BucketFaults::default());
+        let successor = evacuate_claimer(sim, &client);
+        let new_position = store_position(successor, 9);
+        block_on(publisher.publish(manifest(3), scope.token()))
+            .expect("job")
+            .expect("successor manifest");
+        executor.advance_time(latency);
+        settle(&mut executor);
+        assert!(
+            old.borrow().is_some(),
+            "the accepted write reached the provider"
+        );
+        assert!(
+            matches!(&*delete.borrow(), Some(Ok(Err(error))) if error.class() == ErrorClass::Transient)
+        );
+        assert!(
+            bucket
+                .object(&layout.positions_key(&old_position.key))
+                .is_none()
+        );
+        let bytes = bucket
+            .object(&layout.positions_key(&new_position.key))
+            .expect("successor position");
+        assert_eq!(
+            PositionsObject::decode_under(&new_position.key, &bytes).expect("positions"),
+            new_position
+        );
+        let stored = bucket.object(&key).expect("stored manifest");
+        assert_eq!(
+            PartitionManifest::decode(&stored).expect("manifest"),
+            manifest(3)
+        );
+    }
+
+    fn await_accepted_put(
+        bucket: &SimBucket,
+        executor: &mut DetExecutor,
+        consumed: usize,
+        latency: Duration,
+    ) {
+        for _ in 0..4 {
+            settle(executor);
+            if bucket.accesses()[consumed..]
+                .iter()
+                .any(|entry| matches!(entry.call, StoreCall::Put { .. }))
+            {
+                return;
+            }
+            executor.advance_time(latency);
+        }
+        panic!("no put reached the provider");
+    }
+
+    fn evacuate_claimer(sim: &mut crate::Simulator, client: &SimClient) -> u8 {
+        let operation = manage(sim, client, 90, WireClusterAction::EvacuateNode { node: 0 });
+        wait(sim, |sim| {
+            let cluster = streams(sim, 1).cluster_state();
+            cluster
+                .placement(operation)
+                .is_some_and(|record| record.phase == PlacementPhase::Completed)
+                && cluster
+                    .store
+                    .claim
+                    .is_some_and(|claim| claim.node != 0 && claim.successor.is_none())
+                && cluster.metadata_voters(7) == 0b110
+        });
+        let successor = streams(sim, 1)
+            .cluster_state()
+            .store
+            .claim
+            .expect("transferred claim")
+            .node;
+        sim.replica_crash(0);
+        successor
+    }
+
+    fn manifest(floor: u64) -> PartitionManifest {
+        PartitionManifest {
+            prefix: ObjectPrefix {
+                stream_id: 0,
+                topic_id: 0,
+                partition_id: 0,
+                created_revision: 1,
+            },
+            published_at: floor,
+            floor: Some(floor),
+            trim_point: Some(floor),
+            segments_keyed_by_both_offsets: true,
+            segments: Vec::new(),
+            may_hold_unpublished_whole_batches: false,
+        }
+    }
+
+    fn position(replica: u8, offset: u64) -> PositionsObject {
+        PositionsObject {
+            key: PositionsKey {
+                replica,
+                log: GeoLog {
+                    origin: "dc-a".to_owned(),
+                    stream_id: 0,
+                    topic_id: 0,
+                    created_revision: 1,
+                },
+            },
+            published_at: offset,
+            partitions: [(
+                0,
+                [(
+                    PositionHolder::Consumer(1),
+                    GeoPosition {
+                        reset: 0,
+                        value: PositionValue::Offset(offset),
+                    },
+                )]
+                .into(),
+            )]
+            .into(),
+        }
     }
 
     #[test]

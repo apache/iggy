@@ -463,6 +463,10 @@ fn utf8(payload: &Bytes) -> Option<String> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests check side effects and validation errors"
+)]
 mod tests {
     use super::*;
     use crate::api::{MessageArg, Method};

@@ -312,6 +312,8 @@ where
             || !consensus.is_normal()
             || consensus.is_transferring()
             || self.refuses_prepares()
+            || self.handover_drain.is_some()
+            || self.open_cut().is_some()
         {
             return Err(IggyError::TransientNotAccepted);
         }

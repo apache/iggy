@@ -21,32 +21,54 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The arguments of a run.
+///
 /// Fields after `params_identifier` are `None` in reports written before they existed.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct BenchmarkParams {
+    /// The scenario of the run.
     pub benchmark_kind: BenchmarkKind,
+    /// The client transport.
     pub transport: BenchmarkTransport,
+    /// Address of the server that the clients connected to.
     pub server_address: String,
+    /// `--remark`, a note on the run, for example `no-cache`.
     pub remark: Option<String>,
+    /// `--extra-info`, more free text on the run.
     pub extra_info: Option<String>,
+    /// `--gitref`, the commit, branch or tag under test, else the version that the server reported.
     pub gitref: Option<String>,
+    /// `--gitref-date`, preferably the merge date of the commit, else the time of the report.
     pub gitref_date: Option<String>,
+    /// `--messages-per-batch`, one value or a range.
     pub messages_per_batch: BenchmarkNumericParameter,
     /// Batches that completed, summed over all actors. `data_volume` holds the configured
     /// amount, which is the same for every run of one workload.
     pub message_batches: u64,
+    /// `--message-size` in bytes, one value or a range.
     pub message_size: BenchmarkNumericParameter,
+    /// Producers, or producing consumers in the end-to-end kinds.
     pub producers: u32,
+    /// Consumers.
     pub consumers: u32,
+    /// Streams.
     pub streams: u32,
+    /// Partitions per topic.
     pub partitions: u32,
+    /// Consumer groups.
     pub consumer_groups: u32,
+    /// `--rate-limit` as a human-readable size per second, for example `800.00 MB`.
     pub rate_limit: Option<String>,
+    /// Display name of the run, built from its arguments.
     pub pretty_name: String,
+    /// The `iggy-bench` command, rebuilt from the parsed arguments.
     pub bench_command: String,
+    /// Key of a trend on the dashboard: the parameters that make runs comparable, joined with `_`, plus a suffix for a cluster run.
     pub params_identifier: String,
+    /// Every flag that changes a result.
     #[serde(default)]
     pub options: Option<BenchmarkOptions>,
+    /// Configured stop condition of the run.
     #[serde(default)]
     pub data_volume: Option<BenchmarkDataVolume>,
     /// `--suite` label.
@@ -62,14 +84,17 @@ pub struct BenchmarkParams {
 }
 
 impl BenchmarkParams {
+    /// The actor counts of the run for a chart subtext, for example `4 Producers/2 Consumer Groups`.
+    #[must_use]
     pub fn format_actors_info(&self) -> String {
         match self.benchmark_kind {
-            BenchmarkKind::PinnedProducer => format!("{} Producers", self.producers),
+            BenchmarkKind::PinnedProducer | BenchmarkKind::BalancedProducer => {
+                format!("{} Producers", self.producers)
+            }
             BenchmarkKind::PinnedConsumer => format!("{} Consumers", self.consumers),
             BenchmarkKind::PinnedProducerAndConsumer => {
                 format!("{} Producers/{} Consumers", self.producers, self.consumers)
             }
-            BenchmarkKind::BalancedProducer => format!("{} Producers", self.producers),
             BenchmarkKind::BalancedConsumerGroup => format!(
                 "{} Consumers/{} Consumer Groups",
                 self.consumers, self.consumer_groups

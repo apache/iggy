@@ -223,23 +223,32 @@ pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 /// namespace and its incarnation, as a sweep found them. A proof row of a
 /// batch above the floor of its partition keeps its object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProofFloors(BTreeMap<(u64, u64), Option<u64>>);
+pub struct ProofFloors {
+    local: BTreeMap<(u64, u64), Option<u64>>,
+    remote: BTreeSet<(u64, u64)>,
+}
 
 impl ProofFloors {
     /// The partition of `namespace` and `created_revision` has its long-term
     /// floor at `floor`, `None` before its first long-term segment.
     pub fn insert(&mut self, namespace: IggyNamespace, created_revision: u64, floor: Option<u64>) {
-        self.0.insert((namespace.inner(), created_revision), floor);
+        self.local
+            .insert((namespace.inner(), created_revision), floor);
+    }
+
+    pub fn retain_remote(&mut self, namespace: IggyNamespace, created_revision: u64) {
+        self.remote.insert((namespace.inner(), created_revision));
     }
 
     /// Take the floors `other` found as well.
     pub fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
+        self.local.extend(other.local);
+        self.remote.extend(other.remote);
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.local.is_empty() && self.remote.is_empty()
     }
 
     /// Whether `index` holds a proof row of a batch that no long-term
@@ -249,9 +258,9 @@ impl ProofFloors {
     #[must_use]
     pub fn needs(&self, index: &FreshIndex) -> bool {
         index.directory().iter().any(|row| {
-            self.0
-                .get(&(row.namespace, row.created_revision))
-                .is_some_and(|floor| {
+            let partition = (row.namespace, row.created_revision);
+            self.remote.contains(&partition)
+                || self.local.get(&partition).is_some_and(|floor| {
                     let held_below = floor.map_or(0, |floor| floor.saturating_add(1));
                     index
                         .proofs_of(row)
@@ -575,6 +584,18 @@ impl FreshSweep {
         for id in deleted {
             self.unnamed.remove(id);
         }
+    }
+
+    /// Whether `listing`, planned from this state, went over every key of
+    /// each scope from the first to the last and found no object.
+    #[must_use]
+    pub fn found_nothing(&self, listing: &FreshListing) -> bool {
+        self.cursors.is_empty()
+            && !listing.scopes.is_empty()
+            && listing
+                .scopes
+                .iter()
+                .all(|scope| scope.end == FreshListEnd::Complete && scope.objects.is_empty())
     }
 
     /// Objects that nothing names and that are still in the store as far as
@@ -1177,6 +1198,39 @@ mod tests {
     }
 
     #[test]
+    fn given_a_listing_when_asking_whether_it_found_nothing_should_need_every_key_from_the_first() {
+        let fresh = FreshSweep::default();
+        let object = id(REPLICA, 1);
+        let replica = FreshListScope::Replica;
+        let cases = [
+            (listing(&[]), true),
+            (listing(&[object]), false),
+            (listing_of(replica, None, &[], truncated()), false),
+            (listing_of(replica, None, &[], FreshListEnd::Failed), false),
+            (FreshListing::default(), false),
+        ];
+        for (listed, expected) in cases {
+            assert_eq!(fresh.found_nothing(&listed), expected, "{listed:?}");
+        }
+
+        let mut resumed = FreshSweep::default();
+        due(
+            &mut resumed,
+            &listing_of(replica, None, &[object], truncated()),
+            at(100),
+        );
+        assert!(
+            !resumed.found_nothing(&listing_of(
+                replica,
+                Some(object),
+                &[],
+                FreshListEnd::Complete
+            )),
+            "a listing that went on after an earlier one"
+        );
+    }
+
+    #[test]
     fn given_deleted_objects_when_forgetting_should_drop_them() {
         let mut sweep = FreshSweep::default();
         due(
@@ -1356,6 +1410,8 @@ mod tests {
         let delete =
             |floor| sweeper.delete(vec![small, large], floors(floor), TierScope::new().token());
 
+        let deleted = delete(None).await.unwrap();
+        assert_eq!(deleted.kept, [small, large], "a group moved away keeps all");
         let deleted = delete(Some(9)).await.unwrap();
         assert_eq!(deleted.kept, [small, large]);
         assert_eq!(deleted.failed, NONE);

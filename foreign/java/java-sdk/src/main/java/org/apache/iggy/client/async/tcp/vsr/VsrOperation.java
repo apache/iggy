@@ -48,6 +48,7 @@ public final class VsrOperation {
     public static final int SHADOW_TOPIC = 76;
     public static final int MANAGE_CLUSTER_RESOLVED = 77;
     public static final int BIND_CLUSTER_NODE = 78;
+    public static final int REPORT_CLUSTER_TRANSITION = 79;
 
     public static final int CREATE_STREAM = 128;
     // 129 was UpdateStream. Never reuse it.
@@ -124,7 +125,7 @@ public final class VsrOperation {
     static {
         KNOWN_OPERATIONS.set(RESERVED, LOGOUT + 1);
         KNOWN_OPERATIONS.set(CREATE_TOPIC_WITH_ASSIGNMENTS, TRUNCATE_PARTITION + 1);
-        KNOWN_OPERATIONS.set(UPDATE_STREAM_RESOLVED, BIND_CLUSTER_NODE + 1);
+        KNOWN_OPERATIONS.set(UPDATE_STREAM_RESOLVED, REPORT_CLUSTER_TRANSITION + 1);
         KNOWN_OPERATIONS.set(CREATE_STREAM);
         KNOWN_OPERATIONS.set(DELETE_STREAM);
         KNOWN_OPERATIONS.set(CREATE_TOPIC);

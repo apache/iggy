@@ -36,9 +36,9 @@
 //!
 //! Re-basing assumes `statvfs` already counts every write that finished
 //! before the sample. ext4 and XFS do: they take a write's blocks out of the
-//! free count as soon as the write reserves them. btrfs and OpenZFS do not:
+//! free count as soon as the write reserves them. btrfs and `OpenZFS` do not:
 //! they update the free count only when they commit, every 30 s on btrfs
-//! (later for writes still waiting in the page cache) and every 5 s on OpenZFS
+//! (later for writes still waiting in the page cache) and every 5 s on `OpenZFS`
 //! by default. On those filesystems the estimate can read low after a sample,
 //! by the writes that finished since the last commit, until the next commit.
 
@@ -48,6 +48,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The process-wide estimate. It has no value until the first sample.
 pub static DISK_USAGE: DiskUsage = DiskUsage::new();
 
+/// The estimate of the bytes used on the volume that holds the data
+/// directory: the last sample plus what the write sites charged since. See
+/// the module docs.
 #[derive(Debug)]
 pub struct DiskUsage {
     // Every shard adds to both, so each gets a cache line of its own.
@@ -62,6 +65,7 @@ pub struct DiskUsage {
 }
 
 impl DiskUsage {
+    /// An estimate with no sample and no charge yet.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -78,7 +82,7 @@ impl DiskUsage {
     #[inline]
     pub fn charge(&self, bytes: u64) -> DiskCharge<'_> {
         if bytes > 0 {
-            self.charged.fetch_add(bytes, Ordering::Relaxed);
+            let _: u64 = self.charged.fetch_add(bytes, Ordering::Relaxed);
         }
         DiskCharge { usage: self, bytes }
     }
@@ -119,7 +123,7 @@ impl DiskUsage {
     /// towards a fuller disk. When `measure` returns `None` the estimate keeps
     /// counting from the previous base.
     ///
-    /// On btrfs and OpenZFS the volume shows a finished write only after its
+    /// On btrfs and `OpenZFS` the volume shows a finished write only after its
     /// commit, so the estimate reads low until then (see the module docs).
     pub fn rebase<T>(&self, measure: impl FnOnce() -> Option<(T, u64)>) -> Option<T> {
         // Pairs with the release in `DiskCharge::drop`: every write settled
@@ -139,8 +143,9 @@ impl Default for DiskUsage {
     }
 }
 
-/// Bytes charged before they are written. Dropping it, once the write finished
-/// or failed, lets the next sample take them over: a finished write is on the
+/// Bytes charged before they are written.
+///
+/// Dropping it, once the write finished or failed, lets the next sample take them over: a finished write is on the
 /// volume, and a failed one allocated only what the volume shows.
 #[derive(Debug)]
 #[must_use = "a charge settles when dropped, so hold it until the write finishes"]
@@ -153,13 +158,15 @@ impl Drop for DiskCharge<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.usage.settled.fetch_add(self.bytes, Ordering::Release);
+            let _: u64 = self.usage.settled.fetch_add(self.bytes, Ordering::Release);
         }
     }
 }
 
 /// How many bytes of a write at `position..end` take new disk space when the
-/// file's reservation covers `..reserved_end`. Writes below the end of the
+/// file's reservation covers `..reserved_end`.
+///
+/// Writes below the end of the
 /// reservation take none. The part past it does: a segment can grow past its
 /// reservation because the last batch may cross it, and a file without a
 /// reservation (`reserved_end` 0) takes new space for the whole write.
@@ -174,6 +181,10 @@ pub const fn unreserved_bytes(position: u64, end: u64, reserved_end: u64) -> u64
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::sync::Barrier;

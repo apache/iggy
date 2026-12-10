@@ -55,10 +55,15 @@ pub enum WireMetadataChangeStart {
 /// and the time bounds are checked where the request is served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetMetadataChangesRequest {
+    /// Where the query starts.
     pub start: WireMetadataChangeStart,
+    /// Only records whose timestamp is at or after this time, in microseconds. `None` for no lower bound.
     pub since: Option<u64>,
+    /// Only records whose timestamp is at or before this time, in microseconds. `None` for no upper bound.
     pub until: Option<u64>,
+    /// Most records or items of the answer. The server checks the range.
     pub limit: u32,
+    /// Group codes to read, empty for every group. Encode sends at most the first 255.
     pub groups: Vec<u8>,
 }
 
@@ -80,7 +85,10 @@ impl GetMetadataChangesRequest {
     const fn token(&self) -> Option<&WireMetadataCurrentPageToken> {
         match &self.start {
             WireMetadataChangeStart::Current(Some(token)) => Some(token),
-            _ => None,
+            WireMetadataChangeStart::Earliest
+            | WireMetadataChangeStart::Latest
+            | WireMetadataChangeStart::After(_)
+            | WireMetadataChangeStart::Current(None) => None,
         }
     }
 }
@@ -101,21 +109,28 @@ impl WireEncode for GetMetadataChangesRequest {
         buf.put_u8(self.start_mode().as_u8());
         let cursor = match &self.start {
             WireMetadataChangeStart::After(cursor) => *cursor,
-            _ => WireMetadataChangeCursor::default(),
+            WireMetadataChangeStart::Earliest
+            | WireMetadataChangeStart::Latest
+            | WireMetadataChangeStart::Current(_) => WireMetadataChangeCursor::default(),
         };
         cursor.encode(buf);
         put_optional_u64(buf, self.since);
         put_optional_u64(buf, self.until);
         buf.put_u32_le(self.limit);
         let groups = self.encoded_groups();
-        // `encoded_groups` holds at most `u8::MAX` entries.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`encoded_groups` holds at most `u8::MAX` entries"
+        )]
         buf.put_u8(groups.len() as u8);
         buf.put_slice(groups);
         match self.token() {
             Some(token) => {
-                // A valid token is at most `MAX_PAGE_TOKEN_SIZE` bytes.
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a token key is at most `MAX_PAGE_TOKEN_KEY_SIZE` bytes, so a token \
+                              is at most `MAX_PAGE_TOKEN_SIZE` (316) bytes"
+                )]
                 buf.put_u16_le(token.encoded_size() as u16);
                 token.encode(buf);
             }
@@ -129,10 +144,10 @@ impl WireDecode for GetMetadataChangesRequest {
         let mode = WireMetadataChangeStartMode::from_code(read_u8(buf, 0)?)?;
         let cursor_bytes = read_bytes(buf, 1, METADATA_CHANGE_CURSOR_SIZE)?;
         let mut position = 1 + METADATA_CHANGE_CURSOR_SIZE;
-        let (since, consumed) = read_optional_u64(buf, position)?;
-        position += consumed;
-        let (until, consumed) = read_optional_u64(buf, position)?;
-        position += consumed;
+        let (since, since_size) = read_optional_u64(buf, position)?;
+        position += since_size;
+        let (until, until_size) = read_optional_u64(buf, position)?;
+        position += until_size;
         let limit = read_u32_le(buf, position)?;
         position += 4;
         let groups_count = usize::from(read_u8(buf, position)?);
@@ -171,8 +186,8 @@ impl WireDecode for GetMetadataChangesRequest {
                 WireMetadataChangeStart::Current(None)
             }
             WireMetadataChangeStartMode::Current => {
-                let (token, consumed) = WireMetadataCurrentPageToken::decode(token_bytes)?;
-                if consumed != token_length {
+                let (token, token_size) = WireMetadataCurrentPageToken::decode(token_bytes)?;
+                if token_size != token_length {
                     return Err(WireError::Validation(Cow::Borrowed(
                         "trailing bytes after a page token",
                     )));

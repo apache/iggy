@@ -22,6 +22,7 @@ use core::fmt;
 use iggy_common::{Client, Identifier, TopicUpdateOptions};
 use tracing::{Level, event};
 
+/// Changes the name or the options of a topic.
 pub struct UpdateTopicCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -29,7 +30,14 @@ pub struct UpdateTopicCmd {
 }
 
 impl UpdateTopicCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, options: TopicUpdateOptions) -> Self {
+    /// Creates the command that applies `options` to topic `topic_id` of
+    /// stream `stream_id`.
+    #[must_use]
+    pub const fn new(
+        stream_id: Identifier,
+        topic_id: Identifier,
+        options: TopicUpdateOptions,
+    ) -> Self {
         Self {
             stream_id,
             topic_id,

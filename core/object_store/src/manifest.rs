@@ -57,12 +57,16 @@ const MAY_HOLD_UNPUBLISHED_WHOLE_BATCHES: u64 = 1 << 3;
 /// A segment whose `.log` and `.index` objects the store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestSegment {
+    /// The offset of the segment's first message.
     pub start_offset: u64,
     /// The offset of the segment's last message.
     pub end_offset: u64,
     /// Microseconds since the Unix epoch, like the other two timestamps.
     pub start_timestamp: u64,
+    /// The timestamp of the segment's last message.
     pub end_timestamp: u64,
+    /// The highest timestamp of the segment's messages, which retention
+    /// compares with the expiry.
     pub max_timestamp: u64,
     /// The size of the `.log` object.
     pub size: u64,
@@ -78,6 +82,7 @@ pub struct ManifestSegment {
 /// lower trim point, so a reader can tell an older one from a newer one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionManifest {
+    /// The partition incarnation, which also names the manifest's key.
     pub prefix: ObjectPrefix,
     /// When the primary built it, in microseconds since the Unix epoch.
     pub published_at: u64,
@@ -106,25 +111,47 @@ pub struct PartitionManifest {
     pub segments: Vec<ManifestSegment>,
 }
 
+/// Why bytes are not a [`PartitionManifest`] that this build reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
+    /// The manifest is shorter than its header and checksum. It holds the
+    /// manifest's length.
     #[error("the manifest is {0} bytes, too short for its header and checksum")]
     Truncated(usize),
+    /// The magic names a version that this build does not read. It holds the
+    /// magic.
     #[error("the manifest starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The manifest's length is not the length that its segments take.
     #[error("the manifest is {len} bytes, and {segments} segments take {expected}")]
     WrongLength {
+        /// The bytes of the manifest.
         len: usize,
+        /// The segments that the header says the manifest lists.
         segments: u64,
+        /// The bytes that a manifest of that many segments takes.
         expected: u64,
     },
+    /// The manifest's bytes do not hash to the checksum at its end.
     #[error("the manifest's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}")]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum that the manifest carries.
+        stored: u32,
+        /// The CRC32C of the bytes before it.
+        computed: u32,
+    },
+    /// A segment that does not start above the end of the segment before it
+    /// and above the trim point, that ends before it starts, or that ends
+    /// above the floor or in a manifest without one.
     #[error("the manifest's segment at offset {start_offset} is out of order or outside its range")]
-    InvalidSegment { start_offset: u64 },
+    InvalidSegment {
+        /// The first offset of the segment.
+        start_offset: u64,
+    },
 }
 
 impl PartitionManifest {
+    /// The manifest's bytes, in the layout of the module docs.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes =
@@ -232,7 +259,8 @@ impl PartitionManifest {
                 size: reader.u64(),
                 crc32c: reader.u32(),
                 hash: {
-                    reader.u32();
+                    // The 4 zero bytes before the hash.
+                    let _: u32 = reader.u32();
                     reader.hash()
                 },
             };

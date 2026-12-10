@@ -72,7 +72,7 @@ pub async fn verify_client_connection(
 
     if !conn_info
         .server_address
-        .contains(&format!(":{}", expected_port))
+        .contains(&format!(":{expected_port}"))
     {
         return Err(format!(
             "Expected connection to port {}, but connected to: {}",
@@ -84,7 +84,7 @@ pub async fn verify_client_connection(
     client
         .ping()
         .await
-        .map_err(|e| format!("Client cannot ping server: {}", e))?;
+        .map_err(|e| format!("Client cannot ping server: {e}"))?;
 
     Ok(conn_info.server_address)
 }
@@ -103,12 +103,12 @@ pub async fn verify_leader_in_metadata(client: &IggyClient) -> Result<Option<Clu
             // Clustering not enabled, this is OK
             Ok(None)
         }
-        Err(e) => Err(format!("Failed to get cluster metadata: {}", e)),
+        Err(e) => Err(format!("Failed to get cluster metadata: {e}")),
     }
 }
 
 /// Checks if an error indicates clustering is not available
-pub fn is_clustering_unavailable(error: &IggyError) -> bool {
+pub const fn is_clustering_unavailable(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::FeatureUnavailable | IggyError::InvalidCommand
@@ -124,7 +124,7 @@ pub fn update_node_role(
 ) -> bool {
     if let Some(node) = nodes
         .iter_mut()
-        .find(|n| n.name == format!("node-{}", node_id) && n.endpoints.tcp == port)
+        .find(|n| n.name == format!("node-{node_id}") && n.endpoints.tcp == port)
     {
         node.role = role;
         node.status = ClusterNodeStatus::Healthy;
@@ -135,7 +135,7 @@ pub fn update_node_role(
 }
 
 /// Determines server type from port number
-pub fn server_type_from_port(port: u16) -> &'static str {
+pub const fn server_type_from_port(port: u16) -> &'static str {
     match port {
         8090 => "single",
         8091 => "leader",

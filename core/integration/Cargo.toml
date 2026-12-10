@@ -107,5 +107,5 @@ zip = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]
 zbus-secret-service-keyring-store = { workspace = true }
 
-[lints]
-workspace = true
+[lints.rust]
+warnings = "deny"

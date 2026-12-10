@@ -28,7 +28,9 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonalAccessTokenResponse {
+    /// Token name.
     pub name: WireName,
+    /// Expiry time in microseconds since the Unix epoch, 0 for a token that never expires.
     pub expiry_at: u64,
 }
 
@@ -61,6 +63,7 @@ impl WireDecode for PersonalAccessTokenResponse {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetPersonalAccessTokensResponse {
+    /// The tokens. The list runs to the end of the payload.
     pub tokens: Vec<PersonalAccessTokenResponse>,
 }
 

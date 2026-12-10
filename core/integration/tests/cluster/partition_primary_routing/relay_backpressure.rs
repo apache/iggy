@@ -539,7 +539,7 @@ async fn spread_relay_target(harness: &TestHarness) -> u64 {
 /// target grants.
 fn relay_route(incarnation: u64, metadata_op: u64) -> String {
     format!(
-        "{RELAY_TARGET_PARTITION},{incarnation},0,{metadata_op},{}",
+        "{RELAY_TARGET_PARTITION},{incarnation},0,{metadata_op},0,{}",
         RELAY_BUDGET.as_millis()
     )
 }

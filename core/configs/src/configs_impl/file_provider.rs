@@ -26,12 +26,16 @@ use figment::{
 use std::{env, path::Path};
 use tracing::{error, info, warn};
 
-pub(crate) const DISPLAY_CONFIG_ENV: &str = "IGGY_DISPLAY_CONFIG";
+pub const DISPLAY_CONFIG_ENV: &str = "IGGY_DISPLAY_CONFIG";
 
+/// What took over from a config key that no longer exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelocatedTarget {
+    /// The setting is now the named per-topic option, set on `CreateTopic`.
     TopicOption(&'static str),
+    /// The setting moved to the named config path.
     MovedTo(&'static str),
+    /// The setting or table was removed, with no replacement.
     Removed,
     /// Removed, and another setting now decides the value. The text names it.
     Superseded(&'static str),
@@ -85,7 +89,7 @@ impl<P: Provider> FileConfigProvider<P> {
     /// * `env_provider` - Environment variable provider
     /// * `display_config` - Whether to display the loaded configuration
     /// * `default_config` - Optional default configuration data
-    pub fn new(
+    pub const fn new(
         file_path: String,
         env_provider: P,
         display_config: bool,
@@ -110,7 +114,8 @@ impl<P: Provider> FileConfigProvider<P> {
     /// derive the variable name for each path. The table is per-config on
     /// purpose: a server key left over in a shared container environment must
     /// not stop the connectors runtime or the MCP server from booting.
-    pub fn with_relocated_keys(
+    #[must_use]
+    pub const fn with_relocated_keys(
         mut self,
         env_prefix: &'static str,
         keys: &'static [RelocatedKey],
@@ -120,12 +125,20 @@ impl<P: Provider> FileConfigProvider<P> {
         self
     }
 
+    /// Check every env var that starts with the prefix of
+    /// [`Self::with_relocated_keys`] against `names`, the full list this
+    /// config reads. A debug build refuses to load on a name outside the
+    /// list, and a release build prints a warning and goes on.
+    #[must_use]
     pub fn with_known_env_names(mut self, names: Vec<&'static str>) -> Self {
         self.known_env_names = Some(names);
         self
     }
 
-    pub fn with_allowed_env_prefixes(mut self, prefixes: &'static [&'static str]) -> Self {
+    /// Exempt env vars that start with one of `prefixes` from the check of
+    /// [`Self::with_known_env_names`], for names that other code reads.
+    #[must_use]
+    pub const fn with_allowed_env_prefixes(mut self, prefixes: &'static [&'static str]) -> Self {
         self.allowed_env_prefixes = prefixes;
         self
     }
@@ -201,6 +214,14 @@ impl<P: Provider> FileConfigProvider<P> {
 }
 
 impl<P: Provider + Clone> ConfigProvider for FileConfigProvider<P> {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "keeps the file and env reads at the first poll instead of at the call, which callers outside this workspace may depend on"
+    )]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the public impl does not bound `P` by `Sync`, and adding the bound would change a public signature"
+    )]
     async fn load_config<T: ConfigurationType>(&self) -> Result<T, ConfigurationError> {
         info!("Loading config from path: '{}'...", self.file_path);
 
@@ -245,8 +266,9 @@ impl<P: Provider + Clone> ConfigProvider for FileConfigProvider<P> {
             Ok(config) => {
                 info!("Config loaded successfully.");
                 let display_config = env::var(DISPLAY_CONFIG_ENV)
-                    .map(|val| val == "1" || val.to_lowercase() == "true")
-                    .unwrap_or(self.display_config);
+                    .map_or(self.display_config, |val| {
+                        val == "1" || val.to_lowercase() == "true"
+                    });
                 if display_config {
                     info!("Using Config: {config}");
                 }
@@ -321,9 +343,8 @@ fn file_exists<P: AsRef<Path>>(path: P) -> bool {
         return path.is_file();
     }
 
-    let cwd = match std::env::current_dir() {
-        Ok(dir) => dir,
-        Err(_) => return false,
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
     };
 
     let mut current_dir = cwd.as_path();
@@ -341,6 +362,10 @@ fn file_exists<P: AsRef<Path>>(path: P) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "serial_test runs the tests that change the environment alone, so no other thread reads the environment meanwhile"
+)]
 mod tests {
     use super::*;
 

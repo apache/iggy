@@ -1125,6 +1125,7 @@ pub(in crate::http) mod tests {
                     };
                     // This replica became the primary, so the read runs here again.
                     let primary = PartitionReadReply::Primary {
+                        configuration_epoch: 0,
                         view: 0,
                         primary: 0,
                     };
@@ -1438,6 +1439,7 @@ pub(in crate::http) mod tests {
             assert!(!frontier.partition_requests_allowed(Instant::now()));
             reply
                 .try_send(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: 0,
                     primary: 0,
                 })
@@ -1456,6 +1458,7 @@ pub(in crate::http) mod tests {
             );
             reply
                 .try_send(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: 0,
                     primary: 0,
                 })

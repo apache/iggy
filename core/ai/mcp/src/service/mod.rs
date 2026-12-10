@@ -25,7 +25,14 @@ use iggy::prelude::{
     TopicClient, TopicCreateOptions, TopicReadCache, TopicUpdateOptions, UserClient,
     UserCreateOptions, UserStatus, UserUpdateOptions,
 };
-use requests::*;
+use requests::{
+    ChangePassword, CreateConsumerGroup, CreatePartitions, CreatePersonalAccessToken, CreateStream,
+    CreateTopic, CreateUser, DeleteConsumerGroup, DeleteConsumerOffset, DeletePartitions,
+    DeletePersonalAccessToken, DeleteSegments, DeleteStream, DeleteTopic, DeleteUser, GetClient,
+    GetConsumerGroup, GetConsumerGroups, GetConsumerOffset, GetPartitions, GetStream, GetTopic,
+    GetTopics, GetUser, NamedPageParams, PageParams, PollMessages, RetainedOperation, SendMessages,
+    Snapshot, StoreConsumerOffset, UpdatePermissions, UpdateStream, UpdateTopic, UpdateUser,
+};
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -76,7 +83,11 @@ struct ToolErrorData {
 
 #[tool_router]
 impl IggyService {
-    pub fn new(client: Arc<IggyClient>, consumer: Arc<Consumer>, permissions: Permissions) -> Self {
+    pub const fn new(
+        client: Arc<IggyClient>,
+        consumer: Arc<Consumer>,
+        permissions: Permissions,
+    ) -> Self {
         Self {
             client,
             consumer,
@@ -332,19 +343,15 @@ impl IggyService {
         self.permissions.ensure_read()?;
         let offset = offset.unwrap_or(0);
         let count = count.unwrap_or(10);
-        let strategy = if let Some(strategy) = strategy {
-            match strategy.as_str() {
-                "offset" => PollingStrategy::offset(offset),
-                "first" => PollingStrategy::first(),
-                "last" => PollingStrategy::last(),
-                "next" => PollingStrategy::next(),
-                "timestamp" => PollingStrategy::timestamp(IggyTimestamp::from(
-                    timestamp.unwrap_or(IggyTimestamp::now().as_micros()),
-                )),
-                _ => PollingStrategy::offset(offset),
-            }
-        } else {
-            PollingStrategy::offset(offset)
+        let strategy = match strategy.as_deref() {
+            Some("first") => PollingStrategy::first(),
+            Some("last") => PollingStrategy::last(),
+            Some("next") => PollingStrategy::next(),
+            Some("timestamp") => PollingStrategy::timestamp(IggyTimestamp::from(
+                timestamp.unwrap_or_else(|| IggyTimestamp::now().as_micros()),
+            )),
+            // "offset", an unknown name and no name all poll by offset.
+            _ => PollingStrategy::offset(offset),
         };
         let auto_commit = auto_commit.unwrap_or(false) || strategy.kind == PollingKind::Next;
         let commit = if auto_commit {
@@ -387,7 +394,6 @@ impl IggyService {
         self.permissions.ensure_create()?;
         let partitioning = if let Some(partitioning) = partitioning {
             match partitioning.as_str() {
-                "balanced" => Partitioning::balanced(),
                 "key" => {
                     let key = messages_key.unwrap_or_default().as_bytes().to_vec();
                     if key.is_empty() {
@@ -402,6 +408,7 @@ impl IggyService {
                     })?
                 }
                 "partition" => Partitioning::partition_id(partition_id.unwrap_or(0)),
+                // "balanced" and an unknown name.
                 _ => Partitioning::balanced(),
             }
         } else {
@@ -513,7 +520,7 @@ impl IggyService {
         let mut types = types
             .into_iter()
             .flatten()
-            .flat_map(|t| t.parse().ok())
+            .filter_map(|t| t.parse().ok())
             .collect::<Vec<_>>();
         if types.is_empty() {
             types = SystemSnapshotType::all_snapshot_types();
@@ -743,7 +750,7 @@ impl IggyService {
         } else {
             UserStatus::Inactive
         };
-        let permissions = permissions.map(|p| p.into());
+        let permissions = permissions.map(std::convert::Into::into);
         request(
             self.client
                 .create_user(
@@ -794,7 +801,7 @@ impl IggyService {
     ) -> Result<CallToolResult, ErrorData> {
         self.permissions.ensure_update()?;
         self.permissions.ensure_admin()?;
-        let permissions = permissions.map(|p| p.into());
+        let permissions = permissions.map(std::convert::Into::into);
         request(
             self.client
                 .update_permissions(&id(&user_id)?, permissions)
@@ -822,6 +829,10 @@ impl IggyService {
 }
 
 #[tool_handler]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the rmcp `tool_handler` macro writes the async functions"
+)]
 impl ServerHandler for IggyService {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -830,6 +841,10 @@ impl ServerHandler for IggyService {
 }
 
 impl From<&IggyError> for Outcome {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and each one not named here is a plain failure"
+    )]
     fn from(error: &IggyError) -> Self {
         match error {
             IggyError::OperationUncertain(_)
@@ -845,11 +860,11 @@ impl From<&IggyError> for Outcome {
 impl From<UpdateStream> for StreamUpdateOptions {
     fn from(update: UpdateStream) -> Self {
         let (reset, raw_reset) = split_reset(update.reset);
-        StreamUpdateOptions {
+        Self {
             name: update.name,
             reset,
             raw_reset,
-            ..StreamUpdateOptions::default()
+            ..Self::default()
         }
     }
 }
@@ -870,7 +885,7 @@ impl TryFrom<CreateTopic> for TopicCreateOptions {
             .max_size
             .map(|value| parsed::<MaxTopicSize>(&value, "maximum size"))
             .transpose()?;
-        Ok(TopicCreateOptions {
+        Ok(Self {
             partitions_count: Some(create.partitions_count),
             compression_algorithm: compression_algorithm
                 .filter(|algorithm| *algorithm != CompressionAlgorithm::default()),
@@ -880,7 +895,7 @@ impl TryFrom<CreateTopic> for TopicCreateOptions {
             // rules a config value goes through, so a key added after this
             // build shipped is still reachable.
             raw: create.options,
-            ..TopicCreateOptions::default()
+            ..Self::default()
         })
     }
 }
@@ -890,7 +905,7 @@ impl TryFrom<UpdateTopic> for TopicUpdateOptions {
 
     fn try_from(update: UpdateTopic) -> Result<Self, Self::Error> {
         let (reset, raw_reset) = split_reset(update.reset);
-        Ok(TopicUpdateOptions {
+        Ok(Self {
             name: update.name,
             message_expiry: update
                 .message_expiry
@@ -917,7 +932,7 @@ impl TryFrom<UpdateTopic> for TopicUpdateOptions {
 impl From<UpdateUser> for UserUpdateOptions {
     fn from(update: UpdateUser) -> Self {
         let (reset, raw_reset) = split_reset(update.reset);
-        UserUpdateOptions {
+        Self {
             username: update.username,
             status: update.active.map(|active| {
                 if active {
@@ -941,10 +956,10 @@ fn split_reset(names: Vec<String>) -> (BTreeSet<OptionKey>, BTreeSet<String>) {
     for name in names {
         match name.parse::<OptionKey>() {
             Ok(key) => {
-                known.insert(key);
+                let _: bool = known.insert(key);
             }
             Err(_) => {
-                newer.insert(name);
+                let _: bool = newer.insert(name);
             }
         }
     }
@@ -1034,12 +1049,10 @@ fn page_query(page: PageParams) -> Result<PageQuery, ErrorData> {
 
 fn request(result: Result<impl Sized + Serialize, IggyError>) -> Result<CallToolResult, ErrorData> {
     let result = result.map_err(|error| {
-        let message = match recovery(&error) {
-            Some(recovery) => {
-                format!("There was an error when invoking the method. {error}. {recovery}")
-            }
-            None => format!("There was an error when invoking the method. {error}"),
-        };
+        let message = recovery(&error).map_or_else(
+            || format!("There was an error when invoking the method. {error}"),
+            |recovery| format!("There was an error when invoking the method. {error}. {recovery}"),
+        );
         let data = serde_json::to_value(ToolErrorData {
             outcome: Outcome::from(&error),
             operation_id: error
@@ -1061,6 +1074,10 @@ fn request(result: Result<impl Sized + Serialize, IggyError>) -> Result<CallTool
 }
 
 /// What an agent has to do before it retries a call that ended with `error`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "IggyError has hundreds of variants, and only the named ones need a recovery step"
+)]
 fn recovery(error: &IggyError) -> Option<String> {
     match error {
         IggyError::OperationUncertain(operation_id) => Some(format!(

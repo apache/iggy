@@ -183,6 +183,13 @@ where
         let state = result.state;
         match result.outcome {
             Ok(()) => {
+                let epoch = state
+                    .configuration
+                    .as_ref()
+                    .map_or(0, |record| u64::from(record.configuration.epoch()));
+                if epoch != self.consensus.configuration_epoch() {
+                    return false;
+                }
                 self.consensus
                     .mark_superblock_durable(state.view, state.log_view);
                 self.consensus

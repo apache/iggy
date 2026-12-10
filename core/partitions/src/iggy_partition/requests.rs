@@ -395,6 +395,17 @@ where
                 .await;
                 return;
             }
+            if let Some(refusal) = self.handover_refusal(&message) {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
+                    refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
             // Behind a whole batch no stored manifest lists yet, a placed one
             // would be lost with it in an origin recovery. The rewrite
             // publishes the whole batch, and the producer sends again.
@@ -1234,6 +1245,10 @@ where
             return;
         }
 
+        if self.handover_drain.is_some() || self.open_cut().is_some() {
+            self.deny_queued_requests("partition handover").await;
+            return;
+        }
         self.resynchronize_consumer_offset_reservations();
         let mut promoted = 0;
         let mut consecutive_denials = 0usize;

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The directories a server needs before it starts: [`SystemPaths`] names
+//! them, and [`create_directories`] creates them.
+
 use compio::fs::{File, OpenOptions, create_dir_all};
 use iggy_common::IggyError;
 use std::io;
@@ -29,27 +32,33 @@ struct DirEntry {
 }
 
 impl DirEntry {
-    fn file(path: PathBuf) -> Self {
+    const fn file(path: PathBuf) -> Self {
         Self {
             path,
             is_dir: false,
         }
     }
 
-    fn dir(path: PathBuf) -> Self {
+    const fn dir(path: PathBuf) -> Self {
         Self { path, is_dir: true }
     }
 }
 
+/// The paths of the directories and files a server keeps its data in.
 pub trait SystemPaths {
+    /// The base directory of all server data.
     fn get_system_path(&self) -> String;
 
+    /// The directory of the metadata state.
     fn get_state_path(&self) -> String;
 
+    /// The file of the metadata state log.
     fn get_state_messages_file_path(&self) -> String;
 
+    /// The directory of the stream data.
     fn get_streams_path(&self) -> String;
 
+    /// The directory of runtime files, emptied at every start.
     fn get_runtime_path(&self) -> String;
 }
 
@@ -75,6 +84,15 @@ impl<T: SystemPaths> SystemPaths for Arc<T> {
     }
 }
 
+/// Creates the directories of `config` that are missing, and the state log
+/// file. The runtime directory is removed with its contents first, so every
+/// start gets an empty one.
+///
+/// # Errors
+///
+/// Returns the [`IggyError`] of the directory or file that cannot be created,
+/// or [`IggyError::CannotRemoveRuntimeDirectory`] if the old runtime directory
+/// cannot be removed.
 pub async fn create_directories(config: &impl SystemPaths) -> Result<(), IggyError> {
     let system_path = config.get_system_path();
     if !Path::new(&system_path).exists() && create_dir_all(&system_path).await.is_err() {
@@ -141,9 +159,9 @@ async fn walk_dir(root: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
         for entry in std::fs::read_dir(&current_dir)? {
             let entry = entry?;
             let entry_path = entry.path();
-            let metadata = compio::fs::symlink_metadata(&entry_path).await?;
+            let entry_metadata = compio::fs::symlink_metadata(&entry_path).await?;
 
-            if metadata.is_dir() {
+            if entry_metadata.is_dir() {
                 stack.push(entry_path);
             } else {
                 files.push(DirEntry::file(entry_path));
@@ -158,9 +176,10 @@ async fn walk_dir(root: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
 
 async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     for entry in walk_dir(path).await? {
-        match entry.is_dir {
-            true => compio::fs::remove_dir(&entry.path).await?,
-            false => compio::fs::remove_file(&entry.path).await?,
+        if entry.is_dir {
+            compio::fs::remove_dir(&entry.path).await?;
+        } else {
+            compio::fs::remove_file(&entry.path).await?;
         }
     }
     Ok(())

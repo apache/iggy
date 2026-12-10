@@ -31,8 +31,9 @@ use consensus::client_table::bind_verifier;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
     GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-    GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
-    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeStatus;
@@ -60,15 +61,21 @@ use iggy_binary_protocol::requests::users::login_register_with_pat::LoginRegiste
 use iggy_binary_protocol::requests::users::{
     CreateUserRequest, DeleteUserRequest, UpdatePermissionsRequest, UpdateUserResolvedRequest,
 };
+
+use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_binary_protocol::responses::system::{
     ClusterIdentityResponse, GetMetadataChangesResponse,
 };
+
+use iggy_binary_protocol::ROUTES_BY_EPOCH;
 use iggy_binary_protocol::{
     AckLevel, ClientVersionInfo, Command, EvictionHeader, IGGY_PROTOCOL_VERSION, ReplyHeader,
     WireConsumer, WireDecode, WireEncode, WireIdentifier, WireName, WireOptions,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-use iggy_common::{Identifier, IggyByteSize, MetadataChangeStart, MetadataChangesQuery};
+use iggy_common::{
+    Durability, Identifier, IggyByteSize, MetadataChangeStart, MetadataChangesQuery,
+};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::installer::conn_info::ClientTransportKind;
 use metadata::impls::metadata::IggySnapshot;

@@ -97,7 +97,7 @@ pub fn to_text(value: &mut Value, fields: &[&str]) {
                 to_text(item, fields);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
 }
 
@@ -154,7 +154,7 @@ fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), W
                                 number: number.to_string(),
                             });
                         }
-                        _ => {}
+                        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {}
                     }
                 }
                 to_numbers_at(field, fields, &at)?;
@@ -165,7 +165,7 @@ fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), W
                 to_numbers_at(item, fields, &format!("{path}[{index}]"))?;
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
     Ok(())
 }
@@ -232,6 +232,10 @@ pub mod optional_text {
     /// # Errors
     ///
     /// Fails when the serializer fails.
+    #[expect(
+        clippy::ref_option,
+        reason = "`#[serde(with)]` passes a reference to the field, an `Option<u64>`"
+    )]
     pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
             Some(value) => serializer.serialize_str(&value.to_string()),

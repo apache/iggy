@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 use crate::test_bus::advance_and_tick;
 use crate::vsr_timeout::{TickClock, TimeoutKind};
@@ -61,6 +68,10 @@ fn stage_transitions_follow_the_machine() {
 /// Bus stub: stage plumbing never touches the wire.
 struct StageNoopBus;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
 impl MessageBus for StageNoopBus {
     async fn send_to_client(
         &self,
@@ -355,7 +366,13 @@ fn given_acks_for_one_prepare_when_counting_should_report_the_quorum_once() {
         let outcome =
             consensus.handle_prepare_ok(PlaneKind::Metadata, &prepare_ok(&consensus, replica, 1));
         assert_eq!(
-            outcome.quorum_reached(),
+            matches!(
+                outcome,
+                PrepareOkOutcome::Accepted {
+                    quorum_reached: true,
+                    ..
+                }
+            ),
             quorum_reached,
             "ack from {replica}: {outcome:?}"
         );
@@ -471,6 +488,38 @@ fn given_node_outside_members_when_building_group_should_panic() {
         LocalPipeline::new(),
         ConsensusClock::system(),
     );
+}
+
+#[test]
+fn given_sparse_members_when_counting_the_roster_should_address_members_not_node_ids() {
+    let members = ReplicaSet::new(&[0, 7, 31]).expect("valid members");
+    let consensus = VsrConsensus::with_members(
+        1,
+        31,
+        members,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+
+    assert_eq!(consensus.replica(), 2);
+    assert_eq!(consensus.node_id(), 31);
+    assert_eq!(consensus.recovery_roster_others(), 0b011);
+    assert_eq!(
+        (0..4)
+            .map(|view| consensus.primary_node(view))
+            .collect::<Vec<_>>(),
+        [0, 7, 31, 0]
+    );
+    consensus.note_retired_nodes(1 << 7);
+    let recovery = RecoveryView {
+        responders: 0b001,
+        retired_reports: 1 << 7,
+        ..RecoveryView::default()
+    };
+    assert_eq!(consensus.waived_members(&recovery), 0b010);
+    assert_eq!(consensus.merge_quorums().replica_count, 2);
 }
 
 #[test]
@@ -617,20 +666,56 @@ fn given_unready_or_stale_transfer_when_requested_should_leave_consensus_unchang
 }
 
 #[test]
-fn given_metadata_or_exhausted_view_when_requesting_primary_transfer_should_refuse() {
-    for (group, view) in [(METADATA_GROUP, 0), (0, u32::MAX)] {
-        let mut consensus = VsrConsensus::new(1, 0, 5, group, StageNoopBus, LocalPipeline::new());
-        consensus.set_view(view);
-        consensus.set_log_view(view);
-        consensus.mark_superblock_durable(view, view);
-        consensus.init();
+fn given_the_acting_metadata_primary_when_requesting_primary_transfer_should_start_the_view_change()
+{
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.mark_superblock_durable(0, 0);
+    consensus.init();
 
-        assert!(consensus.request_primary_transfer(view, 1).is_empty());
-        assert_eq!(consensus.view(), view);
-        assert_eq!(consensus.log_view(), view);
-        assert_eq!(consensus.status(), Status::Normal);
-        assert!(!consensus.needs_superblock_persist());
-        assert!(!consensus.sent_own_start_view_change.get());
+    let actions = consensus.request_primary_transfer(0, 2);
+
+    assert!(matches!(
+        actions.as_slice(),
+        [VsrAction::SendStartViewChange {
+            view: 2,
+            group: METADATA_GROUP
+        }]
+    ));
+    assert_eq!(
+        (consensus.view(), consensus.status(), consensus.log_view()),
+        (2, Status::ViewChange, 0)
+    );
+    assert!(consensus.needs_superblock_persist());
+}
+
+#[test]
+fn given_a_metadata_backup_or_uncommitted_ops_when_requesting_primary_transfer_should_refuse() {
+    let backup = VsrConsensus::new(1, 1, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    backup.mark_superblock_durable(0, 0);
+    backup.init();
+    assert!(backup.request_primary_transfer(0, 2).is_empty());
+
+    let pending = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    pending.mark_superblock_durable(0, 0);
+    pending.init();
+    let _receiver = pending
+        .pipeline_message_with_subscriber(PlaneKind::Metadata, &projected_prepare(1, 0xfeed));
+    assert!(
+        pending.request_primary_transfer(0, 2).is_empty(),
+        "a prepare in the pipeline is not committed"
+    );
+
+    let behind = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    behind.mark_superblock_durable(0, 0);
+    behind.init();
+    behind.sequencer().set_sequence(4);
+    behind.restore_commit_state(3, 4);
+    assert!(
+        behind.request_primary_transfer(0, 2).is_empty(),
+        "a committed op is not applied yet"
+    );
+    for consensus in [&backup, &pending, &behind] {
+        assert_eq!((consensus.view(), consensus.status()), (0, Status::Normal));
     }
 }
 
@@ -641,6 +726,23 @@ fn given_metadata_or_exhausted_view_when_requesting_primary_transfer_should_refu
 // (which routes into repair / state transfer), not elect: a lagging
 // replica cannot win, and electing would drag a healthy cluster through a
 // needless view change.
+#[test]
+fn given_an_exhausted_view_when_requesting_primary_transfer_should_refuse() {
+    let view = u32::MAX;
+    let mut consensus = VsrConsensus::new(1, 0, 5, 0, StageNoopBus, LocalPipeline::new());
+    consensus.set_view(view);
+    consensus.set_log_view(view);
+    consensus.mark_superblock_durable(view, view);
+    consensus.init();
+
+    assert!(consensus.request_primary_transfer(view, 1).is_empty());
+    assert_eq!(consensus.view(), view);
+    assert_eq!(consensus.log_view(), view);
+    assert_eq!(consensus.status(), Status::Normal);
+    assert!(!consensus.needs_superblock_persist());
+    assert!(!consensus.sent_own_start_view_change.get());
+}
+
 #[test]
 fn heartbeat_timeout_behind_a_newer_view_probes_not_elects() {
     // Replica 1 is a backup at view 0 (primary_index(0) == 0).
@@ -768,24 +870,7 @@ fn given_a_stalled_candidate_when_a_newer_view_settles_should_recover_a_lost_sta
     }
     assert_eq!((backup.view(), backup.status()), (1, Status::Recovering));
 
-    let probe = (0..TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS)
-        .flat_map(|_| advance_and_tick(&backup, plane))
-        .find_map(|action| match action {
-            VsrAction::SendRequestStartView { view, group } => Some(
-                Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
-                    .transmute_header(|_, header: &mut RequestStartViewHeader| {
-                        header.command = Command::RequestStartView;
-                        header.cluster = 1;
-                        header.replica = REJOINING_REPLICA;
-                        header.view = view;
-                        header.group = group;
-                        header.size = u32::try_from(size_of::<RequestStartViewHeader>()).unwrap();
-                        header.seal();
-                    }),
-            ),
-            _ => None,
-        })
-        .expect("a candidate behind a settled view must request the missing StartView");
+    let probe = next_request_start_view(&backup, plane, REJOINING_REPLICA);
     let replies = primary.handle_request_start_view(plane, probe.header());
     let [
         VsrAction::SendStartView {
@@ -824,6 +909,43 @@ fn given_a_stalled_candidate_when_a_newer_view_settles_should_recover_a_lost_sta
     assert_eq!(backup.sequencer().current_sequence(), PRIMARY_HEAD);
     assert_eq!(backup.commit_max(), LOCAL_HEAD);
     assert_eq!(backup.commit_min(), LOCAL_HEAD - 1);
+}
+
+/// The `RequestStartView` that `backup`, as member `replica`, sends once its
+/// timer fires, built as the wire message.
+fn next_request_start_view(
+    backup: &VsrConsensus<StageNoopBus>,
+    plane: PlaneKind,
+    replica: u8,
+) -> Message<RequestStartViewHeader> {
+    (0..TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS)
+        .flat_map(|_| advance_and_tick(backup, plane))
+        .find_map(|action| match action {
+            VsrAction::SendRequestStartView { view, group } => Some(
+                Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+                    .transmute_header(|_, header: &mut RequestStartViewHeader| {
+                        header.command = Command::RequestStartView;
+                        header.cluster = 1;
+                        header.replica = replica;
+                        header.view = view;
+                        header.group = group;
+                        header.size = u32::try_from(size_of::<RequestStartViewHeader>()).unwrap();
+                        header.seal();
+                    }),
+            ),
+            VsrAction::SendStartViewChange { .. }
+            | VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
+        })
+        .expect("a candidate behind a settled view must request the missing StartView")
 }
 
 // A genuine current primary (no newer view seen) keeps heartbeating.
@@ -1221,7 +1343,10 @@ fn observe_newer_view_keeps_the_max() {
 
 /// A prepare as the primary projects one: `parent` is the chain value the
 /// sequencer stood on before this op, which is exactly what a rollback restores.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn projected_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
     Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, new| {
         *new = PrepareHeader {
@@ -1236,7 +1361,10 @@ fn projected_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
 
 /// [`projected_prepare`] carrying the two fields the rollback guards match on,
 /// so two prepares at the same op stay distinguishable.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn projected_prepare_in_view(
     op: u64,
     parent: u128,
@@ -1300,7 +1428,17 @@ fn tick_commits(consensus: &VsrConsensus<StageNoopBus>) -> Vec<(Option<u8>, u64)
         .into_iter()
         .filter_map(|action| match action {
             VsrAction::SendCommit { target, commit, .. } => Some((target, commit)),
-            _ => None,
+            VsrAction::SendStartViewChange { .. }
+            | VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
         })
         .collect()
 }
@@ -1317,7 +1455,10 @@ impl clock::Clock for FrozenClock {
 }
 
 /// A client request as the admission path hands it to the request queue.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn client_request(client: u128) -> Message<RoutedRequestHeader> {
     Message::<RoutedRequestHeader>::new(size_of::<RoutedRequestHeader>()).transmute_header(
         |_, new| {
@@ -1498,7 +1639,17 @@ fn given_a_silent_backup_and_no_self_ack_when_the_prepare_timeout_fires_should_r
         .iter()
         .find_map(|action| match action {
             VsrAction::RetransmitPrepares { targets } => Some(targets),
-            _ => None,
+            VsrAction::SendStartViewChange { .. }
+            | VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
         })
         .expect("the silent backup still needs the prepare");
     assert_eq!(targets.len(), 1);
@@ -1857,7 +2008,6 @@ fn given_a_cluster_id_when_framing_a_do_view_change_should_stamp_it() {
 /// replica's own view and commit point, so the primary matches it to the
 /// right pipeline entry and drops it after a view change.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
 fn given_a_prepare_when_projecting_its_ack_should_name_the_prepare_and_this_replica() {
     const CLUSTER: u128 = 0x1d;
     const GROUP: u64 = 7;
@@ -1881,7 +2031,7 @@ fn given_a_prepare_when_projecting_its_ack_should_name_the_prepare_and_this_repl
             *header = PrepareHeader {
                 command: Command::Prepare,
                 cluster: CLUSTER,
-                size: size_of::<PrepareHeader>() as u32,
+                size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
                 view: VIEW - 1,
                 replica: 1,
                 op: 9,
@@ -1931,7 +2081,6 @@ fn given_a_prepare_when_projecting_its_ack_should_name_the_prepare_and_this_repl
 /// The prepare keeps the request's release and checksum, which the apply
 /// path checks, and names the primary that prepared it.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
 fn given_a_routed_request_when_projecting_should_keep_its_identity_and_name_this_primary() {
     const PRIMARY: u8 = 1;
     const RELEASE: u32 = 0x0102;

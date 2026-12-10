@@ -22,7 +22,7 @@ const PARTITION_PRIMARY_HEADER: &str = "iggy-partition-primary";
 
 /// Partition 0 at incarnation 1, owner generation 0 and metadata op 0, with
 /// 5 s left. Every replica applied op 0, so the metadata hold ends at once.
-const ROUTE_AT_FIRST_OP: &str = "0,1,0,0,5000";
+const ROUTE_AT_FIRST_OP: &str = "0,1,0,0,0,5000";
 
 const METADATA_FLOOR_PATH: &str = "/cluster/metadata-floor";
 
@@ -471,7 +471,7 @@ async fn given_split_primaries_when_a_relayed_request_reaches_a_backup_should_re
                 .headers()
                 .get(PARTITION_PRIMARY_HEADER)
                 .map(|value| value.to_str().expect("an ASCII primary")),
-            Some(format!("{partition_view},{partition_primary}").as_str()),
+            Some(format!("0,{partition_view},{partition_primary}").as_str()),
             "relayed {name} names the primary of the backup's view"
         );
         let body: serde_json::Value = response.json().await.expect("decode the error body");
@@ -482,7 +482,7 @@ async fn given_split_primaries_when_a_relayed_request_reaches_a_backup_should_re
         );
     }
 
-    let unreachable_frontier = format!("0,1,0,{},5000", u64::MAX);
+    let unreachable_frontier = format!("0,1,0,{},0,5000", u64::MAX);
     let expired = relay_proof(
         "POST",
         &send_path,

@@ -40,6 +40,7 @@ iggy_common = { workspace = true }
 message_bus = { workspace = true }
 serde = { workspace = true }
 server_common = { workspace = true }
+strum = { workspace = true }
 tracing = { workspace = true }
 twox-hash = { workspace = true }
 
@@ -47,14 +48,6 @@ twox-hash = { workspace = true }
 aligned-vec = { workspace = true }
 futures = { workspace = true }
 server_common = { workspace = true, features = ["tracing-capture"] }
-strum = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-# Sync impls of async traits are deliberate (non-blocking bus, in-memory storage, test doubles).
-unused_async_trait_impl = "allow"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

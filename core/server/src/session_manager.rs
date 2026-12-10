@@ -67,6 +67,7 @@ pub struct ConnectionContext {
     /// A connection this map does not know reads as `0` -- it was promised
     /// nothing, so its reads wait for nothing.
     pub metadata_watermark: u64,
+    pub protocol_version: u32,
 }
 
 /// A binding is local to a connection; several connections can share a session.
@@ -105,6 +106,8 @@ pub struct Connection {
     pub last_heartbeat: Instant,
     /// Recorded at login; `None` until the connection authenticates.
     pub sdk: Option<ClientSdkInfo>,
+    /// Packed version and capability bits from the last login or bind.
+    pub protocol_version: u32,
     /// Highest metadata op this connection has been told committed.
     ///
     /// Seeded from the bound session (the register's own commit op, which
@@ -187,6 +190,7 @@ impl SessionManager {
                 state: ConnectionState::Connected,
                 last_heartbeat: now,
                 sdk: None,
+                protocol_version: 0,
                 metadata_watermark: 0,
                 frontier_wait_expired_at: None,
                 consumer_session: None,
@@ -242,6 +246,7 @@ impl SessionManager {
             user_id,
             address: Some(conn.address),
             metadata_watermark: conn.metadata_watermark,
+            protocol_version: conn.protocol_version,
         })
     }
 
@@ -281,6 +286,13 @@ impl SessionManager {
     pub fn record_sdk_info(&mut self, connection_id: u128, info: ClientSdkInfo) {
         if let Some(conn) = self.connections.get_mut(&connection_id) {
             conn.sdk = Some(info);
+        }
+    }
+
+    /// Record the protocol this connection presented at login or bind.
+    pub fn record_protocol_version(&mut self, connection_id: u128, protocol_version: u32) {
+        if let Some(conn) = self.connections.get_mut(&connection_id) {
+            conn.protocol_version = protocol_version;
         }
     }
 
@@ -762,7 +774,9 @@ mod tests {
     use super::*;
     use crate::reply_frame::build_empty_reply;
     use consensus::ClientTable;
-    use iggy_binary_protocol::{Command, Operation, RoutedRequestHeader};
+    use iggy_binary_protocol::{
+        Command, IGGY_PROTOCOL_VERSION, Operation, ROUTES_BY_EPOCH, RoutedRequestHeader,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     const CLIENT: u128 = 7;
@@ -1050,6 +1064,37 @@ mod tests {
             Err(IggyError::Unauthenticated)
         ));
         assert_eq!(sessions.get_session(1), None);
+    }
+
+    #[test]
+    fn given_a_login_or_bind_version_when_touched_should_report_whether_it_routes_by_epoch() {
+        let mut sessions = SessionManager::new();
+        sessions.ensure_connection(
+            1,
+            addr(5000),
+            ClientTransportKind::Tcp,
+            std::time::Instant::now(),
+        );
+        let routes_by_epoch = |sessions: &mut SessionManager| {
+            iggy_binary_protocol::routes_by_epoch(
+                sessions
+                    .touch_connection(1, false, Instant::now(), 0)
+                    .unwrap()
+                    .protocol_version,
+            )
+        };
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a new connection routes by view"
+        );
+
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+        assert!(routes_by_epoch(&mut sessions));
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION);
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a later login without the bit routes by view again"
+        );
     }
 
     #[test]

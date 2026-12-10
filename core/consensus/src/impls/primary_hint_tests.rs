@@ -118,7 +118,7 @@ fn given_each_role_when_advertising_should_name_the_view_primary_unless_it_ceded
             consensus.init();
         }
         assert_eq!(
-            consensus.advertised_primary_index(),
+            consensus.advertised_primary_node(),
             advertised,
             "replica {replica}, view {view}, ceded {ceded}"
         );
