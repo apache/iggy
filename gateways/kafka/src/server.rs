@@ -989,6 +989,12 @@ impl CensusSource for ServingView {
                 used,
                 capacity,
             });
+            let (used, capacity) = bridge.record_wait_use();
+            pools.push(PoolCensus {
+                pool: Pool::RecordWait,
+                used,
+                capacity,
+            });
             let (large, memory) = self.state.produce_use();
             pools.push(large);
             memory
