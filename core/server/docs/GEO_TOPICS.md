@@ -2342,6 +2342,10 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **A recreated topic waits for its old shadow.** When a geo topic is deleted and created again
   with the same name, a peer adopts the new one only after it removes the old shadow topic, which
   takes `tombstone_grace`.
+- **A `geo_link` topic with about 970,000 partitions or more is not adopted.** A peer reads a
+  topic's partitions in one `GetTopic` reply, and such a topic does not fit the reply limit. The
+  peer skips that topic, keeps a shadow it already has of it, and adopts the other topics of the
+  origin as usual.
 - **A cluster with geo topics needs an origin.** Without `[geo] origin`, a geo topic takes no
   messages.
 - **Up to 16 peers.** A cluster reads at most 16 peers.
