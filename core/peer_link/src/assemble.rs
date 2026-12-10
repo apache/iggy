@@ -131,7 +131,7 @@ impl BatchAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{batch_record, fetched_batch, partition_of};
+    use crate::testing::{batch_record, fetched_batch, fetched_batch_with, partition_of};
 
     fn payloads(batch: &FetchedBatch) -> Vec<Vec<u8>> {
         batch
@@ -186,6 +186,51 @@ mod tests {
             payloads(joined),
             ["one", "two", "three"].map(|payload| payload.as_bytes().to_vec())
         );
+    }
+
+    fn join_error(held: FetchedBatch, rest: FetchedBatch) -> AssembleError {
+        let mut assembler = BatchAssembler::new();
+        let mut whole = Vec::new();
+        assembler
+            .push(partition_of(vec![held], 20, 11), &mut whole)
+            .unwrap();
+        let error = assembler
+            .push(partition_of(vec![rest], 12, 13), &mut whole)
+            .unwrap_err();
+        assert!(whole.is_empty());
+        assert!(assembler.held().is_none());
+        error
+    }
+
+    #[test]
+    fn given_a_held_piece_with_a_damaged_header_when_the_rest_arrives_should_refuse_to_join() {
+        let held = fetched_batch_with(10, 0, &["one"], false, |header| {
+            header.origin_timestamp += 1;
+        });
+        let rest = fetched_batch(10, 1, &["two", "three"]);
+        let error = join_error(held, rest);
+        assert!(matches!(error, AssembleError::Join(_)));
+    }
+
+    #[test]
+    fn given_a_rest_with_a_damaged_header_when_joined_should_refuse_to_join() {
+        let held = fetched_batch(10, 0, &["one"]);
+        let rest = fetched_batch_with(10, 1, &["two", "three"], false, |header| {
+            header.base_timestamp += 1;
+        });
+        let error = join_error(held, rest);
+        assert!(matches!(error, AssembleError::Join(_)));
+    }
+
+    #[test]
+    fn given_pieces_with_conflicting_batch_headers_when_joined_should_refuse_to_join() {
+        let held = fetched_batch(10, 0, &["one"]);
+        let rest = fetched_batch_with(10, 1, &["two", "three"], true, |header| {
+            header.origin_timestamp += 1;
+        });
+        rest.verify().unwrap();
+        let error = join_error(held, rest);
+        assert!(matches!(error, AssembleError::Join(_)));
     }
 
     #[test]

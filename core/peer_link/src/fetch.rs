@@ -239,7 +239,17 @@ impl FetchedBatch {
 
     /// Appends the messages of `rest`, the record that continues this one in
     /// the same batch, and restores the header of the batch they come from.
+    ///
+    /// The joined record gets a new checksum, so both pieces are checked
+    /// first: a damaged header field would otherwise come out signed.
     pub(crate) fn join(self, rest: &Self) -> Result<Self, WireError> {
+        self.verify()?;
+        rest.verify()?;
+        if batch_identity(&self.header) != batch_identity(&rest.header) {
+            return Err(WireError::Validation(
+                "the pieces of a batch carry different batch headers".into(),
+            ));
+        }
         let mut header = self.header;
         let mut buffer = self.buffer;
         buffer.extend_from_slice(&rest.bytes()[BATCH_HEADER_SIZE..]);
@@ -324,6 +334,17 @@ impl FetchTarget {
             incarnation,
             owner_generation: self.owner_generation,
         }
+    }
+}
+
+/// The fields of a batch header that every piece of the batch keeps. A cut
+/// changes only the message count, the length and the checksum.
+const fn batch_identity(header: &BatchHeader) -> BatchHeader {
+    BatchHeader {
+        batch_length: 0,
+        batch_checksum: 0,
+        message_count: 0,
+        ..*header
     }
 }
 

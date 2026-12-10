@@ -1279,6 +1279,9 @@ define_state! {
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
         // The membership revision, the admission operations and their requests.
         pub cluster: ClusterState,
+        // The clusters whose geo topics a recovery restored, kept after
+        // those topics are gone.
+        pub predecessors: BTreeSet<u128>,
         // Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         // Locations are (stream, topic, group, member); never persisted.
@@ -2005,6 +2008,13 @@ pub struct StreamsSnapshot {
     /// this list. Its streams are in `items`, which is what an empty list says.
     #[serde(default)]
     pub segments: Vec<StreamSegmentRef>,
+    /// The clusters whose geo topics a recovery restored, kept after those
+    /// topics are gone.
+    ///
+    /// `#[serde(default)]` because a section of an earlier format ends ahead
+    /// of it.
+    #[serde(default)]
+    pub predecessors: BTreeSet<u128>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -2042,6 +2052,7 @@ pub struct StreamsCapture {
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
     pub(crate) segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
 }
 
 impl StreamsInner {
@@ -2068,6 +2079,7 @@ impl StreamsInner {
             retired_origins: self.retired_origins.clone(),
             cluster: self.cluster.clone(),
             segments: Vec::new(),
+            predecessors: self.predecessors.clone(),
         }
     }
 
@@ -2104,7 +2116,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 7;
+const STREAMS_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -2116,7 +2128,7 @@ const KEYED_FIELDS: usize = 2;
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
 /// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
-/// membership and the segment list.
+/// membership, the segment list and the predecessors.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2134,6 +2146,7 @@ pub(crate) struct StreamsEncoder {
     cluster: ClusterState,
     /// One entry for each segment file, so the last step writes them whole.
     segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
     headers_written: bool,
 }
 
@@ -2147,6 +2160,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
             headers_written: false,
         }
     }
@@ -2181,6 +2195,7 @@ impl StreamsEncoder {
         encode_value(out, &self.retired_origins)?;
         encode_value(out, &self.cluster)?;
         encode_value(out, &self.segments)?;
+        encode_value(out, &self.predecessors)?;
         Ok(false)
     }
 }
@@ -2451,6 +2466,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
         }
     }
 }
@@ -2760,6 +2776,7 @@ impl StreamsInner {
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
             cluster: snapshot.cluster,
+            predecessors: snapshot.predecessors,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

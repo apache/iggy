@@ -178,6 +178,7 @@ where
         let query = match args.kind {
             PollingKind::Timestamp => MessageLookup::Timestamp {
                 timestamp: args.value,
+                first_offset: self.first_retained_offset(),
                 count: args.count,
                 ceiling: commit_offset,
             },

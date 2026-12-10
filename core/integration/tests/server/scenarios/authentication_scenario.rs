@@ -402,6 +402,7 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
                         created_revision: 1,
                         origin_cluster_uid: 1,
                         known_marker: 0,
+                        from_partition_id: 0,
                     }
                     .to_bytes(),
                 )

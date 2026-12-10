@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_str, read_u8, read_u64_le, read_u128_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_str, read_u8, read_u32_le, read_u64_le, read_u128_le,
+};
 use bytes::{BufMut, BytesMut};
 
 /// `GetGeoPositions` request: the consumer positions that the answering node
@@ -26,10 +28,13 @@ use bytes::{BufMut, BytesMut};
 /// log, the origin's topic or a shadow topic of it, finds it by the same
 /// name.
 ///
+/// The answer holds the partitions from `from_partition_id` up to a bounded
+/// size, and names the partition the next request starts from.
+///
 /// Wire format:
 /// ```text
 /// [origin_len:1][origin:N][stream_id:8 LE][topic_id:8 LE][created_revision:8 LE]
-/// [origin_cluster_uid:16 LE][known_marker:8 LE]
+/// [origin_cluster_uid:16 LE][known_marker:8 LE][from_partition_id:4 LE]
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetGeoPositionsRequest {
@@ -49,10 +54,13 @@ pub struct GetGeoPositionsRequest {
     /// none. A node whose positions still carry it answers that they are
     /// unchanged.
     pub known_marker: u64,
+    /// The lowest partition id the answer holds, zero for the first page.
+    pub from_partition_id: u32,
 }
 
 // origin_len + stream_id + topic_id + created_revision + origin_cluster_uid + known_marker
-const FIXED_SIZE: usize = 1 + 8 + 8 + 8 + 16 + 8;
+// + from_partition_id
+const FIXED_SIZE: usize = 1 + 8 + 8 + 8 + 16 + 8 + 4;
 
 impl WireEncode for GetGeoPositionsRequest {
     fn encoded_size(&self) -> usize {
@@ -68,6 +76,7 @@ impl WireEncode for GetGeoPositionsRequest {
         buf.put_u64_le(self.created_revision);
         buf.put_u128_le(self.origin_cluster_uid);
         buf.put_u64_le(self.known_marker);
+        buf.put_u32_le(self.from_partition_id);
     }
 }
 
@@ -86,8 +95,9 @@ impl WireDecode for GetGeoPositionsRequest {
             created_revision: read_u64_le(buf, pos + 16)?,
             origin_cluster_uid: read_u128_le(buf, pos + 24)?,
             known_marker: read_u64_le(buf, pos + 40)?,
+            from_partition_id: read_u32_le(buf, pos + 48)?,
         };
-        Ok((request, pos + 48))
+        Ok((request, pos + 52))
     }
 }
 
@@ -103,6 +113,7 @@ mod tests {
             created_revision: 41,
             origin_cluster_uid: u128::MAX - 5,
             known_marker: 0x0102_0304_0506_0708,
+            from_partition_id: 17,
         }
     }
 
@@ -125,6 +136,7 @@ mod tests {
             created_revision: 3,
             origin_cluster_uid: 4,
             known_marker: 5,
+            from_partition_id: 6,
         };
         let mut expected = vec![1, b'a'];
         for field in [1_u64, 2, 3] {
@@ -132,6 +144,7 @@ mod tests {
         }
         expected.extend_from_slice(&4_u128.to_le_bytes());
         expected.extend_from_slice(&5_u64.to_le_bytes());
+        expected.extend_from_slice(&6_u32.to_le_bytes());
         assert_eq!(request.to_bytes().as_ref(), expected.as_slice());
     }
 

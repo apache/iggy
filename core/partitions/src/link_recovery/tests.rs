@@ -177,6 +177,7 @@ fn given_metadata_that_does_not_decode_or_names_another_segment_when_walking_sho
 fn plan(segments: Vec<SegmentRecord>) -> LinkRecoveryPlan {
     LinkRecoveryPlan {
         retired_cluster_uid: 0x0a0a,
+        attempt: 0x0c0c,
         prefix: ObjectPrefix {
             stream_id: 1,
             topic_id: 2,

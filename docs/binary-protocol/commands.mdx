@@ -298,11 +298,11 @@ The trailing `ack` byte is mandatory on both write commands. A payload without i
 | 0 | `NoAck` | Local write on a single-replica partition. Replicated partitions use the same consensus path as `Quorum` |
 | 1 | `Quorum` | Replicate through partition consensus. Respond after a quorum commit (default for explicit writes) |
 
-**Get geo positions. Code: 125.** A cluster sends it over a geo link to read the consumer positions of a `geo_link` topic from each node of a peer. It names the log as its origin names it, with the `cluster_uid` of the cluster that writes it, and the marker of the last answer the caller holds of that node, zero for none:
+**Get geo positions. Code: 125.** A cluster sends it over a geo link to read the consumer positions of a `geo_link` topic from each node of a peer. It names the log as its origin names it, with the `cluster_uid` of the cluster that writes it, the marker of the last answer the caller holds of that node, zero for none, and the lowest partition id the answer holds, zero for the first page:
 
 ```text
 [origin_len: u8][origin: N][stream_id: u64][topic_id: u64][created_revision: u64]
-[origin_cluster_uid: u128][known_marker: u64]
+[origin_cluster_uid: u128][known_marker: u64][from_partition_id: u32]
 ```
 
 The node answers for the topic that holds the log there, the origin's own topic or a shadow topic of it that is not detached, and only for that `cluster_uid`. The caller needs `poll_messages` on that topic, which a read or manage grant of streams or topics also gives. A node that has not yet read the positions of its partitions since it started refuses with code 58. The response starts with a state byte:
@@ -310,13 +310,15 @@ The node answers for the topic that holds the log there, the origin's own topic 
 ```text
 [state: u8 = 0]                                    the node holds no topic of the log
 [state: u8 = 1][marker: u64]                       the positions still carry known_marker
-[state: u8 = 2][marker: u64][partition_count: u32] then per partition:
+[state: u8 = 2][marker: u64][more: u8][next_partition_id: u32][partition_count: u32] then per partition:
     [partition_id: u32][entry_count: u32] then per entry:
         [holder: u8][name_len: u8][name: N] or [holder: u8 = 2][consumer_id: u32]
         [reset: u64][kind: u8][offset: u64]
 ```
 
 The positions are those of the partitions the node leads, and the last ones it held of the partitions it led before. Partitions come in ascending id, and the entries of a partition in ascending holder. `holder` is 0 for a consumer group, 1 for the external offsets of a consumer group and 2 for a plain consumer. `kind` is 0 for a deleted group, 1 for a deleted offset and 2 for an offset, and `offset` is zero unless `kind` is 2. A partition holds at most 12,288 entries. The marker is never zero. Groups whose names start with `__link_` belong to the link itself and are never listed.
+
+State 2 carries one page: the partitions from `from_partition_id` on, up to 4 MiB of them after the first, so no answer exceeds the frame limit. `more` is 1 when partitions from `next_partition_id` on follow, and the caller asks again with that `from_partition_id`. On the last page `more` and `next_partition_id` are zero. Every page carries the marker of all the positions the node holds of the log, and the node answers state 1 to any page whose `known_marker` matches it, so a caller asks for the later pages with `known_marker` zero.
 
 ### Consumer groups
 

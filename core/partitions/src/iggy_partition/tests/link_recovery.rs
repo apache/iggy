@@ -25,8 +25,8 @@ use super::remote_poll::{attach, layout};
 use super::segment_chain::PREFIX;
 use super::*;
 use crate::link_recovery::{
-    LinkRecoveryPlan, TailPage, TailPageWriter, cut_into_segments, page_batches,
-    walk_stored_segments,
+    LinkRecoveryPlan, StoredRecoveryPlan, TailPage, TailPageWriter, cut_into_segments,
+    page_batches, walk_stored_segments,
 };
 use crate::segment_chain::object_prefix;
 use bytes::Bytes;
@@ -45,7 +45,7 @@ async fn given_stored_segments_and_a_tail_in_pages_when_an_empty_partition_insta
     let origin_root = tempfile::tempdir().unwrap();
     let (_, origin) = Box::pin(tiered_origin(origin_root.path(), &store, 2)).await;
     drop(origin);
-    let walk = Box::pin(walk_stored_segments(&*store, &layout(), PREFIX))
+    let walk = Box::pin(walk_stored_segments(&*store, &layout(), PREFIX, None))
         .await
         .unwrap();
     assert_eq!(walk.end(), 202);
@@ -69,6 +69,7 @@ async fn given_stored_segments_and_a_tail_in_pages_when_an_empty_partition_insta
     assert_eq!(tail.len(), 3, "one page per batch");
     let plan = LinkRecoveryPlan {
         retired_cluster_uid: RETIRED,
+        attempt: ATTEMPT,
         prefix: PREFIX,
         segments: walk.segments,
         tail,
@@ -109,16 +110,38 @@ async fn given_stored_segments_and_a_tail_in_pages_when_an_empty_partition_insta
 }
 
 #[compio::test]
+async fn given_a_trimmed_segment_still_in_the_store_when_walking_above_the_trim_point_should_leave_it_out()
+ {
+    let store = Rc::new(MemoryStore::new());
+    let origin_root = tempfile::tempdir().unwrap();
+    let (_, origin) = Box::pin(tiered_origin(origin_root.path(), &store, 2)).await;
+    drop(origin);
+
+    let walk = Box::pin(walk_stored_segments(&*store, &layout(), PREFIX, Some(104)))
+        .await
+        .unwrap();
+
+    let walked: Vec<(u64, u64)> = walk
+        .segments
+        .iter()
+        .map(|segment| (segment.start_offset, segment.end_offset))
+        .collect();
+    assert_eq!(walked, [(200, 201)]);
+    assert_eq!(walk.stopped_at, None);
+}
+
+#[compio::test]
 async fn given_a_tail_page_that_changed_in_the_store_when_installing_should_refuse_the_plan() {
     let store = Rc::new(MemoryStore::new());
     let tail = Box::pin(tail_in_pages(&store, 0, &[origin_batch(0, 2)], usize::MAX)).await;
     let plan = LinkRecoveryPlan {
         retired_cluster_uid: RETIRED,
+        attempt: ATTEMPT,
         prefix: PREFIX,
         segments: Vec::new(),
         tail,
     };
-    let key = layout().recovery_tail_key(RETIRED, &PREFIX, 0);
+    let key = layout().recovery_tail_key(SUCCESSOR, ATTEMPT, 0);
     let mut changed = store
         .get_range(&key, 0..plan.tail[0].len)
         .await
@@ -162,18 +185,58 @@ async fn given_a_head_the_store_throttles_when_walking_should_ask_again_and_neve
     let second = segment_log_key(&layout(), 200);
 
     let recovers = ThrottledHeads::new(store.clone(), second.clone(), 2);
-    let walk = Box::pin(walk_stored_segments(&recovers, &layout(), PREFIX))
+    let walk = Box::pin(walk_stored_segments(&recovers, &layout(), PREFIX, None))
         .await
         .unwrap();
     assert_eq!(walk.end(), 202);
     assert_eq!(walk.stopped_at, None);
 
     let stays_throttled = ThrottledHeads::new(store, second, u32::MAX);
-    let failed = Box::pin(walk_stored_segments(&stays_throttled, &layout(), PREFIX)).await;
+    let failed = Box::pin(walk_stored_segments(
+        &stays_throttled,
+        &layout(),
+        PREFIX,
+        None,
+    ))
+    .await;
     assert!(
         matches!(failed, Err(ObjectStoreError::Throttled(_))),
         "{failed:?}"
     );
+}
+
+#[compio::test]
+async fn given_two_successors_that_store_plans_of_one_partition_when_the_loser_writes_last_should_leave_the_winners_plan_whole()
+ {
+    let store = Rc::new(MemoryStore::new());
+    let winners = origin_batch(0, 2);
+    let mut stored = Vec::new();
+    for (successor, attempt, batch) in [
+        (SUCCESSOR, ATTEMPT, winners.clone()),
+        (SUCCESSOR + 1, ATTEMPT, origin_batch(0, 3)),
+    ] {
+        let mut pages = TailPageWriter::new((successor, attempt), PREFIX, 0);
+        pages.push(&*store, &layout(), &batch).await.unwrap();
+        let plan = LinkRecoveryPlan {
+            retired_cluster_uid: RETIRED,
+            attempt,
+            prefix: PREFIX,
+            segments: Vec::new(),
+            tail: pages.finish(&*store, &layout()).await.unwrap(),
+        };
+        plan.store(&*store, &layout(), successor).await.unwrap();
+        stored.push(plan);
+    }
+
+    let read = StoredRecoveryPlan::read(&*store, &layout(), (SUCCESSOR, RETIRED), &PREFIX)
+        .await
+        .unwrap();
+    assert_eq!(read, Some(StoredRecoveryPlan::Linked(stored[0].clone())));
+    let page = stored[0].tail[0]
+        .read(&*store, &layout(), (SUCCESSOR, ATTEMPT, 0))
+        .await
+        .unwrap();
+    assert_eq!(page, winners);
 }
 
 #[compio::test]
@@ -183,6 +246,7 @@ async fn given_a_plan_of_another_partition_when_installed_should_refuse_it() {
     partition.set_linked(false);
     let plan = LinkRecoveryPlan {
         retired_cluster_uid: RETIRED,
+        attempt: ATTEMPT,
         prefix: iggy_object_store::ObjectPrefix {
             partition_id: PREFIX.partition_id + 1,
             ..PREFIX
@@ -252,7 +316,7 @@ async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should
         ("a changed byte", vec![changed]),
         ("a cut batch", vec![origin_batch(0, 2)[..300].to_vec()]),
     ] {
-        let mut pages = TailPageWriter::new(RETIRED, PREFIX, 0);
+        let mut pages = TailPageWriter::new((SUCCESSOR, ATTEMPT), PREFIX, 0);
         let (last, before) = batches.split_last().unwrap();
         for batch in before {
             pages.push(&store, &layout(), batch).await.unwrap();
@@ -266,7 +330,7 @@ async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should
         );
     }
     let mut of_another = TailPageWriter::new(
-        RETIRED,
+        (SUCCESSOR, ATTEMPT),
         iggy_object_store::ObjectPrefix {
             partition_id: PREFIX.partition_id + 1,
             ..PREFIX
@@ -282,6 +346,8 @@ async fn given_a_batch_that_does_not_continue_the_tail_when_writing_pages_should
 }
 
 const RETIRED: u128 = 0x0a0a;
+const SUCCESSOR: u128 = 0x0b0b;
+const ATTEMPT: u128 = 0x0c0c;
 
 /// The pages of a tail of `batches` from `store_end` on, of at most
 /// `page_bytes` each, stored in `store`.
@@ -291,7 +357,8 @@ async fn tail_in_pages(
     batches: &[Vec<u8>],
     page_bytes: usize,
 ) -> Vec<TailPage> {
-    let mut pages = TailPageWriter::new(RETIRED, PREFIX, store_end).with_page_bytes(page_bytes);
+    let mut pages =
+        TailPageWriter::new((SUCCESSOR, ATTEMPT), PREFIX, store_end).with_page_bytes(page_bytes);
     for batch in batches {
         pages.push(&**store, &layout(), batch).await.unwrap();
     }
@@ -304,12 +371,12 @@ fn page_reader(
 ) -> impl FnMut(usize) -> futures::future::LocalBoxFuture<'static, Result<Bytes, String>> + use<> {
     let store = Rc::clone(store);
     let pages = plan.tail.clone();
-    let (retired, prefix) = (plan.retired_cluster_uid, plan.prefix);
+    let attempt = plan.attempt;
     move |index| {
         let store = Rc::clone(&store);
         let page = pages[index];
         Box::pin(async move {
-            page.read(&*store, &layout(), (retired, &prefix, index))
+            page.read(&*store, &layout(), (SUCCESSOR, attempt, index))
                 .await
                 .map_err(|error| error.to_string())
         })

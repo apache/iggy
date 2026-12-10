@@ -586,6 +586,40 @@ async fn given_a_local_segment_that_straddles_the_trim_point_when_polling_from_t
     );
 }
 
+/// A timestamp poll stamped in the trimmed prefix of a local segment that
+/// survives the trim starts after the trim point, read from the local
+/// segment or, with placed batches, put back together.
+#[compio::test]
+async fn given_a_local_segment_that_straddles_the_trim_point_when_polling_by_a_trimmed_timestamp_should_skip_the_trimmed_offsets()
+ {
+    for (shapes, placed_tier) in [([false; 5], false), ([true; 5], true)] {
+        let (_directory, mut partition, store, _whole) =
+            Box::pin(long_term_primary_of(&shapes)).await;
+        for (request, up_to) in (1..).zip([1, 3]) {
+            let segment = Box::pin(store_segment_up_to(&mut partition, &store, up_to)).await;
+            let command = partition
+                .publish_segment_request(&segment, request)
+                .unwrap();
+            Box::pin(commit_long_term_request(&mut partition, command, false)).await;
+        }
+        let trim = partition.trim_segments_request(1, 10).unwrap();
+        Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+        evict_journal(&mut partition);
+
+        assert_eq!(partition.long_term_trim_point(), Some(1));
+        assert_eq!(
+            segment_shapes(partition.log.segments()),
+            [(0, 4, shapes[0])]
+        );
+        let trimmed = PollingStrategy::timestamp(IggyTimestamp::from(0));
+        assert_eq!(is_placed_tier(&mut partition, trimmed), placed_tier);
+        assert_eq!(
+            Box::pin(polled_span(&mut partition, trimmed)).await,
+            (3, Some(4))
+        );
+    }
+}
+
 /// `(offset, timestamp, position)` of each batch the segment file `bytes`
 /// holds, as the entries of a full index of it.
 fn index_entries_of(bytes: &[u8]) -> Vec<[u64; 3]> {
