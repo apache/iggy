@@ -490,7 +490,8 @@ pub mod test_support {
         }
 
         /// Queues `answers` for the next upgrade attempts on the TCP links to
-        /// `endpoint`, and makes the dialer offer the upgrade.
+        /// `endpoint`, and makes the dialer offer the upgrade. An attempt
+        /// without an answer stays on TCP, as for a server on another host.
         pub(crate) fn script_upgrades(
             &self,
             endpoint: &str,
@@ -537,7 +538,7 @@ pub mod test_support {
                 .as_mut()
                 .and_then(|upgrades| upgrades.get_mut(&endpoint))
                 .and_then(VecDeque::pop_front)
-                .unwrap_or(ScriptedUpgrade::Hang);
+                .unwrap_or(ScriptedUpgrade::StayOnTcp);
             match answer {
                 ScriptedUpgrade::Link => self.shared_memory_link(target).await,
                 ScriptedUpgrade::LinkAfter(pause) => {

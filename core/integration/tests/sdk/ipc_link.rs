@@ -39,6 +39,8 @@ const MESSAGES_COUNT: u32 = 100;
 /// chunk of the link, which is 64 KiB by default.
 const PAYLOAD_SIZE: usize = 1024;
 const IPC_TRANSPORT: &str = "IPC";
+/// The log line of a server for each client that it moves to the link.
+const ACCEPTED_LOG: &str = "shared memory client accepted";
 
 #[iggy_harness(serial, cluster_nodes = [1, 3], server(ipc.enabled = true))]
 async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_and_poll_over_it(
@@ -54,6 +56,27 @@ async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_an
     send_and_poll(&client).await;
 
     assert!(tcp.uses_ipc(), "a request moved the client back to TCP");
+    // Every server of the cluster runs on this host, and only one of them
+    // may take the client.
+    let accepted = |node: usize| {
+        harness
+            .node(node)
+            .stdout_plain()
+            .matches(ACCEPTED_LOG)
+            .count()
+    };
+    assert!(
+        holds_within(MOVE_TIMEOUT, || (0..harness.cluster_size())
+            .any(|node| accepted(node) > 0))
+        .await,
+        "no server logged the move"
+    );
+    let per_node: Vec<usize> = (0..harness.cluster_size()).map(accepted).collect();
+    assert_eq!(
+        per_node.iter().sum::<usize>(),
+        1,
+        "moves per server: {per_node:?}"
+    );
     client.shutdown().await.unwrap();
 }
 
