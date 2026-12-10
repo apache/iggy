@@ -342,6 +342,7 @@ impl Cluster {
                     *timestamp_monotonic,
                     *heartbeat_state,
                     from,
+                    0,
                 );
                 receiver
                     .handle_commit(&heartbeat)
@@ -355,7 +356,7 @@ impl Cluster {
                 timestamp_monotonic,
                 target,
             } if *target == to => {
-                let reply = CommitReplyEntry::new(*group, 0, *view, *timestamp_monotonic, from);
+                let reply = CommitReplyEntry::new(*group, 0, *view, *timestamp_monotonic, from, 0);
                 receiver.handle_commit_reply(&reply);
                 Vec::new()
             }

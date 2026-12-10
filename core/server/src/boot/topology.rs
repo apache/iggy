@@ -18,7 +18,7 @@
 //! Listener topology and the cluster roster, resolved from config.
 
 use crate::cluster_meta::{
-    BoundPorts, ClusterRoster, METADATA_VIEW_UNKNOWN, SINGLE_NODE_REPLICA_ID,
+    BoundPorts, ClusterRoster, METADATA_PRIMARY_UNKNOWN, SINGLE_NODE_REPLICA_ID,
     resolved_roster_nodes, self_advertised_address,
 };
 use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
@@ -30,7 +30,7 @@ use message_bus::replica::auth;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicU8;
 use tracing::{info, warn};
 
 const MIN_SHARDS_PER_LINK: usize = 4;
@@ -94,7 +94,7 @@ pub(in crate::boot) struct TcpTopology {
 /// one the OS picked on every transport.
 #[derive(Clone)]
 pub(in crate::boot) struct RosterCells {
-    pub(in crate::boot) metadata_view: Arc<AtomicU64>,
+    pub(in crate::boot) metadata_primary: Arc<AtomicU8>,
     pub(in crate::boot) bound_ports: Arc<BoundPorts>,
 }
 
@@ -102,7 +102,7 @@ pub(in crate::boot) struct RosterCells {
 impl Default for RosterCells {
     fn default() -> Self {
         Self {
-            metadata_view: Arc::new(AtomicU64::new(METADATA_VIEW_UNKNOWN)),
+            metadata_primary: Arc::new(AtomicU8::new(METADATA_PRIMARY_UNKNOWN)),
             bound_ports: Arc::default(),
         }
     }
@@ -150,7 +150,7 @@ pub(in crate::boot) fn build_cluster_roster(
             tcp_replica: None,
         },
         bound_ports: Arc::clone(&cells.bound_ports),
-        metadata_view: Arc::clone(&cells.metadata_view),
+        metadata_primary: Arc::clone(&cells.metadata_primary),
     })
 }
 
@@ -202,23 +202,7 @@ pub(in crate::boot) fn resolve_tcp_topology(
         }
     })?;
 
-    let Some(self_node) = config
-        .cluster
-        .nodes
-        .iter()
-        .find(|node| node.replica_id == self_replica_id)
-    else {
-        if !join::joins(config, Some(self_replica_id)) {
-            return Err(ServerError::ClusterNodeNotFound {
-                replica_id: self_replica_id,
-            });
-        }
-        // Clients reach a learner at its own listeners, since no roster entry
-        // names ports for it.
-        let admission = admission.ok_or_else(|| JoinError::NotAdmitted {
-            slot: self_replica_id,
-            path: PathBuf::from(config.get_system_path()).join(JOIN_RECORD_FILE),
-        })?;
+    if let Some(admission) = admission {
         return Ok(TcpTopology {
             self_replica_id,
             replica_count,
@@ -226,6 +210,24 @@ pub(in crate::boot) fn resolve_tcp_topology(
             peers: resolve_cluster_replica_peers(&config.cluster.nodes, self_replica_id)?,
             admission: Some(admission),
             ..defaults
+        });
+    }
+    let Some(self_node) = config
+        .cluster
+        .nodes
+        .iter()
+        .find(|node| node.replica_id == self_replica_id)
+    else {
+        return Err(if join::joins(config, Some(self_replica_id)) {
+            JoinError::NotAdmitted {
+                slot: self_replica_id,
+                path: PathBuf::from(config.get_system_path()).join(JOIN_RECORD_FILE),
+            }
+            .into()
+        } else {
+            ServerError::ClusterNodeNotFound {
+                replica_id: self_replica_id,
+            }
         });
     };
     let ClusterClientAddrs {
@@ -889,6 +891,7 @@ mod tests {
         );
 
         let admission = JoinRecord {
+            configuration: None,
             cluster: auth::cluster_domain_id(&config.cluster.name),
             operation_id: 9,
             slot: 2,

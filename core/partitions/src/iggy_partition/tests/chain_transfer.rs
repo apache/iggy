@@ -26,11 +26,12 @@ use crate::segment_chain::{
     Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, decode_chain,
 };
 use crate::segment_upload::{SegmentUpload, upload_segment};
-use crate::state_transfer::{PartitionInstallError, PartitionStateTransferOffer};
+use crate::state_transfer::{PartitionInstallError, PartitionStateTransferOffer, TransferSlot};
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{RemoteObjects, SegmentLocation};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_object_store::{
     MemoryStore, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     SegmentKey, SegmentObject,
@@ -389,6 +390,41 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
     assert_eq!(offered(&offer), [0, 2, 4, 6]);
 }
 
+#[compio::test]
+async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_object_is_readable() {
+    let (_directory, mut copy, store) = Box::pin(tiered_origin_with_store()).await;
+    assert_eq!(copy.handover_store_check().await, Ok(()));
+    attach(&mut copy, Rc::new(Unreachable));
+    assert_eq!(
+        copy.handover_store_check().await,
+        Err(PartitionStoreBlocker::UnreadableSegment { start_offset: 0 })
+    );
+    attach(&mut copy, store.clone());
+    let key = object_key(0, SegmentObject::Log);
+    let meta = ObjectStore::head(&*store, &key).await.expect("stored log");
+    let bytes = ObjectStore::get_range(&*store, &key, 0..meta.size)
+        .await
+        .expect("read stored log")
+        .bytes;
+    lose(&store, 0, SegmentObject::Log).await;
+    assert_eq!(
+        copy.handover_store_check().await,
+        Err(PartitionStoreBlocker::UnreadableSegment { start_offset: 0 })
+    );
+    store
+        .put(
+            &key,
+            PutBody::from_bytes(bytes),
+            &PutOptions {
+                metadata: meta.metadata,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .expect("restore log");
+    assert_eq!(copy.handover_store_check().await, Ok(()));
+}
+
 /// Each offer build asks the store again: an earlier answer does not outlive
 /// the build it was given for.
 #[compio::test]
@@ -631,7 +667,11 @@ async fn given_a_chain_with_superseded_records_when_installed_should_keep_the_la
     Box::pin(install_with_chain(&mut receiver, &offer, &chain.encode()))
         .await
         .unwrap();
+    let slots = Rc::default();
+    receiver.hold_install_slot(TransferSlot::new(&slots));
+    assert_eq!(slots.get(), 1);
     Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert_eq!(slots.get(), 0);
 
     assert_eq!(extents(&receiver), extents(&origin));
     assert_eq!(receiver.chain_trim_point(), Some(first_end));

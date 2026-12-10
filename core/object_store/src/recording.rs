@@ -120,6 +120,19 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         self.inner.put(key, body, options).await
     }
 
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
+        self.calls.push(StoreCall::Put {
+            key: key.to_owned(),
+            mode: options.mode.clone(),
+        });
+        self.inner.put_with_etag(key, body, options).await
+    }
+
     async fn get_range(
         &self,
         key: &str,

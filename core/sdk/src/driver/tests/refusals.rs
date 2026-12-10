@@ -359,7 +359,10 @@ async fn given_an_uncertain_mutation_when_its_replay_commits_a_stale_client_reje
 #[tokio::test(start_paused = true)]
 async fn given_a_stale_client_eviction_when_a_send_or_its_lookup_loses_the_link_should_bind_the_same_session_again()
  {
-    for (replica, code) in [(PRIMARY, SEND_MESSAGES_CODE), (0, GET_PARTITION_ROUTE_CODE)] {
+    for (replica, code) in [
+        (PRIMARY, SEND_MESSAGES_CODE),
+        (0, GET_PARTITION_EPOCH_ROUTE_CODE),
+    ] {
         let f = Fixture::new().await;
         let fence = f.driver.session.fence();
         let binds = f.cluster.count(BIND_SESSION_CODE);
@@ -537,13 +540,13 @@ async fn given_deferred_routing_and_refusal_delays_when_retrying_should_shrink_e
             request_timeout_us: options.request_timeout.as_micros(),
             ..fetch([PARTITION_ID], poll.auto_commit, poll.strategy.clone())
         };
-        fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+        fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
         fixture.cluster.hold(code);
         if refusal == IggyError::NotPrimary {
             fixture.cluster.script(
                 &endpoint(PRIMARY),
-                GET_PARTITION_ROUTE_CODE,
-                [route_body(PartitionRouteResponse {
+                GET_PARTITION_EPOCH_ROUTE_CODE,
+                [route_body(PartitionEpochRouteResponse {
                     view: ROUTE.view + 1,
                     ..ROUTE
                 })],
@@ -575,11 +578,11 @@ async fn given_deferred_routing_and_refusal_delays_when_retrying_should_shrink_e
             },
             async {
                 eventually("initial deferred route is held", || {
-                    fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 1
+                    fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 1
                 })
                 .await;
                 sleep(ROUTE_DELAY).await;
-                fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+                fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
                 eventually("initial deferred refusal is held", || {
                     fixture.cluster.count(code) == 1
                 })
@@ -657,7 +660,7 @@ async fn given_capacity_refusals_when_polling_should_back_off_without_refreshing
             started.elapsed() > Duration::ZERO,
             "capacity refusals back off"
         );
-        assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+        assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
         let polls = fixture.cluster.received(POLL_MESSAGES_DEFERRED_CODE);
         assert_eq!(polls.len(), 3);
         assert!(polls.iter().all(|poll| {

@@ -152,6 +152,10 @@ impl MuxLink {
         self.shared.no_session_eviction.load(Ordering::Acquire)
     }
 
+    pub(crate) fn peer(&self) -> SocketAddr {
+        self.shared.peer
+    }
+
     /// A link over the two halves of a TCP connection, plain or TLS.
     pub(crate) fn tcp<R, W>(reader: R, writer: W, peer: SocketAddr) -> Self
     where

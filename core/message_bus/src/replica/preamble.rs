@@ -318,6 +318,7 @@ mod tests {
         const LEARNER_ID: u8 = 6;
         let directory = PeerDirectory::default();
         directory.replace([5, 7].map(|slot| DirectoryPeer {
+            certificate: None,
             slot,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 1)),
             storage_incarnation: StorageIncarnation::from(7),

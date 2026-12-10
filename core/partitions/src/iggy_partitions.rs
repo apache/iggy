@@ -48,7 +48,8 @@ use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::sync::atomic::AtomicUsize;
 use std::task::Waker;
 use tracing::{error, info, warn};
 
@@ -188,6 +189,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
@@ -328,6 +330,8 @@ impl GaugeShare {
 pub struct SentReport {
     /// The view of the last placement report, and of the last status.
     pub view: u32,
+    /// The configuration epoch of `view`.
+    pub configuration_epoch: u64,
     /// The in-sync nodes of the last status, 0 after a retraction.
     pub in_sync_nodes: u32,
     /// A hash of the counters of the last status. The counters themselves
@@ -415,6 +419,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            transfer_space: None,
             transfer_slots: None,
             tick_clock: TickClock::default(),
             loopback_ready: Rc::default(),
@@ -439,21 +444,19 @@ where
     }
 
     #[must_use]
-    pub fn try_transfer_slot(&self, shard_limit: usize) -> Option<TransferSlot> {
-        if self.transfers_inflight() >= shard_limit {
-            return None;
-        }
-        if let Some(slots) = &self.transfer_slots {
-            slots
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                    free.checked_sub(1)
-                })
-                .ok()?;
-        }
-        Some(TransferSlot::with_permit(
+    pub fn with_transfer_space(mut self, reserve: Option<Arc<crate::FreeSpaceReserve>>) -> Self {
+        self.transfer_space = reserve;
+        self
+    }
+
+    #[must_use]
+    pub fn try_transfer_slot(&self, cap: usize) -> Option<TransferSlot> {
+        TransferSlot::try_acquire(
             &self.transfers_inflight,
-            self.transfer_slots.clone(),
-        ))
+            self.transfer_space.as_ref(),
+            self.transfer_slots.as_ref(),
+            cap,
+        )
     }
 
     /// Charges the repair ring of every partition inserted from now on to

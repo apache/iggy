@@ -103,6 +103,7 @@ fn answer_partition_heartbeat(
             *view,
             *timestamp_monotonic,
             1,
+            0,
         );
         partition.consensus().handle_commit_reply(&reply);
     }

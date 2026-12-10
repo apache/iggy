@@ -19,8 +19,10 @@ mod builds;
 mod chain_waits;
 mod cleaner;
 mod geo_topics;
+
 mod groups;
 mod incarnation_deletes;
+mod move_duties;
 mod orphan_sweep;
 mod parking;
 mod repair;

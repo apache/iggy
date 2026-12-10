@@ -588,6 +588,7 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
     let directory = tempfile::tempdir().unwrap();
     let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
     let store = executor.0.store();
+    let changing = place_stuck_partition(&owner);
     let sweeper = FlakySweeper::wrap(&owner);
     Box::pin(store_orphans(&owner, store, 0, 1)).await;
     let now = IggyTimestamp::now();
@@ -595,20 +596,20 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
     pumped(&owner, async {
         sweep(&owner, before_grace(now)).await;
         let partitions = owner.plane.partitions();
-        let consensus = partitions.get_by_ns(&namespace()).unwrap().consensus();
-        let MessageBag::StartViewChange(change) = view_control_message(
-            namespace(),
-            Command::StartViewChange,
-            consensus.view() + 1,
-            consensus.replica(),
-        ) else {
+        let consensus = partitions.get_by_ns(&changing).unwrap().consensus();
+        let MessageBag::StartViewChange(change) =
+            view_control_message(changing, Command::StartViewChange, consensus.view() + 2, 1)
+        else {
             unreachable!()
         };
         consensus.handle_start_view_change(consensus::PlaneKind::Partitions, change.header());
         assert!(!consensus.is_normal());
 
         owner.request_sweep_fresh_objects(now);
-        compio::time::sleep(Duration::from_millis(200)).await;
+        until(&owner, |owner| {
+            owner.metrics().fresh_sweeps_held_value() == 1
+        })
+        .await;
     })
     .await;
 
@@ -620,7 +621,7 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
 /// Ask for a sweep at `now` that a shard which cannot tell ends, and give it
 /// the time a sweep takes to settle and delete.
 #[allow(clippy::future_not_send)]
-async fn sweep_that_cannot_settle(owner: &IoTestShard, now: IggyTimestamp) {
+pub(super) async fn sweep_that_cannot_settle(owner: &IoTestShard, now: IggyTimestamp) {
     owner.request_sweep_fresh_objects(now);
     compio::time::sleep(Duration::from_millis(200)).await;
 }

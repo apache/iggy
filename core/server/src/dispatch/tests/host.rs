@@ -265,8 +265,8 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         self_advertised: "127.0.0.1".to_owned(),
         configured_ports: TransportPorts::default(),
         bound_ports: Arc::default(),
-        metadata_view: Arc::new(std::sync::atomic::AtomicU64::new(
-            crate::cluster_meta::METADATA_VIEW_UNKNOWN,
+        metadata_primary: Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::cluster_meta::METADATA_PRIMARY_UNKNOWN,
         )),
     });
     // Default roster is disabled / single node; the installed one is a
