@@ -47,7 +47,9 @@ use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, To
 use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
 use iggy_binary_protocol::{WireDecode, WireError, WireIdentifier};
 use iggy_common::wire_conversions::resource_options_from_wire_split;
-use iggy_common::{CompressionAlgorithm, GeoMode, IggyExpiry, MaxTopicSize, TopicCreateOptions};
+use iggy_common::{
+    CompressionAlgorithm, GeoMode, IggyError, IggyExpiry, MaxTopicSize, TopicCreateOptions,
+};
 use iggy_object_store::{TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicState};
 use metadata::stm::shadow::is_shadow_stream_name;
 use peer_link::{LinkError, PeerLink};
@@ -203,7 +205,8 @@ pub async fn list_peer(
 ///
 /// # Errors
 /// The first [`LinkError`] of a read, but for a refused permission to read
-/// a `known` topic, which counts as unlisted.
+/// a `known` topic or a topic the peer refuses to read alone, which count as
+/// unlisted.
 pub async fn list(
     catalog: &impl PeerCatalog,
     origin: &str,
@@ -217,6 +220,7 @@ pub async fn list(
         ..LinkListing::default()
     };
     let mut seen_topics = BTreeSet::new();
+    let mut unreadable = BTreeSet::new();
     let mut cursor = None;
     loop {
         let page = catalog.streams(cursor).await?;
@@ -231,9 +235,16 @@ pub async fn list(
                 if geo_link_options(topic).is_none() {
                     continue;
                 }
-                let Some(revision) = incarnation(catalog, incarnations, stream.id, topic).await?
-                else {
-                    continue;
+                let revision = match incarnation(catalog, incarnations, stream.id, topic).await {
+                    Ok(Some(revision)) => revision,
+                    Ok(None) => continue,
+                    // A refusal of this topic alone, such as a reply too
+                    // large to send, leaves the other topics listed.
+                    Err(LinkError::Rejected(_)) => {
+                        unreadable.insert((stream.id, topic.id));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
                 seen_topics.insert((stream.id, topic.id));
                 if let Some(object) =
@@ -257,6 +268,10 @@ pub async fn list(
             listing.gone.push(*key);
             continue;
         };
+        if unreadable.contains(&(stream_id, topic_id)) {
+            listing.unlisted.push(*key);
+            continue;
+        }
         if seen_topics.contains(&(stream_id, topic_id)) {
             // Listed in another incarnation.
             listing.gone.push(*key);
@@ -267,7 +282,9 @@ pub async fn list(
                 listing.unlisted.push(*key);
             }
             Ok(_) => listing.gone.push(*key),
-            Err(LinkError::Permission(_)) => listing.unlisted.push(*key),
+            Err(LinkError::Permission(_) | LinkError::Rejected(IggyError::ReplyTooLarge)) => {
+                listing.unlisted.push(*key)
+            }
             Err(error) => return Err(error),
         }
     }
