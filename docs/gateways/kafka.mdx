@@ -3,7 +3,9 @@ title: Kafka Gateway
 description: "Run Kafka producers, consumers and admin clients against Iggy through the Kafka gateway."
 ---
 
-The Kafka gateway 0.2.0 is a separate service named `iggy-gateway-kafka`. It accepts Kafka wire requests and uses the Rust SDK to store and read data in Iggy. Kafka clients connect to the gateway port, 9093 by default. Native Iggy clients continue to use Iggy listeners.
+The Kafka gateway is a separate service named `iggy-gateway-kafka`. It accepts Kafka wire requests and uses the Rust SDK to store and read data in Iggy. Kafka clients connect to the gateway port, 9093 by default. Native Iggy clients continue to use Iggy listeners.
+
+This guide targets the gateway on the `master` branch, which is newer than release 0.2.0.
 
 ## Enable the bridge
 
