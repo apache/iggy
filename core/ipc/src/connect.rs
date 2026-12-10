@@ -59,8 +59,7 @@ pub enum ConnectServiceError {
     /// iceoryx2 refuses the service name of the key.
     #[error(transparent)]
     Name(#[from] InvalidServiceName),
-    /// iceoryx2 refuses to open or create the service. A service of an
-    /// earlier boot with lower limits is such a case.
+    /// iceoryx2 refuses to open or create the service.
     #[error("cannot open or create the connect service: {0}")]
     OpenOrCreate(RequestResponseOpenOrCreateError),
     /// iceoryx2 refuses to open the service. A missing service is such a
@@ -84,8 +83,7 @@ pub enum ConnectServiceError {
 ///
 /// # Errors
 ///
-/// Returns an error if iceoryx2 refuses the service. A service of an
-/// earlier boot with lower limits is such a case.
+/// Returns an error if iceoryx2 refuses the service.
 pub fn open_or_create<S: Service>(
     node: &Node<S>,
     key: &ServerKey,
