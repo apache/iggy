@@ -545,25 +545,28 @@ async fn given_a_write_during_the_wait_when_fetching_should_return_early() {
 }
 
 /// Rounds of [`given_native_writes_during_waits_when_fetching_should_wake_at_once`].
-const WAKE_ROUNDS: i64 = 10;
-/// Half the probe interval. The probe rounds alone see a write up to 100 ms later, or more, so
-/// about half their wakes come later than this.
-const PROMPT_WAKE: Duration = Duration::from_millis(50);
+const WAKE_ROUNDS: i64 = 5;
+/// The probe rounds of that test: longer than the wait of its Fetches, so that only a record
+/// wait can end one.
+const NO_PROBE_ROUNDS: Duration = Duration::from_secs(60);
 
 /// A write that does not come through this gateway, here from a native Iggy client, wakes a
-/// waiting Fetch through the record wait that the gateway holds in Iggy, not at the next probe.
+/// waiting Fetch through the record wait that the gateway holds in Iggy. The gateway probes each
+/// minute, so no probe round ends the wait.
 #[tokio::test]
 #[serial]
 async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let state = gateway_with_topic(&server, 1).await;
+    let state = gateway_with_topic(&server, 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
     let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
 
-    let mut late = Vec::new();
     for offset in 0..WAKE_ROUNDS {
         let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
-        let (response, written) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+        let started = Instant::now();
+        let (response, ()) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
             tokio::time::timeout(PROMPT, async {
                 while bridge.record_wait_use().0 == 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -571,18 +574,12 @@ async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
             })
             .await
             .expect("the waiting Fetch gets a record wait");
-            // Time for the Fetch to wait and for the record wait to reach Iggy.
-            tokio::time::sleep(PROMPT_WAKE).await;
             store(&server, 0, &[keyed(b"native")]).await;
-            Instant::now()
         });
+        let waited = started.elapsed();
+        assert!(waited < PROMPT, "round {offset} woke after {waited:?}");
         assert_eq!(offsets(only(&response)), vec![offset]);
-        let woke = written.elapsed();
-        if woke >= PROMPT_WAKE {
-            late.push(woke);
-        }
     }
-    assert!(late.len() <= 2, "late wakes: {late:?}");
 }
 
 #[tokio::test]

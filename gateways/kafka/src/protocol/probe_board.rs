@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -35,13 +36,12 @@ pub const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 /// A topic's probe, or the Kafka code the probe failed with.
 pub type TopicProbed = Result<Arc<TopicProbe>, i16>;
 
+/// How long the end of a partition that a record wait saw stands in for a probe that does not
+/// show it yet. In a cluster, a probe can read a node that lags.
+pub const SEEN_TTL: Duration = Duration::from_secs(1);
+
 /// The board sweeps no map smaller than this.
 const MIN_SWEEP: usize = 1024;
-
-/// The oldest start a shared probe can have and still count as new at `now`.
-pub fn recent(now: Instant) -> Instant {
-    now.checked_sub(PROBE_INTERVAL).unwrap_or(now)
-}
 
 /// A probe, and when its `get_topic` started.
 #[derive(Debug)]
@@ -78,9 +78,16 @@ impl Snapshot {
 ///
 /// One refresh runs at a time per topic, in its own task, so a Fetch that gives up leaves no call
 /// behind in the SDK queue.
-#[derive(Default)]
 pub struct ProbeBoard {
     topics: Mutex<Topics>,
+    /// How long a probe counts as new, and how often a waiting Fetch asks for one.
+    interval: Duration,
+}
+
+impl Default for ProbeBoard {
+    fn default() -> Self {
+        Self::with_interval(PROBE_INTERVAL)
+    }
 }
 
 /// Every topic on the board, and the size at which the next insert sweeps first.
@@ -96,9 +103,8 @@ impl Topics {
     /// not keep them all.
     ///
     /// A waiting Fetch holds only its write receiver. Dropping its topic would drop the sender under
-    /// it, and the next write would wake nothing.
-    fn sweep(&mut self, now: Instant) {
-        let since = recent(now);
+    /// it, and the next write would wake nothing. `since` is the oldest start of a new probe.
+    fn sweep(&mut self, since: Instant) {
         self.by_name.retain(|_, topic| {
             Arc::strong_count(topic) > 1
                 || topic.written.receiver_count() > 0
@@ -117,8 +123,12 @@ struct Topic {
     /// When the last write ended, through this gateway or seen by the record watch, so a Fetch
     /// that waits can probe at once. Each waiting Fetch holds a receiver.
     written: watch::Sender<Option<Instant>>,
-    /// Notified each time a Fetch starts to wait on the topic.
-    waited_on: Notify,
+    /// The offsets that waiting Fetches read each partition from. See [`ProbeBoard::wait_on`].
+    waits: Mutex<HashMap<u32, Vec<u64>>>,
+    /// Notified each time a partition gets its first waiting Fetch.
+    new_waits: Notify,
+    /// The end of each partition that a record wait saw, and when. See [`TopicWatch::observe`].
+    seen: Mutex<HashMap<u32, (u64, Instant)>>,
     /// Whether a record watch of the topic runs. See [`ProbeBoard::watch`].
     watched: AtomicBool,
 }
@@ -187,13 +197,39 @@ impl Topic {
         }
     }
 
-    /// Whether a Fetch waits on the topic now.
+    /// Whether a Fetch waits on a partition of the topic now.
     fn waiting(&self) -> bool {
-        self.written.receiver_count() > 0
+        !self
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 }
 
 impl ProbeBoard {
+    /// A board on which a probe counts as new for `interval`, and a waiting Fetch probes each
+    /// `interval`. [`PROBE_INTERVAL`] by default.
+    #[must_use]
+    pub fn with_interval(interval: Duration) -> Self {
+        Self {
+            topics: Mutex::default(),
+            interval,
+        }
+    }
+
+    /// How often a waiting Fetch probes.
+    #[must_use]
+    pub const fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// The oldest start a shared probe can have and still count as new at `now`.
+    #[must_use]
+    pub fn recent(&self, now: Instant) -> Instant {
+        now.checked_sub(self.interval).unwrap_or(now)
+    }
+
     /// A probe of `topic` that started at `since` or later. `None` if none comes by `deadline`.
     ///
     /// Runs `load` in a task when no refresh of `topic` runs.
@@ -226,29 +262,70 @@ impl ProbeBoard {
     }
 
     /// Changes on each [`Self::wrote`] for `topic` after this call, to the time of that write.
-    /// A Fetch that holds it waits on `topic`, and a record watch of `topic` serves it.
     pub fn writes(&self, topic: &str) -> watch::Receiver<Option<Instant>> {
-        let topic = self.topic(topic);
-        let writes = topic.written.subscribe();
-        topic.waited_on.notify_waiters();
-        writes
+        self.topic(topic).written.subscribe()
     }
 
-    /// Runs `run` on a task of its own as the record watch of `topic`, unless one runs. Call it
-    /// after [`Self::writes`], so that a watch that ends meanwhile sees the new wait.
-    pub fn watch<F, Fut>(&self, topic: &str, run: F)
+    /// Registers a Fetch that waits on `partitions` of `topic`, each with the offset that it
+    /// reads from, until the guard drops. A record watch of the topic waits from those offsets.
+    pub fn wait_on(&self, topic: &str, partitions: &[(u32, u64)]) -> WaitGuard {
+        let topic = self.topic(topic);
+        let mut first = false;
+        {
+            let mut waits = topic.waits.lock().unwrap_or_else(PoisonError::into_inner);
+            for &(partition, offset) in partitions {
+                let offsets = waits.entry(partition).or_default();
+                first |= offsets.is_empty();
+                offsets.push(offset);
+            }
+            drop(waits);
+        }
+        if first {
+            topic.new_waits.notify_waiters();
+        }
+        WaitGuard {
+            topic,
+            partitions: partitions.to_vec(),
+        }
+    }
+
+    /// The end of each partition of `topic` that a record wait saw within [`SEEN_TTL`] before
+    /// `now`, with the time that it marked. See [`TopicWatch::observe`].
+    pub fn seen(&self, topic: &str, now: Instant) -> Vec<(u32, u64, Instant)> {
+        let topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(topic) = topics.by_name.get(topic).map(Arc::clone) else {
+            return Vec::new();
+        };
+        drop(topics);
+        let seen = topic.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let ends = seen
+            .iter()
+            .filter(|&(_, &(_, at))| now.saturating_duration_since(at) < SEEN_TTL)
+            .map(|(&partition, &(end, at))| (partition, end, at))
+            .collect();
+        drop(seen);
+        ends
+    }
+
+    /// Runs the future that `run` makes as the record watch of `topic`, on a task of its own,
+    /// unless a watch of `topic` runs. `run` can decline with `None`. Whether a watch runs then.
+    ///
+    /// Call it after [`Self::wait_on`], so that a watch that ends meanwhile sees the new wait.
+    pub fn watch<F, Fut>(&self, topic: &str, run: F) -> bool
     where
-        F: FnOnce(TopicWatch) -> Fut,
+        F: FnOnce(TopicWatch) -> Option<Fut>,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let topic = self.topic(topic);
         if topic.watched.swap(true, Ordering::SeqCst) {
-            return;
+            return true;
         }
-        tokio::spawn(run(TopicWatch {
+        let watch = TopicWatch {
             topic,
-            released: false,
-        }));
+            released: AtomicBool::new(false),
+        };
+        // A declined watch drops inside `run`, and that frees the mark.
+        run(watch).map(tokio::spawn).is_some()
     }
 
     /// Whether a record watch of `topic` runs.
@@ -267,9 +344,36 @@ impl ProbeBoard {
             return Arc::clone(topic);
         }
         if topics.by_name.len() >= topics.sweep_at {
-            topics.sweep(Instant::now());
+            topics.sweep(self.recent(Instant::now()));
         }
         Arc::clone(topics.by_name.entry(name.to_owned()).or_default())
+    }
+}
+
+/// A Fetch that waits on partitions of a topic. Dropping it ends the wait. See
+/// [`ProbeBoard::wait_on`].
+pub struct WaitGuard {
+    topic: Arc<Topic>,
+    partitions: Vec<(u32, u64)>,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let mut waits = self
+            .topic
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (partition, offset) in &self.partitions {
+            if let Some(offsets) = waits.get_mut(partition) {
+                if let Some(at) = offsets.iter().position(|found| found == offset) {
+                    offsets.swap_remove(at);
+                }
+                if offsets.is_empty() {
+                    waits.remove(partition);
+                }
+            }
+        }
     }
 }
 
@@ -278,33 +382,29 @@ impl ProbeBoard {
 pub struct TopicWatch {
     topic: Arc<Topic>,
     /// Set when [`Self::release`] gave the watch up, so the drop leaves the mark alone.
-    released: bool,
+    released: AtomicBool,
 }
 
 impl TopicWatch {
-    /// [`ProbeBoard::probe`] for this topic.
-    pub async fn probe<F, Fut>(
-        &self,
-        since: Instant,
-        deadline: Instant,
-        load: F,
-    ) -> Option<Arc<Snapshot>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = TopicProbed> + Send + 'static,
-    {
-        self.topic.probe(since, deadline, load).await
+    /// The partitions that Fetches wait on now, in order, each with the lowest offset that one
+    /// reads from.
+    #[must_use]
+    pub fn waits(&self) -> Vec<(u32, u64)> {
+        let waits = self
+            .topic
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut lowest: Vec<(u32, u64)> = waits
+            .iter()
+            .filter_map(|(&partition, offsets)| Some((partition, *offsets.iter().min()?)))
+            .collect();
+        drop(waits);
+        lowest.sort_unstable();
+        lowest
     }
 
-    /// Marks a write to the topic that Iggy committed by now, and wakes the Fetches that wait on
-    /// it, as [`ProbeBoard::wrote`] does. Returns the time it marks.
-    pub fn wrote(&self) -> Instant {
-        let now = Instant::now();
-        self.topic.written.send_replace(Some(now));
-        now
-    }
-
-    /// Whether a Fetch waits on the topic now.
+    /// Whether a Fetch waits on a partition of the topic now.
     #[must_use]
     pub fn waiting(&self) -> bool {
         self.topic.waiting()
@@ -312,33 +412,60 @@ impl TopicWatch {
 
     /// Waits up to `limit` for a Fetch to wait on the topic. Whether one does.
     pub async fn until_waiting(&self, limit: Duration) -> bool {
-        let mut waited_on = pin!(self.topic.waited_on.notified());
-        waited_on.as_mut().enable();
+        let mut new_waits = pin!(self.new_waits());
+        new_waits.as_mut().enable();
         if self.waiting() {
             return true;
         }
-        let _ = timeout(limit, waited_on).await;
+        let _ = timeout(limit, new_waits).await;
         self.waiting()
     }
 
-    /// Ends the watch, unless a Fetch waits on the topic and no new watch started: then it hands
-    /// the watch back. A Fetch subscribes before it starts a watch, so each one that waits finds
+    /// Ends the next time a partition of the topic gets its first waiting Fetch. Enable it before
+    /// [`Self::waits`], or it can miss one.
+    pub fn new_waits(&self) -> Notified<'_> {
+        self.topic.new_waits.notified()
+    }
+
+    /// Marks the end of each partition in `ends`, which a record wait saw, and wakes the Fetches
+    /// that wait on the topic, as [`ProbeBoard::wrote`] does. Returns the time that it marks.
+    pub fn observe(&self, ends: &[(u32, u64)]) -> Instant {
+        let now = Instant::now();
+        {
+            let mut seen = self
+                .topic
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            seen.retain(|_, &mut (_, at)| now.saturating_duration_since(at) < SEEN_TTL);
+            for &(partition, end) in ends {
+                let mark = seen.entry(partition).or_insert((end, now));
+                *mark = (mark.0.max(end), now);
+            }
+            drop(seen);
+        }
+        self.topic.written.send_replace(Some(now));
+        now
+    }
+
+    /// Ends the watch, unless a Fetch waits on the topic and no new watch started. Whether it
+    /// ended. A Fetch registers its wait before it starts a watch, so each one that waits finds
     /// a watch, this one or a new one.
     #[must_use]
-    pub fn release(mut self) -> Option<Self> {
+    pub fn release(&self) -> bool {
         self.topic.watched.store(false, Ordering::SeqCst);
         if self.topic.waiting() && !self.topic.watched.swap(true, Ordering::SeqCst) {
-            return Some(self);
+            return false;
         }
-        self.released = true;
-        None
+        self.released.store(true, Ordering::SeqCst);
+        true
     }
 }
 
 impl Drop for TopicWatch {
     fn drop(&mut self) {
         // A watch that ends without `release`, as when its task stops, frees its mark too.
-        if !self.released {
+        if !self.released.load(Ordering::SeqCst) {
             self.topic.watched.store(false, Ordering::SeqCst);
         }
     }
@@ -454,11 +581,7 @@ mod tests {
                 .unwrap();
         }
         let in_use = board.topic("b");
-        board
-            .topics
-            .lock()
-            .unwrap()
-            .sweep(later(PROBE_INTERVAL * 2));
+        board.topics.lock().unwrap().sweep(later(PROBE_INTERVAL));
         assert_eq!(names(&board), vec!["b"]);
         drop(in_use);
     }
@@ -473,11 +596,7 @@ mod tests {
             .await
             .unwrap();
         let mut writes = board.writes("a");
-        board
-            .topics
-            .lock()
-            .unwrap()
-            .sweep(later(PROBE_INTERVAL * 2));
+        board.topics.lock().unwrap().sweep(later(PROBE_INTERVAL));
         assert_eq!(names(&board), vec!["a"], "a watched topic stays");
 
         board.wrote("a");
@@ -582,30 +701,55 @@ mod tests {
     /// Starts a watch of `topic` and hands it to the test.
     async fn watch_of(board: &ProbeBoard, topic: &str) -> TopicWatch {
         let (handed, watch) = tokio::sync::oneshot::channel();
-        board.watch(topic, move |watch| async move {
-            let _ = handed.send(watch);
+        let started = board.watch(topic, move |watch| {
+            Some(async move {
+                let _ = handed.send(watch);
+            })
         });
+        assert!(started);
         watch.await.expect("the watch starts")
     }
 
     #[tokio::test]
-    async fn given_a_watch_when_it_ends_while_a_fetch_waits_should_hand_it_back() {
+    async fn given_a_watch_when_it_ends_while_a_fetch_waits_should_keep_running() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         // A Fetch that waits now finds the watch running and starts none.
-        let writes = board.writes("a");
+        let wait = board.wait_on("a", &[(0, 5)]);
         let started = AtomicUsize::new(0);
-        board.watch("a", |_| {
+        let running = board.watch("a", |_| {
             started.fetch_add(1, Ordering::SeqCst);
-            async {}
+            Some(async {})
         });
+        assert!(running);
         assert_eq!(started.load(Ordering::SeqCst), 0, "one watch at a time");
 
-        let watch = watch.release().expect("the waiting Fetch keeps it");
+        assert!(!watch.release(), "the waiting Fetch keeps it");
         assert!(board.watching("a"));
-        drop(writes);
-        assert!(watch.release().is_none(), "no Fetch waits any more");
+        drop(wait);
+        assert!(watch.release(), "no Fetch waits any more");
         assert!(!board.watching("a"));
+        drop(watch);
+        assert!(
+            !board.watching("a"),
+            "a released watch leaves the mark alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_declined_watch_should_free_its_mark() {
+        let board = ProbeBoard::default();
+        let running = board.watch("a", |_| None::<std::future::Ready<()>>);
+        assert!(!running);
+        assert!(!board.watching("a"));
+        let started = board.watch("a", |watch| {
+            Some(async move {
+                let _watch = watch;
+                std::future::pending::<()>().await;
+            })
+        });
+        assert!(started);
+        assert!(board.watching("a"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -617,12 +761,48 @@ mod tests {
             "none waits"
         );
 
-        let (seen, _writes) = tokio::join!(watch.until_waiting(Duration::from_secs(60)), async {
+        let (seen, _wait) = tokio::join!(watch.until_waiting(Duration::from_secs(60)), async {
             sleep(Duration::from_millis(10)).await;
-            board.writes("a")
+            board.wait_on("a", &[(0, 0)])
         });
         assert!(seen);
         assert!(watch.waiting());
+    }
+
+    #[tokio::test]
+    async fn given_fetches_that_wait_should_give_the_lowest_offset_of_each_partition() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let first = board.wait_on("a", &[(0, 7), (1, 3)]);
+        let second = board.wait_on("a", &[(0, 5)]);
+        assert_eq!(watch.waits(), vec![(0, 5), (1, 3)]);
+
+        drop(second);
+        assert_eq!(watch.waits(), vec![(0, 7), (1, 3)]);
+        drop(first);
+        assert_eq!(watch.waits(), Vec::new());
+        assert!(!watch.waiting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_ends_that_a_record_wait_saw_should_wake_the_fetches_and_expire() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let mut writes = board.writes("a");
+
+        let at = watch.observe(&[(0, 9)]);
+        writes.changed().await.expect("the board keeps the topic");
+        assert_eq!(*writes.borrow_and_update(), Some(at));
+        assert_eq!(board.seen("a", at), vec![(0, 9, at)]);
+
+        sleep(Duration::from_millis(10)).await;
+        let later_at = watch.observe(&[(0, 8)]);
+        assert_eq!(
+            board.seen("a", later_at),
+            vec![(0, 9, later_at)],
+            "an end never goes back"
+        );
+        assert_eq!(board.seen("a", later_at + SEEN_TTL), Vec::new());
     }
 
     #[tokio::test]

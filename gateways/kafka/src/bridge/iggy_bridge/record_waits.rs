@@ -72,17 +72,15 @@ impl RecordWaits {
     }
 }
 
-/// A place for one record wait. Dropping it frees the place.
-pub struct RecordWaitPlace {
-    _permit: OwnedSemaphorePermit,
-}
-
 /// What one record wait saw.
 #[derive(Debug, Default)]
 pub struct Arrivals {
     /// Each partition that holds records at its start offset or past it, with the offset after
     /// its last record.
     pub records: Vec<(u32, u64)>,
+    /// Each partition without a record whose next read starts past its start offset, as after
+    /// retention removed the records at the start. No record arrived there.
+    pub advanced: Vec<(u32, u64)>,
     /// Each partition that another Iggy node serves now. The SDK looks their routes up again.
     pub moved: Vec<u32>,
     /// Each partition that Iggy refused for another reason.
@@ -90,10 +88,13 @@ pub struct Arrivals {
 }
 
 impl Arrivals {
-    /// Whether the wait saw nothing: no record, no move and no refusal.
+    /// Whether the wait saw nothing: no record, no advance, no move and no refusal.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.moved.is_empty() && self.refused.is_empty()
+        self.records.is_empty()
+            && self.advanced.is_empty()
+            && self.moved.is_empty()
+            && self.refused.is_empty()
     }
 
     /// Sorts the sections of a wait that started each partition at its offset in `starts`.
@@ -115,6 +116,8 @@ impl Arrivals {
                     if section.messages_count > 0 || past_start {
                         let after = section.current_offset.saturating_add(1).max(start);
                         arrivals.records.push((partition, after));
+                    } else if section.next_offset > start {
+                        arrivals.advanced.push((partition, section.next_offset));
                     }
                 }
                 Err(IggyError::NotPrimary | IggyError::TransientNotAccepted) => {
@@ -133,6 +136,7 @@ struct Section {
     status: Result<(), IggyError>,
     current_offset: u64,
     messages_count: u32,
+    next_offset: u64,
 }
 
 impl From<FetchedSection> for Section {
@@ -142,17 +146,18 @@ impl From<FetchedSection> for Section {
             status: section.status,
             current_offset: section.current_offset,
             messages_count: section.messages_count,
+            next_offset: section.next_offset,
         }
     }
 }
 
 impl IggyBridge {
-    /// A place for one record wait, if one is free. See [`MAX_RECORD_WAITS`].
-    pub(crate) fn record_wait_place(&self) -> Option<RecordWaitPlace> {
+    /// A place for one record wait, if one is free. Dropping it frees the place. See
+    /// [`MAX_RECORD_WAITS`].
+    pub(crate) fn record_wait_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.record_waits.places)
             .try_acquire_owned()
             .ok()
-            .map(|permit| RecordWaitPlace { _permit: permit })
     }
 
     /// The record waits held now, and how many there can be.
@@ -267,6 +272,7 @@ mod tests {
             status: Ok(()),
             current_offset,
             messages_count,
+            next_offset: current_offset.saturating_add(1),
         }
     }
 
@@ -276,6 +282,7 @@ mod tests {
             status: Err(error),
             current_offset: 0,
             messages_count: 0,
+            next_offset: 0,
         }
     }
 
@@ -299,7 +306,23 @@ mod tests {
 
     #[test]
     fn given_an_empty_partition_at_offset_zero_should_see_nothing() {
-        assert!(Arrivals::sort(&[(0, 0)], [served(0, 0, 0)]).is_empty());
+        let empty = Section {
+            next_offset: 0,
+            ..served(0, 0, 0)
+        };
+        assert!(Arrivals::sort(&[(0, 0)], [empty]).is_empty());
+    }
+
+    #[test]
+    fn given_an_empty_section_that_starts_past_its_start_should_advance_without_a_record() {
+        // The only record, at offset 0, expired. The next read starts at 1.
+        let expired = Section {
+            next_offset: 1,
+            ..served(0, 0, 0)
+        };
+        let arrivals = Arrivals::sort(&[(0, 0)], [expired]);
+        assert_eq!(arrivals.advanced, vec![(0, 1)]);
+        assert_eq!(arrivals.records, Vec::new());
     }
 
     #[test]

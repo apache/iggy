@@ -75,7 +75,7 @@ pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
 use record_waits::RecordWaits;
-pub use record_waits::{Arrivals, MAX_RECORD_WAITS, RecordWaitPlace};
+pub use record_waits::{Arrivals, MAX_RECORD_WAITS};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,

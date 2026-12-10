@@ -367,9 +367,37 @@ impl TopicProbe {
         u32::try_from(self.partitions.len()).unwrap_or(u32::MAX)
     }
 
-    /// The ids of the partitions, in order.
-    pub fn partition_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.partitions.iter().map(|&(id, _)| id)
+    /// This probe with the high watermark of each partition in `ends` raised to its end there,
+    /// for records that the probe does not show yet. `None` if no end is past the probe.
+    ///
+    /// A raised partition holds at least one message of at least one byte, so a Fetch reads it.
+    #[must_use]
+    pub fn with_ends(&self, ends: &[(u32, u64)]) -> Option<Self> {
+        let mut raised = false;
+        let partitions = self
+            .partitions
+            .iter()
+            .map(|&(id, probe)| {
+                let end = ends
+                    .iter()
+                    .filter(|&&(partition, _)| partition == id)
+                    .map(|&(_, end)| end)
+                    .max();
+                match end {
+                    Some(end) if end > probe.high_watermark => {
+                        raised = true;
+                        let probe = PartitionProbe {
+                            high_watermark: end,
+                            average_size: probe.average_size.max(1),
+                            messages_count: probe.messages_count.max(1),
+                        };
+                        (id, probe)
+                    }
+                    _ => (id, probe),
+                }
+            })
+            .collect();
+        raised.then_some(Self { partitions })
     }
 }
 
@@ -544,6 +572,35 @@ mod tests {
             .build()
             .expect("building a client dials nothing");
         Arc::new(client)
+    }
+
+    fn probe_of(high_watermark: u64, average_size: u64, messages_count: u64) -> PartitionProbe {
+        PartitionProbe {
+            high_watermark,
+            average_size,
+            messages_count,
+        }
+    }
+
+    #[test]
+    fn given_ends_past_the_probe_should_raise_only_those_partitions() {
+        let probe: TopicProbe = [(0, probe_of(5, 100, 5)), (1, probe_of(7, 100, 7))]
+            .into_iter()
+            .collect();
+        let raised = probe
+            .with_ends(&[(0, 9), (1, 7), (2, 4)])
+            .expect("partition 0 is past the probe");
+        assert_eq!(raised.get(0), Some(probe_of(9, 100, 5)));
+        assert_eq!(raised.get(1), Some(probe_of(7, 100, 7)), "not past it");
+        assert_eq!(raised.get(2), None, "no such partition");
+        assert_eq!(probe.with_ends(&[(1, 6)]), None, "nothing past the probe");
+    }
+
+    #[test]
+    fn given_an_end_past_an_empty_partition_should_hold_a_message_to_read() {
+        let probe: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let raised = probe.with_ends(&[(0, 1)]).expect("past the probe");
+        assert_eq!(raised.get(0), Some(probe_of(1, 1, 1)));
     }
 
     #[tokio::test]

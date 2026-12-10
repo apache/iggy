@@ -55,7 +55,7 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, COPY_OFF_WORKER_BYTES, decode_guarded, decode_request, encode_message,
     off_worker, respond_or_close,
 };
-use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, TopicProbed, recent};
+use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, TopicProbed, WaitGuard};
 use crate::protocol::record_watch;
 use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
@@ -232,7 +232,7 @@ async fn fetch(
     let give_up_at = started + REQUEST_DEADLINE;
     let fetch = Fetch::new(bridge, state, connection, request, give_up_at);
     // A shared probe will do: an offset past it goes to a poll, not straight to a 1.
-    let since = recent(started);
+    let since = state.probe_board.recent(started);
     let mut probes = fetch.probe_all(since).await;
     let (mut answers, mut slot) = fetch.read(&probes).await;
     if waits(request, &answers) {
@@ -312,6 +312,21 @@ fn stale_topics(snapshots: &[Option<Arc<Snapshot>>], since: Instant) -> Vec<usiz
 fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
     let start = turn.saturating_mul(MAX_ROUND_TOPICS) % count.max(1);
     (start..start + MAX_ROUND_TOPICS.min(count)).map(move |topic| topic % count)
+}
+
+/// Raises `in_hand` to the ends of partitions that a record wait saw past it. In a cluster, the
+/// probe can read a node that lags, and the read then gets the records from the primary.
+fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[(u32, u64, Instant)]) {
+    let Ok(in_hand) = in_hand else {
+        return;
+    };
+    let ends: Vec<(u32, u64)> = seen
+        .iter()
+        .map(|&(partition, end, _)| (partition, end))
+        .collect();
+    if let Some(raised) = in_hand.probe.with_ends(&ends) {
+        in_hand.probe = Arc::new(raised);
+    }
 }
 
 /// A load of a probe of `topic`, for [`ProbeBoard::probe`](crate::protocol::probe_board::ProbeBoard::probe).
@@ -443,11 +458,33 @@ impl<'a> Fetch<'a> {
         let now = Instant::now();
         snapshots
             .into_iter()
-            .map(|snapshot| {
-                snapshot.map_or(Err(ERROR_NOT_LEADER_OR_FOLLOWER), |snapshot| {
+            .zip(&self.topics)
+            .map(|(snapshot, &topic)| {
+                let mut in_hand = snapshot.map_or(Err(ERROR_NOT_LEADER_OR_FOLLOWER), |snapshot| {
                     readable(&snapshot, now)
-                })
+                });
+                raise_to_seen(&mut in_hand, &board.seen(topic, now));
+                in_hand
             })
+            .collect()
+    }
+
+    /// Registers each partition that waits, with its fetch offset, so that the record watch of
+    /// its topic waits in Iggy from there. One guard per topic that has such a partition, in
+    /// topic order. `held` marks the partitions that do not wait.
+    fn wait_on(&self, held: &[bool]) -> Vec<(&'a str, WaitGuard)> {
+        let mut waits: Vec<Vec<(u32, u64)>> = vec![Vec::new(); self.topics.len()];
+        for (want, _) in self.wanted.iter().zip(held).filter(|&(_, &held)| !held) {
+            if let (Ok(at), Ok(offset)) = (&want.probe_at, u64::try_from(want.fetch_offset)) {
+                waits[at.topic].push((at.index, offset));
+            }
+        }
+        let board = &self.state.probe_board;
+        self.topics
+            .iter()
+            .zip(waits)
+            .filter(|(_, partitions)| !partitions.is_empty())
+            .map(|(&topic, partitions)| (topic, board.wait_on(topic, &partitions)))
             .collect()
     }
 
@@ -491,8 +528,10 @@ impl<'a> Fetch<'a> {
     /// Probes until the bytes waiting reach `min_bytes`, a partition fails, or `wait_until`
     /// passes. Holds no slot while it waits.
     ///
-    /// Each [`PROBE_INTERVAL`], a round probes the next [`MAX_ROUND_TOPICS`] topics. A gateway
-    /// write to a topic probes it at once. A topic not probed keeps its last probe.
+    /// Each probe interval of the board, [`PROBE_INTERVAL`] by default, a round probes the next
+    /// [`MAX_ROUND_TOPICS`] topics. A gateway write to a topic probes it at once. A record that the
+    /// record watch of a topic sees ends the wait with no probe. A topic not probed keeps its last
+    /// probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -507,25 +546,29 @@ impl<'a> Fetch<'a> {
         probed_since: Instant,
         wait_until: Instant,
     ) -> Probes {
+        let board = &self.state.probe_board;
         if held.iter().all(|&held| held) {
             sleep_until(wait_until).await;
-            return self.probe_all(recent(Instant::now())).await;
+            return self.probe_all(board.recent(Instant::now())).await;
         }
         let min_bytes = u64::try_from(min_bytes).unwrap_or(0);
-        let board = &self.state.probe_board;
         let mut writes: Vec<_> = self
             .topics
             .iter()
             .map(|&topic| board.writes(topic))
             .collect();
-        // After the writes, so a watch that ends meanwhile sees this wait. See `record_watch`.
-        for &topic in &self.topics {
-            record_watch::start(self.bridge, board, topic);
+        let waits = self.wait_on(held);
+        // After the waits, so a watch that ends meanwhile sees them. While no place is free, the
+        // other topics keep to the probe rounds. See `record_watch`.
+        for &(topic, _) in &waits {
+            if !record_watch::start(self.bridge, board, topic) {
+                break;
+            }
         }
         let mut missed = writes_since(&writes, probed_since);
         let mut turn = 0;
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
-        let mut round_at = (Instant::now() + PROBE_INTERVAL).min(wait_until);
+        let mut round_at = (Instant::now() + board.interval()).min(wait_until);
         while Instant::now() < wait_until {
             let written = if missed.is_empty() {
                 tokio::select! {
@@ -539,25 +582,33 @@ impl<'a> Fetch<'a> {
             // A write needs a probe that started after it. A round needs one newer than the last.
             let due = written.unwrap_or_else(|| {
                 turn += 1;
-                let since = recent(Instant::now());
+                let since = board.recent(Instant::now());
                 round(turn - 1, self.topics.len())
                     .map(|topic| (topic, since))
                     .collect()
             });
             for (topic, since) in due {
-                // A probe late for the round still lands on the board for the next Fetch.
-                let probe = self.probe_topic(self.topics[topic], since, wait_until);
-                if let Some(snapshot) = probe.await {
-                    probes[topic] = readable(&snapshot, Instant::now());
+                let name = self.topics[topic];
+                let seen = board.seen(name, Instant::now());
+                // A record wait marks the end that it saw. That is the news, so no probe is needed.
+                let observed = !timed && seen.iter().any(|&(_, _, at)| at == since);
+                if !observed {
+                    // A probe late for the round still lands on the board for the next Fetch.
+                    let probe = self.probe_topic(name, since, wait_until);
+                    if let Some(snapshot) = probe.await {
+                        probes[topic] = readable(&snapshot, Instant::now());
+                    }
                 }
+                raise_to_seen(&mut probes[topic], &seen);
             }
             if timed {
-                round_at = (Instant::now() + PROBE_INTERVAL).min(wait_until);
+                round_at = (Instant::now() + board.interval()).min(wait_until);
             }
             if ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
                 break;
             }
         }
+        drop(waits);
         probes
     }
 

@@ -423,6 +423,17 @@ impl GatewayState {
         }
     }
 
+    /// This state with probe rounds each `interval`, not each [`PROBE_INTERVAL`], for a test that
+    /// tells a record wait from a probe round.
+    ///
+    /// [`PROBE_INTERVAL`]: crate::protocol::probe_board::PROBE_INTERVAL
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
+        self.probe_board = ProbeBoard::with_interval(interval);
+        self
+    }
+
     /// Who leads each partition now. This gateway leads everything without the coordinator log.
     #[must_use]
     pub fn placement(&self) -> Placement {

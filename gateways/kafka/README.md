@@ -838,11 +838,14 @@ Limits:
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
   Produce that ends during the Fetch's first read.
 - Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
-  soon as Iggy commits it. For each topic that Fetches wait on, the gateway holds a wait in Iggy
-  for the next record: one for each group of partitions with the same Iggy primary. A gateway
-  holds at most 32 of these record waits, on 1 more Iggy client. A topic without one, or whose
-  wait fails, sees the write at the next probe, within about 200 ms. A topic keeps its wait until
-  no Fetch waits on it for 2 s, plus up to 5 s while the wait is in Iggy.
+  soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
+  that Fetches wait on, from the offsets that they read from: one wait for each group of those
+  partitions with the same Iggy primary. A gateway holds at most 32 of these record waits, on 1
+  more Iggy client. A wait stays until no Fetch waits on its partitions for 2 s, plus up to 5 s
+  while it is in Iggy.
+- A topic without a record wait, or whose wait fails, sees such a write at its next probe. For a
+  Fetch of at most 100 topics, that is within about 200 ms, plus the time of the probe. A Fetch of
+  more topics probes 100 of them per round, so each further 100 topics add about 100 ms.
 
 ### Connection config
 
@@ -1086,8 +1089,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 Fetches share topic probes: one `get_topic` per topic at a time, for all consumers together, on
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
-Each record that a record wait sees costs one more probe of its topic, shared with the Fetches
-that it wakes, and one new wait.
+Each record that a record wait sees costs one new wait and no probe: the wait gives the end of
+the partition to the Fetches that it wakes.
 
 ### Error mapping
 
