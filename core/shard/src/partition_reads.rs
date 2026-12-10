@@ -77,15 +77,15 @@ where
     }
 
     /// The address of a TCP connection that the client with VSR id
-    /// `client_id` bound, bounded like [`Self::list_all_clients`]. Each shard
-    /// replies with its match only. The flag is false if a shard did not
-    /// answer.
+    /// `client_id` bound, and the shard that holds it, bounded like
+    /// [`Self::list_all_clients`]. Each shard replies with its match only.
+    /// The flag is false if a shard did not answer.
     #[allow(clippy::future_not_send)]
-    pub async fn bound_tcp_address(&self, client_id: u128) -> (Option<SocketAddr>, bool) {
+    pub async fn bound_tcp_address(&self, client_id: u128) -> (Option<(SocketAddr, u16)>, bool) {
         self.gather_replies(
             |reply| ListClientsReply::BoundTcpAddress { client_id, reply },
             None,
-            |found: &mut Option<SocketAddr>, address| *found = found.or(address),
+            |found: &mut Option<(SocketAddr, u16)>, bound| *found = found.or(bound),
         )
         .await
     }

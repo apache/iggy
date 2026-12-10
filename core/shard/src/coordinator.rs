@@ -415,9 +415,12 @@ impl ShardZeroCoordinator {
         )
     }
 
-    /// Ship the accepted handshake of a shared memory client to the next
-    /// round-robin target shard. `build_setup` gets the metadata of the
-    /// connection, with the minted client id. Returns the target shard.
+    /// Ship the accepted handshake of a shared memory client to `target`,
+    /// the shard that holds the TCP connection of the client. The round
+    /// robin of the TCP accepts already spread those connections, and a
+    /// second turn of it for each link would put all links on every other
+    /// shard. `build_setup` gets the metadata of the connection, with the
+    /// minted client id. Returns the target shard.
     ///
     /// # Errors
     ///
@@ -427,9 +430,9 @@ impl ShardZeroCoordinator {
     pub fn delegate_ipc_client(
         &self,
         peer_addr: std::net::SocketAddr,
+        target: u16,
         build_setup: impl FnOnce(ClientConnMeta) -> message_bus::installer::ipc::IpcClientSetup,
     ) -> Result<u16, SendError> {
-        let target = self.next_client_target();
         let client_id = self.mint_client_id(target);
         let meta = ClientConnMeta::new(client_id, peer_addr, ClientTransportKind::Ipc);
         let setup = Box::new(build_setup(meta));

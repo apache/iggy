@@ -278,8 +278,8 @@ impl Handshake {
     )]
     async fn connect(&self, request: &ConnectRequest) -> ConnectReply {
         let (found, complete) = self.shard.bound_tcp_address(request.client_id).await;
-        let address = match tcp_address(found, complete) {
-            Ok(address) => address,
+        let (address, tcp_shard) = match tcp_address(found, complete) {
+            Ok(bound) => bound,
             Err(status) => return self.refuse(status),
         };
         let Some(permit) = self.connections.try_acquire_slots(IPC_SERVER_FDS_PER_LINK) else {
@@ -292,7 +292,7 @@ impl Handshake {
         let (reply, answer) = async_channel::bounded(1);
         let delegated = self
             .coordinator
-            .delegate_ipc_client(address, |meta| IpcClientSetup {
+            .delegate_ipc_client(address, tcp_shard, |meta| IpcClientSetup {
                 meta,
                 nonce: request.nonce,
                 client_node,
@@ -311,6 +311,7 @@ impl Handshake {
                 info!(
                     target,
                     slot = accepted.slot,
+                    peer_addr = %address,
                     "shared memory client accepted"
                 );
                 ConnectReply::accepted(
@@ -342,8 +343,13 @@ impl Handshake {
 /// server on the host can get the request. That server can hold the
 /// client id in a client table from a copy of the data, but no connection.
 /// With the observed address, the roster answer and the external login
-/// data of the link match those of the TCP connection.
-fn tcp_address(found: Option<SocketAddr>, complete: bool) -> Result<SocketAddr, ConnectStatus> {
+/// data of the link match those of the TCP connection. The shard that holds
+/// the connection also gets the link, so the links follow the spread of
+/// the TCP accepts.
+fn tcp_address(
+    found: Option<(SocketAddr, u16)>,
+    complete: bool,
+) -> Result<(SocketAddr, u16), ConnectStatus> {
     // The connection can be on a shard that did not answer.
     found.ok_or(if complete {
         ConnectStatus::WrongServer
@@ -460,9 +466,9 @@ mod tests {
 
     #[test]
     fn given_a_tcp_connection_that_the_client_bound_when_it_connects_should_use_its_address() {
-        let address = SocketAddr::from(([127, 0, 0, 1], 5));
+        let bound = (SocketAddr::from(([127, 0, 0, 1], 5)), 2);
 
-        assert_eq!(tcp_address(Some(address), true), Ok(address));
+        assert_eq!(tcp_address(Some(bound), true), Ok(bound));
     }
 
     #[test]
