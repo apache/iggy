@@ -234,25 +234,25 @@ mod tests {
         );
         drop(third);
 
-        let cap = ConnectionCap::new(LINK_SLOTS.checked_add(1));
-        let socket = cap.try_acquire().expect("the first slot is free");
-        let link = cap
+        let link_cap = ConnectionCap::new(LINK_SLOTS.checked_add(1));
+        let socket = link_cap.try_acquire().expect("the first slot is free");
+        let link = link_cap
             .try_acquire_slots(LINK_SLOTS)
             .expect("a link that fills the cap exactly is admitted");
         assert_eq!(
-            cap.live(),
+            link_cap.live(),
             1 + LINK_SLOTS.get(),
             "a link takes all of its slots"
         );
         drop(link);
-        assert_eq!(cap.live(), 1, "a dropped link frees all of its slots");
+        assert_eq!(link_cap.live(), 1, "a dropped link frees all of its slots");
 
-        let other_socket = cap.try_acquire().expect("the second slot is free");
+        let other_socket = link_cap.try_acquire().expect("the second slot is free");
         assert!(
-            cap.try_acquire_slots(LINK_SLOTS).is_none(),
+            link_cap.try_acquire_slots(LINK_SLOTS).is_none(),
             "the cap refuses a link that is one slot too large"
         );
-        assert_eq!(cap.live(), 2, "a refused link takes no slot");
+        assert_eq!(link_cap.live(), 2, "a refused link takes no slot");
         drop((socket, other_socket));
 
         let uncapped = ConnectionCap::new(None);
@@ -260,14 +260,14 @@ mod tests {
         assert!(permits.iter().all(Option::is_some));
         assert_eq!(uncapped.live(), 1000, "no cap still counts");
         drop(permits);
-        let link = uncapped.try_acquire_slots(LINK_SLOTS);
-        assert!(link.is_some());
+        let uncapped_link = uncapped.try_acquire_slots(LINK_SLOTS);
+        assert!(uncapped_link.is_some());
         assert_eq!(
             uncapped.live(),
             LINK_SLOTS.get(),
             "no cap still counts every slot of a link"
         );
-        drop(link);
+        drop(uncapped_link);
         assert_eq!(uncapped.live(), 0);
         assert_eq!(cap.live(), 0);
     }

@@ -164,13 +164,13 @@ async fn answer(request: HeldConnectRequest<ServerService>, on_request: IpcConne
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IggyMessageBus;
     use crate::client_listener::RequestHandler;
     use crate::connection_cap::ConnectionCap;
     use crate::installer::ConnectionInstaller;
     use crate::installer::conn_info::{ClientConnMeta, ClientTransportKind};
     use crate::installer::ipc::{IpcAccepted, IpcClientSetup, IpcFrame};
     use crate::transports::ipc::tests::{DOWN, Dialer, LIMIT, Prefix, STEP, WAKE_NAME, frame};
+    use crate::{DrainOutcome, IggyMessageBus};
     use async_channel::{Receiver, bounded};
     use futures::channel::oneshot;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -233,7 +233,7 @@ mod tests {
         let (started, started_rx) = oneshot::channel();
         let (release, release_rx) = mpsc::channel();
         compio::runtime::spawn(run_blocking("iggy-test-hold", move || {
-            let _ = started.send(());
+            let _: Option<()> = started.send(()).ok();
             release_rx.recv_timeout(LIMIT).map_err(io::Error::other)
         }))
         .detach();
@@ -344,7 +344,7 @@ mod tests {
         )]
         async fn call(&self, request: &ConnectRequest, limit: Duration) -> Option<ConnectReply> {
             let pending = self.client.send_copy(*request).unwrap();
-            self.notifier.notify().unwrap();
+            let _: usize = self.notifier.notify().unwrap();
             let deadline = Instant::now() + limit;
             loop {
                 if let Some(reply) = pending.receive().unwrap() {
@@ -393,7 +393,7 @@ mod tests {
             .unwrap();
         assert_eq!(inbound.as_slice(), request.as_slice());
 
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -413,7 +413,7 @@ mod tests {
         );
 
         client.wait_for_close().await;
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -434,7 +434,7 @@ mod tests {
         let _endpoint = server.start();
         let dialer = Dialer::new(&server.prefix.config, 4);
         let (frame, answer) = setup(dialer.node_id(), 4);
-        answer.close();
+        let _: bool = answer.close();
 
         server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
         // The setup holds the sender of the answer until it ends.
@@ -450,7 +450,7 @@ mod tests {
             dialer.join(WAKE_NAME, 0),
             Err(LinkSetupError::Stream(_))
         ));
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -471,7 +471,7 @@ mod tests {
         release.send(()).unwrap();
         let accepted = answer.recv().await.unwrap().unwrap();
         assert_eq!(accepted.node_id, endpoint.node_id());
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -496,7 +496,7 @@ mod tests {
             dialer.join(WAKE_NAME, 0),
             Err(LinkSetupError::Stream(_))
         ));
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -539,7 +539,7 @@ mod tests {
             .expect("a reply inside the limit");
         assert_eq!(second.status(), Ok(ConnectStatus::Busy));
         assert_eq!(calls.get(), 2);
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 
     #[compio::test]
@@ -552,6 +552,6 @@ mod tests {
             bind(&endpoint, &key()),
             Err(IpcListenError::Connect(ConnectServiceError::Server(_)))
         ));
-        server.bus.shutdown(LIMIT).await;
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
     }
 }

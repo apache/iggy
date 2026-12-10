@@ -262,7 +262,7 @@ impl IpcEndpoint {
                     .drain(|index| {
                         if let Some(Some(slot)) = slots.get(index) {
                             // A full channel already holds a wake.
-                            let _ = slot.wake.try_send(());
+                            let _: Option<()> = slot.wake.try_send(()).ok();
                         }
                     })
                     .map_err(|error| error.to_string())
@@ -285,7 +285,7 @@ impl IpcEndpoint {
         for slot in self.slots.borrow().iter().flatten() {
             if matches(slot) {
                 slot.closed.set(true);
-                let _ = slot.wake.try_send(());
+                let _: Option<()> = slot.wake.try_send(()).ok();
             }
         }
     }
@@ -342,7 +342,7 @@ impl IpcPendingConn {
             chunk,
             slot,
         } = self;
-        run_blocking(RESERVE_THREAD_NAME, move || Ok(pool.reserve()))
+        let _: u64 = run_blocking(RESERVE_THREAD_NAME, move || Ok(pool.reserve()))
             .await
             .map_err(IpcAcceptError::Worker)?
             .map_err(LinkSetupError::Reserve)?;
@@ -438,8 +438,8 @@ impl TransportConn for IpcTransportConn {
             label,
             peer,
         ));
-        let _ = reader_handle.await;
-        let _ = writer_handle.await;
+        let _: Option<_> = reader_handle.await.ok();
+        let _: Option<_> = writer_handle.await.ok();
         // After both tasks: the ports of the connection are gone.
         drop(slot);
     }
@@ -507,7 +507,7 @@ impl AsyncRead for ChunkReader {
             match self.receiver.take() {
                 Ok(Taken::Chunk(sample)) => {
                     self.current = Some((sample, 0));
-                    let _ = self.writable.try_send(());
+                    let _: Option<()> = self.writable.try_send(()).ok();
                 }
                 Ok(Taken::Empty) => {
                     if self.receiver.peer_seen() {
@@ -520,7 +520,7 @@ impl AsyncRead for ChunkReader {
                         return BufResult(Ok(0), buf);
                     }
                     // A report gives credit and is not a chunk.
-                    let _ = self.writable.try_send(());
+                    let _: Option<()> = self.writable.try_send(()).ok();
                     if !self.wait().await {
                         return BufResult(Ok(0), buf);
                     }
@@ -672,7 +672,7 @@ fn write_pass(
         };
         sender.send(span.len, unsent.segments(bytes))?;
         match queue.front() {
-            Some((_, oldest)) if span.frames == 0 => cursor.advance(oldest, span.offset + span.len),
+            Some((_, front)) if span.frames == 0 => cursor.advance(front, span.offset + span.len),
             _ => *cursor = FragmentCursor::default(),
         }
         for (_, mut frame) in queue.drain(..span.frames) {
@@ -741,7 +741,7 @@ pub(crate) mod tests {
 
     impl Drop for Prefix {
         fn drop(&mut self) {
-            let _ = remove_prefix_files(&self.prefix);
+            let _: Option<()> = remove_prefix_files(&self.prefix).ok();
         }
     }
 

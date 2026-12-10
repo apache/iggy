@@ -164,12 +164,7 @@ where
 
             // Like the pacing below, the checks run after the reply, out of the latency.
             if !require_reply || !awaiting_reply {
-                self.producer
-                    .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
-                    .await?;
-                self.consumer
-                    .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
-                    .await?;
+                self.ensure_uses_ipc().await?;
             }
 
             // Wait after the reply so pacing does not enter the latency measurement.
@@ -183,6 +178,17 @@ where
         }
 
         Ok(self.report(&records, recv_messages, recv_batches))
+    }
+
+    /// Fails when either client used TCP after the wait for the shared memory link.
+    async fn ensure_uses_ipc(&self) -> Result<(), IggyError> {
+        let actor_id = self.producer_config.producer_id;
+        self.producer
+            .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+            .await?;
+        self.consumer
+            .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+            .await
     }
 
     /// Starts both clients and runs the warmup. Returns the state of the measured phase: the

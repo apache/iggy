@@ -252,9 +252,13 @@ impl Default for NodeConfig {
 }
 
 impl Default for IpcConfig {
-    fn default() -> IpcConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
         let ipc = &SERVER_CONFIG.ipc;
-        IpcConfig {
+        Self {
             enabled: ipc.enabled,
             name: ipc.name.to_owned(),
             chunk_size: ipc

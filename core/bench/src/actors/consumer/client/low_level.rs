@@ -225,6 +225,10 @@ impl BenchmarkInit for LowLevelConsumerClient {
         Ok(())
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client before the wait for the shared memory link"
+    )]
     async fn wait_until_uses_ipc(
         &mut self,
         actor: ActorKind,
