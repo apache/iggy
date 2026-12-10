@@ -27,7 +27,7 @@ use compio::io::AsyncWriteAtExt;
 use futures::channel::oneshot;
 use futures::lock::{Mutex, OwnedMutexGuard};
 use iggy_binary_protocol::consensus::{CHECKSUM_UNSEALED, Command, PrepareHeader};
-use scan_tail::TailHandling;
+use scan_tail::{TailHandling, repairable_tail_len};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::{DISK_USAGE, MESSAGE_ALIGN, Message, iobuf::Owned};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -302,28 +302,7 @@ async fn truncate_or_fail(
     pos: u64,
     reason: &'static str,
 ) -> Result<(), JournalError> {
-    let file_len = storage.file_len();
-    let trailing = file_len.saturating_sub(pos);
-    if let Some(entry_pos) = find_complete_entry(storage, pos, file_len).await? {
-        return Err(JournalError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "mid-file WAL corruption at pos {pos}: {reason}; a complete entry \
-                 starts at pos {entry_pos} ({trailing} trailing bytes), so this is not \
-                 a torn tail; refusing to truncate and discard committed entries"
-            ),
-        )));
-    }
-    if trailing > MAX_ENTRY_SIZE {
-        return Err(JournalError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "mid-file WAL corruption at pos {pos}: {reason}; {trailing} bytes \
-                 follow (> MAX_ENTRY_SIZE {MAX_ENTRY_SIZE}), wider than one append can \
-                 tear; refusing to truncate and discard committed entries"
-            ),
-        )));
-    }
+    let trailing = repairable_tail_len(storage, pos, reason).await?;
     tracing::warn!(
         pos,
         trailing,
@@ -2486,6 +2465,15 @@ mod tests {
             storage.fsync().await.unwrap();
         }
 
+        let bytes = std::fs::read(&path).unwrap();
+        let error = PrepareJournal::inspect(&path, 0, 4).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("A normal boot can repair this tail")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
         // The recovery repair path truncates back to the last good entry.
         {
             let storage = FileStorage::open(&path).await.unwrap();
@@ -2596,6 +2584,10 @@ mod tests {
         }
 
         let size_before = std::fs::metadata(&path).unwrap().len();
+        let bytes = std::fs::read(&path).unwrap();
+        let error = PrepareJournal::inspect(&path, 0, 4).await.unwrap_err();
+        assert!(error.to_string().contains("a complete entry starts at pos"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let error = PrepareJournal::open(&path, 0)
             .await
             .expect_err("damage with a complete entry behind it must refuse boot");

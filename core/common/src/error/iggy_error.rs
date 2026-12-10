@@ -770,6 +770,8 @@ pub enum IggyError {
     ClusterStoreObjectsHeld = 15052,
     #[error("Release activation requires authenticated replica links")]
     ClusterActivationRequiresAuth = 15053,
+    #[error("Release activation source level differs from the active cluster level")]
+    ClusterActivationLevelMismatch = 15054,
 }
 
 impl IggyError {

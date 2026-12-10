@@ -357,6 +357,7 @@ pub struct ActivationCapacity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationError {
+    LevelMismatch,
     InvalidLevels,
     OperationActive,
     Membership(u64),
@@ -463,11 +464,14 @@ impl ActivationState {
         if self.active.is_some() {
             return Err(ActivationError::OperationActive);
         }
-        if operation.source_level != self.level()
+        if operation.source_level == 0
             || operation.source_level.checked_add(1) != Some(operation.target_level)
             || operation.target_level > TARGET_RELEASE_LEVEL
         {
             return Err(ActivationError::InvalidLevels);
+        }
+        if operation.source_level != self.level() {
+            return Err(ActivationError::LevelMismatch);
         }
         if !operation.is_valid()
             || operation.phase != ActivationPhase::Intent

@@ -25,7 +25,7 @@ use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
 use server_common::Message;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -281,6 +281,13 @@ where
             && header.op > self.state_machines.applied_op()
             && !self.release_activation_checkpoint_fits()
         {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                generation = ReleaseActivationBarrier::from_command(command)
+                    .map(|barrier| barrier.generation),
+                "committed release activation barrier does not fit the partition checkpoint"
+            );
             self.state_machines.advance_applied(header.op);
             return true;
         }

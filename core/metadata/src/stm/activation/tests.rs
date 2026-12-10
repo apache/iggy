@@ -352,6 +352,11 @@ fn given_a_lost_reply_after_publication_when_retrying_should_return_the_complete
     let receipt = reply(&apply_at(&mut inner, &retry, client(op + 3)));
     assert!(receipt.existing);
     assert_eq!(receipt.operation_id, 20);
+    let new_request = activate(92, inner.cluster.revision);
+    assert_eq!(
+        apply_at(&mut inner, &new_request, client(op + 4)).code,
+        u32::from(ManageClusterResult::ActivationLevelMismatch),
+    );
     assert_eq!(inner.cluster.activation.capacity().reserved, 0);
 }
 

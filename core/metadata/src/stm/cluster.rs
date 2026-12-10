@@ -1765,6 +1765,7 @@ impl StateHandler for ManageClusterResolvedRequest {
 impl From<ActivationError> for ManageClusterResult {
     fn from(error: ActivationError) -> Self {
         match error {
+            ActivationError::LevelMismatch => Self::ActivationLevelMismatch,
             ActivationError::InvalidLevels
             | ActivationError::InvalidInventory
             | ActivationError::InventoryMismatch
@@ -1799,6 +1800,7 @@ impl From<ActivationError> for ReportClusterTransitionResult {
             | ActivationError::Incomplete => Self::TransitionOutOfOrder,
             ActivationError::InvalidLevels
             | ActivationError::InvalidInventory
+            | ActivationError::LevelMismatch
             | ActivationError::MissingDisk(_)
             | ActivationError::InventoryMismatch
             | ActivationError::ReceiptMismatch

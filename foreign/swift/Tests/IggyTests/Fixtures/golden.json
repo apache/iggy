@@ -946,7 +946,8 @@
     "15046": "cluster_voter_certificate_unpinned",
     "15051": "cluster_store_claim_held",
     "15052": "cluster_store_objects_held",
-    "15053": "cluster_activation_requires_auth"
+    "15053": "cluster_activation_requires_auth",
+    "15054": "cluster_activation_level_mismatch"
   },
   "vectors": {
     "consumer.numeric.42": "0101042a000000",

@@ -3289,6 +3289,17 @@ func (e ClusterActivationRequiresAuth) Is(target error) bool {
 	return ok
 }
 
+type ClusterActivationLevelMismatch struct{}
+
+func (e ClusterActivationLevelMismatch) Error() string {
+	return "release activation source level differs from the active cluster level"
+}
+func (e ClusterActivationLevelMismatch) Code() Code { return 15054 }
+func (e ClusterActivationLevelMismatch) Is(target error) bool {
+	_, ok := target.(ClusterActivationLevelMismatch)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3587,6 +3598,7 @@ var (
 	ErrClusterStoreClaimHeld                      = ClusterStoreClaimHeld{}
 	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
 	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
+	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
 )
 
 type Code uint32
@@ -3889,6 +3901,7 @@ const (
 	ClusterStoreClaimHeldCode                      Code = 15051
 	ClusterStoreObjectsHeldCode                    Code = 15052
 	ClusterActivationRequiresAuthCode              Code = 15053
+	ClusterActivationLevelMismatchCode             Code = 15054
 )
 
 func (c Code) String() string {
@@ -4487,6 +4500,8 @@ func (c Code) String() string {
 		return "ClusterStoreObjectsHeld"
 	case ClusterActivationRequiresAuthCode:
 		return "ClusterActivationRequiresAuth"
+	case ClusterActivationLevelMismatchCode:
+		return "ClusterActivationLevelMismatch"
 	default:
 		return "Unknown error code"
 	}
@@ -5088,6 +5103,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterStoreObjectsHeld
 	case ClusterActivationRequiresAuthCode:
 		return ErrClusterActivationRequiresAuth
+	case ClusterActivationLevelMismatchCode:
+		return ErrClusterActivationLevelMismatch
 	default:
 		return ErrError
 	}

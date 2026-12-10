@@ -1551,3 +1551,7 @@
   code: 15053
   format: "release activation requires authenticated replica links"
   fields: []
+- name: ClusterActivationLevelMismatch
+  code: 15054
+  format: "release activation source level differs from the active cluster level"
+  fields: []
