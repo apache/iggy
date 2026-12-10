@@ -39,6 +39,8 @@
 //! ```
 //!
 //! The magic names the version. A reader refuses a magic it does not know.
+//! `IGGYMAN2` is the layout above. `IGGYMAN1` has no writer: `published_at`
+//! is followed by `flags`, and it reads as a [`ManifestWriter::default`].
 //!
 //! `flags` holds one bit for each of: the floor is present, the trim point
 //! is present, the segments are keyed by both their offsets, and the
@@ -48,9 +50,12 @@
 use crate::layout::ObjectPrefix;
 use crate::segment_metadata::SEGMENT_HASH_LEN;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"IGGYMAN1");
+const MAGIC: u64 = u64::from_le_bytes(*b"IGGYMAN2");
+const MAGIC_WITHOUT_WRITER: u64 = u64::from_le_bytes(*b"IGGYMAN1");
 
-const HEADER_LEN: usize = 10 * size_of::<u64>() + size_of::<u128>() + 2 * size_of::<u32>();
+const HEADER_WITHOUT_WRITER_LEN: usize = 10 * size_of::<u64>();
+const WRITER_LEN: usize = size_of::<u128>() + 2 * size_of::<u32>();
+const HEADER_LEN: usize = HEADER_WITHOUT_WRITER_LEN + WRITER_LEN;
 const SEGMENT_LEN: usize = 6 * size_of::<u64>() + 2 * size_of::<u32>() + SEGMENT_HASH_LEN;
 const CHECKSUM_LEN: usize = size_of::<u32>();
 
@@ -86,7 +91,9 @@ pub struct ManifestSegment {
 /// cluster lifetime deposed this primary, which stops. A writer of an earlier
 /// view, or of another cluster lifetime, which only the cluster that took
 /// the store over in an origin recovery meets, is replaced. Views restart
-/// with a cluster lifetime, so they compare only within one.
+/// with a cluster lifetime, so they compare only within one. A manifest of a
+/// build that wrote no writer reads as the default, view 0, which deposes no
+/// writer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ManifestWriter {
     /// The `cluster_uid` of the cluster lifetime, as the store identity
@@ -229,14 +236,18 @@ impl PartitionManifest {
     /// See [`ManifestError`]. A manifest that fails here must not be used in
     /// part.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
-        if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
+        let Some(magic) = bytes.first_chunk().map(|magic| u64::from_le_bytes(*magic)) else {
+            return Err(ManifestError::Truncated(bytes.len()));
+        };
+        let header_len = match magic {
+            MAGIC => HEADER_LEN,
+            MAGIC_WITHOUT_WRITER => HEADER_WITHOUT_WRITER_LEN,
+            _ => return Err(ManifestError::UnsupportedVersion(magic)),
+        };
+        if bytes.len() < header_len + CHECKSUM_LEN {
             return Err(ManifestError::Truncated(bytes.len()));
         }
-        let mut reader = Reader(bytes);
-        let magic = reader.u64();
-        if magic != MAGIC {
-            return Err(ManifestError::UnsupportedVersion(magic));
-        }
+        let mut reader = Reader(&bytes[size_of::<u64>()..]);
         let prefix = ObjectPrefix {
             stream_id: reader.u64(),
             topic_id: reader.u64(),
@@ -244,18 +255,23 @@ impl PartitionManifest {
             created_revision: reader.u64(),
         };
         let published_at = reader.u64();
-        let writer = ManifestWriter {
-            cluster_uid: u128::from_le_bytes(reader.take()),
-            view: reader.u32(),
+        let writer = if magic == MAGIC {
+            let writer = ManifestWriter {
+                cluster_uid: u128::from_le_bytes(reader.take()),
+                view: reader.u32(),
+            };
+            reader.u32();
+            writer
+        } else {
+            ManifestWriter::default()
         };
-        reader.u32();
         let flags = reader.u64();
         let floor = reader.u64();
         let trim_point = reader.u64();
         let count = reader.u64();
         let expected = count
             .saturating_mul(SEGMENT_LEN as u64)
-            .saturating_add((HEADER_LEN + CHECKSUM_LEN) as u64);
+            .saturating_add((header_len + CHECKSUM_LEN) as u64);
         if bytes.len() as u64 != expected {
             return Err(ManifestError::WrongLength {
                 len: bytes.len(),
@@ -492,7 +508,86 @@ mod tests {
     fn given_a_manifest_when_encoding_and_decoding_should_give_it_back() {
         let manifest = manifest();
 
-        assert_eq!(PartitionManifest::decode(&manifest.encode()), Ok(manifest));
+        let encoded = manifest.encode();
+
+        assert_eq!(&encoded[..8], b"IGGYMAN2");
+        assert_eq!(PartitionManifest::decode(&encoded), Ok(manifest));
+    }
+
+    /// The bytes of `manifest()` as a build without the writer stores them.
+    fn manifest_without_writer() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for field in [
+            u64::from_le_bytes(*b"IGGYMAN1"),
+            PREFIX.stream_id,
+            PREFIX.topic_id,
+            PREFIX.partition_id,
+            PREFIX.created_revision,
+            1_700_000_000_000_000,
+            0b011,
+            29,
+            9,
+            2,
+        ] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        for segment in [segment(10, 19), segment(20, 29)] {
+            for field in [
+                segment.start_offset,
+                segment.end_offset,
+                segment.start_timestamp,
+                segment.end_timestamp,
+                segment.max_timestamp,
+                segment.size,
+            ] {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            bytes.extend_from_slice(&segment.crc32c.to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&segment.hash);
+        }
+        let checksum = crc32c::crc32c(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn given_a_manifest_written_without_a_writer_when_decoding_should_read_it_with_a_default_writer()
+     {
+        let stored = manifest_without_writer();
+
+        let decoded = PartitionManifest::decode(&stored).unwrap();
+
+        assert_eq!(stored.len() + 24, manifest().encode().len());
+        assert_eq!(
+            decoded,
+            PartitionManifest {
+                writer: ManifestWriter::default(),
+                ..manifest()
+            }
+        );
+        assert!(!WRITER.deposed_by(&decoded.writer));
+        assert!(!ManifestWriter::default().deposed_by(&decoded.writer));
+    }
+
+    #[test]
+    fn given_a_damaged_manifest_written_without_a_writer_when_decoding_should_refuse_it() {
+        let stored = manifest_without_writer();
+
+        for byte in 0..stored.len() {
+            let mut damaged = stored.clone();
+            damaged[byte] ^= 1;
+            assert!(
+                PartitionManifest::decode(&damaged).is_err(),
+                "a flipped bit in byte {byte} went unnoticed"
+            );
+        }
+        for len in 0..stored.len() {
+            assert!(
+                PartitionManifest::decode(&stored[..len]).is_err(),
+                "a manifest cut to {len} bytes decoded"
+            );
+        }
     }
 
     #[test]
@@ -552,12 +647,12 @@ mod tests {
     #[test]
     fn given_another_magic_when_decoding_should_report_an_unsupported_version() {
         let mut encoded = manifest().encode();
-        encoded[..8].copy_from_slice(b"IGGYMAN2");
+        encoded[..8].copy_from_slice(b"IGGYMAN3");
 
         assert_eq!(
             PartitionManifest::decode(&encoded),
             Err(ManifestError::UnsupportedVersion(u64::from_le_bytes(
-                *b"IGGYMAN2"
+                *b"IGGYMAN3"
             )))
         );
     }
