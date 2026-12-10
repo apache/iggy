@@ -1289,8 +1289,13 @@ impl Wanted {
                 offset, ceiling, ..
             } => end_offset >= offset && start_offset <= ceiling,
             MessageLookup::Timestamp {
-                timestamp, ceiling, ..
-            } => max_timestamp >= timestamp && start_offset <= ceiling,
+                timestamp,
+                first_offset,
+                ceiling,
+                ..
+            } => {
+                max_timestamp >= timestamp && end_offset >= first_offset && start_offset <= ceiling
+            }
         }
     }
 
@@ -1303,7 +1308,9 @@ impl Wanted {
             }
             // A batch's messages are stamped from its base on, so one stamped
             // before the poll's start can still hold a message after it.
-            MessageLookup::Timestamp { .. } => true,
+            MessageLookup::Timestamp { first_offset, .. } => {
+                header.base_offset + header.message_count as u64 > first_offset
+            }
         }
     }
 
@@ -1347,8 +1354,13 @@ impl Wanted {
                 let end = header.base_offset + u64::from(header.message_count);
                 end - offset.max(header.base_offset)
             }
-            MessageLookup::Timestamp { timestamp, .. } if header.base_timestamp >= timestamp => {
-                u64::from(header.message_count)
+            MessageLookup::Timestamp {
+                timestamp,
+                first_offset,
+                ..
+            } if header.base_timestamp >= timestamp => {
+                let end = header.base_offset + u64::from(header.message_count);
+                end.saturating_sub(first_offset.max(header.base_offset))
             }
             MessageLookup::Timestamp { .. } => 0,
         }
@@ -2608,6 +2620,7 @@ mod tests {
         Wanted::new(
             MessageLookup::Timestamp {
                 timestamp,
+                first_offset: 0,
                 count: u32::MAX,
                 ceiling: u64::MAX,
             },

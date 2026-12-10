@@ -661,6 +661,9 @@ pub enum MessageLookup {
     },
     Timestamp {
         timestamp: u64,
+        /// The first offset the poll may return, whatever its stamp: the
+        /// offsets below it were trimmed from the log.
+        first_offset: u64,
         count: u32,
         ceiling: u64,
     },
@@ -2687,13 +2690,17 @@ pub fn select_batch_slice(
                 offset: query_offset,
                 ..
             } => offset >= query_offset,
-            MessageLookup::Timestamp { timestamp, .. } => {
+            MessageLookup::Timestamp {
+                timestamp,
+                first_offset,
+                ..
+            } => {
                 // Match on the broker append time: replies stamp every message
                 // with the flat batch `base_timestamp` (the per-message delta
                 // applies to `origin_timestamp` only), so filtering on the
                 // producer clock would skip the message stamped exactly at the
                 // queried timestamp.
-                batch.header.base_timestamp >= timestamp
+                offset >= first_offset && batch.header.base_timestamp >= timestamp
             }
         };
         if !selected {

@@ -1756,6 +1756,7 @@ fn timestamp_poll_at_exact_broker_timestamp_includes_the_batch() {
         &batch,
         MessageLookup::Timestamp {
             timestamp: 1_000,
+            first_offset: 0,
             count: 10,
             ceiling: u64::MAX,
         },
@@ -1772,6 +1773,7 @@ fn timestamp_poll_at_exact_broker_timestamp_includes_the_batch() {
             &batch,
             MessageLookup::Timestamp {
                 timestamp: 1_001,
+                first_offset: 0,
                 count: 10,
                 ceiling: u64::MAX,
             },
