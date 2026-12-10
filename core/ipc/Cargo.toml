@@ -17,7 +17,7 @@
 
 [package]
 name = "iggy_ipc"
-version = "0.12.1-edge.3"
+version = "0.12.1-edge.6"
 description = "Shared memory link between a local Iggy client and server: names, handshake types, chunk framing and credits. Shared between server and SDK."
 edition = "2024"
 rust-version.workspace = true
