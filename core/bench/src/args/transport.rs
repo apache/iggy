@@ -134,7 +134,7 @@ pub struct TcpArgs {
     pub tls_ca_file: Option<String>,
 
     /// Move the connection to the server on the same host to the shared memory link.
-    /// Linux only. The server needs `ipc.enabled = true`
+    /// Linux only. The server has the link on by default (`ipc.enabled`)
     #[arg(long, default_value_t = false)]
     pub ipc: bool,
 

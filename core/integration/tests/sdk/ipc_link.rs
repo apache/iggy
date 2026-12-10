@@ -19,8 +19,9 @@
 
 use bytes::Bytes;
 use iggy::prelude::*;
-use integration::harness::{ClientConfig, ClientHandle, TestHarness};
+use integration::harness::{ClientConfig, ClientHandle, TestHarness, TestServerConfig};
 use integration::iggy_harness;
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -41,8 +42,14 @@ const PAYLOAD_SIZE: usize = 1024;
 const IPC_TRANSPORT: &str = "IPC";
 /// The log line of a server for each client that it moves to the link.
 const ACCEPTED_LOG: &str = "shared memory client accepted";
+const LINK_STARTED_LOG: &str = "shared memory link serves local clients";
+const PORT_ZERO_LOG: &str =
+    "the shared memory link stays off: with a TCP port of 0 it needs ipc.name";
+/// The server writes its log on another thread, so a line can reach the
+/// file a moment after the boot.
+const SERVER_LOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[iggy_harness(serial, cluster_nodes = [1, 3], server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = [1, 3])]
 async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_and_poll_over_it(
     harness: &TestHarness,
 ) {
@@ -80,7 +87,7 @@ async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_an
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1)]
+#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = false))]
 async fn given_a_server_without_the_link_when_the_client_asks_for_it_should_stay_on_tcp(
     harness: &TestHarness,
 ) {
@@ -96,7 +103,7 @@ async fn given_a_server_without_the_link_when_the_client_asks_for_it_should_stay
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_reading_client_details_should_report_the_ipc_transport(
     harness: &TestHarness,
 ) {
@@ -118,6 +125,40 @@ async fn given_a_client_on_the_link_when_reading_client_details_should_report_th
     assert_eq!(me.transport, IPC_TRANSPORT);
     assert_eq!(listed.transport, IPC_TRANSPORT);
     client.shutdown().await.unwrap();
+}
+
+/// The link needs its name before the TCP listener binds, so a port that the
+/// OS picks cannot name it. One node with clustering off, because a cluster
+/// roster names every port before the boot.
+#[tokio::test]
+#[serial_test::parallel]
+async fn given_a_tcp_port_of_0_without_a_link_name_when_the_server_boots_should_keep_the_link_off()
+{
+    let mut harness = TestHarness::builder()
+        .server(
+            TestServerConfig::builder()
+                .ephemeral_ports(true)
+                .extra_envs(HashMap::from([(
+                    "IGGY_CLUSTER_ENABLED".to_owned(),
+                    "false".to_owned(),
+                )]))
+                .build(),
+        )
+        .cluster_nodes(1)
+        .build()
+        .unwrap();
+
+    harness.start().await.expect("the server boots");
+
+    let server = harness.server();
+    assert!(
+        holds_within(SERVER_LOG_TIMEOUT, || server.stdout_contains(PORT_ZERO_LOG)).await,
+        "the server does not log why the link stays off"
+    );
+    assert!(
+        !server.stdout_contains(LINK_STARTED_LOG),
+        "the server opened the link"
+    );
 }
 
 /// A TCP client that asks for the link, signed in as root.

@@ -35,7 +35,6 @@ mod iggy_server;
 
 use iggy_server::TestServer;
 
-const SERVER_LINK_ON: (&str, &str) = ("IGGY_IPC_ENABLED", "true");
 /// The SDK crate is `iggy`, so each of its modules logs under this prefix.
 const SDK_TARGET: &str = "iggy::";
 /// What the SDK logs once a connection to the only node serves its session over the link.
@@ -59,7 +58,7 @@ async fn given_a_server_with_the_link_when_the_bridge_connects_should_move_to_it
     let _capture =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
     let data_dir = tempfile::tempdir().expect("tempdir");
-    let server = TestServer::spawn_with_env(data_dir.path(), &[SERVER_LINK_ON]).await;
+    let server = TestServer::spawn(data_dir.path()).await;
 
     let bridge = IggyBridge::connect(server.test_config())
         .await
@@ -84,7 +83,7 @@ async fn given_the_link_off_in_the_config_when_the_bridge_connects_should_stay_o
     let _capture =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
     let data_dir = tempfile::tempdir().expect("tempdir");
-    let server = TestServer::spawn_with_env(data_dir.path(), &[SERVER_LINK_ON]).await;
+    let server = TestServer::spawn(data_dir.path()).await;
     let mut config = server.test_config();
     config.ipc = None;
     let address = config.address.clone();

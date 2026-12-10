@@ -69,7 +69,6 @@ const NO_SERVER_WITH_THE_KEY: &str =
     "Replica 0 stays on TCP: no server with a shared memory link on this host has the key";
 const REFUSED_AS_WRONG_SERVER: &str =
     "Replica 0 stays on TCP: the server refused the connection: WrongServer";
-const IPC_ENABLED_KEY: &str = "ipc.enabled";
 const IPC_NAME_KEY: &str = "ipc.name";
 const DEAD_PROCESSES_CLEANED: &str = "removed the shared memory objects of dead processes";
 /// The server writes its log on another thread, so a line can reach the
@@ -107,7 +106,7 @@ const SERVICE_ID_HIGH_KEY: &str = "unique_value";
 const SERVICE_ID_LOW_KEY: &str = "payload_value";
 const SERVICE_ID_HIGH_SHIFT: u32 = u64::BITS;
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_the_server_is_killed_should_leave_the_link_and_return_after_a_boot(
     harness: &mut TestHarness,
 ) {
@@ -172,7 +171,7 @@ async fn given_a_client_on_the_link_when_the_server_is_killed_should_leave_the_l
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_the_server_restarts_should_return_to_the_link(
     harness: &mut TestHarness,
 ) {
@@ -203,7 +202,7 @@ async fn given_a_client_on_the_link_when_the_server_restarts_should_return_to_th
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_reconnection_off_when_the_server_stops_should_fail_the_next_request(
     harness: &mut TestHarness,
 ) {
@@ -242,7 +241,7 @@ async fn given_reconnection_off_when_the_server_stops_should_fail_the_next_reque
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_it_signs_in_as_another_user_should_keep_the_link(
     harness: &TestHarness,
 ) {
@@ -350,7 +349,7 @@ async fn given_another_server_with_the_key_when_the_client_asks_should_refuse_th
     client.shutdown().await.unwrap();
 }
 
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_client_on_the_link_when_both_stop_should_leave_no_file_of_the_server(
     harness: &mut TestHarness,
 ) {
@@ -373,7 +372,7 @@ async fn given_a_client_on_the_link_when_both_stop_should_leave_no_file_of_the_s
 
 /// Each process with the link removes the files of dead processes too.
 /// So this test has no client, and nextest runs it alone.
-#[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
+#[iggy_harness(serial, cluster_nodes = 1)]
 async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_left(
     harness: &mut TestHarness,
 ) {
@@ -426,7 +425,6 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
     serial,
     cluster_nodes = 1,
     server(
-        ipc.enabled = true,
         sharding.cpu_allocation = "0..2",
         cluster.coordinator.skip_shard_zero_for_clients = true
     )
@@ -493,12 +491,9 @@ async fn killed_client_process() {
     let _ = spawn_blocking(|| io::stdin().read_line(&mut String::new())).await;
 }
 
-/// A single node with the link on, under `name`.
+/// A single node with its link under `name`.
 fn named_link_harness(name: &str) -> TestHarness {
-    let overrides = HashMap::from([
-        (IPC_ENABLED_KEY.to_owned(), true.to_string()),
-        (IPC_NAME_KEY.to_owned(), name.to_owned()),
-    ]);
+    let overrides = HashMap::from([(IPC_NAME_KEY.to_owned(), name.to_owned())]);
     let envs = resolve_config_paths(&overrides).expect("the [ipc] keys exist");
     TestHarness::builder()
         .cluster_nodes(1)
