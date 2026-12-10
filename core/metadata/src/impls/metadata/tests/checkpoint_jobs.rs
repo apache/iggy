@@ -17,9 +17,6 @@
 
 use super::*;
 
-/// Polls before a parked job counts as hung. Each one waits a millisecond.
-const JOB_POLL_BUDGET: usize = 10_000;
-
 fn spawn_replicate(md: &Rc<JobMetadata>, op: u64) -> compio::runtime::JoinHandle<()> {
     let prepare = primary_prepare(md, op);
     let md = Rc::clone(md);
@@ -751,30 +748,18 @@ async fn given_a_job_waiting_on_the_journal_gate_when_the_checkpoint_lock_is_tak
         consensus.advance_commit_max(op);
         md.commit_journal().await;
     }
-    for _ in 0..JOB_POLL_BUDGET {
-        if coordinator.superblock_checkpoint_op.get() == JOB_TRIGGER_OP {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let newer_job = md.checkpoint_lock.acquire().await;
     assert_eq!(
         coordinator.superblock_checkpoint_op.get(),
         JOB_TRIGGER_OP,
         "the job's checkpoint must be durable while it waits on the gate"
     );
-    let newer_job = md.checkpoint_lock.try_acquire().unwrap();
     drop(gate);
 
-    let mut ended = Box::pin(await_jobs(&jobs));
-    let mut started = None;
-    for _ in 0..JOB_POLL_BUDGET {
-        if let std::task::Poll::Ready(count) = futures::poll!(&mut ended) {
-            started = Some(count);
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(started, Some(1), "the job must end without the lock");
+    let started = compio::time::timeout(Duration::from_secs(10), await_jobs(&jobs))
+        .await
+        .expect("the job must end without the lock");
+    assert_eq!(started, 1);
     assert_eq!(journal_floor(&md), 0, "the trim is the lock holder's");
     assert_eq!(COMPLETED_CHECKPOINTS.get(), 0);
     drop(newer_job);
@@ -802,12 +787,7 @@ async fn given_a_job_waiting_on_the_journal_gate_when_asked_should_report_a_pend
         !md.checkpoint_trim_pending(),
         "a held gate alone is no pending trim"
     );
-    for _ in 0..JOB_POLL_BUDGET {
-        if md.checkpoint_trim_pending() {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    drop(md.checkpoint_lock.acquire().await);
     assert!(
         md.checkpoint_trim_pending(),
         "a job that waits for the gate must report its trim"

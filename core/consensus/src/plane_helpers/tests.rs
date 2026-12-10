@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::advance_and_tick;
@@ -45,6 +52,10 @@ type Body = AVec<u8, ConstAlign<BODY_ALIGN>>;
 #[derive(Debug, Default)]
 struct NoopBus;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
 impl MessageBus for NoopBus {
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -68,7 +79,10 @@ impl MessageBus for NoopBus {
     fn set_replica_forward_fn(&self, _f: message_bus::ReplicaForwardFn) {}
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn prepare_message(op: u64, parent: u128, checksum: u128) -> Message<PrepareHeader> {
     Message::<PrepareHeader>::new(std::mem::size_of::<PrepareHeader>()).transmute_header(
         |_, new| {
@@ -85,7 +99,10 @@ fn prepare_message(op: u64, parent: u128, checksum: u128) -> Message<PrepareHead
 }
 
 #[test]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn replicate_preflight_fences_prepare_views() {
     let mut consensus = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
     consensus.init();
@@ -124,7 +141,10 @@ fn replicate_preflight_fences_prepare_views() {
 // Regression: DVC must carry commit_max not commit_min - see
 // `handle_start_view_change`.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn do_view_change_carries_commit_max_not_commit_min() {
     let consensus = VsrConsensus::new(1, 1, 3, 0, NoopBus, LocalPipeline::new());
     consensus.init();
@@ -156,7 +176,17 @@ fn do_view_change_carries_commit_max_not_commit_min() {
 
     let dvc_commit = actions.iter().find_map(|action| match action {
         VsrAction::SendDoViewChange { commit, .. } => Some(*commit),
-        _ => None,
+        VsrAction::SendStartViewChange { .. }
+        | VsrAction::SendRequestStartView { .. }
+        | VsrAction::SendStartView { .. }
+        | VsrAction::SendPrepareOk { .. }
+        | VsrAction::RetransmitPrepares { .. }
+        | VsrAction::RetryLocalWrite { .. }
+        | VsrAction::RebuildPipeline { .. }
+        | VsrAction::CommitJournal
+        | VsrAction::SendCommit { .. }
+        | VsrAction::SendCommitReply { .. }
+        | VsrAction::SendRecoveryChallenge { .. } => None,
     });
     assert_eq!(
         dvc_commit,
@@ -170,7 +200,10 @@ fn do_view_change_carries_commit_max_not_commit_min() {
 // op so `DoViewChangeHeader::validate` (commit <= op) does not drop it;
 // dropping a quorum DVC stalls the view change.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn do_view_change_commit_clamped_to_op_when_commit_max_exceeds_op() {
     use iggy_binary_protocol::{ConsensusHeader, DoViewChangeHeader};
 
@@ -197,7 +230,17 @@ fn do_view_change_commit_clamped_to_op_when_commit_max_exceeds_op() {
         .iter()
         .find_map(|action| match action {
             VsrAction::SendDoViewChange { op, commit, .. } => Some((*op, *commit)),
-            _ => None,
+            VsrAction::SendStartViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
         })
         .expect("a DoViewChange must be emitted");
     assert_eq!(dvc_op, 4);
@@ -217,7 +260,8 @@ fn do_view_change_commit_clamped_to_op_when_commit_max_exceeds_op() {
         release: 0,
         command: Command::DoViewChange,
         replica: 1,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         op: dvc_op,
         commit,
         group: 0,
@@ -648,7 +692,8 @@ fn dvc_with_suffix(
         release: 0,
         command: Command::DoViewChange,
         replica,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         op,
         commit,
         group: 0,
@@ -687,7 +732,8 @@ fn dvc_numbers_only(
         release: 0,
         command: Command::DoViewChange,
         replica,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         op,
         commit,
         group: 0,
@@ -750,7 +796,8 @@ fn svc_header(replica: u8, view: u32) -> iggy_binary_protocol::StartViewChangeHe
         release: 0,
         command: Command::StartViewChange,
         replica,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         group: 0,
         partition_incarnation: 0,
         reserved: [0; 112],
@@ -1151,7 +1198,16 @@ fn given_parked_view_repair_when_starting_should_rebuild_only_unapplied_ops() {
                         }
                     });
                 }
-                _ => {}
+                VsrAction::SendStartViewChange { .. }
+                | VsrAction::SendDoViewChange { .. }
+                | VsrAction::SendRequestStartView { .. }
+                | VsrAction::SendStartView { .. }
+                | VsrAction::SendPrepareOk { .. }
+                | VsrAction::RetransmitPrepares { .. }
+                | VsrAction::RetryLocalWrite { .. }
+                | VsrAction::SendCommit { .. }
+                | VsrAction::SendCommitReply { .. }
+                | VsrAction::SendRecoveryChallenge { .. } => {}
             }
         }
         assert_eq!(
@@ -1282,7 +1338,8 @@ fn start_view_with_suffix(
         release: 0,
         command: Command::StartView,
         replica,
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: 0,
         op,
         commit,
         group: 0,
@@ -1458,7 +1515,6 @@ fn given_parked_view_change_when_a_quorum_votes_after_its_status_timeout_should_
 /// primary schedules the rebuild rather than panicking on the old
 /// `PIPELINE_PREPARE_QUEUE_MAX` bound.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
 fn given_view_change_range_above_default_when_starting_view_should_rebuild() {
     let depth = crate::PIPELINE_PREPARE_QUEUE_MAX * 2;
     // Strictly above the default const, still within the configured depth.
@@ -1568,7 +1624,10 @@ impl SpyBus {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy records sends in memory and never waits"
+)]
 impl MessageBus for SpyBus {
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 

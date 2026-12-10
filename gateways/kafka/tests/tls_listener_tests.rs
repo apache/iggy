@@ -152,6 +152,7 @@ impl PrincipalResolver for KnownUsers {
                 permissions: *permissions,
                 topic_reads: Arc::default(),
                 permissions_known: true,
+                cached_login: None,
             })
             .ok_or(AuthError::Rejected)
     }
@@ -192,6 +193,7 @@ impl PrincipalResolver for SlowUsers {
             permissions: topic_reader(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         })
     }
 }
@@ -215,6 +217,7 @@ impl SaslAuthenticator for FixedCredentials {
                 permissions: topic_reader(),
                 topic_reads: Arc::default(),
                 permissions_known: true,
+                cached_login: None,
             })
         } else {
             Err(AuthError::Rejected)

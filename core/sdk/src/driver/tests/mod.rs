@@ -17,8 +17,8 @@
 
 use super::*;
 use crate::links::fake_cluster::{
-    Answer, FIRST_SESSION, FakeCluster, Received, TEST_BUDGET, UNANSWERED_CODE, connected,
-    endpoint, eventually, links, policy, topic_body,
+    Answer, FIRST_SESSION, FakeCluster, PORT, Received, TEST_BUDGET, UNANSWERED_CODE, connected,
+    endpoint, eventually, ip, links, node, policy, topic_body,
 };
 use crate::links::{CANCEL_COMMITTING, OPERATION_TIMEOUT, RETRY_BACKOFF_MAX};
 use crate::tcp::tcp_client::TcpClient;
@@ -74,21 +74,22 @@ const CALLER_TIMEOUT: Duration = Duration::from_secs(1);
 /// More answers than one call meets before its deadline.
 const ENDLESS: usize = 1_000;
 
-const ROUTE: PartitionRouteResponse = PartitionRouteResponse {
+const ROUTE: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
     incarnation: 7,
+    configuration_epoch: 0,
     metadata_op: 10,
     view: 1,
     partitions_count: 3,
     primary_replica: PRIMARY,
 };
 
-const MOVED: PartitionRouteResponse = PartitionRouteResponse {
+const MOVED: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
     view: 2,
     primary_replica: 2,
     ..ROUTE
 };
 
-const RECREATED: PartitionRouteResponse = PartitionRouteResponse {
+const RECREATED: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
     incarnation: 8,
     metadata_op: 30,
     ..ROUTE
@@ -219,7 +220,7 @@ impl Fixture {
     /// the metadata primary, and returns that replica.
     fn route_to_metadata_primary(&self) -> u8 {
         let metadata_primary = self.driver.links.metadata_primary().unwrap();
-        *self.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *self.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             primary_replica: metadata_primary,
             ..ROUTE
         });
@@ -231,7 +232,7 @@ impl Fixture {
     }
 }
 
-fn route_body(route: PartitionRouteResponse) -> Answer {
+fn route_body(route: PartitionEpochRouteResponse) -> Answer {
     Answer::Body(route.to_bytes().to_vec())
 }
 

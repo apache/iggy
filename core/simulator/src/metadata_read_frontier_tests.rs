@@ -1330,7 +1330,7 @@ fn read_stream_name_on(sim: &Simulator, replica: u8, name: &str) -> Option<Strin
 
 /// Submit one replicated metadata write to `target`, step until its reply
 /// lands, and return the op it committed at.
-fn commit_write(
+pub fn commit_write(
     sim: &mut Simulator,
     client_id: u128,
     target: u8,

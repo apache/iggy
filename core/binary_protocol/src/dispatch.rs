@@ -24,14 +24,23 @@
 //! - `lookup_command(code)`: current framing reads `[length][code][payload]`, looks up by code
 //! - `lookup_by_operation(op)`: future VSR framing reads 256-byte header, looks up by operation
 
-#[allow(clippy::wildcard_imports)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::wildcard_imports,
+        reason = "the command table and `command_index` name every code of `codes`. Clippy skips \
+                  this lint in test builds"
+    )
+)]
 use crate::codes::*;
 use crate::consensus::Operation;
 
 /// Metadata for a single protocol command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandMeta {
+    /// Command code of the request frame, one of the `*_CODE` constants of [`crate::codes`].
     pub code: u32,
+    /// Dotted human-readable name, for example `stream.create`, for diagnostics.
     pub name: &'static str,
     /// VSR operation for replicated commands. `None` for non-replicated
     /// commands that bypass consensus.
@@ -209,6 +218,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
         "cluster.manage",
         Operation::ManageCluster,
     ),
+    CommandMeta::non_replicated(GET_PARTITION_EPOCH_ROUTE_CODE, "partition.epoch_route"),
 ];
 
 /// Lookup command metadata by command code.
@@ -287,6 +297,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         GET_CLUSTER_MEMBERS_CODE => 54,
         GET_CLUSTER_OPERATION_CODE => 55,
         MANAGE_CLUSTER_CODE => 56,
+        GET_PARTITION_EPOCH_ROUTE_CODE => 57,
         _ => return None,
     };
     Some(idx)
@@ -331,6 +342,7 @@ pub const fn lookup_by_operation(op: Operation) -> Option<&'static CommandMeta> 
         | Operation::ShadowTopic
         | Operation::ManageClusterResolved
         | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
         | Operation::CreatePartitionsWithAssignments
         | Operation::RemoveConsumerGroupMember
         | Operation::CompleteConsumerGroupRevocation

@@ -28,6 +28,7 @@ use bytes::BytesMut;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPersonalAccessTokenResponse {
+    /// The token in plain text, 1 to 255 bytes.
     pub token: WireName,
 }
 

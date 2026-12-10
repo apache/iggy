@@ -20,6 +20,7 @@ use super::{
     partition_repair_next_chunk, prove_partition_view_log_again, repair_chunk_walked,
     repair_op_in_scope, repair_serve_ceiling, send_replayed_prepare,
 };
+use partitions::state_transfer::TransferPeer;
 
 use crate::served_reads::{LandedRead, ServedReadKey};
 use consensus::{
@@ -165,6 +166,7 @@ where
                     from_op,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
                 self.send_repair_range_reply(
@@ -176,6 +178,7 @@ where
                     header.from_op.saturating_sub(1),
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
                 return Some(header.from_op.saturating_sub(1));
@@ -193,6 +196,7 @@ where
                     from_op,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
             }
@@ -229,6 +233,9 @@ where
                 }
                 served_through = op;
             }
+            if let Some(learner) = learner {
+                planes.0.note_staged(learner, served_through);
+            }
             if !live {
                 self.send_repair_range_reply(
                     cluster,
@@ -239,6 +246,7 @@ where
                     served_through,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
             }
@@ -262,19 +270,29 @@ where
         {
             return Some(header.from_op.saturating_sub(1));
         }
-        let Some(node) = partition.consensus().members().node(target) else {
+        // A learner only pulls repair, which never touches the member-indexed
+        // replication window.
+        if learner.is_some() && live {
+            return Some(header.from_op.saturating_sub(1));
+        }
+        let Some(node) = learner.or_else(|| partition.consensus().members().node(target)) else {
             return Some(header.from_op.saturating_sub(1));
         };
         let read_key = ServedReadKey::Prepares {
             group: header.group,
             target,
+            learner,
             live,
         };
         if landed.is_none() && self.served_reads.reading(read_key) {
             return None;
         }
+        let peer = learner.map_or(TransferPeer::Member(target), TransferPeer::Learner);
         if !live {
-            partition.renew_transfer_tail_for_repair(target, self.ticks());
+            partition.renew_transfer_tail_for_repair(peer, self.ticks());
+        }
+        if let Some(learner) = learner {
+            partition.note_staged(learner, header.from_op.saturating_sub(1));
         }
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
@@ -388,6 +406,7 @@ where
                 LandedRead::Prepares {
                     request,
                     live,
+                    learner,
                     bodies: read.read().await,
                 }
             });
@@ -403,6 +422,7 @@ where
                 retained_from,
                 header.group,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
             )
             .await;
         }
@@ -461,6 +481,7 @@ where
                 served_through,
                 header.group,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
             )
             .await;
             tracing::info!(
@@ -473,6 +494,11 @@ where
                 served_through,
                 "served partition repair range"
             );
+        }
+        if let Some(learner) = learner
+            && !range_evicted
+        {
+            partition.note_staged(learner, served_through);
         }
         Some(served_through)
     }
@@ -1215,6 +1241,7 @@ where
                 h.to_op = to_op;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = consensus.configuration_epoch();
                 h.size = size_of::<RequestPreparesHeader>() as u32;
                 h.seal();
             });
@@ -1271,7 +1298,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
-    async fn send_repair_range_reply(
+    pub(super) async fn send_repair_range_reply(
         &self,
         cluster: u128,
         self_id: u8,
@@ -1281,6 +1308,7 @@ where
         op: u64,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
     ) where
         B: MessageBus,
     {
@@ -1293,6 +1321,7 @@ where
                 h.op = op;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = configuration_epoch;
                 h.size = size_of::<RepairRangeReplyHeader>() as u32;
                 h.seal();
             });

@@ -146,7 +146,7 @@ pub fn StreamSettingsForm(
         }
     };
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let deleted = run_request(
             session,
             busy,
@@ -156,7 +156,7 @@ pub fn StreamSettingsForm(
         .await;
         match deleted {
             Ok(()) => {
-                navigator.replace(Route::Streams {});
+                let _: Option<_> = navigator.replace(Route::Streams {});
             }
             Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
             Err(_) => {}
@@ -169,8 +169,8 @@ pub fn StreamSettingsForm(
                 title: "Delete stream",
                 error: error(),
                 hint: DELETE_UNCONFIRMED_HINT,
-                on_close: move |_| {
-                    navigator.replace(Route::Streams {});
+                on_close: move |()| {
+                    let _: Option<_> = navigator.replace(Route::Streams {});
                 },
             }
         };
@@ -181,9 +181,9 @@ pub fn StreamSettingsForm(
             Modal { title: "Delete stream {stream_name}", on_close, busy: busy(),
                 ConfirmDelete {
                     title: "Delete stream",
-                    confirm_text: stream_name.clone(),
+                    confirm_text: stream_name,
                     on_confirm: delete,
-                    on_cancel: move |_| deleting.set(false),
+                    on_cancel: move |()| deleting.set(false),
                     busy: busy(),
                     error: error(),
                 }
@@ -234,7 +234,7 @@ pub fn StreamSettingsForm(
                 warning: "Deleting a stream removes all its topics and messages.",
                 label: "Delete stream",
                 disabled: busy(),
-                on_click: move |_| {
+                on_click: move |()| {
                     error.set(None);
                     deleting.set(true);
                 },

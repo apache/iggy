@@ -63,10 +63,13 @@ static CONFIGURATION_INSTALLS: AtomicU64 = AtomicU64::new(0);
 /// The member index a learner holds, which no member of any group has.
 const LEARNER_MEMBER: u8 = u8::MAX;
 
+/// Wakes the owner of a replica when its loopback queue of self-addressed
+/// messages goes from empty to non-empty, so the owner drains it.
 #[derive(Clone)]
 pub struct LoopbackNotifier(Rc<dyn Fn()>);
 
 impl LoopbackNotifier {
+    /// Notifier that calls `notify` on each wake.
     pub fn new(notify: impl Fn() + 'static) -> Self {
         Self(Rc::new(notify))
     }
@@ -99,11 +102,13 @@ impl std::fmt::Debug for LoopbackNotifier {
 pub struct ConsensusClock(Rc<dyn Clock<Realtime = IggyTimestamp>>);
 
 impl ConsensusClock {
+    /// Clock that reads `clock`.
     #[must_use]
     pub fn new(clock: Rc<dyn Clock<Realtime = IggyTimestamp>>) -> Self {
         Self(clock)
     }
 
+    /// Clock that reads the wall clock of the host.
     #[must_use]
     pub fn system() -> Self {
         Self(Rc::new(IggySystemClock))
@@ -114,6 +119,7 @@ impl ConsensusClock {
     }
 }
 
+/// Clock frozen at one realtime reading, in microseconds.
 #[cfg(test)]
 pub struct FixedClock(pub u64);
 
@@ -132,7 +138,9 @@ impl std::fmt::Debug for ConsensusClock {
     }
 }
 
+/// Hands out op numbers for prepares.
 pub trait Sequencer {
+    /// The op number.
     type Sequence;
     /// Get the current sequence number
     fn current_sequence(&self) -> Self::Sequence;
@@ -144,12 +152,14 @@ pub trait Sequencer {
     fn set_sequence(&self, sequence: Self::Sequence);
 }
 
+/// The sequencer of one replica: the op of its latest prepare.
 #[derive(Debug)]
 pub struct LocalSequencer {
     op: Cell<u64>,
 }
 
 impl LocalSequencer {
+    /// Sequencer whose latest op is `initial_op`.
     #[must_use]
     pub const fn new(initial_op: u64) -> Self {
         Self {
@@ -165,6 +175,10 @@ impl Sequencer for LocalSequencer {
         self.op.get()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "op numbers grow by one per prepare and never reach `u64::MAX`"
+    )]
     fn next_sequence(&self) -> Self::Sequence {
         let current = self.current_sequence();
         let next = current.checked_add(1).expect("sequence number overflow");
@@ -286,9 +300,15 @@ pub const PARTITION_DEDUP_CLIENTS_MAX: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LocalRequestOrder(pub NonZeroU64);
 
+/// One in-flight prepare: its header, the acks it collected, and the
+/// in-process waiter of its reply.
 #[derive(Debug)]
 pub struct PipelineEntry {
+    /// Header of the prepare.
     pub header: PrepareHeader,
+    /// Admission order on this partition owner, carried over from its request.
+    /// `None` when the prepare did not pass local admission, for example one
+    /// rebuilt from the journal.
     pub local_order: Option<LocalRequestOrder>,
     /// Bitmap of replicas that have acknowledged this prepare.
     pub ok_from_replicas: BitSet<u32>,
@@ -356,7 +376,7 @@ impl PipelineEntry {
     /// Record a `prepare_ok` from the given replica.
     /// Returns the new count of acknowledgments.
     pub fn add_ack(&mut self, replica: u8) -> usize {
-        self.ok_from_replicas.insert(replica as usize);
+        let _: bool = self.ok_from_replicas.insert(replica as usize);
         self.ok_from_replicas.count()
     }
 
@@ -383,9 +403,12 @@ pub struct AutoCommitRequestContext {
 /// Accepted request waiting in `request_queue` for a prepare slot.
 #[derive(Debug)]
 pub struct RequestEntry {
+    /// Admission order on this partition owner. `None` until the owner queues
+    /// the request.
     pub local_order: Option<LocalRequestOrder>,
     /// Automatic commit context owned by this entry until promotion or removal.
     auto_commit: Option<AutoCommitRequestContext>,
+    /// The request as routed to this group.
     pub message: Message<RoutedRequestHeader>,
     /// When the request was parked, in microseconds from the consensus-injected
     /// clock ([`VsrConsensus::clock_realtime_micros`]). `0` until
@@ -509,6 +532,9 @@ where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
+    /// Client slots that retry protection may use: the committed capacity of
+    /// `table`, or, before the log commits one, the capacity the head prepare
+    /// carries.
     #[must_use]
     pub fn retry_capacity(&self, table: &crate::ClientTable) -> usize {
         if table.capacity_committed() {
@@ -572,7 +598,10 @@ pub enum PrepareRollback {
     /// merged head and the next request re-projects that number. Unwinding would pop
     /// a live entry, rewind beneath an op peers have journaled, and mint the op a
     /// third time. Hence the check ahead of the sequencer compare.
-    Superseded { view: u32 },
+    Superseded {
+        /// The current view.
+        view: u32,
+    },
     /// Refused: `sequence` no longer matches the failed op. Two directions, only
     /// the first with a sibling behind it, neither closable locally:
     ///
@@ -580,7 +609,10 @@ pub enum PrepareRollback {
     ///   will never hold, so unwinding would additionally hand out its op number.
     /// - `< header.op`: a state transfer or view change rewound beneath this op;
     ///   the pre-advance is simply gone.
-    Overtaken { sequence: u64 },
+    Overtaken {
+        /// The op the sequencer holds now.
+        sequence: u64,
+    },
     /// Refused: the sequencer matches the failed op but the pipeline tail is a
     /// different prepare. The two move together everywhere else, so an invariant has
     /// already broken; release refuses rather than rewinding on numbers it just
@@ -611,6 +643,8 @@ impl Default for LocalPipeline {
 }
 
 impl LocalPipeline {
+    /// Pipeline with the default depths, [`PIPELINE_PREPARE_QUEUE_MAX`] and
+    /// [`PIPELINE_REQUEST_QUEUE_MAX`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacities(PIPELINE_PREPARE_QUEUE_MAX, PIPELINE_REQUEST_QUEUE_MAX)
@@ -662,20 +696,22 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub fn prepare_count(&self) -> usize {
+    pub(crate) fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub fn prepare_queue_full(&self) -> bool {
+    pub(crate) fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
+    /// Requests parked behind a full prepare queue.
     #[must_use]
     pub fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
+    /// Depth bound of the request queue.
     #[must_use]
     pub const fn request_queue_capacity(&self) -> usize {
         self.request_queue_max
@@ -693,11 +729,13 @@ impl LocalPipeline {
                 .any(|entry| entry.local_order.is_none_or(|admitted| admitted < order))
     }
 
+    /// Whether the request queue is at its depth bound.
     #[must_use]
     pub fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
+    /// Whether no request is parked.
     #[must_use]
     pub fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
@@ -720,6 +758,7 @@ impl LocalPipeline {
         self.request_queue.pop_front()
     }
 
+    /// The parked requests, oldest first.
     pub fn pending_requests(&self) -> impl Iterator<Item = &RequestEntry> {
         self.request_queue.iter()
     }
@@ -735,6 +774,7 @@ impl LocalPipeline {
             .find(|request| matches(request))
     }
 
+    /// The oldest parked request.
     #[must_use]
     pub fn request_head(&self) -> Option<&RequestEntry> {
         self.request_queue.front()
@@ -747,6 +787,7 @@ impl LocalPipeline {
         self.prepare_queue_full()
     }
 
+    /// Whether both queues are empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
@@ -783,11 +824,6 @@ impl LocalPipeline {
         self.prepare_queue.push_back(entry);
     }
 
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn push_message(&mut self, message: Message<PrepareHeader>) {
-        self.push(PipelineEntry::new(*message.header()));
-    }
-
     /// Pop the oldest message (after it's been committed).
     ///
     pub fn pop_message(&mut self) -> Option<PipelineEntry> {
@@ -798,10 +834,6 @@ impl LocalPipeline {
     #[must_use]
     pub fn prepare_head(&self) -> Option<&PipelineEntry> {
         self.prepare_queue.front()
-    }
-
-    pub fn prepare_head_mut(&mut self) -> Option<&mut PipelineEntry> {
-        self.prepare_queue.front_mut()
     }
 
     /// Get the tail (newest) prepare.
@@ -828,9 +860,11 @@ impl LocalPipeline {
     }
 
     /// Find a message by op number and checksum (immutable).
-    // op - head_op is bounded by the configured prepare-queue depth; index always fits in usize.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`op` lies between the head and the tail, so `op - head_op` is below the queue depth"
+    )]
     pub fn message_by_op_and_checksum(&self, op: u64, checksum: u128) -> Option<&PipelineEntry> {
         let head_op = self.prepare_queue.front()?.header.op;
         let tail_op = self.prepare_queue.back()?.header.op;
@@ -859,9 +893,11 @@ impl LocalPipeline {
     }
 
     /// Find a message by op number only.
-    // op - head_op is bounded by the configured prepare-queue depth; index always fits in usize.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`usize` is 64 bits on every target the server builds for, so it holds any op distance"
+    )]
     pub fn message_by_op(&self, op: u64) -> Option<&PipelineEntry> {
         let head_op = self.prepare_queue.front()?.header.op;
 
@@ -875,8 +911,10 @@ impl LocalPipeline {
 
     /// Get mutable reference to a message entry by op number.
     /// Returns None if op is not in the pipeline.
-    // op - head_op is bounded by the configured prepare-queue depth; index always fits in usize.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`usize` is 64 bits on every target the server builds for, so it holds any op distance"
+    )]
     pub fn message_by_op_mut(&mut self, op: u64) -> Option<&mut PipelineEntry> {
         let head_op = self.prepare_queue.front()?.header.op;
         if op < head_op {
@@ -947,7 +985,7 @@ impl LocalPipeline {
     /// [`Self::clear_request_queue`].
     pub fn cancel_all_subscribers(&mut self) {
         for entry in &mut self.prepare_queue {
-            entry.reply_sender.take();
+            let _: Option<Sender<Message<ReplyHeader>>> = entry.reply_sender.take();
         }
     }
 
@@ -1090,10 +1128,14 @@ impl Pipeline for LocalPipeline {
     }
 }
 
+/// Protocol status of a replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
+    /// Serves its view: the primary prepares and the backups ack.
     Normal,
+    /// A view change runs. No prepare is accepted.
     ViewChange,
+    /// Rebuilds its state after a restart, before it joins a view.
     Recovering,
 }
 
@@ -1175,14 +1217,25 @@ impl CommitOutcome {
 #[derive(Debug, Clone)]
 pub enum VsrAction {
     /// Send `StartViewChange` to all replicas.
-    SendStartViewChange { view: u32, group: u64 },
+    SendStartViewChange {
+        /// The view to change to.
+        view: u32,
+        /// The consensus group.
+        group: u64,
+    },
     /// Send `DoViewChange` to primary.
     SendDoViewChange {
+        /// The view to start.
         view: u32,
+        /// Member index of the new view's primary.
         target: u8,
+        /// Latest view in which the sender's log was normal.
         log_view: u32,
+        /// Highest op in the sender's log.
         op: u64,
+        /// Highest op the sender knows to be committed.
         commit: u64,
+        /// The consensus group.
         group: u64,
         /// The sender's uncommitted suffix, snapshotted for this view. Carried on
         /// the action rather than re-read by the dispatcher so the wire bytes match
@@ -1198,7 +1251,12 @@ pub enum VsrAction {
     /// the current view's `StartView`; only that view's primary answers).
     /// Stamped with the prober's view so peers can fence stale duplicates
     /// out of the probed-primary election path.
-    SendRequestStartView { view: u32, group: u64 },
+    SendRequestStartView {
+        /// The view of the prober.
+        view: u32,
+        /// The consensus group.
+        group: u64,
+    },
     /// Send `StartView`, as the view's primary.
     ///
     /// `incarnation` echoes the requester's nonce when this answers a
@@ -1210,11 +1268,17 @@ pub enum VsrAction {
     /// replica's freshness proof, and every other peer that is itself recovering
     /// reads a foreign nonce and rejects an otherwise current `StartView`.
     SendStartView {
+        /// The view that starts.
         view: u32,
+        /// Head op of the view.
         op: u64,
+        /// Commit point of the view.
         commit: u64,
+        /// The requester's nonce, or `0`; see above.
         incarnation: u128,
+        /// The probing replica, or `None`; see above.
         target: Option<u8>,
+        /// The consensus group.
         group: u64,
         /// The view's suffix, high-to-low op from `op` down toward `commit`.
         ///
@@ -1230,10 +1294,15 @@ pub enum VsrAction {
     /// Sending `PrepareOk` for a missing op is a safety violation, it can
     /// cause the primary to commit an op without enough replicas holding the data.
     SendPrepareOk {
+        /// The view the acks belong to.
         view: u32,
+        /// First op to ack.
         from_op: u64,
+        /// Last op to ack.
         to_op: u64,
+        /// Member index of the primary.
         target: u8,
+        /// The consensus group.
         group: u64,
     },
     /// Retransmit uncommitted prepares from the WAL to replicas that haven't acked.
@@ -1242,17 +1311,26 @@ pub enum VsrAction {
     /// uncommitted entries in the pipeline. Each entry is a prepare header
     /// (for journal lookup) and the list of replica IDs that need it.
     RetransmitPrepares {
+        /// Each prepare header with the member indexes that need it.
         targets: Vec<(PrepareHeader, Vec<u8>)>,
     },
     /// Re-submit the primary's own WAL write for `op` and re-arm its self-ack.
     /// Partition plane only; metadata re-acks via `repair_primary_self_acks`.
-    RetryLocalWrite { op: u64 },
+    RetryLocalWrite {
+        /// The op to write again.
+        op: u64,
+    },
     /// Rebuild the pipeline from the journal after a view change.
     ///
     /// The new primary must re-populate its pipeline with uncommitted ops
     /// from the WAL so that incoming `PrepareOk` messages can be matched
     /// and commits can proceed.
-    RebuildPipeline { from_op: u64, to_op: u64 },
+    RebuildPipeline {
+        /// First op to put back into the pipeline.
+        from_op: u64,
+        /// Last op to put back into the pipeline.
+        to_op: u64,
+    },
     /// Catch up `commit_min` to `commit_max` by applying committed ops from the
     /// journal. Emitted during view change completion so the new primary
     /// is fully caught up before accepting new requests.
@@ -1263,23 +1341,38 @@ pub enum VsrAction {
     /// change. An eager `Commit` goes only to a backup known to hold the op it
     /// announces. The shard puts the `Commit` in the batch for the peer node.
     SendCommit {
+        /// The view of the primary.
         view: u32,
+        /// The commit point to announce.
         commit: u64,
+        /// The consensus group.
         group: u64,
+        /// Monotonic clock of the primary at send. The reply echoes it.
         timestamp_monotonic: u64,
+        /// What the heartbeat tells the backups about the primary.
         heartbeat_state: HeartbeatState,
+        /// The backup to send to, or `None` for every backup.
         target: Option<u8>,
     },
     /// Echo a valid primary heartbeat without promising log durability.
     SendCommitReply {
+        /// The view of the heartbeat.
         view: u32,
+        /// The consensus group.
         group: u64,
+        /// Monotonic timestamp of the heartbeat, echoed.
         timestamp_monotonic: u64,
+        /// Member index of the primary.
         target: u8,
     },
     /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
     /// whose answer registers the incarnation it echoes back.
-    SendRecoveryChallenge { member: u8, challenge: u128 },
+    SendRecoveryChallenge {
+        /// Member index of the peer.
+        member: u8,
+        /// Nonce the answer must echo.
+        challenge: u128,
+    },
 }
 
 impl VsrAction {
@@ -1308,25 +1401,21 @@ impl VsrAction {
     }
 }
 
+/// What handling one `prepare_ok` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrepareOkOutcome {
+    /// The ack was counted.
     Accepted {
+        /// Acks the prepare holds now.
         ack_count: usize,
+        /// True only for the ack that completed the quorum.
         quorum_reached: bool,
     },
+    /// The ack was dropped.
     Ignored {
+        /// Why it was dropped.
         reason: IgnoreReason,
     },
-}
-
-impl PrepareOkOutcome {
-    #[must_use]
-    pub const fn quorum_reached(self) -> bool {
-        match self {
-            Self::Accepted { quorum_reached, .. } => quorum_reached,
-            Self::Ignored { .. } => false,
-        }
-    }
 }
 
 /// Eager commits wait for each backup's confirmed durable progress. A peer
@@ -1336,6 +1425,8 @@ struct CommitAnnouncements {
     /// Commit point the planes asked the backups to learn without waiting for
     /// the heartbeat; see [`VsrConsensus::request_eager_commit`].
     eager: u64,
+    /// Highest commit point sent to the learners, which hold no replica id.
+    learners: u64,
     /// Indexed by replica id. Reset on every view change.
     replicas: Vec<ReplicaCommitProgress>,
 }
@@ -1364,12 +1455,14 @@ impl CommitAnnouncements {
     fn new(replica_count: u8) -> Self {
         Self {
             eager: 0,
+            learners: 0,
             replicas: vec![ReplicaCommitProgress::default(); usize::from(replica_count)],
         }
     }
 
     fn reset(&mut self) {
         self.eager = 0;
+        self.learners = 0;
         self.replicas.fill(ReplicaCommitProgress::default());
     }
 
@@ -1445,7 +1538,11 @@ impl CommitAnnouncements {
     }
 }
 
-#[allow(unused)]
+/// One replica of a consensus group: the VSR state machine of the metadata
+/// group or of one partition.
+///
+/// It owns the view, the status, the op and commit positions, the pipeline `P`
+/// and the timers, and sends through the bus `B`. It lives on one shard thread.
 #[derive(Debug)]
 pub struct VsrConsensus<B = IggyMessageBus, P = LocalPipeline>
 where
@@ -1454,10 +1551,10 @@ where
 {
     cluster: u128,
     /// This replica's member index, not its node id.
-    replica: u8,
-    replica_count: u8,
+    replica: Cell<u8>,
+    replica_count: Cell<u8>,
     /// `members.len() == replica_count`.
-    members: ReplicaSet,
+    members: Cell<ReplicaSet>,
     /// `None` for the static derivation of `members` with no learner. A cell
     /// because learners register through a shared reference.
     installed: RefCell<Option<Box<InstalledConfiguration>>>,
@@ -1791,10 +1888,42 @@ const _: () = assert!(
 struct InstalledConfiguration {
     configuration: GroupConfiguration,
     learners: LearnerSet,
+    entry_view: Option<u32>,
     /// The [`configuration_installs`] value this install took.
     installed_at: u64,
     /// This node's id, which a learner cannot read from its member index.
     node: u8,
+}
+
+/// Why a replica cannot enter a target configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryError {
+    /// This node is not a voter of the target.
+    NotInGroup {
+        /// Local node slot.
+        node: u8,
+    },
+    /// The target does not follow the installed epoch.
+    Epoch {
+        /// Epoch of the installed configuration.
+        installed: u64,
+        /// Epoch the node attempted to enter.
+        target: u64,
+    },
+    /// Ops above the commit point remain, which the source's cut forbids.
+    Uncommitted {
+        /// Highest committed op.
+        commit: u64,
+        /// Head op of the source log.
+        op: u64,
+    },
+    /// The target's first view does not follow the current view.
+    View {
+        /// Current view of the group.
+        current: u32,
+        /// Requested entry view.
+        target: u32,
+    },
 }
 
 /// Why a learner configuration cannot be installed on a replica.
@@ -1802,9 +1931,12 @@ struct InstalledConfiguration {
 pub enum ConfigurationInstallError {
     /// This node is neither a voter nor a learner of the configuration.
     NotInGroup {
+        /// This node.
         node: u8,
     },
+    /// The configuration lists this node as a voter and as a learner.
     LearnerIsVoter {
+        /// This node.
         node: u8,
     },
 }
@@ -1828,12 +1960,18 @@ struct RecoveryView {
 /// What this copy can establish about its history before recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyHistory {
+    /// The disk holds a record of the group's history.
     Recorded,
+    /// No record yet: the copy began on this disk and has built none.
     Unbuilt,
+    /// No record, and the history predates this disk: the copy that held it
+    /// is gone.
     Gone,
 }
 
 impl CopyHistory {
+    /// Classify a copy by whether its disk holds a history record and whether
+    /// the group's history predates that disk.
     #[must_use]
     pub const fn from_storage(recorded: bool, predates_disk: bool) -> Self {
         if recorded {
@@ -1874,7 +2012,9 @@ pub fn configuration_installs() -> u64 {
 /// What carried a log that contradicts an op this replica applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContradictionSource {
+    /// A `StartView` from the primary of a view.
     StartView,
+    /// A prepare.
     Prepare,
 }
 
@@ -1894,11 +2034,17 @@ pub enum StartViewRefusal {
 /// restore path applies the same values in the same place.
 #[derive(Debug, Clone, Copy)]
 pub struct ConsensusTimers {
+    /// When the primary sends heartbeats and when backups give up on them.
     pub heartbeat: HeartbeatSchedule,
+    /// Ticks before the primary resends unacked prepares.
     pub prepare_ticks: u64,
+    /// Ticks between resends of `StartViewChange` and `DoViewChange`.
     pub view_change_retransmit_ticks: u64,
+    /// Ticks a view change may stall before a new election starts.
     pub view_change_status_ticks: u64,
+    /// Ticks between resends of `RequestStartView`.
     pub request_start_view_ticks: u64,
+    /// Unanswered view probes before a recovering replica elects instead.
     pub probe_attempts_max: u32,
 }
 
@@ -1921,6 +2067,7 @@ pub enum JoinMode {
 /// Restored state handed to [`VsrConsensus::restored`].
 #[derive(Debug, Clone, Copy)]
 pub struct VsrRestore<'a> {
+    /// Timers of the group.
     pub timers: &'a ConsensusTimers,
     /// `(view, log_view)` read back from the group's durable superblock.
     pub durable_view: Option<(u32, u32)>,
@@ -1951,6 +2098,7 @@ pub struct VsrRestore<'a> {
     pub seed_view: Option<u32>,
     /// Non-zero boot incarnation; `None` keeps the default.
     pub incarnation: Option<u128>,
+    /// How the replica joins its group.
     pub join: JoinMode,
 }
 
@@ -1962,14 +2110,19 @@ pub struct VsrRestore<'a> {
 /// floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewRestore {
+    /// See [`VsrRestore::durable_view`].
     pub durable_view: Option<(u32, u32)>,
+    /// See [`VsrRestore::view_fallback`].
     pub view_fallback: Option<u32>,
+    /// See [`VsrRestore::seed_view`].
     pub seed_view: Option<u32>,
 }
 
 /// How a group with no consensus state in memory should come up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreshGroupStart {
+    /// How the group joins: plain init when new, a probe as backup after a
+    /// restart.
     pub join: JoinMode,
     /// Recovery floor without log certification; see [`VsrRestore::view_fallback`].
     pub view_fallback: Option<u32>,
@@ -2025,6 +2178,10 @@ where
 {
     type Consensus = VsrConsensus<B, P>;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+    )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
             self.header().operation,
@@ -2114,7 +2271,7 @@ where
                 view: consensus.view.get(),
                 release: old.release,
                 command: Command::Prepare,
-                replica: consensus.replica,
+                replica: consensus.replica.get(),
                 client: old.client,
                 parent: consensus.last_prepare_checksum(),
                 request_checksum: old.request_checksum,
@@ -2136,6 +2293,7 @@ where
                 // RBAC gate resolves the same identity on every backup.
                 user_id: old.user_id,
                 partition_incarnation: consensus.partition_incarnation(),
+                configuration_epoch: consensus.configuration_epoch(),
                 ..Default::default()
             }
         });
@@ -2153,7 +2311,10 @@ where
 {
     type Consensus = VsrConsensus<B, P>;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a `PrepareOk` frame is one header"
+    )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareOkHeader> {
         self.transmute_header(|old, new| {
             *new = PrepareOkHeader {
@@ -2162,7 +2323,7 @@ where
                 prepare_checksum: old.checksum,
                 request: old.request,
                 cluster: consensus.cluster,
-                replica: consensus.replica,
+                replica: consensus.replica.get(),
                 // It's important to use the view of the replica, not the received prepare!
                 view: consensus.view.get(),
                 op: old.op,
@@ -2170,6 +2331,7 @@ where
                 timestamp: old.timestamp,
                 operation: old.operation,
                 group: old.group,
+                configuration_epoch: consensus.configuration_epoch(),
                 // PrepareOk is header-only; the frame is exactly the header, so
                 // `size` is the header size.
                 size: std::mem::size_of::<PrepareOkHeader>() as u32,

@@ -26,4 +26,5 @@ pub mod server;
 pub mod system;
 pub mod validators;
 
+/// Prefix of the error lines that config validation prints to stderr.
 pub const COMPONENT: &str = "CONFIG";

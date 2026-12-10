@@ -17,4 +17,5 @@
 
 use iggy_common::IggyExpiry;
 
+/// How long a login session stays valid.
 pub type LoginSessionExpiry = IggyExpiry;

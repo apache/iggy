@@ -20,6 +20,8 @@ use super::{
     refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
     split_local_actions,
 };
+use partitions::state_transfer::TransferPeer;
+use server_common::sharding::METADATA_GROUP;
 
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
@@ -85,7 +87,15 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+            if !self.batch_entry_is_bound(
+                consensus,
+                sender,
+                header.replica,
+                header.configuration_epoch,
+            ) {
+                if header.configuration_epoch > consensus.configuration_epoch() {
+                    self.request_metadata_cut_history(consensus, sender).await;
+                }
                 return;
             }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
@@ -154,7 +164,12 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+        if !self.batch_entry_is_bound(
+            consensus,
+            sender,
+            header.replica,
+            header.configuration_epoch,
+        ) {
             return;
         }
         // Ahead of `handle_commit`: a replica whose view climbed through
@@ -221,7 +236,12 @@ where
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -234,7 +254,12 @@ where
                 Command::CommitReply,
             ) {
                 let consensus = partition.consensus();
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -465,7 +490,11 @@ where
             let consensus = partition.consensus();
             if header.kind == PrepareProgressHeader::REPLY {
                 if let Some(progress) = consensus.handle_prepare_progress(&header) {
-                    partition.advance_transfer_tail(header.replica, progress, self.ticks());
+                    partition.advance_transfer_tail(
+                        TransferPeer::Member(header.replica),
+                        progress,
+                        self.ticks(),
+                    );
                 }
                 return;
             }
@@ -488,6 +517,7 @@ where
             .transmute_header(|_, reply: &mut PrepareProgressHeader| {
                 *reply = header;
                 reply.replica = consensus.replica();
+                reply.configuration_epoch = consensus.configuration_epoch();
                 reply.kind = PrepareProgressHeader::REPLY;
                 reply.ready = u8::from(progress.is_some());
                 let prefix = progress.unwrap_or_default();
@@ -652,9 +682,12 @@ where
         ) else {
             return;
         };
-        if let Some(reply) =
-            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
-        {
+        let retired = if probe.group == METADATA_GROUP {
+            0
+        } else {
+            self.bus.retired_nodes()
+        };
+        if let Some(reply) = unmounted_storage_view_reply(probe, member, view, retired) {
             let _ = self
                 .partition_consensus
                 .bus
@@ -736,6 +769,7 @@ where
                         if !self.served_reads.reading(ServedReadKey::Prepares {
                             group,
                             target: replica,
+                            learner: None,
                             live: true,
                         }) && replay.is_none_or(|(selected_group, selected_peer, _)| {
                             rank((group, replica)) < rank((selected_group, selected_peer))
@@ -765,6 +799,7 @@ where
                     header.replica = replica;
                     header.group = group;
                     header.partition_incarnation = consensus.partition_incarnation();
+                    header.configuration_epoch = consensus.configuration_epoch();
                     header.from_op = from_op;
                     header.to_op = consensus.sequencer().current_sequence();
                 })
@@ -800,10 +835,11 @@ where
             Some(LandedRead::Prepares {
                 request,
                 live,
+                learner,
                 mut bodies,
             }) => {
                 let served = self
-                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .serve_prepares(&request, live, Some(&mut bodies), learner)
                     .await;
                 if live {
                     let header = request.header();
@@ -817,10 +853,11 @@ where
             }
             Some(LandedRead::Chunk {
                 header,
+                requester,
                 artifact,
                 load,
             }) => {
-                self.serve_partition_chunk(header, Some((artifact, load)))
+                self.serve_partition_chunk(header, requester, Some((artifact, load)))
                     .await;
             }
             None => {}

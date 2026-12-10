@@ -329,13 +329,16 @@ fn tls_server_name(endpoint: &str) -> String {
 pub(crate) mod test_support {
     use super::Link;
     use crate::links::mux::MuxLink;
-    use crate::links::test_support::LOCALHOST;
     use futures::future::BoxFuture;
     use iggy_common::IggyError;
     use std::fmt;
+    use std::net::SocketAddr;
     use tokio::io::DuplexStream;
 
-    type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<DuplexStream, IggyError>> + Send + Sync;
+    /// One end of a dialed connection, and the address that it reached.
+    pub(crate) type Accepted = (DuplexStream, SocketAddr);
+
+    type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>> + Send + Sync;
 
     /// Dials in-memory connections. The test serves the other end of each
     /// one, or fails the dial.
@@ -343,7 +346,7 @@ pub(crate) mod test_support {
 
     impl ScriptedDialer {
         pub(crate) fn new(
-            accept: impl Fn(&str) -> BoxFuture<'static, Result<DuplexStream, IggyError>>
+            accept: impl Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>>
             + Send
             + Sync
             + 'static,
@@ -352,9 +355,9 @@ pub(crate) mod test_support {
         }
 
         pub(crate) async fn dial(&self, endpoint: &str) -> Result<Link, IggyError> {
-            let stream = (self.0)(endpoint).await?;
+            let (stream, peer) = (self.0)(endpoint).await?;
             let (reader, writer) = tokio::io::split(stream);
-            Ok(Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST)))
+            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
         }
     }
 

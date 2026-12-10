@@ -819,9 +819,10 @@ skip_shard_zero_for_partitions = false
 # Every 'address' must be routable from inside its own 'client_cidr':
 # leader-aware SDK clients redial whatever address metadata advertises,
 # so a selector pointing at a host its own clients cannot reach strands
-# them mid-redirect. Prefer literal IPs over hostnames - the SDKs differ
-# in how they compare an advertised hostname against the address they
-# dialed, and a mismatch costs a reconnect on every fresh connect.
+# them mid-redirect. Prefer literal IPs over hostnames. Some SDKs resolve
+# an advertised hostname and compare its addresses with the address their
+# connection reached. Others compare only the spelling. A mismatch costs a
+# reconnect on every fresh connect.
 #
 # Note for rolling upgrades: older server binaries reject a TOML config
 # containing 'advertised_addresses' but silently ignore the equivalent

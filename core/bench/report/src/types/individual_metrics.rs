@@ -19,15 +19,20 @@ use super::{
     individual_metrics_summary::BenchmarkIndividualMetricsSummary, time_series::TimeSeries,
 };
 use crate::utils::{max, min, std_dev};
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
+/// Metrics of one actor.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BenchmarkIndividualMetrics {
+    /// Summary numbers of the actor.
     pub summary: BenchmarkIndividualMetricsSummary,
+    /// MB/s per sampling interval, smoothed with a moving average.
     pub throughput_mb_ts: TimeSeries,
+    /// Messages per second per sampling interval, smoothed with a moving average.
     pub throughput_msg_ts: TimeSeries,
+    /// Mean batch latency per sampling interval, not smoothed.
     pub latency_ts: TimeSeries,
     /// Per-batch latencies in ms, sorted ascending. Only populated in-memory
     /// during report building for distribution computation; never serialized.
@@ -74,7 +79,7 @@ impl<'de> Deserialize<'de> for BenchmarkIndividualMetrics {
                             latency_ts = Some(map.next_value()?);
                         }
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _: IgnoredAny = map.next_value()?;
                         }
                     }
                 }
@@ -87,7 +92,7 @@ impl<'de> Deserialize<'de> for BenchmarkIndividualMetrics {
                 let latency_ts =
                     latency_ts.ok_or_else(|| de::Error::missing_field("latency_ts"))?;
 
-                let mut updated_summary = summary.clone();
+                let mut updated_summary = summary;
 
                 // Backfill for reports written before the three fields
                 // existed: `serde(default)` lands them at zero together, so

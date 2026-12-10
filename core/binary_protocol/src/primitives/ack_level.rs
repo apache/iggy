@@ -32,7 +32,10 @@ use crate::WireError;
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AckLevel {
+    /// Code 0: the local fast path of a single-replica partition. A replicated partition still
+    /// commits through VSR before the reply.
     NoAck = 0,
+    /// Code 1, the default: reply after a quorum of replicas committed the write.
     #[default]
     Quorum = 1,
 }
@@ -94,18 +97,17 @@ mod tests {
     fn unknown_discriminant_rejected() {
         for code in 2u8..=u8::MAX {
             let err = AckLevel::from_code(code).unwrap_err();
-            match err {
-                WireError::UnknownDiscriminant {
-                    type_name,
-                    value,
-                    offset,
-                } => {
-                    assert_eq!(type_name, "AckLevel");
-                    assert_eq!(value, code);
-                    assert_eq!(offset, 0);
-                }
-                other => panic!("unexpected error variant: {other:?}"),
-            }
+            let WireError::UnknownDiscriminant {
+                type_name,
+                value,
+                offset,
+            } = err
+            else {
+                panic!("unexpected error variant: {err:?}");
+            };
+            assert_eq!(type_name, "AckLevel");
+            assert_eq!(value, code);
+            assert_eq!(offset, 0);
         }
     }
 }

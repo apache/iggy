@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The server of the benchmark dashboard. It reads the iggy-bench runs of `--results-dir` and the
+//! OMB runs of `--omb-results-dir`, answers the JSON API of the frontend, renders its pages on the
+//! server, and draws the embed charts and preview cards of each run.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "actix-web handlers, middleware and test calls hold `HttpRequest`, `ServiceRequest` or \
+              `ServiceResponse`, which share an `Rc`, and each actix worker polls them on its own thread"
+)]
+
 mod args;
 mod artifacts;
 mod cache;
@@ -93,7 +103,7 @@ async fn main() -> Result<(), std::io::Error> {
         .with(fmt::layer().event_format(Format::default().with_thread_ids(true)))
         .with(env_filter)
         .try_init()
-        .unwrap();
+        .map_err(std::io::Error::other)?;
 
     let results_dir = args.results_dir.clone();
     let addr = args.server_addr();
@@ -118,7 +128,7 @@ async fn main() -> Result<(), std::io::Error> {
     info!("Cache loaded in {:.2?}", duration);
 
     let reload = Arc::clone(&cache);
-    let watcher = match CacheWatcher::new(move || reload.load(), results_dir.clone()) {
+    let watcher = match CacheWatcher::new(move || reload.load(), &results_dir) {
         Ok(w) => Arc::new(w),
         Err(e) => {
             error!("Failed to initialize file watcher: {}", e);
@@ -157,7 +167,7 @@ async fn main() -> Result<(), std::io::Error> {
         args.embed_cache_max_gib.saturating_mul(BYTES_PER_GIB),
         build,
     ) {
-        Ok(cache) => Arc::new(cache),
+        Ok(opened) => Arc::new(opened),
         Err(e) => {
             error!("Failed to open the embed cache: {}", e);
             std::process::exit(1);
@@ -184,21 +194,23 @@ async fn main() -> Result<(), std::io::Error> {
 
     info!("Starting server on {}", addr);
     info!("Results directory: {}", results_dir.display());
-    match &args.omb_results_dir {
-        Some(omb_results_dir) => info!("OMB results directory: {}", omb_results_dir.display()),
-        None => info!("OMB results directory: not set"),
+    if let Some(omb_results_dir) = &args.omb_results_dir {
+        info!("OMB results directory: {}", omb_results_dir.display());
+    } else {
+        info!("OMB results directory: not set");
     }
     info!("Cache directory: {}", args.cache_dir.display());
     info!("Embed cache limit: {} GiB", args.embed_cache_max_gib);
     info!("Config file: {}", args.config.display());
     info!("Log level: {}", args.log_level);
     info!("CORS origins: {}", args.cors_origins);
-    match &args.public_url {
-        Some(public_url) => info!("Public URL: {public_url}"),
-        None => warn!(
+    if let Some(public_url) = &args.public_url {
+        info!("Public URL: {public_url}");
+    } else {
+        warn!(
             "Public URL: not set. robots.txt names no sitemap, /sitemap.xml answers 404, and the \
              pages have no canonical link and no preview image. Set --public-url on a public host"
-        ),
+        );
     }
 
     let server = HttpServer::new(move || {
@@ -309,7 +321,7 @@ fn start_omb_cache(omb_results_dir: &Path) -> (Arc<OmbCache>, Arc<CacheWatcher>)
     info!("OMB run cache loaded in {:.2?}", start.elapsed());
 
     let reload = Arc::clone(&cache);
-    match CacheWatcher::new(move || reload.load(), omb_results_dir.to_path_buf()) {
+    match CacheWatcher::new(move || reload.load(), omb_results_dir) {
         Ok(watcher) => (cache, Arc::new(watcher)),
         Err(e) => {
             error!("Failed to initialize the OMB file watcher: {}", e);

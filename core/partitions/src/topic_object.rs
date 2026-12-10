@@ -350,7 +350,7 @@ where
     /// The incarnation of this partition's topic, whose object the primary
     /// reads.
     #[must_use]
-    pub fn topic_key(&self) -> TopicKey {
+    pub const fn topic_key(&self) -> TopicKey {
         let namespace = self.namespace();
         TopicKey {
             stream_id: namespace.stream_id() as u64,

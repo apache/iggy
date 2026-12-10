@@ -32,6 +32,43 @@ const FILLED: PartitionContext = PartitionContext {
     ..NO_INCARNATION
 };
 
+#[tokio::test]
+async fn given_a_server_accepting_only_the_base_version_when_connecting_should_bind_and_route_ordinary_sends()
+ {
+    let cluster = FakeCluster::new(2);
+    let version = iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
+    cluster.protocol_version.store(version, Ordering::Release);
+    let links = connected(&cluster, 2).await;
+    assert_eq!(
+        cluster.received(LOGIN_REGISTER_CODE)[0].body[..4],
+        version.to_le_bytes()
+    );
+    for bind in cluster.received(BIND_SESSION_CODE) {
+        assert_eq!(bind.body[..4], version.to_le_bytes());
+    }
+    let fixture = Fixture {
+        driver: OperationDriver::new(links),
+        cluster,
+        stream_id: Identifier::numeric(1).unwrap(),
+        topic_id: Identifier::numeric(2).unwrap(),
+    };
+    let route = iggy_binary_protocol::responses::messages::PartitionRouteResponse {
+        incarnation: ROUTE.incarnation,
+        metadata_op: ROUTE.metadata_op,
+        view: ROUTE.view,
+        partitions_count: ROUTE.partitions_count,
+        primary_replica: ROUTE.primary_replica,
+    };
+    fixture.cluster.script(
+        &endpoint(0),
+        iggy_binary_protocol::codes::GET_PARTITION_ROUTE_CODE,
+        [Answer::Body(route.to_bytes().to_vec())],
+    );
+    fixture.send_messages().await.unwrap();
+    assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
+    assert_eq!(fixture.cluster.count(SEND_MESSAGES_CODE), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_more_partitions_on_one_endpoint_than_a_fetch_holds_when_grouping_should_split_them()
 {
@@ -54,26 +91,26 @@ async fn given_partitions_without_routes_when_grouping_should_look_up_a_bounded_
     let f = Fixture::new().await;
     // Descending, so a group in the order that lookups finish differs.
     let partitions: Vec<u32> = (0..PARTITIONS).rev().collect();
-    f.cluster.hold(GET_PARTITION_ROUTE_CODE);
+    f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
     let (groups, ()) = tokio::join!(
         f.driver
             .readiness_groups(&f.stream_id, &f.topic_id, &partitions),
         async {
             eventually("the lookups fill the bound", || {
-                f.cluster.count(GET_PARTITION_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
+                f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
             })
             .await;
             sleep(CALLER_TIMEOUT).await;
             assert_eq!(
-                f.cluster.count(GET_PARTITION_ROUTE_CODE),
+                f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
                 MAX_ROUTE_LOOKUPS_IN_FLIGHT,
                 "a full bound starts no lookup"
             );
             for _ in 0..MAX_ROUTE_LOOKUPS_IN_FLIGHT {
-                f.cluster.release_latest(GET_PARTITION_ROUTE_CODE);
+                f.cluster.release_latest(GET_PARTITION_EPOCH_ROUTE_CODE);
             }
-            f.cluster.release(GET_PARTITION_ROUTE_CODE);
+            f.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
         }
     );
 
@@ -83,7 +120,7 @@ async fn given_partitions_without_routes_when_grouping_should_look_up_a_bounded_
         "a group keeps the order of the partitions"
     );
     assert_eq!(
-        f.cluster.count(GET_PARTITION_ROUTE_CODE),
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
         partitions.len(),
         "one lookup per partition"
     );
@@ -100,7 +137,7 @@ async fn given_a_consumer_limit_when_fetch_groups_share_capacity_should_bound_re
     let second = fetch([PARTITION_ID], false, WirePollingStrategy::offset(0));
     fixture.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [route_body(ROUTE), route_body(MOVED)],
     );
     fixture
@@ -191,7 +228,7 @@ async fn given_a_fetch_timeout_equal_to_the_margin_when_called_should_fail_befor
         };
 
         assert_eq!(result, Err(IggyError::InvalidCommand));
-        assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+        assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
         assert_eq!(fixture.cluster.count(FETCH_MESSAGES_CODE), 0);
     }
 }
@@ -213,16 +250,16 @@ async fn given_a_zero_wait_fetch_when_routing_spends_budget_should_send_only_wit
             request_timeout_us: REQUEST_TIMEOUT.as_micros() as u64,
             ..fetch([PARTITION_ID], false, WirePollingStrategy::offset(0))
         };
-        fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+        fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
         let started = Instant::now();
         let (result, ()) = tokio::join!(fixture.driver.fetch_messages(&request), async {
             eventually("fetch route is held", || {
-                fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 1
+                fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 1
             })
             .await;
             sleep_until(started + delay).await;
-            fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
         });
 
         let sent = fixture.cluster.received(FETCH_MESSAGES_CODE);
@@ -400,7 +437,7 @@ async fn given_a_fetch_of_1_or_1000_targets_when_sent_should_reach_their_primary
             f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
                 .await
                 .unwrap();
-            *f.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+            *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                 metadata_op: COMMIT,
                 ..ROUTE
             });
@@ -779,14 +816,14 @@ async fn given_a_filled_context_when_the_route_changes_should_keep_the_first_inc
 async fn given_a_route_without_an_incarnation_when_looked_up_should_retry_until_one_names_a_history()
  {
     let f = Fixture::new().await;
-    let unready = PartitionRouteResponse {
+    let unready = PartitionEpochRouteResponse {
         incarnation: 0,
         ..ROUTE
     };
     for replica in 0..REPLICAS {
         f.cluster.script(
             &endpoint(replica),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(unready)],
         );
     }
@@ -804,7 +841,7 @@ async fn given_a_route_without_an_incarnation_when_looked_up_should_retry_until_
         [FILLED]
     );
     assert_eq!(
-        f.cluster.count(GET_PARTITION_ROUTE_CODE),
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
         usize::from(REPLICAS) + 1,
         "each replica answered without an incarnation once"
     );

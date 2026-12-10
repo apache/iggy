@@ -18,31 +18,37 @@
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u64_le, read_u128_le};
 use bytes::{BufMut, BytesMut};
-use std::borrow::Cow;
 
 /// Bind the disk of a joining node to its admission, once. The seed that
 /// verified the node's grant proposes it, no client sends it.
 ///
 /// Wire format:
 /// ```text
-/// [operation_id:8][storage_incarnation:16]
+/// [operation_id:8][storage_incarnation:16][certificate:0 or 32]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindClusterNodeRequest {
+    /// Admission operation whose node binds its disk.
     pub operation_id: u64,
+    /// Storage incarnation of the joining node's disk.
     pub storage_incarnation: u128,
+    /// Certificate fingerprint presented by the joining node, when available.
+    pub certificate: Option<[u8; 32]>,
 }
 
 const BIND_SIZE: usize = 8 + 16;
 
 impl WireEncode for BindClusterNodeRequest {
     fn encoded_size(&self) -> usize {
-        BIND_SIZE
+        BIND_SIZE + self.certificate.as_slice().len() * 32
     }
 
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u64_le(self.operation_id);
         buf.put_u128_le(self.storage_incarnation);
+        if let Some(certificate) = self.certificate {
+            buf.extend_from_slice(&certificate);
+        }
     }
 }
 
@@ -50,18 +56,20 @@ impl WireDecode for BindClusterNodeRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let operation_id = read_u64_le(buf, 0)?;
         let storage_incarnation = read_u128_le(buf, 8)?;
-        if buf.len() != BIND_SIZE {
-            return Err(WireError::Validation(Cow::Owned(format!(
-                "{} bytes after a cluster node bind",
-                buf.len() - BIND_SIZE
-            ))));
-        }
+        let certificate =
+            match &buf[BIND_SIZE..] {
+                [] => None,
+                bytes => Some(bytes.try_into().map_err(|_| {
+                    WireError::Validation("invalid certificate digest length".into())
+                })?),
+            };
         Ok((
             Self {
                 operation_id,
                 storage_incarnation,
+                certificate,
             },
-            BIND_SIZE,
+            buf.len(),
         ))
     }
 }
@@ -75,6 +83,7 @@ mod tests {
         let bind = BindClusterNodeRequest {
             operation_id: 12,
             storage_incarnation: u128::MAX,
+            certificate: None,
         };
         let bytes = bind.to_bytes();
         let mut expected = vec![12, 0, 0, 0, 0, 0, 0, 0];
@@ -87,6 +96,14 @@ mod tests {
         for length in 0..bytes.len() {
             assert!(BindClusterNodeRequest::decode(&bytes[..length]).is_err());
         }
+        let mut pinned = expected.clone();
+        pinned.extend_from_slice(&[0x5a; 32]);
+        assert_eq!(
+            BindClusterNodeRequest::decode_from(&pinned)
+                .expect("pinned bind")
+                .to_bytes(),
+            pinned
+        );
         expected.push(0);
         assert!(BindClusterNodeRequest::decode(&expected).is_err());
     }

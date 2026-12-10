@@ -77,7 +77,7 @@ impl ConnectionCap {
                 return None;
             }
         } else {
-            LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+            let _: usize = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         }
         Some(ConnectionPermit { shard: None })
     }
@@ -120,7 +120,7 @@ impl ConnectionPermit {
     pub fn on_shard(mut self, gauge: &Gauge) -> Self {
         assert!(self.shard.is_none(), "socket already assigned to a shard");
         self.shard = Some(gauge.clone());
-        gauge.inc();
+        let _: i64 = gauge.inc();
         self
     }
 }
@@ -128,9 +128,9 @@ impl ConnectionPermit {
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         if let Some(shard) = &self.shard {
-            shard.dec();
+            let _: i64 = shard.dec();
         }
-        LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        let _: usize = LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -177,16 +177,16 @@ mod tests {
             "the first refusal warns"
         );
 
-        let events = logged_events(|| cap.log_refusal(2, 2, just_before));
+        let just_before_events = logged_events(|| cap.log_refusal(2, 2, just_before));
         assert_eq!(
-            refusal_warnings(&events),
+            refusal_warnings(&just_before_events),
             [],
             "a refusal 1 ns before the interval ends is only counted"
         );
 
-        let events = logged_events(|| cap.log_refusal(3, 2, at_interval));
+        let at_interval_events = logged_events(|| cap.log_refusal(3, 2, at_interval));
         assert_eq!(
-            refusal_warnings(&events),
+            refusal_warnings(&at_interval_events),
             [(Level::WARN, [Some("3"), Some("2"), Some("2")])],
             "a refusal at the end of the interval warns with both refusals since the last warning"
         );

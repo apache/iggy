@@ -89,7 +89,7 @@ pub fn Modal(
 ) -> Element {
     let OpenModals(mut open_modals) = use_context();
     // Counted after mount, because a write during render warns in Dioxus.
-    use_effect(move || *open_modals.write() += 1);
+    let _: Effect = use_effect(move || *open_modals.write() += 1);
     use_drop(move || {
         // The layout can drop the count first when it unmounts.
         if let Ok(mut open) = open_modals.try_write() {
@@ -234,7 +234,7 @@ pub fn ErrorView(error: ApiError) -> Element {
 
     // Reactive on the prop, because a mounted view can change from another
     // error to a 401 without remounting.
-    use_effect(use_reactive!(|unauthorized| {
+    let _: Effect = use_effect(use_reactive!(|unauthorized| {
         if unauthorized {
             end_session(session);
         }
@@ -249,7 +249,7 @@ pub fn ErrorView(error: ApiError) -> Element {
 /// attribute only once per page, so a dialog opened later needs this.
 pub async fn focus_on_mount(event: MountedEvent) {
     // Focus only saves the user a click, so a failure to focus is ignored.
-    let _ = event.set_focus(true).await;
+    let _: Option<()> = event.set_focus(true).await.ok();
 }
 
 /// Drops a session the server no longer accepts. The dashboard layout then

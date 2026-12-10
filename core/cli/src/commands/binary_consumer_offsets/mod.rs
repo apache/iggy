@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy consumer-offset get`.
 pub mod get_consumer_offset;
+/// `iggy consumer-offset set`.
 pub mod set_consumer_offset;
 
 use iggy_common::{Consumer, ConsumerKind};

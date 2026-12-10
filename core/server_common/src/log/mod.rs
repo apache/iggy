@@ -15,13 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod logger;
-pub mod runtime;
-pub mod settings;
+//! Logging of the server: stdout, rolling files and OpenTelemetry export.
+//!
+//! [`Logging`] starts with an early stage that buffers lines until the
+//! configuration is read, then switches to the outputs that
+//! [`LoggingSettings`] and [`TelemetrySettings`] describe.
+
+mod logger;
+mod runtime;
+mod settings;
 
 pub use logger::{LogError, Logging};
 pub use settings::{
-    LogFilter, LoggingSettings, TelemetryEndpointSettings, TelemetrySettings, TelemetryTransport,
+    LogFilter, LogFilterError, LoggingSettings, TelemetryEndpointSettings, TelemetrySettings,
+    TelemetryTransport,
 };
 
 /// Log the CI build fingerprint (or a developer-build notice).

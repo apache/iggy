@@ -55,7 +55,7 @@ use iggy_binary_protocol::{
     WireIdentifier, WireName, WireOptions, WirePartitioning,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-use iggy_common::{Aes256GcmEncryptor, EncryptorKind, Identifier};
+use iggy_common::{Aes256GcmEncryptor, Durability, EncryptorKind, Identifier};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::{BusReceiver, IggyMessageBus, Shutdown, ShutdownToken};
 use metadata::IggyMetadata;

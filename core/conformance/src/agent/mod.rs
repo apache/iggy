@@ -46,7 +46,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 const SDK_VERSION: &str = env!("IGGY_SDK_VERSION");
 
 /// What this agent implements beyond the methods every agent has.
-pub const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 11] = [
     "reader",
     "consumer",
     "resolve_operation",
@@ -65,6 +65,10 @@ pub const CAPABILITIES: [&str; 11] = [
 /// # Errors
 ///
 /// Fails when stdout cannot be written.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`agent` is used until the reset at the end of the function"
+)]
 pub async fn serve_stdio() -> std::io::Result<()> {
     let (answers, mut outbox) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
@@ -103,7 +107,7 @@ pub async fn serve_stdio() -> std::io::Result<()> {
         }
         let agent = agent.clone();
         let answers = answers.clone();
-        calls.spawn(async move {
+        let _abort = calls.spawn(async move {
             let answer = agent.handle(request.request).await;
             match serde_json::to_string(&answer.into_line(request.id)) {
                 Ok(text) => send(&answers, text),
@@ -126,7 +130,7 @@ fn send(answers: &mpsc::UnboundedSender<String>, line: String) {
 }
 
 #[must_use]
-pub fn hello() -> Hello {
+fn hello() -> Hello {
     Hello {
         sdk: "rust".to_owned(),
         sdk_version: SDK_VERSION.to_owned(),
@@ -138,7 +142,7 @@ pub fn hello() -> Hello {
 
 /// The entities and tasks of one agent. Clones share them.
 #[derive(Clone, Default)]
-pub struct RustAgent {
+pub(crate) struct RustAgent {
     state: Arc<State>,
 }
 
@@ -157,6 +161,10 @@ struct State {
 }
 
 impl RustAgent {
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "`abort` only flags the previous task, so the task map stays locked for a moment"
+    )]
     pub async fn handle(&self, request: Request) -> Answer {
         match request {
             Request::Create {
@@ -187,7 +195,7 @@ impl RustAgent {
                 });
                 {
                     let mut started = self.state.started.locked();
-                    started.retain(|task| !task.is_finished());
+                    started.retain(|pending| !pending.is_finished());
                     started.push(handle.abort_handle());
                 }
                 if let Some(previous) = self.state.tasks.locked().insert(task, handle) {
@@ -246,7 +254,7 @@ impl RustAgent {
         }
         match connect(args).await {
             Ok(client) => {
-                self.state.clients.locked().insert(entity, Arc::new(client));
+                let _previous = self.state.clients.locked().insert(entity, Arc::new(client));
                 Reply::Result(Value::Null)
             }
             Err(error) => sdk_error(&error),
@@ -262,7 +270,8 @@ impl RustAgent {
     }
 
     fn keep_reader(&self, entity: String, reader: PartitionReader) {
-        self.state
+        let _previous = self
+            .state
             .readers
             .locked()
             .insert(entity, Arc::new(Mutex::new(reader)));
@@ -273,14 +282,19 @@ impl RustAgent {
     }
 
     fn keep_consumer(&self, entity: String, consumer: IggyConsumer) {
-        self.state
+        let _previous = self
+            .state
             .consumers
             .locked()
             .insert(entity, Arc::new(Mutex::new(consumer)));
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "`consumer` moves into the `if let`, so nothing drops late"
+    )]
     async fn close(&self, entity: &str) {
-        self.state.readers.locked().remove(entity);
+        drop(self.state.readers.locked().remove(entity));
         let consumer = self.state.consumers.locked().remove(entity);
         if let Some(consumer) = consumer {
             shut_down(entity, &consumer).await;
@@ -375,7 +389,7 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
     let client = IggyClient::create(ClientWrapper::Tcp(tcp), None, None);
     client.connect().await?;
     if let Some(credentials) = args.login {
-        client
+        let _identity = client
             .login_user(&credentials.username, &credentials.password)
             .await?;
     }
@@ -385,7 +399,11 @@ async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
 /// The answer for an SDK error, with the operation that a retained-operation
 /// error names.
 #[must_use]
-pub fn sdk_error(error: &IggyError) -> Reply {
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "of the hundreds of `IggyError` variants only `PartitionLaneBlocked` names a partition"
+)]
+fn sdk_error(error: &IggyError) -> Reply {
     let partition_id = match error {
         IggyError::PartitionLaneBlocked(partition, _) => Some(*partition),
         _ => None,

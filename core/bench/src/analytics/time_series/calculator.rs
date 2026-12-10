@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-
 use super::calculators::{
     LatencyTimeSeriesCalculator, MBThroughputCalculator, MessageThroughputCalculator,
     ThroughputTimeSeriesCalculator, TimeSeriesCalculation,
@@ -60,7 +58,7 @@ impl TimeSeriesCalculator {
             .iter()
             .flat_map(|s| s.points.iter().map(|p: &TimePoint| p.time_s))
             .collect::<Vec<_>>();
-        all_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        all_times.sort_by(f64::total_cmp);
         all_times.dedup();
 
         let points = all_times
@@ -82,6 +80,10 @@ impl TimeSeriesCalculator {
         TimeSeries { points, kind }
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+    )]
     pub fn aggregate_avg(series: &[TimeSeries]) -> TimeSeries {
         if series.is_empty() {
             warn!("Attempting to aggregate empty series");
@@ -97,7 +99,7 @@ impl TimeSeriesCalculator {
             .iter()
             .flat_map(|s| s.points.iter().map(|p| p.time_s))
             .collect::<Vec<_>>();
-        all_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        all_times.sort_by(f64::total_cmp);
         all_times.dedup();
 
         let points = all_times

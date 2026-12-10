@@ -19,58 +19,62 @@
 //! reads them. That directory holds valid runs only, so the tests build the cases that the loader
 //! must skip in temporary directories.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use bench_dashboard_shared::omb::id::OmbRunId;
 use bench_dashboard_shared::omb::setup::OMB_SETUP_FILE_NAME;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) const FIXTURE_OMB_RESULTS_DIR: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/omb");
+pub const FIXTURE_OMB_RESULTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/omb");
 
 /// One run directory of the fixtures.
-pub(crate) struct FixtureRun {
+pub struct FixtureRun {
     pub(crate) dir: &'static str,
     pub(crate) file_name: &'static str,
     pub(crate) has_sidecar: bool,
 }
 
 /// 0.10.0-rc.1 on 3 nodes, 18 windows, publish P99 1.523 ms, with a sidecar.
-pub(crate) const RC1_DEFAULT: FixtureRun = FixtureRun {
+pub const RC1_DEFAULT: FixtureRun = FixtureRun {
     dir: "rc1-12-topics-150mb",
     file_name: "12-topics-1-partition-1kb-150mb-Iggy-2026-11-06-13-26-21.json",
     has_sidecar: true,
 };
 /// The workload and setup of [`RC1_DEFAULT`] with the driver `Iggy-persisted`.
-pub(crate) const RC1_PERSISTED: FixtureRun = FixtureRun {
+pub const RC1_PERSISTED: FixtureRun = FixtureRun {
     dir: "rc1-12-topics-150mb-persisted",
     file_name: "12-topics-1-partition-1kb-150mb-Iggy-persisted-2026-11-06-13-31-22.json",
     has_sidecar: true,
 };
-pub(crate) const EDGE8_DEFAULT: FixtureRun = FixtureRun {
+pub const EDGE8_DEFAULT: FixtureRun = FixtureRun {
     dir: "edge8-12-topics-150mb",
     file_name: "12-topics-1-partition-1kb-150mb-Iggy-2026-11-03-06-24-42.json",
     has_sidecar: true,
 };
-pub(crate) const EDGE8_100_PARTITIONS: FixtureRun = FixtureRun {
+pub const EDGE8_100_PARTITIONS: FixtureRun = FixtureRun {
     dir: "edge8-i7i-100-partitions-125mb",
     file_name: "1-topic-100-partitions-1kb-125mb-Iggy-2026-11-02-14-55-18.json",
     has_sidecar: true,
 };
 /// No consumers and no sidecar. The run time comes from the file name.
-pub(crate) const NO_CONSUMERS: FixtureRun = FixtureRun {
+pub const NO_CONSUMERS: FixtureRun = FixtureRun {
     dir: "edge-12-topics-75mb-no-consumers",
     file_name: "12-topics-1-partition-1kb-75mb-no-consumers-Iggy-2026-10-22-10-21-15.json",
     has_sidecar: false,
 };
 /// Publish errors in every window, no sidecar.
-pub(crate) const PUBLISH_ERRORS: FixtureRun = FixtureRun {
+pub const PUBLISH_ERRORS: FixtureRun = FixtureRun {
     dir: "edge-12-topics-75mb-persisted-errors",
     file_name: "12-topics-1-partition-1kb-75mb-Iggy-persisted-2026-10-15-13-33-17.json",
     has_sidecar: false,
 };
 
 /// Every fixture run, newest first: the sidecar time where there is one, else the file name time.
-pub(crate) const NEWEST_FIRST: [&FixtureRun; 6] = [
+pub const NEWEST_FIRST: [&FixtureRun; 6] = [
     &RC1_PERSISTED,
     &RC1_DEFAULT,
     &EDGE8_DEFAULT,

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The VSR client table: client sessions, request dedup and committed
+//! replies, and its checkpoint and state-transfer encodings.
+
 use crate::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use iggy_binary_protocol::consensus::ConsensusError;
 use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
@@ -43,9 +46,15 @@ pub struct CachedReply {
 }
 
 impl CachedReply {
+    /// The cached reply as a message, for a resend.
+    ///
     /// # Panics
     /// Only if immutable bytes cease to match the validated reply stored here.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the bytes were a valid reply when cached, and `Frozen` cannot change them"
+    )]
     pub fn into_message(self) -> Message<ReplyHeader> {
         Message::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(
             self.bytes.as_slice(),
@@ -59,6 +68,10 @@ impl CachedReply {
     /// Unreachable: prefix validated by [`Message::try_from`] at construction;
     /// `Frozen` has no mutable accessor.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the bytes were a valid reply when cached, and `Frozen` cannot change them"
+    )]
     pub fn header(&self) -> &ReplyHeader {
         bytemuck::checked::try_from_bytes(&self.bytes.as_slice()[..size_of::<ReplyHeader>()])
             .expect("cached reply bytes contain a valid ReplyHeader (validated at storage time)")
@@ -84,12 +97,12 @@ impl From<Message<ReplyHeader>> for CachedReply {
 
 impl CachedReply {
     /// Raw reply bytes for checkpoint serialization, validated on decode.
-    fn as_bytes(&self) -> &[u8] {
+    const fn as_bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 
     /// Wire size of this reply, the unit [`REPLY_RING_RETENTION_BYTES`] budgets.
-    fn byte_len(&self) -> usize {
+    const fn byte_len(&self) -> usize {
         self.bytes.len()
     }
 }
@@ -102,6 +115,8 @@ pub const REGISTER_REQUEST_ID: u64 = 0;
 /// validation rejects this id, so no external client can claim it.
 pub const RESERVED_CLIENT_ID: u128 = 0;
 
+/// True iff a partition group keeps a dedup receipt for `operation`: the
+/// writes a client can retry.
 #[must_use]
 pub const fn is_partition_receipt_operation(operation: Operation) -> bool {
     matches!(
@@ -113,6 +128,9 @@ pub const fn is_partition_receipt_operation(operation: Operation) -> bool {
 pub use iggy_binary_protocol::requests::users::login_register::BIND_SECRET_BYTES;
 const BIND_VERIFIER_CONTEXT: &str = "apache.iggy session bind verifier v1";
 
+/// The value the table stores in place of a session's bind secret: a keyed
+/// BLAKE3 hash of the client, the user and the secret. A later bind proves the
+/// secret by hashing it again.
 #[must_use]
 pub fn bind_verifier(
     client_id: u128,
@@ -120,9 +138,9 @@ pub fn bind_verifier(
     secret: &[u8; BIND_SECRET_BYTES],
 ) -> [u8; BIND_SECRET_BYTES] {
     let mut hasher = blake3::Hasher::new_derive_key(BIND_VERIFIER_CONTEXT);
-    hasher.update(&client_id.to_le_bytes());
-    hasher.update(&user_id.to_le_bytes());
-    hasher.update(secret);
+    let _: &mut blake3::Hasher = hasher.update(&client_id.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(&user_id.to_le_bytes());
+    let _: &mut blake3::Hasher = hasher.update(secret);
     hasher.finalize().into()
 }
 
@@ -226,6 +244,8 @@ impl SessionAttachment {
         self.user_id
     }
 
+    /// Whether the session is still live: no logout, expiry or table
+    /// replacement since the attachment was made.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.session.strong_count() != 0
@@ -256,13 +276,19 @@ impl SessionAttachment {
 /// request per group. Older request numbers remain fenced without cached bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientEntrySnapshot {
+    /// See [`bind_verifier`].
     pub bind_verifier: [u8; 32],
+    /// The op that ended the session, `None` while it is live.
     pub ended_op: Option<u64>,
+    /// Client the slot belongs to.
     pub client_id: u128,
+    /// Session epoch: the commit op of the original Register.
     pub epoch: u64,
+    /// Principal that owns the registration.
     pub user_id: u32,
     /// The op that created the token the session was opened with, zero for none.
     pub token_id: u64,
+    /// Highest committed request number.
     pub watermark: u64,
     /// Wire bytes of the latest committed reply, validated as [`Message<ReplyHeader>`]
     /// on restore. Never empty: registration seeds the ring.
@@ -278,7 +304,9 @@ pub struct ClientEntrySnapshot {
 /// recovered protection; sparse slots avoid serializing unused capacity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientTableSnapshot {
+    /// Committed slot count of the table.
     pub capacity: usize,
+    /// The occupied slots, as slot index and entry, in slot order.
     pub slots: Vec<(u32, ClientEntrySnapshot)>,
 }
 
@@ -325,7 +353,9 @@ mod reply_bytes {
 /// panicking mid-decode.
 #[derive(Debug)]
 pub enum ClientTableDecodeError {
+    /// A slot's ids, epoch, watermark and latest reply do not agree.
     InvalidEntry {
+        /// Slot of the inconsistent entry.
         slot: usize,
     },
     /// A slot's serialized reply bytes are not a valid reply message.
@@ -422,17 +452,35 @@ pub enum RequestStatus {
     Duplicate(CachedReply),
     /// At or below the watermark, original reply no longer cached. Applied
     /// once already; must not re-execute, nothing to replay.
-    AlreadyApplied { request: u64, watermark: u64 },
+    AlreadyApplied {
+        /// The request number checked.
+        request: u64,
+        /// Highest committed request number of the client.
+        watermark: u64,
+    },
     /// The retained receipt belongs to a different operation.
-    OperationMismatch { request: u64 },
+    OperationMismatch {
+        /// The request number checked.
+        request: u64,
+    },
     /// No entry for this client; must register first.
     NoSession,
     /// Stamped epoch is older than the entry's: a zombie holdover from
     /// before a re-register. Terminal for that holder.
-    Fenced { current: u64, received: u64 },
+    Fenced {
+        /// Epoch of the live registration.
+        current: u64,
+        /// Epoch the request carries.
+        received: u64,
+    },
     /// Stamped epoch is newer than any this table minted: client bug
     /// (epochs are only handed out by register replies).
-    EpochAhead { current: u64, received: u64 },
+    EpochAhead {
+        /// Epoch of the live registration.
+        current: u64,
+        /// Epoch the request carries.
+        received: u64,
+    },
 }
 
 /// Committed-window verdict for a partition dedup slice.
@@ -457,11 +505,19 @@ pub enum CommitReply {
     /// The op committed after its session ended at `ended_op`. Nothing is
     /// retained, so its outcome stays uncertain and the end marker still
     /// bounds the latest receipt.
-    SessionEnded { ended_op: u64 },
+    SessionEnded {
+        /// The op that ended the session.
+        ended_op: u64,
+    },
     /// No registered entry, including for server-originated operations.
     NoEntry,
     /// A replayed op is older than the restored protection frontier.
-    SkippedRegression { stored: u64, received: u64 },
+    SkippedRegression {
+        /// Commit op of the protection already retained.
+        stored: u64,
+        /// Commit op of the replayed reply.
+        received: u64,
+    },
 }
 
 /// Which of the table's mechanisms an instance runs.
@@ -507,6 +563,7 @@ impl ClientTableMode {
 /// dedup decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupWatermark {
+    /// Client the receipt protects.
     pub client: u128,
     /// Acting user the watermark belongs to. A different user committing under
     /// the same client ID cannot inherit a live session's protection.
@@ -518,7 +575,9 @@ pub struct DedupWatermark {
     /// Bit `i` set: request `watermark - i` committed. See
     /// [`COMMITTED_WINDOW_BITS`].
     pub committed_window: u128,
+    /// Session epoch the receipt belongs to.
     pub session: u64,
+    /// Wire bytes of the protected reply. Never empty.
     pub reply: Vec<u8>,
 }
 
@@ -632,11 +691,14 @@ impl ClientTable {
         *self = Self::with_mode(max_clients, self.mode);
     }
 
+    /// Whether the ordered log has fixed the capacity, so local configuration
+    /// no longer changes it.
     #[must_use]
     pub const fn capacity_committed(&self) -> bool {
         self.capacity_committed
     }
 
+    /// Whether `client_id` holds a slot, live or ended.
     #[must_use]
     pub fn contains(&self, client_id: u128) -> bool {
         self.index.contains_key(&client_id)
@@ -696,6 +758,10 @@ impl ClientTable {
     ///
     /// # Panics
     /// Only if the private index refers to an unoccupied slot.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn registered_session(
         &self,
         client_id: u128,
@@ -717,6 +783,9 @@ impl ClientTable {
         Ok(Some(entry.epoch))
     }
 
+    /// End the live session `session` of `client_id` at `ended_op`, if
+    /// `user_id` owns it. Its receipts stay until it is forgotten. Returns
+    /// whether a session ended.
     pub fn end_session(
         &mut self,
         client_id: u128,
@@ -795,6 +864,10 @@ impl ClientTable {
     ///
     /// # Panics
     /// Only if the private index refers to an unoccupied slot.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn commit_logout(
         &mut self,
         client_id: u128,
@@ -821,6 +894,8 @@ impl ClientTable {
         Ok(self.end_session(client_id, user_id, session, ended_op))
     }
 
+    /// The sessions that ended but are not forgotten yet, with the op that
+    /// ended each one.
     pub fn ended_sessions(
         &self,
     ) -> impl Iterator<Item = iggy_binary_protocol::requests::system::SessionIdentity> + '_ {
@@ -835,6 +910,8 @@ impl ClientTable {
         })
     }
 
+    /// Free the slot of `client_id` if it still holds session `session`.
+    /// Returns whether a slot was freed.
     pub fn forget_session(&mut self, client_id: u128, session: u64) -> bool {
         let Some(&slot) = self.index.get(&client_id) else {
             return false;
@@ -845,7 +922,7 @@ impl ClientTable {
         {
             return false;
         }
-        self.index.remove(&client_id);
+        let _: Option<usize> = self.index.remove(&client_id);
         self.slots[slot] = None;
         true
     }
@@ -861,7 +938,7 @@ impl ClientTable {
                 .is_some_and(|ended_op| ended_op <= retired_through)
                 && let Some(entry) = slot.take()
             {
-                self.index.remove(&entry.client_id);
+                let _: Option<usize> = self.index.remove(&entry.client_id);
                 finalized += 1;
             }
         }
@@ -1014,6 +1091,10 @@ impl ClientTable {
     /// # Panics
     /// If index points to empty slot (invariant violation).
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn check_request(
         &self,
         client_id: u128,
@@ -1184,7 +1265,7 @@ impl ClientTable {
             committed_window: 0,
             ring,
         });
-        self.index.insert(client_id, slot);
+        let _: Option<usize> = self.index.insert(client_id, slot);
         Ok(())
     }
 
@@ -1194,6 +1275,10 @@ impl ClientTable {
     /// committed after its session ended returns [`CommitReply::SessionEnded`].
     /// # Panics
     /// If the client id differs from the reply or the private index is inconsistent.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn commit_reply(
         &mut self,
         client_id: u128,
@@ -1271,6 +1356,10 @@ impl ClientTable {
     #[must_use]
     /// # Panics
     /// Only if the private index refers to an unoccupied slot.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn check_partition_request(
         &self,
         client_id: u128,
@@ -1315,6 +1404,10 @@ impl ClientTable {
     ///
     /// # Panics
     /// Only if the private index refers to an unoccupied slot.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub fn commit_partition_reply(
         &mut self,
         user_id: u32,
@@ -1372,6 +1465,10 @@ impl ClientTable {
     /// # Errors
     /// Returns an error for zero identities, a changed principal, or exhausted
     /// committed protection capacity.
+    #[expect(
+        clippy::expect_used,
+        reason = "the index maps each client to an occupied slot"
+    )]
     pub(crate) fn commit_request(
         &mut self,
         client_id: u128,
@@ -1424,7 +1521,7 @@ impl ClientTable {
                 capacity: self.clients_max,
             });
         };
-        self.index.insert(client_id, slot_idx);
+        let _: Option<usize> = self.index.insert(client_id, slot_idx);
         self.slots[slot_idx] = Some(ClientEntry::watermark_only(
             client_id, user_id, request, 1, commit_op,
         ));
@@ -1436,7 +1533,10 @@ impl ClientTable {
     ///
     /// # Errors
     /// Refuses duplicate identities, invalid capacity, inconsistent windows, or receipts.
-    #[allow(clippy::suspicious_operation_groupings)]
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "each check compares a different field of the receipt with its entry on purpose"
+    )]
     pub fn install_watermarks(
         &mut self,
         capacity: usize,
@@ -1674,21 +1774,31 @@ pub enum ClientTableWireError {
     BadMagic,
     /// Trailing hash does not match the content.
     ChecksumMismatch {
+        /// Checksum the trailer carries.
         expected: u64,
+        /// Checksum of the content.
         actual: u64,
     },
     /// Encoded entry count exceeds [`CLIENTS_TABLE_SLOT_MAX`], the allocation
     /// ceiling no valid table can reach.
     TooManyEntries {
+        /// Entry count the table would reach.
         count: u32,
+        /// Ceiling on the entry count.
         max: usize,
     },
     /// A cached reply's bytes do not parse as a valid reply message.
     InvalidReply,
+    /// A client's protection cannot be committed or installed: client id 0, a
+    /// different owner or session, or a receipt that is not a valid window.
     InvalidWatermark {
+        /// The client whose protection was refused.
         client_id: u128,
     },
+    /// A capacity of zero, above [`CLIENTS_TABLE_SLOT_MAX`], below the live
+    /// entries or unlike the committed one, or no free slot under it.
     InvalidCapacity {
+        /// The refused capacity.
         capacity: usize,
     },
     /// An entry carries an empty reply ring (violates the never-empty
@@ -1698,7 +1808,9 @@ pub enum ClientTableWireError {
     /// slot occupied but unindexed, which desynchronizes the capacity check in
     /// [`ClientTable::commit_register`] from the actual occupancy.
     DuplicateClientId {
+        /// Entry that repeats the client.
         slot: usize,
+        /// The repeated client id.
         client_id: u128,
     },
     /// A reply ring longer than [`REPLY_RING_CAPACITY`], which is every reply
@@ -1706,8 +1818,11 @@ pub enum ClientTableWireError {
     /// `u8`, and a peer that sends more replies than this crate transfers is
     /// reporting state this one cannot have produced.
     RingTooLong {
+        /// Entry with the long ring.
         slot: usize,
+        /// Replies the entry carries.
         len: u8,
+        /// Most replies an entry may carry.
         max: usize,
     },
 }
@@ -1777,7 +1892,11 @@ const ENCODED_ENTRY_FIXED_LEN: usize = size_of::<u128>()
 impl ClientTable {
     /// Encode committed capacity and session protection for state transfer.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "capacity is at most `CLIENTS_TABLE_SLOT_MAX` (2^16), an entry carries at most \
+                  `REPLY_RING_CAPACITY` replies, and a reply is a wire message with a `u32` size"
+    )]
     pub fn encode(&self) -> Vec<u8> {
         // Size exactly rather than guess: each cached reply is a full wire
         // message, so at the default client cap a guessed reservation is off by
@@ -2010,22 +2129,22 @@ impl ClientEntry {
         }
         let mut previous = None;
         for receipt in &self.ring {
-            let header = receipt.header();
-            if header.client != self.client_id
-                || header.commit < self.epoch
-                || header.request > self.watermark
-                || (header.request == REGISTER_REQUEST_ID
-                    && (header.operation != iggy_binary_protocol::Operation::Register
-                        || header.commit != self.epoch))
-                || (header.request != REGISTER_REQUEST_ID
-                    && header.operation == iggy_binary_protocol::Operation::Register)
+            let receipt_header = receipt.header();
+            if receipt_header.client != self.client_id
+                || receipt_header.commit < self.epoch
+                || receipt_header.request > self.watermark
+                || (receipt_header.request == REGISTER_REQUEST_ID
+                    && (receipt_header.operation != iggy_binary_protocol::Operation::Register
+                        || receipt_header.commit != self.epoch))
+                || (receipt_header.request != REGISTER_REQUEST_ID
+                    && receipt_header.operation == iggy_binary_protocol::Operation::Register)
                 || previous.is_some_and(|(request, commit)| {
-                    header.request <= request || header.commit <= commit
+                    receipt_header.request <= request || receipt_header.commit <= commit
                 })
             {
                 return false;
             }
-            previous = Some((header.request, header.commit));
+            previous = Some((receipt_header.request, receipt_header.commit));
         }
         true
     }
@@ -2035,6 +2154,10 @@ impl ClientEntry {
     /// # Panics
     /// Unreachable: registration seeds the ring and pops happen only when
     /// displaced by a newer push.
+    #[expect(
+        clippy::expect_used,
+        reason = "registration seeds the ring, and a pop only follows a newer push"
+    )]
     fn latest(&self) -> &CachedReply {
         self.ring
             .back()
@@ -2079,6 +2202,10 @@ impl ClientEntry {
     /// entries and this is a bounded walk of buffer lengths with no header
     /// casts, and it leaves no running total for the sites that write the ring
     /// to drift out of sync with.
+    #[expect(
+        clippy::expect_used,
+        reason = "the loop runs only while the ring holds more than `REPLY_RING_CAPACITY` replies"
+    )]
     fn trim_ring(&mut self) {
         let mut bytes: usize = self.ring.iter().map(CachedReply::byte_len).sum();
         while self.ring.len() > REPLY_RING_CAPACITY && bytes > REPLY_RING_RETENTION_BYTES {
@@ -2089,5 +2216,12 @@ impl ClientEntry {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "test fixtures cast small header sizes and table limits into wire fields"
+)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests;

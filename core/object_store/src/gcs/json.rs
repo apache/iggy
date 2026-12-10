@@ -195,7 +195,10 @@ fn parse_time(text: &str) -> Result<SystemTime, ObjectStoreError> {
         .map_err(|_| ObjectStoreError::Malformed(format!("time {text:?}")))
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference to the field, which is a reference"
+)]
 fn is_empty(metadata: &&UserMetadata) -> bool {
     metadata.is_empty()
 }

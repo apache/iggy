@@ -284,7 +284,7 @@ iggy client get 42
 
 ## cluster
 
-Cluster operations. Subcommands: `metadata` (alias `m`), `members` (alias `mem`), `operation` (alias `op`), `admit` (alias `a`) and `cancel`. Every subcommand but `metadata` needs the `manage_servers` permission.
+Every subcommand but `metadata` needs the `manage_servers` permission.
 
 ```bash
 iggy cluster metadata
@@ -303,15 +303,29 @@ iggy cluster operation --request-id 0123456789abcdef0123456789abcdef
 # name, replica plane IP and replica port
 iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090 --ttl 1h
 
-# Cancel a pending admission and revoke its grant
+iggy cluster move 0 0 1 0,1,3 --primary 3
+iggy cluster evacuate 2
+iggy cluster redistribute 3 4
+iggy cluster replace 2 5
+iggy cluster maintain 1
+iggy cluster promote-voters 3 4 --primary 0
+iggy cluster remove-voter 2 --primary 0
+
+# Cancel an admission, stop starting placement moves, or close maintenance
 iggy cluster cancel 42
 ```
 
 `members` and `operation` take the page flags of the other lists: `--limit N` prints at most N rows and ends with a `next: <CURSOR>` line when more follow, `--after <CURSOR>` prints the rows after that cursor, and without `--limit` the command reads every row. `members` also takes `--desc`. `operation` refuses it, because the partition groups of an operation follow in ascending namespace order only.
 
-`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings. `--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
+`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
+
+The IP given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that IP to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
+
+`--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
 
 To repeat a request whose reply was lost, repeat the original arguments with the printed `--request-id` and `--expires-at`, and the printed join secret in `--secret` or `IGGY_CLUSTER_JOIN_SECRET`. A fresh `admit` ignores `IGGY_CLUSTER_JOIN_SECRET` and mints a new secret, so a value still exported from an earlier admission does not match it. `--secret` wins over the variable. The retry returns the original operation and does not print the secret again. `--secret` and `--expires-at` require `--request-id`.
+
+Placement and voter changes print their request ID before sending, including with `--quiet`. If the reply is lost, repeat the same arguments with the printed `--request-id`. Use `cluster operation --request-id` to look up the result. Cancelling a placement lets moves already in progress finish.
 
 `cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
 
