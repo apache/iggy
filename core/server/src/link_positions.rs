@@ -144,6 +144,22 @@ pub trait PositionsSource {
         &'a self,
         request: &'a dyn Fn(SocketAddr) -> GetGeoPositionsRequest,
     ) -> LocalBoxFuture<'a, NodeReplies>;
+
+    /// Ask the node at `address` for a further page of its answer.
+    fn ask_node<'a>(
+        &'a self,
+        address: SocketAddr,
+        request: &'a GetGeoPositionsRequest,
+    ) -> LocalBoxFuture<'a, Result<GeoPositionsResponse, LinkError>>;
+}
+
+/// Why the answer of one node of a peer did not come whole.
+#[derive(Debug, thiserror::Error)]
+pub enum NodeAnswerError {
+    #[error(transparent)]
+    Link(#[from] LinkError),
+    #[error("a later page of the node's answer does not continue the earlier ones")]
+    BrokenPages,
 }
 
 /// The answer of each node of a peer, or why no node was asked.
@@ -164,6 +180,17 @@ impl PositionsSource for VerifiedLink {
         request: &'a dyn Fn(SocketAddr) -> GetGeoPositionsRequest,
     ) -> LocalBoxFuture<'a, NodeReplies> {
         Box::pin(self.link().call_each_node(GET_GEO_POSITIONS_CODE, request))
+    }
+
+    fn ask_node<'a>(
+        &'a self,
+        address: SocketAddr,
+        request: &'a GetGeoPositionsRequest,
+    ) -> LocalBoxFuture<'a, Result<GeoPositionsResponse, LinkError>> {
+        Box::pin(
+            self.link()
+                .call_node(GET_GEO_POSITIONS_CODE, address, request),
+        )
     }
 }
 
@@ -215,7 +242,7 @@ where
                 })
         },
         &settings.link_positions,
-        request.known_marker,
+        &request,
     )
 }
 
@@ -261,7 +288,7 @@ pub fn held_link_log(
     })
 }
 
-/// The answer to a request for a log that the topic `held` names here, after
+/// The answer to `request` for a log that the topic `held` names here, after
 /// `permitted` allowed the reads of its consumer offsets.
 ///
 /// # Errors
@@ -271,14 +298,14 @@ pub fn answer(
     held: Option<(usize, usize, LinkLog)>,
     permitted: impl FnOnce(usize, usize) -> Result<(), IggyError>,
     board: &LinkPositions,
-    known_marker: u64,
+    request: &GetGeoPositionsRequest,
 ) -> Result<GeoPositionsResponse, IggyError> {
     let Some((stream_id, topic_id, link)) = held else {
         return Ok(GeoPositionsResponse::NotHeld);
     };
     permitted(stream_id, topic_id)?;
     board
-        .answer(&link, known_marker)
+        .answer(&link, request.known_marker, request.from_partition_id)
         .map_err(|_| IggyError::TransientNotAccepted)
 }
 
@@ -306,27 +333,7 @@ pub async fn read_peer(
         }
         asked.push(link);
     }
-    let requests: Vec<_> = asked
-        .iter()
-        .map(|link| {
-            move |address: SocketAddr| GetGeoPositionsRequest {
-                origin: link.log.origin.clone(),
-                stream_id: link.log.stream_id,
-                topic_id: link.log.topic_id,
-                created_revision: link.log.created_revision,
-                origin_cluster_uid: link.origin_cluster_uid,
-                known_marker: known
-                    .get(&((*link).clone(), address))
-                    .map_or(0, |(marker, _)| *marker),
-            }
-        })
-        .collect();
-    let replies = join_all(
-        requests
-            .iter()
-            .map(|request| source.ask_each_node(request as &dyn Fn(_) -> _)),
-    )
-    .await;
+    let replies = ask_for_logs(source, &asked, known).await;
     if !source.is_current() {
         return Err(LinkPassError::SessionChanged);
     }
@@ -346,7 +353,9 @@ pub async fn read_peer(
             let key = (link.clone(), address);
             match reply {
                 Ok(GeoPositionsResponse::NotHeld) => pass.answered += 1,
-                Ok(GeoPositionsResponse::Positions { marker, partitions }) => {
+                Ok(GeoPositionsResponse::Positions {
+                    marker, partitions, ..
+                }) => {
                     pass.answered += 1;
                     pass.answers.insert(key, (marker, from_wire(partitions)));
                 }
@@ -390,6 +399,90 @@ pub async fn read_peer(
         return Err(LinkPassError::Link(error));
     }
     Ok(pass)
+}
+
+/// The whole answer of each node of the peer for each of `logs`, or why no
+/// node was asked for a log.
+async fn ask_for_logs(
+    source: &impl PositionsSource,
+    logs: &[&LinkLog],
+    known: &NodeAnswers,
+) -> Vec<Result<Vec<(SocketAddr, Result<GeoPositionsResponse, NodeAnswerError>)>, LinkError>> {
+    let requests: Vec<_> = logs
+        .iter()
+        .map(|link| {
+            move |address: SocketAddr| GetGeoPositionsRequest {
+                origin: link.log.origin.clone(),
+                stream_id: link.log.stream_id,
+                topic_id: link.log.topic_id,
+                created_revision: link.log.created_revision,
+                origin_cluster_uid: link.origin_cluster_uid,
+                known_marker: known
+                    .get(&((*link).clone(), address))
+                    .map_or(0, |(marker, _)| *marker),
+                from_partition_id: 0,
+            }
+        })
+        .collect();
+    join_all(requests.iter().map(|request| async move {
+        let replies = source.ask_each_node(request as &dyn Fn(_) -> _).await?;
+        Ok(
+            join_all(replies.into_iter().map(|(address, first)| async move {
+                let whole = whole_answer(source, &request(address), address, first).await;
+                (address, whole)
+            }))
+            .await,
+        )
+    }))
+    .await
+}
+
+/// The answer `first` of the node at `address` to `request`, with the
+/// further pages it names.
+///
+/// The first page's marker stands for the whole answer. A later page can
+/// come from newer positions, whose marker differs, so the next pass asks
+/// for all of it again.
+async fn whole_answer(
+    source: &impl PositionsSource,
+    request: &GetGeoPositionsRequest,
+    address: SocketAddr,
+    first: Result<GeoPositionsResponse, LinkError>,
+) -> Result<GeoPositionsResponse, NodeAnswerError> {
+    let (marker, mut partitions, mut next_partition_id) = match first? {
+        GeoPositionsResponse::Positions {
+            marker,
+            partitions,
+            next_partition_id,
+        } => (marker, partitions, next_partition_id),
+        other => return Ok(other),
+    };
+    while let Some(from_partition_id) = next_partition_id {
+        let next = GetGeoPositionsRequest {
+            known_marker: 0,
+            from_partition_id,
+            ..request.clone()
+        };
+        match source.ask_node(address, &next).await? {
+            GeoPositionsResponse::Positions {
+                partitions: page,
+                next_partition_id: after,
+                ..
+            } if page
+                .first()
+                .is_none_or(|first| first.partition_id >= from_partition_id) =>
+            {
+                partitions.extend(page);
+                next_partition_id = after;
+            }
+            _ => return Err(NodeAnswerError::BrokenPages),
+        }
+    }
+    Ok(GeoPositionsResponse::Positions {
+        marker,
+        partitions,
+        next_partition_id: None,
+    })
 }
 
 /// Keep what the last pass held of `link` for the next one.
@@ -761,6 +854,7 @@ mod tests {
             created_revision: OWN_REVISION,
             origin_cluster_uid: OWN_CLUSTER,
             known_marker: 0,
+            from_partition_id: 0,
         }
     }
 
@@ -772,6 +866,7 @@ mod tests {
             created_revision: PEER_REVISION,
             origin_cluster_uid: PEER_CLUSTER,
             known_marker: 0,
+            from_partition_id: 0,
         }
     }
 
@@ -895,7 +990,7 @@ mod tests {
             held(LINKED, &shadow_request()),
             |stream_id, topic_id| permissioner.get_consumer_offset(USER, stream_id, topic_id),
             board,
-            0,
+            &shadow_request(),
         )
     }
 
@@ -979,7 +1074,7 @@ mod tests {
             None,
             |_, _| Err(IggyError::Unauthorized),
             &LinkPositions::default(),
-            0,
+            &shadow_request(),
         );
         assert_eq!(response, Ok(GeoPositionsResponse::NotHeld));
     }
@@ -1036,6 +1131,16 @@ mod tests {
                 .collect();
             Box::pin(std::future::ready(Ok(replies)))
         }
+
+        fn ask_node<'a>(
+            &'a self,
+            address: SocketAddr,
+            request: &'a GetGeoPositionsRequest,
+        ) -> LocalBoxFuture<'a, Reply> {
+            let reply = (self.answer)(address, request);
+            self.asked.borrow_mut().push((address, request.clone()));
+            Box::pin(std::future::ready(reply))
+        }
     }
 
     fn node(port: u16) -> SocketAddr {
@@ -1059,6 +1164,7 @@ mod tests {
                 partition_id: 0,
                 entries: vec![entry(GeoHolder::Group("billing".to_owned()), offset)],
             }],
+            next_partition_id: None,
         }
     }
 
@@ -1156,6 +1262,70 @@ mod tests {
         );
     }
 
+    /// A page of the group `billing` at `offset` on `partition_id`.
+    fn page(
+        marker: u64,
+        partition_id: u32,
+        offset: u64,
+        next: Option<u32>,
+    ) -> GeoPositionsResponse {
+        GeoPositionsResponse::Positions {
+            marker,
+            partitions: vec![GeoPartitionPositions {
+                partition_id,
+                entries: vec![entry(GeoHolder::Group("billing".to_owned()), offset)],
+            }],
+            next_partition_id: next,
+        }
+    }
+
+    #[compio::test]
+    async fn given_an_answer_in_pages_when_reading_should_fetch_every_page_before_covering_the_log()
+    {
+        let peer = FakePeer::new(|_, request| match request.from_partition_id {
+            0 => Ok(page(11, 0, 5, Some(3))),
+            3 => Ok(page(12, 3, 6, Some(7))),
+            _ => Ok(page(12, 7, 8, None)),
+        });
+
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+
+        let covered = &pass.covered[&shadow_link()];
+        assert_eq!(covered.keys().copied().collect::<Vec<_>>(), [0, 3, 7]);
+        assert_eq!(covered[&7][&billing()], at(8));
+        assert_eq!(pass.answers[&(shadow_link(), node(1))].0, 11);
+        let asked: Vec<_> = peer
+            .asked
+            .borrow()
+            .iter()
+            .filter(|(address, _)| *address == node(1))
+            .map(|(_, request)| (request.from_partition_id, request.known_marker))
+            .collect();
+        assert_eq!(asked, [(0, 0), (3, 0), (7, 0)]);
+    }
+
+    #[compio::test]
+    async fn given_a_page_that_fails_when_reading_should_leave_the_log_uncovered() {
+        let peer = FakePeer::new(|_, request| match request.from_partition_id {
+            0 => Ok(page(11, 0, 5, Some(3))),
+            _ => Err(LinkError::Timeout),
+        });
+        let broken = FakePeer::new(|_, request| match request.from_partition_id {
+            0 => Ok(page(11, 4, 5, Some(5))),
+            _ => Ok(page(11, 2, 6, None)),
+        });
+
+        for peer in [peer, broken] {
+            let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+                .await
+                .unwrap();
+            assert!(pass.covered.is_empty());
+            assert_eq!((pass.answered, pass.failed), (0, 2));
+        }
+    }
+
     #[compio::test]
     async fn given_nodes_that_hold_no_topic_of_the_log_when_reading_should_cover_it_with_no_positions()
      {
@@ -1219,6 +1389,7 @@ mod tests {
                         entry(GeoHolder::Group(format!("{LINK_GROUP_PREFIX}dc-c")), 8),
                     ],
                 }],
+                next_partition_id: None,
             })
         });
 
@@ -1246,6 +1417,13 @@ mod tests {
                 &'a self,
                 _: &'a dyn Fn(SocketAddr) -> GetGeoPositionsRequest,
             ) -> LocalBoxFuture<'a, NodeReplies> {
+                Box::pin(std::future::ready(Err(LinkError::Unreachable)))
+            }
+            fn ask_node<'a>(
+                &'a self,
+                _: SocketAddr,
+                _: &'a GetGeoPositionsRequest,
+            ) -> LocalBoxFuture<'a, Reply> {
                 Box::pin(std::future::ready(Err(LinkError::Unreachable)))
             }
         }

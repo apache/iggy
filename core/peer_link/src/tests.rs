@@ -757,6 +757,45 @@ async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node
 }
 
 #[compio::test]
+async fn given_a_cluster_of_nodes_when_calling_one_node_should_ask_only_that_node() {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let node = |replica: u8| {
+        let addresses = Rc::clone(&addresses);
+        move |request: &Request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 0))),
+            GET_GEO_POSITIONS_CODE => Some(Answer::Payload(vec![replica])),
+            _ => None,
+        }
+    };
+    let nodes = [
+        FakePeer::start(node(0)).await,
+        FakePeer::start(node(1)).await,
+    ];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    let link = link_to(&nodes[0]);
+    link.connect().await.unwrap();
+
+    let answer: Text = link
+        .call_node(GET_GEO_POSITIONS_CODE, nodes[1].address, &text("next page"))
+        .await
+        .unwrap();
+    let unlisted = link
+        .call_node::<_, Text>(
+            GET_GEO_POSITIONS_CODE,
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            &text("next page"),
+        )
+        .await;
+
+    assert_eq!(answer, Text(vec![1]));
+    assert!(matches!(unlisted, Err(LinkError::Unreachable)));
+    assert!(nodes[0].with_code(GET_GEO_POSITIONS_CODE).is_empty());
+    assert_eq!(nodes[1].with_code(GET_GEO_POSITIONS_CODE).len(), 1);
+}
+
+#[compio::test]
 async fn given_a_cluster_of_one_when_calling_each_node_should_ask_the_node_it_reached() {
     let peer = FakePeer::start(|request| {
         (request.code == GET_GEO_POSITIONS_CODE).then(|| Answer::Payload(b"one".to_vec()))

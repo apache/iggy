@@ -460,6 +460,31 @@ impl PeerLink {
             })
             .collect())
     }
+
+    /// Sends a request of command `code` to the node at `address`, one that
+    /// [`Self::call_each_node`] answered for, and decodes the reply as `S`.
+    /// The call does not retry.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Unreachable`] when the roster no longer lists the
+    /// node, else the error of the request.
+    pub async fn call_node<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        address: SocketAddr,
+        request: &R,
+    ) -> Result<S, LinkError> {
+        let deadline = self.deadline();
+        let node = self
+            .roster_nodes()
+            .into_iter()
+            .find(|node| node.address == address)
+            .ok_or(LinkError::Unreachable)?;
+        let payload = self
+            .node_request(&node, code, self.read_context(), (request, None), deadline)
+            .await?;
+        Ok(S::decode_from(payload.bytes())?)
+    }
 }
 
 /// The targets of a fetch that one node serves.

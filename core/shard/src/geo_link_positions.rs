@@ -37,7 +37,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use iggy_binary_protocol::responses::consumer_offsets::geo_positions::positions_marker;
+use iggy_binary_protocol::responses::consumer_offsets::geo_positions::{
+    GEO_POSITIONS_PAGE_BYTES, positions_marker,
+};
 use iggy_binary_protocol::responses::consumer_offsets::{
     GeoHolder, GeoPartitionPositions, GeoPositionEntry, GeoPositionValue, GeoPositionsResponse,
 };
@@ -263,7 +265,8 @@ impl LinkPositions {
     }
 
     /// The answer to a `GetGeoPositions` request for `link` from a caller
-    /// that holds the answer of `known_marker`.
+    /// that holds the answer of `known_marker`: the page of the partitions
+    /// from `from_partition_id`, see [`GEO_POSITIONS_PAGE_BYTES`].
     ///
     /// # Errors
     /// [`LinkPositionsNotReady`] until the first round of every log ended.
@@ -271,6 +274,7 @@ impl LinkPositions {
         &self,
         link: &LinkLog,
         known_marker: u64,
+        from_partition_id: u32,
     ) -> Result<GeoPositionsResponse, LinkPositionsNotReady> {
         let board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
         if !board.ready {
@@ -283,13 +287,39 @@ impl LinkPositions {
         if marker == known_marker {
             return Ok(GeoPositionsResponse::Unchanged { marker });
         }
-        let partitions = board
+        let held = board
             .logs
             .get(link)
-            .map_or_else(Vec::new, |held| held.partitions.clone());
+            .map_or(&[][..], |held| held.partitions.as_slice());
+        let (partitions, next_partition_id) = page(held, from_partition_id);
         drop(board);
-        Ok(GeoPositionsResponse::Positions { marker, partitions })
+        Ok(GeoPositionsResponse::Positions {
+            marker,
+            partitions,
+            next_partition_id,
+        })
     }
+}
+
+/// The partitions of `held` from `from_partition_id` that fit one answer,
+/// at least one, with the id the next page starts from.
+fn page(
+    held: &[GeoPartitionPositions],
+    from_partition_id: u32,
+) -> (Vec<GeoPartitionPositions>, Option<u32>) {
+    let start = held.partition_point(|partition| partition.partition_id < from_partition_id);
+    let rest = &held[start..];
+    let mut size = 0;
+    let mut end = 0;
+    for partition in rest {
+        size += partition.encoded_size();
+        if end > 0 && size > GEO_POSITIONS_PAGE_BYTES {
+            break;
+        }
+        end += 1;
+    }
+    let next_partition_id = rest.get(end).map(|partition| partition.partition_id);
+    (rest[..end].to_vec(), next_partition_id)
 }
 
 /// The positions of a log as `GetGeoPositions` carries them, without the
@@ -369,6 +399,7 @@ pub fn without_link_holders(
 
 #[cfg(test)]
 mod tests {
+    use iggy_binary_protocol::WireEncode;
     use iggy_common::LINK_GROUP_PREFIX;
 
     use super::*;
@@ -406,17 +437,62 @@ mod tests {
 
     fn positions_of(response: GeoPositionsResponse) -> (u64, LogPositions) {
         match response {
-            GeoPositionsResponse::Positions { marker, partitions } => {
-                (marker, from_wire(partitions))
-            }
+            GeoPositionsResponse::Positions {
+                marker,
+                partitions,
+                next_partition_id: None,
+            } => (marker, from_wire(partitions)),
             other => panic!("expected positions, got {other:?}"),
         }
     }
 
     #[test]
+    fn given_a_log_larger_than_a_page_when_answering_should_hand_it_out_in_pages_under_the_bound() {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1)]);
+        let holders: BTreeMap<_, _> = (0..8_000)
+            .map(|index| (PositionHolder::Group(format!("{index:0>250}")), at(index)))
+            .collect();
+        let positions: LogPositions = (0..5).map(|id| (id, holders.clone())).collect();
+        board.record(BTreeMap::from([(link(1), positions.clone())]), &held);
+
+        let mut collected = LogPositions::new();
+        let mut markers = BTreeSet::new();
+        let mut from = 0;
+        let mut pages = 0;
+        loop {
+            let response = board.answer(&link(1), 0, from).unwrap();
+            assert!(response.encoded_size() <= GEO_POSITIONS_PAGE_BYTES + 64);
+            let GeoPositionsResponse::Positions {
+                marker,
+                partitions,
+                next_partition_id,
+            } = response
+            else {
+                panic!("expected positions");
+            };
+            pages += 1;
+            markers.insert(marker);
+            collected.extend(from_wire(partitions));
+            match next_partition_id {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(collected, positions);
+        let marker = markers.pop_first().unwrap();
+        assert_eq!(
+            board.answer(&link(1), marker, 3).unwrap(),
+            GeoPositionsResponse::Unchanged { marker }
+        );
+    }
+
+    #[test]
     fn given_no_round_yet_when_answering_should_refuse() {
         let board = LinkPositions::default();
-        assert_eq!(board.answer(&link(1), 0), Err(LinkPositionsNotReady));
+        assert_eq!(board.answer(&link(1), 0, 0), Err(LinkPositionsNotReady));
     }
 
     #[test]
@@ -427,17 +503,17 @@ mod tests {
             BTreeMap::from([(link(1), partition(&[(billing(), at(7))]))]),
             &held,
         );
-        let (marker, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(7))]));
         assert_eq!(
-            board.answer(&link(1), marker).unwrap(),
+            board.answer(&link(1), marker, 0).unwrap(),
             GeoPositionsResponse::Unchanged { marker }
         );
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(8))]))]),
             &held,
         );
-        let (changed, positions) = positions_of(board.answer(&link(1), marker).unwrap());
+        let (changed, positions) = positions_of(board.answer(&link(1), marker, 0).unwrap());
         assert_ne!(changed, marker);
         assert_eq!(positions, partition(&[(billing(), at(8))]));
     }
@@ -446,7 +522,7 @@ mod tests {
     fn given_a_log_the_node_leads_nothing_of_when_answering_should_hand_out_no_positions() {
         let board = LinkPositions::default();
         board.record(BTreeMap::new(), &BTreeSet::from([link(1)]));
-        let (marker, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert!(positions.is_empty());
         assert_ne!(marker, 0);
     }
@@ -462,7 +538,7 @@ mod tests {
             BTreeMap::from([(link(1), partition(&[(billing(), at(5))]))]),
             &held,
         );
-        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions[&0][&billing()], at(5));
         assert_eq!(positions[&1][&billing()], at(4));
     }
@@ -475,7 +551,7 @@ mod tests {
             &BTreeSet::from([link(1)]),
         );
         board.record(BTreeMap::new(), &BTreeSet::new());
-        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert!(positions.is_empty());
     }
 
@@ -490,7 +566,7 @@ mod tests {
             origin_cluster_uid: 0xB,
             ..link(1)
         };
-        let (_, positions) = positions_of(board.answer(&rebuilt, 0).unwrap());
+        let (_, positions) = positions_of(board.answer(&rebuilt, 0, 0).unwrap());
         assert!(positions.is_empty());
     }
 
@@ -505,7 +581,7 @@ mod tests {
             )]),
             &held,
         );
-        let (_, positions) = positions_of(board.answer(&link(1), 0).unwrap());
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(3))]));
     }
 
