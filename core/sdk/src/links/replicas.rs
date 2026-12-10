@@ -175,6 +175,9 @@ struct LinksShared {
     /// this lock, never under it.
     table: Mutex<Table>,
     dial_permits: Semaphore,
+    /// One move to shared memory at a time, so a slot sees the claim of
+    /// [`Table::ipc_replica`] before it asks its server for a link.
+    ipc_turn: Semaphore,
     coordinator: ConnectCoordinator,
     /// Wakes a sweep in the pause between two passes when a disconnect or a
     /// shutdown stops it. Notified under the table lock, together with the
@@ -203,11 +206,16 @@ struct Table {
     /// The cluster name of the last roster, which names the shared memory
     /// link of each replica.
     cluster_name: String,
+    /// The replica whose slot moved to a shared memory link. A client shares
+    /// a host with at most one server of a cluster, so only the first slot
+    /// that moves keeps the link. The claim stays until a disconnect.
+    ipc_replica: Option<u8>,
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
     retired: Vec<RetiredLink>,
-    /// The TCP links that started to serve: a slot link at its install, and
-    /// the bootstrap link of a sweep.
+    /// The TCP links that started to serve: a link of the slot of
+    /// [`Self::ipc_replica`] at its install, and the bootstrap link of a
+    /// sweep.
     tcp_link_starts: u64,
 }
 
@@ -314,6 +322,7 @@ impl ReplicaLinks {
             metadata_primary: None,
             roster: Vec::new(),
             cluster_name: String::new(),
+            ipc_replica: None,
             retired: Vec::new(),
             tcp_link_starts: 0,
         };
@@ -325,6 +334,7 @@ impl ReplicaLinks {
                 session,
                 table: Mutex::new(table),
                 dial_permits: Semaphore::new(MAX_CONCURRENT_DIALS),
+                ipc_turn: Semaphore::new(1),
                 coordinator: ConnectCoordinator::new(),
                 sweep_stop: Notify::new(),
                 ready_links: watch::Sender::new(()),
@@ -522,29 +532,25 @@ impl ReplicaLinks {
             .collect()
     }
 
-    /// Whether the roster names at least one replica, every replica has a
-    /// link that serves the session over shared memory, and no bootstrap link
-    /// is left. A bootstrap link never moves, and it carries the requests to
-    /// the metadata primary while no slot link does.
+    /// Whether the slot of [`Table::ipc_replica`] has a link that serves the
+    /// session over shared memory.
     #[cfg(any(test, feature = "ipc"))]
     pub(crate) fn uses_ipc(&self) -> bool {
         let epoch = self.shared.session.epoch();
         let table = self.shared.table();
         // A pattern, not `==`: an expression would construct the variant, and
         // its `expect(dead_code)` must hold in a build without the link.
-        table.bootstrap.is_none()
-            && !table.slots.is_empty()
-            && table.slots.values().all(|slot| {
-                slot.link.as_ref().is_some_and(|ready| {
-                    serves(ready, epoch)
-                        && matches!(ready.link.transport(), Transport::SharedMemory)
-                })
+        table
+            .ipc_replica
+            .and_then(|id| table.slots.get(&id)?.link.as_ref())
+            .is_some_and(|ready| {
+                serves(ready, epoch) && matches!(ready.link.transport(), Transport::SharedMemory)
             })
     }
 
-    /// The TCP links that started to serve since the links were created. A
-    /// slot whose shared memory link closed serves on a new TCP link until
-    /// it moves again, and so does a replica that a new roster names.
+    /// The TCP links that started to serve since the links were created, see
+    /// [`Table::tcp_link_starts`]. The slot of the shared memory link serves
+    /// on a new TCP link after that link closed, until it moves again.
     #[cfg(any(test, feature = "ipc"))]
     pub(crate) fn tcp_link_starts(&self) -> u64 {
         self.shared.table().tcp_link_starts
@@ -1483,7 +1489,10 @@ impl LinksShared {
         });
         let peer = link.peer();
         let replicas = table.replicas_linked_to(peer);
-        table.count_tcp_start(&link);
+        if matches!(link.transport(), Transport::SharedMemory) {
+            table.ipc_replica = Some(id);
+        }
+        table.count_slot_tcp_start(id, &link);
         let retired = if table.metadata_primary == Some(id) {
             table.retire_bootstrap()
         } else {
@@ -1585,8 +1594,8 @@ impl LinksShared {
 
     /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
     /// the bound session, and returns the installed link. `None` when no later
-    /// attempt on `tcp` can pass. It never signs in and never resets the
-    /// session.
+    /// attempt on `tcp` can pass, as when another slot holds the claim of
+    /// [`Table::ipc_replica`]. It never signs in and never resets the session.
     async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
         let ipc_name = self.dialer.ipc_name()?;
         let Transport::Tcp { peer } = tcp.transport() else {
@@ -1598,6 +1607,14 @@ impl LinksShared {
             if !epoch.bound || self.bound_fence(tcp) != Some(epoch.fence) {
                 epochs.changed().await.ok()?;
                 continue;
+            }
+            let turn = self.ipc_turn.acquire().await.ok()?;
+            if self
+                .table()
+                .ipc_replica
+                .is_some_and(|claimed| claimed != id)
+            {
+                return None;
             }
             let client_id = self.session.identity().ok()?.client_id;
             let cluster_name = self.table().cluster_name.clone();
@@ -1641,6 +1658,7 @@ impl LinksShared {
                     "Replica {id} asks for a shared memory link again in {IPC_RETRY_INTERVAL:?}: {reason}"
                 ),
             }
+            drop(turn);
             sleep(IPC_RETRY_INTERVAL).await;
         }
     }
@@ -1757,6 +1775,14 @@ impl Table {
         }
     }
 
+    /// Counts the TCP link that slot `id` installs, if `id` holds the claim
+    /// on the shared memory link.
+    fn count_slot_tcp_start(&mut self, id: u8, link: &Link) {
+        if self.ipc_replica == Some(id) && matches!(link.transport(), Transport::Tcp { .. }) {
+            self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
+        }
+    }
+
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
         self.bootstrap
             .as_ref()
@@ -1789,6 +1815,7 @@ impl Table {
     /// holds, for the caller to close.
     fn clear(&mut self) -> Vec<Arc<Link>> {
         self.metadata_primary = None;
+        self.ipc_replica = None;
         let slots = std::mem::take(&mut self.slots)
             .into_values()
             .filter_map(|slot| {

@@ -141,24 +141,26 @@ impl TcpClient {
         })
     }
 
-    /// Whether the connection to every replica of the cluster uses the shared
-    /// memory link. A replica that is down or still connecting makes it false,
-    /// and a replica on another host keeps it false. A connection that comes
-    /// up later, for example after a reconnect, starts on TCP, so the result
-    /// can turn false until it moves. Always false on a system that is not
-    /// Linux.
+    /// Whether the connection to the server on the host of this client uses
+    /// the shared memory link. A client moves at most one connection, the
+    /// first one whose server accepts the move, because it shares a host with
+    /// at most one server of the cluster. The connections to the other
+    /// servers stay on TCP. False before the move, while that connection is
+    /// down or back on TCP, and always on a system that is not Linux.
     #[cfg(feature = "ipc")]
     #[must_use]
     pub fn uses_ipc(&self) -> bool {
         self.driver.links().uses_ipc()
     }
 
-    /// The number of TCP links of this client that started to serve a
-    /// connection, since the client was created. A connection whose shared
-    /// memory link closed serves on a new TCP link until it moves again, and
-    /// so does the connection to a replica that the client finds later. So a
-    /// count that grows between two calls shows a connection that used TCP
-    /// in between, also when [`Self::uses_ipc`] returns true at both calls.
+    /// The number of TCP links that started to serve the connection that
+    /// moved to the shared memory link, from its move on, and the first link
+    /// of each connect and of each reconnect after all connections of the
+    /// client closed. That connection serves on
+    /// a new TCP link after its shared memory link closed, until it moves
+    /// again. So a count that grows between two calls shows that the
+    /// connection used TCP in between, also when [`Self::uses_ipc`] returns
+    /// true at both calls.
     #[cfg(feature = "ipc")]
     #[must_use]
     pub fn tcp_link_starts(&self) -> u64 {

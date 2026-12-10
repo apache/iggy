@@ -645,7 +645,7 @@ check's and the bridge's alike, and are refused while neither SASL nor the bridg
 | `IGGY_KAFKA_IGGY_TLS_ENABLED` | `false` | Encrypt the gateway's connections to Iggy (`true` or `false`, nothing else). Required if the Iggy server only accepts TLS, otherwise the bridge fails to connect and every verification fails as unreachable |
 | `IGGY_KAFKA_IGGY_TLS_DOMAIN` | derived from the address | Name checked against the Iggy server certificate |
 | `IGGY_KAFKA_IGGY_TLS_CA_FILE` | SDK bundled roots | PEM roots to trust. Note the SDK does not use the system trust store |
-| `IGGY_KAFKA_IGGY_IPC_ENABLED` | `true` on Linux without `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, `false` otherwise | Bridge clients only. Move each connection to the shared memory link of an Iggy server on the same host (`true` or `false`, nothing else). Linux only |
+| `IGGY_KAFKA_IGGY_IPC_ENABLED` | `true` on Linux without `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, `false` otherwise | Bridge clients only. Move the connection to the Iggy server on the same host to its shared memory link (`true` or `false`, nothing else). Linux only |
 | `IGGY_KAFKA_IGGY_IPC_NAME` | empty | Bridge clients only. The `ipc.name` of the Iggy server: at most 64 ASCII letters, digits, `-` or `_`. Empty names the link by the TCP port that the bridge dials |
 
 On the host of the Iggy server, each bridge client signs in over TCP and then moves to the shared

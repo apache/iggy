@@ -37,8 +37,8 @@ pub struct BatchMetrics {
 pub trait BenchmarkInit: Send + Sync {
     async fn setup(&mut self) -> Result<(), IggyError>;
 
-    /// Returns once every connection of the client that `setup` signed in uses the shared
-    /// memory link, when the run asked for the link, and keeps the monitor of the link for
+    /// Returns once the client that `setup` signed in uses the shared memory link for its
+    /// connection to the server on its host, when the run asked for the link, and keeps the monitor of the link for
     /// [`Self::ensure_uses_ipc`]. A client that reads in the background starts its reads at
     /// the end of this call, after the wait. `actor` and `actor_id` name the client in the log.
     async fn wait_until_uses_ipc(

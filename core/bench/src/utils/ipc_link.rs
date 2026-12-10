@@ -48,12 +48,13 @@ pub struct IpcMonitor {
     starts: u64,
 }
 
-/// Returns once every connection of `client` uses the shared memory link.
+/// Returns once `client` uses the shared memory link for its connection to the
+/// server on its host.
 /// `actor` and `actor_id` name the client in the log.
 ///
 /// # Errors
-/// [`IggyError::CannotEstablishConnection`] when a connection still uses TCP
-/// at `deadline`.
+/// [`IggyError::CannotEstablishConnection`] when that connection still uses
+/// TCP at `deadline`.
 pub async fn wait_until_client_uses_link(
     client: &IggyClient,
     deadline: Instant,
@@ -66,9 +67,9 @@ pub async fn wait_until_client_uses_link(
 }
 
 impl IpcMonitor {
-    /// Fails when a connection of the client used TCP after the wait: it uses
-    /// TCP now, or a TCP link of the client started, also when the connection
-    /// moved to a new shared memory link since. `actor` and `actor_id` name
+    /// Fails when the connection on the shared memory link used TCP after the
+    /// wait: it uses TCP now, or a TCP link of it started, also when it moved
+    /// to a new shared memory link since. `actor` and `actor_id` name
     /// the client in the log.
     ///
     /// # Errors
@@ -78,14 +79,14 @@ impl IpcMonitor {
             return Ok(());
         }
         error!(
-            "{actor} #{actor_id} stops the run: a connection of its client used TCP after the wait for the shared memory link, so its last batch can have used TCP."
+            "{actor} #{actor_id} stops the run: the connection of its client on the shared memory link used TCP after the wait for the link, so its last batch can have used TCP."
         );
         Err(IggyError::CannotEstablishConnection)
     }
 }
 
-/// The TCP links of `client` that started so far, if every connection of
-/// `client` uses the shared memory link now. The count comes before the look
+/// The TCP links of `client` that started so far, if `client` uses the shared
+/// memory link now. The count comes before the look
 /// at the connections, so every start after a wait that ends here shows in a
 /// later count.
 async fn tcp_link_starts(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
@@ -119,7 +120,7 @@ where
         }
         if Instant::now() >= deadline {
             error!(
-                "{actor} #{actor_id} stays on TCP: a connection of its client does not use the shared memory link within {IPC_MOVE_TIMEOUT:?}. The SDK logs why each connection stays on TCP, as \"Replica N stays on TCP: <reason>\"."
+                "{actor} #{actor_id} stays on TCP: its client does not use the shared memory link within {IPC_MOVE_TIMEOUT:?}. The SDK logs why each connection stays on TCP, as \"Replica N stays on TCP: <reason>\"."
             );
             return Err(IggyError::CannotEstablishConnection);
         }

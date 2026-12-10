@@ -17,7 +17,7 @@
 
 //! The move of a slot from its TCP link to a shared memory link.
 
-use super::tests::{BALANCER, slot_task_runs};
+use super::tests::slot_task_runs;
 use super::*;
 use crate::driver::{OperationDriver, PartitionTarget, RequestTarget};
 use crate::links::dial::test_support::{
@@ -72,7 +72,7 @@ fn scripted(links: &ReplicaLinks) -> &ScriptedDialer {
 }
 
 /// Links whose TCP links to replica `id` get `answers` to their upgrade
-/// attempts. The links of other replicas try too, and their attempts hang.
+/// attempts. The links of other replicas try too, and stay on TCP.
 fn upgrading(
     cluster: &Arc<FakeCluster>,
     id: u8,
@@ -675,105 +675,81 @@ async fn given_a_dialer_that_offers_no_upgrade_when_links_are_bound_should_not_t
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_two_tcp_links_when_both_move_to_shared_memory_should_report_the_link_only_after_the_moves()
- {
+async fn given_a_replica_on_another_host_when_the_local_replica_moves_should_report_the_link() {
     let cluster = FakeCluster::new(2);
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
     assert!(!links.uses_ipc(), "no link is ready");
 
     links.connect().await.unwrap();
     eventually("both slots are ready", || links.ready_replicas() == [0, 1]).await;
-    assert!(is_tcp(&links, 0) && is_tcp(&links, 1));
     assert!(!links.uses_ipc(), "both slots are on TCP");
-    eventually("both slots move to shared memory", || {
-        is_shared_memory(&links, 0) && is_shared_memory(&links, 1)
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
     })
     .await;
 
     assert!(links.uses_ipc());
+    assert!(is_tcp(&links, 0));
 }
 
+/// Servers of one cluster share a host only in a test. The moves take turns,
+/// so only one server sets up a link.
 #[tokio::test(start_paused = true)]
-async fn given_two_replicas_when_the_second_stays_on_tcp_should_not_report_the_link() {
-    let cluster = FakeCluster::new(2);
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::StayOnTcp]);
-
-    links.connect().await.unwrap();
-    eventually("slot 0 moves and slot 1 stays on TCP", || {
-        is_shared_memory(&links, 0) && attempts(&links, 1).len() == 1 && is_tcp(&links, 1)
-    })
-    .await;
-
-    assert!(!links.uses_ipc());
-}
-
-/// A replica that is down has no link, so the move of the other replica is
-/// not enough.
-#[tokio::test(start_paused = true)]
-async fn given_two_replicas_when_the_second_is_down_should_report_the_link_only_after_it_comes_up_and_moves()
+async fn given_two_replicas_that_offer_the_link_when_one_moves_should_keep_the_other_on_tcp_without_an_attempt()
  {
     let cluster = FakeCluster::new(2);
-    cluster.down.lock().unwrap().insert(endpoint(1));
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link]);
+    let links = upgrading(&cluster, 0, [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
 
+    links.connect().await.unwrap();
+    eventually("one slot moves to shared memory", || links.uses_ipc()).await;
+    sleep(QUIET).await;
+
+    let (moved, stayed) = if is_shared_memory(&links, 0) {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    assert!(is_tcp(&links, stayed), "replica {stayed} stays on TCP");
+    assert_eq!(attempts(&links, moved).len(), 1);
+    assert!(attempts(&links, stayed).is_empty());
+    assert_eq!(cluster.open_connections(&shm(stayed)), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_slot_on_shared_memory_when_the_client_connects_again_should_let_another_replica_move()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
     links.connect().await.unwrap();
     eventually("slot 0 moves to shared memory", || {
         is_shared_memory(&links, 0)
     })
     .await;
-    assert!(slot_link(&links, 1).is_none(), "replica 1 is down");
-    assert!(
-        links.shared.table().bootstrap.is_none(),
-        "slot 0 took over the bootstrap link"
-    );
-    assert!(!links.uses_ipc());
 
-    cluster.down.lock().unwrap().remove(&endpoint(1));
+    links.disconnect();
+    scripted(&links).script_upgrades(&endpoint(0), [ScriptedUpgrade::StayOnTcp]);
+    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link]);
+    links.connect().await.unwrap();
     eventually("slot 1 moves to shared memory", || {
         is_shared_memory(&links, 1)
     })
     .await;
+
     assert!(links.uses_ipc());
+    assert!(is_tcp(&links, 0));
 }
 
-/// While the roster names no metadata primary, the requests to it take the
-/// bootstrap link, which never moves.
+/// A sign-in binds a new session on one link. The shared memory link carries
+/// the old session until it closes, so it serves no request.
 #[tokio::test(start_paused = true)]
-async fn given_a_roster_without_a_metadata_primary_when_every_slot_moves_to_shared_memory_should_not_report_the_link()
- {
-    let cluster = FakeCluster::new(0);
-    *cluster.nodes.lock().unwrap() = (0..2).map(|id| node(id, &ip(id), PORT, false)).collect();
-    let links = links(&cluster, BALANCER, policy());
-    for id in 0..2 {
-        scripted(&links).script_upgrades(&endpoint(id), [ScriptedUpgrade::Link]);
-    }
-
-    links.connect().await.unwrap();
-    eventually("both slots move to shared memory", || {
-        is_shared_memory(&links, 0) && is_shared_memory(&links, 1)
-    })
-    .await;
-
-    assert_eq!(links.metadata_primary(), None);
-    let primary = links.link(Target::MetadataPrimary).unwrap();
-    assert!(links.shared.table().is_bootstrap(&primary));
-    assert!(!links.uses_ipc());
-}
-
-/// A sign-in binds a new session on one link. The other link carries the old
-/// session until it closes, so it serves no request.
-#[tokio::test(start_paused = true)]
-async fn given_both_slots_on_shared_memory_when_a_new_session_is_bound_on_one_link_should_report_the_link_only_after_the_other_moves_again()
+async fn given_a_slot_on_shared_memory_when_a_new_session_is_bound_on_another_link_should_report_the_link_only_after_it_moves_again()
  {
     let cluster = FakeCluster::new(2);
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
     links.connect().await.unwrap();
-    eventually("both slots move to shared memory", || {
-        is_shared_memory(&links, 0) && is_shared_memory(&links, 1)
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
     })
     .await;
     let sign_in_link = slot_link(&links, 0).unwrap();
@@ -792,36 +768,6 @@ async fn given_both_slots_on_shared_memory_when_a_new_session_is_bound_on_one_li
     })
     .await;
     assert!(!Arc::ptr_eq(&slot_link(&links, 1).unwrap(), &old_link));
-}
-
-/// A bootstrap link outside the roster carries the requests to the metadata
-/// primary while the slot of the primary has no link. It never moves.
-#[tokio::test(start_paused = true)]
-async fn given_a_bootstrap_link_that_serves_the_metadata_primary_when_the_slots_use_shared_memory_should_not_report_the_link()
- {
-    let cluster = FakeCluster::new(2);
-    cluster.down.lock().unwrap().insert(endpoint(0));
-    let links = links(&cluster, BALANCER, policy());
-    scripted(&links).script_upgrades(&endpoint(0), [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link]);
-
-    links.connect().await.unwrap();
-    eventually("slot 1 moves to shared memory", || {
-        is_shared_memory(&links, 1)
-    })
-    .await;
-    let primary = links.link(Target::MetadataPrimary).unwrap();
-    assert!(links.shared.table().is_bootstrap(&primary));
-    assert!(matches!(primary.transport(), Transport::Tcp { .. }));
-    assert!(!links.uses_ipc());
-
-    cluster.down.lock().unwrap().remove(&endpoint(0));
-    eventually("slot 0 moves to shared memory", || {
-        is_shared_memory(&links, 0)
-    })
-    .await;
-    assert!(links.shared.table().bootstrap.is_none());
-    assert!(links.uses_ipc());
 }
 
 /// Without reconnection a lost TCP link ends the slot, but a closed shared
@@ -1089,19 +1035,18 @@ async fn given_a_link_that_lived_for_reestablish_after_when_later_links_close_sh
     assert_eq!(attempts(&links, 1).len(), LIVES.len());
 }
 
-/// A sign-in on slot 0 closes the link of slot 1, which carries the old
-/// session. No link and no server failed, so these closes never reach the
-/// cap.
+/// A sign-in on the TCP link of slot 0 closes the shared memory link of slot
+/// 1, which carries the old session. No link and no server failed, so these
+/// closes never reach the cap.
 #[tokio::test(start_paused = true)]
-async fn given_both_slots_on_shared_memory_when_new_sessions_close_the_other_link_past_the_cap_should_move_it_again()
+async fn given_a_slot_on_shared_memory_when_new_sessions_close_its_link_past_the_cap_should_move_it_again()
  {
     const SESSION_CHANGES: usize = MAX_FAILURES + 1;
     let cluster = FakeCluster::new(2);
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link; SESSION_CHANGES + 1]);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link; SESSION_CHANGES + 1]);
     links.connect().await.unwrap();
-    eventually("both slots move to shared memory", || {
-        is_shared_memory(&links, 0) && is_shared_memory(&links, 1)
+    eventually("slot 1 moves to shared memory", || {
+        is_shared_memory(&links, 1)
     })
     .await;
     let sign_in_link = slot_link(&links, 0).unwrap();
@@ -1197,8 +1142,10 @@ async fn given_a_slot_on_shared_memory_when_the_application_disconnects_should_n
     assert_eq!(links.state(), ClientState::Disconnected);
 }
 
+/// Only the slot that moved to shared memory counts its TCP links, from its
+/// move on. The bootstrap link of a sweep counts too.
 #[tokio::test(start_paused = true)]
-async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_count_each_tcp_link_that_starts()
+async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_count_the_tcp_links_of_the_moved_slot()
  {
     let cluster = FakeCluster::new(2);
     let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link, ScriptedUpgrade::Link]);
@@ -1209,8 +1156,8 @@ async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_coun
     .await;
     assert_eq!(
         links.tcp_link_starts(),
-        2,
-        "the bootstrap link that slot 0 adopted, and the first link of slot 1"
+        1,
+        "the bootstrap link of the connect, which slot 0 adopted"
     );
 
     let dials = cluster.dials_to(&endpoint(0)).len();
@@ -1219,7 +1166,7 @@ async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_coun
         cluster.dials_to(&endpoint(0)).len() > dials && links.ready_replicas() == [0, 1]
     })
     .await;
-    assert_eq!(links.tcp_link_starts(), 3, "the new link of slot 0");
+    assert_eq!(links.tcp_link_starts(), 1, "slot 0 never moved");
 
     cluster.drop_connections(&shm(1));
     eventually("slot 1 moves to shared memory again", || {
@@ -1228,25 +1175,22 @@ async fn given_slots_on_tcp_and_shared_memory_when_their_links_close_should_coun
     .await;
     assert_eq!(
         links.tcp_link_starts(),
-        4,
+        2,
         "the link that served slot 1 until its next move"
     );
 
     links.disconnect();
-    assert_eq!(links.tcp_link_starts(), 4, "a disconnect starts no link");
+    assert_eq!(links.tcp_link_starts(), 2, "a disconnect starts no link");
 }
 
-/// The move of a new replica can end before the next look, so only the
-/// count shows that the replica used TCP.
 #[tokio::test(start_paused = true)]
-async fn given_every_slot_on_shared_memory_when_a_roster_read_adds_a_replica_should_count_its_tcp_link()
+async fn given_a_slot_on_shared_memory_when_a_roster_read_adds_a_replica_should_keep_it_on_tcp_without_an_attempt()
  {
     let cluster = FakeCluster::new(2);
-    let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(1), [ScriptedUpgrade::Link]);
-    scripted(&links).script_upgrades(&endpoint(2), [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::Link]);
+    scripted(&links).script_upgrades(&endpoint(2), [ScriptedUpgrade::Link]);
     links.connect().await.unwrap();
-    eventually("every slot uses shared memory", || links.uses_ipc()).await;
+    eventually("slot 1 moves to shared memory", || links.uses_ipc()).await;
     let starts = links.tcp_link_starts();
 
     cluster
@@ -1259,11 +1203,10 @@ async fn given_every_slot_on_shared_memory_when_a_roster_read_adds_a_replica_sho
         .await
         .unwrap();
     eventually("slot 2 serves on TCP", || is_tcp(&links, 2)).await;
-    eventually("slot 2 moves to shared memory", || {
-        is_shared_memory(&links, 2)
-    })
-    .await;
+    sleep(QUIET).await;
 
+    assert!(is_tcp(&links, 2));
+    assert!(attempts(&links, 2).is_empty());
     assert!(links.uses_ipc());
-    assert_eq!(links.tcp_link_starts(), starts + 1);
+    assert_eq!(links.tcp_link_starts(), starts);
 }
