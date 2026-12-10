@@ -273,7 +273,7 @@ mod tests {
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (11, 21, 23, *b"ICT6", *b"ISM1")
+            (11, 21, 24, *b"ICT6", *b"ISM1")
         );
         assert_eq!(
             (

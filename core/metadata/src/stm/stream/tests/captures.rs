@@ -247,6 +247,7 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
             retired_at: 17,
         },
     );
+    inner.predecessors.insert(u128::MAX);
     let streams = Streams::from(inner);
     let snapshot = streams.to_snapshot();
 
@@ -256,6 +257,7 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
     assert!(logs.shadow.is_some());
     assert!(logs.recovered_from.is_some());
     assert_eq!(snapshot.retired_origins.len(), 1);
+    assert_eq!(snapshot.predecessors.len(), 1);
 
     assert_eq!(
         encode_capture(streams.capture()),

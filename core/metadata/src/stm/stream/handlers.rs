@@ -471,6 +471,9 @@ pub fn create_topic(
     };
     state.revision = new_revision;
     state.namespace_revision = state.revision;
+    if let Some(retired_cluster_uid) = fixed.and_then(FixedTopic::recovered_from) {
+        state.predecessors.insert(retired_cluster_uid);
+    }
 
     // Share one `Arc<TopicStats>` across both left-right buffers via the
     // registry, parented to the stream's shared `Arc<StreamStats>`. The id
