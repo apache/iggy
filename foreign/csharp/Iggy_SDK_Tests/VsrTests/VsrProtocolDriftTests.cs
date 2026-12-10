@@ -162,9 +162,9 @@ public sealed class VsrProtocolDriftTests
     {
         var version = ReadRustSource(VersionPath);
         var declared = Regex.Match(version,
-            @"IGGY_PROTOCOL_VERSION:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)");
+            @"PLACEMENT_STATUS_PROTOCOL:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)");
 
-        Assert.True(declared.Success, "The explicit binary protocol version was not found.");
+        Assert.True(declared.Success, "The explicit placement status protocol was not found.");
         Assert.Equal(LoginRegister.PROTOCOL_VERSION_MAJOR, Group(declared, 1));
         Assert.Equal(LoginRegister.PROTOCOL_VERSION_MINOR, Group(declared, 2));
         Assert.Equal(LoginRegister.PROTOCOL_VERSION_PATCH, Group(declared, 3));

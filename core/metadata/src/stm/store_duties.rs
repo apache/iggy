@@ -26,7 +26,7 @@ use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 
 /// A store duty that keeps a node's metadata vote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StoreDuty {
     /// The node claims the store root.
     Claim,
@@ -297,7 +297,8 @@ impl ClusterState {
         )
     }
 
-    fn node_disk(&self, node: u8) -> Option<StorageIncarnation> {
+    #[must_use]
+    pub fn node_disk(&self, node: u8) -> Option<StorageIncarnation> {
         self.storage_incarnation(node, u32::MAX)
     }
 }

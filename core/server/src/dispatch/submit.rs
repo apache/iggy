@@ -140,6 +140,13 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                 }
             }
             shard::MetadataSubmit::ReportClusterTransition(report) => {
+                if let ReportClusterTransitionRequest::AuthorizeActivation {
+                    generation, inventory_digest,
+                } = report
+                    && !shard.can_authorize_release_activation(generation, inventory_digest)
+                {
+                    return;
+                }
                 if relay_cluster_transition(&shard, &report).await || !shard.store_heir_ready(&report) {
                     return;
                 }
@@ -747,7 +754,8 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
         ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
         | ReportClusterTransitionRequest::Released { node, .. }
-        | ReportClusterTransitionRequest::MetadataStaged { node, .. } => node == reporter,
+        | ReportClusterTransitionRequest::MetadataStaged { node, .. }
+        | ReportClusterTransitionRequest::ActivationCrossed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
             1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
         }
@@ -762,7 +770,11 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         ReportClusterTransitionRequest::StoreDuty { node, duty } => {
             node == reporter && !matches!(duty, WireStoreDuty::TransferClaim)
         }
-        ReportClusterTransitionRequest::AdvancePlacement { .. } => false,
+        ReportClusterTransitionRequest::AdvancePlacement { .. }
+        | ReportClusterTransitionRequest::AuthorizeActivation { .. }
+        | ReportClusterTransitionRequest::ActivationReadiness(_)
+        | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
+        | ReportClusterTransitionRequest::FinishActivation { .. } => false,
     }
 }
 

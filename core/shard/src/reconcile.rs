@@ -318,7 +318,7 @@ where
             match op {
                 ReconcileOp::InsertOwned {
                     namespace,
-                    partition,
+                    mut partition,
                     epoch,
                 } => {
                     // The shutdown drain owns a fixed set of partition owners.
@@ -379,9 +379,7 @@ where
                         drop(partition);
                         continue;
                     }
-                    if partition.consensus().is_storage_recovering() {
-                        self.metrics.record_recovering_partition_mount();
-                    }
+                    self.prepare_partition_mount(partition.as_mut());
                     partitions.insert(namespace, *partition);
                     self.shards_table.insert(
                         namespace,

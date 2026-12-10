@@ -2287,6 +2287,7 @@ pub fn client(op: u64) -> ApplyContext {
         session: 1,
         request: 1,
         user_id: ADMIN,
+        ..ApplyContext::default()
     }
 }
 

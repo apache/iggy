@@ -156,6 +156,27 @@ where
     /// job, and each one writes every stream. So the distance also spaces the
     /// jobs that an unreadable listed file starts.
     pub(super) fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
+        self.start_checkpoint_job(consensus, journal, false);
+    }
+
+    /// Ask for a checkpoint covering a committed activation barrier and
+    /// return whether the local superblock already pairs such a checkpoint.
+    pub fn release_activation_checkpoint_ready(&self, barrier_op: u64) -> bool {
+        let (Some(consensus), Some(journal), Some(coordinator)) =
+            (&self.consensus, &self.journal, &self.coordinator)
+        else {
+            return false;
+        };
+        if coordinator.superblock_checkpoint_op.get() >= barrier_op {
+            return true;
+        }
+        if consensus.commit_min() >= barrier_op {
+            self.start_checkpoint_job(consensus, journal, true);
+        }
+        false
+    }
+
+    fn start_checkpoint_job(&self, consensus: &VsrConsensus<B, P>, journal: &J, force: bool) {
         if !self.applied_frontier.storage_verified() {
             return;
         }
@@ -168,9 +189,10 @@ where
         let commit_min = consensus.commit_min();
         let committed = commit_min.saturating_sub(coordinator.superblock_checkpoint_op.get());
         let below_threshold = committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR;
-        if (below_threshold && !coordinator.listed_segment_unreadable.get())
-            || commit_min < coordinator.job_retry_op.get()
-            || coordinator.should_checkpoint(journal)
+        if (!force
+            && ((below_threshold && !coordinator.listed_segment_unreadable.get())
+                || commit_min < coordinator.job_retry_op.get()
+                || coordinator.should_checkpoint(journal)))
             || consensus.is_transferring()
         {
             return;

@@ -49,10 +49,11 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_MAGIC,
             CONSUMER_OFFSETS_VERSION_MIN,
             CONSUMER_OFFSETS_VERSION,
+            CONSUMER_OFFSETS_ACTIVATED_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (12, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (13, *b"ICO1", 8, 9, 10, b"IGGYSMS1".as_slice(), 2)
     );
 }
 
@@ -425,7 +426,7 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_VERSION + 1,
+        CONSUMER_OFFSETS_ACTIVATED_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

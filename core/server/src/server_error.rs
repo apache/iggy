@@ -51,6 +51,41 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    #[error("local storage preflight requires an existing marked data directory at {path}")]
+    StoragePreflightUnmarked { path: PathBuf },
+    #[error("local storage preflight cannot read filesystem capacity at {path}: {source}")]
+    StoragePreflightCapacity {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "local storage preflight at {path} found disk {found} in replica slot {node}, but metadata binds slot {node} to {expected}"
+    )]
+    StoragePreflightDiskBinding {
+        path: PathBuf,
+        node: u8,
+        expected: iggy_common::StorageIncarnation,
+        found: iggy_common::StorageIncarnation,
+    },
+    #[error(
+        "local storage preflight requires a checkpoint with the cluster identity to verify the configured filesystem store"
+    )]
+    StoragePreflightStoreCheckpoint,
+    #[error("local storage preflight timed out reading the filesystem store identity at {key}")]
+    StoragePreflightStoreTimeout { key: String },
+    #[error(
+        "local storage preflight could not read the filesystem store identity at {key}: {source}"
+    )]
+    StoragePreflightStoreRead {
+        key: String,
+        #[source]
+        source: iggy_object_store::ObjectStoreError,
+    },
+    #[error(
+        "local storage preflight could not verify the filesystem store identity at {key}: {reason}"
+    )]
+    StoragePreflightStoreIdentity { key: String, reason: &'static str },
     #[error(transparent)]
     Iggy(Box<iggy_common::IggyError>),
     #[error(

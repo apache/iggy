@@ -1019,13 +1019,13 @@ async fn checkpoint_after_a_merge_read(fault: ListedFileFault) {
 #[compio::test]
 async fn given_a_damaged_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
  {
-    checkpoint_after_a_merge_read(ListedFileFault::Damaged).await;
+    Box::pin(checkpoint_after_a_merge_read(ListedFileFault::Damaged)).await;
 }
 
 #[compio::test]
 async fn given_a_removed_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
  {
-    checkpoint_after_a_merge_read(ListedFileFault::Removed).await;
+    Box::pin(checkpoint_after_a_merge_read(ListedFileFault::Removed)).await;
 }
 
 /// A merge runs beside the checkpoints, so it can find the file between a

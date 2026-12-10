@@ -333,6 +333,7 @@ async fn given_machines_past_the_snapshot_bound_when_capturing_should_refuse_che
     partition
         .register_state_machine(Box::new(OversizedMachine))
         .unwrap();
+    assert!(!partition.release_activation_checkpoint_fits());
 
     let error = partition
         .encode_retry_checkpoint(0)

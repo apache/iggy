@@ -19,8 +19,8 @@ use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
     MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, locking::IggyRwLockFn,
 };
@@ -104,6 +104,13 @@ impl ClusterClient for IggyClient {
         request: &PromoteMetadataVoters,
     ) -> Result<ClusterMutation, IggyError> {
         super::with_client!(self, client => client.promote_metadata_voters(request).await)
+    }
+
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
+    ) -> Result<ClusterMutation, IggyError> {
+        super::with_client!(self, client => client.activate_release(request).await)
     }
 
     async fn remove_metadata_voter(

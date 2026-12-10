@@ -54,8 +54,11 @@ pub(super) fn fold_segments(
     let mut fold = SegmentFold::default();
     for segment in segments.iter().rev() {
         let path = root.with_file_name(segment.file_name());
-        fold_segment(&mut fold, &path, segment).inspect_err(|error| {
-            error!(target: "metadata::impls::metadata", path = %path.display(), %error, "a listed segment file does not load");
+        fold_segment(&mut fold, &path, segment).map_err(|source| {
+            SnapshotError::ReferencedSegment {
+                path,
+                source: Box::new(source),
+            }
         })?;
     }
     let counts = fold.counts();

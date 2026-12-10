@@ -1,0 +1,1046 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#[cfg(target_os = "linux")]
+use super::common_move::expect_offset;
+use super::common_move::{MOVE_BUDGET, POLL_INTERVAL, create_topic, expect_messages, send};
+use super::membership_admin::assert_unauthorized;
+use super::metadata_membership::metadata_primary;
+#[cfg(target_os = "linux")]
+use super::metadata_membership::refused_boot;
+use super::register_forwarding::connect_without_login;
+#[cfg(target_os = "linux")]
+use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
+use crate::server::raw_tcp;
+use iggy::prelude::*;
+use iggy_binary_protocol::consensus::{ForwardCompletionHeader, GenericHeader, PrepareHeader};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ReportClusterTransitionRequest, WireActivationReadiness,
+};
+use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, WireDecode, WireEncode};
+use integration::harness::disk::{
+    drop_unpublished_partition_command_wal_tail, drop_unpublished_partition_wal_tail,
+};
+use integration::harness::{ServerHandle, TestHarness, TestServerConfig};
+use server_common::sharding::IggyNamespace;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::time::{Instant, sleep, timeout};
+
+const VOTERS: [u8; 3] = [0, 1, 2];
+const STREAM_NAME: &str = "release-activation-stream";
+const TOPIC_NAME: &str = "release-activation-topic";
+
+#[tokio::test]
+async fn given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply()
+ {
+    let responses = Arc::new(Mutex::new(BTreeMap::new()));
+    let observed = Arc::clone(&responses);
+    let held = Arc::new(AtomicU32::new(0));
+    let blocked = Arc::clone(&held);
+    let mut harness = activation_cluster(move |frame| {
+        let Some((node, readiness)) = readiness_response(frame) else {
+            return true;
+        };
+        observed
+            .lock()
+            .expect("lock captured readiness")
+            .insert(node, readiness);
+        blocked.load(Ordering::Acquire) & (1 << node) == 0
+    })
+    .await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let [rebooting, other] = VOTERS
+        .into_iter()
+        .filter(|&node| node != primary)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("two backups");
+    held.store(1 << other, Ordering::Release);
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("primary client");
+    let (_, first) = submit_activation(&client).await;
+    let old = await_readiness(&responses, rebooting, |frame| {
+        frame.generation == first.operation_id
+    })
+    .await;
+    held.store((1 << rebooting) | (1 << other), Ordering::Release);
+    harness
+        .kill_node(usize::from(rebooting))
+        .expect("lose the process that answered");
+    harness
+        .start_node(usize::from(rebooting))
+        .expect("reopen the same disk");
+    let refreshed = await_readiness(&responses, rebooting, |frame| {
+        frame.generation == first.operation_id && frame.boot != old.boot
+    })
+    .await;
+    assert_eq!(refreshed.disk, old.disk);
+    assert_eq!(refreshed.inventory_digest, old.inventory_digest);
+    held.store(1 << rebooting, Ordering::Release);
+    let pending = await_operation(&client, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Pending
+            && operation
+                .activation
+                .and_then(|status| status.blocker)
+                .is_some_and(|blocker| {
+                    blocker.node_id.get() == rebooting
+                        && u128::from(blocker.storage_incarnation) == old.disk
+                })
+    })
+    .await;
+    assert_eq!(
+        pending
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        0
+    );
+    held.store(0, Ordering::Release);
+    let complete = await_operation(&client, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    assert_eq!(
+        complete
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        3
+    );
+}
+
+fn readiness_response(frame: &[u8]) -> Option<(u8, WireActivationReadiness)> {
+    if frame.get(std::mem::offset_of!(ForwardCompletionHeader, command))
+        != Some(&(Command::ForwardCompletion as u8))
+        || frame.get(std::mem::offset_of!(ForwardCompletionHeader, operation))
+            != Some(&(Operation::ReportClusterTransition as u8))
+    {
+        return None;
+    }
+    let node = *frame.get(std::mem::offset_of!(ForwardCompletionHeader, replica))?;
+    let ReportClusterTransitionRequest::ActivationReadiness(readiness) =
+        ReportClusterTransitionRequest::decode_from(frame.get(HEADER_SIZE..)?).ok()?
+    else {
+        return None;
+    };
+    (readiness.boot != 0).then_some((node, readiness))
+}
+
+async fn await_readiness(
+    responses: &Mutex<BTreeMap<u8, WireActivationReadiness>>,
+    node: u8,
+    matches: impl Fn(&WireActivationReadiness) -> bool,
+) -> WireActivationReadiness {
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let observed = responses
+            .lock()
+            .expect("lock captured readiness")
+            .get(&node)
+            .copied();
+        if let Some(frame) = observed
+            && matches(&frame)
+        {
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay never saw the required readiness response from slot {node}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[tokio::test]
+async fn given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry()
+ {
+    let harness = activation_cluster(|_| true).await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let [blocked, backup] = VOTERS
+        .into_iter()
+        .filter(|&node| node != primary)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("two backups");
+    let root = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("root client");
+    let operator_name = "activation-manager";
+    let password = "activation-manager-password";
+    root.create_user(
+        operator_name,
+        password,
+        UserStatus::Active,
+        Some(Permissions {
+            global: GlobalPermissions {
+                read_servers: true,
+                manage_servers: true,
+                ..GlobalPermissions::default()
+            },
+            streams: None,
+        }),
+        &UserCreateOptions::default(),
+    )
+    .await
+    .expect("grant an operator management permission");
+    harness
+        .isolate_node(usize::from(blocked))
+        .expect("hold activation before dispatch");
+    let connect_operator = async |slot| {
+        let endpoint = harness
+            .node(usize::from(slot))
+            .tcp_addr()
+            .expect("TCP endpoint");
+        let client = connect_without_login(endpoint).await;
+        client
+            .login_user(operator_name, password)
+            .await
+            .expect("operator login");
+        client
+    };
+    let operator = connect_operator(primary).await;
+    let (request, first) = submit_activation(&operator).await;
+    drop(operator);
+    root.update_permissions(
+        &Identifier::named(operator_name).expect("operator identity"),
+        Some(Permissions {
+            global: GlobalPermissions {
+                read_servers: true,
+                ..GlobalPermissions::default()
+            },
+            streams: None,
+        }),
+    )
+    .await
+    .expect("revoke management permission while the activation remains pending");
+    for slot in [primary, backup] {
+        let operator = connect_operator(slot).await;
+        assert_unauthorized(
+            operator
+                .get_cluster_operation(
+                    ClusterOperationSelector::Request(request.request_id),
+                    &PageQuery::default(),
+                )
+                .await
+                .map(|_| ()),
+            "activation status after revocation",
+        );
+        assert_unauthorized(
+            operator.activate_release(&request).await.map(|_| ()),
+            "original activation retry after revocation",
+        );
+    }
+    let operation = await_operation(&root, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Pending
+    })
+    .await;
+    assert_eq!(operation.request_id, request.request_id);
+    cancel_activation(&root, first.operation_id)
+        .await
+        .expect("root can still cancel the original intent");
+    harness
+        .heal_node(usize::from(blocked))
+        .expect("restore the held voter");
+}
+
+#[tokio::test]
+async fn given_an_offline_required_voter_when_the_coordinator_dies_before_dispatch_should_cancel() {
+    let mut harness = activation_cluster(|_| true).await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let missing_voter = VOTERS
+        .into_iter()
+        .find(|&node| node != primary)
+        .expect("a backup");
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("primary client");
+    harness
+        .isolate_node(usize::from(missing_voter))
+        .expect("disconnect a required voter's authenticated replica links");
+    let (request, first) = submit_activation(&client).await;
+    let pending = await_operation(&client, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Pending
+            && operation
+                .activation
+                .and_then(|status| status.blocker)
+                .is_some_and(|blocker| {
+                    blocker.node_id.get() == missing_voter && blocker.storage_incarnation.is_bound()
+                })
+    })
+    .await;
+    assert_eq!(
+        pending
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        0
+    );
+    drop(client);
+
+    harness
+        .kill_node(usize::from(primary))
+        .expect("kill the coordinator before dispatch");
+    harness
+        .heal_node(usize::from(missing_voter))
+        .expect("restore the surviving quorum without the old coordinator");
+    let (coordinator, survivor) = successor(&harness, primary).await;
+    assert_ne!(coordinator, primary);
+    assert_eq!(
+        cancel_activation(&survivor, first.operation_id)
+            .await
+            .expect("cancel the undispatched intent")
+            .operation_id,
+        first.operation_id
+    );
+    harness
+        .start_node(usize::from(primary))
+        .expect("bring the original coordinator back");
+    let returned = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("client through the returning coordinator");
+    let cancelled = await_operation(&returned, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Cancelled
+    })
+    .await;
+    assert_eq!(
+        cancelled
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        0
+    );
+    let retry = returned
+        .activate_release(&request)
+        .await
+        .expect("retry the original request");
+    assert!(retry.existing);
+    assert_eq!(retry.operation_id, first.operation_id);
+}
+
+#[tokio::test]
+async fn given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume()
+ {
+    let hold = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&hold);
+    let order_seen = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&order_seen);
+    let mut harness = activation_cluster(move |frame| {
+        if !held.load(Ordering::Acquire) {
+            return true;
+        }
+        if matches!(
+            transition(frame),
+            Some(ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. })
+        ) {
+            observed.store(true, Ordering::Release);
+            return false;
+        }
+        !is_prepare(frame, Operation::StateMachineCommand)
+    })
+    .await;
+    hold.store(true, Ordering::Release);
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("primary client");
+    let (request, first) = submit_activation(&client).await;
+    let dispatched = await_operation(&client, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::InProgress
+    })
+    .await;
+    assert_eq!(
+        dispatched
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        0
+    );
+    let deadline = Instant::now() + MOVE_BUDGET;
+    while !order_seen.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "the relay never held the ordered metadata barrier"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    drop(client);
+
+    harness
+        .kill_node(usize::from(primary))
+        .expect("kill the coordinator after authorization");
+    hold.store(false, Ordering::Release);
+    let (_, survivor) = successor(&harness, primary).await;
+    assert_eq!(
+        cancel_activation(&survivor, first.operation_id).await,
+        Err(IggyError::ClusterOperationActive)
+    );
+    harness
+        .start_node(usize::from(primary))
+        .expect("restore the required voter");
+    let complete = await_operation(&survivor, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    let status = complete.activation.expect("activation status");
+    assert_eq!((status.groups_total, status.groups_crossed), (3, 3));
+    let retry = survivor
+        .activate_release(&request)
+        .await
+        .expect("retry the original request");
+    assert!(retry.existing);
+    assert_eq!(retry.operation_id, first.operation_id);
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    expect_messages(&survivor, &stream, &topic, 0, 8).await;
+    send(&survivor, &stream, &topic, 0, 8..9).await;
+    expect_messages(&survivor, &stream, &topic, 0, 9).await;
+    send(&survivor, &stream, &topic, 1, 0..1).await;
+    expect_messages(&survivor, &stream, &topic, 1, 1).await;
+}
+
+#[tokio::test]
+async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing()
+ {
+    let held = Arc::new(AtomicU64::new(u64::MAX));
+    let quiet = Arc::clone(&held);
+    let mut harness = activation_cluster(move |frame| {
+        !is_prepare(frame, Operation::StateMachineCommand)
+            || prepare_group(frame) != Some(quiet.load(Ordering::Acquire))
+    })
+    .await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("primary client");
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    let stream_id = client
+        .get_stream(&stream)
+        .await
+        .expect("read stream")
+        .expect("stream")
+        .id;
+    let topic_id = client
+        .get_topic(&stream, &topic)
+        .await
+        .expect("read topic")
+        .expect("topic")
+        .id;
+    let quiet_namespace = IggyNamespace::new(stream_id as usize, topic_id as usize, 1).inner();
+    held.store(quiet_namespace, Ordering::Release);
+    let (_, first) = submit_activation(&client).await;
+    let partial = await_operation(&client, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::InProgress
+            && operation
+                .activation
+                .is_some_and(|status| status.groups_crossed == 2)
+    })
+    .await;
+    let quiet_group = partial
+        .groups
+        .items
+        .iter()
+        .find(|group| group.namespace == quiet_namespace)
+        .expect("quiet group in the frozen inventory");
+    assert!(quiet_group.stale);
+    assert_eq!(quiet_group.commit, 0);
+    let future_topic = "after-release-activation";
+    let future_options = TopicCreateOptions {
+        partitions_count: Some(1),
+        replication_factor: Some(3),
+        durability: Durability::Persisted,
+        ..TopicCreateOptions::default()
+    };
+    let blocked_change = client
+        .create_topic(&stream, future_topic, &future_options)
+        .await;
+    assert!(
+        matches!(blocked_change, Err(IggyError::ClusterOperationActive)),
+        "catalog changes must remain fenced while the quiet group has not crossed: {blocked_change:?}"
+    );
+    drop(client);
+
+    harness
+        .kill_node(usize::from(primary))
+        .expect("kill the coordinator after two groups crossed");
+    let (_, survivor) = successor(&harness, primary).await;
+    let recovered = await_operation(&survivor, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::InProgress
+            && operation
+                .activation
+                .is_some_and(|status| status.groups_crossed == 2)
+    })
+    .await;
+    assert_eq!(recovered.request_id, partial.request_id);
+    assert_eq!(
+        recovered
+            .activation
+            .expect("restored activation")
+            .groups_total,
+        partial.activation.expect("earlier activation").groups_total
+    );
+    assert!(
+        recovered
+            .groups
+            .items
+            .iter()
+            .any(|group| group.namespace == quiet_namespace && group.stale)
+    );
+    harness
+        .start_node(usize::from(primary))
+        .expect("restore the failed voter");
+    held.store(u64::MAX, Ordering::Release);
+    let complete = await_operation(&survivor, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    assert_eq!(
+        complete
+            .activation
+            .expect("activation status")
+            .groups_crossed,
+        3
+    );
+    assert!(
+        complete
+            .groups
+            .items
+            .iter()
+            .all(|group| !group.stale && group.commit > 0)
+    );
+    send(&survivor, &stream, &topic, 1, 0..1).await;
+    expect_messages(&survivor, &stream, &topic, 1, 1).await;
+    survivor
+        .create_topic(&stream, future_topic, &future_options)
+        .await
+        .expect("create a new group at the published level");
+    let future_topic = Identifier::named(future_topic).expect("new topic");
+    send(&survivor, &stream, &future_topic, 0, 0..1).await;
+    expect_messages(&survivor, &stream, &future_topic, 0, 1).await;
+}
+
+#[tokio::test]
+async fn given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry()
+ {
+    restart_published_activation(false).await;
+}
+
+#[tokio::test]
+async fn given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion()
+ {
+    restart_published_activation(true).await;
+}
+
+async fn restart_published_activation(lose_wal_tails: bool) {
+    let mut harness = activation_cluster(|_| true).await;
+    let caller = harness.tcp_root_client().await.expect("submitter");
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    let stream_id = caller
+        .get_stream(&stream)
+        .await
+        .expect("read stream")
+        .expect("stream")
+        .id;
+    let topic_id = caller
+        .get_topic(&stream, &topic)
+        .await
+        .expect("read topic")
+        .expect("topic")
+        .id;
+    let (request, first) = submit_activation(&caller).await;
+    drop(caller);
+    let observer = harness
+        .root_client_for_node(1)
+        .await
+        .expect("status observer");
+    let complete = await_operation(&observer, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    let status = complete.activation.expect("activation status");
+    assert_eq!((status.groups_total, status.groups_crossed), (3, 3));
+    drop(observer);
+
+    if !lose_wal_tails {
+        let primary = metadata_primary(&harness, &VOTERS).await;
+        let endpoint = harness
+            .node(usize::from(primary))
+            .tcp_addr()
+            .expect("TCP endpoint");
+        let client_id = u128::from(request.request_id);
+        let mut original = raw_tcp::connect_to(endpoint).await;
+        let session = raw_tcp::register_root(&mut original, client_id).await;
+        let body = ManageClusterRequest::from(&request).to_bytes();
+        let frame =
+            raw_tcp::request_header(Operation::ManageCluster, client_id, session, 1, body.len());
+        raw_tcp::write_frame(&mut original, &frame, &body).await;
+        let mut reply = [0; HEADER_SIZE];
+        timeout(MOVE_BUDGET, async {
+            loop {
+                let available = original
+                    .peek(&mut reply)
+                    .await
+                    .expect("readable reply socket");
+                assert_ne!(
+                    available, 0,
+                    "peer closed without replying to the original retry"
+                );
+                if available == HEADER_SIZE {
+                    break;
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the retry receives a frame");
+        assert_eq!(raw_tcp::frame_command(&reply), Command::Reply as u8);
+        assert_eq!(raw_tcp::reply_status(&reply), 0);
+        drop(original);
+    }
+
+    for node in VOTERS {
+        harness
+            .kill_node(usize::from(node))
+            .expect("crash the voter");
+    }
+    if lose_wal_tails {
+        for node in VOTERS {
+            let data_path = harness.node(usize::from(node)).data_path();
+            for partition in 0..2 {
+                let path = data_path.join(format!(
+                    "streams/{stream_id}/topics/{topic_id}/partitions/{partition}"
+                ));
+                drop_unpublished_partition_wal_tail(&path)
+                    .expect("cut the message WAL to its published frontier");
+                drop_unpublished_partition_command_wal_tail(&path)
+                    .expect("cut the command WAL to its published frontier");
+            }
+        }
+    }
+    harness.stop_all_at_once().await.expect("stop every voter");
+    harness
+        .start()
+        .await
+        .expect("reopen the completed generation");
+    let caller = harness
+        .tcp_root_client()
+        .await
+        .expect("new session for the original caller");
+    let retry = caller
+        .activate_release(&request)
+        .await
+        .expect("retry without learning completion");
+    assert_eq!(retry.operation_id, first.operation_id);
+    assert!(retry.existing);
+    let restored = await_operation(&caller, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    assert_eq!(
+        restored.updated_op, complete.updated_op,
+        "the completion was not repeated"
+    );
+    assert_eq!(restored.activation, Some(status));
+    expect_messages(&caller, &stream, &topic, 0, 8).await;
+    send(&caller, &stream, &topic, 0, 8..9).await;
+    expect_messages(&caller, &stream, &topic, 0, 9).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires a pinned previous release and the candidate server"]
+async fn given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history()
+ {
+    let old = ServerBuild::from_env("OLD");
+    let candidate = ServerBuild::from_env("NEW");
+    old.assert_distinct(&candidate);
+    let mut harness = activation_cluster(|_| true).await;
+    for (node, server) in harness.all_servers().iter().enumerate() {
+        candidate.assert_running(server, node);
+    }
+    let writer = harness.tcp_root_client().await.expect("candidate client");
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    let consumer = Consumer::new(Identifier::numeric(7).expect("consumer id"));
+    writer
+        .store_consumer_offset(&consumer, &stream, &topic, Some(0), 6)
+        .await
+        .expect("store a candidate offset");
+    for index in 0..140 {
+        writer
+            .create_stream(
+                &format!("source-level-checkpoint-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .expect("fill the candidate journal");
+    }
+    let deadline = Instant::now() + MOVE_BUDGET;
+    while !harness
+        .all_servers()
+        .iter()
+        .all(|server| server.stdout_contains("forced checkpoint completed"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "all candidates must persist their own checkpoint"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    drop(writer);
+    harness
+        .stop_all_at_once()
+        .await
+        .expect("stop the candidate cluster");
+    for slot in 0..harness.cluster_size() {
+        let server = harness.node_mut(slot);
+        assert_stopped_cleanly(server);
+        assert!(server.data_path().join("metadata/snapshot.bin").is_file());
+        old.select(server);
+    }
+    harness
+        .start()
+        .await
+        .expect("reopen the candidate's source-level writes");
+    for (node, server) in harness.all_servers().iter().enumerate() {
+        old.assert_running(server, node);
+    }
+    let reader = harness
+        .tcp_root_client()
+        .await
+        .expect("previous-release client");
+    expect_messages(&reader, &stream, &topic, 0, 8).await;
+    expect_offset(&reader, &consumer, (&stream, &topic), 0, 6).await;
+    assert!(
+        reader
+            .get_stream(&Identifier::named("source-level-checkpoint-139").expect("tail stream"))
+            .await
+            .expect("read the tail stream")
+            .is_some()
+    );
+    send(&reader, &stream, &topic, 0, 8..9).await;
+    expect_messages(&reader, &stream, &topic, 0, 9).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires a pinned previous release and the candidate server"]
+async fn given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor()
+ {
+    let old = ServerBuild::from_env("OLD");
+    let candidate = ServerBuild::from_env("NEW");
+    old.assert_distinct(&candidate);
+    let mut harness = activation_cluster(|_| true).await;
+    for (node, server) in harness.all_servers().iter().enumerate() {
+        candidate.assert_running(server, node);
+    }
+    let writer = harness.tcp_root_client().await.expect("candidate client");
+    let (_, first) = submit_activation(&writer).await;
+    await_operation(&writer, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    drop(writer);
+    harness
+        .stop_all_at_once()
+        .await
+        .expect("stop the activated candidate");
+    for slot in 0..harness.cluster_size() {
+        let server = harness.node_mut(slot);
+        assert_stopped_cleanly(server);
+        let data = server.data_path();
+        assert!(data.join("metadata/snapshot.bin").is_file());
+        let scratch = tempfile::tempdir_in(data.parent().expect("data directory has a parent"))
+            .expect("a scratch directory on the same filesystem");
+        let original = scratch.path().join("candidate-data");
+        fs::rename(&data, &original).expect("isolate the stopped candidate disk");
+        copy_stopped_disk(&original, &data);
+        old.select(server);
+        let refusal = refused_boot(&mut harness, slot);
+        fs::rename(&data, scratch.path().join("previous-reader-data"))
+            .expect("take the attempted downgrade copy aside");
+        fs::rename(&original, &data).expect("restore the original candidate files");
+        candidate.select(harness.node_mut(slot));
+        assert!(
+            refusal.contains(
+                "snapshot format version 25 is incompatible with this build, which reads version 24"
+            ),
+            "the previous reader refused for an unexpected reason: {refusal}"
+        );
+    }
+    harness
+        .start()
+        .await
+        .expect("reopen the untouched candidate disks");
+    for (node, server) in harness.all_servers().iter().enumerate() {
+        candidate.assert_running(server, node);
+    }
+    let restored = harness
+        .tcp_root_client()
+        .await
+        .expect("restored candidate client");
+    let complete = await_operation(&restored, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    assert_eq!(
+        complete
+            .activation
+            .expect("restored activation")
+            .groups_crossed,
+        3
+    );
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    expect_messages(&restored, &stream, &topic, 0, 8).await;
+    send(&restored, &stream, &topic, 0, 8..9).await;
+    expect_messages(&restored, &stream, &topic, 0, 9).await;
+}
+
+#[cfg(target_os = "linux")]
+fn copy_stopped_disk(source: &Path, destination: &Path) {
+    fs::create_dir(destination).expect("create the copy");
+    for entry in fs::read_dir(source).expect("read the stopped disk") {
+        let entry = entry.expect("disk entry");
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type().expect("disk entry type");
+        if kind.is_dir() {
+            copy_stopped_disk(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file(), "unexpected disk entry: {:?}", entry.path());
+            fs::copy(entry.path(), target).expect("copy the file without shared links");
+        }
+    }
+}
+
+async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'static) -> TestHarness {
+    let settings = HashMap::from([
+        ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
+        ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
+        ("IGGY_CLUSTER_AUTH_ENABLED".to_owned(), "true".to_owned()),
+        (
+            "IGGY_CLUSTER_AUTH_SHARED_SECRET".to_owned(),
+            "release-activation-test-secret-0123456789abcdef".to_owned(),
+        ),
+    ]);
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(VOTERS.len())
+        .server(TestServerConfig::builder().extra_envs(settings).build())
+        .filter_peer_frames(filter)
+        .build()
+        .expect("activation harness");
+    harness.start().await.expect("start the voters");
+    let client = harness.tcp_root_client().await.expect("root client");
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read members");
+        if members.members.items.len() == VOTERS.len()
+            && harness.all_servers().iter().all(|server| {
+                registered_disks(server, members.revision)
+                    .into_iter()
+                    .eq(VOTERS)
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all required votes must have a bound disk"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(2),
+            replication_factor: Some(3),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    send(&client, &stream, &topic, 0, 0..8).await;
+    harness
+}
+
+fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {
+    let data = fs::read(server.data_path().join("metadata/journal.wal"))
+        .expect("read the new cluster's metadata journal");
+    let size_offset = std::mem::offset_of!(GenericHeader, size);
+    let op_offset = std::mem::offset_of!(PrepareHeader, op);
+    let mut remaining = data.as_slice();
+    let mut slots = BTreeSet::new();
+    while remaining.len() >= HEADER_SIZE {
+        let size = u32::from_ne_bytes(
+            remaining[size_offset..size_offset + size_of::<u32>()]
+                .try_into()
+                .expect("frame size"),
+        ) as usize;
+        if size < HEADER_SIZE || size > remaining.len() {
+            break;
+        }
+        let (frame, tail) = remaining.split_at(size);
+        remaining = tail;
+        let op = u64::from_ne_bytes(
+            frame[op_offset..op_offset + size_of::<u64>()]
+                .try_into()
+                .expect("prepare op"),
+        );
+        if op <= revision
+            && let Some(ReportClusterTransitionRequest::BindStaticDisk { slot, .. }) =
+                transition(frame)
+        {
+            slots.insert(slot);
+        }
+    }
+    slots
+}
+
+fn transition(frame: &[u8]) -> Option<ReportClusterTransitionRequest> {
+    if !is_prepare(frame, Operation::ReportClusterTransition) {
+        return None;
+    }
+    ReportClusterTransitionRequest::decode_from(frame.get(HEADER_SIZE..)?).ok()
+}
+
+fn is_prepare(frame: &[u8], operation: Operation) -> bool {
+    let command = frame.get(std::mem::offset_of!(GenericHeader, command));
+    let frame_operation = frame.get(std::mem::offset_of!(PrepareHeader, operation));
+    matches!(command, Some(value) if [Command::Prepare as u8, Command::RepairPrepare as u8].contains(value))
+        && frame_operation == Some(&(operation as u8))
+}
+
+fn prepare_group(frame: &[u8]) -> Option<u64> {
+    let start = std::mem::offset_of!(PrepareHeader, group);
+    Some(u64::from_ne_bytes(
+        frame
+            .get(start..start + size_of::<u64>())?
+            .try_into()
+            .ok()?,
+    ))
+}
+
+async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMutation) {
+    let request_id = ClusterRequestId::generate().expect("activation id");
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let expected_revision = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read members")
+            .revision;
+        let request = ActivateRelease {
+            request_id,
+            expected_revision,
+            source_level: 1,
+            target_level: 2,
+        };
+        match client.activate_release(&request).await {
+            Ok(receipt) => {
+                assert!(!receipt.existing);
+                return (request, receipt);
+            }
+            Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
+                sleep(POLL_INTERVAL).await
+            }
+            Err(error) => panic!("activation refused: {error}"),
+        }
+    }
+}
+
+async fn await_operation(
+    client: &IggyClient,
+    operation_id: u64,
+    ready: impl Fn(&ClusterOperation) -> bool,
+) -> ClusterOperation {
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let operation = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(operation_id),
+                &PageQuery::default(),
+            )
+            .await;
+        if let Ok(operation) = &operation {
+            assert_eq!(operation.kind, ClusterOperationKind::ReleaseActivation);
+            if ready(operation) {
+                return operation.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "activation did not reach the required state: {operation:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn cancel_activation(
+    client: &IggyClient,
+    operation_id: u64,
+) -> Result<ClusterMutation, IggyError> {
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let expected_revision = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await?
+            .revision;
+        let request = CancelClusterAdmission {
+            request_id: ClusterRequestId::generate()?,
+            expected_revision,
+            operation_id,
+        };
+        match client.cancel_cluster_admission(&request).await {
+            Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
+                sleep(POLL_INTERVAL).await
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn successor(harness: &TestHarness, victim: u8) -> (u8, IggyClient) {
+    let healthy: Vec<_> = VOTERS.into_iter().filter(|&node| node != victim).collect();
+    let primary = metadata_primary(harness, &healthy).await;
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .expect("new primary client");
+    (primary, client)
+}

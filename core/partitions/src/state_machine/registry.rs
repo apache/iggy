@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use iggy_binary_protocol::PrepareHeader;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -80,6 +81,10 @@ pub trait PartitionStateMachine: Any {
     /// Apply must refuse a command that would grow the state past what
     /// [`Self::snapshot_into`] may write, see there.
     fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied;
+
+    fn apply_prepared(&mut self, header: &PrepareHeader, command: MachineCommand<'_>) -> Applied {
+        self.apply(header.op, command)
+    }
 
     /// Append the machine's whole state, restorable by [`Self::restore`], to
     /// `out`.
@@ -225,6 +230,18 @@ impl StateMachines {
         machine.downcast_ref()
     }
 
+    pub(crate) fn machine_mut<T: PartitionStateMachine>(
+        &mut self,
+        id: MachineId,
+    ) -> Option<&mut T> {
+        let index = self
+            .machines
+            .binary_search_by_key(&id, |registered| registered.id())
+            .ok()?;
+        let machine: &mut dyn Any = self.machines[index].as_mut();
+        machine.downcast_mut()
+    }
+
     /// The op through which every committed command applied.
     #[must_use]
     pub const fn applied_op(&self) -> u64 {
@@ -243,10 +260,30 @@ impl StateMachines {
     /// Returns an error when `op` does not follow the last applied op or no
     /// machine owns the kind. Neither can happen on a replica that admitted
     /// the command: both mean its history is broken.
+    #[cfg(test)]
     pub(crate) fn apply(
         &mut self,
         op: u64,
         command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(op, command.kind, |owner| owner.apply(op, command))
+    }
+
+    pub(crate) fn apply_prepared(
+        &mut self,
+        header: &PrepareHeader,
+        command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(header.op, command.kind, |owner| {
+            owner.apply_prepared(header, command)
+        })
+    }
+
+    fn apply_at(
+        &mut self,
+        op: u64,
+        kind: CommandKind,
+        apply: impl FnOnce(&mut dyn PartitionStateMachine) -> Applied,
     ) -> Result<Applied, StateMachineError> {
         if op <= self.applied_op {
             return Err(StateMachineError::Reapplied {
@@ -256,12 +293,9 @@ impl StateMachines {
         }
         let owner = *self
             .owners
-            .get(&command.kind)
-            .ok_or(StateMachineError::UnownedCommand {
-                op,
-                kind: command.kind,
-            })?;
-        let applied = self.machines[owner].apply(op, command);
+            .get(&kind)
+            .ok_or(StateMachineError::UnownedCommand { op, kind })?;
+        let applied = apply(&mut *self.machines[owner]);
         self.applied_op = op;
         Ok(applied)
     }

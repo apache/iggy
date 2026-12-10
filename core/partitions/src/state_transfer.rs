@@ -100,6 +100,7 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub(crate) const CONSUMER_OFFSETS_VERSION: u8 = 9;
+const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
 /// The oldest version that [`ConsumerOffsetsWire::decode`] reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -677,7 +678,7 @@ impl ConsumerOffsetsWire {
         let reserved = self.encoded_size();
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(CONSUMER_OFFSETS_VERSION);
+        out.push(self.release_version());
         out.extend_from_slice(&self.next_offset.to_le_bytes());
         out.extend_from_slice(&self.emptied_at.to_le_bytes());
         out.extend_from_slice(&self.required_metadata_frontier.to_le_bytes());
@@ -771,6 +772,14 @@ impl ConsumerOffsetsWire {
         out
     }
 
+    fn release_version(&self) -> u8 {
+        if crate::release_activation::release_part(self.machines.as_ref()).is_some() {
+            CONSUMER_OFFSETS_ACTIVATED_VERSION
+        } else {
+            CONSUMER_OFFSETS_VERSION
+        }
+    }
+
     /// Decode and validate a peer's consumer-offset artifact.
     ///
     /// The artifact checksum already verified transit; these validations are
@@ -797,7 +806,7 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_VERSION).contains(&version) {
+        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ACTIVATED_VERSION).contains(&version) {
             return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
         }
         let next_offset = cursor.u64()?;
@@ -874,6 +883,15 @@ impl ConsumerOffsetsWire {
         } else {
             Self::decode_machine_section(&mut cursor)?
         };
+        let release_floor = crate::release_activation::release_part(machines.as_ref());
+        if (version == CONSUMER_OFFSETS_ACTIVATED_VERSION) != release_floor.is_some()
+            || release_floor.is_some_and(|floor| {
+                crate::release_activation::PartitionReleaseFloor::decode(floor)
+                    .is_none_or(|floor| floor.metadata_op() > required_metadata_frontier)
+            })
+        {
+            return Err(ConsumerOffsetsWireError::InvalidActivationFloor);
+        }
         if !cursor.remaining().is_empty() {
             // Distinct from `Truncated`: extra bytes past the optional machine
             // section, the last one version 9 can carry, point at a NEWER
@@ -1286,6 +1304,7 @@ pub enum ConsumerOffsetsWireError {
     InvalidProducer,
     /// The state-machine snapshot is malformed or oversized.
     InvalidStateMachines(SnapshotDecodeError),
+    InvalidActivationFloor,
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -1360,6 +1379,12 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 write!(
                     f,
                     "invalid state machine snapshot in consumer-offsets artifact: {source}"
+                )
+            }
+            Self::InvalidActivationFloor => {
+                write!(
+                    f,
+                    "consumer offset artifact release version differs from its activation floor"
                 )
             }
         }

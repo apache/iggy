@@ -62,6 +62,16 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let header = request.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            None,
+            request.body(),
+        ) {
+            return;
+        }
         self.plane.on_request(request).await;
     }
 
@@ -81,6 +91,16 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let header = prepare.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            Some(header.configuration_epoch),
+            prepare.body(),
+        ) {
+            return;
+        }
         self.plane.on_replicate(prepare).await;
     }
 

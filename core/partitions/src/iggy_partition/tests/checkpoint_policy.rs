@@ -526,6 +526,231 @@ async fn given_a_checkpointed_message_op_when_the_wal_reopens_should_keep_its_se
     assert!(wal.segment_reference(1).is_some());
 }
 
+#[compio::test]
+async fn given_a_quiet_partition_when_activating_should_wait_for_the_checkpoint_and_recover_its_proof()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition, applied) =
+        quiet_partition_with_applied_release_barrier(root.path()).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    drop(partition);
+
+    let (mut replayed, _) = recording_partition_at(0, 1);
+    replayed.register_builtin_state_machines().unwrap();
+    replayed.set_partition_dir(directory.clone());
+    replayed.open_persistence().await.unwrap();
+    assert_eq!(replayed.release_activation_applied(), None);
+    crate::state_machine::tests::commit_all(&mut replayed).await;
+    assert_eq!(replayed.release_activation_applied(), Some(applied));
+    assert_eq!(replayed.durable_release_activation_barrier(), None);
+    assert!(run_checkpoint(&mut replayed, &config).await.is_some());
+    assert_eq!(replayed.durable_release_activation_barrier(), Some(applied));
+    drop(replayed);
+
+    let (mut reopened, _) = recording_partition_at(0, 1);
+    reopened.register_builtin_state_machines().unwrap();
+    reopened.set_partition_dir(directory);
+    reopened.open_persistence().await.unwrap();
+    assert_eq!(reopened.durable_release_activation_barrier(), Some(applied));
+
+    let (stale_config, mut stale) =
+        Box::pin(reopened_source_level_partition(&root.path().join("stale"))).await;
+    assert!(stale.consensus().is_normal() && stale.consensus().is_primary());
+    assert!(!stale.requires_state_transfer());
+    stale.enforce_release_floor(crate::release_activation::PartitionReleaseFloor::Crossed(
+        applied,
+    ));
+    assert!(stale.requires_state_transfer());
+    let mut request = checksumless_send_request(stale.namespace(), 1);
+    request.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(stale.namespace(), 0));
+    let request = request.transmute_header(|mut header, routed: &mut RoutedRequestHeader| {
+        header.metadata_watermark = applied.barrier.authorized_op;
+        *routed = header;
+    });
+    let status = crate::state_machine::tests::refusal(&mut stale, request).await;
+    assert_eq!(status, IggyError::TransientNotAccepted.as_code());
+    assert_eq!(stale.consensus().sequencer().current_sequence(), 0);
+    assert!(stale.check_machines_snapshot(None, applied.op).is_err());
+    let authoritative = reopened.machines_snapshot_at(applied.op).unwrap();
+    stale
+        .check_machines_snapshot(authoritative.as_ref(), applied.op)
+        .unwrap();
+    let offer = reopened.state_transfer_offer(&config).await.unwrap();
+    stale
+        .install_state_transfer(&stale_config, offer.commit_op, Vec::new(), &offer.offsets.1)
+        .await
+        .unwrap();
+    assert!(!stale.requires_state_transfer());
+    assert_eq!(stale.durable_release_activation_barrier(), Some(applied));
+}
+
+#[compio::test]
+async fn given_a_partition_created_after_publication_when_checkpointing_should_keep_its_initialized_level()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut born, _) = recording_partition_at(0, 1);
+    born.register_builtin_state_machines().unwrap();
+    born.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    born.set_created_revision(65);
+    born.open_persistence().await.unwrap();
+
+    let floor = crate::release_activation::PartitionReleaseFloor::Initialized(
+        crate::release_activation::InitializedReleaseFloor {
+            generation: 30,
+            published_op: 61,
+            namespace: born.consensus().group(),
+            incarnation: born.created_revision(),
+            level: 2,
+        },
+    );
+    born.enforce_release_floor(floor);
+    assert!(!born.requires_state_transfer());
+    assert_eq!(born.required_metadata_frontier, 61);
+    Box::pin(born.persist_retry_checkpoint(0)).await.unwrap();
+    drop(born);
+
+    let (mut recovered, _) = recording_partition_at(0, 1);
+    recovered.register_builtin_state_machines().unwrap();
+    recovered.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    recovered.set_created_revision(65);
+    recovered.open_persistence().await.unwrap();
+    recovered.enforce_release_floor(floor);
+    assert!(!recovered.requires_state_transfer());
+    assert_eq!(recovered.required_metadata_frontier, 61);
+    assert!(recovered.check_machines_snapshot(None, 0).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_an_applied_activation_barrier_when_checkpoint_io_reports_disk_full_should_wait_for_recovery()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition, applied) =
+        quiet_partition_with_applied_release_barrier(root.path()).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    dispatch_io(&partition);
+    assert!(partition.checkpoint_persistence(&config).await.is_some());
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("receipt checkpoint job is ready");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    assert!(matches!(
+        captured.job,
+        crate::PartitionIoJob::RetryCheckpoint { .. }
+    ));
+
+    let mut device = std::fs::OpenOptions::new()
+        .write(true)
+        .open(DEV_FULL)
+        .unwrap();
+    let no_space = std::io::Write::write_all(&mut device, &[1]).unwrap_err();
+    assert_eq!(no_space.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        partition.accept_io(
+            captured.identity,
+            crate::PartitionIoResult::RetryCheckpoint(Err(no_space))
+        ),
+        Err(IggyError::CannotSyncFile)
+    );
+    if let Some(gate) = captured.gate {
+        gate.release();
+    }
+    assert!(partition.fatal().is_some());
+    assert_eq!(partition.release_activation_applied(), Some(applied));
+    assert_eq!(partition.durable_release_activation_barrier(), None);
+    assert_eq!(partition.persistence.as_ref().unwrap().checkpoint_op(), 0);
+    assert!(
+        !partition
+            .retry_checkpoint_path(applied.op)
+            .unwrap()
+            .try_exists()
+            .unwrap()
+    );
+    drop(partition);
+
+    let (mut restarted, _) = recording_partition_at(0, 1);
+    restarted.register_builtin_state_machines().unwrap();
+    restarted.set_partition_dir(directory);
+    restarted.open_persistence().await.unwrap();
+    crate::state_machine::tests::commit_all(&mut restarted).await;
+    assert_eq!(restarted.release_activation_applied(), Some(applied));
+    assert_eq!(restarted.durable_release_activation_barrier(), None);
+    assert!(run_checkpoint(&mut restarted, &config).await.is_some());
+    assert_eq!(
+        restarted.durable_release_activation_barrier(),
+        Some(applied)
+    );
+}
+
+async fn reopened_source_level_partition(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.display().to_string();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut before, _) = recording_partition_at(0, 1);
+    before.register_builtin_state_machines().unwrap();
+    before.set_partition_dir(directory.clone());
+    before.open_persistence().await.unwrap();
+    Box::pin(before.persist_retry_checkpoint(0)).await.unwrap();
+    drop(before);
+
+    let (mut reopened, _) = recording_partition_at(0, 1);
+    reopened.register_builtin_state_machines().unwrap();
+    set_offset_dirs_under(&mut reopened, Path::new(&directory));
+    reopened.set_partition_dir(directory);
+    reopened.open_persistence().await.unwrap();
+    assert_eq!(reopened.durable_release_activation_barrier(), None);
+    (config, reopened)
+}
+
+async fn quiet_partition_with_applied_release_barrier(
+    root: &Path,
+) -> (
+    PartitionsConfig,
+    IggyPartition<RecordingBus>,
+    crate::release_activation::DurableReleaseActivationBarrier,
+) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory.clone());
+    partition.runtime_options.durability = iggy_common::Durability::Replicated;
+    partition.open_persistence().await.unwrap();
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+
+    let barrier = crate::release_activation::ReleaseActivationBarrier {
+        generation: 30,
+        authorized_op: 41,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+        source_level: 1,
+        target_level: 2,
+        inventory_digest: [17; 32],
+    };
+    let request = partition.release_activation_request(barrier, 1).unwrap();
+    Box::pin(partition.on_request(request, None)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    partition.drive_persistence().await;
+    crate::state_machine::tests::commit_all(&mut partition).await;
+    let applied = partition.release_activation_applied().unwrap();
+    assert_eq!(applied.barrier, barrier);
+    assert_ne!(applied.checksum, 0);
+    assert_eq!(partition.durable_release_activation_barrier(), None);
+    (config, partition, applied)
+}
+
 /// A table partition whose WAL holds op 1, committed above its checkpoint at
 /// 0. A checkpoint start on the I/O lane only enters its first phase.
 async fn committed_wal_partition(directory: &Path) -> IggyPartition<RecordingBus> {

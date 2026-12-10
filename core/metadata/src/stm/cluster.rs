@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::stm::activation::{
+    ActivationError, ActivationGroupKey, ActivationOperation, ActivationReceipt, ActivationRequest,
+    ActivationState,
+};
 use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
 use crate::stm::result::{
     ApplyReply, BindClusterNodeResult, ManageClusterResult, ReportClusterTransitionResult,
@@ -92,6 +96,8 @@ pub struct ClusterState {
     pub placements: BTreeMap<u64, PlacementRecord>,
     #[serde(default)]
     pub store: StoreDuties,
+    #[serde(default, skip_serializing_if = "ActivationState::is_empty")]
+    pub activation: ActivationState,
 }
 
 /// One admission operation. Its id is the metadata op that created it.
@@ -348,6 +354,9 @@ impl ClusterState {
         if request.request_id == 0 {
             return ApplyReply::err(ManageClusterResult::InvalidCommand);
         }
+        if let Some(reply) = self.manage_activation(resolved, partitions, context, timestamp) {
+            return reply;
+        }
         let fingerprint = request_fingerprint(request);
         if let Some(record) = self.requests.get(&request.request_id) {
             if record.fingerprint != fingerprint {
@@ -358,12 +367,13 @@ impl ClusterState {
         if request.expected_revision != self.revision {
             return ApplyReply::err(ManageClusterResult::RevisionChanged);
         }
-        if self.metadata_sealed() {
+        if self.metadata_sealed() || self.activation.active().is_some() {
             return ApplyReply::err(ManageClusterResult::OperationActive);
         }
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
         let roster = resolved.static_roster;
         let applied = match &request.action {
+            WireClusterAction::ActivateRelease { .. } => Err(ManageClusterResult::InvalidCommand),
             WireClusterAction::AdmitNode(admission) => {
                 self.admit(request.request_id, admission, roster, metadata_op, now_us)
             }
@@ -426,6 +436,71 @@ impl ClusterState {
         self.operation_reply(operation_id, false)
     }
 
+    fn manage_activation(
+        &mut self,
+        resolved: &ManageClusterResolvedRequest,
+        partitions: &StreamsInner,
+        context: &ApplyContext,
+        timestamp: IggyTimestamp,
+    ) -> Option<ApplyReply> {
+        let request = &resolved.request;
+        let activation_request = ActivationRequest {
+            request_id: request.request_id,
+            expected_revision: request.expected_revision,
+        };
+        if let Some(record) = self.activation.operation_of_request(request.request_id) {
+            return Some(
+                if record.matches_request(activation_request, &request.action) {
+                    self.operation_reply(record.generation, true)
+                } else {
+                    ApplyReply::err(ManageClusterResult::RequestMismatch)
+                },
+            );
+        }
+        let cancels_activation = matches!(
+            request.action,
+            WireClusterAction::CancelAdmission { operation_id }
+                if self.activation.operation(operation_id).is_some()
+        );
+        if !cancels_activation
+            && !matches!(request.action, WireClusterAction::ActivateRelease { .. })
+        {
+            return None;
+        }
+        if self.requests.contains_key(&request.request_id) {
+            return Some(ApplyReply::err(ManageClusterResult::RequestMismatch));
+        }
+        if request.expected_revision != self.revision {
+            return Some(ApplyReply::err(ManageClusterResult::RevisionChanged));
+        }
+        let metadata_op = context.metadata_op;
+        let applied = match request.action {
+            WireClusterAction::ActivateRelease {
+                source_level,
+                target_level,
+            } => self.start_activation(
+                partitions,
+                metadata_op,
+                activation_request,
+                (source_level, target_level),
+                resolved.static_roster,
+                timestamp.as_micros(),
+            ),
+            WireClusterAction::CancelAdmission { operation_id } => {
+                self.activation
+                    .cancel(operation_id, activation_request, metadata_op)
+            }
+            _ => return None,
+        };
+        Some(match applied {
+            Ok(operation_id) => {
+                self.revision = metadata_op;
+                self.operation_reply(operation_id, false)
+            }
+            Err(error) => ApplyReply::err(ManageClusterResult::from(error)),
+        })
+    }
+
     /// Bind the disk of `request` to its admission once, at the prepare
     /// `timestamp`. A retry from the same disk returns the binding.
     pub fn bind(
@@ -472,6 +547,9 @@ impl ClusterState {
             ClusterOperationState::Pending if incarnation.is_bound() => {}
             _ => return ApplyReply::err(BindClusterNodeResult::AdmissionRefused),
         }
+        if self.activation.active().is_some() {
+            return ApplyReply::err(BindClusterNodeResult::ActivationActive);
+        }
         admission.state = AdmissionState::Bound;
         admission.bound_incarnation = incarnation;
         admission.certificate = request.certificate;
@@ -508,6 +586,9 @@ impl ClusterState {
             Some(bound) if *bound == incarnation => return Ok(()),
             Some(_) => return Err(ReportClusterTransitionResult::StaticDiskConflict),
             None => {}
+        }
+        if self.activation.active().is_some() {
+            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
         }
         if self
             .bound_nodes()
@@ -819,6 +900,16 @@ impl ClusterState {
         self.validate_moves()?;
         self.validate_metadata_transitions()?;
         self.validate_placements()?;
+        self.activation.validate(self.revision)?;
+        if self
+            .requests
+            .keys()
+            .any(|&id| self.activation.operation_of_request(id).is_some())
+        {
+            return Err(SnapshotError::InvalidState(
+                "duplicate activation request identity",
+            ));
+        }
         let mut bound_slots = 0u32;
         let mut bound_endpoints = BTreeSet::new();
         let mut certificates = BTreeSet::new();
@@ -1370,6 +1461,11 @@ impl ClusterState {
                 self.moves
                     .get(&operation_id)
                     .map(|record| record.primary_node)
+            })
+            .or_else(|| {
+                self.activation
+                    .operation(operation_id)
+                    .and_then(ActivationOperation::subject_node)
             });
         let Some(node_id) = node else {
             return ApplyReply::err(ManageClusterResult::OperationNotFound);
@@ -1666,6 +1762,51 @@ impl StateHandler for ManageClusterResolvedRequest {
     }
 }
 
+impl From<ActivationError> for ManageClusterResult {
+    fn from(error: ActivationError) -> Self {
+        match error {
+            ActivationError::InvalidLevels
+            | ActivationError::InvalidInventory
+            | ActivationError::InventoryMismatch
+            | ActivationError::ReceiptMismatch
+            | ActivationError::Incomplete => Self::InvalidCommand,
+            ActivationError::OperationActive
+            | ActivationError::Membership(_)
+            | ActivationError::DispatchAuthorized => Self::OperationActive,
+            ActivationError::Lifecycle(_) => Self::LifecycleBusy,
+            ActivationError::StoreTransfer(_) | ActivationError::StoreAuthorityUnknown => {
+                Self::StoreClaimHeld
+            }
+            ActivationError::MissingDisk(_) => Self::NodeStorageUnknown,
+            ActivationError::HistoryFull => Self::HistoryFull,
+            ActivationError::OperationNotFound => Self::OperationNotFound,
+            ActivationError::OutOfOrder => Self::OperationFinished,
+        }
+    }
+}
+
+impl From<ActivationError> for ReportClusterTransitionResult {
+    fn from(error: ActivationError) -> Self {
+        match error {
+            ActivationError::OperationNotFound => Self::OperationNotFound,
+            ActivationError::DispatchAuthorized
+            | ActivationError::OperationActive
+            | ActivationError::Membership(_)
+            | ActivationError::Lifecycle(_)
+            | ActivationError::StoreTransfer(_)
+            | ActivationError::StoreAuthorityUnknown
+            | ActivationError::OutOfOrder
+            | ActivationError::Incomplete => Self::TransitionOutOfOrder,
+            ActivationError::InvalidLevels
+            | ActivationError::InvalidInventory
+            | ActivationError::MissingDisk(_)
+            | ActivationError::InventoryMismatch
+            | ActivationError::ReceiptMismatch
+            | ActivationError::HistoryFull => Self::TransitionMismatch,
+        }
+    }
+}
+
 impl StateHandler for BindClusterNodeRequest {
     type State = StreamsInner;
 
@@ -1685,6 +1826,18 @@ impl StateHandler for ReportClusterTransitionRequest {
         // in-process proposer.
         if context.client_id != RESERVED_CLIENT_ID || context.user_id != 0 {
             return ApplyReply::err(ReportClusterTransitionResult::Unauthorized);
+        }
+        if state.cluster.activation.active().is_some()
+            && !matches!(
+                self,
+                Self::BindStaticDisk { .. }
+                    | Self::AuthorizeActivation { .. }
+                    | Self::OrderMetadataActivationBarrier { .. }
+                    | Self::ActivationCrossed { .. }
+                    | Self::FinishActivation { .. }
+            )
+        {
+            return ApplyReply::err(ReportClusterTransitionResult::TransitionOutOfOrder);
         }
         let metadata_op = context.metadata_op;
         // Between the metadata cut and the target's first op the group takes
@@ -1808,11 +1961,89 @@ impl StateHandler for ReportClusterTransitionRequest {
                 metadata_op,
                 timestamp.as_micros(),
             ),
+            Self::AuthorizeActivation {
+                generation,
+                inventory_digest,
+            } => {
+                let result = state.cluster.activation.authorize_dispatch(
+                    generation,
+                    inventory_digest,
+                    metadata_op,
+                );
+                state
+                    .cluster
+                    .activation_report(generation, metadata_op, result)
+            }
+            Self::OrderMetadataActivationBarrier { generation } => {
+                let result = state.cluster.activation.order_metadata_barrier(
+                    generation,
+                    metadata_op,
+                    context.prepare_checksum,
+                );
+                state
+                    .cluster
+                    .activation_report(generation, metadata_op, result)
+            }
+            Self::ActivationCrossed {
+                generation,
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                disk,
+                barrier_op,
+                barrier_checksum,
+            } => {
+                let result = state.cluster.activation.record_crossing(
+                    generation,
+                    ActivationReceipt {
+                        group: ActivationGroupKey {
+                            namespace,
+                            incarnation,
+                            configuration_epoch,
+                        },
+                        slot: node,
+                        disk: StorageIncarnation::from(disk),
+                        barrier_op,
+                        barrier_checksum,
+                    },
+                    metadata_op,
+                );
+                state
+                    .cluster
+                    .activation_report(generation, metadata_op, result)
+            }
+            Self::ActivationReadiness(_) => Err(ReportClusterTransitionResult::InvalidCommand),
+            Self::FinishActivation { generation } => {
+                let result = state.cluster.activation.finish(generation, metadata_op);
+                state
+                    .cluster
+                    .activation_report(generation, metadata_op, result)
+            }
         };
         match applied {
             Ok(()) => ApplyReply::ok(Bytes::new()),
             Err(result) => ApplyReply::err(result),
         }
+    }
+}
+
+impl ClusterState {
+    fn activation_report(
+        &mut self,
+        generation: u64,
+        metadata_op: u64,
+        result: Result<(), ActivationError>,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        result?;
+        if self
+            .activation
+            .operation(generation)
+            .is_some_and(|operation| operation.updated_op == metadata_op)
+        {
+            self.revision = metadata_op;
+        }
+        Ok(())
     }
 }
 

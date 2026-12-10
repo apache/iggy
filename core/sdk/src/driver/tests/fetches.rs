@@ -69,6 +69,36 @@ async fn given_a_server_accepting_only_the_base_version_when_connecting_should_b
     assert_eq!(fixture.cluster.count(SEND_MESSAGES_CODE), 1);
 }
 
+#[tokio::test]
+async fn given_a_server_accepting_the_placement_protocol_when_connecting_should_keep_epoch_routes()
+{
+    let cluster = FakeCluster::new(2);
+    let version = iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
+    cluster.protocol_version.store(version, Ordering::Release);
+    *cluster.route.lock().unwrap() = Some(ROUTE);
+    let links = connected(&cluster, 2).await;
+    let declared = version | iggy_binary_protocol::ROUTES_BY_EPOCH;
+    assert_eq!(
+        cluster.received(LOGIN_REGISTER_CODE)[0].body[..4],
+        iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN.to_le_bytes()
+    );
+    let binds = cluster.received(BIND_SESSION_CODE);
+    assert!(!binds.is_empty());
+    for bind in binds {
+        assert_eq!(bind.body[..4], declared.to_le_bytes());
+    }
+    let fixture = Fixture {
+        driver: OperationDriver::new(links),
+        cluster,
+        stream_id: Identifier::numeric(1).unwrap(),
+        topic_id: Identifier::numeric(2).unwrap(),
+    };
+    fixture.send_messages().await.unwrap();
+    assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+    assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+    assert_eq!(fixture.cluster.count(SEND_MESSAGES_CODE), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_more_partitions_on_one_endpoint_than_a_fetch_holds_when_grouping_should_split_them()
 {

@@ -768,6 +768,8 @@ pub enum IggyError {
     ClusterStoreClaimHeld = 15051,
     #[error("Cluster node has store objects that it has not settled or handed to a successor")]
     ClusterStoreObjectsHeld = 15052,
+    #[error("Release activation requires authenticated replica links")]
+    ClusterActivationRequiresAuth = 15053,
 }
 
 impl IggyError {

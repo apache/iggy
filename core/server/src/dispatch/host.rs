@@ -158,6 +158,16 @@ where
         }
     }
 
+    fn on_replica_link_message(
+        &self,
+        link: message_bus::ReplicaLinkId,
+        message: Message<GenericHeader>,
+    ) {
+        if let Some(shard) = upgrade_shard_handle(&self.shard_handle) {
+            shard.dispatch_from_replica_link(link, message);
+        }
+    }
+
     fn on_client_request(&self, client_id: u128, message: Message<GenericHeader>) {
         if matches!(
             message.header().command,

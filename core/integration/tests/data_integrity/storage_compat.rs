@@ -97,7 +97,7 @@ use iggy_common::wire_conversions::{
     identifier_to_wire, resource_options_from_wire, resource_options_to_wire,
 };
 use integration::harness::{
-    TestHarness, TestServerConfig, USER_PASSWORD, disk, resolve_config_paths,
+    TestHarness, TestServerConfig, USER_PASSWORD, cargo_bin_path, disk, resolve_config_paths,
     wait_for_consumer_group_assignment,
 };
 use serde::{Deserialize, Serialize};
@@ -1117,6 +1117,93 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
         every_file(&directory) == before,
         "the baseline changed the data directory it refused"
     );
+}
+
+#[test]
+#[parallel]
+#[ignore = "requires a checkpointed compatibility seed with a referenced stream segment"]
+fn given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation() {
+    let source = baseline_data_directory();
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("preflight.toml");
+    fs::write(&config, include_str!("../../../server/config.toml")).unwrap();
+    let server =
+        cargo_bin_path("iggy-server").expect("build the candidate server before preflight");
+    let metadata = source.join("metadata");
+    let segment = fs::read_dir(&metadata)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_string_lossy().starts_with("streams-"))
+        .expect("the seed contains a checkpoint stream segment");
+    let recognized_old_marker = b"IGGY-REVISION-CHECKSUMS-1\n";
+
+    for (case, expected_error) in [
+        ("intact", None),
+        ("old-marker", None),
+        ("missing-segment", Some("snapshot I/O error")),
+        ("corrupt-segment", Some("snapshot checksum mismatch")),
+        ("corrupt-snapshot", Some("snapshot checksum mismatch")),
+        ("torn-wal", Some("leftover bytes shorter than a header")),
+    ] {
+        let directory = fixture.path().join(case);
+        copy_directory(&source, &directory);
+        let local = directory.join("metadata");
+        if matches!(case, "old-marker" | "corrupt-snapshot") {
+            fs::write(directory.join(STORAGE_FORMAT_FILE), recognized_old_marker).unwrap();
+        }
+        match case {
+            "missing-segment" => fs::remove_file(local.join(&segment)).unwrap(),
+            "corrupt-segment" => flip_first_byte(&local.join(&segment)),
+            "corrupt-snapshot" => flip_first_byte(&local.join("snapshot.bin")),
+            "torn-wal" => {
+                let path = local.join("journal.wal");
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.push(255);
+                fs::write(&path, bytes).unwrap();
+            }
+            _ => {}
+        }
+        let before = every_file(&directory);
+        let mut command = assert_cmd::Command::new(&server);
+        command
+            .arg("--storage-preflight")
+            .env(CONFIG_PATH_ENV, &config)
+            .env("IGGY_PATH", &directory)
+            .env("IGGY_METADATA_JOURNAL_SLOTS", JOURNAL_SLOTS)
+            .timeout(REFUSAL_DEADLINE);
+        let assertion = command.assert();
+        if let Some(expected_error) = expected_error {
+            let output = assertion.failure().get_output().stderr.clone();
+            let diagnostic = String::from_utf8_lossy(&output);
+            assert!(
+                diagnostic.contains(expected_error),
+                "{case}: expected {expected_error:?}, got {diagnostic}"
+            );
+            if matches!(case, "missing-segment" | "corrupt-segment") {
+                assert!(
+                    diagnostic.contains(&*segment.to_string_lossy()),
+                    "{case}: no referenced segment identity in {diagnostic}"
+                );
+            }
+        } else {
+            let output = assertion.success().get_output().stdout.clone();
+            assert!(
+                String::from_utf8_lossy(&output).contains("Local metadata preflight passed"),
+                "{case}: expected the preflight success report"
+            );
+        }
+        assert!(
+            every_file(&directory) == before,
+            "{case} changed source files"
+        );
+        println!("Local metadata preflight {case} preserved all regular files.");
+    }
+}
+
+fn flip_first_byte(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, bytes).unwrap();
 }
 
 /// Every file under `root`, by its path below `root`, with its bytes.

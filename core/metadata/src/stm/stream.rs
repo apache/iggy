@@ -2762,6 +2762,7 @@ impl Snapshotable for Streams {
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
         snapshot.cluster.validate()?;
+        snapshot.validate_activation_inventory()?;
         // Boot: no live registry exists yet, so mint one. Safe because
         // `new_from_empty` clones this single inner onto the other left-right
         // buffer rather than building a second one.
@@ -3094,6 +3095,9 @@ impl FillSnapshot<MetadataCapture> for Streams {
                 inner.items.len(),
             )
         });
+        if root.cluster.activation.requires_activated_snapshot() {
+            capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        }
         capture.streams = Some(root);
         capture.changes = changes;
         capture.stream_count = stream_count;

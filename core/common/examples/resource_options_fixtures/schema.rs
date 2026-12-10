@@ -25,9 +25,10 @@ use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceReque
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::responses::system::OptionDescriptor as WireOptionDescriptor;
+use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{
-    IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, Operation, ProtocolVersion, WireDecode,
-    WireEncode, WireIdentifier, WireName, WireOptions, lookup_command,
+    IGGY_PROTOCOL_VERSION_MIN, Operation, ProtocolVersion, WireDecode, WireEncode, WireIdentifier,
+    WireName, WireOptions, lookup_command,
 };
 use iggy_common::create_stream::CreateStream;
 use iggy_common::create_topic::CreateTopic;
@@ -520,7 +521,7 @@ impl WireConstants {
     /// The values the protocol crates define in this build.
     pub fn live() -> Result<Self, IggyError> {
         Ok(Self {
-            protocol_version: ProtocolVersionValue::try_from(IGGY_PROTOCOL_VERSION)?,
+            protocol_version: ProtocolVersionValue::try_from(PLACEMENT_STATUS_PROTOCOL)?,
             protocol_version_min: ProtocolVersionValue::try_from(IGGY_PROTOCOL_VERSION_MIN)?,
             command_codes: COMMANDS
                 .iter()

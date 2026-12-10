@@ -584,6 +584,23 @@ where
     if manage.request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
+    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
+        let users = shard.plane.metadata().mux_stm.users();
+        if !user_id.is_some_and(|user_id| {
+            users
+                .authorize(|permissioner| permissioner.manage_cluster(user_id))
+                .is_ok()
+        }) {
+            return Err(IggyError::Unauthorized);
+        }
+        if !cluster.enabled {
+            return Err(IggyError::FeatureUnavailable);
+        }
+        if !cluster.auth.enabled {
+            return Err(IggyError::ClusterActivationRequiresAuth);
+        }
+        return Ok(());
+    }
     let WireClusterAction::AdmitNode(admission) = &manage.action else {
         return Ok(());
     };

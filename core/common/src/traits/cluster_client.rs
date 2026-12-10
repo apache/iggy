@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
     MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
@@ -115,6 +115,11 @@ pub trait ClusterClient {
     async fn promote_metadata_voters(
         &self,
         request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start release activation. Reuse the same request and revision on uncertain retries.
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
     ) -> Result<ClusterMutation, IggyError>;
     /// Take one node out of the voters of the metadata group. The node stays
     /// a member of the cluster.

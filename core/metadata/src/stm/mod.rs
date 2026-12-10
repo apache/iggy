@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub mod activation;
 pub mod authz;
 pub mod cluster;
 pub mod consumer_group;
@@ -46,6 +47,8 @@ pub use left_right::ReadHandleFactory as LeftRightFactory;
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct ApplyContext {
     pub metadata_op: u64,
+    #[serde(skip)]
+    pub prepare_checksum: u128,
     pub client_id: u128,
     pub session: u64,
     pub request: u64,
@@ -56,6 +59,7 @@ impl From<&PrepareHeader> for ApplyContext {
     fn from(header: &PrepareHeader) -> Self {
         Self {
             metadata_op: header.op,
+            prepare_checksum: header.checksum,
             client_id: header.client,
             session: header.session,
             request: header.request,

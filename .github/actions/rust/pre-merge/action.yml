@@ -20,7 +20,7 @@ description: Rust pre-merge testing and linting github iggy actions
 
 inputs:
   task:
-    description: "Task to run (check, check-msrv, fmt, clippy, clippy-macos-aarch64, sort, machete, doctest, verify-publish, runtime, test-build, test, test-storage-compat, miri, miri-nightly, build-web-ui)"
+    description: "Task to run (check, check-msrv, fmt, clippy, clippy-macos-aarch64, sort, machete, doctest, verify-publish, runtime, test-build, test, test-storage-compat, test-scaling-compat, miri, miri-nightly, build-web-ui)"
     required: true
   component:
     description: "Component name (for context)"
@@ -63,7 +63,7 @@ runs:
       uses: ./.github/actions/utils/setup-rust
       with:
         # Test and Miri jobs execute nextest.
-        install-nextest: ${{ startsWith(inputs.task, 'miri') || inputs.task == 'test' || startsWith(inputs.task, 'test-') }}
+        install-nextest: ${{ startsWith(inputs.task, 'miri') || inputs.task == 'test' || (startsWith(inputs.task, 'test-') && inputs.task != 'test-scaling-compat') }}
         coverage: ${{ inputs.task == 'runtime' || inputs.task == 'test-build' || inputs.task == 'test' }}
         # These tasks need no native libraries. fmt, sort and machete compile
         # nothing, and build-web-ui compiles only the web UI and its
@@ -528,6 +528,11 @@ runs:
           compat_args+=(--baseline-ref "$STACK_BASE")
         fi
         ./scripts/ci/storage-compat.sh "${compat_args[@]}"
+      shell: bash
+
+    - name: Scaling release compatibility
+      if: inputs.task == 'test-scaling-compat'
+      run: ./scripts/ci/scaling-compat.sh
       shell: bash
 
     # Miri (UB detector) on the unsafe-heavy crates that don't pull tokio /

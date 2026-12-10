@@ -198,6 +198,14 @@ pub struct RemoveMetadataVoter {
     pub primary_node: ClusterNodeId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivateRelease {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub source_level: u32,
+    pub target_level: u32,
+}
+
 /// What a membership change committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMutation {
@@ -242,7 +250,42 @@ pub struct ClusterOperation {
     pub placement: Option<ClusterPlacementStatus>,
     /// Set for a change of the metadata voters.
     pub metadata: Option<ClusterMetadataTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ClusterActivationStatus>,
     pub groups: Page<ClusterGroupProgress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterActivationStatus {
+    pub source_level: u32,
+    pub target_level: u32,
+    pub groups_total: u64,
+    pub groups_crossed: u64,
+    pub used_entries: u64,
+    pub reserved_entries: u64,
+    pub remaining_entries: u64,
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub remaining_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<ClusterActivationBlocker>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterActivationBlocker {
+    pub reason: ClusterActivationBlockerReason,
+    pub namespace: u64,
+    pub incarnation: u64,
+    pub configuration_epoch: u64,
+    pub node_id: ClusterNodeId,
+    pub storage_incarnation: StorageIncarnation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterActivationBlockerReason {
+    Readiness,
+    DurableCrossing,
 }
 
 /// Where a placement operation stands, what it waits for and what the
@@ -370,6 +413,7 @@ pub enum ClusterOperationKind {
     Replacement,
     Maintenance,
     MetadataMembership,
+    ReleaseActivation,
 }
 
 /// Where a cluster operation stands.
@@ -448,6 +492,30 @@ pub enum ClusterOperationBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_release_activation_over_http_when_serializing_should_preserve_request_and_blocker_types()
+     {
+        let request_json = r#"{"request_id":"0123456789abcdef0123456789abcdef","expected_revision":9007199254740993,"source_level":1,"target_level":2}"#;
+        let request: ActivateRelease = serde_json::from_str(request_json).unwrap();
+        assert_eq!(request.expected_revision, 9_007_199_254_740_993);
+        assert_eq!(serde_json::to_string(&request).unwrap(), request_json);
+
+        let blocker = ClusterActivationBlocker {
+            reason: ClusterActivationBlockerReason::DurableCrossing,
+            namespace: 9_223_372_036_854_775_808,
+            incarnation: 7,
+            configuration_epoch: 9_007_199_254_740_994,
+            node_id: ClusterNodeId::try_from(31).unwrap(),
+            storage_incarnation: StorageIncarnation::from(u128::MAX),
+        };
+        let blocker_json = r#"{"reason":"durable_crossing","namespace":9223372036854775808,"incarnation":7,"configuration_epoch":9007199254740994,"node_id":31,"storage_incarnation":"ffffffffffffffffffffffffffffffff"}"#;
+        assert_eq!(serde_json::to_string(&blocker).unwrap(), blocker_json);
+        assert_eq!(
+            serde_json::from_str::<ClusterActivationBlocker>(blocker_json).unwrap(),
+            blocker
+        );
+    }
 
     #[test]
     fn given_a_generated_request_id_when_converting_should_never_be_zero() {

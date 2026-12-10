@@ -632,7 +632,7 @@ pub fn identity_timeout(config: &TieredStorageConfig) -> Duration {
     config.request_timeout.get_duration().min(IDENTITY_TIMEOUT)
 }
 
-fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
+pub fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
     KeyLayout::new(&config.prefix).map_err(|source| ServerError::TieredStoragePrefix {
         prefix: config.prefix.clone(),
         source,

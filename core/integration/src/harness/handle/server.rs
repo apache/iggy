@@ -133,6 +133,10 @@ impl ServerHandle {
         }
     }
 
+    pub fn process_id(&self) -> Option<u32> {
+        self.child_handle.as_ref().map(Child::id)
+    }
+
     pub fn tcp_addr(&self) -> Option<SocketAddr> {
         self.addrs.tcp
     }

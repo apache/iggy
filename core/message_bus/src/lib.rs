@@ -236,6 +236,7 @@ impl Drop for JoinSlot<'_> {
 /// reconcile loop is involved.
 pub struct ReplicaOwnerTable {
     layout: LinkLayout,
+    local_activation_disk: OnceLock<StorageIncarnation>,
     /// Slot of link `j` to peer `p` at `p * links + j`.
     links: Box<[AtomicU64]>,
     up: [AtomicBool; MAX_REPLICAS],
@@ -257,6 +258,7 @@ impl ReplicaOwnerTable {
         let slots = MAX_REPLICAS * usize::from(layout.links());
         Self {
             layout,
+            local_activation_disk: OnceLock::new(),
             links: (0..slots).map(|_| AtomicU64::new(LINK_FREE)).collect(),
             up: array::from_fn(|_| AtomicBool::new(false)),
             directory: PeerDirectory::default(),
@@ -855,6 +857,16 @@ pub trait MessageBus {
         true
     }
 
+    /// Local disk identity for release activation over authenticated replica links.
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        None
+    }
+
+    /// The installed connection that carries authenticated metadata traffic.
+    fn authenticated_metadata_link(&self, _replica: u8) -> Option<ReplicaLinkId> {
+        None
+    }
+
     /// Node bitmask of the voters this node durably retired as lost, whose
     /// frames every shard refuses but for metadata recovery. None by default.
     fn retired_nodes(&self) -> u32 {
@@ -1298,6 +1310,14 @@ impl IggyMessageBus {
     /// links. Set before the replica listener and connector start.
     pub fn set_self_incarnation(&self, incarnation: StorageIncarnation) {
         self.peer_directory().set_self_incarnation(incarnation);
+    }
+
+    /// Publish the disk identity loaded for this process before serving replicas.
+    pub fn set_release_activation_disk(&self, incarnation: StorageIncarnation) {
+        let _disk = self
+            .owner_table
+            .local_activation_disk
+            .get_or_init(|| incarnation);
     }
 
     /// Publish the voters this node durably retired as lost to every shard.
@@ -2023,6 +2043,14 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
         (**self).replica_is_up(replica)
     }
 
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        (**self).release_activation_disk()
+    }
+
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        (**self).authenticated_metadata_link(replica)
+    }
+
     fn retired_nodes(&self) -> u32 {
         (**self).retired_nodes()
     }
@@ -2138,6 +2166,24 @@ impl MessageBus for IggyMessageBus {
 
     fn replica_is_up(&self, replica: u8) -> bool {
         self.owner_table.is_up(replica)
+    }
+
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        let _auth = self.replica_handshake_ctx()?.auth.as_ref()?;
+        self.owner_table.local_activation_disk.get().copied()
+    }
+
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        let _auth = self.replica_handshake_ctx()?.auth.as_ref()?;
+        if !self.owner_table.is_up(replica) {
+            return None;
+        }
+        let claim = self.owner_table.claim(replica, METADATA_LINK)?;
+        Some(ReplicaLinkId {
+            replica,
+            link: METADATA_LINK,
+            epoch: claim.epoch,
+        })
     }
 
     fn retired_nodes(&self) -> u32 {

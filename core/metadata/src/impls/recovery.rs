@@ -549,6 +549,59 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
     }
 }
 
+/// Read a stopped replica's checkpoint and WAL without opening recovery writers.
+///
+/// # Errors
+/// Returns the first invalid checkpoint, identity, or local WAL boundary.
+#[allow(clippy::future_not_send)]
+pub async fn inspect_recovery(
+    data_dir: &Path,
+    identity: MetadataRecoveryIdentity,
+    journal_slots: usize,
+) -> Result<Option<IggySnapshot>, RecoveryError> {
+    let dir = data_dir.join(super::METADATA_DIR);
+    let (snapshot, checksum) = read_disk_snapshot(&dir)?;
+    let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
+    let recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
+    check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
+    verify_checkpoint_pairing(recovered_state.as_ref(), snapshot_op, checksum, &dir)?;
+    if let Some(snapshot) = &snapshot {
+        let table =
+            snapshot
+                .snapshot()
+                .client_table
+                .clone()
+                .ok_or(RecoveryError::RetryProtection(
+                    consensus::ClientTableWireError::EmptyRing,
+                ))?;
+        let _table = ClientTable::from_snapshot(table)?;
+    }
+
+    let path = dir.join(METADATA_JOURNAL_FILE);
+    let headers = PrepareJournal::inspect(&path, snapshot_op, journal_slots).await?;
+    let prefix = replay_prefix(&headers, snapshot_op, false);
+    let local_head = prefix
+        .headers
+        .last()
+        .map_or(snapshot_op, |header| header.op);
+    if let Some(op) = prefix.chain_break_op.or_else(|| {
+        recovered_state
+            .as_ref()
+            .map(|state| state.commit_max)
+            .filter(|op| *op > local_head)
+    }) {
+        return Err(JournalError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "WAL at {} cannot prove a continuous local history through op {op}",
+                path.display()
+            ),
+        ))
+        .into());
+    }
+    Ok(snapshot)
+}
+
 /// Recover metadata state from disk.
 ///
 /// 1. Load snapshot from `{data_dir}/metadata/snapshot.bin` if present
@@ -613,18 +666,7 @@ where
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
 
-    let snapshot_path = metadata_dir.join("snapshot.bin");
-    // The checksum is over the bytes on disk, so the pairing cross-check below holds
-    // across a schema change: see `IggySnapshot::load`.
-    //
-    // A lookup that fails must not read as "no snapshot": the removal below
-    // would then take the segment files that the snapshot on disk lists.
-    let (snapshot, snapshot_checksum) = if snapshot_path.try_exists()? {
-        let (snapshot, checksum) = IggySnapshot::load(&snapshot_path)?;
-        (Some(snapshot), checksum)
-    } else {
-        (None, 0)
-    };
+    let (snapshot, snapshot_checksum) = read_disk_snapshot(&metadata_dir)?;
 
     // Validate protection before opening storage that may repair a torn WAL.
     let mut client_table = match snapshot
@@ -651,65 +693,9 @@ where
             dir: metadata_dir.clone(),
             source,
         })?;
-    // Distinguish the three read outcomes so a lost or corrupt superblock cannot
-    // masquerade as a fresh deployment: a present but unreadable or
-    // unrecognized-version record refuses boot with a typed error. An EMPTY
-    // superblock is genuinely fresh, or a node that took writes but never
-    // checkpointed or changed view, and is safe to treat as no durable state: the
-    // persist-before-send gate guarantees this replica never externalized a view it
-    // cannot re-derive by re-probing, so it recovers `(view, log_view)` from the
-    // WAL/init path with no split-brain risk.
-    let recovered_state =
-        match superblock
-            .read_latest()
-            .await
-            .map_err(|source| RecoveryError::Superblock {
-                dir: metadata_dir.clone(),
-                source,
-            })? {
-            SuperblockContents::Present(bytes) => {
-                // A checksum-clean record that does not decode is a durability violation,
-                // not absent state: refuse boot rather than infer a stale view.
-                Some(VsrState::try_from(bytes.as_slice()).map_err(|source| {
-                    RecoveryError::SuperblockUndecodable {
-                        dir: metadata_dir.clone(),
-                        source,
-                    }
-                })?)
-            }
-            SuperblockContents::Unreadable { version } => {
-                return Err(RecoveryError::SuperblockUnreadable {
-                    dir: metadata_dir.clone(),
-                    version,
-                });
-            }
-            SuperblockContents::Empty => None,
-        };
-
-    // The superblock is the only on-disk identity in the metadata directory, and the
-    // wire handshake cannot stand in for it: both peers derive `cluster` from the
-    // configured cluster name, so it never sees a foreign disk.
-    if let Some(state) = recovered_state.as_ref() {
-        // A bootstrapped node's superblock may count the source's voters.
-        let expected_count = match &recovery_identity {
-            MetadataRecoveryIdentity::Bootstrapped(_) => state.replica_count,
-            MetadataRecoveryIdentity::Voter(_) | MetadataRecoveryIdentity::AdmittedLearner(..) => {
-                identity.replica_count
-            }
-        };
-        let expected = ReplicaIdentity {
-            replica_count: expected_count,
-            ..identity
-        };
-        verify_identity(state, expected, &metadata_dir)?;
-        state
-            .validate_group(server_common::sharding::METADATA_GROUP, 0)
-            .map_err(|source| RecoveryError::SuperblockUndecodable {
-                dir: metadata_dir.clone(),
-                source,
-            })?;
-    }
-    let restore = restore_role(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
+    let recovered_state = decode_superblock(superblock.read_latest().await, &metadata_dir)?;
+    let restore =
+        check_recovered_identity(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
 
     // Second of the snapshot's two integrity checks, and the one the superblock owns.
     // Ordering, precisely: `IggySnapshot::load` verified the snapshot's own trailer
@@ -1087,6 +1073,63 @@ where
         chain_break_op,
         history,
     })
+}
+
+fn read_disk_snapshot(dir: &Path) -> Result<(Option<IggySnapshot>, u128), RecoveryError> {
+    let path = dir.join(super::SNAPSHOT_FILE_NAME);
+    if path.try_exists()? {
+        let (snapshot, checksum) = IggySnapshot::load(&path)?;
+        Ok((Some(snapshot), checksum))
+    } else {
+        Ok((None, 0))
+    }
+}
+
+fn decode_superblock(
+    contents: std::io::Result<SuperblockContents>,
+    dir: &Path,
+) -> Result<Option<VsrState>, RecoveryError> {
+    match contents.map_err(|source| RecoveryError::Superblock {
+        dir: dir.to_owned(),
+        source,
+    })? {
+        SuperblockContents::Present(bytes) => VsrState::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|source| RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }),
+        SuperblockContents::Unreadable { version } => Err(RecoveryError::SuperblockUnreadable {
+            dir: dir.to_owned(),
+            version,
+        }),
+        SuperblockContents::Empty => Ok(None),
+    }
+}
+
+fn check_recovered_identity(
+    recovered: Option<&VsrState>,
+    identity: &MetadataRecoveryIdentity,
+    dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    if let Some(state) = recovered {
+        let expected = match identity {
+            MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => ReplicaIdentity {
+                replica_count: state.replica_count,
+                ..bootstrapped.identity
+            },
+            MetadataRecoveryIdentity::Voter(identity)
+            | MetadataRecoveryIdentity::AdmittedLearner(identity, _) => *identity,
+        };
+        verify_identity(state, expected, dir)?;
+        state.validate_group(METADATA_GROUP, 0).map_err(|source| {
+            RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }
+        })?;
+    }
+    restore_role(recovered, identity, dir)
 }
 
 /// The bootstrap record of a node that restores the source and enters the

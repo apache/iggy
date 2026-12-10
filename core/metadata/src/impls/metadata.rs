@@ -33,8 +33,9 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
-    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot, MetadataCapture,
+    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -1060,6 +1061,7 @@ impl Snapshot for IggySnapshot {
         snapshot.created_at = created_at;
 
         stm.fill_snapshot(&mut snapshot)?;
+        snapshot.stamp_activation_floor();
 
         Ok(Self {
             snapshot,
@@ -1322,8 +1324,11 @@ impl<M> SnapshotCoordinator<M> {
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
             && !self.listed_segment_unreadable.get()
-            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
-            .then_some(reference.0);
+            && matches!(
+                self.checkpoint_format_version.get(),
+                SNAPSHOT_FORMAT_VERSION | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+            ))
+        .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not

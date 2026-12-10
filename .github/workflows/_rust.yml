@@ -49,6 +49,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ matrix.task == 'test-scaling-compat' && '0' || '1' }}
 
       # Re-runs replay the original event labels. Read live labels so applying
       # breaking:storage followed by a re-run can skip an intentional format break.
@@ -87,6 +89,10 @@ jobs:
           task: ${{ matrix.task }}
           component: ${{ matrix.component }}
           stack-base: ${{ inputs.stack-base }}
+
+      - name: Require scaling compatibility results
+        if: always() && matrix.task == 'test-scaling-compat'
+        run: grep -Fxq passed "$RUNNER_TEMP/scaling-compat-result"
 
       - name: Upload reports
         if: always()

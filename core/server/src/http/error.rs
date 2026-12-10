@@ -103,6 +103,7 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterNodeHoldsCopies
                     | IggyError::ClusterStoreClaimHeld
                     | IggyError::ClusterStoreObjectsHeld
+                    | IggyError::ClusterActivationRequiresAuth
                     | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,

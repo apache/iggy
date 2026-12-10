@@ -20,7 +20,7 @@ use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{
     ClientVersionInfo, HEADER_SIZE, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN,
-    ROUTES_BY_EPOCH,
+    ROUTES_BY_EPOCH, version::PLACEMENT_STATUS_PROTOCOL,
 };
 use iggy_common::{
     AutoLogin, BinaryOperationLineage, ConsumerGroupClientState, Credentials, IdKind, Identifier,
@@ -30,7 +30,7 @@ use lanes::{Lanes, ProvedOutcomes};
 use pending::PendingOperations;
 use producer_ids::ProducerIds;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -65,7 +65,7 @@ pub(crate) struct SessionOwner {
     consumer_group_state: Arc<ConsumerGroupClientState>,
     /// The highest metadata commit a reply showed. A reset keeps it.
     metadata_watermark: AtomicU64,
-    static_routes: AtomicBool,
+    protocol: AtomicU32,
     sign_in: Mutex<SignIn>,
     auto_login: AutoLogin,
     producer_ids: Mutex<ProducerIds>,
@@ -132,7 +132,7 @@ impl SessionOwner {
             pending_fetches: Arc::new(PendingOperations::new(pending_operations)),
             consumer_group_state: Arc::default(),
             metadata_watermark: AtomicU64::new(0),
-            static_routes: AtomicBool::new(true),
+            protocol: AtomicU32::new(IGGY_PROTOCOL_VERSION_MIN),
             sign_in: Mutex::default(),
             auto_login,
             producer_ids: Mutex::default(),
@@ -140,27 +140,29 @@ impl SessionOwner {
     }
 
     pub(crate) const fn server_protocol(maximum: u32) -> u32 {
-        if maximum < IGGY_PROTOCOL_VERSION {
+        let version = if maximum < IGGY_PROTOCOL_VERSION {
+            maximum
+        } else {
+            IGGY_PROTOCOL_VERSION
+        };
+        if version < PLACEMENT_STATUS_PROTOCOL {
             IGGY_PROTOCOL_VERSION_MIN
         } else {
-            IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH
+            version | ROUTES_BY_EPOCH
         }
     }
 
     pub(crate) fn record_protocol(&self, version: u32) {
-        self.static_routes
-            .store(version == IGGY_PROTOCOL_VERSION_MIN, Ordering::Release);
+        self.protocol.store(version, Ordering::Release);
     }
 
     pub(crate) fn uses_static_routes(&self) -> bool {
-        self.static_routes.load(Ordering::Acquire)
+        self.protocol.load(Ordering::Acquire) & ROUTES_BY_EPOCH == 0
     }
 
     pub(crate) fn sdk_version_info(&self, version: &str) -> Result<ClientVersionInfo, IggyError> {
         let mut info = iggy_common::rust_sdk_version_info(version)?;
-        if self.uses_static_routes() {
-            info.protocol_version = IGGY_PROTOCOL_VERSION_MIN;
-        }
+        info.protocol_version = self.protocol.load(Ordering::Acquire);
         Ok(info)
     }
 

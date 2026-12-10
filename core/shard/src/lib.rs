@@ -58,6 +58,7 @@ pub mod peers;
 mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
+mod release_activation;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -149,6 +150,8 @@ mod metadata_ticks;
 mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
+mod partition_release_activation;
+pub use partition_release_activation::enforce_published_partition_release;
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;
@@ -2733,6 +2736,7 @@ where
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.

@@ -17,7 +17,8 @@
 
 /// `BindClusterNode`, operation 78: binds the disk of a joining node to its admission. Only
 /// the seed that verified the node's grant proposes it.
-pub mod bind_cluster_node;
+pub mod activation_readiness;
+mod bind_cluster_node;
 /// `GetClusterMembers`, code 700: one page of the cluster nodes.
 pub mod get_cluster_members;
 /// `GetClusterOperation`, code 701: one cluster operation with a page of its group progress.
@@ -30,6 +31,7 @@ pub mod manage_cluster_resolved;
 /// Replica reports used to advance a cluster operation.
 pub mod report_cluster_transition;
 
+pub use activation_readiness::WireActivationReadiness;
 pub use bind_cluster_node::BindClusterNodeRequest;
 pub use get_cluster_members::GetClusterMembersRequest;
 pub use get_cluster_operation::{GetClusterOperationRequest, WireClusterOperationSelector};

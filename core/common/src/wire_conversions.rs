@@ -23,8 +23,9 @@
 
 use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
-    AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission, ClientInfo,
-    ClientInfoDetails, ClusterCommittedRole, ClusterGroupMovePhase, ClusterGroupMovement,
+    ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission,
+    ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupMovePhase, ClusterGroupMovement,
     ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMetadata,
     ClusterMetadataTransition, ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId,
     ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
@@ -64,8 +65,8 @@ use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
 use iggy_binary_protocol::responses::cluster::{
     ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
-    ClusterOperationResponse, ManageClusterResponse, WireMetadataTransitionStatus,
-    WirePlacementStatus,
+    ClusterOperationResponse, ManageClusterResponse, WireActivationBlockerReason,
+    WireActivationStatus, WireMetadataTransitionStatus, WirePlacementStatus,
 };
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
@@ -581,7 +582,8 @@ mirror_wire_enum!(
     Redistribution,
     Replacement,
     Maintenance,
-    MetadataMembership
+    MetadataMembership,
+    ReleaseActivation
 );
 mirror_wire_enum!(
     ClusterOperationState,
@@ -862,6 +864,10 @@ impl TryFrom<ClusterOperationResponse> for ClusterOperation {
                 .metadata
                 .map(ClusterMetadataTransition::try_from)
                 .transpose()?,
+            activation: w
+                .activation
+                .map(ClusterActivationStatus::try_from)
+                .transpose()?,
             groups: page_from_wire(w.groups, ClusterGroupProgress::try_from)?,
         })
     }
@@ -996,6 +1002,60 @@ impl From<&PromoteMetadataVoters> for ManageClusterRequest {
                 nodes: promotion.nodes.iter().copied().map(u8::from).collect(),
                 primary_node: promotion.primary_node.into(),
             }),
+        }
+    }
+}
+
+impl TryFrom<WireActivationStatus> for ClusterActivationStatus {
+    type Error = IggyError;
+
+    fn try_from(activation: WireActivationStatus) -> Result<Self, Self::Error> {
+        let blocker = activation
+            .blocker
+            .map(|blocker| {
+                let reason = match blocker.reason {
+                    WireActivationBlockerReason::Readiness => {
+                        ClusterActivationBlockerReason::Readiness
+                    }
+                    WireActivationBlockerReason::DurableCrossing => {
+                        ClusterActivationBlockerReason::DurableCrossing
+                    }
+                };
+                Ok::<_, IggyError>(ClusterActivationBlocker {
+                    reason,
+                    namespace: blocker.namespace,
+                    incarnation: blocker.incarnation,
+                    configuration_epoch: blocker.configuration_epoch,
+                    node_id: ClusterNodeId::try_from(blocker.node_id)?,
+                    storage_incarnation: StorageIncarnation::from(blocker.storage_incarnation),
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            source_level: activation.source_level,
+            target_level: activation.target_level,
+            groups_total: activation.groups_total,
+            groups_crossed: activation.groups_crossed,
+            used_entries: activation.used_entries,
+            reserved_entries: activation.reserved_entries,
+            remaining_entries: activation.remaining_entries,
+            used_bytes: activation.used_bytes,
+            reserved_bytes: activation.reserved_bytes,
+            remaining_bytes: activation.remaining_bytes,
+            blocker,
+        })
+    }
+}
+
+impl From<&ActivateRelease> for ManageClusterRequest {
+    fn from(request: &ActivateRelease) -> Self {
+        Self {
+            request_id: request.request_id.into(),
+            expected_revision: request.expected_revision,
+            action: WireClusterAction::ActivateRelease {
+                source_level: request.source_level,
+                target_level: request.target_level,
+            },
         }
     }
 }
@@ -1618,6 +1678,7 @@ mod tests {
             },
             placement: None,
             metadata: None,
+            activation: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,
@@ -1660,6 +1721,7 @@ mod tests {
             },
             placement: None,
             metadata: Some(status),
+            activation: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,
