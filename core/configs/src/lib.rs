@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Configuration of `iggy-server`, `iggy-mcp` and the connectors runtime.
+//!
+//! The crate holds the config types with their defaults and validation, and
+//! the loader: [`FileConfigProvider`] merges the embedded defaults, the TOML
+//! file and the environment, where [`TypedEnvProvider`] maps each
+//! environment variable to one config key. `#[derive(ConfigEnv)]` builds that
+//! mapping from the field names.
+
 extern crate self as configs;
 
 mod common;

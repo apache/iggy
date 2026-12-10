@@ -813,7 +813,7 @@ impl ChainAppend {
 /// The prefix of the partition `namespace` names in the incarnation that
 /// `created_revision` identifies.
 #[must_use]
-pub fn object_prefix(namespace: IggyNamespace, created_revision: u64) -> ObjectPrefix {
+pub const fn object_prefix(namespace: IggyNamespace, created_revision: u64) -> ObjectPrefix {
     ObjectPrefix {
         stream_id: namespace.stream_id() as u64,
         topic_id: namespace.topic_id() as u64,

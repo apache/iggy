@@ -41,15 +41,20 @@ pub const FETCH_SECTION_HEADER_SIZE: usize =
 /// `PollMessages` reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchMessagesSectionHeader {
+    /// Partition id within the topic, one of the request targets.
     pub partition_id: u32,
     /// [`STATUS_OK`] when the partition was read. Any other value is the
     /// `IggyError` code of this target, and the section holds no records.
     pub status: u32,
+    /// Offset of the newest message of the partition.
     pub current_offset: u64,
+    /// Number of messages in the records of the section.
     pub messages_count: u32,
+    /// Context of the partition incarnation that served the read.
     pub context: PartitionContext,
     /// Where the next fetch of this partition starts.
     pub next_offset: u64,
+    /// Byte length of the records of the section, zero for an error section.
     pub records_len: u32,
 }
 
@@ -108,6 +113,7 @@ impl WireDecode for FetchMessagesSectionHeader {
 /// One section of a reply and its records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchMessagesSection<'a> {
+    /// The table entry of the section.
     pub header: FetchMessagesSectionHeader,
     /// Batch records as stored, `header.records_len` bytes.
     pub records: &'a [u8],
@@ -127,6 +133,7 @@ pub struct FetchMessagesSection<'a> {
 /// most `FetchMessagesRequest::reply_limit` bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMessagesResponse<'a> {
+    /// The sections in table order, at most `MAX_PARTITIONS_PER_REQUEST`.
     pub sections: Vec<FetchMessagesSection<'a>>,
 }
 
@@ -296,7 +303,7 @@ impl<'a> Iterator for FetchMessagesSectionIterator<'a> {
 mod tests {
     use super::*;
     use crate::batch::{
-        BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET, BATCH_RESERVED_OFFSET, BatchHeader,
+        BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET, BATCH_RESERVED_OFFSET, BatchHeader, BatchRef,
         calculate_batch_checksum, decode_batch_slice,
     };
     use crate::requests::messages::{
@@ -488,8 +495,8 @@ mod tests {
         assert_eq!(&bytes[head.len()..], &records);
 
         for wrong in [head.len() - 1, head.len() + 1] {
-            let mut head = vec![0; wrong];
-            assert!(FetchMessagesResponse::write_head(&headers, &mut head).is_err());
+            let mut wrong_head = vec![0; wrong];
+            assert!(FetchMessagesResponse::write_head(&headers, &mut wrong_head).is_err());
         }
     }
 
@@ -526,8 +533,8 @@ mod tests {
         };
         request.validate().unwrap();
         let records = vec![0; max_bytes + 1];
-        let largest = |records| {
-            let mut sections = vec![served(1, records)];
+        let largest = |served_records| {
+            let mut sections = vec![served(1, served_records)];
             sections.extend((2..=targets).map(|partition_id| failed(partition_id, NOT_PRIMARY)));
             response(sections).to_bytes().unwrap().len()
         };
@@ -560,7 +567,7 @@ mod tests {
         stored.base_timestamp = 1_700_000_000_000_100;
         stored.batch_checksum = calculate_batch_checksum(&stored, &record[BATCH_HEADER_SIZE..]);
         stored.encode_into(&mut record);
-        decode_batch_slice(&record).unwrap();
+        let _: BatchRef<'_> = decode_batch_slice(&record).unwrap();
         record
     }
 

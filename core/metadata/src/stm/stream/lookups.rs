@@ -18,11 +18,15 @@
 use super::{PollMetadata, PollTarget, find_partition};
 use crate::stm::cluster::{AdmissionRecord, ClusterState};
 use crate::stm::shadow::{RetiredOrigin, ShadowTopic};
+use crate::stm::stream::CommittedRoute;
+use crate::stm::stream::MoveRecord;
+use crate::stm::stream::Partition;
 use crate::stm::stream::{Streams, StreamsInner};
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
 };
+use iggy_common::StorageIncarnation;
 use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize, is_link_group_name, link_group_origin};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
@@ -285,6 +289,44 @@ impl Streams {
         self.read(|inner| inner.cluster.bound_nodes().cloned().collect())
     }
 
+    /// The partition move `operation_id`.
+    #[must_use]
+    pub fn move_record(&self, operation_id: u64) -> Option<MoveRecord> {
+        self.read(|inner| inner.cluster.move_record(operation_id).cloned())
+    }
+
+    /// The move in progress of the committed partition `namespace`.
+    #[must_use]
+    pub fn partition_move(&self, namespace: IggyNamespace) -> Option<MoveRecord> {
+        self.read(|inner| {
+            inner
+                .committed_partition(namespace)
+                .and_then(|partition| partition.transition)
+                .and_then(|operation_id| inner.cluster.move_record(operation_id))
+                .cloned()
+        })
+    }
+
+    /// Every partition move in progress, in operation order.
+    #[must_use]
+    pub fn active_moves(&self) -> Vec<MoveRecord> {
+        self.read(|inner| {
+            inner
+                .cluster
+                .moves
+                .values()
+                .filter(|record| record.is_active())
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The disk static node `slot` recorded.
+    #[must_use]
+    pub fn static_binding(&self, slot: u8) -> Option<StorageIncarnation> {
+        self.read(|inner| inner.cluster.static_binding(slot))
+    }
+
     /// Whether `stream_id` names a shadow stream, which takes no client
     /// writes.
     #[must_use]
@@ -468,15 +510,7 @@ impl Streams {
     /// only while no topic does.
     #[must_use]
     pub fn has_topic_with_store_data(&self) -> bool {
-        self.inner.read(|inner| {
-            inner
-                .items
-                .iter()
-                .flat_map(|(_, stream)| stream.topics.iter())
-                .any(|(_, topic)| {
-                    topic.resolved.tiered_storage || topic.resolved.runtime.places_batches
-                })
-        })
+        self.inner.read(StreamsInner::keeps_store_data)
     }
 
     /// A partition's incarnation and its topic's partition count, read under
@@ -485,7 +519,7 @@ impl Streams {
     /// [`Self::poll_metadata`]. The count matches `GetTopic`, so a keyed send
     /// hashes over the same partitions either way.
     #[must_use]
-    pub fn partition_route(&self, namespace: IggyNamespace) -> Option<(u64, usize)> {
+    pub fn partition_route(&self, namespace: IggyNamespace) -> Option<CommittedRoute> {
         self.read(|inner| {
             if inner.lifecycle_blocks_consumer(namespace.stream_id(), namespace.topic_id(), None) {
                 return None;
@@ -496,7 +530,25 @@ impl Streams {
                 .topics
                 .get(namespace.topic_id())?;
             let partition = find_partition(&topic.partitions, namespace.partition_id())?;
-            Some((partition.created_revision, topic.partitions.len()))
+            Some(CommittedRoute {
+                incarnation: partition.created_revision,
+                partitions_count: topic.partitions.len(),
+                requires_epoch_routes: partition.requires_epoch_routes(),
+            })
+        })
+    }
+
+    /// Whether `namespace` names a committed partition that only a client
+    /// routing by configuration epoch may use.
+    #[must_use]
+    pub fn requires_epoch_routes(&self, namespace: IggyNamespace) -> bool {
+        self.read(|inner| {
+            inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .and_then(|topic| find_partition(&topic.partitions, namespace.partition_id()))
+                .is_some_and(Partition::requires_epoch_routes)
         })
     }
 

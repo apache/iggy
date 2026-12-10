@@ -29,6 +29,18 @@
 //! two-task split. Pre-LOGIN command gating is the caller's
 //! responsibility (the server) and is not exercised here.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use bytes::Bytes;
@@ -56,13 +68,14 @@ fn decode_frame(body: &[u8]) -> Message<GenericHeader> {
 }
 
 /// Raw-read one consensus frame off a client `WebSocketStream`.
-#[allow(clippy::future_not_send)]
 async fn raw_recv(ws: &mut WebSocketStream<TcpStream>) -> Message<GenericHeader> {
     loop {
         match ws.read().await.expect("client raw read") {
             WsMessage::Binary(bytes) => return decode_frame(&bytes),
             WsMessage::Ping(_) | WsMessage::Pong(_) => {}
-            other => panic!("unexpected client ws frame: {other:?}"),
+            other @ (WsMessage::Text(_) | WsMessage::Close(_) | WsMessage::Frame(_)) => {
+                panic!("unexpected client ws frame: {other:?}")
+            }
         }
     }
 }

@@ -40,7 +40,7 @@ pub struct ResponseSummary {
 
 impl ResponseSummary {
     #[must_use]
-    pub fn has_nonzero_error(&self) -> bool {
+    pub const fn has_nonzero_error(&self) -> bool {
         self.primary_error_code != 0
     }
 
@@ -48,7 +48,7 @@ impl ResponseSummary {
     ///
     /// Fails on correlation mismatch, schema decode failure, and unexpected non-zero
     /// error codes. Stub APIs may return documented non-zero codes (Produce 6,
-    /// Metadata 3, CreateTopics 41).
+    /// Metadata 3, `CreateTopics` 41).
     #[must_use]
     pub fn verify_failure_reason(&self, api_key: i16) -> Option<String> {
         if !self.correlation_match {
@@ -101,7 +101,7 @@ impl ResponseSummary {
     }
 }
 
-fn is_acceptable_verify_error(api_key: i16, error_code: i16) -> bool {
+const fn is_acceptable_verify_error(api_key: i16, error_code: i16) -> bool {
     if error_code == 0 {
         return true;
     }
@@ -123,7 +123,7 @@ pub fn analyze_response(
     payload: &[u8],
 ) -> ResponseSummary {
     let frame_bytes = payload.len();
-    if payload.len() < 4 {
+    let Some(correlation_bytes) = payload.first_chunk::<4>() else {
         return ResponseSummary {
             frame_bytes,
             correlation_id: 0,
@@ -133,9 +133,9 @@ pub fn analyze_response(
             details: vec!["payload shorter than correlation_id".into()],
             decode_note: Some("truncated response".into()),
         };
-    }
+    };
 
-    let correlation_id = i32::from_be_bytes(payload[0..4].try_into().expect("4 bytes"));
+    let correlation_id = i32::from_be_bytes(*correlation_bytes);
     // Header version comes from kafka-protocol's own per-response `HeaderVersion` impl, not the
     // gateway's table under test - otherwise a bug in the gateway's threshold would identically
     // mis-summarize its own responses and this tool would never catch it.
@@ -166,8 +166,8 @@ pub fn analyze_response(
     let mut codes = Vec::new();
     let mut decode_note = None;
 
-    if body.len() == 2 {
-        let ec = i16::from_be_bytes(body.try_into().expect("2 bytes"));
+    if let Ok(code_bytes) = <[u8; 2]>::try_from(body) {
+        let ec = i16::from_be_bytes(code_bytes);
         codes.push(ec);
         details.push(format!(
             "error-only body: error_code={ec} ({})",
@@ -196,10 +196,8 @@ pub fn analyze_response(
     }
 }
 
-fn optional_topic_name(name: &Option<kafka_protocol::messages::TopicName>) -> String {
-    name.as_ref()
-        .map(|n| n.0.as_str().to_string())
-        .unwrap_or_else(|| "<null>".into())
+fn optional_topic_name(name: Option<&kafka_protocol::messages::TopicName>) -> String {
+    name.map_or_else(|| "<null>".into(), |n| n.0.as_str().to_string())
 }
 
 fn topic_name(name: &kafka_protocol::messages::TopicName) -> String {
@@ -215,197 +213,15 @@ fn decode_body(
 ) -> anyhow::Result<()> {
     let mut buf = Bytes::copy_from_slice(body);
     match api_key {
-        18 => {
-            // A v5 response has the fields of v4, and `kafka-protocol` 0.18 decodes up to v4.
-            let fields_version = if api_version == 5 { 4 } else { api_version };
-            let resp = ApiVersionsResponse::decode(&mut buf, fields_version)?;
-            codes.push(resp.error_code);
-            details.push(format!(
-                "top_level.error_code={} ({})",
-                resp.error_code,
-                format_error_code(resp.error_code)
-            ));
-            details.push(format!("api_keys={}", resp.api_keys.len()));
-            if api_version >= 1 {
-                details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            }
-            for (i, k) in resp.api_keys.iter().enumerate().take(8) {
-                details.push(format!(
-                    "api_keys[{i}]: key={} min={} max={}",
-                    k.api_key, k.min_version, k.max_version
-                ));
-            }
-            if resp.api_keys.len() > 8 {
-                details.push(format!("… {} more api_keys", resp.api_keys.len() - 8));
-            }
-        }
-        3 => {
-            let resp = MetadataResponse::decode(&mut buf, api_version)?;
-            if api_version >= 3 {
-                details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            }
-            details.push(format!("brokers={}", resp.brokers.len()));
-            if let Some(b) = resp.brokers.first() {
-                details.push(format!(
-                    "brokers[0]: id={} host={} port={}",
-                    b.node_id.0, b.host, b.port
-                ));
-            }
-            details.push(format!("topics={}", resp.topics.len()));
-            for (i, t) in resp.topics.iter().enumerate().take(4) {
-                codes.push(t.error_code);
-                let name = optional_topic_name(&t.name);
-                details.push(format!(
-                    "topics[{i}]: name={name} ec={} ({}) partitions={}",
-                    t.error_code,
-                    format_error_code(t.error_code),
-                    t.partitions.len()
-                ));
-            }
-            if resp.topics.len() > 4 {
-                details.push(format!("… {} more topics", resp.topics.len() - 4));
-            }
-        }
-        0 => {
-            let resp = ProduceResponse::decode(&mut buf, api_version)?;
-            if api_version >= 1 {
-                details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            }
-            details.push(format!("topics={}", resp.responses.len()));
-            for (ti, topic) in resp.responses.iter().enumerate().take(4) {
-                let name = topic_name(&topic.name);
-                details.push(format!(
-                    "topics[{ti}]: name={name} partitions={}",
-                    topic.partition_responses.len()
-                ));
-                for (pi, p) in topic.partition_responses.iter().enumerate().take(4) {
-                    codes.push(p.error_code);
-                    details.push(format!(
-                        "  partitions[{pi}]: index={} ec={} ({}) offset={}",
-                        p.index,
-                        p.error_code,
-                        format_error_code(p.error_code),
-                        p.base_offset
-                    ));
-                }
-            }
-        }
-        1 => {
-            let resp = FetchResponse::decode(&mut buf, api_version)?;
-            if api_version >= 1 {
-                details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            }
-            if api_version >= 7 {
-                codes.push(resp.error_code);
-                details.push(format!(
-                    "top_level.error_code={} ({}) session_id={}",
-                    resp.error_code,
-                    format_error_code(resp.error_code),
-                    resp.session_id
-                ));
-            }
-            details.push(format!("topics={}", resp.responses.len()));
-            for (ti, topic) in resp.responses.iter().enumerate().take(4) {
-                let name = topic_name(&topic.topic);
-                details.push(format!(
-                    "topics[{ti}]: name={name} partitions={}",
-                    topic.partitions.len()
-                ));
-                for (pi, p) in topic.partitions.iter().enumerate().take(4) {
-                    codes.push(p.error_code);
-                    details.push(format!(
-                        "  partitions[{pi}]: index={} ec={} ({}) hw={}",
-                        p.partition_index,
-                        p.error_code,
-                        format_error_code(p.error_code),
-                        p.high_watermark
-                    ));
-                }
-            }
-        }
-        2 => {
-            let resp = ListOffsetsResponse::decode(&mut buf, api_version)?;
-            if api_version >= 2 {
-                details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            }
-            details.push(format!("topics={}", resp.topics.len()));
-            for (ti, topic) in resp.topics.iter().enumerate().take(4) {
-                let name = topic_name(&topic.name);
-                details.push(format!(
-                    "topics[{ti}]: name={name} partitions={}",
-                    topic.partitions.len()
-                ));
-                for (pi, p) in topic.partitions.iter().enumerate().take(4) {
-                    codes.push(p.error_code);
-                    details.push(format!(
-                        "  partitions[{pi}]: index={} ec={} ({}) offset={}",
-                        p.partition_index,
-                        p.error_code,
-                        format_error_code(p.error_code),
-                        p.offset
-                    ));
-                }
-            }
-        }
-        19 => {
-            let resp = CreateTopicsResponse::decode(&mut buf, api_version)?;
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!("topics={}", resp.topics.len()));
-            for (i, t) in resp.topics.iter().enumerate().take(4) {
-                codes.push(t.error_code);
-                let name = topic_name(&t.name);
-                details.push(format!(
-                    "topics[{i}]: name={name} ec={} ({})",
-                    t.error_code,
-                    format_error_code(t.error_code)
-                ));
-            }
-        }
-        32 => {
-            let resp = DescribeConfigsResponse::decode(&mut buf, api_version)?;
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!("results={}", resp.results.len()));
-            for (i, result) in resp.results.iter().enumerate().take(4) {
-                codes.push(result.error_code);
-                details.push(format!(
-                    "results[{i}]: type={} name={} ec={} ({}) configs={}",
-                    result.resource_type,
-                    result.resource_name,
-                    result.error_code,
-                    format_error_code(result.error_code),
-                    result.configs.len()
-                ));
-            }
-        }
-        33 => {
-            let resp = AlterConfigsResponse::decode(&mut buf, api_version)?;
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!("responses={}", resp.responses.len()));
-            for (i, response) in resp.responses.iter().enumerate().take(4) {
-                codes.push(response.error_code);
-                details.push(format!(
-                    "responses[{i}]: type={} name={} ec={} ({})",
-                    response.resource_type,
-                    response.resource_name,
-                    response.error_code,
-                    format_error_code(response.error_code)
-                ));
-            }
-        }
-        42 => {
-            let resp = DeleteGroupsResponse::decode(&mut buf, api_version)?;
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!("results={}", resp.results.len()));
-            for (i, result) in resp.results.iter().enumerate().take(4) {
-                codes.push(result.error_code);
-                details.push(format!(
-                    "results[{i}]: group={} ec={} ({})",
-                    result.group_id.0,
-                    result.error_code,
-                    format_error_code(result.error_code)
-                ));
-            }
-        }
+        18 => decode_api_versions(&mut buf, api_version, details, codes)?,
+        3 => decode_metadata(&mut buf, api_version, details, codes)?,
+        0 => decode_produce(&mut buf, api_version, details, codes)?,
+        1 => decode_fetch(&mut buf, api_version, details, codes)?,
+        2 => decode_list_offsets(&mut buf, api_version, details, codes)?,
+        19 => decode_create_topics(&mut buf, api_version, details, codes)?,
+        32 => decode_describe_configs(&mut buf, api_version, details, codes)?,
+        33 => decode_alter_configs(&mut buf, api_version, details, codes)?,
+        42 => decode_delete_groups(&mut buf, api_version, details, codes)?,
         // `kafka-protocol` 0.18 decodes up to v4. A v5 body has one more flag per log dir, so only
         // its codes are read.
         35 if api_version >= 5 => {
@@ -424,77 +240,13 @@ fn decode_body(
                 ));
             }
         }
-        35 => {
-            let resp = DescribeLogDirsResponse::decode(&mut buf, api_version)?;
-            codes.push(resp.error_code);
-            details.push(format!(
-                "top_level.error_code={} ({})",
-                resp.error_code,
-                format_error_code(resp.error_code)
-            ));
-            details.push(format!("log_dirs={}", resp.results.len()));
-            for (i, result) in resp.results.iter().enumerate().take(4) {
-                codes.push(result.error_code);
-                let partitions: usize = result
-                    .topics
-                    .iter()
-                    .map(|topic| topic.partitions.len())
-                    .sum();
-                details.push(format!(
-                    "log_dirs[{i}]: dir={} ec={} ({}) topics={} partitions={partitions}",
-                    result.log_dir,
-                    result.error_code,
-                    format_error_code(result.error_code),
-                    result.topics.len()
-                ));
-            }
-        }
-        47 => {
-            let resp = OffsetDeleteResponse::decode(&mut buf, api_version)?;
-
-            codes.push(resp.error_code);
-            details.push(format!(
-                "top_level.error_code={} ({})",
-                resp.error_code,
-                format_error_code(resp.error_code)
-            ));
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!("topics={}", resp.topics.len()));
-            for (ti, topic) in resp.topics.iter().enumerate().take(4) {
-                details.push(format!(
-                    "topics[{ti}]: name={} partitions={}",
-                    topic_name(&topic.name),
-                    topic.partitions.len()
-                ));
-                for (pi, p) in topic.partitions.iter().enumerate().take(4) {
-                    codes.push(p.error_code);
-                    details.push(format!(
-                        "  partitions[{pi}]: index={} ec={} ({})",
-                        p.partition_index,
-                        p.error_code,
-                        format_error_code(p.error_code)
-                    ));
-                }
-            }
-        }
-        22 => {
-            let resp = InitProducerIdResponse::decode(&mut buf, api_version)?;
-            codes.push(resp.error_code);
-            details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
-            details.push(format!(
-                "top_level.error_code={} ({})",
-                resp.error_code,
-                format_error_code(resp.error_code)
-            ));
-            details.push(format!(
-                "producer_id={} producer_epoch={}",
-                resp.producer_id.0, resp.producer_epoch
-            ));
-        }
+        35 => decode_describe_log_dirs(&mut buf, api_version, details, codes)?,
+        47 => decode_offset_delete(&mut buf, api_version, details, codes)?,
+        22 => decode_init_producer_id(&mut buf, api_version, details, codes)?,
         other => {
             details.push(format!("no schema decoder for api_key={other}"));
-            if body.len() >= 2 {
-                let ec = i16::from_be_bytes(body[0..2].try_into().expect("2 bytes"));
+            if let Some(code_bytes) = body.first_chunk::<2>() {
+                let ec = i16::from_be_bytes(*code_bytes);
                 codes.push(ec);
                 details.push(format!(
                     "body[0..2] as i16={ec} ({}) — may not be top-level error_code",
@@ -506,7 +258,349 @@ fn decode_body(
     Ok(())
 }
 
-fn format_error_code(code: i16) -> &'static str {
+fn decode_api_versions(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    // A v5 response has the fields of v4, and `kafka-protocol` 0.18 decodes up to v4.
+    let fields_version = if api_version == 5 { 4 } else { api_version };
+    let resp = ApiVersionsResponse::decode(buf, fields_version)?;
+    codes.push(resp.error_code);
+    details.push(format!(
+        "top_level.error_code={} ({})",
+        resp.error_code,
+        format_error_code(resp.error_code)
+    ));
+    details.push(format!("api_keys={}", resp.api_keys.len()));
+    if api_version >= 1 {
+        details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    }
+    for (i, k) in resp.api_keys.iter().enumerate().take(8) {
+        details.push(format!(
+            "api_keys[{i}]: key={} min={} max={}",
+            k.api_key, k.min_version, k.max_version
+        ));
+    }
+    if resp.api_keys.len() > 8 {
+        details.push(format!("… {} more api_keys", resp.api_keys.len() - 8));
+    }
+    Ok(())
+}
+
+fn decode_metadata(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = MetadataResponse::decode(buf, api_version)?;
+    if api_version >= 3 {
+        details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    }
+    details.push(format!("brokers={}", resp.brokers.len()));
+    if let Some(b) = resp.brokers.first() {
+        details.push(format!(
+            "brokers[0]: id={} host={} port={}",
+            b.node_id.0, b.host, b.port
+        ));
+    }
+    details.push(format!("topics={}", resp.topics.len()));
+    for (i, t) in resp.topics.iter().enumerate().take(4) {
+        codes.push(t.error_code);
+        let name = optional_topic_name(t.name.as_ref());
+        details.push(format!(
+            "topics[{i}]: name={name} ec={} ({}) partitions={}",
+            t.error_code,
+            format_error_code(t.error_code),
+            t.partitions.len()
+        ));
+    }
+    if resp.topics.len() > 4 {
+        details.push(format!("… {} more topics", resp.topics.len() - 4));
+    }
+    Ok(())
+}
+
+fn decode_produce(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = ProduceResponse::decode(buf, api_version)?;
+    if api_version >= 1 {
+        details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    }
+    details.push(format!("topics={}", resp.responses.len()));
+    for (ti, topic) in resp.responses.iter().enumerate().take(4) {
+        let name = topic_name(&topic.name);
+        details.push(format!(
+            "topics[{ti}]: name={name} partitions={}",
+            topic.partition_responses.len()
+        ));
+        for (pi, p) in topic.partition_responses.iter().enumerate().take(4) {
+            codes.push(p.error_code);
+            details.push(format!(
+                "  partitions[{pi}]: index={} ec={} ({}) offset={}",
+                p.index,
+                p.error_code,
+                format_error_code(p.error_code),
+                p.base_offset
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_fetch(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = FetchResponse::decode(buf, api_version)?;
+    if api_version >= 1 {
+        details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    }
+    if api_version >= 7 {
+        codes.push(resp.error_code);
+        details.push(format!(
+            "top_level.error_code={} ({}) session_id={}",
+            resp.error_code,
+            format_error_code(resp.error_code),
+            resp.session_id
+        ));
+    }
+    details.push(format!("topics={}", resp.responses.len()));
+    for (ti, topic) in resp.responses.iter().enumerate().take(4) {
+        let name = topic_name(&topic.topic);
+        details.push(format!(
+            "topics[{ti}]: name={name} partitions={}",
+            topic.partitions.len()
+        ));
+        for (pi, p) in topic.partitions.iter().enumerate().take(4) {
+            codes.push(p.error_code);
+            details.push(format!(
+                "  partitions[{pi}]: index={} ec={} ({}) hw={}",
+                p.partition_index,
+                p.error_code,
+                format_error_code(p.error_code),
+                p.high_watermark
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_list_offsets(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = ListOffsetsResponse::decode(buf, api_version)?;
+    if api_version >= 2 {
+        details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    }
+    details.push(format!("topics={}", resp.topics.len()));
+    for (ti, topic) in resp.topics.iter().enumerate().take(4) {
+        let name = topic_name(&topic.name);
+        details.push(format!(
+            "topics[{ti}]: name={name} partitions={}",
+            topic.partitions.len()
+        ));
+        for (pi, p) in topic.partitions.iter().enumerate().take(4) {
+            codes.push(p.error_code);
+            details.push(format!(
+                "  partitions[{pi}]: index={} ec={} ({}) offset={}",
+                p.partition_index,
+                p.error_code,
+                format_error_code(p.error_code),
+                p.offset
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_create_topics(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = CreateTopicsResponse::decode(buf, api_version)?;
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!("topics={}", resp.topics.len()));
+    for (i, t) in resp.topics.iter().enumerate().take(4) {
+        codes.push(t.error_code);
+        let name = topic_name(&t.name);
+        details.push(format!(
+            "topics[{i}]: name={name} ec={} ({})",
+            t.error_code,
+            format_error_code(t.error_code)
+        ));
+    }
+    Ok(())
+}
+
+fn decode_describe_configs(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = DescribeConfigsResponse::decode(buf, api_version)?;
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!("results={}", resp.results.len()));
+    for (i, result) in resp.results.iter().enumerate().take(4) {
+        codes.push(result.error_code);
+        details.push(format!(
+            "results[{i}]: type={} name={} ec={} ({}) configs={}",
+            result.resource_type,
+            result.resource_name,
+            result.error_code,
+            format_error_code(result.error_code),
+            result.configs.len()
+        ));
+    }
+    Ok(())
+}
+
+fn decode_alter_configs(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = AlterConfigsResponse::decode(buf, api_version)?;
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!("responses={}", resp.responses.len()));
+    for (i, response) in resp.responses.iter().enumerate().take(4) {
+        codes.push(response.error_code);
+        details.push(format!(
+            "responses[{i}]: type={} name={} ec={} ({})",
+            response.resource_type,
+            response.resource_name,
+            response.error_code,
+            format_error_code(response.error_code)
+        ));
+    }
+    Ok(())
+}
+
+fn decode_delete_groups(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = DeleteGroupsResponse::decode(buf, api_version)?;
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!("results={}", resp.results.len()));
+    for (i, result) in resp.results.iter().enumerate().take(4) {
+        codes.push(result.error_code);
+        details.push(format!(
+            "results[{i}]: group={} ec={} ({})",
+            result.group_id.0,
+            result.error_code,
+            format_error_code(result.error_code)
+        ));
+    }
+    Ok(())
+}
+
+fn decode_describe_log_dirs(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = DescribeLogDirsResponse::decode(buf, api_version)?;
+    codes.push(resp.error_code);
+    details.push(format!(
+        "top_level.error_code={} ({})",
+        resp.error_code,
+        format_error_code(resp.error_code)
+    ));
+    details.push(format!("log_dirs={}", resp.results.len()));
+    for (i, result) in resp.results.iter().enumerate().take(4) {
+        codes.push(result.error_code);
+        let partitions: usize = result
+            .topics
+            .iter()
+            .map(|topic| topic.partitions.len())
+            .sum();
+        details.push(format!(
+            "log_dirs[{i}]: dir={} ec={} ({}) topics={} partitions={partitions}",
+            result.log_dir,
+            result.error_code,
+            format_error_code(result.error_code),
+            result.topics.len()
+        ));
+    }
+    Ok(())
+}
+
+fn decode_offset_delete(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = OffsetDeleteResponse::decode(buf, api_version)?;
+
+    codes.push(resp.error_code);
+    details.push(format!(
+        "top_level.error_code={} ({})",
+        resp.error_code,
+        format_error_code(resp.error_code)
+    ));
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!("topics={}", resp.topics.len()));
+    for (ti, topic) in resp.topics.iter().enumerate().take(4) {
+        details.push(format!(
+            "topics[{ti}]: name={} partitions={}",
+            topic_name(&topic.name),
+            topic.partitions.len()
+        ));
+        for (pi, p) in topic.partitions.iter().enumerate().take(4) {
+            codes.push(p.error_code);
+            details.push(format!(
+                "  partitions[{pi}]: index={} ec={} ({})",
+                p.partition_index,
+                p.error_code,
+                format_error_code(p.error_code)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_init_producer_id(
+    buf: &mut Bytes,
+    api_version: i16,
+    details: &mut Vec<String>,
+    codes: &mut Vec<i16>,
+) -> anyhow::Result<()> {
+    let resp = InitProducerIdResponse::decode(buf, api_version)?;
+    codes.push(resp.error_code);
+    details.push(format!("throttle_time_ms={}", resp.throttle_time_ms));
+    details.push(format!(
+        "top_level.error_code={} ({})",
+        resp.error_code,
+        format_error_code(resp.error_code)
+    ));
+    details.push(format!(
+        "producer_id={} producer_epoch={}",
+        resp.producer_id.0, resp.producer_epoch
+    ));
+    Ok(())
+}
+
+const fn format_error_code(code: i16) -> &'static str {
     match code {
         0 => "NONE",
         1 => "OFFSET_OUT_OF_RANGE",

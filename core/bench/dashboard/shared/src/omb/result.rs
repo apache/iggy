@@ -36,10 +36,11 @@ const REQUIRED_FIELDS: [&str; 8] = [
     "publishRate",
 ];
 
-/// One OMB result file, with the field names and types of `TestResult` in the OMB framework. The
-/// lists hold one value per window of [`crate::omb::OMB_WINDOW_SECONDS`], for the test phase only:
-/// OMB resets its statistics after the warm-up. Latencies are in milliseconds, except the publish
-/// delay, which is in microseconds. End-to-end latencies are whole milliseconds.
+/// One OMB result file, with the field names and types of `TestResult` in the OMB framework.
+///
+/// The lists hold one value per window of [`crate::omb::OMB_WINDOW_SECONDS`], for the test phase
+/// only: OMB resets its statistics after the warm-up. Latencies are in milliseconds, except the
+/// publish delay, which is in microseconds. End-to-end latencies are whole milliseconds.
 ///
 /// The workload fields and `publishRate` are required. Every other field defaults to empty or zero,
 /// because older OMB versions don't write `publishErrorRate` or the `publishDelay*` fields.
@@ -52,9 +53,11 @@ pub struct OmbResult {
     pub driver: String,
     /// In bytes. For a workload with a message size distribution, the weighted average.
     pub message_size: u64,
+    /// Topics that the workload creates.
     pub topics: u32,
     /// Partitions per topic.
     pub partitions: u32,
+    /// Producers that send to each topic.
     pub producers_per_topic: u32,
     /// Consumers per subscription of a topic.
     pub consumers_per_topic: u32,
@@ -72,116 +75,116 @@ pub struct OmbResult {
     pub backlog: Vec<i64>,
 
     #[serde(default)]
-    pub publish_latency_avg: Vec<f64>,
+    pub(crate) publish_latency_avg: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_50pct: Vec<f64>,
+    pub(crate) publish_latency_50pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_75pct: Vec<f64>,
+    pub(crate) publish_latency_75pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_95pct: Vec<f64>,
+    pub(crate) publish_latency_95pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_99pct: Vec<f64>,
+    pub(crate) publish_latency_99pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_999pct: Vec<f64>,
+    pub(crate) publish_latency_999pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_9999pct: Vec<f64>,
+    pub(crate) publish_latency_9999pct: Vec<f64>,
     #[serde(default)]
-    pub publish_latency_max: Vec<f64>,
+    pub(crate) publish_latency_max: Vec<f64>,
 
     /// The time from the scheduled send to the real send, in microseconds.
     #[serde(default)]
     pub publish_delay_latency_avg: Vec<f64>,
     #[serde(default)]
-    pub publish_delay_latency_50pct: Vec<i64>,
+    pub(crate) publish_delay_latency_50pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_75pct: Vec<i64>,
+    pub(crate) publish_delay_latency_75pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_95pct: Vec<i64>,
+    pub(crate) publish_delay_latency_95pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_99pct: Vec<i64>,
+    pub(crate) publish_delay_latency_99pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_999pct: Vec<i64>,
+    pub(crate) publish_delay_latency_999pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_9999pct: Vec<i64>,
+    pub(crate) publish_delay_latency_9999pct: Vec<i64>,
     #[serde(default)]
-    pub publish_delay_latency_max: Vec<i64>,
+    pub(crate) publish_delay_latency_max: Vec<i64>,
 
     #[serde(default)]
-    pub aggregated_publish_latency_avg: f64,
+    pub(crate) aggregated_publish_latency_avg: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_50pct: f64,
+    pub(crate) aggregated_publish_latency_50pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_75pct: f64,
+    pub(crate) aggregated_publish_latency_75pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_95pct: f64,
+    pub(crate) aggregated_publish_latency_95pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_99pct: f64,
+    pub(crate) aggregated_publish_latency_99pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_999pct: f64,
+    pub(crate) aggregated_publish_latency_999pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_9999pct: f64,
+    pub(crate) aggregated_publish_latency_9999pct: f64,
     #[serde(default)]
-    pub aggregated_publish_latency_max: f64,
+    pub(crate) aggregated_publish_latency_max: f64,
 
     #[serde(default)]
-    pub aggregated_publish_delay_latency_avg: f64,
+    pub(crate) aggregated_publish_delay_latency_avg: f64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_50pct: i64,
+    pub(crate) aggregated_publish_delay_latency_50pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_75pct: i64,
+    pub(crate) aggregated_publish_delay_latency_75pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_95pct: i64,
+    pub(crate) aggregated_publish_delay_latency_95pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_99pct: i64,
+    pub(crate) aggregated_publish_delay_latency_99pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_999pct: i64,
+    pub(crate) aggregated_publish_delay_latency_999pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_9999pct: i64,
+    pub(crate) aggregated_publish_delay_latency_9999pct: i64,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_max: i64,
+    pub(crate) aggregated_publish_delay_latency_max: i64,
 
     /// Percentile in percent, as JSON text such as `3.6778343616680805E-6`, to the latency.
     #[serde(default)]
     pub aggregated_publish_latency_quantiles: BTreeMap<String, f64>,
     #[serde(default)]
-    pub aggregated_publish_delay_latency_quantiles: BTreeMap<String, i64>,
+    pub(crate) aggregated_publish_delay_latency_quantiles: BTreeMap<String, i64>,
 
     #[serde(default)]
-    pub end_to_end_latency_avg: Vec<f64>,
+    pub(crate) end_to_end_latency_avg: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_50pct: Vec<f64>,
+    pub(crate) end_to_end_latency_50pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_75pct: Vec<f64>,
+    pub(crate) end_to_end_latency_75pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_95pct: Vec<f64>,
+    pub(crate) end_to_end_latency_95pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_99pct: Vec<f64>,
+    pub(crate) end_to_end_latency_99pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_999pct: Vec<f64>,
+    pub(crate) end_to_end_latency_999pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_9999pct: Vec<f64>,
+    pub(crate) end_to_end_latency_9999pct: Vec<f64>,
     #[serde(default)]
-    pub end_to_end_latency_max: Vec<f64>,
+    pub(crate) end_to_end_latency_max: Vec<f64>,
 
     #[serde(default)]
-    pub aggregated_end_to_end_latency_quantiles: BTreeMap<String, f64>,
+    pub(crate) aggregated_end_to_end_latency_quantiles: BTreeMap<String, f64>,
 
     #[serde(default)]
-    pub aggregated_end_to_end_latency_avg: f64,
+    pub(crate) aggregated_end_to_end_latency_avg: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_50pct: f64,
+    pub(crate) aggregated_end_to_end_latency_50pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_75pct: f64,
+    pub(crate) aggregated_end_to_end_latency_75pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_95pct: f64,
+    pub(crate) aggregated_end_to_end_latency_95pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_99pct: f64,
+    pub(crate) aggregated_end_to_end_latency_99pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_999pct: f64,
+    pub(crate) aggregated_end_to_end_latency_999pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_9999pct: f64,
+    pub(crate) aggregated_end_to_end_latency_9999pct: f64,
     #[serde(default)]
-    pub aggregated_end_to_end_latency_max: f64,
+    pub(crate) aggregated_end_to_end_latency_max: f64,
 }
 
 /// What a JSON file holds, told apart without the full parse. A loader skips other JSON quietly,
@@ -198,15 +201,26 @@ pub enum OmbJsonKind {
 }
 
 /// The percentiles of one merged histogram over the whole test phase.
+///
+/// The unit is that of the histogram: milliseconds for a latency, microseconds for the publish
+/// delay.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OmbPercentiles {
+    /// Mean of the recorded values.
     pub avg: f64,
+    /// Median.
     pub p50: f64,
+    /// The value that 75% of the recorded values don't exceed.
     pub p75: f64,
+    /// The value that 95% of the recorded values don't exceed.
     pub p95: f64,
+    /// The value that 99% of the recorded values don't exceed.
     pub p99: f64,
+    /// The value that 99.9% of the recorded values don't exceed.
     pub p999: f64,
+    /// The value that 99.99% of the recorded values don't exceed.
     pub p9999: f64,
+    /// Largest recorded value.
     pub max: f64,
 }
 
@@ -215,15 +229,18 @@ pub struct OmbPercentiles {
 pub struct OmbQuantile {
     /// In percent, from 0 to 100.
     pub percentile: f64,
+    /// The value at `percentile`: milliseconds for a latency, microseconds for the publish delay.
     pub value: f64,
 }
 
+/// The result file is not valid JSON, or a field is missing or has the wrong type.
 #[derive(Debug, Error)]
 #[error("the OMB result doesn't parse: {0}")]
 pub struct OmbResultError(#[from] serde_json::Error);
 
 impl OmbResult {
     /// The aggregated publish latency, in milliseconds.
+    #[must_use]
     pub const fn publish_latency(&self) -> OmbPercentiles {
         OmbPercentiles {
             avg: self.aggregated_publish_latency_avg,
@@ -238,6 +255,7 @@ impl OmbResult {
     }
 
     /// The aggregated end-to-end latency, in milliseconds. `None` if the run didn't measure it.
+    #[must_use]
     pub fn end_to_end_latency(&self) -> Option<OmbPercentiles> {
         self.has_end_to_end_latency().then_some(OmbPercentiles {
             avg: self.aggregated_end_to_end_latency_avg,
@@ -252,6 +270,11 @@ impl OmbResult {
     }
 
     /// The aggregated publish delay, in microseconds. `None` if the file doesn't record it.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a publish delay in microseconds is far below 2^53, so `f64` holds it exactly"
+    )]
     pub fn publish_delay_latency(&self) -> Option<OmbPercentiles> {
         self.has_publish_delay_latency().then_some(OmbPercentiles {
             avg: self.aggregated_publish_delay_latency_avg,
@@ -268,6 +291,7 @@ impl OmbResult {
     /// Whether the run measured end-to-end latency: it has consumers, and the merged histogram
     /// has points and a max above 0. Without consumers, OMB writes zeros and an empty quantile
     /// map, which must read as "not measured", not as 0 ms.
+    #[must_use]
     pub fn has_end_to_end_latency(&self) -> bool {
         self.consumers_per_topic > 0
             && !self.aggregated_end_to_end_latency_quantiles.is_empty()
@@ -276,23 +300,31 @@ impl OmbResult {
 
     /// Whether the file records the publish delay. Older OMB versions don't write the
     /// `publishDelay*` fields.
+    #[must_use]
     pub fn has_publish_delay_latency(&self) -> bool {
         !self.publish_delay_latency_avg.is_empty()
             || !self.aggregated_publish_delay_latency_quantiles.is_empty()
     }
 
     /// The publish latency curve, in milliseconds, sorted by percentile.
+    #[must_use]
     pub fn publish_latency_quantiles(&self) -> Vec<OmbQuantile> {
         quantile_curve(&self.aggregated_publish_latency_quantiles, |value| value)
     }
 
     /// The end-to-end latency curve, in milliseconds, sorted by percentile. Empty without
     /// consumers.
+    #[must_use]
     pub fn end_to_end_latency_quantiles(&self) -> Vec<OmbQuantile> {
         quantile_curve(&self.aggregated_end_to_end_latency_quantiles, |value| value)
     }
 
     /// The publish delay curve, in microseconds, sorted by percentile.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a publish delay in microseconds is far below 2^53, so `f64` holds it exactly"
+    )]
     pub fn publish_delay_latency_quantiles(&self) -> Vec<OmbQuantile> {
         quantile_curve(&self.aggregated_publish_delay_latency_quantiles, |value| {
             value as f64
@@ -310,6 +342,11 @@ impl TryFrom<&[u8]> for OmbResult {
 
 impl OmbJsonKind {
     /// Reads the JSON once and skips every value, so it doesn't build the lists and maps.
+    #[must_use]
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "serde reads a JSON object only into a map, and `IgnoredAny` skips each value"
+    )]
     pub fn of(json: &[u8]) -> Self {
         match serde_json::from_slice::<HashMap<String, IgnoredAny>>(json) {
             Ok(fields)

@@ -1223,6 +1223,7 @@ fn principal(read_topics: bool) -> AuthenticatedPrincipal {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     }
 }
 

@@ -113,6 +113,9 @@ pub struct ClientOrigin {
     queued: bool,
     /// The monotonic time the frame arrived, where its client's timeout runs from.
     arrived_us: u64,
+    /// The connection's client routes partitions by view alone, see
+    /// [`Self::routing_by_view`].
+    routes_by_view: bool,
 }
 
 impl ClientOrigin {
@@ -124,6 +127,7 @@ impl ClientOrigin {
             instance: bus.client_instance(id),
             queued: false,
             arrived_us: bus.monotonic_micros(),
+            routes_by_view: false,
         }
     }
 
@@ -139,6 +143,20 @@ impl ClientOrigin {
             queued: true,
             ..self
         }
+    }
+
+    /// This origin for a connection whose client did not declare
+    /// `ROUTES_BY_EPOCH`. Its cached primary can name a sealed source, so a
+    /// partition whose voter set moved or is moving refuses its requests.
+    pub(in crate::dispatch) const fn routing_by_view(self) -> Self {
+        Self {
+            routes_by_view: true,
+            ..self
+        }
+    }
+
+    pub(in crate::dispatch) const fn routes_by_view(self) -> bool {
+        self.routes_by_view
     }
 }
 

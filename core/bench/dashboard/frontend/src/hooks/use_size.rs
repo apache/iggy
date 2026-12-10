@@ -24,7 +24,7 @@ use yew::prelude::*;
 
 type ResizeCallback = Closure<dyn Fn(js_sys::Array)>;
 
-/// Tracks the size of an element using ResizeObserver.
+/// Tracks the size of an element using `ResizeObserver`.
 /// Returns (width, height) in pixels.
 #[hook]
 pub fn use_size(node: NodeRef) -> (u32, u32) {
@@ -32,7 +32,7 @@ pub fn use_size(node: NodeRef) -> (u32, u32) {
 
     {
         let size = size.clone();
-        use_effect_with(node.clone(), move |node| {
+        use_effect_with(node, move |node| {
             let node = node.clone();
             let observer_handle: Rc<RefCell<Option<ResizeObserver>>> = Rc::new(RefCell::new(None));
             let callback_handle: Rc<RefCell<Option<ResizeCallback>>> = Rc::new(RefCell::new(None));
@@ -40,18 +40,17 @@ pub fn use_size(node: NodeRef) -> (u32, u32) {
             if let Some(element) = node.cast::<Element>() {
                 // Set initial size
                 size.set((
-                    element.client_width() as u32,
-                    element.client_height() as u32,
+                    element.client_width().cast_unsigned(),
+                    element.client_height().cast_unsigned(),
                 ));
 
-                let size_clone = size.clone();
                 let callback =
                     Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
                         if let Some(entry) = entries.get(0).dyn_ref::<ResizeObserverEntry>() {
                             let target = entry.target();
-                            let width = target.client_width() as u32;
-                            let height = target.client_height() as u32;
-                            size_clone.set((width, height));
+                            let width = target.client_width().cast_unsigned();
+                            let height = target.client_height().cast_unsigned();
+                            size.set((width, height));
                         }
                     });
 

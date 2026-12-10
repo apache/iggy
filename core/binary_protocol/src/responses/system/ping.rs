@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `Ping` response is empty.
 pub type PingResponse = super::EmptyResponse;

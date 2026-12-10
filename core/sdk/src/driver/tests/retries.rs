@@ -37,10 +37,10 @@ async fn given_a_frozen_retry_when_session_changes_during_lookup_should_fence_th
         })
         .await;
         fixture.driver.routes().invalidate(&ROUTE, PARTITION_ID);
-        fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+        fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
         fixture.cluster.release(SEND_MESSAGES_CODE);
         eventually("retry waits for a fresh route", || {
-            fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 2
+            fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 2
         })
         .await;
         let links: Vec<_> = fixture
@@ -64,7 +64,7 @@ async fn given_a_frozen_retry_when_session_changes_during_lookup_should_fence_th
                 .links
                 .mark_bound(&link, fixture.driver.session.fence());
         }
-        fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+        fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
     });
     let sends = fixture.sends();
     let operation = sends[0].header.request;
@@ -168,7 +168,7 @@ async fn given_58_89_and_a_dropped_link_when_retrying_should_resend_the_same_hea
     ]);
     f.cluster.script(
         &endpoint(PRIMARY),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [route_body(MOVED)],
     );
 
@@ -241,15 +241,18 @@ async fn given_a_silent_partition_primary_when_the_deadline_passes_should_retain
 #[tokio::test(start_paused = true)]
 async fn given_a_silent_replica_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
     let f = Fixture::new().await;
-    f.cluster
-        .script(&endpoint(0), GET_PARTITION_ROUTE_CODE, [Answer::Silence]);
+    f.cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [Answer::Silence],
+    );
 
     let result = f.send_messages().await;
 
     assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
     // Lets a frame that left after the deadline reach its replica.
     sleep(CALLER_TIMEOUT).await;
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
     assert!(f.sends().is_empty());
 }
 
@@ -299,12 +302,15 @@ async fn given_89_from_a_backup_when_looking_up_should_ask_that_backup_first_and
  {
     let f = Fixture::new().await;
     f.script_sends([Answer::Refuse(IggyError::NotPrimary)]);
-    f.cluster
-        .script(&endpoint(2), GET_PARTITION_ROUTE_CODE, [route_body(MOVED)]);
+    f.cluster.script(
+        &endpoint(2),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [route_body(MOVED)],
+    );
 
     f.send_messages().await.unwrap();
 
-    let lookups = f.cluster.received(GET_PARTITION_ROUTE_CODE);
+    let lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE);
     assert_eq!(endpoints(&lookups), [endpoint(0), endpoint(1), endpoint(2)]);
     assert_eq!(endpoints(&f.sends()), [endpoint(1), endpoint(2)]);
 }
@@ -392,6 +398,38 @@ async fn given_a_link_lost_after_the_write_when_the_chosen_replica_then_refuses_
     assert_eq!(
         endpoints(&f.cluster.received(GET_STREAMS_CODE)),
         [endpoint(2), endpoint(2)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partition_moved_to_a_new_voter_when_sending_should_refresh_the_roster_and_use_its_endpoint()
+ {
+    let f = Fixture::new().await;
+    f.send_messages().await.unwrap();
+    let added = REPLICAS;
+    f.cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .push(node(added, &ip(added), PORT, false));
+    *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        configuration_epoch: 1,
+        primary_replica: added,
+        ..ROUTE
+    });
+    f.cluster.script(
+        &endpoint(PRIMARY),
+        SEND_MESSAGES_CODE,
+        [Answer::Refuse(IggyError::NotPrimary)],
+    );
+    f.send_messages().await.unwrap();
+    assert_eq!(
+        f.cluster
+            .received(SEND_MESSAGES_CODE)
+            .last()
+            .unwrap()
+            .endpoint,
+        endpoint(added)
     );
 }
 
@@ -495,8 +533,11 @@ async fn given_87_on_a_send_when_refreshed_should_start_one_new_operation_under_
  {
     let f = Fixture::new().await;
     *f.cluster.route.lock().unwrap() = Some(RECREATED);
-    f.cluster
-        .script(&endpoint(0), GET_PARTITION_ROUTE_CODE, [route_body(ROUTE)]);
+    f.cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [route_body(ROUTE)],
+    );
     f.script_sends([Answer::Refuse(IggyError::HistoryUnavailable)]);
 
     f.send_messages().await.unwrap();
@@ -562,5 +603,5 @@ async fn given_a_store_without_position_when_5009_should_return_without_retry() 
         Err(IggyError::ConsumerGroupPartitionNotOwned(..))
     ));
     assert_eq!(f.cluster.count(STORE_CONSUMER_OFFSET_CODE), 2);
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 2);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
 }

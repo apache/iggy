@@ -106,7 +106,6 @@ impl BenchmarkKindProps for PinnedProducerAndConsumerArgs {
 
         let streams = self.streams();
         let producers = self.producers();
-        let mut cmd = IggyBenchArgs::command();
 
         if streams != producers {
             cmd.error(

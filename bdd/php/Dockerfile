@@ -23,7 +23,13 @@ FROM ubuntu:24.04
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN set -e; \
+    for delay in 10 30 0; do \
+        apt-get update --error-on=any && break; \
+        [ "$delay" -gt 0 ] || exit 1; \
+        sleep "$delay"; \
+    done; \
+    apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     clang \

@@ -20,7 +20,8 @@ use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
     AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterIdentity,
     ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    IggyError, PageQuery,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
@@ -104,9 +105,10 @@ impl<B: BinaryClient> ClusterClient for B {
         let response = self
             .send_raw_with_response(GET_CLUSTER_OPERATION_CODE, request.to_bytes())
             .await?;
-        ClusterOperation::try_from(super::decode_response::<ClusterOperationResponse>(
-            &response,
-        )?)
+        let version = self.sdk_version_info()?.protocol_version;
+        let status = ClusterOperationResponse::decode_for_protocol(&response, version)
+            .map_err(|_| IggyError::InvalidFormat)?;
+        ClusterOperation::try_from(status)
     }
 
     async fn admit_cluster_node(
@@ -124,6 +126,62 @@ impl<B: BinaryClient> ClusterClient for B {
     ) -> Result<ClusterMutation, IggyError> {
         fail_if_not_authenticated(self).await?;
         manage_cluster(self, &ManageClusterRequest::from(cancellation)).await
+    }
+
+    async fn move_cluster_partition(
+        &self,
+        movement: &MoveClusterPartition,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(movement)).await
+    }
+
+    async fn evacuate_cluster_node(
+        &self,
+        evacuation: &EvacuateClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(evacuation)).await
+    }
+
+    async fn redistribute_cluster_nodes(
+        &self,
+        redistribution: &RedistributeClusterNodes,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(redistribution)).await
+    }
+
+    async fn replace_cluster_node(
+        &self,
+        replacement: &ReplaceClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(replacement)).await
+    }
+
+    async fn maintain_cluster_node(
+        &self,
+        maintenance: &MaintainClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(maintenance)).await
+    }
+
+    async fn promote_metadata_voters(
+        &self,
+        request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn remove_metadata_voter(
+        &self,
+        request: &RemoveMetadataVoter,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
     }
 }
 

@@ -22,24 +22,30 @@ use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// How `iggy cluster metadata` prints the nodes.
 pub enum GetClusterMetadataOutput {
+    /// A table with a header row.
     Table,
+    /// One line per node, its fields separated by `|`.
     List,
 }
 
+/// Prints the cluster name and its nodes.
 pub struct GetClusterMetadataCmd {
     output: GetClusterMetadataOutput,
 }
 
 impl GetClusterMetadataCmd {
-    pub fn new(output: GetClusterMetadataOutput) -> Self {
-        GetClusterMetadataCmd { output }
+    /// Creates the command that prints in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetClusterMetadataOutput) -> Self {
+        Self { output }
     }
 }
 
 impl Default for GetClusterMetadataCmd {
     fn default() -> Self {
-        GetClusterMetadataCmd {
+        Self {
             output: GetClusterMetadataOutput::Table,
         }
     }
@@ -72,7 +78,7 @@ impl CliCommand for GetClusterMetadataCmd {
             GetClusterMetadataOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "Replica ID",
                     "Name",
                     "IP",
@@ -85,10 +91,10 @@ impl CliCommand for GetClusterMetadataCmd {
                 ]);
 
                 cluster_metadata.nodes.iter().for_each(|node| {
-                    table.add_row(vec![
+                    let _: &mut Table = table.add_row(vec![
                         node.replica_id.to_string(),
-                        node.name.to_string(),
-                        node.ip.to_string(),
+                        node.name.clone(),
+                        node.ip.clone(),
                         node.endpoints.tcp.to_string(),
                         node.endpoints.quic.to_string(),
                         node.endpoints.http.to_string(),

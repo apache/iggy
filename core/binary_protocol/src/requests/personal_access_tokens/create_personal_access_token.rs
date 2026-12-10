@@ -25,7 +25,10 @@ use bytes::{BufMut, BytesMut};
 /// Wire format: `[name_len:u8][name:N][expiry:u64_le]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePersonalAccessTokenRequest {
+    /// Token name, 1 to 255 bytes.
     pub name: WireName,
+    /// Lifetime in microseconds. 0 (server default) and `u64::MAX` both make a token that never
+    /// expires.
     pub expiry: u64,
 }
 

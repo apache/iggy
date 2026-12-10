@@ -25,6 +25,7 @@ use bytes::BytesMut;
 /// Wire format: `[page]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetStreamsRequest {
+    /// Page block: order, direction, limit, cursor and name filter.
     pub page: WirePageQuery,
 }
 

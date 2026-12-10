@@ -15,6 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Apache Iggy web UI: a Dioxus single-page app that browses an Iggy
+//! server over its HTTP API. It runs in the browser as `wasm32-unknown-unknown`.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "the UI runs on the single browser thread, where dioxus tasks need \
+              not be Send, and its futures hold JS promises and dioxus signals"
+)]
+#![expect(
+    clippy::empty_enums,
+    reason = "the dioxus #[component] macro emits an empty enum per prop as a \
+              compile-time marker for a missing or repeated prop"
+)]
+
 mod api;
 mod auth;
 mod components;
@@ -27,16 +41,31 @@ mod permissions;
 use dioxus::prelude::*;
 
 use crate::auth::Session;
-pub use crate::route::Route;
+pub(crate) use crate::route::Route;
 
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
 const STYLESHEET: Asset = asset!("/assets/main.css");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
 const FAVICON: Asset = asset!("/assets/favicon.svg");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
 const LOGO: Asset = asset!("/assets/iggy-apache-darkbg.svg");
 
-// The `Routable` derive of dioxus 0.7.10 builds calls that take a value of an
-// empty error enum, and Rust 1.100 reports such a call as unreachable. An allow
-// on the enum does not reach derive output, so the module carries it.
-#[allow(unreachable_code)]
+// An attribute on the enum does not reach the derive output, so the module
+// carries it.
+#[expect(
+    unreachable_code,
+    reason = "the dioxus 0.7.10 Routable derive passes a value of an empty \
+              error enum, and Rust 1.100 reports that call as unreachable"
+)]
 mod route {
     use dioxus::prelude::*;
 
@@ -45,7 +74,7 @@ mod route {
         Users,
     };
 
-    #[derive(Debug, Clone, PartialEq, Routable)]
+    #[derive(Debug, Clone, PartialEq, Eq, Routable)]
     #[rustfmt::skip]
     pub enum Route {
         #[redirect("/", || Route::SignIn {})]
@@ -80,7 +109,7 @@ pub fn launch() {
 
 #[component]
 fn App() -> Element {
-    use_context_provider(|| Signal::new(Session::restore()));
+    let _: Signal<Option<Session>> = use_context_provider(|| Signal::new(Session::restore()));
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }

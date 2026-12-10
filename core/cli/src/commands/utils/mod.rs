@@ -16,4 +16,5 @@
 // under the License.
 
 pub mod list_rows;
+/// The expiry of a login session.
 pub mod login_session_expiry;

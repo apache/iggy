@@ -26,6 +26,9 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
+import org.apache.iggy.message.AutoCommit;
+import org.apache.iggy.message.Checkpoint;
+import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
@@ -362,6 +365,67 @@ final class ReaderSupport {
     static boolean sameIncarnationAndOwner(PartitionContext left, PartitionContext right) {
         return left.incarnation().equals(right.incarnation())
                 && left.ownerGeneration().equals(right.ownerGeneration());
+    }
+
+    /** The offset that the next read of the partition starts at, or null before its first read. */
+    static BigInteger expected(Partition partition) {
+        return partition.received == null ? partition.baseline : partition.received.add(BigInteger.ONE);
+    }
+
+    static boolean noClosePoint(Partition partition) {
+        return partition.delivered == null && partition.received == null && partition.lost == null;
+    }
+
+    /** Keeps the lowest start of what the server stored without handing it over. */
+    static void remember(Partition partition, BigInteger from, PartitionContext context) {
+        if (from != null && (partition.lost == null || from.compareTo(partition.lost.from()) < 0)) {
+            partition.lost = new PartitionReader.Lost(from, context);
+        }
+    }
+
+    static void failSeeks(Partition partition, RuntimeException error) {
+        for (PartitionReader.Seek seek : partition.seeks) {
+            seek.applied().accept(false);
+            seek.sought().completeExceptionally(error);
+        }
+        partition.seeks.clear();
+    }
+
+    /** Whether {@code partition} delivered a message that no store or commit covers yet, and that its owner can store. */
+    static boolean unsettled(Partition partition) {
+        Checkpoint delivered = partition.delivered;
+        if (delivered == null || beforeLoss(partition, delivered)) {
+            return false;
+        }
+        return (partition.committed == null || partition.committed.compareTo(delivered.offset()) < 0)
+                && (partition.stored == null || partition.stored.offset().compareTo(delivered.offset()) < 0);
+    }
+
+    /** Whether the counted position of {@code partition} is ahead of its last store, and its owner can store it. */
+    static boolean storable(Partition partition) {
+        return partition.counted != null
+                && partition.counted != partition.stored
+                && !beforeLoss(partition, partition.counted);
+    }
+
+    /** Drops {@code partition} from {@code left} once nothing of it waits for a store. */
+    static void settle(Map<Long, Partition> left, Partition partition) {
+        if (left.get(partition.id) == partition && !unsettled(partition)) {
+            left.remove(partition.id);
+        }
+    }
+
+    private static boolean beforeLoss(Partition partition, Checkpoint checkpoint) {
+        return partition.deliveredAtLoss != null && checkpoint.offset().compareTo(partition.deliveredAtLoss) <= 0;
+    }
+
+    /** Whether the event of {@code auto} makes a store due after {@code sinceStore} counted messages. */
+    static boolean storeDue(AutoCommit auto, long sinceStore, boolean endsBatch) {
+        return auto.every()
+                .map(every -> every instanceof CommitEvery.Message
+                        || (every instanceof CommitEvery.Messages many && sinceStore >= many.count())
+                        || (every instanceof CommitEvery.Batch && endsBatch))
+                .orElse(false);
     }
 
     /** Whether the time {@code at} passed, where zero is no time. */

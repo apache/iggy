@@ -19,6 +19,19 @@
 //! [`ConnectionInstaller`], so this test drives a client through the trait
 //! the way the router does.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{header_only, loopback, test_client_meta, test_permit, wait_for_client_count};
@@ -38,7 +51,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_client_installed_through_the_installer_when_replying_should_reach_it_and_report_its_loss()
  {
     let bus = Rc::new(IggyMessageBus::new(0));

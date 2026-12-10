@@ -34,6 +34,10 @@ mod fresh_sweeps;
 pub mod geo_commits;
 pub mod geo_link_positions;
 pub mod geo_positions;
+
+mod handover;
+
+mod metadata_cut_repair;
 pub use fresh_sweeps::{
     FRESH_SWEEP_INTERVAL, FinishedFreshDelete, FinishedFreshListing, FreshObjectsReport,
     FreshSweeps,
@@ -54,6 +58,8 @@ pub mod link_pulls;
 pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
+
+mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod retirement;
@@ -84,18 +90,21 @@ pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
-pub use retirement::RetirementChanges;
+
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
-#[cfg(feature = "simulator")]
-use consensus::ReplicaSet;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
 };
+#[cfg(feature = "simulator")]
+use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
+
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
@@ -122,6 +131,7 @@ use metadata::{BoundSession, MetadataSubmitError};
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
 
 use server_common::sharding::{IggyNamespace, ShardId};
+
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
@@ -198,7 +208,7 @@ where
 /// materialisation. Named because both values are `u64`-compatible revision or
 /// view stamps and swapping positional arguments would compile.
 #[cfg(feature = "simulator")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionMaterialisation {
     epoch: u64,
     created_view: u32,
@@ -209,6 +219,13 @@ pub struct PartitionMaterialisation {
     /// The metadata op that created the incarnation, see
     /// `IggyPartition::start_at_create_op`.
     created_op: u64,
+    /// The configuration past epoch 0 or of an open move that this copy runs,
+    /// with its first view and the learners when this copy stages it.
+    group: Option<(
+        consensus::GroupConfiguration,
+        Option<u32>,
+        Option<consensus::LearnerSet>,
+    )>,
 }
 
 #[cfg(feature = "simulator")]
@@ -222,6 +239,7 @@ impl PartitionMaterialisation {
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             members: None,
             created_op: 0,
+            group: None,
         }
     }
 
@@ -241,6 +259,68 @@ impl PartitionMaterialisation {
     pub const fn with_created_op(mut self, created_op: u64) -> Self {
         self.created_op = created_op;
         self
+    }
+
+    /// Runs `configuration` from `view_floor`, as a learner of it when
+    /// `learners` is given, the way the server builds a resolved group.
+    #[must_use]
+    pub fn with_group(
+        mut self,
+        configuration: consensus::GroupConfiguration,
+        view_floor: Option<u32>,
+        learners: Option<consensus::LearnerSet>,
+    ) -> Self {
+        self.group = Some((configuration, view_floor, learners));
+        self
+    }
+
+    fn consensus<B: MessageBus + Clone>(
+        self,
+        config: &PartitionConsensusConfig<B>,
+        namespace: IggyNamespace,
+    ) -> Result<(VsrConsensus<B>, u32, bool), consensus::ConfigurationInstallError> {
+        let bus = config.bus.clone();
+        let clock = config.clock.clone();
+        let group = namespace.inner();
+        let pipeline = LocalPipeline::new();
+        if let Some((configuration, view_floor, learners)) = self.group {
+            let stages = learners.is_some();
+            let constructor = if stages {
+                VsrConsensus::learner
+            } else {
+                VsrConsensus::voter
+            };
+            let vsr = constructor(
+                config.cluster_id,
+                config.self_replica_id,
+                configuration,
+                learners.unwrap_or_default(),
+                group,
+                bus,
+                pipeline,
+                clock,
+            )?;
+            let joins_history = self.first_initialization
+                && (configuration.epoch() != consensus::ConfigurationEpoch::STATIC || stages);
+            Ok((vsr, view_floor.unwrap_or(self.created_view), joins_history))
+        } else {
+            let members = self
+                .members
+                .unwrap_or_else(|| ReplicaSet::all(config.replica_count));
+            Ok((
+                VsrConsensus::with_members(
+                    config.cluster_id,
+                    config.self_replica_id,
+                    members,
+                    group,
+                    bus,
+                    pipeline,
+                    clock,
+                ),
+                self.created_view,
+                false,
+            ))
+        }
     }
 }
 
@@ -357,6 +437,10 @@ pub enum MetadataSubmit {
         created_revision: u64,
         up_to_offset: u64,
     },
+    /// A step of a cluster operation that this node observed. Shard 0 commits
+    /// it on the metadata primary and relays it there from a backup. No
+    /// reply: the next pass reports again until metadata records it.
+    ReportClusterTransition(ReportClusterTransitionRequest),
     /// Replica-link liveness report routed to shard 0; no proposal or reply.
     ConsumerSessionHeartbeat(Message<ConsumerSessionHeartbeatHeader>),
     BindSession {
@@ -702,9 +786,10 @@ pub struct OffsetReadDeadlines {
 /// Reply to a [`PartitionRead`].
 #[derive(Debug)]
 pub enum PartitionReadReply {
-    /// The partition group's view on this replica and the node id of that
-    /// view's primary.
+    /// The partition group's configuration epoch and view on this replica and
+    /// the node id of that view's primary.
     Primary {
+        configuration_epoch: u64,
         view: u32,
         primary: u8,
     },
@@ -2227,6 +2312,7 @@ impl<'a> TransferDescriptor<'a> {
 /// does not tell it that only the pin is missing.
 struct ParkedTransferRequest {
     header: RequestStateTransferHeader,
+    requester: TransferPeer,
     /// Ticks since the first arrival of this nonce.
     waited_ticks: u32,
 }
@@ -2303,6 +2389,7 @@ where
     /// at `RepairDone`. Metadata never needs a commit floor -- its WAL keeps
     /// the full prefix -- so only the stream identity is tracked.
     metadata_repair: RefCell<Option<MetadataRepairSession>>,
+    metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
     /// repair takes over at install. See [`MetadataTransferSession`].
@@ -2345,7 +2432,8 @@ where
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays
     /// deterministic.
-    parked_partition_transfer_requests: RefCell<BTreeMap<(u64, u8), ParkedTransferRequest>>,
+    parked_partition_transfer_requests:
+        RefCell<BTreeMap<(u64, TransferPeer), ParkedTransferRequest>>,
 
     /// See [`ServedSegmentCache`].
     served_segment_cache: RefCell<ServedSegmentCache>,
@@ -2545,6 +2633,9 @@ where
     /// number only tells two advances apart in a prepare.
     floor_advance_requests: Cell<u64>,
 
+    /// The steps of the partition moves this shard takes part in.
+    handovers: RefCell<handover::Handovers>,
+
     /// Reconciler → pump funnel. Borrow discipline: every push / drain
     /// runs without `.await` inside the borrow.
     reconcile_queue: RefCell<VecDeque<ReconcileOp<B, SB>>>,
@@ -2658,6 +2749,8 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Shard 0 of the metadata primary: the placement steps it proposed.
+    placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.
@@ -2736,8 +2829,9 @@ where
     incarnation_mismatch_warns: RefCell<HashMap<u8, WarnPace>>,
     /// One line for every group of this shard whose restart waits on silent voters.
     recovery_wait_warn: Cell<WarnPace>,
-    /// Shard tick of the last `RequestStartView` this learner sent for a heartbeat.
-    learner_start_view_requested_at: Cell<Option<u64>>,
+    /// Per group this node learns, the shard tick of the last `RequestStartView`
+    /// it sent for a heartbeat. An entry goes once the learner follows the view.
+    learner_start_view_requested_at: RefCell<HashMap<u64, u64>>,
 
     /// Shard ticks so far: the clock of every [`WarnPace`] and of the
     /// heartbeat grid.
@@ -2921,7 +3015,7 @@ where
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
-    let other_replicas = u32::from(consensus.replica_count().saturating_sub(1));
+    let other_replicas = u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
     (partition.repair_rotations().saturating_add(1) >= other_replicas
         && consensus.is_normal_backup()
         && consensus.commit_min() < consensus.commit_max()
@@ -3727,6 +3821,7 @@ const PARTITION_PLACEMENT_REPORTS_PER_TICK_MIN: usize = 64;
 fn status_entry<B, SB>(
     namespace: IggyNamespace,
     partition: &IggyPartition<B, SB>,
+    configuration_epoch: u64,
     view: u32,
     in_sync_nodes: u32,
 ) -> PartitionStatusEntry
@@ -3738,6 +3833,7 @@ where
     PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: partition.created_revision(),
+        configuration_epoch,
         view,
         commit: partition.consensus().commit_min(),
         current_offset: stats.current_offset(),

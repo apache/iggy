@@ -38,15 +38,22 @@ const ENTRY_FIXED_SIZE: usize = 4 + 8 + KEY_FINGERPRINT_LENGTH + 1;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewrapStreamKeysRequest {
+    /// One entry per stream incarnation to rewrap.
     pub entries: Vec<RewrapStreamKeyEntry>,
 }
 
 /// One stream incarnation and the wrap set it should store.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RewrapStreamKeyEntry {
+    /// Numeric id of the stream.
     pub stream_id: u32,
+    /// Metadata op that created the stream, which names its incarnation.
     pub created_op: u64,
+    /// Fingerprint of the stream key that the envelopes wrap. Apply checks it against the stored
+    /// stream.
     pub key_fingerprint: [u8; KEY_FINGERPRINT_LENGTH],
+    /// The new wrap set: 1 to [`MAX_WRAP_SET_ENVELOPES`] envelopes of
+    /// [`WRAPPED_STREAM_KEY_LENGTH`] bytes each.
     pub wrap_set: Bytes,
 }
 
@@ -75,7 +82,11 @@ impl WireEncode for RewrapStreamKeysRequest {
             .sum::<usize>()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server builds one entry per encrypted stream, far below `u32::MAX`, and a \
+                  wrap set holds at most `MAX_WRAP_SET_ENVELOPES` (3) envelopes of 78 bytes"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.entries.len() as u32);
         for entry in &self.entries {
@@ -168,9 +179,9 @@ mod tests {
         let several = RewrapStreamKeysRequest {
             entries: vec![entry(1, 2), entry(2, 3), entry(9, 1)],
         };
-        let bytes = several.to_bytes();
-        let (decoded, consumed) = RewrapStreamKeysRequest::decode(&bytes).unwrap();
-        assert_eq!(consumed, bytes.len());
+        let several_bytes = several.to_bytes();
+        let (decoded, consumed) = RewrapStreamKeysRequest::decode(&several_bytes).unwrap();
+        assert_eq!(consumed, several_bytes.len());
         assert_eq!(decoded, several);
     }
 

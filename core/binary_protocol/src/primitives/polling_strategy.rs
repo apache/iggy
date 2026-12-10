@@ -39,11 +39,14 @@ const KIND_CHAIN_AFTER: u8 = 7;
 /// - ChainAfter(7): `FetchMessages` only, see [`Self::chain_after`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePollingStrategy {
+    /// Strategy code 1 to 5, see the type docs. Decode refuses any other byte.
     pub kind: u8,
+    /// Offset for kind 1, timestamp in microseconds for kind 2, zero for the other kinds.
     pub value: u64,
 }
 
 impl WirePollingStrategy {
+    /// Start at the offset `value`.
     #[must_use]
     pub const fn offset(value: u64) -> Self {
         Self {
@@ -52,6 +55,7 @@ impl WirePollingStrategy {
         }
     }
 
+    /// Start at the timestamp `value`, in microseconds.
     #[must_use]
     pub const fn timestamp(value: u64) -> Self {
         Self {
@@ -60,6 +64,7 @@ impl WirePollingStrategy {
         }
     }
 
+    /// Start at the oldest message.
     #[must_use]
     pub const fn first() -> Self {
         Self {
@@ -68,6 +73,7 @@ impl WirePollingStrategy {
         }
     }
 
+    /// Start at the newest messages.
     #[must_use]
     pub const fn last() -> Self {
         Self {
@@ -76,6 +82,7 @@ impl WirePollingStrategy {
         }
     }
 
+    /// Continue after the stored offset of the consumer.
     #[must_use]
     pub const fn next() -> Self {
         Self {

@@ -31,7 +31,7 @@ use tracing::info;
 
 /// charming writes the text between two of these marks as JavaScript, and keeps its own copy of
 /// the mark private.
-pub(crate) const RAW_MARK: &str = "#*#*#*#";
+pub const RAW_MARK: &str = "#*#*#*#";
 
 const RENDER_THREAD: &str = "png-render";
 const CHART_THREAD: &str = "embed-chart";
@@ -56,7 +56,7 @@ pub fn without_raw_mark(text: &str) -> String {
 
 /// Dedicated threads that build and render the charts of the embed endpoints.
 ///
-/// charming's SSR uses deno_core (V8) which has global state that is not
+/// charming's SSR uses `deno_core` (V8) which has global state that is not
 /// safe to use from multiple OS threads. All rendering is pinned to a single
 /// thread; actix workers send jobs via channel and await results without blocking.
 ///
@@ -84,7 +84,7 @@ impl PngRenderPool {
         let thread = DedicatedThread::start(RENDER_THREAD, move |job: RenderJob| {
             render(&job.chart, job.width, job.height, job.dark)
         })?;
-        let charts = DedicatedThread::start(CHART_THREAD, EmbedChart::load)?;
+        let charts = DedicatedThread::start(CHART_THREAD, |job: ChartJob| EmbedChart::load(&job))?;
         let mut card_renderer = None;
         let cards = DedicatedThread::start(CARD_THREAD, move |card: RunCard| {
             if card_renderer.is_none() {
@@ -135,15 +135,15 @@ impl PngRenderPool {
         height: u32,
         dark: bool,
     ) -> Result<Vec<u8>, String> {
-        self.thread
-            .run(RenderJob {
-                chart,
-                width,
-                height,
-                dark,
-            })
-            .await
-            .map_err(|ThreadStopped| "render pool shut down".to_string())?
+        // The job holds a whole chart, so its future waits for a queue slot on the heap.
+        Box::pin(self.thread.run(RenderJob {
+            chart,
+            width,
+            height,
+            dark,
+        }))
+        .await
+        .map_err(|ThreadStopped| "render pool shut down".to_string())?
     }
 
     /// The preview card as a PNG of [`bench_dashboard_shared::card::CARD_SIZE`].
@@ -180,7 +180,7 @@ struct RenderJob {
 }
 
 impl EmbedChart {
-    fn load(job: ChartJob) -> Result<Self, IggyBenchDashboardServerError> {
+    fn load(job: &ChartJob) -> Result<Self, IggyBenchDashboardServerError> {
         let report = read_report(&job.report)?;
         let subtext = &job.subtext;
         let chart = match job.chart_type {

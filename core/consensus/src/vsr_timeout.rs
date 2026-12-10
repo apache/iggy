@@ -61,6 +61,7 @@ const VIEW_CHANGE_STATUS_BACKOFF_SHIFT_MAX: u32 = 4;
 pub struct TickClock(Rc<Cell<u64>>);
 
 impl TickClock {
+    /// Ticks the driver advanced so far.
     #[must_use]
     pub fn now(&self) -> u64 {
         self.0.get()
@@ -143,7 +144,6 @@ impl Timeout {
 }
 
 /// Timeout types in VSR.
-#[allow(unused)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeoutKind {
     Prepare,
@@ -217,7 +217,7 @@ impl TimeoutManager {
     pub const IDLE_HEARTBEAT_TIMEOUT_TICKS: u64 = 1200;
 
     #[must_use]
-    pub const fn new(clock: TickClock) -> Self {
+    pub(crate) const fn new(clock: TickClock) -> Self {
         Self {
             clock,
             prepare: Timeout::new(Self::PREPARE_TICKS),
@@ -292,12 +292,12 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub const fn request_start_view_ticks(&self) -> u64 {
+    pub(crate) const fn request_start_view_ticks(&self) -> u64 {
         self.request_start_view_message.after
     }
 
     #[must_use]
-    pub const fn clock(&self) -> &TickClock {
+    pub(crate) const fn clock(&self) -> &TickClock {
         &self.clock
     }
 
@@ -321,7 +321,7 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub fn fired(&self, kind: TimeoutKind) -> bool {
+    pub(crate) fn fired(&self, kind: TimeoutKind) -> bool {
         self.get(kind).fired(self.clock.now())
     }
 
@@ -374,19 +374,19 @@ impl TimeoutManager {
         }
     }
 
-    pub fn start(&mut self, kind: TimeoutKind) {
+    pub(crate) fn start(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).start(now);
         self.clear_backoff(kind);
     }
 
-    pub fn start_with(&mut self, kind: TimeoutKind, ticks: u64) {
+    pub(crate) fn start_with(&mut self, kind: TimeoutKind, ticks: u64) {
         let now = self.clock.now();
         self.get_mut(kind).start_with(now, ticks);
         self.clear_backoff(kind);
     }
 
-    pub const fn stop(&mut self, kind: TimeoutKind) {
+    pub(crate) const fn stop(&mut self, kind: TimeoutKind) {
         self.get_mut(kind).stop();
         self.clear_backoff(kind);
     }
@@ -396,7 +396,7 @@ impl TimeoutManager {
     /// # Panics
     /// In debug builds, if that timer is stopped. A stopped timer stays
     /// stopped, so callers that cannot prove it runs want [`Self::start`].
-    pub fn reset(&mut self, kind: TimeoutKind) {
+    pub(crate) fn reset(&mut self, kind: TimeoutKind) {
         let now = self.clock.now();
         self.get_mut(kind).reset(now);
         self.clear_backoff(kind);
@@ -467,7 +467,7 @@ impl TimeoutManager {
     }
 
     #[must_use]
-    pub const fn is_ticking(&self, kind: TimeoutKind) -> bool {
+    pub(crate) const fn is_ticking(&self, kind: TimeoutKind) -> bool {
         self.get(kind).is_ticking()
     }
 
@@ -729,10 +729,10 @@ mod tests {
         );
         timeouts.backoff_prepare(salt);
         let first = AFTER << 1;
-        let waited = ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare);
+        let restarted_wait = ticks_until_fired(&clock, &timeouts, TimeoutKind::Prepare);
         assert!(
-            (first..=2 * first).contains(&waited),
-            "a restart must back off from the first attempt again: waited {waited} ticks"
+            (first..=2 * first).contains(&restarted_wait),
+            "a restart must back off from the first attempt again: waited {restarted_wait} ticks"
         );
     }
 

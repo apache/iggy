@@ -54,12 +54,5 @@ url = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-# The in-memory store answers without awaiting, by design.
-unused_async_trait_impl = "allow"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

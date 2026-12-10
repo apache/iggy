@@ -69,9 +69,14 @@ const MAX_ROOT_SEGMENTS: usize = MAX_KEY_SEGMENTS - MOST_SUFFIX_SEGMENTS;
 /// incarnations apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectPrefix {
+    /// The id of the partition's stream, as the prefix was recorded.
     pub stream_id: u64,
+    /// The id of the partition's topic, as the prefix was recorded.
     pub topic_id: u64,
+    /// The id of the partition in its topic.
     pub partition_id: u64,
+    /// The metadata revision that created the partition, unique across the
+    /// cluster.
     pub created_revision: u64,
 }
 
@@ -85,8 +90,10 @@ pub enum SegmentObject {
 }
 
 impl SegmentObject {
+    /// Both objects of a segment, the `.log` first.
     pub const ALL: [Self; 2] = [Self::Log, Self::Index];
 
+    /// The extension of the object's key, without the dot: `log` or `index`.
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
@@ -99,8 +106,11 @@ impl SegmentObject {
 /// The parts of a segment object's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SegmentKey {
+    /// The partition incarnation of the segment.
     pub prefix: ObjectPrefix,
+    /// The offset of the segment's first message.
     pub start_offset: u64,
+    /// Which of the segment's two objects the key names.
     pub object: SegmentObject,
 }
 
@@ -111,8 +121,12 @@ pub struct SegmentKey {
 /// and the partition count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TopicKey {
+    /// The origin's id of the topic's stream.
     pub stream_id: u64,
+    /// The origin's id of the topic.
     pub topic_id: u64,
+    /// The metadata revision at which the origin created the topic and its
+    /// partitions.
     pub created_revision: u64,
 }
 
@@ -138,9 +152,13 @@ impl TopicKey {
 /// of one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LongTermKey {
+    /// The partition incarnation of the segment.
     pub prefix: ObjectPrefix,
+    /// The offset of the segment's first message.
     pub start_offset: u64,
+    /// The offset of the segment's last message.
     pub end_offset: u64,
+    /// Which of the segment's two objects the key names.
     pub object: SegmentObject,
 }
 
@@ -212,6 +230,8 @@ impl KeyLayout {
         Err(ObjectStoreError::InvalidKey { key: root, reason })
     }
 
+    /// The root that every key of the layout starts with, without a trailing
+    /// `/`.
     #[must_use]
     pub fn root(&self) -> &str {
         &self.root
@@ -231,6 +251,8 @@ impl KeyLayout {
         )
     }
 
+    /// The key of a segment object: the incarnation prefix, then the start
+    /// offset in 20 digits and the object's extension.
     #[must_use]
     pub fn segment_key(&self, key: &SegmentKey) -> String {
         format!(
@@ -242,6 +264,9 @@ impl KeyLayout {
         )
     }
 
+    /// The key of a long-term segment object: the incarnation prefix, then
+    /// the start and the end offset in 20 digits each and the object's
+    /// extension.
     #[must_use]
     pub fn long_term_key(&self, key: &LongTermKey) -> String {
         format!(
@@ -254,6 +279,8 @@ impl KeyLayout {
         )
     }
 
+    /// The key of the manifest of the incarnation, under the `meta` segment
+    /// of the root.
     #[must_use]
     pub fn manifest_key(&self, prefix: &ObjectPrefix) -> String {
         format!(

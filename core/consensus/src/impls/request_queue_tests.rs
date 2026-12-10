@@ -523,7 +523,7 @@ fn given_a_queued_subscriber_when_promoted_should_hand_its_sender_to_the_prepare
     drop(queued);
 
     assert!(prepare.has_reply_sender());
-    prepare
+    let _: Option<()> = prepare
         .take_reply_sender()
         .expect("the prepare holds the sender")
         .send(Message::<ReplyHeader>::new(size_of::<ReplyHeader>()))
@@ -546,30 +546,6 @@ fn given_a_parked_request_when_measuring_its_wait_should_saturate_at_zero() {
     }
 }
 
-#[test]
-fn given_a_prepare_message_when_pushing_it_should_queue_its_header() {
-    const OP: u64 = 7;
-    const CHECKSUM: u128 = 9;
-    let mut pipeline = LocalPipeline::new();
-    pipeline.push_message(
-        Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, header| {
-            *header = PrepareHeader {
-                command: Command::Prepare,
-                size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
-                op: OP,
-                checksum: CHECKSUM,
-                ..PrepareHeader::default()
-            };
-        }),
-    );
-    assert_eq!(
-        pipeline
-            .prepare_head()
-            .map(|entry| (entry.header.op, entry.header.checksum)),
-        Some((OP, CHECKSUM))
-    );
-}
-
 /// Acks land on the entry the pipeline holds for their op.
 #[test]
 fn given_queued_prepares_when_acking_by_op_should_update_that_entry_in_place() {
@@ -582,8 +558,11 @@ fn given_queued_prepares_when_acking_by_op_should_update_that_entry_in_place() {
         }));
     }
 
-    pipeline.prepare_head_mut().expect("the head").add_ack(1);
-    pipeline
+    let _: usize = pipeline
+        .message_by_op_mut(HEAD)
+        .expect("the head")
+        .add_ack(1);
+    let _: usize = pipeline
         .message_by_op_mut(HEAD + 1)
         .expect("the tail")
         .add_ack(2);
@@ -679,7 +658,7 @@ fn given_queued_requests_when_a_view_change_starts_should_drop_them_and_keep_the
     });
 
     // Replica 1 already left view 1, so the primary joins its vote.
-    let _ = consensus.handle_start_view_change(
+    let _: Vec<VsrAction> = consensus.handle_start_view_change(
         PlaneKind::Metadata,
         test_bus::make_start_view_change(2, 1).header(),
     );

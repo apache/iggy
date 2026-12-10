@@ -36,9 +36,7 @@ pub fn theme_provider(props: &ThemeProviderProps) -> Html {
         let stored = stored.clone();
         use_effect_with((), move |()| {
             stored.set(Some(
-                LocalStorage::get("theme")
-                    .map(|theme: String| theme == "dark")
-                    .unwrap_or(false),
+                LocalStorage::get("theme").is_ok_and(|theme: String| theme == "dark"),
             ));
         });
     }
@@ -46,18 +44,21 @@ pub fn theme_provider(props: &ThemeProviderProps) -> Html {
 
     // Updates the body class and the storage when the theme changes, once the stored theme is known.
     use_effect_with(*stored, move |stored| {
-        if let Some(is_dark) = *stored {
+        if let Some(stored_dark) = *stored {
+            #[expect(
+                clippy::unwrap_used,
+                reason = "effects run after the app mounted into its root, which is in the body"
+            )]
             let body = document().body().unwrap();
-            body.set_class_name(if is_dark { "dark" } else { "" });
-            let _ = LocalStorage::set("theme", if is_dark { "dark" } else { "light" });
+            body.set_class_name(if stored_dark { "dark" } else { "" });
+            // Storage can be full or blocked. The class above already shows the theme on this page.
+            let _: Option<()> =
+                LocalStorage::set("theme", if stored_dark { "dark" } else { "light" }).ok();
         }
         || ()
     });
 
-    let toggle_theme = {
-        let stored = stored.clone();
-        Callback::from(move |_| stored.set(Some(!is_dark)))
-    };
+    let toggle_theme = Callback::from(move |()| stored.set(Some(!is_dark)));
 
     html! {
         <ContextProvider<(bool, Callback<()>)> context={(is_dark, toggle_theme)}>

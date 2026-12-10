@@ -132,7 +132,9 @@ pub enum GeoPeerLinkCredentials<'a> {
     Token(&'a str),
     /// A user and its password.
     Password {
+        /// The user to log in as.
         username: &'a str,
+        /// The password of that user.
         password: &'a str,
     },
 }
@@ -142,36 +144,50 @@ pub enum GeoPeerLinkCredentials<'a> {
 pub enum GeoPeerLinkFault {
     /// A key of the link is set while `addresses` is empty.
     SettingWithoutAddresses {
+        /// The key that is set.
         key: &'static str,
     },
+    /// `addresses` holds more than [`MAX_LINK_ADDRESSES`] entries.
     TooManyAddresses {
+        /// How many entries it holds.
         count: usize,
     },
     /// `addresses[index]` is not `host:port`.
     Address {
+        /// The position of the address in `addresses`.
         index: usize,
+        /// The address as configured.
         address: String,
+        /// What is wrong with it.
         reason: &'static str,
     },
     /// `addresses[index]` repeats an earlier address.
     DuplicateAddress {
+        /// The position of the repeat in `addresses`.
         index: usize,
+        /// The repeated address.
         address: String,
     },
     /// Neither a token nor a user with a password.
     NoCredentials,
     /// One of `username` and `password` without the other.
     HalfOfThePassword {
+        /// The key that is empty.
         missing: &'static str,
+        /// The key that is set.
         set: &'static str,
     },
     /// A key of `tls` is set while `tls.enabled` is false.
     TlsSettingWithoutTls {
+        /// The key that is set.
         key: &'static str,
     },
+    /// A timeout of the link is zero.
     ZeroTimeout {
+        /// The timeout's key.
         key: &'static str,
     },
+    /// `request_timeout` is shorter than [`LINK_REQUEST_TIMEOUT_MIN`].
     RequestTimeoutTooShort,
     /// `accept_successor_uid` is not 32 lowercase hex digits.
     SuccessorUid {
@@ -298,7 +314,7 @@ impl GeoPeerLinkConfig {
 
     /// The first key that says how to dial or log in, of a table that names
     /// no address. The timeouts have defaults, so they are not asked.
-    fn first_set_key(&self) -> Option<&'static str> {
+    const fn first_set_key(&self) -> Option<&'static str> {
         if !self.username.is_empty() {
             Some("username")
         } else if !self.password.is_empty() {
@@ -325,7 +341,7 @@ impl GeoPeerLinkConfig {
 }
 
 impl GeoPeerLinkTlsConfig {
-    fn first_set_key(&self) -> Option<&'static str> {
+    const fn first_set_key(&self) -> Option<&'static str> {
         if !self.ca_file.is_empty() {
             Some("tls.ca_file")
         } else if !self.domain.is_empty() {
@@ -448,21 +464,28 @@ impl std::error::Error for GeoPeerLinkFault {}
 /// Why the `link_*` keys of `[geo]` can never make a read of the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeoLinkPullFault {
+    /// An interval of the link is zero.
     ZeroInterval {
+        /// The interval's key.
         key: &'static str,
     },
     /// `link_read_wait` is past the longest wait that a read can ask for.
     ReadWaitTooLong,
     /// A byte limit cannot hold a single message.
     ReadBytesTooSmall {
+        /// The limit's key.
         key: &'static str,
     },
     /// A byte limit does not fit in a read, which carries it in 32 bits.
     ReadBytesTooLarge {
+        /// The limit's key.
         key: &'static str,
     },
+    /// `link_partition_read_bytes` is above `link_read_bytes`.
     PartitionReadBytesAboveReadBytes,
+    /// `link_partitions_per_read` is outside 1 to [`LINK_PARTITIONS_PER_READ_MAX`].
     PartitionsPerRead {
+        /// The configured count.
         count: u32,
     },
     ReadsInFlight {

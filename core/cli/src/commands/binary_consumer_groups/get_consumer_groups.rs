@@ -25,22 +25,26 @@ use iggy_common::Identifier;
 use std::fmt::{self, Display, Formatter};
 use tracing::{Level, event};
 
+/// How `iggy consumer-group list` prints the groups.
 pub enum GetConsumerGroupsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per group, its fields separated by `|`.
     List,
 }
 
 impl Display for GetConsumerGroupsOutput {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            GetConsumerGroupsOutput::Table => write!(f, "table"),
-            GetConsumerGroupsOutput::List => write!(f, "list"),
+            Self::Table => write!(f, "table"),
+            Self::List => write!(f, "list"),
         }?;
 
         Ok(())
     }
 }
 
+/// Lists the consumer groups of a topic.
 pub struct GetConsumerGroupsCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -49,7 +53,10 @@ pub struct GetConsumerGroupsCmd {
 }
 
 impl GetConsumerGroupsCmd {
-    pub fn new(
+    /// Creates the command for topic `topic_id` of stream `stream_id`, which
+    /// prints `rows` in the `output` format.
+    #[must_use]
+    pub const fn new(
         stream_id: Identifier,
         topic_id: Identifier,
         output: GetConsumerGroupsOutput,
@@ -92,20 +99,21 @@ impl CliCommand for GetConsumerGroupsCmd {
         match self.output {
             GetConsumerGroupsOutput::Table => {
                 let mut table = Table::new();
-                table.set_header(vec!["ID", "Name", "Partitions Count", "Members Count"]);
-                consumer_groups.iter().for_each(|group| {
-                    table.add_row(vec![
+                let _: &mut Table =
+                    table.set_header(vec!["ID", "Name", "Partitions Count", "Members Count"]);
+                for group in &consumer_groups {
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", group.id),
                         group.name.clone(),
                         format!("{}", group.partitions_count),
                         format!("{}", group.members_count),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetConsumerGroupsOutput::List => {
-                consumer_groups.iter().for_each(|group| {
+                for group in &consumer_groups {
                     event!(target: PRINT_TARGET, Level::INFO,
                         "{}|{}|{}|{}",
                         group.id,
@@ -113,7 +121,7 @@ impl CliCommand for GetConsumerGroupsCmd {
                         group.partitions_count,
                         group.members_count,
                     );
-                });
+                }
             }
         }
         print_next(next);

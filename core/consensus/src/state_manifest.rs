@@ -115,15 +115,18 @@ pub struct StateArtifactHasher {
 }
 
 impl StateArtifactHasher {
+    /// A hasher over no bytes yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Feed the next chunk of the artifact.
     pub fn update(&mut self, bytes: &[u8]) {
         self.inner.write(bytes);
     }
 
+    /// The stamp of every byte fed so far. The hasher stays usable.
     #[must_use]
     pub fn finish(&self) -> u64 {
         self.inner.finish()
@@ -138,12 +141,23 @@ pub enum StateManifestError {
     /// Leading magic is not [`STATE_MANIFEST_MAGIC`].
     BadMagic,
     /// Trailing hash does not match the content.
-    ChecksumMismatch { expected: u64, actual: u64 },
+    ChecksumMismatch {
+        /// Hash the trailer carries.
+        expected: u64,
+        /// Hash of the content.
+        actual: u64,
+    },
     /// Entry count exceeds [`STATE_MANIFEST_ENTRIES_MAX`].
-    TooManyEntries { count: u32 },
+    TooManyEntries {
+        /// The declared entry count.
+        count: u32,
+    },
     /// Declared per-entry length is below this version's field set (a
     /// FUTURE-shrunk entry; longer entries are fine, the tail is skipped).
-    EntryTooShort { entry_len: u8 },
+    EntryTooShort {
+        /// The declared per-entry length, in bytes.
+        entry_len: u8,
+    },
 }
 
 impl std::fmt::Display for StateManifestError {
@@ -219,7 +233,11 @@ pub const METADATA_MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
 /// If `artifacts.len()` exceeds [`STATE_MANIFEST_ENTRIES_MAX`] (a serving
 /// peer offering that many artifacts is a bug, not an input).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assert bounds the entry count by `STATE_MANIFEST_ENTRIES_MAX` (2^16), which \
+              fits both a `u32` and a `usize`"
+)]
 pub fn encode_state_manifest(artifacts: &[StateArtifact]) -> Vec<u8> {
     assert!(
         artifacts.len() <= STATE_MANIFEST_ENTRIES_MAX as usize,
@@ -337,7 +355,10 @@ mod tests {
         // Re-encode by hand with entry_len + 7 trailing bytes per entry.
         let mut out = Vec::new();
         out.extend_from_slice(&STATE_MANIFEST_MAGIC);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the sample holds two artifacts"
+        )]
         out.extend_from_slice(&(artifacts.len() as u32).to_le_bytes());
         out.push(STATE_MANIFEST_ENTRY_LEN + 7);
         for artifact in &artifacts {

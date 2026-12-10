@@ -11,6 +11,8 @@ Metadata reads can use a replica's local state. A caller that needs a known meta
 
 Partition requests use the partition route. It identifies the primary, view, partition incarnation and metadata progress. An incarnation identifies one history of a partition. Recreating a partition changes that identity. Consumer group operations also carry an ownership generation, so a former member cannot store progress for a new owner.
 
+Moving a partition to another set of voters starts a new configuration epoch. The new voters can run lower views than the old ones, so the SDK orders routes by incarnation, then by configuration epoch, then by view. A client that does not report epoch routing gets `EpochRoutesRequired` for a moved partition. Partitions that never moved keep their routes.
+
 The SDK retains this context with a request. A route refresh does not replace the history of an already uncertain operation. `HistoryUnavailable` requires an application decision about the new history. Readers expose a seek operation to choose a new start.
 
 ## Reconnect and bind

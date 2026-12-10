@@ -26,7 +26,6 @@ use iggy_binary_protocol::{
 /// assert on it (see `register_stores_user_id` for the accessor check).
 const TEST_USER_ID: u32 = 7;
 
-#[allow(clippy::cast_possible_truncation)]
 fn make_register_reply(client: u128, commit: u64) -> Message<ReplyHeader> {
     let header_size = std::mem::size_of::<ReplyHeader>();
     let mut msg = Message::<ReplyHeader>::new(header_size);
@@ -62,7 +61,6 @@ fn make_big_reply(client: u128, request: u64, commit: u64) -> Message<ReplyHeade
     )
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn make_sized_reply(client: u128, request: u64, commit: u64, size: usize) -> Message<ReplyHeader> {
     let header_size = std::mem::size_of::<ReplyHeader>();
     let mut msg = Message::<ReplyHeader>::new(size);
@@ -74,7 +72,7 @@ fn make_sized_reply(client: u128, request: u64, commit: u64, size: usize) -> Mes
         client,
         request,
         commit,
-        size: size as u32,
+        size: u32::try_from(size).unwrap(),
         command: Command::Reply,
         operation: Operation::SendMessages,
         ..ReplyHeader::default()
@@ -82,7 +80,6 @@ fn make_sized_reply(client: u128, request: u64, commit: u64, size: usize) -> Mes
     msg
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn make_reply_with_checksum(
     client: u128,
     request: u64,
@@ -150,7 +147,12 @@ fn to_from_snapshot_round_trips_epochs_and_watermarks() {
     // holds across a restart, and the original bytes still answer it.
     match restored.check_request(1, 10, 5, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 5),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(matches!(
         restored.check_request(1, 10, 5, Operation::StoreConsumerOffset),
@@ -675,7 +677,12 @@ fn check_request_future_epoch_is_client_bug() {
             assert_eq!(current, epoch);
             assert_eq!(received, epoch + 1);
         }
-        other => panic!("expected EpochAhead, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }) => panic!("expected EpochAhead, got {other:?}"),
     }
 }
 
@@ -732,7 +739,14 @@ fn check_request_dedups_a_metadata_request_that_arrives_after_a_gap() {
                 "the original reply, not a re-run"
             );
         }
-        other => panic!("expected the gapped request to dedup, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected the gapped request to dedup, got {other:?}")
+        }
     }
 }
 
@@ -742,7 +756,12 @@ fn check_request_duplicate_at_watermark() {
     table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 11));
     match table.check_request(1, epoch, 1, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 1),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -758,7 +777,14 @@ fn check_request_below_watermark_hits_ring() {
             assert_eq!(cached.header().request, 1, "original reply, not latest");
             assert_eq!(cached.header().commit, 11, "original commit op");
         }
-        other => panic!("expected Duplicate from ring, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected Duplicate from ring, got {other:?}")
+        }
     }
 }
 
@@ -778,12 +804,22 @@ fn check_request_below_watermark_past_retention_is_already_applied() {
             assert_eq!(request, 1);
             assert_eq!(watermark, requests);
         }
-        other => panic!("expected AlreadyApplied, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected AlreadyApplied, got {other:?}"),
     }
     // The newest still answers with its own bytes.
     match table.check_request(1, epoch, requests, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, requests),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -807,7 +843,14 @@ fn a_late_retry_replays_while_the_retention_budget_holds_it() {
                 "the original reply, not a re-run"
             );
         }
-        other => panic!("expected the original reply to replay, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected the original reply to replay, got {other:?}")
+        }
     }
 }
 
@@ -854,7 +897,12 @@ fn duplicate_survives_view_change_reset() {
                 "ORIGINAL commit op (no re-exec)"
             );
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -864,7 +912,12 @@ fn check_request_rejects_another_operation_at_watermark() {
     table.commit_reply(1, TEST_USER_ID, make_reply_with_checksum(1, 1, 11, 0xAA));
     match table.check_request(1, epoch, 1, Operation::StoreConsumerOffset) {
         RequestStatus::OperationMismatch { request } => assert_eq!(request, 1),
-        other => panic!("expected OperationMismatch, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected OperationMismatch, got {other:?}"),
     }
     assert!(matches!(
         table.check_request(1, epoch, 1, Operation::SendMessages),
@@ -959,7 +1012,12 @@ fn commit_reply_same_request_replaces_in_place() {
     assert_eq!(table.get_watermark(1), Some(1));
     match table.check_request(1, epoch, 1, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 1),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     let retained: Vec<u64> = table.slots[0]
         .as_ref()
@@ -1827,7 +1885,12 @@ fn encode_decode_roundtrip_preserves_dedup_state() {
             assert_eq!(cached.header().request, 2, "latest reply survives");
             assert_eq!(cached.header().commit, 12, "original bytes survive");
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(matches!(
         decoded.check_request(1, 10, 1, Operation::StoreConsumerOffset),
@@ -1869,13 +1932,25 @@ fn state_transfer_cuts_retention_back_to_the_floor() {
             assert_eq!(request, oldest_transferred - 1);
             assert_eq!(watermark, requests, "the fence survives the transfer");
         }
-        other => panic!("expected AlreadyApplied past the transferred floor, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected AlreadyApplied past the transferred floor, got {other:?}")
+        }
     }
     match decoded.check_request(1, epoch, oldest_transferred, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => {
             assert_eq!(cached.header().request, oldest_transferred);
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -1973,11 +2048,8 @@ fn decode_rejects_a_count_past_the_slot_ceiling() {
     let content = &encoded[..encoded.len() - size_of::<u64>()];
     let mut oversized = content.to_vec();
     let count_at = CLIENT_TABLE_MAGIC.len();
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        oversized[count_at..count_at + size_of::<u32>()]
-            .copy_from_slice(&(CLIENTS_TABLE_SLOT_MAX as u32 + 1).to_le_bytes());
-    }
+    oversized[count_at..count_at + size_of::<u32>()]
+        .copy_from_slice(&(CLIENTS_TABLE_SLOT_MAX as u32 + 1).to_le_bytes());
 
     assert!(matches!(
         ClientTable::decode(&reseal(oversized)),
@@ -2004,10 +2076,7 @@ fn decode_rejects_a_ring_longer_than_capacity() {
     // ring_len is the last fixed field of the entry.
     let ring_len_at = CLIENT_TABLE_MAGIC.len() + 2 * size_of::<u32>() + ENCODED_ENTRY_FIXED_LEN - 1;
     assert_eq!(oversized[ring_len_at], 1, "entry's ring holds one reply");
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        oversized[ring_len_at] = REPLY_RING_CAPACITY as u8 + 1;
-    }
+    oversized[ring_len_at] = REPLY_RING_CAPACITY as u8 + 1;
 
     assert!(matches!(
         ClientTable::decode(&reseal(oversized)),

@@ -52,7 +52,8 @@ use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::requests::users::{LoginRegisterRequest, LoginRegisterWithPatRequest};
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
-    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, WireDecode, WireName,
+    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, ROUTES_BY_EPOCH, WireDecode,
+    WireName,
 };
 use secrecy::ExposeSecret;
 use tokio::time::timeout_at;
@@ -100,12 +101,13 @@ async fn update_resource<B: BinaryClient + ?Sized>(
 /// send their own (e.g. `go-sdk`) once they adopt VSR framing.
 pub(crate) const RUST_SDK_NAME: &str = "rust-sdk";
 
-/// Version prefix for both login-register request shapes. `sdk_version`
-/// comes from [`crate::VsrSessionControl::sdk_version`] so it is the SDK
-/// crate's version, not this crate's.
+/// Version prefix for both login-register request shapes and `BindSession`.
+/// `sdk_version` comes from [`crate::VsrSessionControl::sdk_version`] so it is
+/// the SDK crate's version, not this crate's. The Rust SDK reads partition
+/// routes with their epoch, so it declares `ROUTES_BY_EPOCH`.
 pub fn rust_sdk_version_info(sdk_version: &str) -> Result<ClientVersionInfo, IggyError> {
     Ok(ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version: IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH,
         sdk_name: WireName::new(RUST_SDK_NAME).expect("RUST_SDK_NAME is 1-255 bytes"),
         sdk_version: WireName::new(sdk_version).map_err(|_| IggyError::InvalidFormat)?,
     })
@@ -158,7 +160,7 @@ pub async fn binary_sign_in<B: BinaryClient>(
     let fence = client.session_fence();
     let (code, payload) = sign_in_request(
         &credentials,
-        rust_sdk_version_info(client.sdk_version())?,
+        client.sdk_version_info()?,
         client.session_bind_secret().await?,
     )?;
     let response = client.send_raw_with_response(code, payload).await?;
