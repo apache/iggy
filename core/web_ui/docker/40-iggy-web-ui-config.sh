@@ -16,22 +16,29 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Writes the UI's runtime config from PUBLIC_IGGY_API_URL, which the Helm
-# chart sets. Unset or empty leaves the UI calling its own origin. Runs
-# after the template is rendered, so it can also adjust the nginx config.
+# Renders the nginx server block with PORT, and writes the UI's runtime
+# config from PUBLIC_IGGY_API_URL, which the Helm chart sets. Unset or empty
+# leaves the UI calling its own origin. Both go under /tmp, which nginx
+# already needs writable for its pid file, so the root filesystem can be
+# read-only.
 
 set -eu
 
-config=/usr/share/nginx/html/ui/config.json
+dir=/tmp/iggy-web-ui
+mkdir -p "$dir"
+
+# Only PORT is substituted, so nginx variables such as $uri stay as they are.
+# shellcheck disable=SC2016
+envsubst '${PORT}' < /etc/iggy-web-ui/server.conf.template > "$dir/server.conf"
+# nginx refuses to start on an IPv6 listen where the kernel has IPv6
+# disabled.
+if [ ! -f /proc/net/if_inet6 ]; then
+  sed -i '/listen \[::\]/d' "$dir/server.conf"
+  echo "iggy-web-ui: IPv6 is not available, listening on IPv4 only"
+fi
+
 api_url="${PUBLIC_IGGY_API_URL:-}"
 # URLs only need backslashes and quotes escaped to sit in a JSON string.
 escaped=$(printf '%s' "$api_url" | sed 's/\\/\\\\/g; s/"/\\"/g')
-printf '{"api_url":"%s"}\n' "$escaped" > "$config"
+printf '{"api_url":"%s"}\n' "$escaped" > "$dir/config.json"
 echo "iggy-web-ui: API URL is ${api_url:-the serving origin}"
-
-# nginx refuses to start on an IPv6 listen where the kernel has IPv6
-# disabled. The base image checks this only for its own default config.
-if [ ! -f /proc/net/if_inet6 ]; then
-  sed -i '/listen \[::\]/d' /etc/nginx/conf.d/default.conf
-  echo "iggy-web-ui: IPv6 is not available, listening on IPv4 only"
-fi

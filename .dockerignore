@@ -31,7 +31,7 @@
 # scripts/ci/third-party-licenses.sh + render-node-licenses.mjs are
 # required by the convenience-binary Dockerfiles to render LICENSE-binary
 # at build time. scripts/build-web-ui.sh and scripts/ci/install-dx.sh build
-# the web UI bundle for the server and web UI images.
+# the bundle for the web UI image.
 /scripts/dashboard
 /scripts/performance
 /scripts/*.sh

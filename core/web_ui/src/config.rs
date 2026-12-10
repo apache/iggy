@@ -18,26 +18,55 @@
 //! Settings the hosting environment supplies when the UI starts.
 //!
 //! The bundle ships a `config.json` with an empty `api_url`, so the UI that
-//! `iggy-server` embeds calls its own origin. The standalone image rewrites
-//! the file from `PUBLIC_IGGY_API_URL` when the container starts.
+//! `iggy-server` embeds calls its own origin. The standalone image serves a
+//! copy written from `PUBLIC_IGGY_API_URL` when the container starts.
 
+use dioxus::logger::tracing;
 use gloo_net::http::Request;
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// The API URL a development build was compiled against, used when
+/// `config.json` gives none, so `dx serve` can reach a server on another
+/// port without editing the committed file.
+const BUILD_API_URL: Option<&str> = option_env!("IGGY_WEB_UI_API_URL");
+
+#[derive(Debug, Default, Deserialize)]
 pub struct RuntimeConfig {
     #[serde(default)]
-    pub api_url: String,
+    api_url: String,
 }
 
 impl RuntimeConfig {
-    /// A missing or unreadable file falls back to the server's own origin, so
-    /// a hand-built bundle still works when served by `iggy-server`.
+    /// A missing file falls back to the server's own origin, so a hand-built
+    /// bundle still works when served by `iggy-server`.
     pub async fn load() -> Self {
         let url = config_url(dioxus::cli_config::base_path().as_deref());
-        match Request::get(&url).send().await {
-            Ok(response) if response.ok() => response.json().await.unwrap_or_default(),
-            _ => Self::default(),
+        let response = match Request::get(&url).send().await {
+            Ok(response) if response.ok() => response,
+            Ok(response) if response.status() == 404 => return Self::default(),
+            Ok(response) => {
+                tracing::warn!(
+                    "{url} answered {}, so the API is the serving origin",
+                    response.status()
+                );
+                return Self::default();
+            }
+            Err(error) => {
+                tracing::warn!("could not read {url}, so the API is the serving origin: {error}");
+                return Self::default();
+            }
+        };
+        response.json().await.unwrap_or_else(|error| {
+            tracing::warn!("{url} is not valid, so the API is the serving origin: {error}");
+            Self::default()
+        })
+    }
+
+    /// Empty means the origin that served the UI.
+    pub fn api_url(&self) -> &str {
+        match (self.api_url.as_str(), BUILD_API_URL) {
+            ("", Some(built)) => built,
+            (configured, _) => configured,
         }
     }
 }
@@ -61,6 +90,13 @@ mod tests {
         assert_eq!(config_url(Some("/ui/")), "/ui/config.json");
         assert_eq!(config_url(Some("")), "/config.json");
         assert_eq!(config_url(None), "/config.json");
+    }
+
+    #[test]
+    fn given_committed_config_should_leave_the_api_url_empty() {
+        let committed: RuntimeConfig =
+            serde_json::from_str(include_str!("../public/config.json")).unwrap();
+        assert_eq!(committed.api_url, "");
     }
 
     #[test]

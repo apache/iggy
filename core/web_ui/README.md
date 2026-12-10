@@ -35,17 +35,17 @@ Start a server, point the UI at it, and serve the UI with hot reload:
 ```bash
 cargo run --bin iggy-server -- --with-default-root-credentials
 cd core/web_ui
-echo '{"api_url": "http://localhost:3000"}' > public/config.json
-dx serve
+IGGY_WEB_UI_API_URL=http://localhost:3000 dx serve
 ```
 
-Open <http://localhost:8080/ui/> and sign in as `iggy` / `iggy`. Restore
-`public/config.json` before committing.
+Open <http://localhost:8080/ui/> and sign in as `iggy` / `iggy`.
 
 The UI reads `config.json` from the bundle root before its first API call,
 and `api_url` prefixes every request. The committed file leaves it empty, so
-requests go to the origin that served the UI. The server's default CORS
-settings allow any origin, so the dev server on another port can reach it.
+requests go to the origin that served the UI, or to `IGGY_WEB_UI_API_URL`
+when the build set it. A test keeps the committed file empty. The server's
+default CORS settings allow any origin, so the dev server on another port
+can reach it.
 
 ## Standalone image
 
@@ -55,7 +55,11 @@ docker run -p 3050:3050 -e PUBLIC_IGGY_API_URL=http://localhost:3000 apache/iggy
 ```
 
 nginx serves the bundle under `/ui` on `PORT` (3050) with a `/healthz`
-check. The start-up script writes `PUBLIC_IGGY_API_URL` into `config.json`.
+check, and redirects other paths under `/ui`. The start-up script writes the
+nginx server block and a `config.json` holding `PUBLIC_IGGY_API_URL` under
+`/tmp`. With a read-only root filesystem, mount a writable `/tmp`, which the
+base image also needs for its pid file. The base image then cannot size the
+nginx workers to the CPU limit, logs that, and starts one per host CPU.
 
 ## Tests
 

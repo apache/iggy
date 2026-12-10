@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Rendered by the nginx image's entrypoint with envsubst, which fills in PORT.
+# Rendered into /tmp by the start-up script, which fills in PORT, so the
+# image also runs with a read-only root filesystem.
 
 server {
     listen ${PORT};
@@ -25,6 +26,10 @@ server {
     root /usr/share/nginx/html;
     # Behind an ingress the listen port is not the public one.
     absolute_redirect off;
+
+    # The wasm bundle is about 2 MB and compresses to about a third.
+    gzip on;
+    gzip_types application/wasm application/javascript application/json text/css image/svg+xml;
 
     location = /healthz {
         default_type text/plain;
@@ -38,12 +43,19 @@ server {
         access_log off;
     }
 
-    location = / {
-        return 302 /ui/;
+    # The Svelte image served the UI from the root, so its links still work.
+    location / {
+        return 302 /ui$request_uri;
     }
 
     location = /ui {
         return 302 /ui/;
+    }
+
+    location = /ui/config.json {
+        alias /tmp/iggy-web-ui/config.json;
+        default_type application/json;
+        add_header Cache-Control "no-cache";
     }
 
     # File names carry a content hash, so a cached copy never goes stale.

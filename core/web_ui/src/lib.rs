@@ -133,7 +133,7 @@ fn App() -> Element {
     // Nothing calls the API until the base URL is known.
     let configured = use_resource(|| async {
         let config = RuntimeConfig::load().await;
-        api::set_api_base_url(&config.api_url);
+        api::set_api_base_url(config.api_url());
     });
 
     rsx! {

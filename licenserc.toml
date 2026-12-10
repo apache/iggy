@@ -113,12 +113,13 @@ filenames = [
     "Dockerfile.test",
     "Dockerfile.flink2_10-java21",
     "Gemfile",
-    "default.conf.template",
+    "server.conf.template",
     "justfile",
 ]
 extensions = [
     "bazel",
     "bzl",
+    "conf",
     "feature",
     "http",
     "properties",

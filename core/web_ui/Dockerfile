@@ -21,7 +21,7 @@
 #
 # Build context is the repository root, like the other images.
 
-ARG RUST_VERSION=1.99.1
+ARG RUST_VERSION=1.100
 ARG NGINX_VERSION=1.30.6
 
 # The bundle is WebAssembly, the same on every platform, so it is built once
@@ -31,10 +31,15 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN ./scripts/ci/install-dx.sh /usr/local/bin && NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=web-ui-cargo-git \
+    --mount=type=cache,target=/build/target,id=web-ui-cargo-target \
+    ./scripts/ci/install-dx.sh /usr/local/bin && NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
 # Required by ASF release policy: convenience binaries that bundle
 # third-party code must ship the license text of every bundled crate.
-RUN TARGET="$(uname -m)-unknown-linux-musl" && \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=web-ui-cargo-git \
+    TARGET="$(uname -m)-unknown-linux-musl" && \
     curl -sSfL "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/cargo-about-0.9.0-${TARGET}.tar.gz" \
       | tar -xz -C /usr/local/bin --strip-components=1 "cargo-about-0.9.0-${TARGET}/cargo-about" && \
     ./scripts/ci/third-party-licenses.sh --generate \
@@ -43,13 +48,14 @@ RUN TARGET="$(uname -m)-unknown-linux-musl" && \
 
 FROM nginxinc/nginx-unprivileged:${NGINX_VERSION}-alpine
 ENV PORT=3050
-COPY core/web_ui/docker/default.conf.template /etc/nginx/templates/default.conf.template
+# Size the workers to the container's CPU limit, not the host's CPU count.
+ENV NGINX_ENTRYPOINT_WORKER_PROCESSES_AUTOTUNE=1
+# The start-up script writes the server block and config.json under /tmp,
+# so the image runs with a read-only root filesystem and under any UID.
+COPY core/web_ui/docker/default.conf /etc/nginx/conf.d/default.conf
+COPY core/web_ui/docker/server.conf.template /etc/iggy-web-ui/server.conf.template
 COPY --chmod=755 core/web_ui/docker/40-iggy-web-ui-config.sh /docker-entrypoint.d/40-iggy-web-ui-config.sh
 COPY --from=builder /build/core/web_ui/dist/public /usr/share/nginx/html/ui
-# The start-up script rewrites config.json. Like the base image's own
-# writable files, it is group root and group-writable, so it also works
-# under an arbitrary UID in group 0, as OpenShift runs containers.
-COPY --from=builder --chown=101:0 --chmod=664 /build/core/web_ui/dist/public/config.json /usr/share/nginx/html/ui/config.json
 COPY --from=builder /build/LICENSE-binary /usr/share/doc/iggy-web-ui/LICENSE-binary
 COPY LICENSE NOTICE /usr/share/doc/iggy-web-ui/
 EXPOSE 3050
