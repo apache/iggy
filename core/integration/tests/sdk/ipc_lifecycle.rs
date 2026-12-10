@@ -18,8 +18,9 @@
 //! The shared memory link of a client while its server dies, stops and
 //! boots again, while the client signs in as another user, with a server
 //! that names its link, and with another server that has the same key.
-//! Also the files of the link that a stopped or killed server leaves on
-//! the host, and what the server does for a killed client process.
+//! Also the shard that gets the link, the files of the link that a stopped
+//! or killed server leaves on the host, and what the server does for a
+//! killed client process.
 
 use super::ipc_link::{
     MOVE_TIMEOUT, PARTITION_ID, connected_client, holds_within, link_client, moves_to_the_link,
@@ -87,6 +88,11 @@ const CLIENT_PROCESS_READY: &str = "the client uses the link";
 const CLIENT_ACCEPTED: &str = "shared memory client accepted";
 const SHARD_FIELD: &str = "target=";
 const SLOT_FIELD: &str = "slot=";
+const PEER_FIELD: &str = "peer_addr=";
+const TCP_ACCEPTED: &str = "client socket delegated";
+const TCP_SHARD_FIELD: &str = "shard=";
+/// Two turns over the two shards that take clients.
+const SPREAD_CLIENTS: usize = 4;
 /// Where iceoryx2 keeps its files, as the Iggy configuration leaves it.
 const ICEORYX2_ROOT: &str = "/tmp/iceoryx2";
 const SHM_DIR: &str = "/dev/shm";
@@ -417,6 +423,51 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
 }
 
 /// Each process with the link removes the files of dead processes too.
+/// Shard 0 takes no clients, so the TCP accepts take turns over shards 1
+/// and 2. A link on the shard of its TCP connection follows that spread.
+/// The link has the peer address of its TCP connection, so the log pairs
+/// the two.
+#[iggy_harness(
+    serial,
+    cluster_nodes = 1,
+    server(
+        sharding.cpu_allocation = "0..3",
+        cluster.coordinator.skip_shard_zero_for_clients = true
+    )
+)]
+async fn given_clients_on_two_shards_when_they_move_should_put_each_link_on_the_shard_of_its_tcp_connection(
+    harness: &TestHarness,
+) {
+    let mut clients = Vec::with_capacity(SPREAD_CLIENTS);
+    for _ in 0..SPREAD_CLIENTS {
+        let client = link_client(harness).await;
+        assert!(
+            moves_to_the_link(tcp_client(&client)).await,
+            "the client did not move to the link within {MOVE_TIMEOUT:?}"
+        );
+        clients.push(client);
+    }
+    let server = harness.server();
+    let links = || log_pairs(server, CLIENT_ACCEPTED, PEER_FIELD, SHARD_FIELD);
+    assert!(
+        holds_within(SERVER_LOG_TIMEOUT, || links().len() >= SPREAD_CLIENTS).await,
+        "the server did not log an accepted link for each client: {:?}",
+        links()
+    );
+
+    let tcp_shards: HashMap<String, String> =
+        log_pairs(server, TCP_ACCEPTED, PEER_FIELD, TCP_SHARD_FIELD)
+            .into_iter()
+            .collect();
+    for (peer, shard) in links() {
+        assert_eq!(
+            tcp_shards.get(&peer),
+            Some(&shard),
+            "the link of {peer} is not on the shard of its TCP connection"
+        );
+    }
+}
+
 /// So the clients live in other processes, this test has none, and nextest
 /// runs it alone. A slot belongs to one shard, so every client goes to
 /// shard 1. The pass over the dead processes runs on shard 0, so its
@@ -442,13 +493,14 @@ async fn given_a_killed_client_when_the_server_sweeps_should_remove_its_files_an
     kill_and_await_cleanup(killed, server_pid, &kept).await;
 
     let next = ClientProcess::start(address);
-    let logged_both = || matches!(accepted_clients(server).as_slice(), [_, _]);
+    let accepted_clients = || log_pairs(server, CLIENT_ACCEPTED, SHARD_FIELD, SLOT_FIELD);
+    let logged_both = || matches!(accepted_clients().as_slice(), [_, _]);
     assert!(
         holds_within(SERVER_LOG_TIMEOUT, logged_both).await,
         "the server did not log one accepted client for each process: {:?}",
-        accepted_clients(server)
+        accepted_clients()
     );
-    let accepted = accepted_clients(server);
+    let accepted = accepted_clients();
     let ((killed_shard, killed_slot), (next_shard, next_slot)) = (&accepted[0], &accepted[1]);
     assert_eq!(
         next_shard, killed_shard,
@@ -615,12 +667,19 @@ async fn kill_and_await_cleanup(client: ClientProcess, server_pid: u32, kept: &B
 
 /// The shard and the slot of each client that the server accepted on the
 /// link, in the order of its log.
-fn accepted_clients(server: &ServerHandle) -> Vec<(String, String)> {
+/// The values of fields `first` and `second` in each log line of the
+/// server with `message`.
+fn log_pairs(
+    server: &ServerHandle,
+    message: &str,
+    first: &str,
+    second: &str,
+) -> Vec<(String, String)> {
     server
         .stdout_plain()
         .lines()
-        .filter(|line| line.contains(CLIENT_ACCEPTED))
-        .map(|line| (log_field(line, SHARD_FIELD), log_field(line, SLOT_FIELD)))
+        .filter(|line| line.contains(message))
+        .map(|line| (log_field(line, first), log_field(line, second)))
         .collect()
 }
 

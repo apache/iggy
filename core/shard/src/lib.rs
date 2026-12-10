@@ -702,10 +702,11 @@ pub enum ListClientsReply {
     /// client details.
     Count(Sender<usize>),
     /// The address of a TCP connection that the client with this VSR id
-    /// bound, if the shard holds one. An IPC handshake needs only that.
+    /// bound, and the shard that holds it, if the shard holds one. An IPC
+    /// handshake needs only that.
     BoundTcpAddress {
         client_id: u128,
-        reply: Sender<Option<std::net::SocketAddr>>,
+        reply: Sender<Option<(std::net::SocketAddr, u16)>>,
     },
 }
 
