@@ -338,7 +338,7 @@ pub struct Snapshot {
     pub compression: Option<String>,
 
     #[schemars(
-        description = "snapshot types (optional, any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config', 'all'; defaults to all types; unknown values are ignored)"
+        description = "snapshot types (optional, any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config', 'all'; defaults to all types; unknown values are ignored, so a list with no known type collects all types, including server logs and configuration; 'all' together with another known type is rejected)"
     )]
     pub types: Option<Vec<String>>,
 }
@@ -436,7 +436,7 @@ pub struct CreatePersonalAccessToken {
     pub name: String,
 
     #[schemars(
-        description = "personal access token expiry like '7 days' or 'unlimited' (optional, defaults to the server default)"
+        description = "personal access token expiry like '7 days' or 'unlimited' (optional; when omitted, the token never expires)"
     )]
     pub expiry: Option<String>,
 }

@@ -239,7 +239,9 @@ async fn should_list_tools(harness: &TestHarness) {
     assert_eq!(annotations("get_stream").read_only_hint, Some(true));
     assert_eq!(annotations("delete_stream").destructive_hint, Some(true));
     assert_eq!(annotations("delete_stream").idempotent_hint, Some(false));
-    assert_eq!(annotations("send_messages").destructive_hint, Some(false));
+    assert_eq!(annotations("send_messages").destructive_hint, Some(true));
+    assert_eq!(annotations("create_stream").destructive_hint, Some(false));
+    assert_eq!(annotations("create_stream").idempotent_hint, Some(false));
 }
 
 #[iggy_harness(server(mcp))]
@@ -451,6 +453,27 @@ async fn should_create_stream(harness: &TestHarness) {
     assert_eq!(stream.name, name);
     assert_eq!(stream.topics_count, 0);
     assert_eq!(stream.messages_count, 0);
+}
+
+#[iggy_harness(server(mcp))]
+async fn given_renamed_stream_when_repeating_create_stream_should_create_a_second_stream(
+    harness: &TestHarness,
+) {
+    let mcp_client = harness.mcp_client().await.expect("MCP client required");
+    let create = json!({"name": "retried_stream"});
+    let first: StreamDetails = invoke(&mcp_client, "create_stream", Some(create.clone())).await;
+    invoke_empty(
+        &mcp_client,
+        "update_stream",
+        Some(json!({"stream_id": first.id.to_string(), "name": "renamed_stream"})),
+    )
+    .await;
+
+    let second: StreamDetails = invoke(&mcp_client, "create_stream", Some(create)).await;
+
+    assert_ne!(second.id, first.id);
+    let streams: Vec<Stream> = invoke(&mcp_client, "get_streams", None).await;
+    assert_eq!(streams.len(), 2);
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
@@ -1036,6 +1059,26 @@ async fn should_create_user() {
         UserStatus::Active,
         "A user created without `active` must be able to sign in"
     );
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn given_renamed_user_when_repeating_create_user_should_create_a_second_user() {
+    let harness = start_administration_mcp().await;
+    let mcp_client = harness.mcp_client().await.expect("MCP client required");
+    let create = json!({"username": "retried-user", "password": "secret"});
+    let first: UserInfoDetails = invoke(&mcp_client, "create_user", Some(create.clone())).await;
+    invoke_empty(
+        &mcp_client,
+        "update_user",
+        Some(json!({"user_id": first.id.to_string(), "username": "renamed-user"})),
+    )
+    .await;
+
+    let second: UserInfoDetails = invoke(&mcp_client, "create_user", Some(create)).await;
+
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.username, "retried-user");
 }
 
 #[tokio::test]

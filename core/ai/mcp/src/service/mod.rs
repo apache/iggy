@@ -145,7 +145,7 @@ impl IggyService {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -471,10 +471,10 @@ impl IggyService {
     }
 
     #[tool(
-        description = "Send messages",
+        description = "Send messages. On a topic with a max size, a send can seal a segment and push a partition over its share, so retention can delete its oldest messages.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = false
         )
@@ -551,7 +551,7 @@ impl IggyService {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -575,7 +575,7 @@ impl IggyService {
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -847,7 +847,7 @@ impl IggyService {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -922,7 +922,7 @@ impl IggyService {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -1408,14 +1408,9 @@ mod tests {
             if reads {
                 continue;
             }
-            let additive = (name.starts_with("create_") && name != "create_partitions")
-                || name == "send_messages";
+            let additive = name.starts_with("create_") && name != "create_partitions";
             assert_eq!(annotations.destructive_hint, Some(!additive), "{name}");
-            let idempotent = matches!(
-                name,
-                "create_stream" | "create_user" | "create_personal_access_token"
-            ) || name.ends_with("_operation");
-            assert_eq!(annotations.idempotent_hint, Some(idempotent), "{name}");
+            assert_eq!(annotations.idempotent_hint, Some(false), "{name}");
         }
     }
 
