@@ -205,6 +205,7 @@ use crate::retired_nodes;
 use crate::server_error::ServerError;
 use crate::shadow_topics::peer_log_of;
 use crate::shell::{ServerShard, ShellBus, ShellShard};
+use crate::store_identity::own_cluster_uid;
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
@@ -2318,10 +2319,10 @@ fn count_chain_recovery(
     Ok(partition)
 }
 
-/// What the recovery of `retired_cluster_uid` took of the partition `ns` of
-/// revision `created_revision`, `None` when it took nothing of the
-/// partition. `Err` with the reason while the plan cannot be read, as before
-/// the node passes its store identity check.
+/// What this cluster's recovery of `retired_cluster_uid` took of the
+/// partition `ns` of revision `created_revision`, `None` when it took
+/// nothing of the partition. `Err` with the reason while the plan cannot be
+/// read, as before the node passes its store identity check.
 async fn recovery_plan_of(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
@@ -2331,10 +2332,13 @@ async fn recovery_plan_of(
     let Some(objects) = ctx.shard.topic_objects() else {
         return Err("the node does not pass its store identity check yet".to_owned());
     };
+    let Some(cluster_uid) = own_cluster_uid(&ctx.shard) else {
+        return Err("the cluster has no cluster_uid yet".to_owned());
+    };
     let scope = TierScope::new();
     match objects
         .read_recovery_plan(
-            retired_cluster_uid,
+            (cluster_uid, retired_cluster_uid),
             object_prefix(ns, created_revision),
             scope.token(),
         )
@@ -2353,8 +2357,8 @@ fn tail_page_reader(
     plan: &LinkRecoveryPlan,
 ) -> impl FnMut(usize) -> LocalBoxFuture<'static, Result<Bytes, String>> + use<> {
     let objects = ctx.shard.topic_objects();
-    let retired_cluster_uid = plan.retired_cluster_uid;
-    let prefix = plan.prefix;
+    let cluster_uid = own_cluster_uid(&ctx.shard);
+    let attempt = plan.attempt;
     let pages = plan.tail.clone();
     move |index| {
         let objects = objects.clone();
@@ -2362,10 +2366,12 @@ fn tail_page_reader(
         Box::pin(async move {
             let objects = objects
                 .ok_or_else(|| "the node does not pass its store identity check".to_owned())?;
+            let cluster_uid =
+                cluster_uid.ok_or_else(|| "the cluster has no cluster_uid yet".to_owned())?;
             let page = page.ok_or_else(|| format!("the plan has no tail page {index}"))?;
             let scope = TierScope::new();
             match objects
-                .read_recovery_tail_page(retired_cluster_uid, prefix, index, page, scope.token())
+                .read_recovery_tail_page((cluster_uid, attempt), index, page, scope.token())
                 .await
             {
                 Ok(Ok(bytes)) => Ok(bytes),

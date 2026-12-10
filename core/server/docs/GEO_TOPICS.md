@@ -1884,14 +1884,22 @@ way, unless `recover_accept_link_loss` is set.
 
 ### What it writes
 
-Under `<prefix>/meta/recovery/<cluster_uid>/`, before it claims the bucket:
+Before it claims the bucket, under `<prefix>/meta/recovered/<cluster_uid>/`, where
+`<cluster_uid>` is the rebuilt cluster's own, so that two clusters that recover the same lost
+one never write the same object:
 
-| Object                                                        | Content                                                                                                                                                                                                                               |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<stream>-<topic>-<partition>-<created_revision>`             | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. |
-| `<stream>-<topic>-<partition>-<created_revision>.tail-<page>` | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Its ids and page are in hex.                                                                                                     |
-| `record`                                                      | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.                                                                                        |
-| `report.json`                                                 | What each partition took and dropped, for operators.                                                                                                                                                                                  |
+| Object                                            | Content                                                                                                                                                                                                                                                    |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex.  |
+| `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex. |
+
+Then under `<prefix>/meta/recovery/<cluster_uid>/`, where `<cluster_uid>` is the lost
+cluster's:
+
+| Object        | Content                                                                                                                                              |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `record`      | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.       |
+| `report.json` | What each partition took and dropped, for operators.                                                                                                 |
 
 Then it replaces `<prefix>/meta/identity` with the rebuilt cluster's own. A node of the lost
 cluster that comes back finds another cluster there at its next check, within a minute, and
