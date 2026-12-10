@@ -99,10 +99,12 @@ pub enum Admission {
 /// What a read of the cache found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
+    /// The bytes under the key.
     Hit(Bytes),
     /// Like [`Self::Hit`], and the first read of bytes that readahead put
     /// there: the reader goes on where readahead expected it.
     AheadHit(Bytes),
+    /// The cache holds no bytes under the key, or only remembers it.
     Miss,
 }
 
@@ -138,6 +140,7 @@ struct Limited<K> {
 }
 
 impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
+    /// An empty cache whose buffers hold at most `budget` bytes together.
     #[must_use]
     pub const fn new(budget: usize) -> Self {
         Self {
@@ -173,7 +176,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             match entry.place {
                 Place::Kept => return Lookup::Hit(bytes),
                 Place::Ahead => self.relink(key, Place::Small),
-                _ => {}
+                Place::Small | Place::Main | Place::Gone => {}
             }
             return Lookup::AheadHit(bytes);
         }
@@ -309,7 +312,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     /// take its limit away with `None`.
     pub fn set_limit(&mut self, owner: O, limit: Option<usize>) {
         let Some(limit) = limit else {
-            self.limited.remove(&owner);
+            let _: Option<Limited<K>> = self.limited.remove(&owner);
             return;
         };
         if let Some(limited) = self.limited.get_mut(&owner) {
@@ -326,7 +329,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             for (key, entry) in keys.filter_map(|key| Some((key, self.entries.get(key)?))) {
                 lines[entry.place as usize].put(entry.entered, key.clone(), entry.held);
             }
-            self.limited.insert(owner, Limited { limit, lines });
+            let _: Option<Limited<K>> = self.limited.insert(owner, Limited { limit, lines });
         }
         self.make_owner_room(owner, 0);
         self.forget_old_keys();
@@ -335,7 +338,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
 
     /// Drop every entry of `owner`, the keys it remembers too, and its limit.
     pub fn remove_owner(&mut self, owner: &O) {
-        self.limited.remove(owner);
+        let _: Option<Limited<K>> = self.limited.remove(owner);
         for key in self.owned.remove(owner).unwrap_or_default() {
             self.unlink(&key);
         }
@@ -392,6 +395,8 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         self.forget_old_keys();
     }
 
+    /// The most bytes that the buffers hold together, as
+    /// [`Self::new`] or [`Self::set_budget`] set it.
     #[must_use]
     pub const fn budget(&self) -> usize {
         self.budget
@@ -511,7 +516,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             if self
                 .limited
                 .get(&owner)
-                .is_none_or(|limited| limited.held() < held)
+                .is_none_or(|remaining| remaining.held() < held)
             {
                 self.limit_evictions += 1;
             }
@@ -539,7 +544,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             if self
                 .limited
                 .get(&owner)
-                .is_none_or(|limited| limited.held() < held)
+                .is_none_or(|remaining| remaining.held() < held)
             {
                 self.limit_evictions += 1;
             }
@@ -703,9 +708,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             lines[entry.place as usize].put(entry.entered, key.clone(), entry.held);
         }
         if let Some(owner) = entry.owner {
-            self.owned.entry(owner).or_default().insert(key.clone());
+            let _: bool = self.owned.entry(owner).or_default().insert(key.clone());
         }
-        self.entries.insert(key, entry);
+        let _: Option<Entry<O>> = self.entries.insert(key, entry);
     }
 
     fn unlink(&mut self, key: &K) {
@@ -718,9 +723,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         if let Some(owner) = entry.owner
             && let Some(keys) = self.owned.get_mut(&owner)
         {
-            keys.remove(key);
+            let _: bool = keys.remove(key);
             if keys.is_empty() {
-                self.owned.remove(&owner);
+                let _: Option<BTreeSet<K>> = self.owned.remove(&owner);
             }
         }
     }
@@ -795,7 +800,7 @@ impl<K: Clone> Line<K> {
     }
 
     fn put(&mut self, entered: u64, key: K, held: usize) {
-        self.order.insert(entered, key);
+        let _: Option<K> = self.order.insert(entered, key);
         self.held += held;
     }
 
@@ -811,6 +816,11 @@ impl<K: Clone> Line<K> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
@@ -1694,7 +1704,10 @@ mod tests {
             let fits = cache.held() + len <= cache.budget()
                 && cache.limit(&owner).is_none_or(|limit| len <= limit);
             // What the cache held before this step changes it.
-            #[allow(clippy::needless_collect)]
+            #[expect(
+                clippy::needless_collect,
+                reason = "the snapshot is of the cache before this step changes it"
+            )]
             let others: Vec<(u32, bool)> = cache
                 .entries
                 .iter()

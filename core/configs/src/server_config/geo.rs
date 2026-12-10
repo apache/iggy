@@ -56,6 +56,8 @@ pub const MAX_ORIGIN_LEN: usize = 32;
 /// The bounds of the settings that a geo topic can also set for itself.
 pub use iggy_common::{CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX, LONG_TERM_REWRITE_MAX_INTERVAL_MIN};
 
+/// The `[geo]` section: the origin of this cluster and the stores of its
+/// peers, for topics copied between datacenters.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
@@ -428,7 +430,7 @@ impl GeoPeerConfig {
 
     /// The static key that is missing while the other one is set, and that
     /// other one.
-    fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
+    const fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
         match (
             self.access_key_id.is_empty(),
             self.secret_access_key.is_empty(),
@@ -539,13 +541,12 @@ impl GeoPeerConfig {
     }
 }
 
-/// Whether `origin` is a valid origin name: 1 to [`MAX_ORIGIN_LEN`] bytes of
-/// lowercase ASCII letters, digits and `-`, starting with a letter and not
-/// ending with `-`. It holds no `_`, so `__shadow_{origin}_{stream}` splits
-/// back at the first `_` after the marker.
-/// Why `origin` cannot name a cluster among the datacenters: a lowercase
-/// letter, then lowercase letters, digits and '-', at most
-/// [`MAX_ORIGIN_LEN`] bytes, not ending with '-'.
+/// Check that `origin` can name a cluster among the datacenters.
+///
+/// A valid origin name is 1 to [`MAX_ORIGIN_LEN`] bytes of lowercase ASCII
+/// letters, digits and `-`, starting with a letter and not ending with `-`.
+/// It holds no `_`, so `__shadow_{origin}_{stream}` splits back at the first
+/// `_` after the marker.
 ///
 /// # Errors
 /// The reason, as a phrase that follows the name.
@@ -620,11 +621,12 @@ fn is_external_id(external_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"+=,.@:/_-".contains(&byte))
 }
 
-/// Why `entry` of `keep_copy_topics` names no topic: it must be
-/// `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with a `/`
-/// between a stream name and a topic name, and `*` only as the whole topic
-/// part of the first. Each name holds at most [`MAX_NAME_LENGTH`] bytes, as
-/// no stream or topic holds a longer one.
+/// Why `entry` of `keep_copy_topics` names no topic.
+///
+/// It must be `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with
+/// a `/` between a stream name and a topic name, and `*` only as the whole
+/// topic part of the first. Each name holds at most [`MAX_NAME_LENGTH`]
+/// bytes, as no stream or topic holds a longer one.
 ///
 /// # Errors
 /// The reason, as a phrase that follows the entry.
@@ -668,6 +670,8 @@ pub struct CopiedTopics {
 }
 
 impl CopiedTopics {
+    /// Index the `keep_copy_topics` entries of a peer. No entries means every
+    /// topic.
     #[must_use]
     pub fn new(entries: &[String]) -> Self {
         let mut topics = Self {
@@ -676,10 +680,10 @@ impl CopiedTopics {
         };
         for entry in entries {
             if let Some(stream) = entry.strip_suffix("/*") {
-                topics.streams.insert(stream.to_owned());
+                let _: bool = topics.streams.insert(stream.to_owned());
                 continue;
             }
-            topics.exact.insert(entry.clone());
+            let _: bool = topics.exact.insert(entry.clone());
         }
         topics
     }
@@ -780,6 +784,10 @@ fn default_positions_resume_timeout() -> IggyDuration {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use figment::Figment;
     use figment::providers::{Format, Toml};
@@ -1340,8 +1348,8 @@ mod tests {
         assert_eq!(config.peers[0].role_arn, ROLE_ARN);
         assert_eq!(config.peers[0].external_id, "dc-a-reads-dc-b");
         assert!(config.validate().is_ok(), "{config}");
-        assert!(without.peers[0].role_arn.is_empty());
-        assert!(without.peers[0].external_id.is_empty());
+        assert_eq!(without.peers[0].role_arn, "");
+        assert_eq!(without.peers[0].external_id, "");
         assert!(without.validate().is_ok());
     }
 

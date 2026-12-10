@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
@@ -91,8 +92,11 @@ pub struct S3Config {
     /// The base URL of the store, without a path, such as
     /// `https://s3.eu-central-1.amazonaws.com` or `http://localhost:4566`.
     pub endpoint: String,
+    /// The region that each request is signed for, such as `eu-central-1`.
     pub region: String,
+    /// The name of the bucket that holds the objects.
     pub bucket: String,
+    /// Whether the bucket goes in the path or in the host of each request.
     pub url_style: UrlStyle,
     /// What the store signs with: fixed keys, or the credentials that a
     /// refresher of the node keeps fresh.
@@ -187,10 +191,11 @@ impl S3Store {
         {
             return Err(invalid("has a path, a query or user information"));
         }
-        let host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
-        let authority = endpoint
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let endpoint_host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
+        let authority = endpoint.port().map_or_else(
+            || endpoint_host.to_owned(),
+            |port| format!("{endpoint_host}:{port}"),
+        );
         let aws = AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
@@ -367,7 +372,7 @@ impl S3Store {
             // without an error before the request goes out.
             let mut pieces = body.into_pieces();
             while let Some(piece) = pieces.next().await {
-                piece.map_err(ObjectStoreError::Body)?;
+                let _: Bytes = piece.map_err(ObjectStoreError::Body)?;
             }
             cyper::Body::empty()
         } else {
@@ -474,7 +479,7 @@ impl ObjectStore for S3Store {
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
-            self.head(key).await?;
+            let _: ObjectMeta = self.head(key).await?;
             return Err(invalid_range());
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
@@ -488,12 +493,12 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (status, date, error) = read_failure(response).await;
+            let (failure_status, date, error) = read_failure(response).await;
             let subject = Subject::Range {
                 key,
                 range: range.clone(),
             };
-            return Err(self.failure(status, date, &error, &subject));
+            return Err(self.failure(failure_status, date, &error, &subject));
         }
         let etag = etag(response.headers())?;
         let size = match status {
@@ -912,8 +917,11 @@ fn classify(
         (404, _) => ObjectStoreError::BucketNotFound(bucket.to_owned()),
         (412, _) if subject.key().is_some() => ObjectStoreError::PreconditionFailed { key: key() },
         (416, _) => match subject {
-            Subject::Range { key, range } => ObjectStoreError::InvalidRange {
-                key: (*key).to_owned(),
+            Subject::Range {
+                key: range_key,
+                range,
+            } => ObjectStoreError::InvalidRange {
+                key: (*range_key).to_owned(),
                 start: range.start,
                 end: range.end,
             },
@@ -1098,6 +1106,11 @@ fn header_crc32c(headers: &HeaderMap) -> Result<Option<u32>, ObjectStoreError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::time::Duration;
 

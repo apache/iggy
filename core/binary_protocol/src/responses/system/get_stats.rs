@@ -22,11 +22,17 @@ use bytes::{BufMut, BytesMut};
 /// Per-partition cache hit/miss statistics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheMetricEntry {
+    /// Numeric id of the stream.
     pub stream_id: u32,
+    /// Numeric id of the topic within the stream.
     pub topic_id: u32,
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Reads that the cache served.
     pub hits: u64,
+    /// Reads that missed the cache.
     pub misses: u64,
+    /// `hits / (hits + misses)`.
     pub hit_ratio: f32,
 }
 
@@ -63,35 +69,69 @@ impl CacheMetricEntry {
 /// 16 bytes fails the decode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatsResponse {
+    /// Id of the server process.
     pub process_id: u32,
+    /// CPU usage of the server process in percent. It can exceed 100 on a multi-core machine.
     pub cpu_usage: f32,
+    /// Average CPU usage in percent over the cores that the process may run on, or over all host
+    /// cores when the process is unrestricted.
     pub total_cpu_usage: f32,
+    /// Memory that the server process uses, in bytes.
     pub memory_usage: u64,
+    /// Total memory in bytes: the cgroup cap when one applies, else the host total.
     pub total_memory: u64,
+    /// Available memory in bytes, within the cgroup cap when one applies.
     pub available_memory: u64,
+    /// Run time of the process in microseconds, measured in whole seconds.
     pub run_time: u64,
+    /// Start time of the process in microseconds since the Unix epoch, measured in whole seconds.
     pub start_time: u64,
+    /// Total bytes that the process has read from disk.
     pub read_bytes: u64,
+    /// Total bytes that the process has written to disk.
     pub written_bytes: u64,
+    /// Size in bytes of the stored messages of the node. A node-local counter, not a consistent
+    /// read.
     pub messages_size_bytes: u64,
+    /// Number of streams.
     pub streams_count: u32,
+    /// Number of topics.
     pub topics_count: u32,
+    /// Number of partitions.
     pub partitions_count: u32,
+    /// Number of segments. A partition without storage yet counts as one segment.
     pub segments_count: u32,
+    /// Number of stored messages of the node. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Number of connected clients.
     pub clients_count: u32,
+    /// Number of consumer groups.
     pub consumer_groups_count: u32,
+    /// Host name of the server.
     pub hostname: String,
+    /// Name of the operating system.
     pub os_name: String,
+    /// Version of the operating system.
     pub os_version: String,
+    /// Version of the kernel.
     pub kernel_version: String,
+    /// Release version of the server, as text.
     pub iggy_server_version: String,
+    /// Release version of the server as `major * 1_000_000 + minor * 1000 + patch`, while minor
+    /// and patch are below 1000. The wire carries 0 for `None`.
     pub iggy_server_semver: Option<u32>,
+    /// Cache statistics per partition. The current server sends none.
     pub cache_metrics: Vec<CacheMetricEntry>,
+    /// Number of threads of the process, 0 where the platform lists none.
     pub threads_count: u32,
+    /// Bytes available on the data disk, 0 when the disk could not be measured.
     pub free_disk_space: u64,
+    /// Size of the data disk in bytes, 0 when the disk could not be measured.
     pub total_disk_space: u64,
+    /// Open files of the process. 0 from a server that predates the field.
     pub open_files_count: u64,
+    /// Soft limit on the open files of the process (`RLIMIT_NOFILE`). 0 when it is unknown, and
+    /// from a server that predates the field.
     pub open_files_limit: u64,
 }
 
@@ -99,16 +139,48 @@ pub struct StatsResponse {
 const NUMERIC_HEADER_SIZE: usize =
     4 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4 + 8 + 4 + 4; // 108
 
-fn encode_len_prefixed_str(buf: &mut BytesMut, s: &str) {
-    #[allow(clippy::cast_possible_truncation)]
-    buf.put_u32_le(s.len() as u32);
-    buf.put_slice(s.as_bytes());
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the server fills the texts from host and release names of a few dozen bytes, and a \
+              decoded text came with a u32 length"
+)]
+fn encode_len_prefixed_str(buf: &mut BytesMut, text: &str) {
+    buf.put_u32_le(text.len() as u32);
+    buf.put_slice(text.as_bytes());
 }
 
-fn decode_len_prefixed_str(buf: &[u8], pos: usize) -> Result<(String, usize), WireError> {
-    let len = read_u32_le(buf, pos)? as usize;
-    let s = read_str(buf, pos + 4, len)?;
-    Ok((s, pos + 4 + len))
+/// The text at `pos`, after which `pos` points.
+fn decode_len_prefixed_str(buf: &[u8], pos: &mut usize) -> Result<String, WireError> {
+    let len = read_u32_le(buf, *pos)? as usize;
+    let text = read_str(buf, *pos + 4, len)?;
+    *pos += 4 + len;
+    Ok(text)
+}
+
+/// The cache metrics section at `pos`, a count then the entries, after which `pos` points.
+fn decode_cache_metrics(buf: &[u8], pos: &mut usize) -> Result<Vec<CacheMetricEntry>, WireError> {
+    let cache_count = read_u32_le(buf, *pos)? as usize;
+    *pos += 4;
+
+    let remaining = buf.len().saturating_sub(*pos);
+    let mut cache_metrics = Vec::with_capacity(crate::codec::bounded_capacity(
+        cache_count,
+        remaining,
+        CacheMetricEntry::SIZE,
+    ));
+    for _ in 0..cache_count {
+        let entry = *pos;
+        cache_metrics.push(CacheMetricEntry {
+            stream_id: read_u32_le(buf, entry)?,
+            topic_id: read_u32_le(buf, entry + 4)?,
+            partition_id: read_u32_le(buf, entry + 8)?,
+            hits: read_u64_le(buf, entry + 12)?,
+            misses: read_u64_le(buf, entry + 20)?,
+            hit_ratio: read_f32_le(buf, entry + 28)?,
+        });
+        *pos += CacheMetricEntry::SIZE;
+    }
+    Ok(cache_metrics)
 }
 
 impl WireEncode for StatsResponse {
@@ -157,7 +229,10 @@ impl WireEncode for StatsResponse {
 
         buf.put_u32_le(self.iggy_server_semver.unwrap_or(0));
 
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the server sends no cache metrics, and a decoded list came with a u32 count"
+        )]
         buf.put_u32_le(self.cache_metrics.len() as u32);
         for entry in &self.cache_metrics {
             buf.put_u32_le(entry.stream_id);
@@ -177,7 +252,6 @@ impl WireEncode for StatsResponse {
 }
 
 impl WireDecode for StatsResponse {
-    #[allow(clippy::too_many_lines)]
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let process_id = read_u32_le(buf, 0)?;
         let cpu_usage = read_f32_le(buf, 4)?;
@@ -199,47 +273,17 @@ impl WireDecode for StatsResponse {
         let consumer_groups_count = read_u32_le(buf, 104)?;
 
         let mut pos = NUMERIC_HEADER_SIZE;
-        let (hostname, next) = decode_len_prefixed_str(buf, pos)?;
-        pos = next;
-        let (os_name, next) = decode_len_prefixed_str(buf, pos)?;
-        pos = next;
-        let (os_version, next) = decode_len_prefixed_str(buf, pos)?;
-        pos = next;
-        let (kernel_version, next) = decode_len_prefixed_str(buf, pos)?;
-        pos = next;
-        let (iggy_server_version, next) = decode_len_prefixed_str(buf, pos)?;
-        pos = next;
+        let hostname = decode_len_prefixed_str(buf, &mut pos)?;
+        let os_name = decode_len_prefixed_str(buf, &mut pos)?;
+        let os_version = decode_len_prefixed_str(buf, &mut pos)?;
+        let kernel_version = decode_len_prefixed_str(buf, &mut pos)?;
+        let iggy_server_version = decode_len_prefixed_str(buf, &mut pos)?;
 
         let raw_semver = read_u32_le(buf, pos)?;
         pos += 4;
         let iggy_server_semver = (raw_semver != 0).then_some(raw_semver);
 
-        let cache_count = read_u32_le(buf, pos)? as usize;
-        pos += 4;
-
-        let remaining = buf.len().saturating_sub(pos);
-        let mut cache_metrics = Vec::with_capacity(crate::codec::bounded_capacity(
-            cache_count,
-            remaining,
-            CacheMetricEntry::SIZE,
-        ));
-        for _ in 0..cache_count {
-            let stream_id = read_u32_le(buf, pos)?;
-            let topic_id = read_u32_le(buf, pos + 4)?;
-            let partition_id = read_u32_le(buf, pos + 8)?;
-            let hits = read_u64_le(buf, pos + 12)?;
-            let misses = read_u64_le(buf, pos + 20)?;
-            let hit_ratio = read_f32_le(buf, pos + 28)?;
-            pos += CacheMetricEntry::SIZE;
-            cache_metrics.push(CacheMetricEntry {
-                stream_id,
-                topic_id,
-                partition_id,
-                hits,
-                misses,
-                hit_ratio,
-            });
-        }
+        let cache_metrics = decode_cache_metrics(buf, &mut pos)?;
 
         let threads_count = read_u32_le(buf, pos)?;
         pos += 4;
@@ -451,7 +495,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::float_cmp)]
     fn f32_values_preserved() {
         let stats = sample_stats();
         let bytes = stats.to_bytes();

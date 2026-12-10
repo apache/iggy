@@ -19,6 +19,19 @@
 //! operation once: the first valid bind is answered `Pending`, a later one
 //! with the same incarnation gets the committed slot.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -625,7 +638,6 @@ fn joiner_ctx(cluster_secret: &[u8]) -> JoinerCtx {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn join(
     addr: SocketAddr,
     ctx: &JoinerCtx,
@@ -634,7 +646,6 @@ async fn join(
     join_seed(addr, ctx, request, JOIN_TIMEOUT).await
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -> Seed {
     let seed = Rc::new(IggyMessageBus::new(0));
     match tls {
@@ -649,7 +660,6 @@ async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -
     (seed, addr, authority, frames)
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_listener(bus: &Rc<IggyMessageBus>, on_message: MessageHandler) -> SocketAddr {
     let (listener, addr) = bind(loopback()).await.expect("bind seed");
     let token = bus.token();
@@ -726,7 +736,6 @@ fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
 }
 
 /// Connect to the replica port at `addr` and open a join link on it.
-#[allow(clippy::future_not_send)]
 async fn open_join_link(addr: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     compio::io::AsyncWriteExt::write_all(&mut stream, JOIN_PREAMBLE.to_vec())
@@ -738,7 +747,10 @@ async fn open_join_link(addr: SocketAddr) -> TcpStream {
 
 /// A join hello as a joiner sends it, with `nonce` when it opens the MAC
 /// exchange and `listed` identities of other releases after the join block.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a hello lists at most `MAX_COMPATIBLE_RELEASES` + 1 identities, 4,416 bytes"
+)]
 fn join_hello(nonce: Option<&[u8; auth::NONCE_LEN]>, listed: usize) -> Message<GenericHeader> {
     let size = HEADER_SIZE + JOIN_BLOCK_LEN + listed * auth::IDENTITY_LEN;
     let mut hello =
@@ -759,7 +771,6 @@ fn join_hello(nonce: Option<&[u8; auth::NONCE_LEN]>, listed: usize) -> Message<G
     hello
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {

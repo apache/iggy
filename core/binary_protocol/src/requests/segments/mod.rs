@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DeleteSegments`, code 503.
 pub mod delete_segments;
 
 pub use delete_segments::DeleteSegmentsRequest;

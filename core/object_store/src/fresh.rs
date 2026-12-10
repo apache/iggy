@@ -67,6 +67,8 @@ impl FreshObjectId {
         Self(id)
     }
 
+    /// The id as one number: the start time in the high 64 bits, then the
+    /// replica, the shard and the sequence.
     #[must_use]
     pub const fn get(self) -> u128 {
         self.0
@@ -99,6 +101,7 @@ impl Default for FreshObject {
 }
 
 impl FreshObject {
+    /// An object that holds the magic and no blob yet.
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(0)

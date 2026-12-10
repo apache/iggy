@@ -166,7 +166,11 @@ where
     /// so holders of a shared reference see the entered group. The
     /// destructuring names every field, so a new one fails to compile here
     /// until it is carried over.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        unused_results,
+        reason = "adopting a group exhaustively replaces its fields and discards their previous values"
+    )]
     fn adopt(&self, entered: Self) {
         let Self {
             cluster,
@@ -452,7 +456,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not a voter of `configuration`, or a learner is.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the voter constructor binds a complete group configuration and its runtime dependencies"
+    )]
     pub fn restored_voter(
         cluster: u128,
         self_node: u8,
@@ -483,7 +490,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not one of `learners`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the server boot path calls it; the arguments are those of `restored` plus the \
+                  learner configuration"
+    )]
     pub fn restored_learner(
         cluster: u128,
         self_node: u8,
@@ -638,6 +649,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Panics
     /// If `self_node` is not in `members`.
+    #[expect(
+        clippy::panic,
+        reason = "callers build `members` from the placement of this node; a replica outside its \
+                  own group would act under another node's member index"
+    )]
     pub fn with_members(
         cluster: u128,
         self_node: u8,
@@ -666,7 +682,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not one of `learners`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shard calls it; the arguments are those of `with_members` plus the learner \
+                  configuration"
+    )]
     pub fn learner(
         cluster: u128,
         self_node: u8,
@@ -704,7 +724,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     ///
     /// # Errors
     /// If `self_node` is not a voter of `configuration`, or a learner is.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the voter constructor binds a complete group configuration and its runtime dependencies"
+    )]
     pub fn voter(
         cluster: u128,
         self_node: u8,
@@ -865,6 +888,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         timeouts.set_commit_message_ticks(schedule.busy_interval_ticks);
     }
 
+    /// The Commit heartbeat schedule that [`Self::set_heartbeat_schedule`] set.
     #[must_use]
     pub const fn heartbeat_schedule(&self) -> HeartbeatSchedule {
         self.heartbeat_schedule.get()
@@ -967,10 +991,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.probe_attempts_max.set(max);
     }
 
+    /// Allow or forbid a recovering replica to elect after its view probes
+    /// all go unanswered. See [`Self::recovery_election_allowed`].
     pub fn set_recovery_election_allowed(&self, allowed: bool) {
         self.recovery_election_allowed.set(allowed);
     }
 
+    /// Whether a recovering replica may elect once its view probes all go
+    /// unanswered, as after a full-cluster restart where nobody can answer.
     #[must_use]
     pub const fn recovery_election_allowed(&self) -> bool {
         self.recovery_election_allowed.get()
@@ -998,6 +1026,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovered_log_complete.set(complete);
     }
 
+    /// See [`Self::set_recovered_log_complete`].
     #[must_use]
     pub const fn recovered_log_complete(&self) -> bool {
         self.recovered_log_complete.get()
@@ -1018,6 +1047,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.storage_recovering.set(true);
     }
 
+    /// Fence a restarted copy: begin storage recovery and probe for the view
+    /// until every other voter answered this boot. Clears the head a finished
+    /// recovery recorded.
     /// A learner casts no vote, so it waits for no bound view.
     pub fn require_recovery_view(&self) {
         if self.is_learner() {
@@ -1029,6 +1061,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.begin_view_probe();
     }
 
+    /// The log head at which the last storage recovery finished, `None` before
+    /// one finished. A view that truncates the log below it lowers it.
     #[must_use]
     pub const fn storage_recovery_head(&self) -> Option<u64> {
         self.storage_recovery_head.get()
@@ -1041,11 +1075,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_view.set(None);
     }
 
+    /// The view last made durable, and whether storage recovery is over.
     #[must_use]
     pub const fn durable_recovery_view(&self) -> (u32, bool) {
         (self.view_durable.get(), !self.is_storage_recovering())
     }
 
+    /// Whether this boot's recovery probe still waits for answers before its
+    /// view binds. See [`Self::require_recovery_view`].
     #[must_use]
     pub fn awaits_recovery_view(&self) -> bool {
         self.recovery_view
@@ -1141,6 +1178,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.retirement_requests.set(nodes);
     }
 
+    /// The nodes this boot asks the other voters to retire as lost, a node
+    /// bitmask. See [`Self::set_retirement_requests`].
     #[must_use]
     pub const fn retirement_requests(&self) -> u32 {
         self.retirement_requests.get()
@@ -1152,6 +1191,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.retired_nodes.get()
     }
 
+    /// Whether this boot's metadata store held nothing. See
+    /// [`Self::set_storage_empty`].
     #[must_use]
     pub const fn storage_empty(&self) -> bool {
         self.storage_empty.get()
@@ -1333,6 +1374,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         matches!(self.history.get(), CopyHistory::Gone)
     }
 
+    /// Record what this copy's disk says about the group's history, before
+    /// the replica votes or acknowledges.
     pub fn set_copy_history(&self, history: CopyHistory) {
         self.history.set(history);
     }
@@ -1344,6 +1387,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.incarnation() == 0 || self.peer_incarnations.borrow().admits(member, incarnation)
     }
 
+    /// The incarnation `member` proved by answering a challenge, `None` until
+    /// it answered one.
     #[must_use]
     pub fn confirmed_peer_incarnation(&self, member: u8) -> Option<u128> {
         self.peer_incarnations.borrow().confirmed(member)
@@ -1389,7 +1434,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.unrecorded_votes
             .set(self.unrecorded_votes.get() & !bit);
         self.gone_votes.set(self.gone_votes.get() & !bit);
-        self.start_view_change_from_all_replicas
+        let _: bool = self
+            .start_view_change_from_all_replicas
             .borrow_mut()
             .remove(usize::from(member));
         self.reregistered.set(self.reregistered.get() | bit);
@@ -1404,7 +1450,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
-    pub fn restore_storage_recovery(&self, record: Option<&VsrState>) {
+    pub(super) fn restore_storage_recovery(&self, record: Option<&VsrState>) {
         let fenced = record.is_some_and(|state| state.storage_recovering);
         self.storage_recovering_durable.set(fenced);
         if fenced {
@@ -1412,6 +1458,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
     }
 
+    /// Record the storage recovery flag that the superblock now durably holds:
+    /// the value written, not a re-read of the current one.
     pub fn mark_storage_recovery_durable(&self, written: bool) {
         self.storage_recovering_durable.set(written);
     }
@@ -1420,11 +1468,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.untrusted_log.get() || self.storage_recovering.get()
     }
 
+    /// Whether storage recovery runs. See [`Self::begin_storage_recovery`].
     #[must_use]
     pub const fn is_storage_recovering(&self) -> bool {
         self.storage_recovering.get()
     }
 
+    /// Start a fresh replica in its view as `Normal`: a primary starts its
+    /// quorum check and first heartbeat, a backup its heartbeat timeout.
     pub fn init(&self) {
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);

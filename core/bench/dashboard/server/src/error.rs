@@ -70,17 +70,22 @@ impl From<UnknownPngSize> for IggyBenchDashboardServerError {
 impl ResponseError for IggyBenchDashboardServerError {
     fn error_response(&self) -> HttpResponse {
         match self {
-            IggyBenchDashboardServerError::NotFound(msg) => {
-                HttpResponse::NotFound().json(json!({ "error": msg }))
-            }
-            IggyBenchDashboardServerError::InvalidUuid(msg)
-            | IggyBenchDashboardServerError::BadRequest(msg) => {
+            Self::NotFound(msg) => HttpResponse::NotFound().json(json!({ "error": msg })),
+            Self::InvalidUuid(msg) | Self::BadRequest(msg) => {
                 HttpResponse::BadRequest().json(json!({ "error": msg }))
             }
-            IggyBenchDashboardServerError::InvalidOmbRunId { .. } => {
+            Self::InvalidOmbRunId { .. } => {
                 HttpResponse::BadRequest().json(json!({ "error": self.to_string() }))
             }
-            _ => HttpResponse::InternalServerError().json(json!({ "error": self.to_string() })),
+            Self::Io(_)
+            | Self::InvalidPath(_)
+            | Self::InvalidJson(_)
+            | Self::InternalError(_)
+            | Self::ConfigRead { .. }
+            | Self::ConfigParse { .. }
+            | Self::ConfigInvalid { .. } => {
+                HttpResponse::InternalServerError().json(json!({ "error": self.to_string() }))
+            }
         }
     }
 }

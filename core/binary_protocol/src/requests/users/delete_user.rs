@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `DeleteUser` request. Wire format: `[user_id:WireIdentifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteUserRequest {
+    /// User, by numeric id or by name.
     pub user_id: WireIdentifier,
 }
 

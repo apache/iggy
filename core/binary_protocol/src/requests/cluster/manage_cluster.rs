@@ -49,36 +49,54 @@ use std::borrow::Cow;
 /// `expected_revision` is the membership revision the caller read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManageClusterRequest {
+    /// Nonzero random identity that the client keeps across retries, reconnects and logins.
     pub request_id: u128,
+    /// Membership revision that the caller read. A new request against a stale revision is
+    /// refused.
     pub expected_revision: u64,
+    /// The change to make.
     pub action: WireClusterAction,
 }
 
 /// The change a [`ManageClusterRequest`] asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireClusterAction {
+    /// Kind 1: admit a new node.
     AdmitNode(WireAdmitNode),
     /// Cancel a pending admission and revoke its grant.
     CancelAdmission {
+        /// Id of the admission operation to cancel.
         operation_id: u64,
     },
+    /// Install a new ordered voter set for one partition.
     MovePartition(WireMovePartition),
+    /// Move partition copies off a node.
     EvacuateNode {
+        /// Slot of the node the operation acts on.
         node: u8,
     },
+    /// Redistribute partition copies across the named nodes.
     RedistributeNodes {
+        /// Node slots participating in the redistribution.
         nodes: Vec<u8>,
     },
     /// Each copy keeps its member position.
     ReplaceNode {
+        /// Slot of the node the operation acts on.
         node: u8,
+        /// Spare node that takes over the copies.
         spare: u8,
     },
+    /// Prepare a node for a maintenance window.
     MaintainNode {
+        /// Slot of the node the operation acts on.
         node: u8,
     },
+    /// Promote bound learners to voters in the metadata group.
     PromoteMetadataVoters(WirePromoteMetadataVoters),
+    /// Remove one voter from the metadata group.
     RemoveMetadataVoter {
+        /// Slot of the node the operation acts on.
         node: u8,
         /// The voter that leads the new configuration.
         primary_node: u8,
@@ -90,7 +108,10 @@ pub enum WireClusterAction {
 pub struct WireAdmitNode {
     /// `None` takes the lowest free slot.
     pub requested_slot: Option<u8>,
+    /// Addresses of the joining node. The server requires a literal `ip` other than the
+    /// unspecified address and a nonzero `replica` port.
     pub endpoint: WireNodeEndpoint,
+    /// Rack of the node, `None` for no rack. A zero length byte on the wire.
     pub rack: Option<WireName>,
     /// The verifier of the join secret the operator's client minted. The
     /// secret itself never leaves that client and the joining node.
@@ -102,8 +123,11 @@ pub struct WireAdmitNode {
 /// Move the consensus group of one partition to another ordered voter set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMovePartition {
+    /// Stream containing the partition.
     pub stream_id: u32,
+    /// Topic containing the partition.
     pub topic_id: u32,
+    /// Partition whose voter set changes.
     pub partition_id: u32,
     /// The new voters in member order, as many as the partition has now.
     pub target_nodes: Vec<u8>,
@@ -115,6 +139,7 @@ pub struct WireMovePartition {
 /// take member slots after the current voters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePromoteMetadataVoters {
+    /// Learner slots in the order they join the voters.
     pub nodes: Vec<u8>,
     /// The voter that leads the new configuration.
     pub primary_node: u8,
@@ -133,6 +158,7 @@ impl std::fmt::Debug for WireAdmitNode {
 }
 
 impl WireClusterAction {
+    /// Wire kind code of the action.
     #[must_use]
     pub const fn kind(&self) -> WireClusterActionKind {
         match self {
@@ -618,19 +644,19 @@ mod tests {
     #[test]
     fn given_an_unknown_action_or_a_slot_of_32_when_decoding_should_refuse() {
         for unknown in [4, 7, 12] {
-            let mut bytes = admit().to_bytes().to_vec();
-            bytes[24] = unknown;
-            assert!(ManageClusterRequest::decode(&bytes).is_err());
+            let mut unknown_action = admit().to_bytes().to_vec();
+            unknown_action[24] = unknown;
+            assert!(ManageClusterRequest::decode(&unknown_action).is_err());
         }
-        let mut bytes = admit().to_bytes().to_vec();
-        bytes[25] = 32;
-        assert!(ManageClusterRequest::decode(&bytes).is_err());
+        let mut slot_32 = admit().to_bytes().to_vec();
+        slot_32[25] = 32;
+        assert!(ManageClusterRequest::decode(&slot_32).is_err());
         let mut any = admit();
         if let WireClusterAction::AdmitNode(admit) = &mut any.action {
             admit.requested_slot = None;
         }
-        let bytes = any.to_bytes();
-        assert_eq!(bytes[25], ANY_NODE_SLOT);
-        assert_eq!(ManageClusterRequest::decode(&bytes).unwrap().0, any);
+        let any_slot = any.to_bytes();
+        assert_eq!(any_slot[25], ANY_NODE_SLOT);
+        assert_eq!(ManageClusterRequest::decode(&any_slot).unwrap().0, any);
     }
 }

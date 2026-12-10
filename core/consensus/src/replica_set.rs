@@ -69,11 +69,15 @@ impl ReplicaSet {
         members[..nodes.len()].copy_from_slice(nodes);
         Ok(Self {
             nodes: members,
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the length check above bounds it by `REPLICAS_MAX` (32)"
+            )]
             len: nodes.len() as u8,
         })
     }
 
+    /// Number of members, 1 to [`REPLICAS_MAX`].
     #[must_use]
     #[expect(
         clippy::len_without_is_empty,
@@ -83,6 +87,7 @@ impl ReplicaSet {
         self.len
     }
 
+    /// Node ids of the members, in member order.
     #[must_use]
     pub fn nodes(&self) -> &[u8] {
         &self.nodes[..usize::from(self.len)]
@@ -116,12 +121,27 @@ pub fn target_view_after(cut_view: u32, members: &[u8], primary: u8) -> Option<u
     first.checked_add(offset)
 }
 
+/// Why [`ReplicaSet::new`] refused a node list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaSetError {
+    /// The list names no node.
     Empty,
-    TooMany { len: usize },
-    Duplicate { node: u8 },
-    NodeOutOfRange { node: u8 },
+    /// The list is longer than [`REPLICAS_MAX`].
+    TooMany {
+        /// Length of the list.
+        len: usize,
+    },
+    /// The list names a node twice.
+    Duplicate {
+        /// The repeated node id.
+        node: u8,
+    },
+    /// The list names a node id of [`REPLICAS_MAX`] or more: node masks hold
+    /// one bit per node id in a `u32`.
+    NodeOutOfRange {
+        /// The node id out of range.
+        node: u8,
+    },
 }
 
 impl fmt::Display for ReplicaSetError {

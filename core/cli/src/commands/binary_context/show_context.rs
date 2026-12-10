@@ -21,175 +21,189 @@ use comfy_table::Table;
 use tracing::{Level, event};
 
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
-use iggy_common::Client;
+use iggy_common::{ArgsOptional, Client};
 
 use super::common::{ContextConfig, ContextManager};
 
 const MASKED_VALUE: &str = "********";
 
+/// Prints the settings of one context. Passwords, tokens and the
+/// encryption key are masked.
 pub struct ShowContextCmd {
     context_name: String,
 }
 
 impl ShowContextCmd {
-    pub fn new(context_name: String) -> Self {
+    /// Creates the command for the context `context_name`.
+    #[must_use]
+    pub const fn new(context_name: String) -> Self {
         Self { context_name }
     }
 
-    fn add_opt_str(table: &mut Table, label: &str, value: &Option<String>) {
-        if let Some(ref v) = *value {
-            table.add_row(vec![label, v]);
+    fn add_opt_str(table: &mut Table, label: &str, value: Option<&str>) {
+        if let Some(v) = value {
+            let _: &mut Table = table.add_row(vec![label, v]);
         }
     }
 
     fn add_opt_bool(table: &mut Table, label: &str, value: Option<bool>) {
         if let Some(v) = value {
-            table.add_row(vec![label, &v.to_string()]);
+            let _: &mut Table = table.add_row(vec![label, &v.to_string()]);
         }
     }
 
     fn add_opt_u16(table: &mut Table, label: &str, value: Option<u16>) {
         if let Some(v) = value {
-            table.add_row(vec![label, &v.to_string()]);
+            let _: &mut Table = table.add_row(vec![label, &v.to_string()]);
         }
     }
 
     fn add_opt_u32(table: &mut Table, label: &str, value: Option<u32>) {
         if let Some(v) = value {
-            table.add_row(vec![label, &v.to_string()]);
+            let _: &mut Table = table.add_row(vec![label, &v.to_string()]);
         }
     }
 
     fn add_opt_u64(table: &mut Table, label: &str, value: Option<u64>) {
         if let Some(v) = value {
-            table.add_row(vec![label, &v.to_string()]);
+            let _: &mut Table = table.add_row(vec![label, &v.to_string()]);
         }
     }
 
-    fn add_masked(table: &mut Table, label: &str, value: &Option<String>) {
+    fn add_masked(table: &mut Table, label: &str, value: Option<&str>) {
         if value.is_some() {
-            table.add_row(vec![label, MASKED_VALUE]);
+            let _: &mut Table = table.add_row(vec![label, MASKED_VALUE]);
         }
     }
 
     fn build_table(name: &str, is_active: bool, config: &ContextConfig) -> Table {
         let mut table = Table::new();
-        table.set_header(vec!["Property", "Value"]);
+        let _: &mut Table = table.set_header(vec!["Property", "Value"]);
 
         let display_name = if is_active {
             format!("{name}*")
         } else {
             name.to_string()
         };
-        table.add_row(vec!["Name", &display_name]);
+        let _: &mut Table = table.add_row(vec!["Name", &display_name]);
 
-        let iggy = &config.iggy;
+        Self::add_iggy_rows(&mut table, &config.iggy);
 
-        Self::add_opt_str(&mut table, "Transport", &iggy.transport);
-        Self::add_masked(&mut table, "Encryption Key", &iggy.encryption_key);
+        if let Some(ref username) = config.username {
+            let _: &mut Table = table.add_row(vec!["Username", username]);
+        }
+        Self::add_masked(&mut table, "Password", config.password.as_deref());
+        Self::add_masked(&mut table, "Token", config.token.as_deref());
+        Self::add_opt_str(&mut table, "Token Name", config.token_name.as_deref());
+
+        for (key, value) in &config.extra {
+            let _: &mut Table = table.add_row(vec![key.as_str(), &value.to_string()]);
+        }
+
+        table
+    }
+
+    fn add_iggy_rows(table: &mut Table, iggy: &ArgsOptional) {
+        Self::add_opt_str(table, "Transport", iggy.transport.as_deref());
+        Self::add_masked(table, "Encryption Key", iggy.encryption_key.as_deref());
         Self::add_opt_str(
-            &mut table,
+            table,
             "Credentials Username",
-            &iggy.credentials_username,
+            iggy.credentials_username.as_deref(),
         );
         Self::add_masked(
-            &mut table,
+            table,
             "Credentials Password",
-            &iggy.credentials_password,
+            iggy.credentials_password.as_deref(),
         );
 
-        Self::add_opt_str(&mut table, "HTTP API URL", &iggy.http_api_url);
-        Self::add_opt_u32(&mut table, "HTTP Retries", iggy.http_retries);
+        Self::add_opt_str(table, "HTTP API URL", iggy.http_api_url.as_deref());
+        Self::add_opt_u32(table, "HTTP Retries", iggy.http_retries);
 
-        Self::add_opt_str(&mut table, "TCP Server Address", &iggy.tcp_server_address);
+        Self::add_opt_str(
+            table,
+            "TCP Server Address",
+            iggy.tcp_server_address.as_deref(),
+        );
         Self::add_opt_u32(
-            &mut table,
+            table,
             "TCP Reconnection Max Retries",
             iggy.tcp_reconnection_max_retries,
         );
         Self::add_opt_str(
-            &mut table,
+            table,
             "TCP Reconnection Interval",
-            &iggy.tcp_reconnection_interval,
+            iggy.tcp_reconnection_interval.as_deref(),
         );
-        Self::add_opt_bool(&mut table, "TCP TLS Enabled", iggy.tcp_tls_enabled);
-        Self::add_opt_str(&mut table, "TCP TLS Domain", &iggy.tcp_tls_domain);
+        Self::add_opt_bool(table, "TCP TLS Enabled", iggy.tcp_tls_enabled);
+        Self::add_opt_str(table, "TCP TLS Domain", iggy.tcp_tls_domain.as_deref());
 
-        Self::add_opt_str(&mut table, "QUIC Client Address", &iggy.quic_client_address);
-        Self::add_opt_str(&mut table, "QUIC Server Address", &iggy.quic_server_address);
-        Self::add_opt_str(&mut table, "QUIC Server Name", &iggy.quic_server_name);
+        Self::add_opt_str(
+            table,
+            "QUIC Client Address",
+            iggy.quic_client_address.as_deref(),
+        );
+        Self::add_opt_str(
+            table,
+            "QUIC Server Address",
+            iggy.quic_server_address.as_deref(),
+        );
+        Self::add_opt_str(table, "QUIC Server Name", iggy.quic_server_name.as_deref());
         Self::add_opt_u32(
-            &mut table,
+            table,
             "QUIC Reconnection Max Retries",
             iggy.quic_reconnection_max_retries,
         );
         Self::add_opt_str(
-            &mut table,
+            table,
             "QUIC Reconnection Interval",
-            &iggy.quic_reconnection_interval,
+            iggy.quic_reconnection_interval.as_deref(),
         );
         Self::add_opt_u64(
-            &mut table,
+            table,
             "QUIC Max Concurrent Bidi Streams",
             iggy.quic_max_concurrent_bidi_streams,
         );
         Self::add_opt_u64(
-            &mut table,
+            table,
             "QUIC Datagram Send Buffer Size",
             iggy.quic_datagram_send_buffer_size,
         );
-        Self::add_opt_u16(&mut table, "QUIC Initial MTU", iggy.quic_initial_mtu);
-        Self::add_opt_u64(&mut table, "QUIC Send Window", iggy.quic_send_window);
-        Self::add_opt_u64(&mut table, "QUIC Receive Window", iggy.quic_receive_window);
+        Self::add_opt_u16(table, "QUIC Initial MTU", iggy.quic_initial_mtu);
+        Self::add_opt_u64(table, "QUIC Send Window", iggy.quic_send_window);
+        Self::add_opt_u64(table, "QUIC Receive Window", iggy.quic_receive_window);
         Self::add_opt_u64(
-            &mut table,
+            table,
             "QUIC Response Buffer Size",
             iggy.quic_response_buffer_size,
         );
         Self::add_opt_u64(
-            &mut table,
+            table,
             "QUIC Keep Alive Interval",
             iggy.quic_keep_alive_interval,
         );
-        Self::add_opt_u64(
-            &mut table,
-            "QUIC Max Idle Timeout",
-            iggy.quic_max_idle_timeout,
-        );
+        Self::add_opt_u64(table, "QUIC Max Idle Timeout", iggy.quic_max_idle_timeout);
         Self::add_opt_bool(
-            &mut table,
+            table,
             "QUIC Validate Certificate",
             iggy.quic_validate_certificate,
         );
 
         Self::add_opt_str(
-            &mut table,
+            table,
             "WebSocket Server Address",
-            &iggy.websocket_server_address,
+            iggy.websocket_server_address.as_deref(),
         );
         Self::add_opt_u32(
-            &mut table,
+            table,
             "WebSocket Reconnection Max Retries",
             iggy.websocket_reconnection_max_retries,
         );
         Self::add_opt_str(
-            &mut table,
+            table,
             "WebSocket Reconnection Interval",
-            &iggy.websocket_reconnection_interval,
+            iggy.websocket_reconnection_interval.as_deref(),
         );
-
-        if let Some(ref username) = config.username {
-            table.add_row(vec!["Username", username]);
-        }
-        Self::add_masked(&mut table, "Password", &config.password);
-        Self::add_masked(&mut table, "Token", &config.token);
-        Self::add_opt_str(&mut table, "Token Name", &config.token_name);
-
-        for (key, value) in &config.extra {
-            table.add_row(vec![key.as_str(), &value.to_string()]);
-        }
-
-        table
     }
 }
 
@@ -213,9 +227,8 @@ impl CliCommand for ShowContextCmd {
         let contexts_map = context_mgr.get_contexts().await?;
         let active_context_key = context_mgr.get_active_context_key().await?;
 
-        let config = match contexts_map.get(&self.context_name) {
-            Some(config) => config,
-            None => bail!("context '{}' not found", self.context_name),
+        let Some(config) = contexts_map.get(&self.context_name) else {
+            bail!("context '{}' not found", self.context_name)
         };
 
         let is_active = self.context_name == active_context_key;

@@ -34,7 +34,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const JOIN_SECRET_LEN: usize = 32;
+pub(crate) const JOIN_SECRET_LEN: usize = 32;
+/// Length of the [`JoinHello`] block at the start of a join hello body:
+/// operation id, storage incarnation and eight reserved zero bytes.
 pub const JOIN_BLOCK_LEN: usize = 32;
 /// Most members a join answer lists, the cluster size limit.
 pub const MAX_JOIN_MEMBERS: usize = CLUSTER_NODE_SLOTS as usize;
@@ -61,11 +63,16 @@ const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 /// What a joiner asks a seed for, after both handshake MACs verified.
 #[derive(Clone, Debug)]
 pub struct JoinRequest {
+    /// Id of the join operation the operator started on the cluster.
     pub operation_id: u64,
     /// The slot the joiner runs as, its `--replica-id`.
     pub slot: u8,
+    /// Grant secret of the operation, which the seed checks against its
+    /// verifier.
     pub secret: JoinGrantSecret,
+    /// Storage incarnation of the joiner's disk.
     pub storage_incarnation: StorageIncarnation,
+    /// Replica address the joiner listens on.
     pub endpoint: SocketAddr,
 }
 
@@ -74,33 +81,45 @@ pub struct JoinRequest {
 pub enum JoinDecision {
     /// The binding is not committed yet. The joiner asks again later.
     Pending,
+    /// The binding is committed. The joiner may start as a member.
     Accepted(JoinAcceptance),
+    /// The seed will not bind the joiner.
     Refused(JoinRefusal),
 }
 
 /// A committed binding: the joiner's slot and the directory it joins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinAcceptance {
+    /// Committed metadata voters to follow when the roster has been reconfigured.
     pub configuration: Option<JoinVoters>,
+    /// The slot the joiner is bound to.
     pub slot: u8,
+    /// The replica address bound to the slot.
     pub endpoint: SocketAddr,
+    /// Revision of the cluster directory that `members` reflects.
     pub directory_revision: u64,
+    /// Every current member of the directory, at most [`MAX_JOIN_MEMBERS`].
     pub members: Vec<DirectoryMember>,
 }
 
 /// The committed group a newly admitted disk follows without a vote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinVoters {
+    /// Encoded formation record for the active metadata configuration.
     pub formation: Vec<u8>,
+    /// Configuration epoch of the metadata voters.
     pub epoch: u64,
+    /// Voter identities and their replica endpoints in member order.
     pub members: Vec<DirectoryPeer>,
 }
 
 impl JoinVoters {
     const MEMBER_BYTES: usize = MEMBER_LEN + 1 + 32;
+    /// Maximum encoded length of the voter directory and formation record.
     pub const MAX_LEN: usize =
         9 + MAX_JOIN_MEMBERS * Self::MEMBER_BYTES + iggy_binary_protocol::MAX_RECORD_SIZE;
 
+    /// Append the voter configuration to a join answer.
     pub fn encode(&self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&self.epoch.to_le_bytes());
         bytes.push(u8::try_from(self.members.len()).unwrap_or(u8::MAX));
@@ -172,25 +191,34 @@ impl JoinVoters {
 /// One current member of the cluster directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryMember {
+    /// Replica id of the member.
     pub slot: u8,
+    /// Storage incarnation the member is bound to.
     pub storage_incarnation: StorageIncarnation,
+    /// Replica address of the member.
     pub endpoint: SocketAddr,
 }
 
 /// Why a seed will not bind the joiner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinRefusal {
+    /// No join operation has the requested id.
     UnknownOperation,
+    /// The grant secret does not match the verifier of the operation.
     SecretMismatch,
     /// The operation is bound to another storage incarnation.
     Consumed,
+    /// The operation ran out of time before a joiner bound it.
     Expired,
+    /// The operation is cancelled or in no state that a joiner can bind.
     Cancelled,
     /// This seed cannot decide admissions now.
     Unavailable,
+    /// The joiner's endpoint differs from the one the operation reserved.
     EndpointMismatch,
     /// The operation reserved slot `admitted`, not the joiner's. Nothing was bound.
     SlotMismatch {
+        /// The slot the operation reserved.
         admitted: u8,
     },
 }
@@ -261,17 +289,23 @@ impl fmt::Display for JoinRefusal {
 /// Decides bind requests on a seed, once per join link after the joiner
 /// proved the cluster secret. The request still has to prove its own secret.
 pub trait JoinAuthority {
+    /// The answer to `request`. Shard 0 of the seed calls it once per join
+    /// link, after both handshake MACs verified.
     fn decide(&self, request: &JoinRequest, certificate: Option<[u8; 32]>) -> JoinDecision;
 }
 
 /// The fields a join hello body starts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinHello {
+    /// Id of the join operation the joiner asks to bind.
     pub operation_id: u64,
+    /// Storage incarnation of the joiner's disk, as a raw `u128`.
     pub storage_incarnation: u128,
 }
 
 impl JoinHello {
+    /// The block as it goes on the wire: both fields little-endian, then
+    /// eight zero bytes.
     #[must_use]
     pub fn encode(self) -> [u8; JOIN_BLOCK_LEN] {
         let mut block = [0u8; JOIN_BLOCK_LEN];
@@ -299,26 +333,47 @@ impl JoinHello {
 /// Why a join frame or block does not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum JoinWireError {
+    /// The answer contains a malformed metadata voter configuration.
     #[error("invalid metadata voter configuration in a join answer")]
     Configuration,
+    /// A body or field has the wrong length.
     #[error("join frame body is {actual} bytes, expected {expected}")]
-    Length { expected: usize, actual: usize },
+    Length {
+        /// Length the format requires, in bytes.
+        expected: usize,
+        /// Length that arrived, in bytes.
+        actual: usize,
+    },
+    /// A length prefix announces more than the frame limit.
     #[error("join frame body of {length} bytes exceeds the {max} byte limit")]
-    TooLong { length: usize, max: usize },
+    TooLong {
+        /// Announced length, in bytes.
+        length: usize,
+        /// Limit of the frame kind, in bytes.
+        max: usize,
+    },
+    /// The reserved tail of a [`JoinHello`] block is not zero.
     #[error("join hello block has nonzero reserved bytes")]
     NonzeroReserved,
+    /// An endpoint has an address family byte other than 4 or 6.
     #[error("unknown endpoint address family {0}")]
     AddressFamily(u8),
+    /// An IPv4 endpoint has nonzero bytes after its four address bytes.
     #[error("IPv4 endpoint with nonzero padding")]
     AddressPadding,
+    /// An answer starts with an unknown kind byte.
     #[error("unknown join answer kind {0}")]
     AnswerKind(u8),
+    /// A refusal carries an unknown code.
     #[error("unknown join refusal {0}")]
     Refusal(u8),
+    /// An answer lists more members than [`MAX_JOIN_MEMBERS`].
     #[error("join answer lists {0} members, more than the cluster limit")]
     MemberCount(u8),
+    /// An answer names a slot at or above the cluster slot limit.
     #[error("join answer names slot {0}, outside the cluster limit")]
     Slot(u8),
+    /// An answer lists one slot twice.
     #[error("join answer lists slot {0} twice")]
     DuplicateMember(u8),
 }
@@ -465,7 +520,6 @@ fn decode_acceptance(body: &[u8]) -> Result<JoinDecision, JoinWireError> {
     }))
 }
 
-#[allow(clippy::future_not_send)]
 pub(crate) async fn write_join_frame<S: AsyncWriteExt>(
     stream: &mut S,
     auth: &ReplicaAuth,
@@ -487,7 +541,6 @@ pub(crate) async fn write_join_frame<S: AsyncWriteExt>(
 
 /// Read one join frame of at most `max_body` bytes and verify its MAC from
 /// `sender`. The length is checked before the body buffer is allocated.
-#[allow(clippy::future_not_send)]
 pub(crate) async fn read_join_frame<S: AsyncReadExt>(
     stream: &mut S,
     auth: &ReplicaAuth,
@@ -507,9 +560,9 @@ pub(crate) async fn read_join_frame<S: AsyncReadExt>(
         }));
     }
     let frame = Vec::<u8>::with_capacity(length + MAC_LEN).slice(..length + MAC_LEN);
-    let BufResult(result, frame) = stream.read_exact(frame).await;
+    let BufResult(frame_result, frame) = stream.read_exact(frame).await;
     let mut frame = Zeroizing::new(frame.into_inner());
-    result.map_err(JoinFrameError::Io)?;
+    frame_result.map_err(JoinFrameError::Io)?;
     let mut mac = [0u8; MAC_LEN];
     mac.copy_from_slice(&frame[length..]);
     if !auth.verify_join_frame_mac(transcript, sender, &frame[..length], &mac) {
@@ -522,14 +575,20 @@ pub(crate) async fn read_join_frame<S: AsyncReadExt>(
 /// Why a join frame could not be read.
 #[derive(Debug, Error)]
 pub enum JoinFrameError {
+    /// Reading the frame from the socket failed.
     #[error("join frame read failed: {0}")]
     Io(#[source] io::Error),
+    /// The frame does not decode, for example a length prefix above the
+    /// limit.
     #[error(transparent)]
     Wire(#[from] JoinWireError),
+    /// The MAC of the frame did not verify.
     #[error("join frame MAC did not verify")]
     Mac,
 }
 
+/// The [`ENDPOINT_LEN`] wire form of `endpoint`: family byte, address
+/// bytes padded with zeros to 16, little-endian port.
 #[must_use]
 pub fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
     let mut bytes = [0u8; ENDPOINT_LEN];
@@ -547,6 +606,8 @@ pub fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
     bytes
 }
 
+/// The endpoint that [`encode_endpoint`] wrote.
+///
 /// # Errors
 /// Refuses a wrong length, address family or nonzero IPv4 padding.
 pub fn decode_endpoint(bytes: &[u8]) -> Result<SocketAddr, JoinWireError> {

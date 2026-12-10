@@ -168,9 +168,15 @@ impl ReplyTarget {
 #[derive(Debug)]
 #[must_use]
 pub enum ReplyRoute {
+    /// The socket path tried the send; the result of `try_send`.
     Delivered(Result<(), async_channel::TrySendError<BusMessage>>),
+    /// The entry is in-process; the message comes back for
+    /// [`ConnectionRegistry::fire_in_process`].
     InProcess(BusMessage),
+    /// No entry matches the captured installation; the message comes back.
     NoSlot(BusMessage),
+    /// The send found no room within its stall timeout, so the reply was
+    /// dropped and its connection closed.
     Stalled,
 }
 
@@ -232,7 +238,7 @@ where
         let ReplyTarget::InProcess { by_request } = &mut entry.reply else {
             return;
         };
-        by_request.remove(&self.request);
+        let _: Option<_> = by_request.remove(&self.request);
     }
 }
 
@@ -282,6 +288,7 @@ impl<K> ConnectionRegistry<K>
 where
     K: Eq + Hash + Copy + Debug + 'static,
 {
+    /// An empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -296,16 +303,19 @@ where
         InstanceToken(current)
     }
 
+    /// Whether an entry, of any installation, is registered for `key`.
     #[must_use]
     pub fn contains(&self, key: K) -> bool {
         self.entries.borrow().contains_key(&key)
     }
 
+    /// Number of registered entries.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.borrow().len()
     }
 
+    /// Whether no entry is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.borrow().is_empty()
@@ -369,7 +379,7 @@ where
             ReplyTarget::Socket(sender) => {
                 let sent = sender.try_send(msg);
                 if matches!(sent, Err(async_channel::TrySendError::Full(_))) {
-                    sender.close();
+                    let _: bool = sender.close();
                     entry.conn_shutdown.trigger();
                 }
                 ReplyRoute::Delivered(sent)
@@ -387,7 +397,6 @@ where
     /// that stays full for `stall_timeout` belongs to a client that stopped
     /// reading. The reply is then dropped with [`ReplyRoute::Stalled`] and
     /// this installation is shut down as a refused reply shuts it down.
-    #[allow(clippy::future_not_send)]
     pub async fn send_to_instance(
         &self,
         key: K,
@@ -411,7 +420,7 @@ where
             }
         };
         let Ok(sent) = compio::time::timeout(stall_timeout, sender.send(msg)).await else {
-            sender.close();
+            let _: bool = sender.close();
             if let Some(entry) = self
                 .entries
                 .borrow()
@@ -422,9 +431,9 @@ where
             }
             return ReplyRoute::Stalled;
         };
-        ReplyRoute::Delivered(
-            sent.map_err(|async_channel::SendError(msg)| async_channel::TrySendError::Closed(msg)),
-        )
+        ReplyRoute::Delivered(sent.map_err(|async_channel::SendError(unsent)| {
+            async_channel::TrySendError::Closed(unsent)
+        }))
     }
 
     /// Token of the installation currently registered under `key`, for a
@@ -489,7 +498,7 @@ where
             return Err(ReplySlotError::DuplicateRequest);
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        slot.insert(reply_tx);
+        let _: &mut _ = slot.insert(reply_tx);
         Ok((
             ReplySlotGuard {
                 registry: self,
@@ -540,7 +549,7 @@ where
             });
         }
         let token = self.mint_token();
-        entries.insert(
+        let _: Option<Entry> = entries.insert(
             key,
             Entry {
                 reply: ReplyTarget::Socket(sender),
@@ -573,7 +582,7 @@ where
         // Nothing ever waits on this shutdown (no reader to wake); it
         // exists only because every entry owns one.
         let (conn_shutdown, _) = super::Shutdown::new();
-        slot.insert(Entry {
+        let _: &mut Entry = slot.insert(Entry {
             reply: ReplyTarget::InProcess {
                 by_request: HashMap::new(),
             },
@@ -617,7 +626,7 @@ where
         if slot.get().token != token {
             return false;
         }
-        slot.remove();
+        let _: Entry = slot.remove();
         true
     }
 
@@ -636,16 +645,16 @@ where
     ///
     /// Unfenced: callers that need generation-safety must use
     /// [`close_peer_if_token_matches`](Self::close_peer_if_token_matches).
-    #[allow(clippy::future_not_send)]
     pub async fn close_peer(&self, key: K, timeout: Duration) {
         let Some(mut entry) = self.entries.borrow_mut().remove(&key) else {
             return;
         };
         if let Some(sender) = entry.reply.as_socket() {
-            sender.close();
+            let _: bool = sender.close();
         }
         if let Some(writer_handle) = entry.writer_handle.take() {
-            let _ = compio::time::timeout(timeout, writer_handle).await;
+            // Bounded wait: a writer past the deadline is cancelled when its handle drops.
+            let _: Option<_> = compio::time::timeout(timeout, writer_handle).await.ok();
         }
         drop(entry.reader_handle);
     }
@@ -655,7 +664,6 @@ where
     /// Closes the entry only if its stored token equals `token`. Returns
     /// without effect when the token does not match (stale-install
     /// cleanup races against a newer reinstall).
-    #[allow(clippy::future_not_send)]
     pub async fn close_peer_if_token_matches(
         &self,
         key: K,
@@ -673,10 +681,11 @@ where
             slot.remove()
         };
         if let Some(sender) = entry.reply.as_socket() {
-            sender.close();
+            let _: bool = sender.close();
         }
         if let Some(writer_handle) = entry.writer_handle.take() {
-            let _ = compio::time::timeout(timeout, writer_handle).await;
+            // Bounded wait: a writer past the deadline is cancelled when its handle drops.
+            let _: Option<_> = compio::time::timeout(timeout, writer_handle).await.ok();
         }
         drop(entry.reader_handle);
         true
@@ -697,7 +706,6 @@ where
     /// drain time is bounded by the slowest entry, not the sum across
     /// entries. Writer-before-reader sequencing is preserved inside each
     /// entry's future so a mid-writev cancellation cannot truncate a frame.
-    #[allow(clippy::future_not_send)]
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         let drained: Vec<(K, Entry)> = self.entries.borrow_mut().drain().collect();
         drain_entries(drained, timeout).await
@@ -711,7 +719,6 @@ where
 /// backing type and hand the pre-collected `Vec` to this helper. Each
 /// entry's sender is closed, writer awaited, then reader awaited, all
 /// concurrently across entries via `FuturesUnordered`.
-#[allow(clippy::future_not_send)]
 async fn drain_entries<K>(drained: Vec<(K, Entry)>, timeout: Duration) -> DrainOutcome
 where
     K: Debug + 'static,
@@ -733,7 +740,7 @@ where
             // awaited before the reader handle is dropped so a
             // mid-writev cancellation cannot truncate a frame.
             if let Some(sender) = entry.reply.as_socket() {
-                sender.close();
+                let _: bool = sender.close();
             }
             // Writer gets the full shared deadline so a legitimately-
             // flushing `write_vectored_all` never loses budget to any
@@ -785,7 +792,6 @@ enum TaskOutcome {
     Force,
 }
 
-#[allow(clippy::future_not_send)]
 async fn drain_handle<K: Debug>(
     handle: Option<JoinHandle<()>>,
     deadline: Instant,
@@ -833,6 +839,7 @@ impl Default for ReplicaRegistry {
 }
 
 impl ReplicaRegistry {
+    /// An empty registry with one slot per replica id.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -848,16 +855,19 @@ impl ReplicaRegistry {
         InstanceToken(current)
     }
 
+    /// Whether a link of replica `key` is registered on this shard.
     #[must_use]
     pub fn contains(&self, key: u8) -> bool {
         self.slots.borrow()[usize::from(key)].is_some()
     }
 
+    /// Number of registered replicas.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len.get()
     }
 
+    /// Whether no replica is registered.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len.get() == 0
@@ -971,7 +981,6 @@ impl ReplicaRegistry {
     }
 
     /// See [`ConnectionRegistry::close_peer`].
-    #[allow(clippy::future_not_send)]
     pub async fn close_peer(&self, key: u8, timeout: Duration) {
         let mut entry = {
             let mut slots = self.slots.borrow_mut();
@@ -982,17 +991,17 @@ impl ReplicaRegistry {
             entry
         };
         if let Some(sender) = entry.reply.as_socket() {
-            sender.close();
+            let _: bool = sender.close();
         }
         if let Some(writer_handle) = entry.writer_handle.take() {
-            let _ = compio::time::timeout(timeout, writer_handle).await;
+            // Bounded wait: a writer past the deadline is cancelled when its handle drops.
+            let _: Option<_> = compio::time::timeout(timeout, writer_handle).await.ok();
         }
         drop(entry.reader_handle);
     }
 
     /// See [`ConnectionRegistry::close_peer_if_token_matches`].
     ///
-    #[allow(clippy::future_not_send)]
     pub async fn close_peer_if_token_matches(
         &self,
         key: u8,
@@ -1009,25 +1018,27 @@ impl ReplicaRegistry {
             removed_entry
         };
         if let Some(sender) = entry.reply.as_socket() {
-            sender.close();
+            let _: bool = sender.close();
         }
         if let Some(writer_handle) = entry.writer_handle.take() {
-            let _ = compio::time::timeout(timeout, writer_handle).await;
+            // Bounded wait: a writer past the deadline is cancelled when its handle drops.
+            let _: Option<_> = compio::time::timeout(timeout, writer_handle).await.ok();
         }
         drop(entry.reader_handle);
         true
     }
 
     /// See [`ConnectionRegistry::drain`].
-    #[allow(clippy::future_not_send)]
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         let drained: Vec<(u8, Entry)> = {
             let mut slots = self.slots.borrow_mut();
             let mut out = Vec::with_capacity(self.len.get());
             for (idx, slot) in slots.iter_mut().enumerate() {
                 if let Some(entry) = slot.take() {
-                    // Safe: index comes from iterating a 256-element array.
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "`slots` has 256 entries, one per `u8` key"
+                    )]
                     out.push((idx as u8, entry));
                 }
             }
@@ -1039,6 +1050,11 @@ impl ReplicaRegistry {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::lifecycle::Shutdown;
@@ -1047,7 +1063,7 @@ mod tests {
     use server_common::Message;
     use std::pin::pin;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn make_bus_msg() -> BusMessage {
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
@@ -1761,7 +1777,9 @@ mod tests {
         let (guard, reply_rx) = reg.install_reply_slot(1u8, 42).expect("slot installs");
         let msg = match reg.try_send_to_instance(1u8, instance, make_bus_msg()) {
             ReplyRoute::InProcess(msg) => msg,
-            other => panic!("expected InProcess route, got {other:?}"),
+            other @ (ReplyRoute::Delivered(_) | ReplyRoute::NoSlot(_) | ReplyRoute::Stalled) => {
+                panic!("expected InProcess route, got {other:?}")
+            }
         };
         reg.fire_in_process(1u8, 42, msg).expect("waiter present");
 

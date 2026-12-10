@@ -63,9 +63,10 @@ pub const PART_SIZE_MIN: u64 = 5 * 1024 * 1024;
 /// The most bytes of a part: S3's maximum.
 pub const PART_SIZE_MAX: u64 = 5 * 1024 * 1024 * 1024;
 
-/// The shortest grace of the sweep of abandoned uploads in parts. An upload
-/// in parts gives up at half the grace, and the other half covers the skew
-/// between the clocks of the node and of the store, up to the 15 minutes
+/// The shortest grace of the sweep of abandoned uploads in parts.
+///
+/// An upload in parts gives up at half the grace, and the other half covers the
+/// skew between the clocks of the node and of the store, up to the 15 minutes
 /// that S3 accepts in a signature.
 pub const ABANDONED_UPLOAD_GRACE_MIN: Duration = Duration::from_mins(30);
 
@@ -73,16 +74,18 @@ pub const ABANDONED_UPLOAD_GRACE_MIN: Duration = Duration::from_mins(30);
 /// names.
 pub const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
 
-/// The smallest `long_term_backlog_limit` other than zero: what one
-/// long-term segment holds at most. A rewrite stores one segment at a time,
-/// so a lower limit would slow the sends to a partition whose rewrites keep
-/// up.
+/// The smallest `long_term_backlog_limit` other than zero: what one long-term
+/// segment holds at most.
+///
+/// A rewrite stores one segment at a time, so a lower limit would slow the
+/// sends to a partition whose rewrites keep up.
 pub const LONG_TERM_BACKLOG_LIMIT_MIN: u64 = 64 * 1024 * 1024;
 
-/// The smallest `fresh_pending_bytes` and `fresh_partition_pending_bytes`:
-/// the bytes of messages at which a fresh object closes. Below it, the
-/// sends of one shard, or of one partition, could not fill an object, so
-/// each object would wait for the upload interval.
+/// The smallest `fresh_pending_bytes` and `fresh_partition_pending_bytes`: the
+/// bytes of messages at which a fresh object closes.
+///
+/// Below it, the sends of one shard, or of one partition, could not fill an
+/// object, so each object would wait for the upload interval.
 pub const FRESH_PENDING_BYTES_MIN: u64 = 4 * 1024 * 1024;
 
 /// The shortest `orphan_grace` other than zero. A store gives the moment of
@@ -103,7 +106,7 @@ pub enum TieredStorageBackend {
     None,
     /// A directory on a filesystem.
     Fs,
-    /// S3, or a store with the same API, such as MinIO, Ceph RGW or R2.
+    /// S3, or a store with the same API, such as `MinIO`, Ceph RGW or R2.
     S3,
     /// Google Cloud Storage, over its JSON API, set up in `[tiered_storage.gcs]`.
     Gcs,
@@ -177,12 +180,15 @@ impl Display for GcsAuth {
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct GcsConfig {
+    /// The bucket that holds the objects.
     #[serde(default)]
     pub bucket: String,
     /// The URL of the JSON API, empty for Google Cloud Storage. An emulator
     /// takes its own URL, such as `http://localhost:4443`.
     #[serde(default)]
     pub endpoint: String,
+    /// Where the access tokens come from: `auto` takes the first source of
+    /// Google's application default credentials, and `none` sends none.
     #[serde(default)]
     #[config_env(leaf)]
     pub auth: GcsAuth,
@@ -229,10 +235,13 @@ impl Display for GcsConfig {
     }
 }
 
+/// The `[tiered_storage]` section: the object store that holds segments
+/// past the local disk, and the tier service that moves them.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct TieredStorageConfig {
+    /// The kind of store: `none`, `fs`, `s3`, `gcs` or `mock_s3`.
     #[serde(default)]
     #[config_env(leaf)]
     pub backend: TieredStorageBackend,
@@ -273,6 +282,8 @@ pub struct TieredStorageConfig {
     /// The bucket and the access tokens of the `gcs` backend.
     #[serde(default)]
     pub gcs: GcsConfig,
+    /// How many jobs of each class run at once on a shard, and the bytes
+    /// they hold.
     #[serde(default)]
     pub jobs: TierJobsConfig,
     /// The latency of the `mock_s3` backend.
@@ -444,6 +455,7 @@ pub struct TierJobsConfig {
     #[serde(default = "default_demand_fetch_bytes")]
     #[config_env(leaf)]
     pub demand_fetch_bytes: IggyByteSize,
+    /// Segment uploads.
     #[serde(default = "default_uploads")]
     pub uploads: u32,
     /// The bytes of the segments that uploads send. A segment larger than
@@ -458,9 +470,11 @@ pub struct TierJobsConfig {
     /// Readahead that no poll waits for yet.
     #[serde(default = "default_speculative_fetches")]
     pub speculative_fetches: u32,
+    /// The bytes that readahead holds in memory.
     #[serde(default = "default_speculative_fetch_bytes")]
     #[config_env(leaf)]
     pub speculative_fetch_bytes: IggyByteSize,
+    /// Object deletes.
     #[serde(default = "default_deletes")]
     pub deletes: u32,
     /// Sweeps and verify passes, which start only while no fetch or upload
@@ -480,8 +494,9 @@ pub struct TierJobsConfig {
     pub parts_in_flight: u32,
 }
 
-/// What the `mock_s3` backend adds to the time of each store call. Its
-/// objects stay in the memory of the server, so the shards share them and a
+/// What the `mock_s3` backend adds to the time of each store call.
+///
+/// Its objects stay in the memory of the server, so the shards share them and a
 /// stop loses them. Each latency is shorter than the timeout of its call.
 #[serde_as]
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, ConfigEnv)]
@@ -574,7 +589,7 @@ impl Debug for TieredStorageConfig {
 
 impl TieredStorageConfig {
     /// What the printed configuration shows for the credentials.
-    fn credentials(&self) -> &'static str {
+    const fn credentials(&self) -> &'static str {
         if self.access_key_id.is_empty() && self.secret_access_key.is_empty() {
             "none"
         } else {

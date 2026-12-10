@@ -177,7 +177,7 @@ impl History {
     }
 
     /// A line with one run has nothing to compare.
-    pub fn is_single_run(&self) -> bool {
+    pub const fn is_single_run(&self) -> bool {
         self.runs.len() <= 1
     }
 
@@ -489,8 +489,8 @@ mod tests {
             (step.previous.as_str(), step.version.as_str()),
             ("0.9.1-edge.8", "0.10.0-rc.1")
         );
-        let ids_of = |runs: &[&OmbRunSummary]| {
-            let mut ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+        let ids_of = |listed: &[&OmbRunSummary]| {
+            let mut ids: Vec<_> = listed.iter().map(|run| run.id).collect();
             ids.sort();
             ids
         };
@@ -561,7 +561,7 @@ mod tests {
         rerun.publish_latency_ms.p99 = 1.6;
         let mut slow_rerun = omb_rerun(&rc1, "00000000000000e2", 48);
         slow_rerun.publish_latency_ms.p99 = 9.9;
-        let runs = [slow_rerun.clone(), rc1, rerun.clone(), edge8];
+        let runs = [slow_rerun, rc1, rerun.clone(), edge8];
 
         let chart = History::new(&rerun, &runs).chart(Kpi::PublishP99);
 
@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(chart.labels, ["Oct 22", "Oct 24"]);
         assert_eq!(chart.points.len(), 2);
         assert_eq!(chart.order, LineOrder::Time);
-        assert!(chart.medians.is_empty());
+        assert_eq!(chart.medians, Vec::new());
         assert_eq!(axis_unit(chart.order), "run");
     }
 }

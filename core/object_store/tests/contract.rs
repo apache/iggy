@@ -18,8 +18,10 @@
 //! The provider contract, run against every provider in this crate, and
 //! against a provider that refuses `IfAbsent`.
 
-// Every future here runs on one thread, as on a shard.
-#![allow(clippy::future_not_send)]
+#![expect(
+    clippy::future_not_send,
+    reason = "every future here runs on one thread, as on a shard"
+)]
 
 use std::ops::Range;
 
@@ -42,10 +44,9 @@ impl ObjectStore for WithoutConditionalCreate {
     ) -> Result<(), ObjectStoreError> {
         match options.mode {
             PutMode::Overwrite => self.0.put(key, body, options).await,
-            _ => Err(ObjectStoreError::Unsupported(format!(
-                "put mode {:?}",
-                options.mode
-            ))),
+            PutMode::IfAbsent | PutMode::IfMatch(_) | _ => Err(ObjectStoreError::Unsupported(
+                format!("put mode {:?}", options.mode),
+            )),
         }
     }
 

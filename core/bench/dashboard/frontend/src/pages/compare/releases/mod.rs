@@ -85,8 +85,7 @@ pub fn releases_page() -> Html {
     let navigator = use_navigator();
     let query = use_location()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
-        .map(ReleasesQuery::from_pairs)
-        .unwrap_or_default();
+        .map_or_default(ReleasesQuery::from_pairs);
     let compare = use_memo(
         (data.summaries.clone(), data.config.clone(), query),
         |(summaries, config, query)| match (summaries, config) {
@@ -163,7 +162,7 @@ fn controls(
     let suites: Vec<(String, String)> = config
         .suites
         .iter()
-        .map(|suite| (suite.name.clone(), suite.title.clone()))
+        .map(|config_suite| (config_suite.name.clone(), config_suite.title.clone()))
         .collect();
     let on_suite = show.reform(|name: String| ReleasesQuery {
         suite: Some(name),
@@ -234,21 +233,21 @@ fn version_select(
 }
 
 fn body(compare: &ReleasesCompare) -> Html {
-    let note = |text: &'static str| html! { <p class="data-status">{ text }</p> };
+    let status_line = |text: &'static str| html! { <p class="data-status">{ text }</p> };
     if compare.suite.is_none() {
-        return note(NO_SUITE_NOTE);
+        return status_line(NO_SUITE_NOTE);
     }
     let (Some(base), Some(head)) = (&compare.base, &compare.head) else {
-        return note(FEW_VERSIONS_NOTE);
+        return status_line(FEW_VERSIONS_NOTE);
     };
     if compare.versions.len() < MIN_VERSIONS {
-        return note(FEW_VERSIONS_NOTE);
+        return status_line(FEW_VERSIONS_NOTE);
     }
     if base == head {
-        return note(SAME_VERSION_NOTE);
+        return status_line(SAME_VERSION_NOTE);
     }
     if compare.rows.is_empty() {
-        return note(NO_COMMON_NOTE);
+        return status_line(NO_COMMON_NOTE);
     }
     html! {
         <>

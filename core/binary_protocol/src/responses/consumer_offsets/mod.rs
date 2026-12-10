@@ -16,6 +16,7 @@
 // under the License.
 
 mod delete_consumer_offset;
+/// `GetConsumerOffset`, code 120. An empty reply means that no offset is stored.
 pub mod get_consumer_offset;
 mod store_consumer_offset;
 

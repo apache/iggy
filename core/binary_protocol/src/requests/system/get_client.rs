@@ -22,6 +22,7 @@ use bytes::{BufMut, BytesMut};
 /// `GetClient` request. Wire format: `[client_id:u32_le]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetClientRequest {
+    /// Numeric id of the client, as the clients list reports it.
     pub client_id: u32,
 }
 

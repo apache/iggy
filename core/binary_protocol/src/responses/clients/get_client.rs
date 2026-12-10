@@ -30,7 +30,9 @@ use bytes::BytesMut;
 /// The number of consumer group entries equals `client.consumer_groups_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientDetailsResponse {
+    /// The client. Its `consumer_groups_count` is the length of `consumer_groups`.
     pub client: ClientResponse,
+    /// Consumer groups that the client is a member of.
     pub consumer_groups: Vec<ConsumerGroupInfoResponse>,
 }
 

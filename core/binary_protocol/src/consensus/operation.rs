@@ -44,7 +44,11 @@ pub enum Operation {
     /// client-table entry at commit time.
     Logout = 3,
     // Internal metadata operations (journal / replica-only)
+    /// Prepare-resolved `CreateTopic`, with the partition assignments that the metadata primary
+    /// chose. A reply can carry it in place of `CreateTopic`.
     CreateTopicWithAssignments = 64,
+    /// Prepare-resolved `CreatePartitions`, with the partition assignments that the metadata
+    /// primary chose. A reply can carry it in place of `CreatePartitions`.
     CreatePartitionsWithAssignments = 65,
     /// Server-originated: drop a disconnected client from every consumer group
     /// it joined and rebalance. Applied as a deterministic side-effect of the
@@ -62,7 +66,11 @@ pub enum Operation {
     /// and submits this through metadata consensus, so every replica applies
     /// the same offset deterministically. No client wire code.
     TruncatePartition = 68,
+    /// Server-originated: removes the ended sessions that every partition group retired, or records
+    /// the retirement debt of a group. No client wire code.
     FinalizeSession = 70,
+    /// Server-originated: the partition fences that one shard installed for a deletion intent,
+    /// relayed so that metadata can complete the intent. No client wire code.
     CompleteLifecycle = 71,
     /// Prepare-resolved `UpdateResource` on a stream: column changes extracted,
     /// resets resolved to their defaults. Claimed by the streams state machine.
@@ -93,31 +101,51 @@ pub enum Operation {
     ReportClusterTransition = 79,
 
     // Metadata operations (shard 0)
+    /// Creates a stream. Client operation, ordered by the metadata plane.
     CreateStream = 128,
     // 129 was UpdateStream. Never reuse it.
+    /// Deletes a stream with its topics. Client operation, ordered by the metadata plane.
     DeleteStream = 130,
     // 131 was PurgeStream. Never reuse it.
+    /// Creates a topic. Prepare rewrites it to `CreateTopicWithAssignments`. Client operation,
+    /// ordered by the metadata plane.
     CreateTopic = 132,
     // 133 was UpdateTopic. Never reuse it.
+    /// Deletes a topic with its partitions. Client operation, ordered by the metadata plane.
     DeleteTopic = 134,
     // 135 was PurgeTopic. Never reuse it.
+    /// Adds partitions to a topic. Prepare rewrites it to `CreatePartitionsWithAssignments`. Client
+    /// operation, ordered by the metadata plane.
     CreatePartitions = 136,
+    /// Removes partitions from a topic. Client operation, ordered by the metadata plane.
     DeletePartitions = 137,
     // Client op handled specially: the dispatch layer resolves the requested
     // segment count to an offset on the owning shard and replicates a
     // `TruncatePartition` through metadata, so `DeleteSegments` itself is
     // neither a metadata nor a partition consensus op (see `is_partition`).
+    /// Client operation: delete the oldest segments of a partition. Neither plane orders it: the
+    /// dispatch layer resolves the count to an offset and replicates a `TruncatePartition`.
     DeleteSegments = 138,
+    /// Creates a consumer group. Client operation, ordered by the metadata plane.
     CreateConsumerGroup = 139,
+    /// Deletes a consumer group. Client operation, ordered by the metadata plane.
     DeleteConsumerGroup = 140,
+    /// Creates a user. Client operation, ordered by the metadata plane.
     CreateUser = 141,
     // 142 was UpdateUser. Never reuse it.
+    /// Deletes a user. Client operation, ordered by the metadata plane.
     DeleteUser = 143,
+    /// Changes a user's password. Client operation, ordered by the metadata plane.
     ChangePassword = 144,
+    /// Replaces a user's permissions. Client operation, ordered by the metadata plane.
     UpdatePermissions = 145,
+    /// Creates a personal access token. Client operation, ordered by the metadata plane.
     CreatePersonalAccessToken = 146,
+    /// Deletes a personal access token. Client operation, ordered by the metadata plane.
     DeletePersonalAccessToken = 147,
+    /// Adds the client to a consumer group. Client operation, ordered by the metadata plane.
     JoinConsumerGroup = 148,
+    /// Removes the client from a consumer group. Client operation, ordered by the metadata plane.
     LeaveConsumerGroup = 149,
     /// Generic option patch for a stream, topic or user. Prepare rewrites it to
     /// the resolved operation of the target's scope.
@@ -130,13 +158,27 @@ pub enum Operation {
     ManageCluster = 152,
 
     // Partition operations (routed by namespace)
+    /// Appends a batch of messages to a partition. Client operation, ordered by the partition's own
+    /// group.
     SendMessages = 160,
+    /// Stores a consumer offset. Its replies are result-framed. Client operation, ordered by the
+    /// partition's own group.
     StoreConsumerOffset = 161,
+    /// Deletes a consumer offset. Its replies are result-framed. Client operation, ordered by the
+    /// partition's own group.
     DeleteConsumerOffset = 162,
     // 163 is reserved; 164 and 165 are retired offset operations.
+    /// Server-originated partition barrier: retires a batch of sessions that committed metadata
+    /// already ended. No client wire code.
     RetireSession = 166,
+    /// Server-originated partition barrier: installs a consumer group owner, because metadata
+    /// membership alone cannot authorize offsets. No client wire code.
     InstallConsumerGroupOwner = 167,
+    /// Server-originated terminal fence of a partition incarnation that metadata deletes. Once it
+    /// commits, the partition refuses every later request of that incarnation. No client wire code.
     TransitionPartitionHistory = 168,
+    /// Server-originated: the live consumer group list that committed metadata proves, so the
+    /// partition retires the owners of deleted groups. No client wire code.
     RetireConsumerGroupOwners = 169,
     /// Server-originated: a command for one of the partition's state
     /// machines. Shares the partition group's op sequence with the data ops
@@ -162,8 +204,13 @@ impl Operation {
         bytemuck::checked::try_cast::<u8, Self>(code).is_ok()
     }
 
+    /// First discriminant of the internal operations. [`Self::is_internal`] holds for every value
+    /// from here up to [`Self::METADATA_START`].
     pub const INTERNAL_START: u8 = Self::CreateTopicWithAssignments as u8;
+    /// First discriminant of the client metadata operations.
     pub const METADATA_START: u8 = Self::CreateStream as u8;
+    /// First discriminant of the partition operations. [`Self::is_partition`] holds for every value
+    /// from here up.
     pub const PARTITION_START: u8 = Self::SendMessages as u8;
 
     /// Preparation rewrites some client opcodes. Retry identity must survive
@@ -178,7 +225,47 @@ impl Operation {
             }
             Self::TruncatePartition => Self::DeleteSegments,
             Self::ManageClusterResolved => Self::ManageCluster,
-            operation => *operation,
+            Self::Reserved
+            | Self::Register
+            | Self::NonReplicated
+            | Self::Logout
+            | Self::RemoveConsumerGroupMember
+            | Self::CompleteConsumerGroupRevocation
+            | Self::FinalizeSession
+            | Self::CompleteLifecycle
+            | Self::RewrapStreamKeys
+            | Self::ShadowTopic
+            | Self::BindClusterNode
+            | Self::ReportClusterTransition
+            | Self::CreateStream
+            | Self::DeleteStream
+            | Self::CreateTopic
+            | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
+            | Self::CreateConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::CreateUser
+            | Self::DeleteUser
+            | Self::ChangePassword
+            | Self::UpdatePermissions
+            | Self::CreatePersonalAccessToken
+            | Self::DeletePersonalAccessToken
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
+            | Self::UpdateResource
+            | Self::RetireGeoOrigin
+            | Self::ManageCluster
+            | Self::SendMessages
+            | Self::StoreConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::RetireSession
+            | Self::InstallConsumerGroupOwner
+            | Self::TransitionPartitionHistory
+            | Self::RetireConsumerGroupOwners
+            | Self::StateMachineCommand
+            | Self::RollSegment => *self,
         }
     }
 

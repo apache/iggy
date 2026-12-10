@@ -15,11 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DescribeOptions`, code 13: the option catalog of a resource scope.
 pub mod describe_options;
+/// `GetClusterMetadata`, code 12: the configured roster.
 pub mod get_cluster_metadata;
+/// `GetMe`, code 20: the client of this connection.
 pub mod get_me;
+/// `GetMetadataChanges`, code 17: a page of the metadata change log or of current state.
 pub mod get_metadata_changes;
+/// `GetSnapshot`, code 11: a diagnostic snapshot archive.
 pub mod get_snapshot;
+/// `GetStats`, code 10: process, host and resource statistics of the server.
 pub mod get_stats;
 mod ping;
 mod update_resource;

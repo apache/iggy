@@ -35,9 +35,14 @@ use twox_hash::XxHash3_64;
 /// Borrowed message data for encoding. No allocation needed - the caller
 /// owns the payload and headers buffers.
 pub struct RawMessage<'a> {
+    /// Message id, for example a UUID.
     pub id: u128,
+    /// Producer time in microseconds. The batch stores it as a delta from the earliest message of
+    /// the batch, at most [`MAX_TIMESTAMP_DELTA_MICROS`].
     pub origin_timestamp: u64,
+    /// User headers as TLV bytes (see [`crate::primitives::user_headers`]), `None` for none.
     pub headers: Option<&'a [u8]>,
+    /// Payload bytes. Empty is valid.
     pub payload: &'a [u8],
 }
 
@@ -65,6 +70,7 @@ impl RawMessage<'_> {
 pub struct SendMessagesEncoder;
 
 impl SendMessagesEncoder {
+    /// Bytes that [`Self::encode`] writes for these arguments.
     #[must_use]
     pub fn encoded_size(
         stream_id: &WireIdentifier,
@@ -117,7 +123,11 @@ impl SendMessagesEncoder {
         let metadata_inner =
             stream_id.encoded_size() + topic_id.encoded_size() + partitioning.encoded_size() + 4;
 
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "two identifiers and a partitioning take at most 257 bytes each, so the \
+                      metadata section is at most 775 bytes"
+        )]
         buf.put_u32_le(metadata_inner as u32);
 
         stream_id.encode(buf);
@@ -163,7 +173,12 @@ impl SendMessagesEncoder {
             let frame_start = buf.len();
             buf.put_u64_le(0); // checksum, backpatched below
             buf.put_u128_le(message.id);
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "`message_count` fits a `u32`, so every index does, and the check above \
+                          keeps `timestamp_delta` within `MAX_TIMESTAMP_DELTA_MICROS`, which is \
+                          `u32::MAX`"
+            )]
             {
                 buf.put_u32_le(index as u32); // offset_delta
                 buf.put_u32_le(timestamp_delta as u32);
@@ -204,9 +219,13 @@ impl SendMessagesEncoder {
 /// before validating the batch bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendMessagesHeader {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// How the server picks the partition.
     pub partitioning: WirePartitioning,
+    /// Messages in the batch that follows.
     pub messages_count: u32,
 }
 
@@ -238,10 +257,10 @@ impl WireEncode for SendMessagesHeader {
 impl WireDecode for SendMessagesHeader {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let (stream_id, mut pos) = WireIdentifier::decode(buf)?;
-        let (topic_id, consumed) = WireIdentifier::decode(&buf[pos..])?;
-        pos += consumed;
-        let (partitioning, consumed) = WirePartitioning::decode(&buf[pos..])?;
-        pos += consumed;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
+        let (partitioning, partitioning_size) = WirePartitioning::decode(&buf[pos..])?;
+        pos += partitioning_size;
         let messages_count = read_u32_le(buf, pos)?;
         pos += 4;
         Ok((

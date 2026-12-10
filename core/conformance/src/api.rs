@@ -117,20 +117,85 @@ impl Method {
 
     /// The entity kinds that have the method.
     #[must_use]
-    pub fn targets(self) -> &'static [EntityKind] {
+    pub const fn targets(self) -> &'static [EntityKind] {
         match self {
             Self::Next => &[EntityKind::Reader, EntityKind::Consumer],
-            _ => &[EntityKind::Client],
+            Self::Connect
+            | Self::Disconnect
+            | Self::Ping
+            | Self::LoginUser
+            | Self::LogoutUser
+            | Self::GetStream
+            | Self::GetStreams
+            | Self::CreateStream
+            | Self::UpdateStream
+            | Self::DeleteStream
+            | Self::GetTopic
+            | Self::GetTopics
+            | Self::CreateTopic
+            | Self::UpdateTopic
+            | Self::DeleteTopic
+            | Self::SendMessages
+            | Self::PollMessages
+            | Self::CreateConsumerGroup
+            | Self::GetConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::BuildReader
+            | Self::BuildConsumer
+            | Self::ResolveOperation
+            | Self::AbandonOperation
+            | Self::SendBinaryRequest
+            | Self::SendBinaryRequestToReplica
+            | Self::DescribeOptions
+            | Self::CreateUser
+            | Self::GetUser
+            | Self::UpdateUser
+            | Self::DeleteUser
+            | Self::GetMetadataChanges
+            | Self::GetConnectionInfo
+            | Self::GetClusterMetadata => &[EntityKind::Client],
         }
     }
 
     /// The kind of entity that the call creates, kept under `save_result_as`.
     #[must_use]
-    pub fn creates(self) -> Option<EntityKind> {
+    pub const fn creates(self) -> Option<EntityKind> {
         match self {
             Self::BuildReader => Some(EntityKind::Reader),
             Self::BuildConsumer => Some(EntityKind::Consumer),
-            _ => None,
+            Self::Connect
+            | Self::Disconnect
+            | Self::Ping
+            | Self::LoginUser
+            | Self::LogoutUser
+            | Self::GetStream
+            | Self::GetStreams
+            | Self::CreateStream
+            | Self::UpdateStream
+            | Self::DeleteStream
+            | Self::GetTopic
+            | Self::GetTopics
+            | Self::CreateTopic
+            | Self::UpdateTopic
+            | Self::DeleteTopic
+            | Self::SendMessages
+            | Self::PollMessages
+            | Self::CreateConsumerGroup
+            | Self::GetConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::ResolveOperation
+            | Self::AbandonOperation
+            | Self::SendBinaryRequest
+            | Self::SendBinaryRequestToReplica
+            | Self::DescribeOptions
+            | Self::CreateUser
+            | Self::GetUser
+            | Self::UpdateUser
+            | Self::DeleteUser
+            | Self::GetMetadataChanges
+            | Self::GetConnectionInfo
+            | Self::GetClusterMetadata
+            | Self::Next => None,
         }
     }
 
@@ -138,10 +203,9 @@ impl Method {
     #[must_use]
     pub fn capability(self, kind: EntityKind) -> Option<&'static str> {
         match self {
-            Self::BuildReader => Some("reader"),
             Self::BuildConsumer => Some("consumer"),
             Self::Next if kind == EntityKind::Consumer => Some("consumer"),
-            Self::Next => Some("reader"),
+            Self::BuildReader | Self::Next => Some("reader"),
             Self::ResolveOperation => Some("resolve_operation"),
             Self::AbandonOperation => Some("abandon_operation"),
             Self::SendBinaryRequest => Some("raw_command"),
@@ -150,7 +214,30 @@ impl Method {
             Self::GetMetadataChanges => Some("metadata_changes"),
             Self::GetConnectionInfo => Some("connection_info"),
             Self::GetClusterMetadata => Some("cluster_metadata"),
-            _ => None,
+            Self::Connect
+            | Self::Disconnect
+            | Self::Ping
+            | Self::LoginUser
+            | Self::LogoutUser
+            | Self::GetStream
+            | Self::GetStreams
+            | Self::CreateStream
+            | Self::UpdateStream
+            | Self::DeleteStream
+            | Self::GetTopic
+            | Self::GetTopics
+            | Self::CreateTopic
+            | Self::UpdateTopic
+            | Self::DeleteTopic
+            | Self::SendMessages
+            | Self::PollMessages
+            | Self::CreateConsumerGroup
+            | Self::GetConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::CreateUser
+            | Self::GetUser
+            | Self::UpdateUser
+            | Self::DeleteUser => None,
         }
     }
 
@@ -202,7 +289,7 @@ impl Method {
     /// `poll_messages` is a read only when it stores no offset, which its
     /// arguments decide.
     #[must_use]
-    pub fn is_read(self) -> bool {
+    pub const fn is_read(self) -> bool {
         matches!(
             self,
             Self::Ping
@@ -222,10 +309,43 @@ impl Method {
 
     /// The u64 fields of the result form of the method, which travel as text.
     #[must_use]
-    pub fn result_fields(self) -> &'static [&'static str] {
+    pub const fn result_fields(self) -> &'static [&'static str] {
         match self {
             Self::GetMetadataChanges => &wire::METADATA_FIELDS,
-            _ => &wire::RESULT_FIELDS,
+            Self::Connect
+            | Self::Disconnect
+            | Self::Ping
+            | Self::LoginUser
+            | Self::LogoutUser
+            | Self::GetStream
+            | Self::GetStreams
+            | Self::CreateStream
+            | Self::UpdateStream
+            | Self::DeleteStream
+            | Self::GetTopic
+            | Self::GetTopics
+            | Self::CreateTopic
+            | Self::UpdateTopic
+            | Self::DeleteTopic
+            | Self::SendMessages
+            | Self::PollMessages
+            | Self::CreateConsumerGroup
+            | Self::GetConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::BuildReader
+            | Self::BuildConsumer
+            | Self::ResolveOperation
+            | Self::AbandonOperation
+            | Self::SendBinaryRequest
+            | Self::SendBinaryRequestToReplica
+            | Self::DescribeOptions
+            | Self::CreateUser
+            | Self::GetUser
+            | Self::UpdateUser
+            | Self::DeleteUser
+            | Self::GetConnectionInfo
+            | Self::GetClusterMetadata
+            | Self::Next => &wire::RESULT_FIELDS,
         }
     }
 
@@ -587,6 +707,10 @@ pub struct CreateConsumerGroupArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names are the argument keys of the test files and the agent protocol"
+)]
 pub struct ConsumerGroupArgs {
     pub stream_id: Id,
     pub topic_id: Id,
@@ -683,6 +807,10 @@ pub struct PermissionsArg {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per global permission, as the argument form of the protocol has it"
+)]
 pub struct GlobalPermissionsArg {
     pub manage_servers: bool,
     pub read_servers: bool,
@@ -918,7 +1046,7 @@ mod tests {
             Value::Number(number) => number.as_u64().is_none_or(|number| number > limit),
             Value::Array(items) => items.iter().any(|item| has_number_above(item, limit)),
             Value::Object(map) => map.values().any(|item| has_number_above(item, limit)),
-            _ => false,
+            Value::Null | Value::Bool(_) | Value::String(_) => false,
         }
     }
 }

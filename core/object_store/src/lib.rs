@@ -38,8 +38,10 @@
 //! tests, [`RecordingStore`] shows which calls reach a provider, and
 //! [`contract`] holds the cases that providers pass.
 
-// Every future here runs on the shard that owns it and never crosses threads.
-#![allow(clippy::future_not_send)]
+#![expect(
+    clippy::future_not_send,
+    reason = "every future here runs on the shard that owns it and never crosses threads"
+)]
 
 mod backend;
 mod byte_cache;

@@ -36,35 +36,53 @@ use crate::error::Result;
 /// Kafka resource types (`org.apache.kafka.common.resource.ResourceType`). `kafka_protocol` carries
 /// these as bare `i8` with no enum, so the values live here.
 pub mod resource_type {
+    /// Matches every resource type. Only a filter carries it.
     pub const ANY: i8 = 1;
+    /// A topic, the resource of the produce, fetch and topic admin grants.
     pub const TOPIC: i8 = 2;
+    /// A consumer group, the resource of the membership and offset grants.
     pub const GROUP: i8 = 3;
+    /// The cluster. There is one, named [`super::CLUSTER_NAME`].
     pub const CLUSTER: i8 = 4;
 }
 
 /// Kafka pattern types (`org.apache.kafka.common.resource.PatternType`).
 pub mod pattern_type {
+    /// Matches every pattern type. Only a filter carries it.
     pub const ANY: i8 = 1;
     /// Kafka's own "match anything of this type" lookup, which a filter may ask for.
     pub const MATCH: i8 = 2;
+    /// The name is compared as written. Every binding rendered here is literal, `*` included.
     pub const LITERAL: i8 = 3;
 }
 
 /// Kafka ACL operations (`org.apache.kafka.common.acl.AclOperation`).
 pub mod operation {
+    /// Matches every operation. Only a filter carries it, and it is the only operation wildcard.
     pub const ANY: i8 = 1;
+    /// Every operation, held by one binding. A filter for it selects only such bindings, and none
+    /// is rendered here.
     pub const ALL: i8 = 2;
+    /// Fetch from a topic, or use a group.
     pub const READ: i8 = 3;
+    /// Produce to a topic.
     pub const WRITE: i8 = 4;
+    /// Create topics.
     pub const CREATE: i8 = 5;
+    /// Delete topics.
     pub const DELETE: i8 = 6;
+    /// Change topics, such as add partitions. Config changes are a separate operation.
     pub const ALTER: i8 = 7;
+    /// Read the metadata of a topic, or of the cluster.
     pub const DESCRIBE: i8 = 8;
 }
 
 /// Kafka ACL permission types (`org.apache.kafka.common.acl.AclPermissionType`).
 pub mod permission_type {
+    /// Matches both permission types. Only a filter carries it.
     pub const ANY: i8 = 1;
+    /// The binding grants its operation. Every binding rendered here allows, because Iggy has no
+    /// deny rule.
     pub const ALLOW: i8 = 3;
 }
 
@@ -91,7 +109,10 @@ pub const ANY_HOST: &str = "*";
 /// The boolean count mirrors Iggy's own `GlobalPermissions`, which is a flat set of independent
 /// grants. Collapsing them into a bitfield would hide which grant is which at every call site for
 /// no gain, so the lint is allowed here the way it is elsewhere in this repository.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors one independent grant of Iggy's GlobalPermissions"
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrincipalPermissions {
     /// True when the principal holds either of Iggy's server flags. `manage_servers` is not
@@ -100,9 +121,13 @@ pub struct PrincipalPermissions {
     /// `gateways/kafka/docs/ACL_MAPPING.md` has the argument, which is the same one that keeps
     /// `manage_users` out of the table.
     pub read_servers: bool,
+    /// Read access to every topic. Renders `TOPIC * DESCRIBE` and the derived `GROUP * READ`.
     pub read_topics: bool,
+    /// Management of every topic. Renders `CREATE`, `DELETE` and `ALTER` on `TOPIC *`.
     pub manage_topics: bool,
+    /// Polling from every topic. Renders `TOPIC * READ`.
     pub poll_messages: bool,
+    /// Sending to every topic. Renders `TOPIC * WRITE`.
     pub send_messages: bool,
 }
 
@@ -110,9 +135,9 @@ pub struct PrincipalPermissions {
 /// gateway produces, so they are not carried here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AclBinding {
-    pub resource_type: i8,
-    pub resource_name: &'static str,
-    pub operation: i8,
+    pub(crate) resource_type: i8,
+    pub(crate) resource_name: &'static str,
+    pub(crate) operation: i8,
 }
 
 impl AclBinding {
@@ -193,12 +218,20 @@ pub fn bindings_for(permissions: &PrincipalPermissions) -> Vec<AclBinding> {
 /// The filter carried by a `DescribeAcls` request, already decoded.
 #[derive(Debug, Clone)]
 pub struct AclFilter {
+    /// A [`resource_type`] value. `ANY` selects every type.
     pub resource_type: i8,
+    /// The resource name to select. `None` selects every name, and under `MATCH` a name also
+    /// selects the `*` bindings.
     pub resource_name: Option<String>,
+    /// A [`pattern_type`](mod@pattern_type) value. Only `ANY`, `MATCH` and `LITERAL` select anything.
     pub pattern_type: i8,
+    /// The principal to select, as `User:<name>`. `None` selects every principal.
     pub principal: Option<String>,
+    /// The host to select. `None` selects every host, and only `*` matches a binding.
     pub host: Option<String>,
+    /// An [`operation`] value. `ANY` selects every operation.
     pub operation: i8,
+    /// A [`permission_type`] value. Only `ANY` and `ALLOW` select anything.
     pub permission_type: i8,
 }
 

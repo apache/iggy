@@ -35,14 +35,21 @@ pub const MAX_RESET_KEYS: usize = u8::MAX as usize;
 /// The resource an `UpdateResource` patches, tagged by its options scope code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceTarget {
+    /// Scope 1: a topic.
     Topic {
+        /// Stream, by numeric id or by name.
         stream_id: WireIdentifier,
+        /// Topic within the stream, by numeric id or by name.
         topic_id: WireIdentifier,
     },
+    /// Scope 2: a stream.
     Stream {
+        /// Stream, by numeric id or by name.
         stream_id: WireIdentifier,
     },
+    /// Scope 3: a user.
     User {
+        /// User, by numeric id or by name.
         user_id: WireIdentifier,
     },
 }
@@ -59,8 +66,11 @@ pub enum ResourceTarget {
 /// key named twice, or a key both set and reset is refused at decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateResourceRequest {
+    /// The resource to patch.
     pub target: ResourceTarget,
+    /// Keys to reset to their defaults, each named once.
     pub reset: WireResetKeys,
+    /// Keys to set. The block runs to the end of the body. A key cannot also be in `reset`.
     pub options: WireOptions,
 }
 
@@ -117,8 +127,11 @@ impl WireEncode for WireResetKeys {
     }
 
     fn encode(&self, buf: &mut BytesMut) {
-        // The constructor bounds the length to what the count byte holds.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`try_from` and `decode` keep the names within `MAX_RESET_KEYS`, which is \
+                      `u8::MAX`"
+        )]
         buf.put_u8(self.0.len() as u8);
         for name in &self.0 {
             name.encode(buf);
@@ -178,10 +191,10 @@ impl WireDecode for ResourceTarget {
         let mut position = 1;
         let target = match scope {
             OPTIONS_SCOPE_TOPIC => {
-                let (stream_id, consumed) = WireIdentifier::decode(&buf[position..])?;
-                position += consumed;
-                let (topic_id, consumed) = WireIdentifier::decode(&buf[position..])?;
-                position += consumed;
+                let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[position..])?;
+                position += stream_id_size;
+                let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[position..])?;
+                position += topic_id_size;
                 Self::Topic {
                     stream_id,
                     topic_id,
@@ -353,13 +366,16 @@ mod tests {
             reset: WireResetKeys::default(),
             options: options(&[(STRING, b"name", STRING, b"renamed")]),
         };
-        let bytes = stream.to_bytes();
+        let stream_bytes = stream.to_bytes();
         let mut expected = vec![OPTIONS_SCOPE_STREAM];
         expected.extend_from_slice(&WireIdentifier::numeric(3).to_bytes());
         expected.push(0);
         expected.extend_from_slice(stream.options.as_bytes());
-        assert_eq!(&bytes[..], expected.as_slice());
-        assert_eq!(UpdateResourceRequest::decode_from(&bytes).unwrap(), stream);
+        assert_eq!(&stream_bytes[..], expected.as_slice());
+        assert_eq!(
+            UpdateResourceRequest::decode_from(&stream_bytes).unwrap(),
+            stream
+        );
 
         let user = UpdateResourceRequest {
             target: ResourceTarget::User {
@@ -371,8 +387,11 @@ mod tests {
                 (STRING, b"username", STRING, b"alice2"),
             ]),
         };
-        let bytes = user.to_bytes();
-        assert_eq!(UpdateResourceRequest::decode_from(&bytes).unwrap(), user);
+        let user_bytes = user.to_bytes();
+        assert_eq!(
+            UpdateResourceRequest::decode_from(&user_bytes).unwrap(),
+            user
+        );
     }
 
     #[test]

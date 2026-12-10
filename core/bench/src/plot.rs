@@ -135,7 +135,9 @@ fn save_chart(
     width: u64,
     height: u64,
 ) -> std::io::Result<()> {
-    let parent = Path::new(output_directory).parent().unwrap();
+    let parent = Path::new(output_directory).parent().ok_or_else(|| {
+        std::io::Error::other(format!("Output directory {output_directory} has no parent"))
+    })?;
     std::fs::create_dir_all(parent)?;
     let full_output_path = Path::new(output_directory).join(format!("{file_name}.html"));
 

@@ -19,9 +19,14 @@ use crate::args::common::ListMode;
 use clap::{Args, Subcommand};
 use iggy_cli::commands::binary_context::common::ContextConfig;
 use iggy_common::ArgsOptional;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ContextAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum ContextAction {
     /// List all contexts
     ///
     /// Examples
@@ -73,21 +78,21 @@ pub(crate) enum ContextAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ContextListArgs {
+pub struct ContextListArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ContextUseArgs {
+pub struct ContextUseArgs {
     /// Name of the context to use
     #[arg(value_parser = clap::value_parser!(String))]
     pub(crate) context_name: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ContextCreateArgs {
+pub struct ContextCreateArgs {
     /// Name of the context to create
     #[arg(value_parser = clap::value_parser!(String))]
     pub(crate) context_name: String,
@@ -133,7 +138,7 @@ pub(crate) struct ContextCreateArgs {
 
 impl From<ContextCreateArgs> for ContextConfig {
     fn from(args: ContextCreateArgs) -> Self {
-        ContextConfig {
+        Self {
             username: args.username,
             password: args.password,
             token: args.token,
@@ -146,20 +151,20 @@ impl From<ContextCreateArgs> for ContextConfig {
                 tcp_tls_enabled: args.tcp_tls_enabled,
                 ..Default::default()
             },
-            extra: Default::default(),
+            extra: BTreeMap::default(),
         }
     }
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ContextDeleteArgs {
+pub struct ContextDeleteArgs {
     /// Name of the context to delete
     #[arg(value_parser = clap::value_parser!(String))]
     pub(crate) context_name: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ContextShowArgs {
+pub struct ContextShowArgs {
     /// Name of the context to show
     #[arg(value_parser = clap::value_parser!(String))]
     pub(crate) context_name: String,
