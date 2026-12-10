@@ -44,8 +44,8 @@ use crate::bridge::error::BridgeError;
 /// Time after the wait for Iggy to read and answer. The SDK leaves the same.
 const ANSWER_ROOM: Duration = Duration::from_secs(10);
 
-/// The starts of each record wait in flight, and when it was sent, by a number of its own.
-type WaitsInFlight = HashMap<u64, (Vec<(u32, u64)>, Instant)>;
+/// The starts of each record wait in flight, by a number of its own.
+type WaitsInFlight = HashMap<u64, Vec<(u32, u64)>>;
 
 /// The Iggy client of the record waits, and their places.
 pub(super) struct RecordWaits {
@@ -86,7 +86,7 @@ impl RecordWaits {
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, (starts.to_vec(), Instant::now()));
+            .insert(id, starts.to_vec());
         InFlight { waits: self, id }
     }
 }
@@ -120,7 +120,8 @@ pub struct Arrivals {
     pub histories: Vec<(u32, u64)>,
     /// Each partition that another Iggy node serves now. The SDK looks their routes up again.
     pub moved: Vec<u32>,
-    /// Each partition that Iggy refused for another reason.
+    /// Each partition that Iggy refused for another reason, as `TransientNotAccepted` from a
+    /// primary that cannot serve it for now. Its route stands.
     pub refused: Vec<(u32, IggyError)>,
 }
 
@@ -159,9 +160,7 @@ impl Arrivals {
                         arrivals.advanced.push((partition, section.next_offset));
                     }
                 }
-                Err(IggyError::NotPrimary | IggyError::TransientNotAccepted) => {
-                    arrivals.moved.push(partition);
-                }
+                Err(IggyError::NotPrimary) => arrivals.moved.push(partition),
                 Err(error) => arrivals.refused.push((partition, error)),
             }
         }
@@ -212,9 +211,15 @@ impl IggyBridge {
         )
     }
 
-    /// How many record watches one Kafka connection can start: a quarter of the places, and at
-    /// least 1 while record waits are on. A connection that waits on many topics then leaves
-    /// places for the others.
+    /// Whether the gateway holds record waits: `IGGY_KAFKA_RECORD_WAITS` is not 0.
+    #[must_use]
+    pub const fn record_waits_on(&self) -> bool {
+        self.record_waits.limit > 0
+    }
+
+    /// How many places of record waits the watches that one Kafka connection starts can take: a
+    /// quarter of them, and at least 1 while record waits are on. A connection that waits on many
+    /// topics then leaves places for the others.
     #[must_use]
     pub fn record_watches_per_connection(&self) -> usize {
         match self.record_waits.limit {
@@ -223,16 +228,16 @@ impl IggyBridge {
         }
     }
 
-    /// The starts of each record wait in flight now, and how long ago it was sent.
+    /// The starts of each record wait in flight now.
     #[doc(hidden)]
     #[must_use]
-    pub fn record_waits_in_flight(&self) -> Vec<(Vec<(u32, u64)>, Duration)> {
+    pub fn record_waits_in_flight(&self) -> Vec<Vec<(u32, u64)>> {
         self.record_waits
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .map(|(starts, sent)| (starts.clone(), sent.elapsed()))
+            .cloned()
             .collect()
     }
 
@@ -412,13 +417,23 @@ mod tests {
                 refused(2, IggyError::Unauthorized),
             ],
         );
-        assert_eq!(arrivals.moved, vec![0, 1]);
+        assert_eq!(
+            arrivals.moved,
+            vec![0],
+            "only a new primary moves a partition"
+        );
         let refusals: Vec<(u32, u32)> = arrivals
             .refused
             .iter()
             .map(|(partition, error)| (*partition, error.as_code()))
             .collect();
-        assert_eq!(refusals, vec![(2, IggyError::Unauthorized.as_code())]);
+        assert_eq!(
+            refusals,
+            vec![
+                (1, IggyError::TransientNotAccepted.as_code()),
+                (2, IggyError::Unauthorized.as_code())
+            ]
+        );
         assert_eq!(arrivals.records, Vec::new());
         assert_eq!(
             arrivals.histories,
@@ -442,13 +457,8 @@ mod tests {
     fn given_a_wait_sent_should_list_it_until_it_ends() {
         let waits = RecordWaits::new(1);
         let sent = waits.sent(&[(0, 5)]);
-        let listed: Vec<Vec<(u32, u64)>> = waits
-            .in_flight
-            .lock()
-            .unwrap()
-            .values()
-            .map(|(starts, _)| starts.clone())
-            .collect();
+        let listed: Vec<Vec<(u32, u64)>> =
+            waits.in_flight.lock().unwrap().values().cloned().collect();
         assert_eq!(listed, vec![vec![(0, 5)]]);
         drop(sent);
         assert!(waits.in_flight.lock().unwrap().is_empty());
@@ -465,5 +475,7 @@ mod tests {
         assert_eq!(bridge(2).record_watches_per_connection(), 1);
         assert_eq!(bridge(0).record_watches_per_connection(), 0, "off");
         assert_eq!(bridge(0).record_wait_use(), (0, 0));
+        assert!(!bridge(0).record_waits_on());
+        assert!(bridge(1).record_waits_on());
     }
 }

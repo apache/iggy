@@ -842,9 +842,9 @@ Limits:
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
   partitions with the same Iggy primary. A record wakes only the Fetches that wait on its
   partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (32) of these record waits, on 1
-  more Iggy client. The Fetches of one connection start the waits of at most 8 topics, a quarter
-  of that limit, so a consumer of many topics leaves room for the others. A group stays until no
-  Fetch waits on its partitions for 2 s.
+  more Iggy client. The waits that the Fetches of one connection start take at most 8 places, a
+  quarter of that limit, so a consumer of many topics leaves room for the others. A group stays
+  until no Fetch waits on its partitions for 2 s.
 - A record wait reads the record that ends it, and the Fetch that it wakes reads that record
   again. Iggy has no wait that answers with an offset only. So a wait names only the partitions
   where a Fetch waits for a new record, not the ones where the Fetches have records to read.
@@ -853,13 +853,15 @@ Limits:
   and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
   `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every waiting Fetch
   keeps to its probe rounds.
-- A topic without a record wait, or whose wait fails, sees such a write at its next probe round.
-  A round starts one probe interval, 100 ms, after the last one ended, and a probe that started
-  up to 100 ms before it counts as new. A round probes up to 100 topics of the Fetch, one after
-  another. So a Fetch of at most 100 topics sees the write within about 200 ms plus the time of
-  one round. For example, a round of 100 topics whose probes take 5 ms each takes about 500 ms. A
-  Fetch of more topics probes 100 of them per round, so each further 100 topics add about 100 ms
-  and the time of one more round.
+- A topic without a record wait, or whose wait fails, sees such a write at a probe round. A round
+  probes up to 100 topics of the Fetch, one after another. The next round starts one probe
+  interval, 100 ms, after the last one ended, and a probe that started up to 100 ms before it
+  counts as new. A write that lands just after the probe of its topic waits for the rest of that
+  round, the interval and the next round. So a Fetch of at most 100 topics sees the write within
+  about 200 ms plus the time of two rounds. For example, with 100 topics whose probes take 5 ms
+  each, a round takes about 500 ms, and the write shows within about 1.2 s. A Fetch of more topics
+  probes 100 of them per round, so each further 100 topics add about 100 ms and the time of one
+  more round.
 
 ### Connection config
 

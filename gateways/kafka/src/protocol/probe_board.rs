@@ -44,9 +44,34 @@ pub const SEEN_TTL: Duration = Duration::from_secs(1);
 /// The board sweeps no map smaller than this.
 const MIN_SWEEP: usize = 1024;
 
-/// The Fetches that wait on one partition, by the offset that each reads from, each with its
-/// wake.
-type PartitionWaits = BTreeMap<u64, Vec<Arc<Notify>>>;
+/// The Fetches that wait on one partition, by the offset that each reads from.
+type PartitionWaits = BTreeMap<u64, Vec<Waiter>>;
+
+/// Where a Fetch waits on one partition. See [`ProbeBoard::wait_on`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitFrom {
+    pub partition: u32,
+    /// The offset that the Fetch reads from.
+    pub offset: u64,
+    /// The history of the partition in the probe of the Fetch. See
+    /// [`SeenEnd::incarnation`].
+    pub incarnation: u64,
+}
+
+/// Where the record watch can start on one partition at the earliest: past the records that
+/// retention removed, in one history of the partition. See [`TopicWatch::wanted`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Floor {
+    pub partition: u32,
+    pub offset: u64,
+    pub incarnation: u64,
+}
+
+/// A Fetch that waits on a partition: the history in its probe, and its wake.
+struct Waiter {
+    incarnation: u64,
+    wake: Arc<Notify>,
+}
 
 /// A probe, and when its `get_topic` started.
 #[derive(Debug)]
@@ -272,22 +297,22 @@ impl ProbeBoard {
         self.topic(topic).written.subscribe()
     }
 
-    /// Registers a Fetch that waits on `partitions` of `topic`, each with the offset that it
-    /// reads from, until the guard drops. A record watch of the topic waits from those offsets,
-    /// and notifies `wake` when it sees a record past one.
-    pub fn wait_on(
-        &self,
-        topic: &str,
-        partitions: Vec<(u32, u64)>,
-        wake: &Arc<Notify>,
-    ) -> WaitGuard {
+    /// Registers a Fetch that waits on `partitions` of `topic` until the guard drops. A record
+    /// watch of the topic waits from their offsets, and notifies `wake` when it sees a record
+    /// past one, in the same history of the partition.
+    pub fn wait_on(&self, topic: &str, partitions: Vec<WaitFrom>, wake: &Arc<Notify>) -> WaitGuard {
         let topic = self.topic(topic);
         let now = Instant::now();
+        // The end of each partition that keeps a Fetch out of the wait: a fresh one of its history.
         let ends: Vec<u64> = {
             let seen = topic.seen.lock().unwrap_or_else(PoisonError::into_inner);
             let ends = partitions
                 .iter()
-                .map(|(partition, _)| fresh_end(&seen, *partition, now).map_or(0, |(end, _)| end))
+                .map(|from| {
+                    fresh_end(&seen, from.partition, now)
+                        .filter(|(end, _)| end.incarnation == from.incarnation)
+                        .map_or(0, |(end, _)| end.end)
+                })
                 .collect();
             drop(seen);
             ends
@@ -295,12 +320,19 @@ impl ProbeBoard {
         let mut lower = false;
         {
             let mut waits = topic.waits.lock().unwrap_or_else(PoisonError::into_inner);
-            for (&(partition, offset), &end) in partitions.iter().zip(&ends) {
-                let offsets = waits.entry(partition).or_default();
-                // The watch waits from the lowest offset at or past the end, so only a lower one
-                // moves its start. A Fetch below the end has records to read.
-                lower |= offset >= end && offsets.range(end..=offset).next().is_none();
-                offsets.entry(offset).or_default().push(Arc::clone(wake));
+            for (from, &end) in partitions.iter().zip(&ends) {
+                let offsets = waits.entry(from.partition).or_default();
+                // The watch waits from the lowest offset of each history at or past its end, so
+                // only a lower one moves its start. A Fetch below the end has records to read.
+                lower |= from.offset >= end
+                    && !offsets
+                        .range(end..=from.offset)
+                        .flat_map(|(_, waiters)| waiters)
+                        .any(|waiter| waiter.incarnation == from.incarnation);
+                offsets.entry(from.offset).or_default().push(Waiter {
+                    incarnation: from.incarnation,
+                    wake: Arc::clone(wake),
+                });
             }
             drop(waits);
         }
@@ -380,24 +412,24 @@ fn fresh_end(
     seen: &HashMap<u32, (SeenEnd, Instant)>,
     partition: u32,
     now: Instant,
-) -> Option<(u64, Instant)> {
+) -> Option<(SeenEnd, Instant)> {
     let &(end, at) = seen.get(&partition)?;
     let expires = at + SEEN_TTL;
-    (now < expires).then_some((end.end, expires))
+    (now < expires).then_some((end, expires))
 }
 
 /// A Fetch that waits on partitions of a topic. Dropping it ends the wait. See
 /// [`ProbeBoard::wait_on`].
 pub struct WaitGuard {
     topic: Arc<Topic>,
-    partitions: Vec<(u32, u64)>,
+    partitions: Vec<WaitFrom>,
     wake: Arc<Notify>,
 }
 
 impl WaitGuard {
-    /// The partitions that the Fetch waits on, each with the offset that it reads from.
+    /// Where the Fetch waits on each partition.
     #[must_use]
-    pub fn partitions(&self) -> &[(u32, u64)] {
+    pub fn partitions(&self) -> &[WaitFrom] {
         &self.partitions
     }
 }
@@ -409,20 +441,23 @@ impl Drop for WaitGuard {
             .waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (partition, offset) in &self.partitions {
-            let Some(offsets) = waits.get_mut(partition) else {
+        for from in &self.partitions {
+            let Some(offsets) = waits.get_mut(&from.partition) else {
                 continue;
             };
-            if let Some(wakes) = offsets.get_mut(offset) {
-                if let Some(at) = wakes.iter().position(|wake| Arc::ptr_eq(wake, &self.wake)) {
-                    wakes.swap_remove(at);
+            if let Some(waiters) = offsets.get_mut(&from.offset) {
+                if let Some(at) = waiters
+                    .iter()
+                    .position(|waiter| Arc::ptr_eq(&waiter.wake, &self.wake))
+                {
+                    waiters.swap_remove(at);
                 }
-                if wakes.is_empty() {
-                    offsets.remove(offset);
+                if waiters.is_empty() {
+                    offsets.remove(&from.offset);
                 }
             }
             if offsets.is_empty() {
-                waits.remove(partition);
+                waits.remove(&from.partition);
             }
         }
     }
@@ -448,15 +483,15 @@ pub struct TopicWatch {
 }
 
 impl TopicWatch {
-    /// Where to wait on each partition of `group`, given with its floor: the offset past the
-    /// records that retention removed. A partition waits from the lowest offset that a Fetch reads
-    /// it from, and at least from its floor.
+    /// Where to wait on each partition of `group`, given by its floor: from the lowest offset
+    /// that a Fetch reads it from, and at least from the floor in the history of that Fetch.
     ///
-    /// A Fetch below an end that a wait saw within [`SEEN_TTL`] has records to read, so it needs
-    /// no wait. A Fetch that waits on, for more bytes, waits again past that end.
+    /// A Fetch below an end of its own history that a wait saw within [`SEEN_TTL`] has records to
+    /// read, so it needs no wait. A Fetch that waits on, for more bytes, waits again past that
+    /// end. An end of another history keeps no Fetch out, as after the topic was made again.
     #[must_use]
-    pub fn wanted(&self, group: &[(u32, u64)], now: Instant) -> Wanted {
-        let ends: Vec<Option<(u64, Instant)>> = {
+    pub fn wanted(&self, group: &[Floor], now: Instant) -> Wanted {
+        let ends: Vec<Option<(SeenEnd, Instant)>> = {
             let seen = self
                 .topic
                 .seen
@@ -464,7 +499,7 @@ impl TopicWatch {
                 .unwrap_or_else(PoisonError::into_inner);
             let ends = group
                 .iter()
-                .map(|&(partition, _)| fresh_end(&seen, partition, now))
+                .map(|floor| fresh_end(&seen, floor.partition, now))
                 .collect();
             drop(seen);
             ends
@@ -475,19 +510,36 @@ impl TopicWatch {
             .waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (&(partition, floor), end) in group.iter().zip(ends) {
-            let Some(offsets) = waits.get(&partition) else {
+        for (floor, end) in group.iter().zip(ends) {
+            let Some(offsets) = waits.get(&floor.partition) else {
                 continue;
             };
             wanted.waited_on = true;
-            let (from, expires) = end.map_or((0, None), |(end, expires)| (end, Some(expires)));
-            if let Some((&lowest, _)) = offsets.range(from..).next() {
-                wanted.starts.push((partition, lowest.max(floor)));
+            let mut start: Option<u64> = None;
+            for (&offset, waiters) in offsets {
+                // Each later offset starts later.
+                if start.is_some_and(|start| offset >= start) {
+                    break;
+                }
+                for waiter in waiters {
+                    if let Some((seen, expires)) = end
+                        && seen.incarnation == waiter.incarnation
+                        && offset < seen.end
+                    {
+                        let recheck_at = wanted.recheck_at.map_or(expires, |at| at.min(expires));
+                        wanted.recheck_at = Some(recheck_at);
+                        continue;
+                    }
+                    let from = if floor.incarnation == waiter.incarnation {
+                        offset.max(floor.offset)
+                    } else {
+                        offset
+                    };
+                    start = Some(start.map_or(from, |start| start.min(from)));
+                }
             }
-            if let Some(expires) = expires
-                && offsets.range(..from).next().is_some()
-            {
-                wanted.recheck_at = Some(wanted.recheck_at.map_or(expires, |at| at.min(expires)));
+            if let Some(start) = start {
+                wanted.starts.push((floor.partition, start));
             }
         }
         drop(waits);
@@ -533,7 +585,7 @@ impl TopicWatch {
     }
 
     /// Marks the end of each partition in `ends`, which a record wait saw, and wakes the Fetches
-    /// that wait on one of those partitions from an offset below its end.
+    /// that wait on one of those partitions from an offset below its end, in the same history.
     ///
     /// Within one history an end never goes back. An end of another history replaces it.
     pub fn observe(&self, ends: &[SeenEnd]) {
@@ -572,8 +624,9 @@ impl TopicWatch {
             let Some(offsets) = waits.get(&end.partition) else {
                 continue;
             };
-            for wake in offsets.range(..end.end).flat_map(|(_, wakes)| wakes) {
-                wake.notify_one();
+            let waiters = offsets.range(..end.end).flat_map(|(_, waiters)| waiters);
+            for waiter in waiters.filter(|waiter| waiter.incarnation == end.incarnation) {
+                waiter.wake.notify_one();
             }
         }
         drop(waits);
@@ -846,6 +899,24 @@ mod tests {
         Arc::new(Notify::new())
     }
 
+    /// A Fetch that waits on `partition` from `offset`, in history 1.
+    fn from(partition: u32, offset: u64) -> WaitFrom {
+        WaitFrom {
+            partition,
+            offset,
+            incarnation: 1,
+        }
+    }
+
+    /// The floor of `partition` at `offset`, in history 1.
+    fn floor(partition: u32, offset: u64) -> Floor {
+        Floor {
+            partition,
+            offset,
+            incarnation: 1,
+        }
+    }
+
     fn seen(partition: u32, end: u64) -> SeenEnd {
         SeenEnd {
             partition,
@@ -866,7 +937,7 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         // A Fetch that waits now finds the watch running and starts none.
-        let wait = board.wait_on("a", vec![(0, 5)], &wake());
+        let wait = board.wait_on("a", vec![from(0, 5)], &wake());
         let started = AtomicUsize::new(0);
         let running = board.watch("a", |_| {
             started.fetch_add(1, Ordering::SeqCst);
@@ -914,7 +985,7 @@ mod tests {
 
         let (seen, _wait) = tokio::join!(watch.until_waiting(Duration::from_secs(60)), async {
             sleep(Duration::from_millis(10)).await;
-            board.wait_on("a", vec![(0, 0)], &wake())
+            board.wait_on("a", vec![from(0, 0)], &wake())
         });
         assert!(seen);
         assert!(watch.waiting());
@@ -925,9 +996,9 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let now = Instant::now();
-        let first = board.wait_on("a", vec![(0, 7), (1, 3)], &wake());
-        let second = board.wait_on("a", vec![(0, 5)], &wake());
-        let wanted = watch.wanted(&[(0, 0), (1, 4), (2, 0)], now);
+        let first = board.wait_on("a", vec![from(0, 7), from(1, 3)], &wake());
+        let second = board.wait_on("a", vec![from(0, 5)], &wake());
+        let wanted = watch.wanted(&[floor(0, 0), floor(1, 4), floor(2, 0)], now);
         assert_eq!(
             wanted.starts,
             vec![(0, 5), (1, 4)],
@@ -937,9 +1008,12 @@ mod tests {
         assert_eq!(watch.waited_on(), vec![0, 1]);
 
         drop(second);
-        assert_eq!(watch.wanted(&[(0, 0)], now).starts, vec![(0, 7)]);
+        assert_eq!(watch.wanted(&[floor(0, 0)], now).starts, vec![(0, 7)]);
         drop(first);
-        assert_eq!(watch.wanted(&[(0, 0), (1, 0)], now), Wanted::default());
+        assert_eq!(
+            watch.wanted(&[floor(0, 0), floor(1, 0)], now),
+            Wanted::default()
+        );
         assert!(!watch.waiting());
     }
 
@@ -947,19 +1021,19 @@ mod tests {
     async fn given_a_fetch_below_a_seen_end_should_leave_it_out_until_the_end_expires() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        let reading = board.wait_on("a", vec![(0, 5)], &wake());
+        let reading = board.wait_on("a", vec![from(0, 5)], &wake());
         watch.observe(&[seen(0, 9)]);
         let now = Instant::now();
-        let wanted = watch.wanted(&[(0, 0)], now);
+        let wanted = watch.wanted(&[floor(0, 0)], now);
         assert_eq!(wanted.starts, Vec::new(), "it has records to read");
         assert!(wanted.waited_on);
         assert_eq!(wanted.recheck_at, Some(now + SEEN_TTL));
 
-        let waits_on = board.wait_on("a", vec![(0, 9)], &wake());
-        assert_eq!(watch.wanted(&[(0, 0)], now).starts, vec![(0, 9)]);
+        let waits_on = board.wait_on("a", vec![from(0, 9)], &wake());
+        assert_eq!(watch.wanted(&[floor(0, 0)], now).starts, vec![(0, 9)]);
         drop(waits_on);
         let later = now + SEEN_TTL;
-        assert_eq!(watch.wanted(&[(0, 0)], later).starts, vec![(0, 5)]);
+        assert_eq!(watch.wanted(&[floor(0, 0)], later).starts, vec![(0, 5)]);
         drop(reading);
     }
 
@@ -970,7 +1044,7 @@ mod tests {
         let new_waits = |offset| {
             let mut new_waits = Box::pin(watch.new_waits());
             new_waits.as_mut().enable();
-            let wait = board.wait_on("a", vec![(0, offset)], &wake());
+            let wait = board.wait_on("a", vec![from(0, offset)], &wake());
             (futures::FutureExt::now_or_never(new_waits).is_some(), wait)
         };
         let (first, _first) = new_waits(5);
@@ -991,9 +1065,9 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let (behind, caught_up, other) = (wake(), wake(), wake());
-        let _behind = board.wait_on("a", vec![(0, 5)], &behind);
-        let _caught_up = board.wait_on("a", vec![(0, 9)], &caught_up);
-        let _other = board.wait_on("a", vec![(1, 0)], &other);
+        let _behind = board.wait_on("a", vec![from(0, 5)], &behind);
+        let _caught_up = board.wait_on("a", vec![from(0, 9)], &caught_up);
+        let _other = board.wait_on("a", vec![from(1, 0)], &other);
 
         watch.observe(&[seen(0, 9)]);
         assert!(woken(&behind));
@@ -1011,6 +1085,40 @@ mod tests {
             "an end never goes back"
         );
         assert_eq!(board.seen("a", later + SEEN_TTL), Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_fetch_of_a_new_history_should_wait_past_no_end_or_floor_of_the_old_one() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        watch.observe(&[seen(0, 50)]);
+        let (old, new) = (wake(), wake());
+        let _old = board.wait_on("a", vec![from(0, 10)], &old);
+
+        let mut new_waits = Box::pin(watch.new_waits());
+        new_waits.as_mut().enable();
+        let recreated = WaitFrom {
+            incarnation: 2,
+            ..from(0, 0)
+        };
+        let _new = board.wait_on("a", vec![recreated], &new);
+        assert!(
+            futures::FutureExt::now_or_never(new_waits).is_some(),
+            "a new wait at once"
+        );
+        let wanted = watch.wanted(&[floor(0, 30)], Instant::now());
+        assert_eq!(
+            wanted.starts,
+            vec![(0, 0)],
+            "the old end and floor keep it out of nothing"
+        );
+
+        watch.observe(&[seen(0, 60)]);
+        assert!(woken(&old));
+        assert!(
+            !woken(&new),
+            "a record of the old history wakes no Fetch of the new one"
+        );
     }
 
     #[tokio::test]

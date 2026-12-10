@@ -55,7 +55,7 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, COPY_OFF_WORKER_BYTES, decode_guarded, decode_request, encode_message,
     off_worker, respond_or_close,
 };
-use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, WaitGuard};
+use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, WaitFrom, WaitGuard};
 use crate::protocol::record_watch;
 use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
@@ -314,16 +314,25 @@ fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
     (start..start + MAX_ROUND_TOPICS.min(count)).map(move |topic| topic % count)
 }
 
+/// Whether `page` comes from another history of its partition than `probe`, as when the topic
+/// was deleted and made again under its name between the two. A history of 0 is unknown.
+fn other_history(page: &PolledMessages, probe: PartitionProbe) -> bool {
+    let incarnation = page.context().incarnation;
+    incarnation != 0 && probe.incarnation != 0 && incarnation != probe.incarnation
+}
+
 /// Raises `in_hand` to the ends of partitions that a record wait saw past it, in the same
 /// partition history. In a cluster, the probe can read a node that lags, and the read then gets
-/// the records from the primary.
-fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[SeenEnd]) {
+/// the records from the primary. Whether it raised a watermark.
+fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[SeenEnd]) -> bool {
     let Ok(in_hand) = in_hand else {
-        return;
+        return false;
     };
-    if let Some(raised) = in_hand.probe.with_ends(seen) {
-        in_hand.probe = Arc::new(raised);
-    }
+    let Some(raised) = in_hand.probe.with_ends(seen) else {
+        return false;
+    };
+    in_hand.probe = Arc::new(raised);
+    true
 }
 
 /// Waits for the next gateway write to any of the topics behind `writes`, then returns the topics
@@ -447,25 +456,30 @@ impl<'a> Fetch<'a> {
                 let mut in_hand = snapshot.map_or(Err(ERROR_NOT_LEADER_OR_FOLLOWER), |snapshot| {
                     readable(&snapshot, now)
                 });
-                raise_to_seen(&mut in_hand, &board.seen(topic, now));
+                if self.bridge.record_waits_on() {
+                    raise_to_seen(&mut in_hand, &board.seen(topic, now));
+                }
                 in_hand
             })
             .collect()
     }
 
-    /// The offset that each partition that waits waits from, by topic: its fetch offset, or the
-    /// end of its probe past it, since a Fetch that still waits there wants more records. `held`
-    /// marks the partitions that do not wait.
-    fn wait_offsets(&self, held: &[bool], probes: &Probes) -> Vec<Vec<(u32, u64)>> {
-        let mut waits: Vec<Vec<(u32, u64)>> = vec![Vec::new(); self.topics.len()];
+    /// Where each partition that waits waits from, by topic: its fetch offset, or the end of its
+    /// probe past it, since a Fetch that still waits there wants more records. Each with the
+    /// history of the partition in the probe. `held` marks the partitions that do not wait.
+    fn wait_offsets(&self, held: &[bool], probes: &Probes) -> Vec<Vec<WaitFrom>> {
+        let mut waits: Vec<Vec<WaitFrom>> = vec![Vec::new(); self.topics.len()];
         for (want, _) in self.wanted.iter().zip(held).filter(|&(_, &held)| !held) {
             if let (Ok(at), Ok(offset)) = (&want.probe_at, u64::try_from(want.fetch_offset)) {
-                let end = probes[at.topic]
+                let probe = probes[at.topic]
                     .as_ref()
                     .ok()
-                    .and_then(|in_hand| in_hand.probe.get(at.index))
-                    .map_or(0, |probe| probe.high_watermark);
-                waits[at.topic].push((at.index, offset.max(end)));
+                    .and_then(|in_hand| in_hand.probe.get(at.index));
+                waits[at.topic].push(WaitFrom {
+                    partition: at.index,
+                    offset: offset.max(probe.map_or(0, |probe| probe.high_watermark)),
+                    incarnation: probe.map_or(0, |probe| probe.incarnation),
+                });
             }
         }
         waits
@@ -575,15 +589,19 @@ impl<'a> Fetch<'a> {
             .collect();
         let wake = Arc::new(Notify::new());
         let mut waits = BTreeMap::new();
-        self.wait_on(&mut waits, held, &probes, &wake);
-        // After the waits, so a watch that ends meanwhile sees them. While no place is free, the
-        // other topics keep to the probe rounds. See `record_watch`.
-        let shares = self
-            .connection
-            .record_watch_shares(self.bridge.record_watches_per_connection());
-        for &topic in waits.keys() {
-            if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
-                break;
+        // With record waits off, no watch marks an end or wakes a Fetch.
+        let watched = self.bridge.record_waits_on();
+        if watched {
+            self.wait_on(&mut waits, held, &probes, &wake);
+            // After the waits, so a watch that ends meanwhile sees them. While no place is free,
+            // the other topics keep to the probe rounds. See `record_watch`.
+            let shares = self
+                .connection
+                .record_watch_shares(self.bridge.record_watches_per_connection());
+            for &topic in waits.keys() {
+                if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
+                    break;
+                }
             }
         }
         let mut missed = writes_since(&writes, probed_since);
@@ -591,11 +609,11 @@ impl<'a> Fetch<'a> {
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
         let mut round_at = (Instant::now() + board.interval()).min(wait_until);
         // A record that a watch saw before the waits were on the board marked its end there.
-        let mut seen_first = true;
+        let mut seen_first = watched;
         while Instant::now() < wait_until {
             let cause = if seen_first {
                 seen_first = false;
-                Woke::Seen
+                Woke::Missed
             } else if missed.is_empty() {
                 tokio::select! {
                     () = sleep_until(round_at) => Woke::Round,
@@ -606,9 +624,12 @@ impl<'a> Fetch<'a> {
                 Woke::Written(std::mem::take(&mut missed))
             };
             let timed = matches!(cause, Woke::Round);
+            // The probes in hand already fell short, so only a raised watermark can make the
+            // first look ready. Their size estimate can reach `min_bytes` while the read did not.
+            let first = matches!(cause, Woke::Missed);
             // A write needs a probe that started after it. A round needs one newer than the last.
             let due = match cause {
-                Woke::Seen => Vec::new(),
+                Woke::Missed | Woke::Seen => Vec::new(),
                 Woke::Written(written) => written,
                 Woke::Round => {
                     turn += 1;
@@ -629,13 +650,18 @@ impl<'a> Fetch<'a> {
                 round_at = (Instant::now() + board.interval()).min(wait_until);
             }
             let now = Instant::now();
+            let mut raised = false;
             for &topic in waits.keys() {
-                raise_to_seen(&mut probes[topic], &board.seen(self.topics[topic], now));
+                raised |= raise_to_seen(&mut probes[topic], &board.seen(self.topics[topic], now));
             }
-            if ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
+            if (raised || !first)
+                && ready(&self.wanted, held, &probes, self.response_bytes, min_bytes)
+            {
                 break;
             }
-            self.wait_on(&mut waits, held, &probes, &wake);
+            if watched {
+                self.wait_on(&mut waits, held, &probes, &wake);
+            }
         }
         drop(waits);
         probes
@@ -649,6 +675,8 @@ impl<'a> Fetch<'a> {
 
 /// What woke a waiting Fetch.
 enum Woke {
+    /// Nothing: the first look, for records that a watch saw before the Fetch waited.
+    Missed,
     /// A record watch saw a record past a partition that the Fetch waits on.
     Seen,
     /// Gateway writes to these topics, each with the time that it ended.
@@ -1134,6 +1162,15 @@ impl<'a> Reader<'a> {
                     )
                     .await;
                 match page {
+                    // The topic was made again under its name since the probe. Its pages and the
+                    // high watermark of the probe must not mix, so the consumer reads it again.
+                    Page::Polled(Ok(page)) if other_history(&page, probe) => {
+                        if polled.messages.is_empty() {
+                            let code = ERROR_NOT_LEADER_OR_FOLLOWER;
+                            return Read::Done(refused(want.partition, code));
+                        }
+                        break;
+                    }
                     Page::Stalled if polled.messages.is_empty() => {
                         return Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER));
                     }
@@ -1229,6 +1266,10 @@ impl<'a> Reader<'a> {
         match page {
             Page::Unread => Read::Done(unread),
             Page::Stalled => Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER)),
+            // As in `Self::read`.
+            Page::Polled(Ok(page)) if other_history(&page, probe) => {
+                Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER))
+            }
             Page::Polled(Err(error)) => Read::Done(self.refuse(want, at, offset, &error)),
             Page::Polled(Ok(page)) if !page.messages.is_empty() => {
                 let mut polled = Polled::new(offset, probe.high_watermark);

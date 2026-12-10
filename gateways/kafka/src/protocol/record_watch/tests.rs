@@ -19,12 +19,14 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use iggy::prelude::IggyError;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::bridge::iggy_bridge::SeenEnd;
+use crate::protocol::probe_board::WaitFrom;
 
 const TOPIC: &str = "orders";
 
@@ -180,6 +182,18 @@ impl RecordSource for Arc<Fake> {
     }
 }
 
+/// A Fetch that waits on each partition from its offset, in history 1.
+fn from(offsets: &[(u32, u64)]) -> Vec<WaitFrom> {
+    offsets
+        .iter()
+        .map(|&(partition, offset)| WaitFrom {
+            partition,
+            offset,
+            incarnation: 1,
+        })
+        .collect()
+}
+
 /// A Fetch's wake.
 fn wake() -> Arc<Notify> {
     Arc::new(Notify::new())
@@ -238,7 +252,7 @@ async fn given_a_waiting_fetch_should_wait_from_its_offsets_and_wake_it_at_a_rec
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 1)], 1);
     let fetch = wake();
-    let _wait = board.wait_on(TOPIC, vec![(0, 5), (1, 2)], &fetch);
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5), (1, 2)]), &fetch);
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
     assert_eq!(
@@ -258,7 +272,7 @@ async fn given_a_waiting_fetch_should_wait_from_its_offsets_and_wake_it_at_a_rec
 async fn given_a_record_that_the_fetch_reads_should_wait_again_once_a_fetch_waits_past_it() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let first = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let first = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
@@ -271,7 +285,7 @@ async fn given_a_record_that_the_fetch_reads_should_wait_again_once_a_fetch_wait
     );
 
     drop(first);
-    let _next = board.wait_on(TOPIC, vec![(0, 8)], &wake());
+    let _next = board.wait_on(TOPIC, from(&[(0, 8)]), &wake());
     fake.until_waits(2).await;
     assert_eq!(fake.starts()[1], vec![(0, 8)]);
 }
@@ -281,7 +295,7 @@ async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it_and_wa
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
     let fetch = wake();
-    let _wait = board.wait_on(TOPIC, vec![(0, 0)], &fetch);
+    let _wait = board.wait_on(TOPIC, from(&[(0, 0)]), &fetch);
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
@@ -297,7 +311,7 @@ async fn given_a_start_that_moved_on_without_a_record_should_wait_past_it_and_wa
 async fn given_an_advance_should_keep_it_until_the_partition_history_changes() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let _wait = board.wait_on(TOPIC, vec![(0, 0)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 0)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
@@ -327,7 +341,7 @@ async fn given_an_advance_should_keep_it_until_the_partition_history_changes() {
 async fn given_waits_that_end_early_with_nothing_should_pause_more_each_time() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let _wait = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
@@ -353,7 +367,7 @@ async fn given_waits_that_end_early_with_nothing_should_pause_more_each_time() {
 async fn given_two_primaries_when_one_wait_fails_should_keep_the_other_waiting() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 2)], 2);
-    let _wait = board.wait_on(TOPIC, vec![(0, 5), (1, 5)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5), (1, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(2).await;
     assert_eq!(fake.in_flight.load(Ordering::SeqCst), 2);
@@ -378,7 +392,7 @@ async fn given_two_primaries_when_one_wait_fails_should_keep_the_other_waiting()
 async fn given_a_partition_that_moved_should_regroup_it_alone() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 1)], 2);
-    let _wait = board.wait_on(TOPIC, vec![(0, 5), (1, 5)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5), (1, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
@@ -407,15 +421,15 @@ async fn given_a_partition_that_moved_should_regroup_it_alone() {
 async fn given_fetches_that_come_one_by_one_on_one_primary_should_share_one_wait() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 1), (2, 1)], 3);
-    let _first = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let _first = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
     assert_eq!(fake.starts(), vec![vec![(0, 5)]], "not partition 1");
 
-    let _second = board.wait_on(TOPIC, vec![(1, 9)], &wake());
+    let _second = board.wait_on(TOPIC, from(&[(1, 9)]), &wake());
     fake.until_waits(2).await;
     let joined = Instant::now();
-    let _third = board.wait_on(TOPIC, vec![(2, 4)], &wake());
+    let _third = board.wait_on(TOPIC, from(&[(2, 4)]), &wake());
     fake.until_waits(3).await;
     let merged = &fake.waits()[2];
     assert_eq!(merged.0, vec![(0, 5), (1, 9), (2, 4)]);
@@ -433,7 +447,7 @@ async fn given_fetches_that_come_one_by_one_on_one_primary_should_share_one_wait
 async fn given_a_partition_that_had_the_last_record_should_name_it_last() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 1)], 1);
-    let first = board.wait_on(TOPIC, vec![(0, 5), (1, 5)], &wake());
+    let first = board.wait_on(TOPIC, from(&[(0, 5), (1, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
     assert_eq!(fake.starts()[0], vec![(0, 5), (1, 5)]);
@@ -441,7 +455,7 @@ async fn given_a_partition_that_had_the_last_record_should_name_it_last() {
     fake.answer(0, Ok(records(&[(0, 6)])));
     // The consumer reads partition 0 and waits again past its record.
     drop(first);
-    let _next = board.wait_on(TOPIC, vec![(0, 6), (1, 5)], &wake());
+    let _next = board.wait_on(TOPIC, from(&[(0, 6), (1, 5)]), &wake());
     fake.until_waits(2).await;
     assert_eq!(
         fake.starts()[1],
@@ -454,15 +468,15 @@ async fn given_a_partition_that_had_the_last_record_should_name_it_last() {
 async fn given_a_partition_whose_fetch_comes_back_should_wait_on_it_again_at_once() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 1)], 1);
-    let stays = board.wait_on(TOPIC, vec![(0, 5)], &wake());
-    let leaves = board.wait_on(TOPIC, vec![(1, 5)], &wake());
+    let stays = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
+    let leaves = board.wait_on(TOPIC, from(&[(1, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
     drop(leaves);
     fake.answer(0, Ok(records(&[(0, 6)])));
     drop(stays);
-    let _stays = board.wait_on(TOPIC, vec![(0, 6)], &wake());
+    let _stays = board.wait_on(TOPIC, from(&[(0, 6)]), &wake());
     fake.until_waits(2).await;
     assert_eq!(
         fake.starts()[1],
@@ -471,7 +485,7 @@ async fn given_a_partition_whose_fetch_comes_back_should_wait_on_it_again_at_onc
     );
 
     let came_back = Instant::now();
-    let _back = board.wait_on(TOPIC, vec![(1, 5)], &wake());
+    let _back = board.wait_on(TOPIC, from(&[(1, 5)]), &wake());
     fake.until_waits(3).await;
     let waits = fake.waits();
     assert_eq!(waits[2].0, vec![(1, 5), (0, 6)]);
@@ -488,12 +502,12 @@ async fn given_a_slow_look_up_should_keep_waking_the_fetches_of_the_other_groups
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1), (1, 2)], 2);
     let fetch = wake();
-    let _first = board.wait_on(TOPIC, vec![(0, 5)], &fetch);
+    let _first = board.wait_on(TOPIC, from(&[(0, 5)]), &fetch);
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 
     let held = fake.hold_lookups();
-    let _second = board.wait_on(TOPIC, vec![(1, 5)], &wake());
+    let _second = board.wait_on(TOPIC, from(&[(1, 5)]), &wake());
     fake.until_lookups(2).await;
     fake.answer(0, Ok(records(&[(0, 6)])));
     assert!(
@@ -509,7 +523,7 @@ async fn given_a_slow_look_up_should_keep_waking_the_fetches_of_the_other_groups
 async fn given_a_paused_group_when_its_fetches_leave_should_free_its_place_before_the_pause_ends() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let wait = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let wait = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     for failures in 1..=6 {
         fake.until_waits(failures).await;
@@ -525,10 +539,65 @@ async fn given_a_paused_group_when_its_fetches_leave_should_free_its_place_befor
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_partition_that_iggy_refuses_for_now_should_hold_it_back_alone() {
+    let board = ProbeBoard::default();
+    let fake = Fake::new(&[(0, 1), (1, 1)], 1);
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5), (1, 5)]), &wake());
+    assert!(start(&fake, &board, TOPIC, &share()));
+    fake.until_waits(1).await;
+
+    let refused = || {
+        Ok(Arrivals {
+            histories: vec![(0, 1)],
+            refused: vec![(1, IggyError::TransientNotAccepted)],
+            ..Arrivals::default()
+        })
+    };
+    fake.answer(1, refused());
+    fake.until_waits(2).await;
+    fake.until_waits(3).await;
+    fake.answer(1, refused());
+    fake.until_waits(4).await;
+    fake.until_waits(5).await;
+    let waits = fake.waits();
+    assert_eq!(
+        waits[1].0,
+        vec![(0, 5)],
+        "the other partition waits on at once"
+    );
+    assert!(waits[1].1 - waits[0].1 < RETRY_PAUSE);
+    assert_eq!(
+        waits[2].0,
+        vec![(0, 5), (1, 5)],
+        "the refused one after its pause"
+    );
+    assert!(waits[2].1 - waits[1].1 >= RETRY_PAUSE);
+    assert!(
+        waits[4].1 - waits[3].1 >= RETRY_PAUSE * 2,
+        "twice as long after the next refusal"
+    );
+    assert_eq!(fake.lookups.load(Ordering::SeqCst), 1, "its route stands");
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_groups_on_many_primaries_should_charge_each_place_to_the_connection() {
+    let board = ProbeBoard::default();
+    let fake = Fake::new(&[(0, 1), (1, 2), (2, 3)], 8);
+    let connection = Arc::new(Semaphore::new(2));
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5), (1, 5), (2, 5)]), &wake());
+    assert!(start(&fake, &board, TOPIC, &connection));
+    fake.until_waits(2).await;
+    sleep(NO_PLACE_PAUSE * 2).await;
+    assert_eq!(fake.waits().len(), 2, "the third group has no share left");
+    assert_eq!(connection.available_permits(), 0);
+    assert_eq!(fake.places.available_permits(), 6, "and takes no place");
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_every_place_taken_should_start_no_watch() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 0);
-    let _wait = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(!start(&fake, &board, TOPIC, &share()));
     assert!(!board.watching(TOPIC));
     sleep(Duration::from_secs(5)).await;
@@ -540,9 +609,9 @@ async fn given_a_connection_that_used_its_share_should_start_no_more_watches() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 4);
     let connection = Arc::new(Semaphore::new(1));
-    let _first = board.wait_on("first", vec![(0, 0)], &wake());
+    let _first = board.wait_on("first", from(&[(0, 0)]), &wake());
     assert!(start(&fake, &board, "first", &connection));
-    let _second = board.wait_on("second", vec![(0, 0)], &wake());
+    let _second = board.wait_on("second", from(&[(0, 0)]), &wake());
     assert!(
         !start(&fake, &board, "second", &connection),
         "its share is taken"
@@ -558,7 +627,7 @@ async fn given_a_connection_that_used_its_share_should_start_no_more_watches() {
 async fn given_no_waiting_fetch_should_end_the_watch_cancel_its_wait_and_free_its_place() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let wait = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let wait = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
     assert_eq!(fake.places.available_permits(), 0);
@@ -569,7 +638,7 @@ async fn given_no_waiting_fetch_should_end_the_watch_cancel_its_wait_and_free_it
     assert_eq!(fake.places.available_permits(), 1, "and freed its place");
     assert_eq!(fake.in_flight.load(Ordering::SeqCst), 0, "with no wait");
 
-    let _wait = board.wait_on(TOPIC, vec![(0, 6)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 6)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(2).await;
 }
@@ -578,7 +647,7 @@ async fn given_no_waiting_fetch_should_end_the_watch_cancel_its_wait_and_free_it
 async fn given_the_source_closes_should_end_the_watch() {
     let board = ProbeBoard::default();
     let fake = Fake::new(&[(0, 1)], 1);
-    let _wait = board.wait_on(TOPIC, vec![(0, 5)], &wake());
+    let _wait = board.wait_on(TOPIC, from(&[(0, 5)]), &wake());
     assert!(start(&fake, &board, TOPIC, &share()));
     fake.until_waits(1).await;
 

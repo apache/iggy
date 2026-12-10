@@ -1553,3 +1553,32 @@ fn given_max_wait_when_converted_should_stay_between_zero_and_the_cap() {
         "time left to read before the request deadline"
     );
 }
+
+#[test]
+fn given_a_page_of_another_partition_history_should_tell_it_from_the_probe() {
+    let page_of = |incarnation| {
+        let context = iggy::prelude::PartitionContext {
+            incarnation,
+            ..iggy::prelude::PartitionContext::default()
+        };
+        PolledMessages::new(context, 0, 5, 0, Vec::new())
+    };
+    let probe = PartitionProbe {
+        incarnation: 7,
+        ..probe(5, 10)
+    };
+    assert!(
+        other_history(&page_of(8), probe),
+        "the topic was made again"
+    );
+    assert!(!other_history(&page_of(7), probe));
+    assert!(!other_history(&page_of(0), probe), "a page with no history");
+    let unknown = PartitionProbe {
+        incarnation: 0,
+        ..probe
+    };
+    assert!(
+        !other_history(&page_of(8), unknown),
+        "a probe with no history"
+    );
+}

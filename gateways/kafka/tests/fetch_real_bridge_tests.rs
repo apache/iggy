@@ -29,7 +29,8 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
 use iggy::prelude::{
-    HeaderKey, HeaderValue, Identifier, IggyMessage, MessageClient, Partitioning, TopicClient,
+    HeaderKey, HeaderValue, Identifier, IggyMessage, MessageClient, Partitioning,
+    PersonalAccessTokenClient, PersonalAccessTokenExpiry, TopicClient,
 };
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -44,6 +45,7 @@ use kafka_protocol::records::{
     RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
 };
 use serial_test::serial;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -60,7 +62,7 @@ mod iggy_server;
 #[path = "common/poll_relay.rs"]
 mod poll_relay;
 
-use iggy_server::{TestServer, raw_client};
+use iggy_server::{PortGuard, TestServer, raw_client};
 use poll_relay::PollRelay;
 
 /// The stream every unmapped Kafka topic resolves to, per `TopicMapping`'s default rule.
@@ -546,22 +548,34 @@ async fn given_a_write_during_the_wait_when_fetching_should_return_early() {
 
 /// Rounds of [`given_native_writes_during_waits_when_fetching_should_wake_at_once`].
 const WAKE_ROUNDS: i64 = 5;
-/// The probe rounds of that test: longer than the wait of its Fetches, so that only a record
-/// wait can end one.
+/// The probe rounds of the tests that tell a record wait from a probe round: longer than the wait
+/// of their Fetches, so that only a record wait can end one.
 const NO_PROBE_ROUNDS: Duration = Duration::from_secs(60);
-/// How long a record wait of that test is in flight before the write. A wait that Iggy did not
-/// hold would have answered by then.
-const HELD_IN_IGGY: Duration = Duration::from_millis(200);
 
 /// A write that does not come through this gateway, here from a native Iggy client, wakes a
 /// waiting Fetch through the record wait that the gateway holds in Iggy. The gateway probes each
-/// minute, so no probe round ends the wait. Each write lands on a wait that Iggy holds for the
-/// offset of its round, so the commit wakes it.
+/// minute, so no probe round ends the wait. Each write lands only once Iggy holds the wait of its
+/// round, by Iggy's own count of the waits that it holds, so a commit wakes a held wait.
 #[tokio::test]
 #[serial]
 async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
     let data_dir = tempfile::tempdir().expect("tempdir");
-    let server = TestServer::spawn(data_dir.path()).await;
+    let http = PortGuard::acquire();
+    let http_address = format!("127.0.0.1:{}", http.port);
+    let server = TestServer::spawn_with_env(
+        data_dir.path(),
+        &[
+            ("IGGY_HTTP_ENABLED", "true"),
+            ("IGGY_HTTP_ADDRESS", &http_address),
+        ],
+    )
+    .await;
+    let token = raw_client(&server)
+        .await
+        .create_personal_access_token("metrics", PersonalAccessTokenExpiry::NeverExpire)
+        .await
+        .expect("a token to read the metrics with")
+        .token;
     let state = gateway_with_topic(&server, 1)
         .await
         .with_probe_interval(NO_PROBE_ROUNDS);
@@ -573,22 +587,74 @@ async fn given_native_writes_during_waits_when_fetching_should_wake_at_once() {
         let started = Instant::now();
         let (response, ()) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
             tokio::time::timeout(PROMPT, async {
-                while !bridge
-                    .record_waits_in_flight()
-                    .iter()
-                    .any(|(starts, sent)| starts.contains(&start) && *sent >= HELD_IN_IGGY)
-                {
+                loop {
+                    let in_flight = bridge.record_waits_in_flight();
+                    let this_round = in_flight.len() == 1 && in_flight[0].contains(&start);
+                    if this_round && held_waits(&http_address, &token).await == Some(1) {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .expect("Iggy holds a record wait from the offset of this round");
+            .expect("Iggy holds the record wait of this round");
             store(&server, 0, &[keyed(b"native")]).await;
         });
         let waited = started.elapsed();
         assert!(waited < PROMPT, "round {offset} woke after {waited:?}");
         assert_eq!(offsets(only(&response)), vec![offset]);
     }
+}
+
+/// The waits that the Iggy server holds, over all its shards, by its metrics. `None` while the
+/// metrics do not answer.
+async fn held_waits(http_address: &str, token: &str) -> Option<u64> {
+    let mut stream = tokio::net::TcpStream::connect(http_address).await.ok()?;
+    let request = format!(
+        "GET /metrics HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    body.lines()
+        .filter(|line| line.starts_with("deferred_poll_pending"))
+        .map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum()
+}
+
+/// A short record after large ones: the average size of the probe puts it above `min_bytes`,
+/// though the read found less. So the Fetch waits for more, and no first look on that estimate
+/// ends the wait. The probe rounds are a minute apart, so the wait runs to `max_wait_ms`.
+#[tokio::test]
+#[serial]
+async fn given_a_short_record_after_large_ones_when_min_bytes_exceeds_it_should_wait_for_more() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = gateway_with_topic(&server, 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let large = vec![b'v'; 4096];
+    store(&server, 0, &[keyed(&large), keyed(&large), keyed(&large)]).await;
+    store(&server, 0, &[keyed(b"short")]).await;
+    let max_wait = Duration::from_secs(1);
+
+    let started = Instant::now();
+    let short = request(TOPIC, &[(0, 3)])
+        .with_min_bytes(1024)
+        .with_max_wait_ms(1_000);
+    let response = fetch_at(&state, VERSION, &short).await;
+    let waited = started.elapsed();
+
+    assert!(
+        waited >= max_wait,
+        "answered below min_bytes after {waited:?}"
+    );
+    assert!(waited < PROMPT, "answered after {waited:?}");
+    assert_eq!(offsets(only(&response)), vec![3]);
 }
 
 #[tokio::test]

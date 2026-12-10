@@ -45,7 +45,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::bridge::iggy_bridge::Arrivals;
 use crate::bridge::{BridgeError, IggyBridge};
-use crate::protocol::probe_board::{ProbeBoard, TopicWatch};
+use crate::protocol::probe_board::{Floor, ProbeBoard, TopicWatch};
 
 /// The longest one wait in Iggy lasts. Iggy shortens a longer one to its own maximum, 30 s by
 /// default.
@@ -114,19 +114,40 @@ impl RecordSource for Arc<IggyBridge> {
 
 /// Starts the record watch of `topic` on `board`, unless one runs. Whether a watch runs then:
 /// `false` while every place is taken, or every share of `connection`, and the topic keeps to the
-/// probe rounds. Call it once a Fetch registered its wait (see [`ProbeBoard::wait_on`]).
+/// probe rounds. Each place of the watch takes a share of `connection`. Call it once a Fetch
+/// registered its wait (see [`ProbeBoard::wait_on`]).
 pub fn start<S: RecordSource + Clone>(
     source: &S,
     board: &ProbeBoard,
     topic: &str,
     connection: &Arc<Semaphore>,
 ) -> bool {
-    // The places come first, so a topic without them costs Iggy no call. Only a new watch clones.
+    // The place comes first, so a topic without one costs Iggy no call. Only a new watch clones.
     board.watch(topic, |watch| {
-        let share = Arc::clone(connection).try_acquire_owned().ok()?;
-        let place = source.place()?;
-        Some(run(source.clone(), watch, topic.to_owned(), place, share))
+        let place = Place::take(source, connection)?;
+        let shares = Arc::clone(connection);
+        Some(run(source.clone(), watch, topic.to_owned(), place, shares))
     })
+}
+
+/// A place of the record waits, and the share of it that the connection that started the watch
+/// gave up.
+struct Place {
+    _global: OwnedSemaphorePermit,
+    _share: OwnedSemaphorePermit,
+}
+
+impl Place {
+    /// A free place, if the connection behind `shares` has a share left. The share comes first,
+    /// so a connection with none takes no place from the others.
+    fn take<S: RecordSource>(source: &S, shares: &Arc<Semaphore>) -> Option<Self> {
+        let share = Arc::clone(shares).try_acquire_owned().ok()?;
+        let global = source.place()?;
+        Some(Self {
+            _global: global,
+            _share: share,
+        })
+    }
 }
 
 /// How a task of a watch ended.
@@ -150,15 +171,15 @@ enum Event {
 type Task<'a> = Pin<Box<dyn Future<Output = Event> + Send + 'a>>;
 
 /// The watch of `topic` until no Fetch waits on it for [`IDLE_END`], or the source closes.
-/// `share` is the part of the places of the connection that started it.
+/// `shares` are those of the connection that started it.
 async fn run<S: RecordSource>(
     source: S,
     watch: TopicWatch,
     topic: String,
-    place: OwnedSemaphorePermit,
-    _share: OwnedSemaphorePermit,
+    place: Place,
+    shares: Arc<Semaphore>,
 ) {
-    let mut watcher = Watcher::new(place);
+    let mut watcher = Watcher::new(place, shares);
     let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
     loop {
         // Before the waits are read, so a Fetch that starts to wait meanwhile ends the select.
@@ -190,7 +211,9 @@ struct Watcher {
     groups: Vec<Group>,
     histories: HashMap<u32, History>,
     /// The place that the watch started with, until a group takes it.
-    spare: Option<OwnedSemaphorePermit>,
+    spare: Option<Place>,
+    /// The shares of the connection that started the watch, which each place takes one of.
+    shares: Arc<Semaphore>,
     looking_up: bool,
     /// No look-up before then.
     look_up_at: Option<Instant>,
@@ -206,11 +229,14 @@ struct Group {
     id: u64,
     partitions: Vec<u32>,
     /// `None` until a place is free.
-    place: Option<OwnedSemaphorePermit>,
+    place: Option<Place>,
     waiting: Option<Waiting>,
-    /// The next wait goes out then, after a failure, a refusal or an early end with nothing.
+    /// The next wait goes out then, after a failure or an early end with nothing.
     paused_until: Option<Instant>,
     pause: Duration,
+    /// Each partition that Iggy refused, when it can wait again, and its pause, which doubles at
+    /// each refusal in a row. Its route stands, so it stays in the group.
+    held: HashMap<u32, (Instant, Duration)>,
     /// When a Fetch last waited on one of its partitions.
     waited_at: Instant,
     /// The answer in which each partition last had a record. Iggy reads the first partition of a
@@ -237,11 +263,12 @@ struct History {
 }
 
 impl Watcher {
-    fn new(place: OwnedSemaphorePermit) -> Self {
+    fn new(place: Place, shares: Arc<Semaphore>) -> Self {
         Self {
             groups: Vec::new(),
             histories: HashMap::new(),
             spare: Some(place),
+            shares,
             looking_up: false,
             look_up_at: None,
             look_up_pause: RETRY_PAUSE,
@@ -266,6 +293,7 @@ impl Watcher {
             groups,
             histories,
             spare,
+            shares,
             last_id,
             ..
         } = self;
@@ -274,16 +302,21 @@ impl Watcher {
             topic,
             tasks,
             spare,
+            shares,
             last_id,
             now,
         };
         groups.retain_mut(|group| {
-            let floors: Vec<(u32, u64)> = group
+            let floors: Vec<Floor> = group
                 .partitions
                 .iter()
                 .map(|&partition| {
-                    let floor = histories.get(&partition).map_or(0, |history| history.floor);
-                    (partition, floor)
+                    let history = histories.get(&partition);
+                    Floor {
+                        partition,
+                        offset: history.map_or(0, |history| history.floor),
+                        incarnation: history.map_or(0, |history| history.incarnation),
+                    }
                 })
                 .collect();
             let wanted = watch.wanted(&floors, now);
@@ -402,8 +435,8 @@ impl Watcher {
 
     /// Takes in the answer of a wait of a group, given by their ids: keeps the histories and the
     /// advances, marks the records on the board, which wakes their Fetches, and drops the
-    /// partitions that moved. A failure, a refusal, or an early end with nothing pauses the group,
-    /// longer each time in a row.
+    /// partitions that moved. A failure, or an early end with nothing, pauses the group, longer
+    /// each time in a row. A refused partition waits out a pause of its own.
     fn waited(
         &mut self,
         (group, wait): (u64, u64),
@@ -435,6 +468,7 @@ impl Watcher {
                     .iter()
                     .map(|record| (record.partition, answers));
                 self.groups[at].served.extend(served);
+                self.groups[at].hold(&arrivals, now);
                 if !arrivals.moved.is_empty() {
                     self.groups[at]
                         .partitions
@@ -450,7 +484,7 @@ impl Watcher {
                     || !arrivals.advanced.is_empty()
                     || !arrivals.moved.is_empty();
                 let early = now.saturating_duration_since(asked) < EARLY_END;
-                !progressed && (!arrivals.refused.is_empty() || early)
+                !progressed && arrivals.refused.is_empty() && early
             }
             Err(error) => {
                 tracing::debug!(%error, topic, "record wait failed");
@@ -503,7 +537,8 @@ struct Arm<'a, 'p, S> {
     source: &'a S,
     topic: &'a str,
     tasks: &'p FuturesUnordered<Task<'a>>,
-    spare: &'p mut Option<OwnedSemaphorePermit>,
+    spare: &'p mut Option<Place>,
+    shares: &'p Arc<Semaphore>,
     last_id: &'p mut u64,
     now: Instant,
 }
@@ -517,34 +552,64 @@ impl Group {
             waiting: None,
             paused_until: None,
             pause: RETRY_PAUSE,
+            held: HashMap::new(),
             waited_at: now,
             served: HashMap::new(),
         }
     }
 
+    /// Holds back each partition that `arrivals` refused, for a pause that doubles at each
+    /// refusal in a row, and lets each one that Iggy served wait again.
+    fn hold(&mut self, arrivals: &Arrivals, now: Instant) {
+        for (partition, _) in &arrivals.histories {
+            let _ = self.held.remove(partition);
+        }
+        for (partition, _) in &arrivals.refused {
+            let pause = self.held.get(partition).map_or(RETRY_PAUSE, |&(_, pause)| {
+                pause.saturating_mul(2).min(MAX_RETRY_PAUSE)
+            });
+            let _ = self.held.insert(*partition, (now + pause, pause));
+        }
+        for partition in &arrivals.moved {
+            let _ = self.held.remove(partition);
+        }
+    }
+
     /// Starts a wait from `starts` in place of the one in flight, unless that one covers them,
-    /// the group pauses, or it has no place. Returns when to look again, while it waits for a
-    /// time.
+    /// the group pauses, or it has no place. A partition that Iggy refused waits out its own
+    /// pause. Returns when to look again, while something waits for a time.
     fn arm<S: RecordSource>(
         &mut self,
         arm: &mut Arm<'_, '_, S>,
         mut starts: Vec<(u32, u64)>,
     ) -> Option<Instant> {
+        let mut held_until: Option<Instant> = None;
+        starts.retain(|(partition, _)| match self.held.get(partition) {
+            Some(&(until, _)) if arm.now < until => {
+                held_until = Some(held_until.map_or(until, |at| at.min(until)));
+                false
+            }
+            _ => true,
+        });
         if starts.is_empty()
             || self
                 .waiting
                 .as_ref()
                 .is_some_and(|waiting| waiting.covers(&starts))
         {
-            return None;
+            return held_until;
         }
         if let Some(until) = self.paused_until.filter(|&until| arm.now < until) {
-            return Some(until);
+            return Some(held_until.map_or(until, |at| at.min(until)));
         }
         if self.place.is_none() {
-            self.place = arm.spare.take().or_else(|| arm.source.place());
+            self.place = arm
+                .spare
+                .take()
+                .or_else(|| Place::take(arm.source, arm.shares));
             if self.place.is_none() {
-                return Some(arm.now + NO_PLACE_PAUSE);
+                let again = arm.now + NO_PLACE_PAUSE;
+                return Some(held_until.map_or(again, |at| at.min(again)));
             }
         }
         starts.sort_by_key(|&(partition, _)| {
@@ -564,7 +629,7 @@ impl Group {
             starts: starts.into_iter().collect(),
             abort,
         });
-        None
+        held_until
     }
 }
 

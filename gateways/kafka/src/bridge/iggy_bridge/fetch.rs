@@ -388,9 +388,9 @@ impl TopicProbe {
     /// for records that the probe does not show yet. `None` if no end is past the probe, and then
     /// nothing is copied.
     ///
-    /// An end applies only to a partition of the same history. A raised partition holds at least
-    /// one message, so a Fetch reads it. A partition with no size measured takes the size of the
-    /// record that the wait read.
+    /// An end applies only to a partition of the same history. The records past the probe count
+    /// at the size of the record that the wait read, as the next probe would count them. So a
+    /// raise of a raised probe weighs each newly seen record in.
     #[must_use]
     pub fn with_ends(&self, ends: &[SeenEnd]) -> Option<Self> {
         let mut raised: Option<Self> = None;
@@ -406,16 +406,17 @@ impl TopicProbe {
             if !same_history || seen.end <= probe.high_watermark {
                 continue;
             }
-            let average_size = if probe.average_size == 0 {
-                seen.record_size.max(1)
-            } else {
-                probe.average_size
-            };
+            let added = seen.end - probe.high_watermark;
+            let messages_count = probe.messages_count.saturating_add(added);
+            let bytes = probe
+                .messages_count
+                .saturating_mul(probe.average_size)
+                .saturating_add(added.saturating_mul(seen.record_size.max(1)));
             let partitions = &mut raised.get_or_insert_with(|| self.clone()).partitions;
             partitions[index].1 = PartitionProbe {
                 high_watermark: seen.end,
-                average_size,
-                messages_count: probe.messages_count.max(1),
+                average_size: (bytes / messages_count).max(1),
+                messages_count,
                 incarnation: probe.incarnation,
             };
         }
@@ -622,7 +623,8 @@ mod tests {
         let raised = probe
             .with_ends(&[seen(0, 9), seen(1, 7), seen(2, 4)])
             .expect("partition 0 is past the probe");
-        assert_eq!(raised.get(0), Some(probe_of(9, 100, 5)));
+        // Five messages of 100 bytes, and four new ones of 40.
+        assert_eq!(raised.get(0), Some(probe_of(9, 73, 9)));
         assert_eq!(raised.get(1), Some(probe_of(7, 100, 7)), "not past it");
         assert_eq!(raised.get(2), None, "no such partition");
         assert_eq!(
@@ -637,6 +639,29 @@ mod tests {
         let probe: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
         let raised = probe.with_ends(&[seen(0, 1)]).expect("past the probe");
         assert_eq!(raised.get(0), Some(probe_of(1, 40, 1)));
+    }
+
+    #[test]
+    fn given_a_larger_record_past_a_raised_probe_should_weigh_it_in() {
+        // A 64-byte record on an empty partition, then one of 4 KiB before the next probe.
+        let empty: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let first = empty
+            .with_ends(&[SeenEnd {
+                record_size: 64,
+                ..seen(0, 1)
+            }])
+            .expect("past the probe");
+        let second = first
+            .with_ends(&[SeenEnd {
+                record_size: 4096,
+                ..seen(0, 2)
+            }])
+            .expect("past the raised probe");
+        assert_eq!(
+            second.get(0),
+            Some(probe_of(2, 2080, 2)),
+            "4160 bytes in all"
+        );
     }
 
     #[test]
