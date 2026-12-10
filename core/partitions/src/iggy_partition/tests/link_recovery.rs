@@ -71,6 +71,7 @@ async fn given_stored_segments_and_a_tail_in_pages_when_an_empty_partition_insta
         retired_cluster_uid: RETIRED,
         attempt: ATTEMPT,
         prefix: PREFIX,
+        trim_point: None,
         segments: walk.segments,
         tail,
     };
@@ -131,6 +132,81 @@ async fn given_a_trimmed_segment_still_in_the_store_when_walking_above_the_trim_
 }
 
 #[compio::test]
+async fn given_retention_that_removed_every_segment_when_an_empty_partition_installs_the_plan_should_go_on_above_the_trim_point()
+ {
+    let store = Rc::new(MemoryStore::new());
+    let origin_root = tempfile::tempdir().unwrap();
+    let (_, origin) = Box::pin(tiered_origin(origin_root.path(), &store, 2)).await;
+    drop(origin);
+    let walk = Box::pin(walk_stored_segments(&*store, &layout(), PREFIX, Some(201)))
+        .await
+        .unwrap();
+    assert_eq!(walk.segments, []);
+    assert_eq!(walk.end(), 202);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    partition.set_linked(false);
+    partition.register_builtin_state_machines().unwrap();
+    attach(&mut partition, store.clone());
+    let batches = [origin_batch(202, 3)];
+    let tail = Box::pin(tail_in_pages(&store, walk.end(), &batches, usize::MAX)).await;
+    let plan = LinkRecoveryPlan {
+        retired_cluster_uid: RETIRED,
+        attempt: ATTEMPT,
+        prefix: PREFIX,
+        trim_point: walk.trim_point,
+        segments: walk.segments,
+        tail,
+    };
+    assert_eq!(
+        LinkRecoveryPlan::decode(&plan.encode().unwrap()),
+        Ok(plan.clone())
+    );
+    assert_eq!(plan.cutover(), 205);
+
+    Box::pin(partition.install_link_recovery_plan(&config, &plan, page_reader(&store, &plan)))
+        .await
+        .unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert!(partition.fatal().is_none());
+    assert_eq!(bounds_and_flags(&partition), [(202, 204, false)]);
+    assert_eq!(partition.tiered_floor(), Some(201));
+    assert_eq!(partition.offset.load(Ordering::Acquire), 204);
+}
+
+#[compio::test]
+async fn given_retention_that_removed_every_segment_and_no_tail_when_installing_should_start_the_partition_above_the_trim_point()
+ {
+    let plan = LinkRecoveryPlan {
+        retired_cluster_uid: RETIRED,
+        attempt: ATTEMPT,
+        prefix: PREFIX,
+        trim_point: Some(201),
+        segments: Vec::new(),
+        tail: Vec::new(),
+    };
+    assert!(plan.holds_anything());
+    assert_eq!(plan.cutover(), 202);
+    let store = Rc::new(MemoryStore::new());
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    partition.set_linked(false);
+    partition.register_builtin_state_machines().unwrap();
+    attach(&mut partition, store.clone());
+
+    Box::pin(partition.install_link_recovery_plan(&config, &plan, page_reader(&store, &plan)))
+        .await
+        .unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.tiered_floor(), Some(201));
+    assert_eq!(partition.offset.load(Ordering::Acquire), 201);
+}
+
+#[compio::test]
 async fn given_a_tail_page_that_changed_in_the_store_when_installing_should_refuse_the_plan() {
     let store = Rc::new(MemoryStore::new());
     let tail = Box::pin(tail_in_pages(&store, 0, &[origin_batch(0, 2)], usize::MAX)).await;
@@ -138,6 +214,7 @@ async fn given_a_tail_page_that_changed_in_the_store_when_installing_should_refu
         retired_cluster_uid: RETIRED,
         attempt: ATTEMPT,
         prefix: PREFIX,
+        trim_point: None,
         segments: Vec::new(),
         tail,
     };
@@ -221,6 +298,7 @@ async fn given_two_successors_that_store_plans_of_one_partition_when_the_loser_w
             retired_cluster_uid: RETIRED,
             attempt,
             prefix: PREFIX,
+            trim_point: None,
             segments: Vec::new(),
             tail: pages.finish(&*store, &layout()).await.unwrap(),
         };
@@ -251,6 +329,7 @@ async fn given_a_plan_of_another_partition_when_installed_should_refuse_it() {
             partition_id: PREFIX.partition_id + 1,
             ..PREFIX
         },
+        trim_point: None,
         segments: Vec::new(),
         tail: Vec::new(),
     };

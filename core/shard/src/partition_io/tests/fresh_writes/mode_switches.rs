@@ -715,3 +715,69 @@ async fn given_a_send_held_for_the_backlog_behind_an_upload_when_the_upload_fail
         assert!(not_accepted(answer));
     }
 }
+
+/// The partition stops placing while a send waits for its upload, and a
+/// later send is held for the backlog. Once its delay is over it still
+/// waits for the upload, and no longer asks the pump to wake for it, which
+/// would wake the pump at once on every turn until the upload ends.
+#[compio::test]
+async fn given_a_send_held_for_the_backlog_behind_an_upload_when_its_delay_is_over_should_drop_its_deadline()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+
+    let answers = pumped(&owner, async {
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        uploader.settle(0, true);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| {
+            backlog(owner).is_some_and(|backlog| backlog > 2)
+        })
+        .await;
+
+        let placed = submit_send(&owner, 2, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        switch(&owner, false);
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        owner.set_long_term_backlog_limit(backlog(&owner).unwrap() - 1);
+        let held = submit_send(&owner, 3, 100);
+        until(&owner, |owner| {
+            owner.metrics().long_term_backlog_value().1 == 1
+        })
+        .await;
+        assert!(owner.fresh_writes.routes.next_due().is_some());
+
+        until(&owner, |owner| {
+            owner.fresh_writes.routes.next_due().is_none()
+        })
+        .await;
+        assert!(owner.holds_routed_sends(), "still behind the upload");
+        assert_eq!(committed_end(&owner), 1);
+
+        uploader.settle(1, true);
+        until(&owner, |owner| committed_end(owner) == 3).await;
+        assert!(!owner.holds_routed_sends());
+        [first, placed, held]
+    })
+    .await;
+
+    for answer in &answers {
+        assert_eq!(status(answer), 0);
+    }
+}

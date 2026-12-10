@@ -39,7 +39,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::rc::Rc;
 
 use configs::geo::GeoConfig;
@@ -96,6 +96,9 @@ struct State {
     /// cluster than the one the shadow stream came from, already logged.
     other_cluster: BTreeSet<(String, LinkLog)>,
 }
+
+/// The first address in the order of [`NodeAnswers`] keys.
+const LOWEST_ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 /// What each node of a peer last answered of a log: the answer's marker and
 /// the positions it held.
@@ -488,10 +491,7 @@ async fn whole_answer(
 /// Keep what the last pass held of `link` for the next one.
 fn carry(answers: &mut NodeAnswers, known: &NodeAnswers, link: &LinkLog) {
     answers.extend(
-        known
-            .iter()
-            .filter(|((held, _), _)| held == link)
-            .map(|(key, answer)| (key.clone(), answer.clone())),
+        answers_of(known, link).map(|(address, answer)| ((link.clone(), *address), answer.clone())),
     );
 }
 
@@ -499,10 +499,7 @@ fn carry(answers: &mut NodeAnswers, known: &NodeAnswers, link: &LinkLog) {
 /// peer's nodes.
 fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
     let mut merged = LogPositions::new();
-    for ((held, _), (_, positions)) in answers {
-        if held != link {
-            continue;
-        }
+    for (_, (_, positions)) in answers_of(answers, link) {
         for (partition_id, holders) in positions {
             let partition = merged.entry(*partition_id).or_default();
             for (holder, position) in holders {
@@ -514,6 +511,18 @@ fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
         }
     }
     merged
+}
+
+/// The answers of the peer's nodes for `link` alone, read as one range of
+/// `answers` so that a pass over many logs reads each answer once.
+fn answers_of<'a>(
+    answers: &'a NodeAnswers,
+    link: &'a LinkLog,
+) -> impl Iterator<Item = (&'a SocketAddr, &'a (u64, LogPositions))> {
+    answers
+        .range((link.clone(), LOWEST_ADDRESS)..)
+        .take_while(move |((held, _), _)| held == link)
+        .map(|((_, address), answer)| (address, answer))
 }
 
 impl LinkPositionLister {
@@ -895,6 +904,45 @@ mod tests {
             reset: 0,
             value: PositionValue::Offset(offset),
         }
+    }
+
+    fn holding(offset: u64) -> (u64, LogPositions) {
+        (
+            offset,
+            LogPositions::from([(0, BTreeMap::from([(billing(), at(offset))]))]),
+        )
+    }
+
+    #[test]
+    fn given_answers_for_several_logs_when_one_log_is_merged_or_carried_should_read_only_its_own() {
+        let logs: Vec<LinkLog> = (0..3)
+            .map(|topic_id| {
+                link_of(&GetGeoPositionsRequest {
+                    topic_id,
+                    ..shadow_request()
+                })
+            })
+            .collect();
+        let v6: SocketAddr = "[::1]:9000".parse().unwrap();
+        let v4: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let mut known = NodeAnswers::new();
+        for (index, link) in logs.iter().enumerate() {
+            let base = 10 * index as u64;
+            known.insert((link.clone(), LOWEST_ADDRESS), holding(base + 1));
+            known.insert((link.clone(), v4), holding(base + 3));
+            known.insert((link.clone(), v6), holding(base + 2));
+        }
+
+        assert_eq!(merged(&known, &logs[1])[&0][&billing()], at(13));
+        let mut carried = NodeAnswers::new();
+        carry(&mut carried, &known, &logs[1]);
+        let expected: NodeAnswers = known
+            .iter()
+            .filter(|((held, _), _)| *held == logs[1])
+            .map(|(key, answer)| (key.clone(), answer.clone()))
+            .collect();
+        assert_eq!(carried, expected);
+        assert_eq!(carried.len(), 3);
     }
 
     #[test]

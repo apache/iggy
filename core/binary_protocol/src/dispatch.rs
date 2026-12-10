@@ -211,6 +211,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
     ),
     CommandMeta::non_replicated(GET_CLUSTER_IDENTITY_CODE, "cluster.identity"),
     CommandMeta::non_replicated(GET_GEO_POSITIONS_CODE, "consumer_offset.geo_positions"),
+    CommandMeta::non_replicated(GET_SHADOW_PARTITION_CODE, "partition.shadow"),
 ];
 
 /// Lookup command metadata by command code.
@@ -291,6 +292,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         MANAGE_CLUSTER_CODE => 56,
         GET_CLUSTER_IDENTITY_CODE => 57,
         GET_GEO_POSITIONS_CODE => 58,
+        GET_SHADOW_PARTITION_CODE => 59,
         _ => return None,
     };
     Some(idx)

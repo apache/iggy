@@ -458,6 +458,9 @@ The account of the link needs these permissions in the peer:
   cluster shadows, and the shadow topics in the peer of this cluster's own `geo_link` topics. The
   same grants give it. A topic outside the grants gives this cluster no positions, and the node
   counts the refusals in `geo_peer_position_failures_total`.
+- To recover a lost cluster's `geo_link` topics, with `GetShadowPartition` (code 405) and the
+  reads of the shadow topics: `poll_messages` on the shadow topics in the peer of the lost
+  cluster's topics. The same grants give it.
 
 It needs no other permission, `manage_servers` included.
 
@@ -1914,9 +1917,12 @@ For each partition of each `geo_link` topic that the lost cluster held:
   first one and stops at the first segment that does not follow
   the one before it, that lacks its index, its metadata or its checksum, or that does not start
   where a marked gap ends. The report lists where it stopped and how many segments it left out.
-- **The tail** past the last segment it took, from the linked shadow topic of a peer. The
+- **The tail** past the last segment it took, or past the trim point when retention removed
+  every segment, from the linked shadow topic of a peer. The
   recovery asks every peer that it has a link to for its shadow of the partition, over the link,
-  and takes the tail from the one whose shadow ends highest. Of two that end at the same offset
+  and takes the tail from the one whose shadow ends highest. It names the partition by the lost
+  cluster, its stream and topic ids and the revision that created the topic, not by its names,
+  so the shadow of an earlier topic of the same name never gives a tail. Of two that end at the same offset
   it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
   comes back byte for byte, at the origin's offsets and with its timestamps and producers. A
   peer that answers without a shadow, or with one that ends at the segments' end, holds
