@@ -19,6 +19,7 @@
 
 use bytes::Bytes;
 use iggy::prelude::*;
+use iggy_binary_protocol::codes::GET_IPC_KEY_CODE;
 use integration::harness::{ClientConfig, ClientHandle, TestHarness, TestServerConfig};
 use integration::iggy_harness;
 use std::collections::HashMap;
@@ -118,6 +119,44 @@ async fn given_a_client_on_the_link_when_reading_client_details_should_report_th
 
     assert_eq!(me.transport, IPC_TRANSPORT);
     assert_eq!(listed.transport, IPC_TRANSPORT);
+    client.shutdown().await.unwrap();
+}
+
+/// A client next to a backup asks that backup for the key, so a backup must
+/// answer with its own key, as the primary does.
+#[iggy_harness(serial, cluster_nodes = 3)]
+async fn given_a_cluster_when_a_client_asks_each_replica_for_the_key_should_get_the_key_of_that_replica(
+    harness: &TestHarness,
+) {
+    let client = harness.new_client().await.expect("client");
+    client
+        .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
+        .await
+        .expect("login");
+    let replicas: Vec<u8> = client
+        .get_cluster_metadata()
+        .await
+        .expect("cluster metadata")
+        .nodes
+        .iter()
+        .map(|node| node.replica_id)
+        .collect();
+    assert_eq!(replicas.len(), harness.cluster_size());
+
+    for replica in replicas {
+        let reply = client
+            .send_binary_request_to_replica(GET_IPC_KEY_CODE, Bytes::new(), replica)
+            .await
+            .unwrap_or_else(|error| panic!("replica {replica} refused the key request: {error}"));
+        let key = std::str::from_utf8(&reply).expect("the key is UTF-8");
+        let boot = key
+            .strip_prefix(&format!("{replica}/"))
+            .unwrap_or_else(|| panic!("replica {replica} answered the key {key:?}"));
+        assert!(
+            u64::from_str_radix(boot, 16).is_ok(),
+            "replica {replica} answered a key without a boot id: {key:?}"
+        );
+    }
     client.shutdown().await.unwrap();
 }
 
