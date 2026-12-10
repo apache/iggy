@@ -70,6 +70,11 @@ pub enum ObjectStoreError {
     /// nothing.
     #[error("the upload in parts of {key:?} met a conditional conflict and must begin again")]
     UploadConflict { key: String },
+    /// Other writers changed the object under `key` on every attempt of a
+    /// check that needs it to stay put between a read and a put. Says nothing
+    /// about what the store supports.
+    #[error("other writers changed {key:?} on each of {attempts} attempts")]
+    Contended { key: String, attempts: u32 },
     #[error("the store refused the credentials: {0}")]
     Auth(String),
     #[error("the bucket does not exist: {0}")]
@@ -119,7 +124,8 @@ impl ObjectStoreError {
             | Self::Transport(_)
             | Self::NotSent(_)
             | Self::ChecksumMismatch { .. }
-            | Self::UploadConflict { .. } => ErrorClass::Transient,
+            | Self::UploadConflict { .. }
+            | Self::Contended { .. } => ErrorClass::Transient,
             Self::Auth(_)
             | Self::BucketNotFound(_)
             | Self::Archived { .. }
@@ -183,6 +189,13 @@ mod tests {
             ),
             (
                 ObjectStoreError::UploadConflict { key: key() },
+                ErrorClass::Transient,
+            ),
+            (
+                ObjectStoreError::Contended {
+                    key: key(),
+                    attempts: 5,
+                },
                 ErrorClass::Transient,
             ),
             (

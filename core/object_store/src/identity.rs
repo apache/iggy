@@ -25,6 +25,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::error::ObjectStoreError;
 use crate::layout::KeyLayout;
@@ -36,6 +37,10 @@ const HEADER: &str = "iggy-store-identity 1";
 /// The most bytes that a read of the object takes. [`StoreIdentity`] writes
 /// 67, so a larger object is not one that it wrote.
 pub const MAX_IDENTITY_LEN: u64 = 1024;
+
+/// How many times [`StoreIdentity::check_conditional_replace`] starts over
+/// when another writer changed the etag that it put over.
+const REPLACE_CHECK_ATTEMPTS: u32 = 5;
 
 /// What the store identity object holds: the id of the cluster lifetime that
 /// owns the root.
@@ -147,17 +152,23 @@ impl StoreIdentity {
     /// manifest. Some S3-compatible stores take `If-None-Match` and ignore
     /// `If-Match`.
     ///
+    /// Every node of a cluster checks the same object, so the put of another
+    /// node can change the etag between this read and the put over it. A
+    /// refused put over the right etag therefore reads the object again, and
+    /// only an unchanged etag proves the store wrong. A changed one starts the
+    /// check again, a bounded number of times.
+    ///
     /// # Errors
     /// [`ObjectStoreError::Unsupported`] when the store took the put over the
-    /// wrong etag or refused the one over the right etag, and any other error
-    /// of a read or a put.
+    /// wrong etag or refused the one over the right etag while the object kept
+    /// it, [`ObjectStoreError::Contended`] when other writers changed the etag
+    /// on every attempt, and any other error of a read or a put.
     pub async fn check_conditional_replace<S: ObjectStore>(
         self,
         store: &S,
         layout: &KeyLayout,
     ) -> Result<(), ObjectStoreError> {
         let key = layout.identity_key();
-        let etag = store.get_range(&key, 0..MAX_IDENTITY_LEN).await?.etag;
         let body = self.to_string();
         let put_if_match = |etag: String| {
             let options = PutOptions {
@@ -170,26 +181,42 @@ impl StoreIdentity {
             let key = key.clone();
             async move { store.put(&key, body, &options).await }
         };
-        match put_if_match(another_etag(&etag)).await {
-            Ok(_) => {
+        let read_etag = || async {
+            Ok::<_, ObjectStoreError>(store.get_range(&key, 0..MAX_IDENTITY_LEN).await?.etag)
+        };
+        let mut etag = read_etag().await?;
+        for attempt in 1..=REPLACE_CHECK_ATTEMPTS {
+            match put_if_match(another_etag(&etag)).await {
+                Ok(_) => {
+                    return Err(ObjectStoreError::Unsupported(format!(
+                        "conditional replaces: a put over {key:?} with an etag the object does \
+                         not have succeeded, so the store ignores If-Match"
+                    )));
+                }
+                Err(ObjectStoreError::PreconditionFailed { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            match put_if_match(etag.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(ObjectStoreError::PreconditionFailed { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            let current = read_etag().await?;
+            if current == etag {
                 return Err(ObjectStoreError::Unsupported(format!(
-                    "conditional replaces: a put over {key:?} with an etag the object does not \
-                     have succeeded, so the store ignores If-Match"
+                    "conditional replaces: a put over {key:?} with the etag {etag:?} that the \
+                     object still has was refused, so the store does not take its own etags"
                 )));
             }
-            Err(ObjectStoreError::PreconditionFailed { .. }) => {}
-            Err(error) => return Err(error),
-        }
-        match put_if_match(etag.clone()).await {
-            Ok(_) => Ok(()),
-            Err(ObjectStoreError::PreconditionFailed { .. }) => {
-                Err(ObjectStoreError::Unsupported(format!(
-                    "conditional replaces: a put over {key:?} with the etag {etag:?} that a read \
-                     reported was refused, so the store does not take its own etags"
-                )))
+            etag = current;
+            if attempt < REPLACE_CHECK_ATTEMPTS {
+                compio::time::sleep(replace_check_pause()).await;
             }
-            Err(error) => Err(error),
         }
+        Err(ObjectStoreError::Contended {
+            key,
+            attempts: REPLACE_CHECK_ATTEMPTS,
+        })
     }
 
     /// Write this identity under the identity key of `layout`, over the
@@ -262,6 +289,12 @@ impl IdentityRead {
     }
 }
 
+/// A random pause before another attempt of the replace check, so that the
+/// nodes that check at once do not keep meeting.
+fn replace_check_pause() -> Duration {
+    Duration::from_millis(rand::random_range(10..=100))
+}
+
 /// An etag of the same form as `etag` that differs from it in its last
 /// character, so a provider that parses an etag, as GCS parses a
 /// generation, takes it.
@@ -304,6 +337,7 @@ impl FromStr for StoreIdentity {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::ops::Range;
 
     use bytes::Bytes;
@@ -347,6 +381,73 @@ mod tests {
                 ..options.clone()
             };
             self.store.put(key, body, &overwrite).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.store.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.store.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.store.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.store.list(request).await
+        }
+    }
+
+    /// A store that decides conditions, shared with another writer: before
+    /// each of the first `rewrites` puts over the etag the object has, the
+    /// other writer puts the same bytes, as another node running the same
+    /// check does. With `refuses_if_match` it refuses every put over an etag,
+    /// as a store does that does not take its own etags.
+    struct SharedWithAnotherWriter {
+        store: MemoryStore,
+        rewrites: Cell<u32>,
+        refuses_if_match: bool,
+    }
+
+    impl SharedWithAnotherWriter {
+        fn new(rewrites: u32, refuses_if_match: bool) -> Self {
+            Self {
+                store: MemoryStore::new(),
+                rewrites: Cell::new(rewrites),
+                refuses_if_match,
+            }
+        }
+    }
+
+    impl ObjectStore for SharedWithAnotherWriter {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            if let PutMode::IfMatch(etag) = &options.mode {
+                if self.refuses_if_match {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    });
+                }
+                let current = self.store.head(key).await?.etag;
+                if current == *etag && self.rewrites.get() > 0 {
+                    self.rewrites.set(self.rewrites.get() - 1);
+                    let bytes = self.store.get_range(key, 0..MAX_IDENTITY_LEN).await?.bytes;
+                    self.store
+                        .put(key, PutBody::from_bytes(bytes), &PutOptions::default())
+                        .await?;
+                }
+            }
+            self.store.put(key, body, options).await
         }
 
         async fn get_range(
@@ -545,6 +646,59 @@ mod tests {
                 "the puts wrote the same bytes again"
             );
         }
+    }
+
+    #[test]
+    fn given_another_writer_rewriting_the_object_when_checking_replaces_should_pass() {
+        let store = SharedWithAnotherWriter::new(REPLACE_CHECK_ATTEMPTS - 1, false);
+
+        crate::contract::shard_runtime().block_on(async {
+            assert!(OURS.claim(&store, &layout()).await.unwrap());
+
+            OURS.check_conditional_writes(&store, &layout())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                StoreIdentity::read(&store, &layout()).await.unwrap(),
+                IdentityRead::Found(OURS)
+            );
+        });
+        assert_eq!(store.rewrites.get(), 0);
+    }
+
+    #[test]
+    fn given_another_writer_rewriting_on_every_attempt_when_checking_replaces_should_report_contention()
+     {
+        let store = SharedWithAnotherWriter::new(u32::MAX, false);
+
+        let result = crate::contract::shard_runtime().block_on(async {
+            assert!(OURS.claim(&store, &layout()).await.unwrap());
+            OURS.check_conditional_replace(&store, &layout()).await
+        });
+
+        assert!(
+            matches!(
+                &result,
+                Err(ObjectStoreError::Contended { attempts, .. }) if *attempts == REPLACE_CHECK_ATTEMPTS
+            ),
+            "{result:?}"
+        );
+        assert_eq!(u32::MAX - store.rewrites.get(), REPLACE_CHECK_ATTEMPTS);
+    }
+
+    #[test]
+    fn given_store_that_refuses_its_own_etags_when_checking_replaces_should_refuse_as_unsupported()
+    {
+        let store = SharedWithAnotherWriter::new(0, true);
+        assert!(block_on(OURS.claim(&store, &layout())).unwrap());
+
+        let result = block_on(OURS.check_conditional_replace(&store, &layout()));
+
+        assert!(
+            matches!(&result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("does not take its own etags")),
+            "{result:?}"
+        );
     }
 
     /// The wrong etag of the check has the form of the right one, so a
