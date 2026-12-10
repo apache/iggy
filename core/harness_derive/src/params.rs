@@ -18,7 +18,7 @@
 //! Parameter detection for test function signatures.
 //!
 //! Detects special parameters like `harness: &TestHarness` and test fixtures,
-//! and distinguishes them from user-defined test_matrix parameters.
+//! and distinguishes them from user-defined `test_matrix` parameters.
 
 use proc_macro2::Span;
 use syn::{FnArg, Ident, Pat, PatIdent, PatType, Signature, Type};
@@ -36,22 +36,8 @@ pub enum DetectedParam {
     HarnessOwnedMut { name: Ident },
     /// A test fixture parameter: `fixture: PostgresSinkFixture`
     Fixture { name: Ident, ty: Box<Type> },
-    /// A parameter from test_matrix (passed through)
+    /// A parameter from `test_matrix` (passed through)
     MatrixParam { name: Ident, ty: Box<Type> },
-}
-
-impl DetectedParam {
-    #[allow(dead_code)]
-    pub fn name(&self) -> &Ident {
-        match self {
-            DetectedParam::HarnessRef { name }
-            | DetectedParam::HarnessMut { name }
-            | DetectedParam::HarnessOwned { name }
-            | DetectedParam::HarnessOwnedMut { name }
-            | DetectedParam::Fixture { name, .. }
-            | DetectedParam::MatrixParam { name, .. } => name,
-        }
-    }
 }
 
 /// Analyze a function signature and detect parameter types.
@@ -77,49 +63,48 @@ pub fn analyze_signature(sig: &Signature) -> syn::Result<Vec<DetectedParam>> {
         };
 
         let is_mut = mutability.is_some();
-        let detected = detect_param_type(ident.clone(), ty, is_mut)?;
-        params.push(detected);
+        params.push(detect_param_type(ident.clone(), ty, is_mut));
     }
 
     Ok(params)
 }
 
-fn detect_param_type(name: Ident, ty: &Type, is_mut: bool) -> syn::Result<DetectedParam> {
+fn detect_param_type(name: Ident, ty: &Type, is_mut: bool) -> DetectedParam {
     let type_str = quote::quote!(#ty).to_string();
-    let normalized = type_str.replace(" ", "");
+    let normalized = type_str.replace(' ', "");
 
     if is_harness_mut_ref_type(&normalized) {
-        return Ok(DetectedParam::HarnessMut { name });
+        return DetectedParam::HarnessMut { name };
     }
 
     if is_harness_ref_type(&normalized) {
-        return Ok(DetectedParam::HarnessRef { name });
+        return DetectedParam::HarnessRef { name };
     }
 
     if is_harness_owned_type(&normalized) {
         return if is_mut {
-            Ok(DetectedParam::HarnessOwnedMut { name })
+            DetectedParam::HarnessOwnedMut { name }
         } else {
-            Ok(DetectedParam::HarnessOwned { name })
+            DetectedParam::HarnessOwned { name }
         };
     }
 
     if is_fixture_type(&normalized) {
-        return Ok(DetectedParam::Fixture {
+        return DetectedParam::Fixture {
             name,
             ty: Box::new(ty.clone()),
-        });
+        };
     }
 
-    Ok(DetectedParam::MatrixParam {
+    DetectedParam::MatrixParam {
         name,
         ty: Box::new(ty.clone()),
-    })
+    }
 }
 
 fn is_harness_ref_type(normalized: &str) -> bool {
     normalized.contains("TestHarness")
-        && normalized.starts_with("&")
+        && normalized.starts_with('&')
         && !normalized.contains("&mut")
 }
 
@@ -136,7 +121,7 @@ fn is_fixture_type(normalized: &str) -> bool {
     normalized.ends_with("Fixture") || normalized.ends_with("Fixture>")
 }
 
-/// Get the matrix parameters (those from test_matrix).
+/// Get the matrix parameters (those from `test_matrix`).
 pub fn matrix_params(params: &[DetectedParam]) -> Vec<&DetectedParam> {
     params
         .iter()
@@ -239,9 +224,9 @@ mod tests {
         let params = analyze_signature(&sig).unwrap();
         assert!(super::needs_fixtures(&params));
 
-        let sig = parse_sig("async fn test(harness: &TestHarness)");
-        let params = analyze_signature(&sig).unwrap();
-        assert!(!super::needs_fixtures(&params));
+        let harness_sig = parse_sig("async fn test(harness: &TestHarness)");
+        let harness_params = analyze_signature(&harness_sig).unwrap();
+        assert!(!super::needs_fixtures(&harness_params));
     }
 
     #[test]

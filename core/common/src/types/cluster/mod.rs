@@ -39,9 +39,13 @@ pub use metadata::ClusterMetadata;
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
 pub use operation::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterGroupProgress, ClusterMutation,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector,
-    ClusterOperationState, ClusterRequestId,
+    AdmitClusterNode, CancelClusterAdmission, ClusterGroupMovePhase, ClusterGroupMovement,
+    ClusterGroupProgress, ClusterMetadataTransition, ClusterMutation, ClusterNodeStop,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode, MaintainClusterNode,
+    MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode,
 };
 pub use role::ClusterNodeRole;
 pub use status::ClusterNodeStatus;

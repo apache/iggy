@@ -59,8 +59,12 @@
 //! # fn main() {}
 //! ```
 
-// A case panics at the first broken rule, as a test does.
-#![allow(clippy::missing_panics_doc)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::missing_panics_doc,
+    reason = "a case panics at the first broken rule, as a test does"
+)]
 
 use std::fmt;
 use std::future::Future;
@@ -106,7 +110,7 @@ pub fn shard_runtime() -> Runtime {
     let mut proactor = ProactorBuilder::new();
     // macOS runs fs calls on the blocking pool, so it keeps one.
     if cfg!(target_os = "linux") {
-        proactor.thread_pool_limit(0);
+        let _: &mut ProactorBuilder = proactor.thread_pool_limit(0);
     }
     RuntimeBuilder::new()
         .with_proactor(proactor)
@@ -197,6 +201,8 @@ macro_rules! parts_contract_cases {
     };
 }
 
+/// A head reports the size and the metadata that the put stored, an etag,
+/// and a CRC32C that is the bytes' own, if the store keeps one.
 pub async fn given_object_when_heading_should_report_size_and_metadata(
     store: &impl ObjectStore,
     root: &str,
@@ -253,6 +259,8 @@ pub async fn given_object_when_reading_times_should_report_commit_time(
     );
 }
 
+/// An overwrite replaces the bytes and the whole metadata, and the object gets
+/// a new etag.
 pub async fn given_existing_key_when_overwriting_should_replace_object_and_metadata(
     store: &impl ObjectStore,
     root: &str,
@@ -289,6 +297,8 @@ pub async fn given_existing_key_when_overwriting_should_replace_object_and_metad
     assert_ne!(first.etag, second.etag);
 }
 
+/// A body of pieces of any length, empty ones included, is stored as the
+/// pieces joined in order.
 pub async fn given_streamed_body_when_putting_should_store_pieces_in_order(
     store: &impl ObjectStore,
     root: &str,
@@ -357,6 +367,8 @@ pub async fn given_large_body_when_putting_should_hold_few_pieces_at_once(
     );
 }
 
+/// A body that ends before its declared length fails the put with
+/// [`ObjectStoreError::Body`], and nothing is stored.
 pub async fn given_short_body_when_putting_should_fail_and_store_nothing(
     store: &impl ObjectStore,
     root: &str,
@@ -373,6 +385,8 @@ pub async fn given_short_body_when_putting_should_fail_and_store_nothing(
     assert_absent(store, &key).await;
 }
 
+/// A body that yields more than its declared length fails the put with
+/// [`ObjectStoreError::Body`], and nothing is stored.
 pub async fn given_long_body_when_putting_should_fail_and_store_nothing(
     store: &impl ObjectStore,
     root: &str,
@@ -419,6 +433,8 @@ pub async fn given_extra_piece_after_declared_length_when_putting_should_fail_an
     assert_absent(store, &key).await;
 }
 
+/// A body that fails midway fails the put with its own error, and the object
+/// under the key stays as it was.
 pub async fn given_failing_body_when_putting_should_keep_previous_object(
     store: &impl ObjectStore,
     root: &str,
@@ -471,6 +487,9 @@ pub async fn given_error_after_declared_length_when_putting_should_keep_previous
     assert_unchanged(store, &key, &before, &previous).await;
 }
 
+/// A put whose bytes do not match [`PutOptions::crc32c`] fails with
+/// [`ObjectStoreError::ChecksumMismatch`] and stores nothing. The same bytes
+/// with their own CRC32C are stored.
 pub async fn given_wrong_checksum_when_putting_should_fail_and_store_nothing(
     store: &impl ObjectStore,
     root: &str,
@@ -560,6 +579,8 @@ pub async fn given_put_dropped_mid_body_when_reading_should_find_nothing(
     );
 }
 
+/// A put that is dropped while it waits for the rest of its body leaves the
+/// object under the key as it was.
 pub async fn given_put_dropped_mid_body_over_object_when_reading_should_keep_object(
     store: &impl ObjectStore,
     root: &str,
@@ -574,6 +595,11 @@ pub async fn given_put_dropped_mid_body_over_object_when_reading_should_keep_obj
     assert_unchanged(store, &key, &before, &previous).await;
 }
 
+/// A ranged read returns the bytes of the range, cut at the end of the object,
+/// with the etag and the size of the whole object.
+///
+/// A range that starts at or past the end is [`ObjectStoreError::InvalidRange`], and an empty or
+/// reversed range is [`ObjectStoreError::InvalidRequest`].
 pub async fn given_object_when_reading_ranges_should_honor_edges(
     store: &impl ObjectStore,
     root: &str,
@@ -647,6 +673,8 @@ pub async fn given_large_object_when_reading_ranges_should_return_their_bytes(
     }
 }
 
+/// An empty object has no range that can be read: every range is
+/// [`ObjectStoreError::InvalidRange`].
 pub async fn given_empty_object_when_reading_should_refuse_every_range(
     store: &impl ObjectStore,
     root: &str,
@@ -664,6 +692,8 @@ pub async fn given_empty_object_when_reading_should_refuse_every_range(
     }
 }
 
+/// A head and a ranged read of a missing key are
+/// [`ObjectStoreError::NotFound`], and a delete of it succeeds.
 pub async fn given_missing_key_when_reading_should_return_not_found(
     store: &impl ObjectStore,
     root: &str,
@@ -735,6 +765,8 @@ pub async fn given_keys_when_listing_should_return_byte_order(
     }
 }
 
+/// Following [`crate::ListPage::next`] visits every key once, in byte order,
+/// whatever the page length, a length of 0 or above the maximum included.
 pub async fn given_many_keys_when_paging_should_visit_each_once_in_order(
     store: &impl ObjectStore,
     root: &str,
@@ -798,6 +830,8 @@ pub async fn given_keys_changing_between_pages_when_paging_should_resume_after_l
     panic!("listing {prefix:?} did not end");
 }
 
+/// A listing of a prefix with no object returns one empty page with no
+/// continuation.
 pub async fn given_no_match_when_listing_should_return_one_empty_page(
     store: &impl ObjectStore,
     root: &str,
@@ -864,6 +898,8 @@ pub async fn given_invalid_key_in_batch_when_deleting_should_report_it_and_delet
     assert_eq!(keys(&listed), [key("b")]);
 }
 
+/// A delete of more than [`MAX_KEYS_PER_REQUEST`] keys is
+/// [`ObjectStoreError::InvalidRequest`], and deletes none of them.
 pub async fn given_too_many_keys_when_deleting_should_refuse_before_any_io(
     store: &impl ObjectStore,
     root: &str,
@@ -880,12 +916,17 @@ pub async fn given_too_many_keys_when_deleting_should_refuse_before_any_io(
         matches!(result, Err(ObjectStoreError::InvalidRequest(_))),
         "{result:?}"
     );
-    store
+    let _: ObjectMeta = store
         .head(&kept)
         .await
         .expect("the object outside the refused batch");
 }
 
+/// A put, a head or a read of a key that [`validate_key`] refuses is
+/// [`ObjectStoreError::InvalidKey`], and a delete reports the key as failed.
+///
+/// A listing refuses a prefix of the same faults. The objects under valid keys
+/// stay.
 pub async fn given_invalid_key_when_calling_should_refuse_before_any_io(
     store: &impl ObjectStore,
     root: &str,
@@ -1001,6 +1042,9 @@ pub async fn given_unusual_valid_keys_when_calling_should_take_them_unchanged(
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// A put with metadata that is not portable across providers, or longer than
+/// [`MAX_METADATA_LEN`], is [`ObjectStoreError::InvalidRequest`] and stores
+/// nothing. Portable metadata is stored as given.
 pub async fn given_non_portable_metadata_when_putting_should_refuse(
     store: &impl ObjectStore,
     root: &str,
@@ -1046,6 +1090,9 @@ pub async fn given_non_portable_metadata_when_putting_should_refuse(
     assert_eq!(store.head(&key).await.expect("head").metadata, portable);
 }
 
+/// A [`PutMode::IfAbsent`] put over an object is
+/// [`ObjectStoreError::PreconditionFailed`], and the first object keeps its
+/// bytes and metadata.
 pub async fn given_existing_key_when_putting_if_absent_should_refuse_and_keep_object(
     store: &impl ObjectStore,
     root: &str,
@@ -1089,11 +1136,39 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
     root: &str,
 ) {
     let key = format!("{root}/raced");
-    let if_absent = if_absent();
+    race_puts(store, &key, if_absent()).await;
+}
+
+/// Concurrent writers matching the same etag must produce exactly one replacement.
+pub async fn given_racing_puts_when_matching_one_etag_should_replace_it_once(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/matching");
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"initial"),
+        &PutOptions::default(),
+    )
+    .await;
+    let etag = store.head(&key).await.expect("stored generation").etag;
+    race_puts(
+        store,
+        &key,
+        PutOptions {
+            mode: PutMode::IfMatch(etag),
+            ..PutOptions::default()
+        },
+    )
+    .await;
+}
+
+async fn race_puts(store: &impl ObjectStore, key: &str, condition: PutOptions) {
     let (first_body, mut first_gate) = gated_body(b"first ", b"writer");
     let (second_body, mut second_gate) = gated_body(b"second ", b"writer");
-    let mut first = Box::pin(store.put(&key, first_body, &if_absent));
-    let mut second = Box::pin(store.put(&key, second_body, &if_absent));
+    let mut first = Box::pin(store.put(key, first_body, &condition));
+    let mut second = Box::pin(store.put(key, second_body, &condition));
 
     first_gate.reach(&mut first).await;
     second_gate.reach(&mut second).await;
@@ -1106,7 +1181,7 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
         (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(_)) => b"second writer",
         _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
     };
-    assert_eq!(read_all(store, &key).await, winner);
+    assert_eq!(read_all(store, key).await, winner);
 }
 
 /// An `IfMatch` put replaces only the object of its etag, as a range read
@@ -1320,7 +1395,7 @@ impl HeldBytes {
     /// `bytes` as a piece that counts itself here while it is alive.
     fn piece(self: &Arc<Self>, bytes: Bytes) -> Bytes {
         let now = self.now.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len();
-        self.peak.fetch_max(now, Ordering::Relaxed);
+        let _: usize = self.peak.fetch_max(now, Ordering::Relaxed);
         Bytes::from_owner(HeldPiece {
             bytes,
             held: Arc::clone(self),
@@ -1341,7 +1416,7 @@ impl AsRef<[u8]> for HeldPiece {
 
 impl Drop for HeldPiece {
     fn drop(&mut self) {
-        self.held.now.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+        let _: usize = self.held.now.fetch_sub(self.bytes.len(), Ordering::Relaxed);
     }
 }
 
@@ -1370,7 +1445,7 @@ impl BodyGate {
 
     fn release(self) {
         // The body is gone when its put was dropped, and then nothing waits.
-        let _ = self.release.send(());
+        let _: Option<()> = self.release.send(()).ok();
     }
 }
 
@@ -1381,7 +1456,7 @@ fn gated_body(first: &'static [u8], rest: &'static [u8]) -> (PutBody, BodyGate) 
     let (release, release_receiver) = oneshot::channel::<()>();
     let tail = stream::once(async move {
         // The gate is gone when the case stopped waiting for this point.
-        let _ = reached_sender.send(());
+        let _: Option<()> = reached_sender.send(()).ok();
         release_receiver
             .await
             .map_err(|_| io::Error::other("the body was abandoned"))?;
@@ -1431,6 +1506,9 @@ fn if_absent() -> PutOptions {
     }
 }
 
+/// An upload in parts creates the whole object, with the metadata and the
+/// CRC32C of the put. The release after it keeps the object and leaves
+/// nothing under the uploads prefix.
 pub async fn given_parts_when_completing_should_create_the_whole_object_once(
     store: &impl ObjectStore,
     root: &str,
@@ -1469,6 +1547,9 @@ pub async fn given_parts_when_completing_should_create_the_whole_object_once(
     assert!(left.is_empty(), "the upload leaves nothing: {left:?}");
 }
 
+/// The completion of a [`PutMode::IfAbsent`] upload over an object is
+/// [`ObjectStoreError::PreconditionFailed`], the object stays as it was, and
+/// the upload can still be aborted.
 pub async fn given_an_object_under_the_key_when_completing_a_create_only_upload_should_refuse_and_keep_it(
     store: &impl ObjectStore,
     root: &str,
@@ -1498,6 +1579,8 @@ pub async fn given_an_object_under_the_key_when_completing_a_create_only_upload_
         .unwrap_or_else(|error| panic!("abort {key:?}: {error}"));
 }
 
+/// A completion after an abort is [`ObjectStoreError::NotFound`], creates no
+/// object, and the abort leaves nothing under the uploads prefix.
 pub async fn given_an_aborted_upload_when_completing_should_find_it_gone(
     store: &impl ObjectStore,
     root: &str,
@@ -1526,6 +1609,8 @@ pub async fn given_an_aborted_upload_when_completing_should_find_it_gone(
     assert!(left.is_empty(), "the abort leaves nothing: {left:?}");
 }
 
+/// A sweep keeps an upload younger than its grace and removes one older than
+/// it, and nothing of the upload is left after that.
 pub async fn given_an_abandoned_upload_when_sweeping_should_remove_it_only_past_the_grace(
     store: &impl ObjectStore,
     root: &str,
@@ -1535,7 +1620,7 @@ pub async fn given_an_abandoned_upload_when_sweeping_should_remove_it_only_past_
     let (bytes, lens) = parts_body(store);
     let options = parts_options(&bytes);
     let upload = begin(store, &key, &options, &layout).await;
-    put_parts(store, &upload, &bytes, &lens).await;
+    let _: Vec<StoredPart> = put_parts(store, &upload, &bytes, &lens).await;
 
     let young = sweep_all(store, &layout, Duration::from_hours(1)).await;
     assert_eq!(young, 0, "a young upload stays");

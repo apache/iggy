@@ -52,8 +52,8 @@ pub fn section_nav(props: &SectionNavProps) -> Html {
         let sections = props.sections;
         use_effect_with(props.scroll_ref.clone(), move |scroll_ref| {
             let listener = scroll_ref.cast::<Element>().map(|container| {
-                let update = move |container: &Element| {
-                    if let Some(index) = current_section(container, &nav_ref, sections) {
+                let update = move |scrolled: &Element| {
+                    if let Some(index) = current_section(scrolled, &nav_ref, sections) {
                         active.set(index);
                     }
                 };

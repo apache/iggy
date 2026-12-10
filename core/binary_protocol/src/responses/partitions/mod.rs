@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `GetShadowPartition`, code 405: where a cluster holds the linked shadow of one partition.
 pub mod shadow_partition;
 
 pub use shadow_partition::ShadowPartitionResponse;

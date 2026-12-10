@@ -65,6 +65,7 @@ fn given_members_down_when_counting_partitions_without_a_ready_quorum_should_lea
         &[PartitionStatusEntry {
             namespace: moved.inner(),
             created_revision: streams.created_revision_for_namespace(moved).unwrap(),
+            configuration_epoch: 0,
             view: 1,
             commit: 0,
             current_offset: 0,
@@ -109,6 +110,7 @@ fn given_reports_no_primary_refreshed_when_counting_should_count_no_member_in_sy
     let healthy = PartitionStatusEntry {
         namespace: reported.inner(),
         created_revision: streams.created_revision_for_namespace(reported).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -224,6 +226,7 @@ fn given_a_pass_in_chunks_when_counting_should_match_a_pass_in_one_chunk() {
     let report = |namespace: IggyNamespace, in_sync_nodes| PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -304,6 +307,7 @@ fn given_partitions_without_reports_when_passes_run_in_chunks_should_keep_each_f
         &[PartitionStatusEntry {
             namespace: reporting.inner(),
             created_revision: incarnation(reporting).1,
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -432,6 +436,40 @@ fn given_a_member_beyond_the_node_count_when_checking_the_cluster_should_name_it
     streams.seed_namespace_on(namespace, 1, 0, iggy_common::Durability::Persisted, &[1, 4]);
     assert_eq!(streams.member_outside_cluster(3), Some((namespace, 4)));
     assert_eq!(streams.member_outside_cluster(5), None);
+}
+
+#[test]
+fn given_sparse_metadata_voters_when_checking_the_cluster_should_count_them_as_nodes() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let seeded = |inner: StreamsInner| {
+        let streams = Streams::from(inner);
+        streams.seed_namespace_on(
+            namespace,
+            1,
+            0,
+            iggy_common::Durability::Persisted,
+            &[0, 7, 31],
+        );
+        streams
+    };
+    assert_eq!(
+        seeded(StreamsInner::new()).member_outside_cluster(3),
+        Some((namespace, 7))
+    );
+    let mut voting = StreamsInner::new();
+    voting.cluster.metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
+        epoch: 2,
+        members: vec![0, 7, 31],
+        incarnations: [0x10, 0x17, 0x2F]
+            .into_iter()
+            .map(iggy_common::StorageIncarnation::from)
+            .collect(),
+    });
+    assert_eq!(
+        seeded(voting).member_outside_cluster(3),
+        None,
+        "a voter of the metadata group is a node of the cluster whatever the roster counts"
+    );
 }
 
 fn stream_creation_keys(inner: &StreamsInner) -> BTreeSet<(u64, usize)> {

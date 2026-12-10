@@ -108,6 +108,10 @@ impl WalWriteBack {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards results it does not check"
+)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};

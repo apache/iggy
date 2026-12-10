@@ -402,7 +402,7 @@ where
         self.notify_io();
     }
 
-    fn mark_view_fence_fatal(&mut self, op: u64) {
+    const fn mark_view_fence_fatal(&mut self, op: u64) {
         self.fatal = Some(FatalCommit {
             namespace_raw: self.namespace().inner(),
             op,

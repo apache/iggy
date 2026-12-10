@@ -25,7 +25,7 @@ use super::constants::{
 use iggy::prelude::GlobalPermissions;
 use std::str::FromStr;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum GlobalPermission {
     ManageServers,
     ReadServers,
@@ -39,24 +39,24 @@ pub(super) enum GlobalPermission {
     SendMessages,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GlobalPermissionError(String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalPermissionError(String);
 
 impl FromStr for GlobalPermission {
     type Err = GlobalPermissionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            MANAGE_SERVERS_SHORT | MANAGE_SERVERS_LONG => Ok(GlobalPermission::ManageServers),
-            READ_SERVERS_SHORT | READ_SERVERS_LONG => Ok(GlobalPermission::ReadServers),
-            MANAGE_USERS_SHORT | MANAGE_USERS_LONG => Ok(GlobalPermission::ManageUsers),
-            READ_USERS_SHORT | READ_USERS_LONG => Ok(GlobalPermission::ReadUsers),
-            MANAGE_STREAMS_SHORT | MANAGE_STREAMS_LONG => Ok(GlobalPermission::ManageStreams),
-            READ_STREAMS_SHORT | READ_STREAMS_LONG => Ok(GlobalPermission::ReadStreams),
-            MANAGE_TOPICS_SHORT | MANAGE_TOPICS_LONG => Ok(GlobalPermission::ManageTopics),
-            READ_TOPICS_SHORT | READ_TOPICS_LONG => Ok(GlobalPermission::ReadTopics),
-            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(GlobalPermission::PollMessages),
-            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(GlobalPermission::SendMessages),
+            MANAGE_SERVERS_SHORT | MANAGE_SERVERS_LONG => Ok(Self::ManageServers),
+            READ_SERVERS_SHORT | READ_SERVERS_LONG => Ok(Self::ReadServers),
+            MANAGE_USERS_SHORT | MANAGE_USERS_LONG => Ok(Self::ManageUsers),
+            READ_USERS_SHORT | READ_USERS_LONG => Ok(Self::ReadUsers),
+            MANAGE_STREAMS_SHORT | MANAGE_STREAMS_LONG => Ok(Self::ManageStreams),
+            READ_STREAMS_SHORT | READ_STREAMS_LONG => Ok(Self::ReadStreams),
+            MANAGE_TOPICS_SHORT | MANAGE_TOPICS_LONG => Ok(Self::ManageTopics),
+            READ_TOPICS_SHORT | READ_TOPICS_LONG => Ok(Self::ReadTopics),
+            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(Self::PollMessages),
+            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(Self::SendMessages),
             "" => Err(GlobalPermissionError("[empty]".to_owned())),
             _ => Err(GlobalPermissionError(s.to_owned())),
         }
@@ -64,7 +64,7 @@ impl FromStr for GlobalPermission {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GlobalPermissionsArg {
+pub struct GlobalPermissionsArg {
     pub(crate) permissions: GlobalPermissions,
 }
 
@@ -76,7 +76,7 @@ impl From<GlobalPermissionsArg> for GlobalPermissions {
 
 impl GlobalPermissionsArg {
     pub(super) fn new(permissions: Vec<GlobalPermission>) -> Self {
-        let mut result = GlobalPermissionsArg {
+        let mut result = Self {
             permissions: GlobalPermissions::default(),
         };
 
@@ -87,7 +87,7 @@ impl GlobalPermissionsArg {
         result
     }
 
-    fn set_permission(&mut self, permission: GlobalPermission) {
+    const fn set_permission(&mut self, permission: GlobalPermission) {
         match permission {
             GlobalPermission::ManageServers => self.permissions.manage_servers = true,
             GlobalPermission::ReadServers => self.permissions.read_servers = true,
@@ -109,13 +109,14 @@ impl FromStr for GlobalPermissionsArg {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (values, errors): (Vec<_>, Vec<_>) = s
             .split(',')
-            .map(|p| p.parse::<GlobalPermission>())
+            .map(str::parse::<GlobalPermission>)
             .partition(Result::is_ok);
 
         if !errors.is_empty() {
             let errors = errors
                 .into_iter()
-                .map(|e| format!("\"{}\"", e.err().unwrap().0))
+                .filter_map(Result::err)
+                .map(|e| format!("\"{}\"", e.0))
                 .collect::<Vec<String>>();
 
             return Err(format!(
@@ -128,13 +129,15 @@ impl FromStr for GlobalPermissionsArg {
             ));
         }
 
-        Ok(GlobalPermissionsArg::new(
-            values.into_iter().map(|p| p.unwrap()).collect(),
-        ))
+        Ok(Self::new(values.into_iter().flatten().collect()))
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
 

@@ -26,6 +26,7 @@
 
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use configs::geo::GeoConfig;
@@ -299,6 +300,7 @@ pub fn start(
     bus: &Rc<IggyMessageBus>,
     shard: &Rc<ServerShard>,
     replica_id: u8,
+    replica_count: u8,
     node_store: &SharedStore,
 ) -> Option<Sender<()>> {
     // `preflight` and `probe` refused the boot already when these fail.
@@ -313,6 +315,9 @@ pub fn start(
                 store,
                 layout,
                 replica_id,
+                1_u32
+                    .checked_shl(u32::from(replica_count))
+                    .map_or(u32::MAX, |bit| bit - 1),
                 identity_timeout(config),
                 recovery,
             )
@@ -368,6 +373,7 @@ where
         shard: shard.id,
         layout: Some(layout.clone()),
         counters: shard.metrics().tier_store_counters(),
+        frontier: Some(Arc::clone(shard.plane.metadata().applied_frontier())),
     };
     let service =
         TierService::with_writer(store, shard.bus.clone(), &service_config(config), writer);

@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends random order messages as JSON and stores the message type in a user
+//! header. Run `message-headers-type-consumer` to read them. `--help` lists the
+//! flags.
+
 use anyhow::Result;
 use bytes::Bytes;
 use iggy::prelude::*;
@@ -24,6 +28,7 @@ use iggy_examples::shared::system;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
+use tokio::time::Instant;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -34,7 +39,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("message-headers-producer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "Message headers producer has started, selected transport: {}",
@@ -49,13 +54,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dyn Error>> {
-    let interval = args.get_interval();
+    let interval = args.get_interval()?;
     info!(
         "Messages will be sent to stream: {}, topic: {}, partition: {} with interval {}.",
         args.stream_id,
         args.topic_id,
         args.partition_id,
-        interval.map_or("none".to_string(), |i| i.as_human_time_string())
+        interval.map_or_else(|| "none".to_string(), |i| i.as_human_time_string())
     );
     let stream_id = args.stream_id.clone().try_into()?;
     let topic_id = args.topic_id.clone().try_into()?;
@@ -70,7 +75,7 @@ async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dy
         }
 
         if let Some(interval) = &mut interval {
-            interval.tick().await;
+            let _: Instant = interval.tick().await;
         }
 
         let mut messages = Vec::new();
@@ -79,25 +84,23 @@ async fn produce_messages(args: &Args, client: &IggyClient) -> Result<(), Box<dy
             let serializable_message = message_generator.generate();
             // You can send the different message types to the same partition, or stick to the single type.
             let message_type = serializable_message.get_message_type();
-            let json = serializable_message.to_json();
+            let json = serializable_message.to_json()?;
 
             // The message type will be stored in the custom message header.
-            let mut headers = BTreeMap::new();
-            headers.insert(
-                HeaderKey::try_from("message_type").unwrap(),
-                HeaderValue::try_from(message_type).unwrap(),
-            );
+            let headers = BTreeMap::from([(
+                HeaderKey::try_from("message_type")?,
+                HeaderValue::try_from(message_type)?,
+            )]);
 
             let message = IggyMessage::builder()
                 .payload(Bytes::from(json))
                 .user_headers(headers)
-                .build()
-                .unwrap();
+                .build()?;
             messages.push(message);
             // This is used for the logging purposes only.
             serializable_messages.push(serializable_message);
         }
-        client
+        let _: SendMessagesResponse = client
             .send_messages(&stream_id, &topic_id, &partitioning, &mut messages)
             .await?;
         sent_batches += 1;

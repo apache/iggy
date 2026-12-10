@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Compresses 1000 log-like payloads with LZ4 and marks each message with a
+//! user header that names the codec. Run `message-headers-compression-consumer`
+//! to read them. The README in this directory explains the example.
+
+use anyhow::Context;
 use bytes::Bytes;
 use iggy::prelude::*;
 use std::collections::BTreeMap;
@@ -23,26 +28,30 @@ use std::collections::BTreeMap;
 use iggy_examples::shared::codec::{Codec, NUM_MESSAGES, STREAM_NAME, TOPIC_NAME};
 
 #[tokio::main]
-async fn main() -> Result<(), IggyError> {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`main` ends two lines after the send, so dropping `producer` earlier frees nothing"
+)]
+async fn main() -> anyhow::Result<()> {
     // Setup a client to connect to the iggy-server via TCP.
     let client = IggyClientBuilder::new().with_tcp().build()?;
     client.connect().await?;
 
     // Login using default credentials.
-    client
+    let _: IdentityInfo = client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
         .await?;
 
     // Create a Stream.
-    client
+    let _: StreamDetails = client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
-        .expect("Stream was NOT created! Remove /local_data or start a fresh server with the --fresh flag to run this example.");
+        .context("Stream was NOT created! Remove /local_data or start a fresh server with the --fresh flag to run this example.")?;
 
     // Create a Topic on that Stream.
-    client
+    let _: TopicDetails = client
         .create_topic(
-            &Identifier::named(STREAM_NAME).unwrap(),
+            &Identifier::named(STREAM_NAME)?,
             TOPIC_NAME,
             &TopicCreateOptions {
                 partitions_count: Some(1),
@@ -52,7 +61,7 @@ async fn main() -> Result<(), IggyError> {
             },
         )
         .await
-        .expect("Topic was NOT created! Start a fresh server to run this example.");
+        .context("Topic was NOT created! Start a fresh server to run this example.")?;
 
     // The Codec from ../compression.rs implements the compression and decompression utilities.
     let codec = Codec::Lz4;
@@ -76,7 +85,7 @@ async fn main() -> Result<(), IggyError> {
             i % 120
         );
         let payload = Bytes::from(payload);
-        let compressed_payload = codec.compress(&payload);
+        let compressed_payload = codec.compress(&payload)?;
         let compressed_bytes = Bytes::from(compressed_payload);
 
         let msg = IggyMessage::builder()
@@ -84,16 +93,16 @@ async fn main() -> Result<(), IggyError> {
             // NOTE: This is where the user_headers of IggyMessages are used to indicate, that a payload is compressed.
             .user_headers(compression_headers.clone())
             .build()
-            .expect("IggyMessage should be buildable.");
+            .context("IggyMessage should be buildable.")?;
         messages.push(msg);
     }
 
     // Send all compressed messages to the server.
     let producer = client.producer(STREAM_NAME, TOPIC_NAME)?.build();
-    producer
+    let _: SendMessagesResponse = producer
         .send(messages)
         .await
-        .expect("Message sending failed.");
+        .context("Message sending failed.")?;
 
     println!("All messages sent to server.");
 

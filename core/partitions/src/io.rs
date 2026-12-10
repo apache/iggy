@@ -349,6 +349,8 @@ pub struct PartitionIoPlan {
 #[derive(Debug)]
 pub struct PreparedPrimaryTransfer {
     pub created_revision: u64,
+    /// The epoch of the voter set the grant was computed for.
+    pub configuration_epoch: u64,
     pub expected_view: u32,
     pub target: u8,
     pub expires_at: Instant,

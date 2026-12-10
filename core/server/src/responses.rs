@@ -525,10 +525,6 @@ where
         .read(|streams| consumer_groups_page(streams, request, PAGE_BUDGET))
 }
 
-/// Build the binary `GetClusterMetadata` reply from the shared roster assembly.
-/// The leader marking comes from this shard's consensus view; a shard without
-/// consensus (any shard but 0) still serves the full roster, only with no node
-/// marked leader.
 fn build_cluster_metadata_response<B, MJ, S, SB>(
     roster: &ClusterRoster,
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -541,13 +537,19 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    // Shard 0 reads its live consensus; delegated shards use the view shard 0
-    // publishes into the roster, so leader marking works on every shard.
-    let primary_index = shard.plane.metadata().consensus.as_ref().map_or_else(
+    let metadata = shard.plane.metadata();
+    let primary = metadata.consensus.as_ref().map_or_else(
         || roster.current_primary_replica_id(),
-        consensus::VsrConsensus::advertised_primary_index,
+        consensus::VsrConsensus::advertised_primary_node,
     );
-    let metadata = roster.cluster_metadata(primary_index, client_ip);
+    let metadata = metadata.mux_stm.streams().read(|streams| {
+        roster.voter_metadata(
+            &streams.cluster,
+            shard.replica_topology().self_replica_id,
+            primary,
+            client_ip,
+        )
+    });
     ClusterMetadataResponse {
         name: metadata.name,
         nodes: metadata

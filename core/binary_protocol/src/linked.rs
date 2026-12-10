@@ -67,7 +67,10 @@ pub enum LinkedStart {
     /// Above it: the log continues at the batch's `base_offset`. The log
     /// holds no offset from `gap_start`, the offset after its last one when
     /// the batch was appended, up to the batch.
-    AfterGap { gap_start: u64 },
+    AfterGap {
+        /// The offset after the log's last one when the batch was appended.
+        gap_start: u64,
+    },
 }
 
 impl LinkedStart {
@@ -200,8 +203,8 @@ mod tests {
 
     #[test]
     fn given_a_stored_batch_when_marked_linked_should_carry_the_mark_under_a_checksum_of_its_own() {
-        let producer = BatchProducer::new(7, 1, 12).expect("a producer within the field limits");
-        for producer in [None, Some(producer)] {
+        let stamped = BatchProducer::new(7, 1, 12).expect("a producer within the field limits");
+        for producer in [None, Some(stamped)] {
             let stored = stored_header(producer);
             let expected = BatchHeader::decode(&stored).expect("the stored header decodes");
             for start in STARTS {

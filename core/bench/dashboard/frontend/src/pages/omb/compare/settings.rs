@@ -42,7 +42,7 @@ const SETUP_FIELDS: [OmbSetupField; 5] = [
     OmbSetupField::OmbGitref,
 ];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingRow {
     pub label: String,
     /// One per run, the baseline first.
@@ -96,15 +96,14 @@ pub fn setting_rows(runs: &[&OmbRunSummary]) -> Vec<SettingRow> {
     .chain(
         OmbWorkloadField::ALL
             .into_iter()
-            .filter(|field| *field != OmbWorkloadField::Name)
+            .filter(|workload_field| *workload_field != OmbWorkloadField::Name)
             .map(field),
     )
     .chain([row(WINDOWS_LABEL, &windows_text)]);
-    let setup = [recorded(VERSION_LABEL, &version_text)]
-        .into_iter()
-        .chain(SETUP_FIELDS.map(|field| {
-            recorded(&field.to_string(), &|run| {
-                setup_text(field, run.setup.as_ref())
+    let setup = std::iter::once(recorded(VERSION_LABEL, &version_text))
+        .chain(SETUP_FIELDS.map(|setup_field| {
+            recorded(&setup_field.to_string(), &|run| {
+                setup_text(setup_field, run.setup.as_ref())
             })
         }))
         .flatten();
@@ -122,7 +121,7 @@ pub fn setting_rows(runs: &[&OmbRunSummary]) -> Vec<SettingRow> {
     let (differing, equal): (Vec<_>, Vec<_>) = workload
         .chain(setup)
         .chain(properties)
-        .partition(|row| row.differs);
+        .partition(|setting| setting.differs);
     differing.into_iter().chain(equal).collect()
 }
 

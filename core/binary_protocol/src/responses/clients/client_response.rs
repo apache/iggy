@@ -27,8 +27,11 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroupInfoResponse {
+    /// Numeric id of the stream.
     pub stream_id: u32,
+    /// Numeric id of the topic within the stream.
     pub topic_id: u32,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
 }
 
@@ -73,10 +76,15 @@ impl WireDecode for ConsumerGroupInfoResponse {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientResponse {
+    /// Numeric id of the client: the sequence part of the server's transport client id.
     pub client_id: u32,
+    /// User of the session, `u32::MAX` when no user is logged in.
     pub user_id: u32,
+    /// Transport code: 1 TCP, 2 QUIC, 3 HTTP, 4 WebSocket.
     pub transport: u8,
+    /// Peer address of the connection, as text.
     pub address: String,
+    /// Number of consumer groups that the client is a member of.
     pub consumer_groups_count: u32,
 }
 
@@ -93,7 +101,11 @@ impl WireEncode for ClientResponse {
         buf.put_u32_le(self.client_id);
         buf.put_u32_le(self.user_id);
         buf.put_u8(self.transport);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the server fills `address` from a socket address of a few dozen bytes, and \
+                      a decoded one came with a u32 length"
+        )]
         buf.put_u32_le(self.address.len() as u32);
         buf.put_slice(self.address.as_bytes());
         buf.put_u32_le(self.consumer_groups_count);

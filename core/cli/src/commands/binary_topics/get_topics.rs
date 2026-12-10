@@ -25,24 +25,29 @@ use iggy_common::{Identifier, IggyExpiry};
 use std::fmt::{self, Display, Formatter};
 use tracing::{Level, event};
 
+/// How `iggy topic list` prints the topics.
 pub enum GetTopicsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per topic, its fields separated by `|`.
     List,
+    /// Pretty JSON on stdout, for scripts.
     Json,
 }
 
 impl Display for GetTopicsOutput {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            GetTopicsOutput::Table => write!(f, "table"),
-            GetTopicsOutput::List => write!(f, "list"),
-            GetTopicsOutput::Json => write!(f, "json"),
+            Self::Table => write!(f, "table"),
+            Self::List => write!(f, "list"),
+            Self::Json => write!(f, "json"),
         }?;
 
         Ok(())
     }
 }
 
+/// Lists the topics of a stream.
 pub struct GetTopicsCmd {
     stream_id: Identifier,
     output: GetTopicsOutput,
@@ -50,7 +55,10 @@ pub struct GetTopicsCmd {
 }
 
 impl GetTopicsCmd {
-    pub fn new(stream_id: Identifier, output: GetTopicsOutput, rows: ListRows) -> Self {
+    /// Creates the command for stream `stream_id`, which prints `rows` in the
+    /// `output` format.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, output: GetTopicsOutput, rows: ListRows) -> Self {
         Self {
             stream_id,
             output,
@@ -84,7 +92,7 @@ impl CliCommand for GetTopicsCmd {
             GetTopicsOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "ID",
                     "Created",
                     "Name",
@@ -96,9 +104,9 @@ impl CliCommand for GetTopicsCmd {
                     "Partitions Count",
                 ]);
 
-                topics.iter().for_each(|topic| {
+                for topic in &topics {
                     let resolved = topic.resolved_options();
-                    table.add_row(vec![
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", topic.id),
                         topic.created_at.to_utc_string("%Y-%m-%d %H:%M:%S"),
                         topic.name.clone(),
@@ -113,12 +121,12 @@ impl CliCommand for GetTopicsCmd {
                         format!("{}", topic.messages_count),
                         format!("{}", topic.partitions_count),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetTopicsOutput::List => {
-                topics.iter().for_each(|topic| {
+                for topic in &topics {
                     let resolved = topic.resolved_options();
                     event!(target: PRINT_TARGET, Level::INFO,
                             "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -136,7 +144,7 @@ impl CliCommand for GetTopicsCmd {
                             topic.messages_count,
                             topic.partitions_count
                         );
-                });
+                }
             }
             GetTopicsOutput::Json => return self.rows.print_json(topics, next),
         }

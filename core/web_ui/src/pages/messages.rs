@@ -92,7 +92,7 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
         if target == offset {
             page.restart();
         } else {
-            navigator.push(Route::Messages {
+            let _: Option<_> = navigator.push(Route::Messages {
                 stream_id,
                 topic_id,
                 partition_id,

@@ -55,6 +55,11 @@ impl ReadOnlyStore {
 }
 
 impl ObjectStore for ReadOnlyStore {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the body is dropped with the future, as a provider's put drops it, not when \
+                  the call builds the future"
+    )]
     async fn put(
         &self,
         key: &str,
@@ -79,28 +84,31 @@ impl ObjectStore for ReadOnlyStore {
         self.reader.head(key).await
     }
 
-    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
-        Err(ObjectStoreError::ReadOnly {
+    fn delete(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<DeleteOutcome, ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
             operation: "DELETE",
             key: keys.first().cloned().unwrap_or_default(),
-        })
+        }))
     }
 
     async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
         self.reader.list(request).await
     }
 
-    async fn copy_from(
+    fn copy_from(
         &self,
         _source: &CopySource,
         _from: &str,
         to: &str,
         _size: u64,
-    ) -> Result<CopiedObject, ObjectStoreError> {
-        Err(ObjectStoreError::ReadOnly {
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
             operation: "COPY",
             key: to.to_owned(),
-        })
+        }))
     }
 }
 

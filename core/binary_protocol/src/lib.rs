@@ -73,8 +73,8 @@ pub mod version;
 pub use codec::{WireDecode, WireEncode};
 pub use consensus::{
     CHECKSUM_UNSEALED, COMMIT_BATCH_ENTRIES_MAX, COMMIT_BATCH_FRAME_MAX,
-    COMMIT_REPLY_BATCH_ENTRIES_MAX, Command, CommitEntry, CommitHeader, CommitReplyEntry,
-    CommitReplyHeader, ConsensusError, ConsensusHeader, ConsumerSession,
+    COMMIT_REPLY_BATCH_ENTRIES_MAX, CONFIGURATION_EPOCH_OFFSET, Command, CommitEntry, CommitHeader,
+    CommitReplyEntry, CommitReplyHeader, ConsensusError, ConsensusHeader, ConsumerSession,
     ConsumerSessionHeartbeatHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader,
     EvictionReason, ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome,
     ForwardLogoutResultHeader, ForwardRegisterHeader, ForwardRegisterOutcome,
@@ -114,7 +114,7 @@ pub use primitives::user_headers::{
 };
 pub use version::{
     ClientVersionInfo, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ProtocolVersion,
-    REPLICA_WIRE_REVISION, is_protocol_compatible,
+    REPLICA_WIRE_REVISION, ROUTES_BY_EPOCH, is_protocol_compatible, routes_by_epoch,
 };
 
 /// Maximum number of partitions allowed in a single create/delete request.

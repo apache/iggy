@@ -15,6 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Server-only building blocks shared by the Iggy server crates. Not part of
+//! the public SDK.
+//!
+//! - The shard runtime: [`create_shard_executor`], [`yield_to_reactor`] and
+//!   the [`fatal`] stop.
+//! - Aligned IO buffers: [`iobuf`], the [`MemoryPool`] and [`PooledBuffer`].
+//! - Consensus frames: [`Message`] and the [`MessageBag`] of a received frame.
+//! - Message batches: [`send_messages`].
+//! - Storage: [`SegmentStorage`], [`DiskUsage`], write-back hints and
+//!   [`fs_utils`].
+//! - Logging and telemetry: [`log`].
+//! - Placement of partitions on shards: [`sharding`].
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every future here runs on the compio shard thread that created it, and its \
+              `Rc` and `RefCell` state never crosses threads"
+)]
+
 pub mod bootstrap;
 mod buffer;
 mod certificates;

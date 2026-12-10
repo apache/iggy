@@ -43,13 +43,17 @@ const AFTER_GAP_SET: &str = "1";
 /// and a segment without it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentMetadata {
+    /// The offset of the segment's first message.
     pub start_offset: u64,
     /// The offset of the segment's last message.
     pub end_offset: u64,
     /// Microseconds since the Unix epoch, as the segment records it, like the
     /// other two timestamps.
     pub start_timestamp: u64,
+    /// The timestamp of the segment's last message.
     pub end_timestamp: u64,
+    /// The highest timestamp of the segment's messages, which retention
+    /// compares with the expiry.
     pub max_timestamp: u64,
     /// The segment's committed size, which is the object's size.
     pub size: u64,
@@ -63,21 +67,35 @@ pub struct SegmentMetadata {
     pub starts_after_gap: bool,
 }
 
+/// Why the user metadata of an object is not a [`SegmentMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SegmentMetadataError {
+    /// An entry that the version needs is missing. It holds the entry's
+    /// name.
     #[error("segment metadata has no {0:?} entry")]
     Missing(&'static str),
+    /// An entry that does not hold a value of its form.
     #[error("segment metadata entry {name:?} holds {value:?}, not {expected}")]
     Invalid {
+        /// The name of the entry.
         name: &'static str,
+        /// What the entry holds.
         value: String,
         /// The form that the entry takes.
         expected: &'static str,
     },
+    /// The `metadata-version` entry names a version that this build does not
+    /// read. It holds the entry's value.
     #[error("segment metadata version {0:?} is not supported")]
     UnsupportedVersion(String),
+    /// The last offset is below the first.
     #[error("segment metadata ends at offset {end_offset}, before it starts at {start_offset}")]
-    ReversedOffsets { start_offset: u64, end_offset: u64 },
+    ReversedOffsets {
+        /// The `start-offset` entry.
+        start_offset: u64,
+        /// The `end-offset` entry.
+        end_offset: u64,
+    },
 }
 
 impl From<&SegmentMetadata> for UserMetadata {
@@ -176,6 +194,10 @@ fn invalid(name: &'static str, value: &str, expected: &'static str) -> SegmentMe
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::store::validate_metadata;

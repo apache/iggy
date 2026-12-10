@@ -63,6 +63,7 @@ struct StoredObject {
 }
 
 impl MemoryStore {
+    /// An empty store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -74,17 +75,24 @@ impl MemoryStore {
         self.objects.borrow().keys()
     }
 
+    /// How many objects the store holds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.objects.borrow().len()
     }
 
+    /// Whether the store holds no object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.objects.borrow().len() == 0
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the in-memory store answers without awaiting, by design, and reads or changes \
+              its objects at the first poll, as a provider does, not when the call builds the future"
+)]
 impl ObjectStore for MemoryStore {
     async fn put(
         &self,
@@ -96,9 +104,8 @@ impl ObjectStore for MemoryStore {
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
-        self.objects
-            .borrow_mut()
-            .insert(key, bytes, crc32c, options, SystemTime::now())
+        let mut objects = self.objects.borrow_mut();
+        objects.insert(key, bytes, crc32c, options, SystemTime::now())
     }
 
     async fn get_range(
@@ -177,16 +184,19 @@ pub fn checked_crc32c(
 }
 
 impl Objects {
+    /// Every key, in byte order.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.objects.keys().cloned().collect()
     }
 
+    /// How many objects are held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.objects.len()
     }
 
+    /// Whether no object is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
@@ -216,27 +226,20 @@ impl Objects {
     ) -> Result<PutOutcome, ObjectStoreError> {
         // No wildcard: a new mode must decide here, and never falls back to
         // an overwrite.
-        match &options.mode {
-            PutMode::IfAbsent if self.objects.contains_key(key) => {
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            PutMode::IfMatch(etag)
-                if self
-                    .objects
-                    .get(key)
-                    .is_none_or(|object| object.etag != *etag) =>
-            {
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            PutMode::Overwrite | PutMode::IfAbsent | PutMode::IfMatch(_) => {}
+        let current = self.objects.get(key);
+        let allowed = match &options.mode {
+            PutMode::Overwrite => true,
+            PutMode::IfAbsent => current.is_none(),
+            PutMode::IfMatch(etag) => current.is_some_and(|object| object.etag == *etag),
+        };
+        if !allowed {
+            return Err(ObjectStoreError::PreconditionFailed {
+                key: key.to_owned(),
+            });
         }
         self.puts += 1;
         let etag = format!("{:016x}", self.puts);
-        self.objects.insert(
+        let _: Option<StoredObject> = self.objects.insert(
             key.to_owned(),
             StoredObject {
                 bytes,
@@ -289,12 +292,15 @@ impl Objects {
         })
     }
 
+    /// Removes the object under each of `keys`. A missing key counts as
+    /// deleted, and a key that [`validate_key`] refuses goes to
+    /// [`DeleteOutcome::failed`].
     pub fn delete(&mut self, keys: &[String]) -> DeleteOutcome {
         let mut outcome = DeleteOutcome::default();
         for key in keys {
             match validate_key(key) {
                 Ok(()) => {
-                    self.objects.remove(key);
+                    let _: Option<StoredObject> = self.objects.remove(key);
                 }
                 Err(error) => outcome.failed.push(DeleteFailure {
                     key: key.clone(),
@@ -305,6 +311,8 @@ impl Objects {
         outcome
     }
 
+    /// One page of the objects under the request's prefix, after its
+    /// continuation, in the byte order of their keys.
     #[must_use]
     pub fn list(&self, request: &ListRequest<'_>) -> ListPage {
         // A continuation from another listing can sort before the prefix,

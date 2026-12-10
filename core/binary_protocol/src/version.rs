@@ -38,7 +38,8 @@
 //! component (each must be < 1024):
 //!
 //! ```text
-//! bits 31..30  reserved (zero)
+//! bit  31      reserved (zero)
+//! bit  30      ROUTES_BY_EPOCH, client to server only
 //! bits 29..20  major
 //! bits 19..10  minor
 //! bits  9..0   patch
@@ -47,6 +48,14 @@
 //!
 //! Integer order equals semver order. Every component participates in the
 //! compatibility check; a patch increment does not imply wire compatibility.
+//!
+//! A client sets bit 30 in the version it sends at login and at `BindSession`
+//! when it reads partition routes with their configuration epoch through
+//! `GetPartitionEpochRoute` (110). The gate ignores the bit, and the server
+//! records it for the connection. A partition whose voter set moved, or is
+//! moving, answers `EpochRoutesRequired` (98) to every partition request of a
+//! connection without it and to every `GetPartitionRoute` (105). A partition
+//! that never moved serves every client as before. A server never sets the bit.
 //!
 //! ## `ClientVersionInfo` body prefix
 //!
@@ -96,6 +105,10 @@ use bytes::{BufMut, BytesMut};
 
 /// Bits per packed semver component (each must be < 1024).
 const COMPONENT_BITS: u32 = 10;
+
+/// Set by a client in the packed version it sends when it reads partition
+/// routes with their configuration epoch. See the module docs.
+pub const ROUTES_BY_EPOCH: u32 = 1 << 30;
 const COMPONENT_MAX: u32 = (1 << COMPONENT_BITS) - 1;
 const PATCH_MASK: u32 = COMPONENT_MAX;
 
@@ -113,10 +126,11 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Version 0.12.3 adds a required page block to `GetStreams`, `GetTopics`,
 /// `GetConsumerGroups` and `GetUsers`, answers each of them with one page, and
 /// adds `GetPartitions` (404).
+/// Version 0.12.4 adds epoch-aware routes and placement operation status.
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
+pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
@@ -168,7 +182,16 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// the metadata snapshot to format 23, whose streams section can list segment
 /// files, and a state transfer ships each listed file as an artifact of kind 5.
 /// An earlier build reads no such snapshot and no such artifact. Revision 10
-/// still reads a snapshot of format 21 or 22. Revision 11 adds the `geo_link`
+/// still reads a snapshot of format 21 or 22.
+/// Revision 12 binds each replica header to a configuration epoch at bytes 120 to 128.
+/// `Commit` and `CommitReply` entries carry their own epoch and occupy 48 and 40 bytes.
+/// The prepare identity excludes the epoch so transferred history keeps its checksums.
+/// Snapshot format 24 records disk bindings, group membership and transitions. Operation 79
+/// reports progress. Partition status entries occupy 68 bytes with the epoch at bytes 16 to 24.
+/// HTTP relay requests and redirections also identify the configuration epoch.
+/// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
+/// Revision 11 was reserved for the `geo_link` change, which landed after 12 as
+/// revision 13, so no build uses 11. Revision 13 adds the `geo_link`
 /// mode of a geo topic: the adoption of a shadow topic carries mode code 2,
 /// the metadata snapshot and the options of a topic name `geo_link`, and a
 /// `geo_link` topic and its shadow store `tiered_storage` and persisted
@@ -181,11 +204,11 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// the shadow streams of a peer to the cluster that took back the peer's
 /// store in an origin recovery, and a partition that such a recovery restores
 /// from a `geo_link` topic installs a plan of its stored segments and of the
-/// tail a linked peer held. Revision 11 also raises the metadata snapshot to
-/// format 24, which records the clusters an origin recovery took over. An
+/// tail a linked peer held. Revision 13 also raises the metadata snapshot to
+/// format 25, which records the clusters an origin recovery took over. An
 /// earlier build cannot decode the mode or kind 12, refuses the flags, stamps
 /// such a batch with offsets of its own, gives those partitions another
-/// revision, and reads no such plan and no such snapshot. Revision 11 also
+/// revision, and reads no such plan and no such snapshot. Revision 13 also
 /// admits the `geo_tiered` mode and lets an `UpdateTopicResolved` switch a
 /// geo topic between `geo` and `geo_tiered`, so a partition of a geo topic
 /// holds segments of placed batches and segments of whole batches side by
@@ -197,7 +220,7 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// snapshot and a recovery plan embed carries the cluster and the view of
 /// the primary that wrote it after its publication time, which an earlier
 /// build cannot decode.
-pub const REPLICA_WIRE_REVISION: u32 = 11;
+pub const REPLICA_WIRE_REVISION: u32 = 13;
 
 /// Oldest protocol version this build accepts at login.
 ///
@@ -220,9 +243,18 @@ const _: () =
 ///
 /// Packed component order preserves semver ordering, so plain integer
 /// comparisons enforce both inclusive bounds, including patch versions.
+/// [`ROUTES_BY_EPOCH`] is a capability, not part of the version.
 #[must_use]
 pub const fn is_protocol_compatible(client: u32) -> bool {
-    client >= IGGY_PROTOCOL_VERSION_MIN && client <= IGGY_PROTOCOL_VERSION
+    let version = client & !ROUTES_BY_EPOCH;
+    version >= IGGY_PROTOCOL_VERSION_MIN && version <= IGGY_PROTOCOL_VERSION
+}
+
+/// Whether a client that sent `client` reads partition routes with their
+/// configuration epoch.
+#[must_use]
+pub const fn routes_by_epoch(client: u32) -> bool {
+    client & ROUTES_BY_EPOCH != 0
 }
 
 /// Pack semver components: `major << 20 | minor << 10 | patch`.
@@ -267,6 +299,8 @@ impl std::fmt::Display for ProtocolVersion {
 /// parse and gate on it regardless of how the rest of the body evolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientVersionInfo {
+    /// Wire version that the client implements, packed by [`pack_protocol_version`]. The login
+    /// gate admits it when [`is_protocol_compatible`] holds.
     pub protocol_version: u32,
     /// SDK identifier, e.g. `rust-sdk`, `go-sdk`.
     pub sdk_name: WireName,
@@ -362,7 +396,8 @@ mod tests {
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 1)));
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 2)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 4)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 5)));
     }
 
     #[test]
@@ -386,6 +421,21 @@ mod tests {
         );
         assert!(!is_protocol_compatible(IGGY_PROTOCOL_VERSION_MIN - 1));
         assert!(!is_protocol_compatible(u32::MAX));
+    }
+
+    #[test]
+    fn given_routes_by_epoch_bit_when_gating_should_ignore_it_and_report_the_capability() {
+        let capable = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+        assert!(is_protocol_compatible(capable));
+        assert!(routes_by_epoch(capable));
+        assert!(!routes_by_epoch(IGGY_PROTOCOL_VERSION));
+        assert!(!is_protocol_compatible(
+            pack_protocol_version(0, 12, 2) | ROUTES_BY_EPOCH
+        ));
+        assert!(
+            !is_protocol_compatible(IGGY_PROTOCOL_VERSION | 1 << 31),
+            "bit 31 stays reserved"
+        );
     }
 
     #[test]

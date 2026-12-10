@@ -15,11 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy cluster admit`: admit a node as a nonvoting learner.
 pub mod admit_cluster_node;
+/// `iggy cluster cancel`: cancel a pending admission.
 pub mod cancel_cluster_admission;
+/// `iggy cluster members`: the nodes and their observed state.
 pub mod get_cluster_members;
+/// `iggy cluster metadata`: the cluster name and its nodes.
 pub mod get_cluster_metadata;
+/// `iggy cluster operation`: one cluster operation and its partition groups.
 pub mod get_cluster_operation;
+/// Commands that change partition placements and metadata voters.
+pub mod place_cluster_partitions;
 
 use crate::commands::cli_command::PRINT_TARGET;
 use anyhow::Context;

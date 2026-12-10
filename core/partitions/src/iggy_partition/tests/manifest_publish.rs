@@ -30,9 +30,10 @@ use crate::{
     ManifestPublished, ManifestPublisher, TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
 };
 use iggy_object_store::{
-    InlineTierExecutor, ManifestWriter, MemoryStore, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutOptions, SegmentKey, SegmentObject, TierJobCancelled,
-    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState,
+    FsStore, InlineTierExecutor, ManifestWriter, MemoryStore, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutOptions, RecordingStore, SegmentKey, SegmentObject, StoreCall,
+    TierJobCancelled, TierScope, TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead,
+    TopicState,
 };
 use std::time::Duration;
 
@@ -774,4 +775,128 @@ async fn given_a_manifest_of_a_later_view_in_the_store_when_publishing_should_st
     assert!(view > newer.writer.view);
     Box::pin(published_pass(&mut partition, &publisher, much_later)).await;
     assert_eq!(manifest_in(store).await.writer.view, view);
+}
+
+/// A publish that knows the etag of its last put puts over it with no read,
+/// and reads the store again only when that put fails its condition.
+#[compio::test]
+async fn given_the_etag_of_the_last_put_when_publishing_again_should_read_only_after_the_etag_changes()
+ {
+    let store = RecordingStore::new(MemoryStore::new());
+    let calls = store.calls();
+    let publisher = ExecutorManifestPublisher::new(InlineTierExecutor::new(store), layout());
+    let (_directory, partition) = Box::pin(partition_with_stored(1)).await;
+    let manifest = partition.manifest(IggyTimestamp::now()).unwrap();
+    let scope = TierScope::new();
+    let stored_etag = |outcome: ManifestPublishOutcome| match outcome {
+        Ok(Ok(ManifestPublished::Stored { etag: Some(etag) })) => etag,
+        other => panic!("{other:?}"),
+    };
+    let first = stored_etag(
+        publisher
+            .publish(manifest.clone(), ManifestBase::Unread, scope.token())
+            .await,
+    );
+    let second = stored_etag(
+        publisher
+            .publish(manifest.clone(), ManifestBase::Etag(first), scope.token())
+            .await,
+    );
+    let reads = || {
+        calls
+            .all()
+            .iter()
+            .filter(|call| matches!(call, StoreCall::GetRange { .. }))
+            .count()
+    };
+    assert_eq!(reads(), 1);
+    let store = publisher.executor().store();
+    let key = layout().manifest_key(&manifest.prefix);
+    store
+        .put(&key, PutBody::from_bytes("damaged"), &PutOptions::default())
+        .await
+        .unwrap();
+
+    let _: String = stored_etag(
+        publisher
+            .publish(manifest, ManifestBase::Etag(second), scope.token())
+            .await,
+    );
+
+    assert_eq!(reads(), 2);
+}
+
+/// Two publishers of one partition, one behind the other. The one behind
+/// never takes segments back out of the stored listing, and neither replaces
+/// a manifest of a format this build cannot read.
+#[compio::test]
+async fn given_two_filesystem_publishers_when_one_is_behind_should_preserve_newer_progress() {
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        ExecutorManifestPublisher::new(
+            InlineTierExecutor::new(FsStore::new(directory.path())),
+            layout(),
+        )
+    };
+    let first = open();
+    let second = open();
+    let store = first.executor().store();
+    let (_disk, partition) = Box::pin(partition_with_stored(2)).await;
+    let newer = partition.manifest(IggyTimestamp::now()).unwrap();
+    let mut older = newer.clone();
+    older.segments.pop().unwrap();
+    older.floor = older.segments.last().map(|segment| segment.end_offset);
+    let key = layout().manifest_key(&older.prefix);
+    let scope = TierScope::new();
+    for damaged in [Vec::new(), b"damaged".to_vec()] {
+        store
+            .put(&key, PutBody::from_bytes(damaged), &PutOptions::default())
+            .await
+            .unwrap();
+        first
+            .publish(older.clone(), ManifestBase::Unread, scope.token())
+            .await
+            .unwrap()
+            .unwrap();
+        second
+            .publish(newer.clone(), ManifestBase::Unread, scope.token())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                first
+                    .publish(older.clone(), ManifestBase::Unread, scope.token())
+                    .await,
+                Ok(Err(ObjectStoreError::PreconditionFailed { .. }))
+            ));
+        }
+        let current = store.get_range(&key, 0..u64::MAX).await.unwrap();
+        assert_eq!(current.bytes.as_ref(), newer.encode());
+    }
+    let mut unsupported = newer.encode();
+    unsupported[..8].copy_from_slice(b"IGGYMAN3");
+    store
+        .put(
+            &key,
+            PutBody::from_bytes(unsupported.clone()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        second
+            .publish(newer, ManifestBase::Unread, scope.token())
+            .await,
+        Ok(Err(ObjectStoreError::Malformed(_)))
+    ));
+    assert_eq!(
+        store
+            .get_range(&key, 0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes
+            .as_ref(),
+        unsupported
+    );
 }

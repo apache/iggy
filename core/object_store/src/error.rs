@@ -35,13 +35,28 @@ pub enum ErrorClass {
     Permanent,
 }
 
+/// The failure of a call to an [`crate::ObjectStore`]. [`Self::class`] tells
+/// a retry policy what to do with it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ObjectStoreError {
+    /// The store holds no object under the key.
     #[error("no object under {key:?}")]
-    NotFound { key: String },
+    NotFound {
+        /// The key that the call named.
+        key: String,
+    },
+    /// A conditional write met an object that its [`crate::PutMode`]
+    /// refuses: any object for `IfAbsent`, or for `IfMatch` no object or one
+    /// with another etag.
     #[error("an object already exists under {key:?}")]
-    PreconditionFailed { key: String },
+    PreconditionFailed {
+        /// The key of the write.
+        key: String,
+    },
+    /// The store asked the client to slow down, such as with an HTTP 429 or
+    /// 503, or a conditional write that raced another and can be sent again.
+    /// It holds the store's answer.
     #[error("the store throttled the request: {0}")]
     Throttled(String),
     /// The store answered with a server-side failure, such as an HTTP 5xx.
@@ -63,31 +78,69 @@ pub enum ObjectStoreError {
     /// A mismatch against the caller's [`crate::PutOptions::crc32c`] fails
     /// again on every retry while the body differs from that value.
     #[error("the store received a body for {key:?} whose CRC32C does not match")]
-    ChecksumMismatch { key: String },
+    ChecksumMismatch {
+        /// The key of the put.
+        key: String,
+    },
     /// The store refused to complete an upload in parts for a conditional
     /// write that raced it, and the upload cannot complete any more: S3 asks
     /// for a new upload that sends every part again. The completion created
     /// nothing.
     #[error("the upload in parts of {key:?} met a conditional conflict and must begin again")]
-    UploadConflict { key: String },
+    UploadConflict {
+        /// The key of the object that the upload creates.
+        key: String,
+    },
     /// Another writer changed the object under `key` during a check that
     /// needs it to stay put between its puts. Says nothing about what the
     /// store supports.
     #[error("another writer changed {key:?} during the check")]
-    Contended { key: String },
+    Contended {
+        /// The key of the object the check writes.
+        key: String,
+    },
+    /// The store refused the credentials or the permission, such as with an
+    /// HTTP 401 or 403, or a filesystem that refuses every write. Nothing
+    /// passes until an operator changes the credentials or the permissions.
     #[error("the store refused the credentials: {0}")]
     Auth(String),
+    /// The bucket, or the root directory of an [`crate::FsStore`], does not
+    /// exist. It holds the name of the bucket or the root.
     #[error("the bucket does not exist: {0}")]
     BucketNotFound(String),
     /// The object moved to an archive tier and needs a restore before a read.
     #[error("object {key:?} is archived")]
-    Archived { key: String },
+    Archived {
+        /// The key of the archived object.
+        key: String,
+    },
+    /// The store answered with something that the provider cannot read, such
+    /// as a body without a field it needs or a file without a valid header.
     #[error("malformed store response: {0}")]
     Malformed(String),
+    /// A read whose range starts at or past the end of the object. An empty
+    /// object has no range that can be read.
     #[error("range {start}..{end} starts at or past the end of {key:?}")]
-    InvalidRange { key: String, start: u64, end: u64 },
+    InvalidRange {
+        /// The key of the object.
+        key: String,
+        /// The first byte that the read asked for.
+        start: u64,
+        /// The end of the range that the read asked for, exclusive.
+        end: u64,
+    },
+    /// A key that [`crate::validate_key`] or [`crate::validate_prefix`]
+    /// refuses.
     #[error("invalid key {key:?}: it {reason}")]
-    InvalidKey { key: String, reason: &'static str },
+    InvalidKey {
+        /// The refused key.
+        key: String,
+        /// The rule that the key breaks, worded to follow "it".
+        reason: &'static str,
+    },
+    /// The store or this crate refuses the request as it is, such as an empty
+    /// range, too many keys in a delete, metadata that is not portable, or a
+    /// 4xx answer of the store. It holds what is wrong.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     /// The provider cannot do what the call asks safely, such as a
@@ -100,7 +153,10 @@ pub enum ObjectStoreError {
     /// call.
     #[error("the store is read-only, so it refused the {operation} of {key:?}")]
     ReadOnly {
+        /// The refused call: `PUT`, `DELETE` or `COPY`.
         operation: &'static str,
+        /// The key of the call, the first key of a delete, or empty for a
+        /// delete without keys.
         key: String,
     },
     /// The caller's [`crate::PutBody`] failed or broke its declared length.

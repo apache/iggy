@@ -46,11 +46,12 @@ use crate::api::{API_KEY_API_VERSIONS, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_H
 /// does not exist. `gateways/kafka/docs/AUTHENTICATION.md` has the full argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaslMechanism {
+    /// `PLAIN` (RFC 4616): the user name and the password in one token.
     Plain,
 }
 
 impl SaslMechanism {
-    pub const PLAIN: &'static str = "PLAIN";
+    pub(crate) const PLAIN: &'static str = "PLAIN";
 
     /// Mechanism names advertised in a `SaslHandshake` response, in preference order.
     #[must_use]
@@ -85,7 +86,9 @@ impl Display for SaslMechanism {
 /// half of its credentials was wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaslError {
+    /// The client named a mechanism other than `PLAIN`.
     UnsupportedMechanism,
+    /// The PLAIN token is malformed, in any of the ways that [`parse_plain`] lists.
     MalformedInitialResponse,
 }
 
@@ -94,7 +97,9 @@ pub enum SaslError {
 /// No `Debug`: the whole point is that this never reaches a log. `SecretString` would redact the
 /// password on its own, but the username is equally sensitive as a user-enumeration signal.
 pub struct PlainCredentials {
+    /// The authcid of the token, never empty.
     pub username: String,
+    /// The passwd of the token, never empty.
     pub password: SecretString,
 }
 
@@ -144,6 +149,7 @@ pub enum SaslState {
     /// `ApiVersions` frames this connection has already been answered, capped by
     /// [`MAX_PRE_AUTH_API_VERSIONS`].
     AwaitHandshake {
+        /// The `ApiVersions` frames answered so far, at most [`MAX_PRE_AUTH_API_VERSIONS`].
         api_versions_answered: u8,
     },
     /// A v1 handshake negotiated the mechanism. The token comes in a `SaslAuthenticate` request.
@@ -152,6 +158,8 @@ pub enum SaslState {
     /// header (KIP-152), so the connection loop reads it before it parses any header, and it never
     /// reaches [`Self::classify`].
     AwaitRawToken(SaslMechanism),
+    /// The credentials passed, or SASL is off. A SASL request gets `ILLEGAL_SASL_STATE`, and any
+    /// other goes to the ordinary dispatch.
     Authenticated,
 }
 
@@ -258,6 +266,7 @@ pub const RAW_TOKEN_ACCEPTED: [u8; 4] = [0; 4];
 pub const SASL_AUTHENTICATE_MAX_VERSION: i16 = 2;
 
 impl SaslState {
+    /// Whether the connection is past the SASL exchange, so its requests go to the dispatch.
     #[must_use]
     pub const fn is_authenticated(self) -> bool {
         matches!(self, Self::Authenticated)

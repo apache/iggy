@@ -44,6 +44,8 @@ pub const MAX_IDENTITY_LEN: u64 = 1024;
 /// of the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreIdentity {
+    /// The id of the cluster lifetime that claimed the root, which the
+    /// object holds as 32 hex digits.
     pub cluster_uid: u128,
 }
 
@@ -57,6 +59,7 @@ pub struct InvalidStoreIdentity;
 pub enum IdentityRead {
     /// No object is under the key, so no cluster claimed the root.
     Missing,
+    /// The identity of the cluster that claimed the root.
     Found(StoreIdentity),
     /// An object that [`StoreIdentity`] did not write. No cluster that this
     /// build knows owns the root, so nothing under it is safe to use.
@@ -194,6 +197,10 @@ impl FromStr for StoreIdentity {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;

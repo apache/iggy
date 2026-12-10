@@ -27,7 +27,7 @@ use resvg::usvg::{Options, Tree};
 
 /// White text, for the dark background of the card.
 const LOGO_SVG: &str = include_str!("../../frontend/assets/iggy-light.svg");
-/// The Docker image has the DejaVu fonts only. They are wide, so every line fits its width.
+/// The Docker image has the `DejaVu` fonts only. They are wide, so every line fits its width.
 const FONT_FAMILY: &str = "DejaVu Sans, sans-serif";
 const BACKGROUND: &str = "#0b1220";
 const TEXT: &str = "#f5f5f5";
@@ -90,9 +90,13 @@ impl CardRenderer {
             .map_err(|e| format!("card PNG encode: {e}"))
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the card is 1200 by 630 pixels, and `f32` holds integers up to 2^24 exactly"
+    )]
     fn svg(&self, card: &RunCard) -> String {
         let (width, height) = (CARD_SIZE.width() as f32, CARD_SIZE.height() as f32);
-        let content_width = width - 2.0 * MARGIN;
+        let content_width = 2.0f32.mul_add(-MARGIN, width);
         let mut lines = vec![
             Line {
                 text: card.source,
@@ -133,7 +137,8 @@ impl CardRenderer {
         for line in &lines {
             let size = self.fitted_size(line);
             let anchor = if line.end_anchor { "end" } else { "start" };
-            let _ = write!(
+            // Writing into a String cannot fail.
+            let _: Option<()> = write!(
                 svg,
                 r#"<text x="{}" y="{}" font-family="{FONT_FAMILY}" font-size="{size:.1}" font-weight="{}" fill="{}" text-anchor="{anchor}">{}</text>"#,
                 line.x,
@@ -141,7 +146,8 @@ impl CardRenderer {
                 line.weight,
                 line.color,
                 escape(line.text)
-            );
+            )
+            .ok();
         }
         svg.push_str("</svg>");
         svg
@@ -149,6 +155,10 @@ impl CardRenderer {
 
     /// One number fills the row in large type. More numbers share it in columns. The values of one
     /// row have one size, the size that fits the widest of them, and so do the labels and the details.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a card has at most three numbers, and `f32` holds integers up to 2^24 exactly"
+    )]
     fn number_lines<'a>(&self, numbers: &'a [CardNumber], content_width: f32) -> Vec<Line<'a>> {
         let (value_size, value_baseline, detail_baseline) = if numbers.len() == 1 {
             (104.0, 480.0, 530.0)
@@ -201,7 +211,7 @@ impl CardRenderer {
             .zip(details)
             .enumerate()
             .flat_map(|(index, ((label, value), detail))| {
-                let x = MARGIN + index as f32 * column;
+                let x = (index as f32).mul_add(column, MARGIN);
                 [label, value, detail].map(|line| Line { x, ..line })
             })
             .filter(|line| !line.text.is_empty())
@@ -228,13 +238,12 @@ impl CardRenderer {
         Tree::from_str(&svg, &self.options)
             .ok()
             .and_then(|tree| tree.root().abs_bounding_box())
-            .map(|bbox| bbox.width())
-            .unwrap_or_default()
+            .map_or_default(|bbox| bbox.width())
     }
 }
 
 impl<'a> Line<'a> {
-    fn start(
+    const fn start(
         text: &'a str,
         baseline: f32,
         size: f32,

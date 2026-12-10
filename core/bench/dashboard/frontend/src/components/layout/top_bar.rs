@@ -42,6 +42,10 @@ enum NavTab {
 #[function_component(TopBar)]
 pub fn top_bar() -> Html {
     let route = use_route::<AppRoute>();
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below ThemeProvider, so the context is there"
+    )]
     let (is_dark, toggle_theme) =
         use_context::<(bool, Callback<()>)>().expect("Theme context not found");
 

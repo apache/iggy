@@ -69,22 +69,19 @@ impl MockS3Store {
         }
     }
 
-    #[must_use]
-    pub const fn latency(&self) -> MockS3Latency {
-        self.latency
-    }
-
     /// Every key, in byte order.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.read(Objects::keys)
     }
 
+    /// How many objects the store holds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.read(Objects::len)
     }
 
+    /// Whether the store holds no object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

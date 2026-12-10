@@ -23,6 +23,8 @@ use crate::change_log::{
 };
 use crate::impls::placement::PlacementState;
 use crate::permissioner::GrantsByCreation;
+use std::collections::BTreeMap;
+
 use crate::stm::authz::{gated_apply, reject_stale_session};
 
 use crate::stm::result::RevokedToken;
@@ -50,6 +52,10 @@ use futures::lock::Mutex;
 use iggy_binary_protocol::WireIdentifier;
 
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
+
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+};
 
 use iggy_binary_protocol::requests::streams::UpdateStreamResolvedRequest;
 use iggy_binary_protocol::requests::system::{
@@ -88,8 +94,6 @@ use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
-use iggy_binary_protocol::requests::cluster::ManageClusterResolvedRequest;
 use segments::fold_segments;
 #[cfg(any(test, feature = "simulator"))]
 use segments::verify_checkpoint_streams;
@@ -267,15 +271,19 @@ fn freeze_client_reply(
 pub struct PartitionPlacementView {
     pub namespace: IggyNamespace,
     pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`. Only views of the
+    /// committed epoch count, since a sealed source keeps changing views.
+    pub configuration_epoch: u64,
     pub view: u32,
 }
 
-/// One suggested transfer, fenced by the observed view and committed incarnation.
+/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
 /// Execution must separately confirm source and target partition readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionPrimaryTransfer {
     pub namespace: IggyNamespace,
     pub created_revision: u64,
+    pub configuration_epoch: u64,
     pub view: u32,
     pub target: u8,
 }
@@ -1535,7 +1543,7 @@ pub enum MetadataSubmitError {
     /// for `Register` that double-commits a register and bumps the epoch
     /// past the first reply's, fencing a live client.
     NotCaughtUp,
-    /// Prepare queue full.
+    /// Prepare queue full, or an open metadata transition sealed the log.
     PipelineFull,
     /// In-flight prepare from this client.
     InProgress,
@@ -1612,6 +1620,40 @@ impl std::fmt::Display for MetadataSubmitError {
 }
 
 impl std::error::Error for MetadataSubmitError {}
+
+/// What an open metadata transition still admits to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataCutSeal {
+    /// The source configuration holds its cut: nothing more.
+    Source,
+    /// The target configuration takes the cut's confirmation at the op after
+    /// the cut, and nothing else.
+    Confirmation { operation_id: u64, cut_op: u64 },
+}
+
+impl MetadataCutSeal {
+    fn admits(self, operation: Operation, body: &[u8], head_op: u64) -> bool {
+        let Self::Confirmation {
+            operation_id,
+            cut_op,
+        } = self
+        else {
+            return false;
+        };
+        operation == Operation::ReportClusterTransition
+            && head_op == cut_op
+            && ReportClusterTransitionRequest::decode(body).is_ok_and(|(request, _)| {
+                matches!(
+                    request,
+                    ReportClusterTransitionRequest::MetadataConfirmed {
+                        operation_id: confirmed,
+                        cut_op: confirmed_cut,
+                        ..
+                    } if confirmed == operation_id && confirmed_cut == cut_op
+                )
+            })
+    }
+}
 
 /// Log + surface `None` when a metadata callback runs on a peer shard
 /// (whose `consensus` / `journal` slot is `None`). The `Plane` trait
@@ -2130,9 +2172,16 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// `[cluster] default_replication_factor`, `None` for every node. See
     /// [`Self::default_replication_factor`].
     default_replication_factor: Cell<Option<u8>>,
+    /// The node count of the configured static roster. `None` until boot sets
+    /// it, the metadata voters stand in. See [`Self::set_static_roster`].
+    static_roster: Cell<Option<u8>>,
+    /// See [`Self::set_pinned_slots`].
+    pinned_slots: Cell<Option<u32>>,
+    /// See [`Self::note_staged`].
+    staged_learners: RefCell<BTreeMap<u8, u64>>,
     /// The metadata view in which shard 0 last found every member able to
     /// tier topics. See [`Self::observe_tiered_storage_readiness`].
-    tiered_storage_ready_view: Cell<Option<u32>>,
+    tiered_storage_ready_view: Cell<Option<(u32, u64)>>,
     /// Whether `[geo] origin` names this cluster. See
     /// [`Self::set_geo_origin_configured`].
     geo_origin_configured: Cell<bool>,
@@ -2220,6 +2269,9 @@ where
             partitions_max: Cell::new(0),
             max_tokens_per_user: Cell::new(0),
             default_replication_factor: Cell::new(None),
+            static_roster: Cell::new(None),
+            pinned_slots: Cell::new(None),
+            staged_learners: RefCell::new(BTreeMap::new()),
             tiered_storage_ready_view: Cell::new(None),
             geo_origin_configured: Cell::new(false),
             applied_frontier: Arc::default(),
@@ -2589,6 +2641,35 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         self.geo_origin_configured.set(configured);
     }
 
+    /// Name nodes `0..nodes` as the static roster a membership change refuses
+    /// to admit or remove. The metadata voters differ from it once the group
+    /// reconfigured.
+    pub fn set_static_roster(&self, nodes: u8) {
+        self.static_roster.set(Some(nodes));
+    }
+
+    /// Name the slots with a replica certificate pin, `None` when the
+    /// deployment pins no certificate.
+    pub fn set_pinned_slots(&self, slots: Option<u32>) {
+        self.pinned_slots.set(slots);
+    }
+
+    /// Records that learner `node` was served this group's history through `op`.
+    pub fn note_staged(&self, node: u8, op: u64) {
+        let mut staged = self.staged_learners.borrow_mut();
+        let through = staged.entry(node).or_default();
+        *through = (*through).max(op);
+    }
+
+    /// Whether learner `node` was served this group's history through `op`.
+    #[must_use]
+    pub fn learner_staged(&self, node: u8, op: u64) -> bool {
+        self.staged_learners
+            .borrow()
+            .get(&node)
+            .is_some_and(|through| *through >= op)
+    }
+
     /// The failure domain of each node, indexed by node id, from `[cluster]
     /// nodes`. Placement spreads a partition's members over as many as it can.
     /// Only the primary reads it, when it admits a create, so every node needs
@@ -2610,7 +2691,8 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
                 })
             })
             .collect();
-        self.placement.borrow_mut().set_racks(domains);
+        let names = names.into_iter().map(str::to_owned).collect();
+        self.placement.borrow_mut().set_racks(domains, names);
     }
 
     /// The replication factor a topic created without one gets in a cluster
@@ -2999,11 +3081,15 @@ where
             .coordinator
             .as_ref()
             .map_or((0, 0), SnapshotCoordinator::last_checkpoint);
+        let epoch = consensus.configuration_epoch();
         let state = consensus.vsr_state(checkpoint_op, checkpoint_checksum);
         match superblock.write(&state.to_bytes()).await {
             Ok(()) => {
                 if let Some(coordinator) = &self.coordinator {
                     coordinator.superblock_checkpoint_op.set(checkpoint_op);
+                }
+                if epoch != consensus.configuration_epoch() {
+                    return false;
                 }
                 consensus.mark_superblock_durable(state.view, state.log_view);
                 consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
@@ -3440,6 +3526,7 @@ where
         // The group's namespace, never the request's: clients send 0, and a
         // journaled 0 mis-routes the entry when repair replays it verbatim.
         group: consensus.group(),
+        configuration_epoch: consensus.configuration_epoch(),
         // Carry the acting user id so the in-apply RBAC gate sees the same
         // identity on every replica. The default projection copies it (see
         // `Project::project`); this helper builds prepares for the ops it

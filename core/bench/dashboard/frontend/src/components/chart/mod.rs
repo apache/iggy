@@ -61,12 +61,11 @@ pub fn reset_zoom_at(element: &Element) {
         return;
     };
     let action = Object::new();
-    let fields = [("type", JsValue::from_str(DATA_ZOOM_ACTION))]
-        .into_iter()
+    let fields = std::iter::once(("type", JsValue::from_str(DATA_ZOOM_ACTION)))
         .chain(WHOLE_AXIS.map(|(key, percent)| (key, JsValue::from_f64(percent))));
     for (key, value) in fields {
         // Setting a property of a new plain object can't fail.
-        let _ = Reflect::set(&action, &JsValue::from_str(key), &value);
+        let _: Option<bool> = Reflect::set(&action, &JsValue::from_str(key), &value).ok();
     }
     instance.dispatch_action(&action);
 }

@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::shard_allocator::ShardingError;
-use consensus::VsrStateError;
+use consensus::{ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{PartitionRecoveryError, StoreViewRequest};
@@ -300,6 +300,11 @@ pub enum ServerError {
         expected: u128,
         found: u128,
     },
+    #[error("partition {namespace_raw} cannot run its committed configuration: {source}")]
+    PartitionConfiguration {
+        namespace_raw: u64,
+        source: ConfigurationInstallError,
+    },
     #[error(
         "partition superblock at {dir} falls below committed creation view {created_view}: \
          view {view}, log_view {log_view} (written by an older server, or left behind by a \
@@ -407,6 +412,26 @@ pub enum ServerError {
     StorageIdentity(#[from] crate::storage_identity::StorageIdentityError),
     #[error(transparent)]
     RetiredNodes(#[from] crate::retired_nodes::RetiredNodesError),
+    #[error(transparent)]
+    MetadataBootstrap(Box<crate::metadata_bootstrap::MetadataBootstrapFileError>),
+    #[error("node {node} cannot restore its role in its durable metadata configuration: {source}")]
+    MetadataRole {
+        node: u8,
+        #[source]
+        source: ConfigurationInstallError,
+    },
+    #[error(
+        "node {node} left the metadata group in a confirmed transition and opens no metadata group. Remove it from the cluster or admit it again with an empty data directory"
+    )]
+    MetadataGroupLeft { node: u8 },
+    #[error(
+        "node {node} must enter its target metadata configuration at view {view}, and this release enters it only while running. Restart it after a voter of the target serves"
+    )]
+    MetadataEntryPending { node: u8, view: u32 },
+    #[error(
+        "node {node} records metadata configuration epoch {epoch} without a bootstrap record and opens no metadata group until it is repaired"
+    )]
+    MetadataRepairPending { node: u8, epoch: u64 },
     #[error("--lost-voter needs cluster.enabled=true")]
     LostVoterRequiresCluster,
     #[error("--lost-voter is for a voter of the roster, and node {slot} runs as a learner")]
@@ -429,6 +454,10 @@ pub enum ServerError {
         node: u8,
         nodes: u8,
     },
+    #[error(
+        "cluster.nodes lists {configured} nodes, and the cluster formed with {formed}. List the nodes it formed with, which keeps the partitions created on them in place"
+    )]
+    StaticRosterChanged { configured: u8, formed: usize },
     #[error(
         "--replica-id {supplied} was passed with cluster.enabled=false; the WAL would commit \
          under replica {default} which permanently fixes this node's identity. Either set \
@@ -664,6 +693,12 @@ impl From<iggy_common::IggyError> for ServerError {
 impl From<crate::join::JoinError> for ServerError {
     fn from(source: crate::join::JoinError) -> Self {
         Self::Join(Box::new(source))
+    }
+}
+
+impl From<crate::metadata_bootstrap::MetadataBootstrapFileError> for ServerError {
+    fn from(source: crate::metadata_bootstrap::MetadataBootstrapFileError) -> Self {
+        Self::MetadataBootstrap(Box::new(source))
     }
 }
 

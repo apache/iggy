@@ -59,7 +59,7 @@ use tokio::task::JoinHandle;
 use iggy_gateway_kafka::auth::IggyAuthenticator;
 use iggy_gateway_kafka::bridge::{
     DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridge, IggyBridgeConfig, IggyTls,
-    KnownNodes, ProduceSessionLimits, TopicDefaults, TopicMapping,
+    KnownNodes, ProduceSessionLimits, SignIns, TopicDefaults, TopicMapping,
 };
 use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::auto_topic_creation::AutoTopicCreationConfig;
@@ -403,6 +403,7 @@ async fn root_bridge(server: &TestServer) -> IggyBridge {
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     };
     IggyBridge::connect(config)

@@ -81,7 +81,9 @@ const HOLDER_CONSUMER: u8 = 2;
 pub struct GeoLog {
     /// The `geo.origin` of the cluster that writes the log.
     pub origin: String,
+    /// The origin's id of the topic's stream.
     pub stream_id: u64,
+    /// The origin's id of the topic.
     pub topic_id: u64,
     /// The revision at which the origin created the topic's partitions.
     pub created_revision: u64,
@@ -90,6 +92,7 @@ pub struct GeoLog {
 /// Where one node keeps its positions of one log.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PositionsKey {
+    /// The log whose positions the object holds.
     pub log: GeoLog,
     /// The replica id of the node that wrote the object.
     pub replica: u8,
@@ -144,13 +147,17 @@ pub enum PositionValue {
 /// had before the seek.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GeoPosition {
+    /// How many times a cluster moved the holder back on the partition.
     pub reset: u64,
+    /// The position within that reset.
     pub value: PositionValue,
 }
 
 /// The positions of the holders of one log on one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionsObject {
+    /// The log and the node whose positions the object holds, which also
+    /// name the object's key.
     pub key: PositionsKey,
     /// When the node built the object, in microseconds since the Unix epoch.
     pub published_at: u64,
@@ -158,31 +165,62 @@ pub struct PositionsObject {
     pub partitions: BTreeMap<u32, BTreeMap<PositionHolder, GeoPosition>>,
 }
 
+/// Why the bytes of a positions object are not a [`PositionsObject`] that
+/// this build reads, or why a [`PositionsObject`] cannot be written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PositionsObjectError {
+    /// The object ends before its fields do. It holds the object's length.
     #[error("the positions object is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The magic names a version that this build does not read. It holds the
+    /// magic.
     #[error("the positions object starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The object's length is not the length of its fields and checksum.
     #[error("the positions object is {len} bytes, and its fields take {expected}")]
-    WrongLength { len: usize, expected: usize },
+    WrongLength {
+        /// The bytes of the object.
+        len: usize,
+        /// The bytes that its fields and checksum take.
+        expected: usize,
+    },
+    /// The object takes more than [`MAX_POSITIONS_OBJECT_LEN`] bytes. It
+    /// holds the bytes counted when the limit was passed, or `usize::MAX` for
+    /// more partitions than a `u32` counts.
     #[error("the positions object is {0} bytes, more than {MAX_POSITIONS_OBJECT_LEN}")]
     TooLarge(usize),
+    /// The object's bytes do not hash to the checksum at its end.
     #[error(
         "the positions object's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}"
     )]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum that the object carries.
+        stored: u32,
+        /// The CRC32C of the bytes before it.
+        computed: u32,
+    },
+    /// A name that is empty, longer than 255 bytes or not UTF-8. It holds the
+    /// name of the field.
     #[error("the positions object's {0} is empty, longer than 255 bytes or not UTF-8")]
     InvalidName(&'static str),
+    /// A field whose value this build does not know, such as the kind of a
+    /// position or of a holder. It holds the name of the field.
     #[error("the positions object's {0} holds a value that this build does not know")]
     InvalidField(&'static str),
+    /// Partitions or holders that do not ascend strictly. It holds what is
+    /// out of order.
     #[error("the positions object lists {0} out of order or twice")]
     Unordered(&'static str),
+    /// A partition with more than [`POSITIONS_PER_PARTITION_MAX`] holders.
+    /// It holds their number.
     #[error("a partition of the positions object names {0} holders, more than the most one holds")]
     TooManyHolders(usize),
+    /// The object describes another log or node than its key names.
     #[error("the positions object under the key of {expected:?} describes {found:?}")]
     KeyMismatch {
+        /// The key that the object was read under.
         expected: Box<PositionsKey>,
+        /// The key that the object describes.
         found: Box<PositionsKey>,
     },
 }
@@ -321,9 +359,10 @@ impl PositionsObject {
                 let offset = reader.u64()?;
                 let value = PositionValue::from_code(kind, offset)
                     .ok_or(PositionsObjectError::InvalidField("kind"))?;
-                holders.insert(holder, GeoPosition { reset, value });
+                let _: Option<GeoPosition> = holders.insert(holder, GeoPosition { reset, value });
             }
-            partitions.insert(partition_id, holders);
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                partitions.insert(partition_id, holders);
         }
         if reader.left() != 0 {
             return Err(PositionsObjectError::WrongLength {
@@ -498,6 +537,10 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

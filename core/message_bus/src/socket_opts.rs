@@ -81,7 +81,7 @@ pub fn apply_replica_socket_options(stream: &TcpStream, user_timeout: Duration) 
     #[cfg(target_os = "linux")]
     SockRef::from(stream).set_tcp_user_timeout(Some(user_timeout))?;
     #[cfg(not(target_os = "linux"))]
-    let _ = user_timeout;
+    let _: Duration = user_timeout;
     Ok(())
 }
 

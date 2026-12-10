@@ -23,13 +23,27 @@ use crate::primitives::partition_assignment::{
 use crate::requests::partitions::CreatePartitionsRequest;
 use bytes::{BufMut, BytesMut};
 
+#[expect(
+    clippy::panic,
+    reason = "callers pass the size of a `CreatePartitionsRequest` (at most 518 bytes) and one \
+              assignment per partition of its `u32` `partitions_count`, and `encode` has no \
+              error path"
+)]
 fn usize_to_u32(value: usize, context: &str) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| panic!("{context} exceeds u32"))
 }
 
+/// Prepare-resolved `CreatePartitions`: the client request with the assignments that the
+/// metadata primary chose.
+///
+/// Wire format:
+/// `[request_len:u32][CreatePartitionsRequest][count:u32][assignment]*[members]`. Decode refuses
+/// a count other than `request.partitions_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePartitionsWithAssignmentsRequest {
+    /// The client request as it was sent.
     pub request: CreatePartitionsRequest,
+    /// One assignment per new partition, as many as `request.partitions_count`.
     pub partitions: Vec<CreatedPartitionAssignment>,
 }
 
@@ -112,8 +126,8 @@ impl WireDecode for CreatePartitionsWithAssignmentsRequest {
             CreatedPartitionAssignment::ENCODED_SIZE,
         ));
         for _ in 0..partitions_count {
-            let (partition, consumed) = CreatedPartitionAssignment::decode(&buf[offset..])?;
-            offset += consumed;
+            let (partition, partition_size) = CreatedPartitionAssignment::decode(&buf[offset..])?;
+            offset += partition_size;
             partitions.push(partition);
         }
         offset += decode_members(buf, offset, &mut partitions)?;

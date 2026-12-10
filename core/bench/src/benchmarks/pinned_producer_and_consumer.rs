@@ -25,7 +25,7 @@ use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::*;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct PinnedProducerAndConsumerBenchmark {
@@ -57,11 +57,11 @@ impl Benchmarkable for PinnedProducerAndConsumerBenchmark {
         let consumer_futures = build_consumer_futures(cf, &args, warmup);
 
         for fut in producer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         for fut in consumer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

@@ -26,6 +26,8 @@ use iggy_common::{SnapshotCompression, SystemSnapshotType};
 use tokio::io::AsyncWriteExt;
 use tracing::{Level, event};
 
+/// Downloads a snapshot of the server's troubleshooting data into a
+/// file.
 pub struct GetSnapshotCmd {
     compression: SnapshotCompression,
     snapshot_types: Vec<SystemSnapshotType>,
@@ -33,6 +35,10 @@ pub struct GetSnapshotCmd {
 }
 
 impl GetSnapshotCmd {
+    /// Creates the command. The defaults are `Deflated` compression, the
+    /// filesystem overview, process list, resource usage and server logs, and
+    /// the current directory as `out_dir`.
+    #[must_use]
     pub fn new(
         compression: Option<SnapshotCompression>,
         snapshot_types: Option<Vec<SystemSnapshotType>>,
@@ -64,9 +70,13 @@ impl CliCommand for GetSnapshotCmd {
         "snapshot command".to_owned()
     }
 
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "the error text shows the path quoted, as Debug prints it"
+    )]
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
         let snapshot_data = client
-            .snapshot(self.compression, self.snapshot_types.to_owned())
+            .snapshot(self.compression, self.snapshot_types.clone())
             .await
             .with_context(|| "Problem sending snapshot command".to_owned())?;
         let file_path = Path::new(&self.out_dir).join(format!(
@@ -84,9 +94,10 @@ impl CliCommand for GetSnapshotCmd {
             .with_context(|| "Failed to write snapshot data to file".to_owned())?;
 
         let mut table = Table::new();
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec!["File Path", file_path.to_string_lossy().as_ref()]);
-        table.add_row(vec!["File Size (bytes)", &file_size.to_string()]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec!["File Path", file_path.to_string_lossy().as_ref()])
+            .add_row(vec!["File Size (bytes)", &file_size.to_string()]);
 
         event!(target: PRINT_TARGET, Level::INFO, "{table}");
 

@@ -20,7 +20,7 @@ use crate::helpers::env::server_address;
 use cucumber::given;
 
 #[given("I have a running Iggy server")]
-pub async fn given_running_server(world: &mut GlobalContext) {
+pub fn given_running_server(world: &mut GlobalContext) {
     // External server mode - connect to server from environment
     world.server_addr = Some(server_address());
 }

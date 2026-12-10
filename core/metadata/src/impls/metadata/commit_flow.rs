@@ -146,7 +146,7 @@ where
         // path promotes it as slots free up and the await below resolves
         // with the committed reply. A full request queue refuses this attempt
         // before admission, without settling the outcome of earlier copies.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(message);
             if consensus.push_queued_request(entry).is_err() {
                 return Ok(build_result_rejection_reply(
@@ -595,7 +595,10 @@ where
             // and the tick promotes the rest once the trim ended. A request
             // that passes its preflight reaches the gate acquire in
             // `on_replicate` without an await after this test.
-            if consensus.pipeline_is_full() || self.checkpoint_trim_pending() {
+            if consensus.pipeline_is_full()
+                || self.checkpoint_trim_pending()
+                || self.metadata_cut_seal(consensus).is_some()
+            {
                 break;
             }
             let req = consensus.pop_queued_request();

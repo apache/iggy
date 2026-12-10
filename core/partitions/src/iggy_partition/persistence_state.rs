@@ -54,6 +54,10 @@ where
         &self.consensus
     }
 
+    pub(crate) const fn consensus_mut(&mut self) -> &mut VsrConsensus<B> {
+        &mut self.consensus
+    }
+
     /// Whether this replica left storage recovery since a previous call found
     /// it recovering. Each exit answers true once.
     pub const fn take_storage_recovery_exit(&self) -> bool {

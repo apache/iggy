@@ -20,11 +20,12 @@ use ahash::AHashSet;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
-use message_bus::MessageBus;
 use message_bus::replica::auth;
 use message_bus::replica::join::{
     DirectoryMember, JoinAcceptance, JoinAuthority, JoinDecision, JoinRefusal, JoinRequest,
+    JoinVoters,
 };
+use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
 use std::cell::RefCell;
@@ -38,6 +39,7 @@ pub struct ServerJoinAuthority {
     shard: Weak<ServerShard>,
     cluster_id: u128,
     static_members: Vec<DirectoryMember>,
+    formation: Option<Vec<u8>>,
     /// Operations with a bind submitted from this seed and not answered yet.
     binds_in_flight: Rc<RefCell<AHashSet<u64>>>,
 }
@@ -73,11 +75,17 @@ impl ServerJoinAuthority {
             shard,
             cluster_id: auth::cluster_domain_id(&config.cluster.name),
             static_members: static_members(config),
+            formation: serde_json::to_vec(&config.cluster.nodes).ok(),
             binds_in_flight: Rc::default(),
         }
     }
 
-    fn submit_bind(&self, shard: Rc<ServerShard>, request: &JoinRequest) {
+    fn submit_bind(
+        &self,
+        shard: Rc<ServerShard>,
+        request: &JoinRequest,
+        certificate: Option<[u8; 32]>,
+    ) {
         let operation_id = request.operation_id;
         if !self.binds_in_flight.borrow_mut().insert(operation_id) {
             return;
@@ -88,7 +96,7 @@ impl ServerJoinAuthority {
             let outcome = shard
                 .plane
                 .metadata()
-                .submit_bind_node_in_process(operation_id, storage_incarnation)
+                .submit_bind_node_in_process(operation_id, storage_incarnation, certificate)
                 .await;
             binds_in_flight.borrow_mut().remove(&operation_id);
             match outcome {
@@ -114,7 +122,7 @@ impl ServerJoinAuthority {
 }
 
 impl JoinAuthority for ServerJoinAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, certificate: Option<[u8; 32]>) -> JoinDecision {
         let Some(shard) = self.shard.upgrade() else {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         };
@@ -125,16 +133,44 @@ impl JoinAuthority for ServerJoinAuthority {
         }
         let streams = metadata.mux_stm.streams();
         let record = streams.admission(request.operation_id);
+        if record
+            .as_ref()
+            .is_some_and(|entry| entry.certificate.is_some() && entry.certificate != certificate)
+        {
+            return JoinDecision::Refused(JoinRefusal::Consumed);
+        }
         match assess(record.as_ref(), request, self.cluster_id, now_us)
             .at_seed(metadata.is_caught_up_primary())
         {
-            Assessment::Accept { slot, endpoint } => JoinDecision::Accepted(
-                streams
-                    .read(|inner| acceptance(&inner.cluster, &self.static_members, slot, endpoint)),
-            ),
+            Assessment::Accept { slot, endpoint } => streams.read(|inner| {
+                let certificate = |slot: u8| {
+                    shard
+                        .bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        })
+                };
+                acceptance(
+                    &inner.cluster,
+                    &self.static_members,
+                    self.formation.as_deref(),
+                    slot,
+                    endpoint,
+                    certificate,
+                )
+                .map_or(
+                    JoinDecision::Refused(JoinRefusal::Unavailable),
+                    JoinDecision::Accepted,
+                )
+            }),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
-                self.submit_bind(Rc::clone(&shard), request);
+                self.submit_bind(Rc::clone(&shard), request, certificate);
                 JoinDecision::Pending
             }
         }
@@ -207,9 +243,11 @@ fn assess(
 fn acceptance(
     state: &ClusterState,
     static_members: &[DirectoryMember],
+    formation: Option<&[u8]>,
     slot: u8,
     endpoint: SocketAddr,
-) -> JoinAcceptance {
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinAcceptance> {
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
             slot: admission.slot.get(),
@@ -217,20 +255,49 @@ fn acceptance(
             endpoint: admission.endpoint.replica_endpoint()?,
         })
     });
-    let mut members: Vec<DirectoryMember> = static_members
-        .iter()
-        .copied()
-        .chain(admitted)
+    let mut members: Vec<DirectoryMember> = admitted
+        .chain(static_members.iter().copied())
         .filter(|member| member.slot != slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
-    JoinAcceptance {
+    let configuration = if let Some(group) = state.metadata_configuration() {
+        let voters = group
+            .members
+            .iter()
+            .zip(&group.incarnations)
+            .map(|(&slot, &storage_incarnation)| {
+                let member = members.iter().find(|peer| peer.slot == slot)?;
+                let admission = state.bound_nodes().find(|admission| {
+                    admission.slot.get() == slot
+                        && admission.bound_incarnation == storage_incarnation
+                });
+                Some(DirectoryPeer {
+                    slot,
+                    storage_incarnation,
+                    endpoint: admission
+                        .and_then(|admission| admission.endpoint.replica_endpoint())
+                        .unwrap_or(member.endpoint),
+                    certificate: admission
+                        .map_or_else(|| certificate(slot), |admission| admission.certificate),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(JoinVoters {
+            formation: formation?.to_vec(),
+            epoch: group.epoch,
+            members: voters,
+        })
+    } else {
+        None
+    };
+    Some(JoinAcceptance {
+        configuration,
         slot,
         endpoint,
         directory_revision: state.revision,
         members,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -271,6 +338,7 @@ mod tests {
             rack: None,
             verifier: Some(verifier()),
             bound_incarnation: StorageIncarnation::from(bound),
+            certificate: None,
             created_at_us: 0,
             expires_at_op_timestamp: NOW_US + 1,
             updated_op: 7,
@@ -400,10 +468,12 @@ mod tests {
                 (pending.operation_id, pending),
             ]),
             requests: BTreeMap::new(),
+            ..ClusterState::default()
         };
         let endpoint = "10.0.0.3:8071".parse().expect("endpoint");
 
-        let accepted = acceptance(&state, &static_members, 3, endpoint);
+        let accepted =
+            acceptance(&state, &static_members, None, 3, endpoint, |_| None).expect("accepted");
 
         assert_eq!(accepted.slot, 3);
         assert_eq!(accepted.directory_revision, 11);

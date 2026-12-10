@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
@@ -92,8 +93,11 @@ pub struct S3Config {
     /// The base URL of the store, without a path, such as
     /// `https://s3.eu-central-1.amazonaws.com` or `http://localhost:4566`.
     pub endpoint: String,
+    /// The region that each request is signed for, such as `eu-central-1`.
     pub region: String,
+    /// The name of the bucket that holds the objects.
     pub bucket: String,
+    /// Whether the bucket goes in the path or in the host of each request.
     pub url_style: UrlStyle,
     /// What the store signs with: fixed keys, or the credentials that a
     /// refresher of the node keeps fresh.
@@ -188,10 +192,11 @@ impl S3Store {
         {
             return Err(invalid("has a path, a query or user information"));
         }
-        let host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
-        let authority = endpoint
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let endpoint_host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
+        let authority = endpoint.port().map_or_else(
+            || endpoint_host.to_owned(),
+            |port| format!("{endpoint_host}:{port}"),
+        );
         let aws = AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
@@ -368,7 +373,7 @@ impl S3Store {
             // without an error before the request goes out.
             let mut pieces = body.into_pieces();
             while let Some(piece) = pieces.next().await {
-                piece.map_err(ObjectStoreError::Body)?;
+                let _: Bytes = piece.map_err(ObjectStoreError::Body)?;
             }
             cyper::Body::empty()
         } else {
@@ -430,10 +435,8 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match &options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
-            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -472,7 +475,7 @@ impl ObjectStore for S3Store {
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
-            self.head(key).await?;
+            let _: ObjectMeta = self.head(key).await?;
             return Err(invalid_range());
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
@@ -486,12 +489,12 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (status, date, error) = read_failure(response).await;
+            let (failure_status, date, error) = read_failure(response).await;
             let subject = Subject::Range {
                 key,
                 range: range.clone(),
             };
-            return Err(self.failure(status, date, &error, &subject));
+            return Err(self.failure(failure_status, date, &error, &subject));
         }
         let etag = etag(response.headers())?;
         let size = match status {
@@ -743,10 +746,8 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match &options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
-            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         let request = S3Request {
             method: Method::POST,
@@ -912,8 +913,11 @@ fn classify(
         (404, _) => ObjectStoreError::BucketNotFound(bucket.to_owned()),
         (412, _) if subject.key().is_some() => ObjectStoreError::PreconditionFailed { key: key() },
         (416, _) => match subject {
-            Subject::Range { key, range } => ObjectStoreError::InvalidRange {
-                key: (*key).to_owned(),
+            Subject::Range {
+                key: range_key,
+                range,
+            } => ObjectStoreError::InvalidRange {
+                key: (*range_key).to_owned(),
                 start: range.start,
                 end: range.end,
             },
@@ -1010,10 +1014,24 @@ fn detail(status: StatusCode, error: &xml::ErrorBody) -> String {
     }
 }
 
-/// The `If-Match` value of `etag`, which every read gives without its
-/// quotes, as the entity tag that the header takes.
-fn if_match(etag: &str) -> String {
-    format!("\"{}\"", xml::unquote_etag(etag))
+fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStoreError> {
+    Ok(match mode {
+        PutMode::Overwrite => None,
+        PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
+        PutMode::IfMatch(tag) => {
+            let tag = xml::unquote_etag(tag);
+            if tag.is_empty()
+                || !tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+            {
+                return Err(ObjectStoreError::Malformed(
+                    "invalid S3 object etag".to_owned(),
+                ));
+            }
+            Some(("if-match".to_owned(), format!("\"{tag}\"")))
+        }
+    })
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1084,6 +1102,11 @@ fn header_crc32c(headers: &HeaderMap) -> Result<Option<u32>, ObjectStoreError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::time::Duration;
 
@@ -1331,6 +1354,28 @@ mod tests {
             .into(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn given_a_stale_etag_when_putting_should_send_if_match_and_report_the_refusal() {
+        let fake = Recorder::start(|_| {
+            (
+                412,
+                Vec::new(),
+                b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+            )
+        });
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("prior".to_owned()),
+            ..PutOptions::default()
+        };
+        let result = run(store.put("a/b", PutBody::from_bytes("version"), &options));
+        assert!(matches!(
+            result,
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(fake.requests()[0].headers["if-match"], "\"prior\"");
     }
 
     fn put_to(store: &S3Store) -> Result<PutOutcome, ObjectStoreError> {

@@ -70,9 +70,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, ManifestWriter, ObjectStore, ObjectStoreError, PartitionManifest,
-    PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken,
+    KeyLayout, ManifestError, ManifestSegment, ManifestWriter, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -203,9 +203,15 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
 /// [`ManifestWriter::deposed_by`]. Otherwise it puts again over what it read,
 /// [`MANIFEST_PUT_ATTEMPTS`] puts at most.
 ///
+/// A read that finds a manifest of the same partition ahead of `body`, by its
+/// trim point or its progress, stores nothing: a replica that has not caught
+/// up never takes segments back out of the store's listing.
+///
 /// # Errors
 /// [`ObjectStoreError::PreconditionFailed`] when every put failed its
-/// condition, and any other error of a read or a put.
+/// condition or the stored manifest is ahead of `body`,
+/// [`ObjectStoreError::Malformed`] when the stored manifest is of a format
+/// this build cannot read, and any other error of a read or a put.
 pub async fn put_manifest<S: ObjectStore>(
     store: &S,
     key: &str,
@@ -214,15 +220,24 @@ pub async fn put_manifest<S: ObjectStore>(
     mut base: ManifestBase,
 ) -> Result<ManifestPublished, ObjectStoreError> {
     let crc32c = crc32c::crc32c(&body);
+    let own = PartitionManifest::decode(&body).ok();
     for _ in 0..MANIFEST_PUT_ATTEMPTS {
         let mode = match std::mem::take(&mut base) {
             ManifestBase::Unread => match read_stored_manifest(store, key).await? {
                 StoredManifest::Absent => PutMode::IfAbsent,
                 StoredManifest::Present {
-                    writer: Some(stored),
+                    stored: Some(stored),
                     ..
-                } if writer.deposed_by(&stored) => {
-                    return Ok(ManifestPublished::Deposed { by: stored });
+                } if writer.deposed_by(&stored.writer) => {
+                    return Ok(ManifestPublished::Deposed { by: stored.writer });
+                }
+                StoredManifest::Present {
+                    stored: Some(stored),
+                    ..
+                } if own.as_ref().is_some_and(|own| stored_ahead(&stored, own)) => {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    });
                 }
                 StoredManifest::Present { etag, .. } => PutMode::IfMatch(etag),
             },
@@ -248,14 +263,22 @@ pub async fn put_manifest<S: ObjectStore>(
     })
 }
 
+/// Whether `stored`, a manifest of the same partition as `own`, lists past
+/// it: a later trim point, or more progress.
+fn stored_ahead(stored: &PartitionManifest, own: &PartitionManifest) -> bool {
+    stored.prefix == own.prefix
+        && (stored.trim_point > own.trim_point
+            || ManifestProgress::from(stored) > ManifestProgress::from(own))
+}
+
 /// The manifest object under a key, as a conditional put needs it.
 enum StoredManifest {
     Absent,
-    /// An object of `etag`. `writer` is `None` for bytes that do not decode
+    /// An object of `etag`. `stored` is `None` for bytes that do not decode
     /// as a manifest, which no writer is deposed by.
     Present {
         etag: String,
-        writer: Option<ManifestWriter>,
+        stored: Option<PartitionManifest>,
     },
 }
 
@@ -274,11 +297,21 @@ async fn read_stored_manifest<S: ObjectStore>(
     for _ in 0..MANIFEST_PUT_ATTEMPTS {
         match store.get_range(key, 0..u64::MAX).await {
             Ok(read) => {
+                let stored = match PartitionManifest::decode(&read.bytes) {
+                    Ok(stored) => Some(stored),
+                    // A later build wrote it, and this one must not take its
+                    // listing over.
+                    Err(error @ ManifestError::UnsupportedVersion(_)) => {
+                        return Err(ObjectStoreError::Malformed(error.to_string()));
+                    }
+                    Err(_) => {
+                        warn!(%key, "replacing a damaged partition manifest");
+                        None
+                    }
+                };
                 return Ok(StoredManifest::Present {
                     etag: read.etag,
-                    writer: PartitionManifest::decode(&read.bytes)
-                        .ok()
-                        .map(|manifest| manifest.writer),
+                    stored,
                 });
             }
             Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredManifest::Absent),
@@ -290,7 +323,7 @@ async fn read_stored_manifest<S: ObjectStore>(
                 Ok(head) if head.size == 0 => {
                     return Ok(StoredManifest::Present {
                         etag: head.etag,
-                        writer: None,
+                        stored: None,
                     });
                 }
                 Ok(_) => {}
@@ -571,8 +604,8 @@ where
     /// next store that carries the mark skips [`MANIFEST_STORE_INTERVAL`].
     #[must_use]
     pub fn store_marks_unpublished_whole_batches(&self) -> bool {
-        self.manifest_publishes.view == Some(self.consensus().view())
-            && self.manifest_publishes.marks.in_store
+        self.manifest_publishes_in_current_view()
+            .is_some_and(|publishes| publishes.marks.in_store)
     }
 
     /// Whether the manifest this replica would build now carries a mark that
@@ -585,9 +618,12 @@ where
     /// Whether the long-term log or the mark changed since the manifest this
     /// view last stored.
     fn long_term_manifest_changed(&self) -> bool {
-        let publishes = &self.manifest_publishes;
-        publishes.published != Some(self.long_term_progress())
-            || publishes.marks.published != self.may_hold_unpublished_whole_batches()
+        let marked = self.may_hold_unpublished_whole_batches();
+        self.manifest_publishes_in_current_view()
+            .is_none_or(|publishes| {
+                publishes.published != Some(self.long_term_progress())
+                    || publishes.marks.published != marked
+            })
     }
 
     /// Whether this replica is the one that publishes the partition's
@@ -609,7 +645,7 @@ where
     pub fn manifest_awaits_first_pass(&self) -> bool {
         self.keeps_long_term_log()
             && self.publishes_manifest()
-            && self.manifest_publishes.view != Some(self.consensus().view())
+            && self.manifest_publishes_in_current_view().is_none()
     }
 
     /// When this replica, the primary of a partition that places its
@@ -622,11 +658,10 @@ where
     /// not publish.
     #[must_use]
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
-        let publishes = &self.manifest_publishes;
+        let publishes = self.manifest_publishes_in_current_view()?;
         let owes = publishes.running.is_none()
             && publishes.deposed_in.is_none()
             && self.keeps_long_term_log()
-            && publishes.view == Some(self.consensus().view())
             && self.publishes_manifest();
         if !owes {
             return None;
@@ -640,11 +675,12 @@ where
     /// passed by `now` since the last store started.
     #[must_use]
     pub fn manifest_store_held(&self, now: IggyTimestamp) -> bool {
-        let publishes = &self.manifest_publishes;
+        let Some(publishes) = self.manifest_publishes_in_current_view() else {
+            return false;
+        };
         publishes.running.is_none()
             && publishes.deposed_in.is_none()
             && self.keeps_long_term_log()
-            && publishes.view == Some(self.consensus().view())
             && publishes
                 .next_store_at()
                 .is_some_and(|next| now.as_micros() < next)
@@ -672,14 +708,21 @@ where
         now: IggyTimestamp,
     ) -> Option<(u64, PartitionManifest, ManifestBase, TierScopeToken)> {
         if !self.publishes_manifest() {
-            self.manifest_publishes = ManifestPublishes::default();
+            self.manifest_publishes = None;
             return None;
         }
         let manifest = self.manifest(now)?;
         let progress = ManifestProgress::from(&manifest);
         let marked = manifest.may_hold_unpublished_whole_batches;
         let paced = self.keeps_long_term_log();
-        let publishes = self.manifest_publishes_of_this_view();
+        let view = self.consensus().view();
+        let publishes = self.manifest_publishes.get_or_insert_default();
+        if publishes.view != Some(view) {
+            **publishes = ManifestPublishes {
+                view: Some(view),
+                ..ManifestPublishes::default()
+            };
+        }
         // A failed store without the mark may have replaced the last one
         // that had it, so the mark is stored again even when the last stored
         // manifest carries it.
@@ -702,7 +745,6 @@ where
         let token = scope.token();
         self.manifest_publish_jobs += 1;
         let id = self.manifest_publish_jobs;
-        let publishes = &mut self.manifest_publishes;
         publishes.running = Some((id, progress, scope));
         publishes.marks.running = marked;
         publishes.started_at = Some(now);
@@ -724,18 +766,18 @@ where
         outcome: &ManifestPublishOutcome,
         now: IggyTimestamp,
     ) -> bool {
-        let awaited = self
-            .manifest_publishes
+        let Some(publishes) = &self.manifest_publishes else {
+            return false;
+        };
+        let awaited = publishes
             .running
             .as_ref()
             .is_some_and(|(running, _, _)| *running == id);
         if !awaited {
             return false;
         }
-        if !self.publishes_manifest()
-            || self.manifest_publishes.view != Some(self.consensus().view())
-        {
-            self.manifest_publishes = ManifestPublishes::default();
+        if !self.publishes_manifest() || publishes.view != Some(self.consensus().view()) {
+            self.manifest_publishes = None;
             return false;
         }
         let namespace_raw = self.namespace().inner();
@@ -746,7 +788,9 @@ where
                 self.may_hold_unpublished_whole_batches(),
             )
         });
-        let publishes = &mut self.manifest_publishes;
+        let Some(publishes) = &mut self.manifest_publishes else {
+            return false;
+        };
         let Some((_, progress, _scope)) = publishes.running.take() else {
             return false;
         };
@@ -819,7 +863,8 @@ where
         let now = now.as_micros();
         IggyTimestamp::from(
             self.manifest_publishes
-                .next_store_at()
+                .as_deref()
+                .and_then(ManifestPublishes::next_store_at)
                 .map_or(now, |next| next.max(now)),
         )
     }
@@ -827,9 +872,7 @@ where
     /// What the manifest this view last stored holds, `None` before its
     /// first one.
     pub(crate) fn stored_manifest_progress(&self) -> Option<ManifestProgress> {
-        self.manifest_publishes
-            .published
-            .filter(|_| self.manifest_publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes_in_current_view()?.published
     }
 
     /// The floor of the manifest this view last stored, `None` before its
@@ -846,11 +889,8 @@ where
         let Some(trim_point) = self.chain_trim_point() else {
             return true;
         };
-        self.manifest_publishes.view == Some(self.consensus().view())
-            && self
-                .manifest_publishes
-                .published
-                .is_some_and(|published| published.trim_point >= Some(trim_point))
+        self.stored_manifest_progress()
+            .is_some_and(|published| published.trim_point >= Some(trim_point))
     }
 
     /// Whether this replica is the one that deletes the partition's objects
@@ -861,17 +901,10 @@ where
         self.deletes_objects() && !self.manifest_covers_trim_point()
     }
 
-    /// The publish state of the current view. What an earlier view left is
-    /// dropped, and its job cancelled.
-    fn manifest_publishes_of_this_view(&mut self) -> &mut ManifestPublishes {
-        let view = self.consensus().view();
-        if self.manifest_publishes.view != Some(view) {
-            self.manifest_publishes = ManifestPublishes {
-                view: Some(view),
-                ..ManifestPublishes::default()
-            };
-        }
-        &mut self.manifest_publishes
+    fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
+        self.manifest_publishes
+            .as_deref()
+            .filter(|publishes| publishes.view == Some(self.consensus().view()))
     }
 }
 
