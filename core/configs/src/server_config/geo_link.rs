@@ -580,13 +580,13 @@ impl GeoConfig {
 
 /// Five seconds: a node that does not answer within them is down or behind
 /// a partition, and the link tries the next address.
-fn default_connect_timeout() -> IggyDuration {
+const fn default_connect_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
 /// Thirty seconds: room for a pull that waits a few seconds on the peer for
 /// new messages, and short enough to notice a connection that died silently.
-fn default_request_timeout() -> IggyDuration {
+const fn default_request_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(30)
 }
 

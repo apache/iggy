@@ -541,7 +541,11 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
     for call in all {
         match call {
             StoreCall::GetRange { key, .. } => assert!(key.starts_with(&incarnation), "{key}"),
-            other => panic!("the follower sent {other:?}"),
+            other @ (StoreCall::Put { .. }
+            | StoreCall::Head { .. }
+            | StoreCall::Delete { .. }
+            | StoreCall::List { .. }
+            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
         }
     }
 }

@@ -20,21 +20,31 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, str::FromStr};
 use strum::{Display, EnumString, IntoStaticStr};
 
+/// Transport of a client connection.
+///
+/// Its text form is the name used in connection strings and config files. It
+/// serializes as that name and deserializes from the name or the number.
 #[derive(Clone, Copy, Debug, Default, Display, PartialEq, EnumString, IntoStaticStr, Eq)]
 #[repr(u8)]
 pub enum TransportProtocol {
+    /// The binary protocol over TCP: name `tcp`, number 1.
     #[default]
     #[strum(to_string = "tcp")]
     Tcp = 1,
+    /// The binary protocol over QUIC: name `quic`, number 2.
     #[strum(to_string = "quic")]
     Quic = 2,
+    /// The HTTP REST API: name `http`, number 3.
     #[strum(to_string = "http")]
     Http = 3,
+    /// The binary protocol over WebSocket: name `ws`, number 4.
     #[strum(to_string = "ws")]
     WebSocket = 4,
 }
 
 impl TransportProtocol {
+    /// The name of the transport, for example `tcp`.
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         self.into()
     }
@@ -45,10 +55,10 @@ impl TryFrom<u8> for TransportProtocol {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            v if v == TransportProtocol::Tcp as u8 => Ok(TransportProtocol::Tcp),
-            v if v == TransportProtocol::Quic as u8 => Ok(TransportProtocol::Quic),
-            v if v == TransportProtocol::Http as u8 => Ok(TransportProtocol::Http),
-            v if v == TransportProtocol::WebSocket as u8 => Ok(TransportProtocol::WebSocket),
+            v if v == Self::Tcp as u8 => Ok(Self::Tcp),
+            v if v == Self::Quic as u8 => Ok(Self::Quic),
+            v if v == Self::Http as u8 => Ok(Self::Http),
+            v if v == Self::WebSocket as u8 => Ok(Self::WebSocket),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -75,7 +85,7 @@ impl<'de> Deserialize<'de> for TransportProtocol {
     {
         struct TransportProtocolVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for TransportProtocolVisitor {
+        impl serde::de::Visitor<'_> for TransportProtocolVisitor {
             type Value = TransportProtocol;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -89,7 +99,7 @@ impl<'de> Deserialize<'de> for TransportProtocol {
                 E: serde::de::Error,
             {
                 TransportProtocol::from_str(value).map_err(|_| {
-                    serde::de::Error::custom(format!("unknown transport protocol: {}", value))
+                    serde::de::Error::custom(format!("unknown transport protocol: {value}"))
                 })
             }
 
@@ -105,8 +115,7 @@ impl<'de> Deserialize<'de> for TransportProtocol {
                         Ok(TransportProtocol::WebSocket)
                     }
                     _ => Err(serde::de::Error::custom(format!(
-                        "invalid transport protocol number: {}",
-                        value
+                        "invalid transport protocol number: {value}"
                     ))),
                 }
             }
@@ -115,26 +124,24 @@ impl<'de> Deserialize<'de> for TransportProtocol {
             where
                 E: serde::de::Error,
             {
-                if value > u8::MAX as u64 {
+                let Ok(code) = u8::try_from(value) else {
                     return Err(serde::de::Error::custom(format!(
-                        "transport protocol number too large: {}",
-                        value
+                        "transport protocol number too large: {value}"
                     )));
-                }
-                self.visit_u8(value as u8)
+                };
+                self.visit_u8(code)
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<TransportProtocol, E>
             where
                 E: serde::de::Error,
             {
-                if value < 0 || value > u8::MAX as i64 {
+                let Ok(code) = u8::try_from(value) else {
                     return Err(serde::de::Error::custom(format!(
-                        "transport protocol number out of range: {}",
-                        value
+                        "transport protocol number out of range: {value}"
                     )));
-                }
-                self.visit_u8(value as u8)
+                };
+                self.visit_u8(code)
             }
         }
 

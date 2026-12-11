@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(any(test, feature = "simulator"))]
+use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentEviction,
-    SegmentRemoval, leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    leading_expired_end, leading_oversized_end, peek_operation, retention_end,
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
@@ -216,12 +218,12 @@ where
             .segment_size
             .checked_add(saved)
             .ok_or(IggyError::CannotWriteToFile)?;
-        target
+        let _: u64 = target
             .index_position
             .checked_add(saved_indexes)
             .ok_or(IggyError::CannotWriteToFile)?;
         if let Some(position) = target.messages_position {
-            position
+            let _: u64 = position
                 .checked_add(saved)
                 .ok_or(IggyError::CannotWriteToFile)?;
         }
@@ -237,13 +239,14 @@ where
             }
         } else {
             if let Some(hasher) = result.checksum {
-                self.segment_checksum_cache.borrow_mut().insert(
-                    target.segment_start,
-                    crate::state_transfer::SegmentChecksumMemo::Hashing {
-                        hashed_len: size,
-                        hasher,
-                    },
-                );
+                let _: Option<crate::state_transfer::SegmentChecksumMemo> =
+                    self.segment_checksum_cache.borrow_mut().insert(
+                        target.segment_start,
+                        crate::state_transfer::SegmentChecksumMemo::Hashing {
+                            hashed_len: size,
+                            hasher,
+                        },
+                    );
             }
             if let Some(chain) = self.segment_chain.as_mut() {
                 chain.restore_digest(result.digest);
@@ -411,13 +414,14 @@ where
             if segment.size.as_bytes_u64() != 0 {
                 return Err(IggyError::CannotWriteToFile);
             }
-            self.log.retire_back();
+            let _: Option<(Segment, SegmentStorage)> = self.log.retire_back();
             self.accept_empty_segment(installed);
-            self.segment_checksum_cache
+            let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+                .segment_checksum_cache
                 .borrow_mut()
                 .remove(&target.segment_start);
             if let Some(chain) = self.segment_chain.as_mut() {
-                chain.sealed(target.chain_record.as_ref(), start_offset);
+                let _: Vec<u64> = chain.sealed(target.chain_record.as_ref(), start_offset);
             }
             debug!(
                 target: "partitions::iggy_partition",
@@ -731,6 +735,9 @@ where
             })
     }
 
+    /// Whether the newest message of the active segment expired under
+    /// `message_expiry` at `now`, so the segment must be sealed before
+    /// retention can remove it.
     pub fn retention_roll_needed(&self, now: IggyTimestamp, message_expiry: IggyExpiry) -> bool {
         let active = self.log.active_segment();
         if active.size.as_bytes_u64() == 0 {
@@ -745,6 +752,10 @@ where
         expires
     }
 
+    /// Remove the sealed segments that end at or below `up_to_offset`, capped
+    /// per call. A partition that places batches stops at its long-term
+    /// floor, and one with an I/O dispatcher or busy history only stages
+    /// the removal for the I/O lane. Returns what the call removed.
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {
@@ -840,7 +851,8 @@ where
                 .then(|| format!("{dir}/{:0>20}.index", segment.start_offset))
         });
         let anchor = self.anchor_cleanup_path(segment.start_offset);
-        self.segment_checksum_cache
+        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+            .segment_checksum_cache
             .borrow_mut()
             .remove(&segment.start_offset);
         // Boot refuses a front above the trim point, and keeps no record at or
@@ -883,7 +895,8 @@ where
         }
         let segment = self.maintenance.removing.take()?;
         if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
-            chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
+            let _: Vec<u64> =
+                chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
         }
         if self.holds_a_local_copy(&segment) {
             self.evict_local_copy(&segment);
@@ -1007,6 +1020,7 @@ where
     /// Capped per call like [`Self::remove_sealed_segments_up_to`], with the
     /// same split between the I/O lane and an idle partition without a
     /// dispatcher.
+    #[cfg(any(test, feature = "simulator"))]
     pub async fn evict_segments(
         &mut self,
         now: IggyTimestamp,
@@ -1133,10 +1147,10 @@ where
     }
 
     pub(super) fn tiering_is_ready(&mut self) -> bool {
-        let Some(pending) = &self.maintenance.tiering else {
+        let Some(tiering) = &self.maintenance.tiering else {
             return false;
         };
-        let (failures, retry_after_micros) = (pending.failures, pending.retry_after_micros);
+        let (failures, retry_after_micros) = (tiering.failures, tiering.retry_after_micros);
         // Before any job is chosen: the lane records only the front advance.
         self.drop_recorded_advances();
         // The next start asks again, and the shutdown flush does not wait for

@@ -18,6 +18,7 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::identifier_to_wire;
 use crate::{BinaryClient, Identifier, IggyError, SegmentClient};
+use bytes::Bytes;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::DELETE_SEGMENTS_CODE;
 use iggy_binary_protocol::requests::segments::DeleteSegmentsRequest;
@@ -34,17 +35,18 @@ impl<B: BinaryClient> SegmentClient for B {
         fail_if_not_authenticated(self).await?;
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
-        self.send_raw_with_response(
-            DELETE_SEGMENTS_CODE,
-            DeleteSegmentsRequest {
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-                partition_id,
-                segments_count,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_SEGMENTS_CODE,
+                DeleteSegmentsRequest {
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                    partition_id,
+                    segments_count,
+                }
+                .to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 }

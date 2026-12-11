@@ -22,10 +22,11 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 
 /// `Permissions` is used to define the permissions of a user.
+///
 /// It consists of global permissions and stream permissions.
 /// Global permissions are applied to all streams.
 /// Stream permissions are applied to a specific stream.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Default)]
 pub struct Permissions {
     /// Global permissions are applied to all streams.
     pub global: GlobalPermissions,
@@ -39,63 +40,67 @@ pub struct Permissions {
 }
 
 /// `GlobalPermissions` are applied to all streams without a need to specify them one by one in the `streams` field.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one permission"
+)]
 pub struct GlobalPermissions {
     /// `manage_servers` permission allows to manage the servers and includes all the permissions of `read_servers`.
     pub manage_servers: bool,
 
     /// `read_servers` permission allows to invoke the following methods:
-    /// - get_stats
-    /// - get_clients
-    /// - get_client
+    /// - `get_stats`
+    /// - `get_clients`
+    /// - `get_client`
     pub read_servers: bool,
 
     /// `manage_users` permission allows to manage the users and includes all the permissions of `read_users`.
     /// Additionally, the following methods can be invoked:
-    /// - create_user
-    /// - update_user
-    /// - delete_user
-    /// - update_permissions
-    /// - change_password
+    /// - `create_user`
+    /// - `update_user`
+    /// - `delete_user`
+    /// - `update_permissions`
+    /// - `change_password`
     pub manage_users: bool,
 
     /// `read_users` permission allows to invoke the following methods:
-    /// - get_user
-    /// - get_users
+    /// - `get_user`
+    /// - `get_users`
     pub read_users: bool,
 
     /// `manage_streams` permission allows to manage the streams and includes all the permissions of `read_streams`.
     /// Also, it allows to manage all the topics of a stream, thus it has all the permissions of `manage_topics`.
     /// Additionally, the following methods can be invoked:
-    /// - create_stream
-    /// - update_stream
-    /// - delete_stream
+    /// - `create_stream`
+    /// - `update_stream`
+    /// - `delete_stream`
     pub manage_streams: bool,
 
     /// `read_streams` permission allows to read the streams and includes all the permissions of `read_topics`.
     /// Additionally, the following methods can be invoked:
-    /// - get_stream
-    /// - get_streams
+    /// - `get_stream`
+    /// - `get_streams`
     pub read_streams: bool,
 
     /// `manage_topics` permission allows to manage the topics and includes all the permissions of `read_topics`.
     /// Also, it allows to manage all the partitions of a topic, thus it has all the permissions of `manage_topic`.
     /// Additionally, the following methods can be invoked:
-    /// - create_topic
-    /// - update_topic
-    /// - delete_topic
+    /// - `create_topic`
+    /// - `update_topic`
+    /// - `delete_topic`
     pub manage_topics: bool,
 
     /// `read_topics` permission allows to read the topics, manage consumer groups, and includes all the permissions of `poll_messages`.
     /// Additionally, the following methods can be invoked:
-    /// - get_topic
-    /// - get_topics
-    /// - get_consumer_group
-    /// - get_consumer_groups
-    /// - join_consumer_group
-    /// - leave_consumer_group
-    /// - create_consumer_group
-    /// - delete_consumer_group
+    /// - `get_topic`
+    /// - `get_topics`
+    /// - `get_consumer_group`
+    /// - `get_consumer_groups`
+    /// - `join_consumer_group`
+    /// - `leave_consumer_group`
+    /// - `create_consumer_group`
+    /// - `delete_consumer_group`
     pub read_topics: bool,
 
     /// `poll_messages` permission allows to poll messages from all the streams and theirs topics.
@@ -106,30 +111,35 @@ pub struct GlobalPermissions {
 }
 
 /// `StreamPermissions` are applied to a specific stream and its all topics. If you want to define granular permissions for each topic, use the `topics` field.
+///
 /// These permissions do not override the global permissions, but extend them, and allow more granular control over the streams and the users that can access them.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one permission"
+)]
 pub struct StreamPermissions {
     /// `manage_stream` permission allows to manage the stream and includes all the permissions of `read_stream`.
     /// Also, it allows to manage all the topics of a stream, thus it has all the permissions of `manage_topics`.
     /// Additionally, the following methods can be invoked:
-    /// - create_stream
-    /// - update_stream
-    /// - delete_stream
+    /// - `create_stream`
+    /// - `update_stream`
+    /// - `delete_stream`
     pub manage_stream: bool,
 
     /// `read_stream` permission allows to read the stream and includes all the permissions of `read_topics`.
     /// Also, it allows to read all the messages of a topic, thus it has all the permissions of `poll_messages`.
     /// Additionally, the following methods can be invoked:
-    /// - get_stream
-    /// - get_streams
+    /// - `get_stream`
+    /// - `get_streams`
     pub read_stream: bool,
 
     /// `manage_topics` permission allows to manage the topics and includes all the permissions of `read_topics`.
     /// Also, it allows to manage all the partitions of a topic, thus it has all the permissions of `manage_topic`.
     /// Additionally, the following methods can be invoked:
-    /// - create_topic
-    /// - update_topic
-    /// - delete_topic
+    /// - `create_topic`
+    /// - `update_topic`
+    /// - `delete_topic`
     pub manage_topics: bool,
 
     /// `read_topics` permission allows to read the topics, manage consumer groups, and includes all the permissions of `poll_messages`.
@@ -146,7 +156,11 @@ pub struct StreamPermissions {
 }
 
 /// `TopicPermissions` are applied to a specific topic of a stream. This is the lowest level of permissions.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one permission"
+)]
 pub struct TopicPermissions {
     /// `manage_topic` permission allows to manage the topic and includes all the permissions of `read_topic`.
     pub manage_topic: bool,
@@ -162,7 +176,10 @@ pub struct TopicPermissions {
 }
 
 impl Permissions {
-    pub fn root() -> Self {
+    /// Every global permission and no stream permissions: what the root user
+    /// holds.
+    #[must_use]
+    pub const fn root() -> Self {
         Self {
             global: GlobalPermissions {
                 manage_servers: true,
@@ -183,39 +200,37 @@ impl Permissions {
 
 impl Display for Permissions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut result = String::new();
-        result.push_str(&format!("manage_servers: {}\n", self.global.manage_servers));
-        result.push_str(&format!("read_servers: {}\n", self.global.read_servers));
-        result.push_str(&format!("manage_users: {}\n", self.global.manage_users));
-        result.push_str(&format!("read_users: {}\n", self.global.read_users));
-        result.push_str(&format!("manage_streams: {}\n", self.global.manage_streams));
-        result.push_str(&format!("read_streams: {}\n", self.global.read_streams));
-        result.push_str(&format!("manage_topics: {}\n", self.global.manage_topics));
-        result.push_str(&format!("read_topics: {}\n", self.global.read_topics));
-        result.push_str(&format!("poll_messages: {}\n", self.global.poll_messages));
-        result.push_str(&format!("send_messages: {}\n", self.global.send_messages));
+        writeln!(f, "manage_servers: {}", self.global.manage_servers)?;
+        writeln!(f, "read_servers: {}", self.global.read_servers)?;
+        writeln!(f, "manage_users: {}", self.global.manage_users)?;
+        writeln!(f, "read_users: {}", self.global.read_users)?;
+        writeln!(f, "manage_streams: {}", self.global.manage_streams)?;
+        writeln!(f, "read_streams: {}", self.global.read_streams)?;
+        writeln!(f, "manage_topics: {}", self.global.manage_topics)?;
+        writeln!(f, "read_topics: {}", self.global.read_topics)?;
+        writeln!(f, "poll_messages: {}", self.global.poll_messages)?;
+        writeln!(f, "send_messages: {}", self.global.send_messages)?;
         if let Some(streams) = &self.streams {
             for (stream_id, stream) in streams {
-                result.push_str(&format!("stream_id: {stream_id}\n"));
-                result.push_str(&format!("manage_stream: {}\n", stream.manage_stream));
-                result.push_str(&format!("read_stream: {}\n", stream.read_stream));
-                result.push_str(&format!("manage_topics: {}\n", stream.manage_topics));
-                result.push_str(&format!("read_topics: {}\n", stream.read_topics));
-                result.push_str(&format!("poll_messages: {}\n", stream.poll_messages));
-                result.push_str(&format!("send_messages: {}\n", stream.send_messages));
+                writeln!(f, "stream_id: {stream_id}")?;
+                writeln!(f, "manage_stream: {}", stream.manage_stream)?;
+                writeln!(f, "read_stream: {}", stream.read_stream)?;
+                writeln!(f, "manage_topics: {}", stream.manage_topics)?;
+                writeln!(f, "read_topics: {}", stream.read_topics)?;
+                writeln!(f, "poll_messages: {}", stream.poll_messages)?;
+                writeln!(f, "send_messages: {}", stream.send_messages)?;
                 if let Some(topics) = &stream.topics {
                     for (topic_id, topic) in topics {
-                        result.push_str(&format!("topic_id: {topic_id}\n"));
-                        result.push_str(&format!("manage_topic: {}\n", topic.manage_topic));
-                        result.push_str(&format!("read_topic: {}\n", topic.read_topic));
-                        result.push_str(&format!("poll_messages: {}\n", topic.poll_messages));
-                        result.push_str(&format!("send_messages: {}\n", topic.send_messages));
+                        writeln!(f, "topic_id: {topic_id}")?;
+                        writeln!(f, "manage_topic: {}", topic.manage_topic)?;
+                        writeln!(f, "read_topic: {}", topic.read_topic)?;
+                        writeln!(f, "poll_messages: {}", topic.poll_messages)?;
+                        writeln!(f, "send_messages: {}", topic.send_messages)?;
                     }
                 }
             }
         }
-
-        write!(f, "{result}")
+        Ok(())
     }
 }
 
@@ -223,39 +238,40 @@ impl From<GlobalPermissions> for Table {
     fn from(value: GlobalPermissions) -> Self {
         let mut table = Self::new();
 
-        table.load_style(ASCII_NO_BORDERS);
-        table.set_header(vec!["Permission", "Value"]);
-        table.add_row(vec![
+        let _: &mut Self = table.load_style(ASCII_NO_BORDERS);
+        let _: &mut Self = table.set_header(vec!["Permission", "Value"]);
+        let _: &mut Self = table.add_row(vec![
             "Manage Servers",
             value.manage_servers.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Read Servers",
             value.read_servers.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Manage Users",
             value.manage_users.to_string().as_str(),
         ]);
-        table.add_row(vec!["Read Users", value.read_users.to_string().as_str()]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec!["Read Users", value.read_users.to_string().as_str()]);
+        let _: &mut Self = table.add_row(vec![
             "Manage Streams",
             value.manage_streams.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Read Streams",
             value.read_streams.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Manage Topics",
             value.manage_topics.to_string().as_str(),
         ]);
-        table.add_row(vec!["Read Topics", value.read_topics.to_string().as_str()]);
-        table.add_row(vec![
+        let _: &mut Self =
+            table.add_row(vec!["Read Topics", value.read_topics.to_string().as_str()]);
+        let _: &mut Self = table.add_row(vec![
             "Poll Messages",
             value.poll_messages.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Send Messages",
             value.send_messages.to_string().as_str(),
         ]);
@@ -268,18 +284,18 @@ impl From<&TopicPermissions> for Table {
     fn from(value: &TopicPermissions) -> Self {
         let mut table = Self::new();
 
-        table.load_style(ASCII_NO_BORDERS);
-        table.set_header(vec!["Permission", "Value"]);
-        table.add_row(vec![
+        let _: &mut Self = table.load_style(ASCII_NO_BORDERS);
+        let _: &mut Self = table.set_header(vec!["Permission", "Value"]);
+        let _: &mut Self = table.add_row(vec![
             "Manage Topic",
             value.manage_topic.to_string().as_str(),
         ]);
-        table.add_row(vec!["Read Topic", value.read_topic.to_string().as_str()]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec!["Read Topic", value.read_topic.to_string().as_str()]);
+        let _: &mut Self = table.add_row(vec![
             "Poll Messages",
             value.poll_messages.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Send Messages",
             value.send_messages.to_string().as_str(),
         ]);
@@ -292,35 +308,37 @@ impl From<&StreamPermissions> for Table {
     fn from(value: &StreamPermissions) -> Self {
         let mut table = Self::new();
 
-        table.load_style(ASCII_NO_BORDERS);
-        table.set_header(vec!["Permission", "Value"]);
-        table.add_row(vec![
+        let _: &mut Self = table.load_style(ASCII_NO_BORDERS);
+        let _: &mut Self = table.set_header(vec!["Permission", "Value"]);
+        let _: &mut Self = table.add_row(vec![
             "Manage Stream",
             value.manage_stream.to_string().as_str(),
         ]);
-        table.add_row(vec!["Read Stream", value.read_stream.to_string().as_str()]);
-        table.add_row(vec![
+        let _: &mut Self =
+            table.add_row(vec!["Read Stream", value.read_stream.to_string().as_str()]);
+        let _: &mut Self = table.add_row(vec![
             "Manage Topics",
             value.manage_topics.to_string().as_str(),
         ]);
-        table.add_row(vec!["Read Topics", value.read_topics.to_string().as_str()]);
-        table.add_row(vec![
+        let _: &mut Self =
+            table.add_row(vec!["Read Topics", value.read_topics.to_string().as_str()]);
+        let _: &mut Self = table.add_row(vec![
             "Poll Messages",
             value.poll_messages.to_string().as_str(),
         ]);
-        table.add_row(vec![
+        let _: &mut Self = table.add_row(vec![
             "Send Messages",
             value.send_messages.to_string().as_str(),
         ]);
 
         if let Some(topics) = &value.topics {
-            topics.iter().for_each(|(topic_id, topic_permissions)| {
-                let topic_table: Table = topic_permissions.into();
-                table.add_row(vec![
+            for (topic_id, topic_permissions) in topics {
+                let topic_table: Self = topic_permissions.into();
+                let _: &mut Self = table.add_row(vec![
                     format!("Topic: {topic_id}").as_str(),
                     format!("{topic_table}").as_str(),
                 ]);
-            });
+            }
         }
 
         table
