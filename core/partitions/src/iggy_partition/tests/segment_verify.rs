@@ -28,7 +28,7 @@ use crate::{
 };
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, RecordingStore, SegmentKey,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, RecordingStore, SegmentKey,
     SegmentMetadata, SegmentObject, StoreCall, UserMetadata,
 };
 use std::time::SystemTime;
@@ -260,7 +260,7 @@ impl ObjectStore for OneKeyUnavailable {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.inner.put(key, body, options).await
     }
 

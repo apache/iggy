@@ -1064,6 +1064,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             retired_origins: std::collections::BTreeMap::default(),
             cluster: crate::stm::cluster::ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,

@@ -575,7 +575,7 @@ where
         if self.peer_log.is_some() {
             return Err(PeerLogError::Following);
         }
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return Err(PeerLogError::PlacesBatches);
         }
         if self.is_tiered() || self.pending_tiering().is_some() {

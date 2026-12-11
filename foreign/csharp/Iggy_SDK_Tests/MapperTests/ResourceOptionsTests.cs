@@ -315,6 +315,20 @@ public sealed class ResourceOptionsTests
     }
 
     [Fact]
+    public void given_geo_mode_when_patching_should_send_it_as_text_and_refuse_a_reset()
+    {
+        var patch = new TopicUpdate { GeoMode = GeoMode.GeoTiered }.ToPatch();
+
+        Assert.Equal(["geo_mode"], patch.Set.Keys);
+        Assert.Equal(HeaderKind.String, patch.Set["geo_mode"].Kind);
+        Assert.Equal("geo_tiered", patch.Set["geo_mode"].ToString());
+
+        var reset = Assert.Throws<IggyInvalidStatusCodeException>(() =>
+            new TopicUpdate { Reset = new HashSet<TopicOptionKey> { TopicOptionKey.GeoMode } }.ToPatch());
+        Assert.Equal(VsrError.OPTION_NOT_RESETTABLE, reset.StatusCode);
+    }
+
+    [Fact]
     public void given_read_cache_when_patching_should_send_zero_and_refuse_a_reset()
     {
         var patch = new TopicUpdate { ReadCacheSize = 0, ReadAhead = 0, MaxTopicSize = 0 }.ToPatch();
@@ -612,6 +626,7 @@ public sealed class ResourceOptionsTests
                     TombstoneGrace = TimeSpan.FromHours(1),
                     PositionsResumeTimeout = TimeSpan.Zero,
                     LongTermRewriteMaxInterval = TimeSpan.FromSeconds(20),
+                    GeoMode = GeoMode.GeoTiered,
                     ReadCacheSize = 0,
                     ReadAhead = 1_048_576
                 }.ToPatch().Set.Keys.ToHashSet());

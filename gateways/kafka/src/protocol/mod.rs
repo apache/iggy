@@ -19,5 +19,6 @@ pub mod api;
 pub mod auto_topic_creation;
 pub mod handlers;
 pub(crate) mod probe_board;
+pub(crate) mod record_watch;
 
 pub use iggy_kafka_wire::{acl, bounds_guard, dedup, header, sasl, wire_len};

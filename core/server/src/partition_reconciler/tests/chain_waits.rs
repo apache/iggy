@@ -19,9 +19,8 @@
 //! object store holds of them.
 
 use super::*;
-use crate::partition_reconciler::{
-    CHAIN_STORE_READS, ChainWait, RetirementTarget, copy_lost_here, start_chain_read, yield_now,
-};
+use crate::partition_reconciler::prior_life::{CHAIN_STORE_READS, ChainWait, start_chain_read};
+use crate::partition_reconciler::{RetirementTarget, copy_lost_here, yield_now};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;

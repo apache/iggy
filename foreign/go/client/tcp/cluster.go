@@ -59,6 +59,18 @@ func (c *IggyTcpClient) GetClusterMetadata(ctx context.Context) (*iggcon.Cluster
 	}
 }
 
+func (c *IggyTcpClient) GetClusterIdentity(ctx context.Context) (*iggcon.ClusterIdentity, error) {
+	body, err := c.do(ctx, &command.GetClusterIdentity{})
+	if err != nil {
+		return nil, err
+	}
+	var identity iggcon.ClusterIdentity
+	if err = identity.UnmarshalBinary(body); err != nil {
+		return nil, err
+	}
+	return &identity, nil
+}
+
 func (c *IggyTcpClient) RetireGeoOrigin(ctx context.Context, origin string) error {
 	_, err := c.do(ctx, &command.RetireGeoOrigin{Origin: origin})
 	return err

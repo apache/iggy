@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthError, AuthenticatedPrincipal, PrincipalResolver, resolve_principal};
-use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS};
+use crate::bridge::config::{IggyBridgeConfig, MAX_FETCH_SLOTS, MAX_RECORD_WAITS};
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
 use crate::bridge::sign_ins::SignIns;
@@ -50,6 +50,7 @@ mod offsets;
 mod produce;
 mod producer_ids;
 mod reach;
+mod record_waits;
 mod shadows;
 mod topics;
 
@@ -60,7 +61,9 @@ pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,
 };
-pub(crate) use fetch::{FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, TopicProbe};
+pub(crate) use fetch::{
+    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, SeenEnd, TopicProbe,
+};
 use fetch::{FetchPool, LazyClient};
 use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
@@ -73,6 +76,8 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
+pub(crate) use record_waits::Arrivals;
+use record_waits::RecordWaits;
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
@@ -173,10 +178,10 @@ async fn permit_by(turn: &Arc<Semaphore>, deadline: Instant) -> Option<OwnedSema
 ///
 /// Each producer sends on a client of its own, one request at a time. Producers past the session
 /// limit share one more. Metadata, `CreateTopics`, `DeleteTopics`, `CreatePartitions`,
-/// `DescribeConfigs` and `AlterConfigs` share another. Topic probes, certificate user lookups and
-/// `Metadata`'s auto topic creations each use a client of their own, Fetch polls one per read
-/// slot, offset calls two per offset slot, the change log follower one, and the scan for the
-/// groups that hold offsets one more.
+/// `DescribeConfigs` and `AlterConfigs` share another. Topic probes, record waits, certificate user
+/// lookups and `Metadata`'s auto topic creations each use a client of their own, Fetch polls one
+/// per read slot, offset calls two per offset slot, the change log follower one, and the scan for
+/// the groups that hold offsets one more.
 ///
 /// Each client signs in at the metadata leader, and a view change or a refused call can move it to
 /// another node. So in a cluster, two clients can read replicas that are not at the same offset.
@@ -191,6 +196,9 @@ pub struct IggyBridge {
     fetch_pool: Arc<FetchPool>,
     /// The client of every topic probe, Fetch's and `ListOffsets`'. See `probe`.
     probe_client: LazyClient,
+    /// The waits in Iggy for the next record of a topic, on a client of their own. See
+    /// `wait_for_records`.
+    record_waits: RecordWaits,
     /// The client of every certificate user lookup. See `resolve`.
     lookup_client: LazyClient,
     /// The client of every auto topic creation. See `auto_create_kafka_topic`.
@@ -271,8 +279,9 @@ impl IggyBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError::InvalidConfig`] if `config.address` is empty, or if
-    /// `config.fetch_slots` is above [`MAX_FETCH_SLOTS`]. Returns
+    /// Returns [`BridgeError::InvalidConfig`] if `config.address` is empty, if
+    /// `config.fetch_slots` is above [`MAX_FETCH_SLOTS`], or if `config.record_waits` is above
+    /// [`MAX_RECORD_WAITS`]. Returns
     /// [`BridgeError::Timeout`] if connecting takes longer than `REQUEST_TIMEOUT` (an
     /// unreachable-and-silently-dropping address, not just a refused one, is covered - see that
     /// constant's doc). Returns [`BridgeError::Iggy`] if the address is malformed, the TCP
@@ -288,6 +297,12 @@ impl IggyBridge {
                 config.fetch_slots
             )));
         }
+        if config.record_waits > MAX_RECORD_WAITS {
+            return Err(BridgeError::InvalidConfig(format!(
+                "record_waits {} is above {MAX_RECORD_WAITS}",
+                config.record_waits
+            )));
+        }
         let client = Arc::new(connect_client(&config).await?);
         info!("Iggy bridge connected to {}", config.address);
         if let Err(error) = learn_roster(&client, &config.nodes).await {
@@ -300,6 +315,7 @@ impl IggyBridge {
         let bridge = Self {
             client,
             fetch_pool: Arc::new(FetchPool::new(config.fetch_slots)),
+            record_waits: RecordWaits::new(config.record_waits),
             config,
             produce_pool,
             probe_client: LazyClient::default(),
@@ -543,6 +559,7 @@ impl IggyBridge {
             produce_clients,
             fetch_clients,
             probe_client,
+            record_wait_client,
             lookup_client,
             auto_create_client,
             offset_clients,
@@ -556,6 +573,7 @@ impl IggyBridge {
             self.produce_pool.close(),
             self.fetch_pool.close(),
             self.probe_client.close(),
+            self.record_waits.close(),
             self.lookup_client.close(),
             self.auto_create_client.close(),
             self.offset_pool.close(),
@@ -569,6 +587,7 @@ impl IggyBridge {
         produce_clients
             .and(fetch_clients)
             .and(probe_client)
+            .and(record_wait_client)
             .and(lookup_client)
             .and(auto_create_client)
             .and(offset_clients)
@@ -714,6 +733,7 @@ impl IggyBridge {
             .expect("a valid mapping"),
             max_message_size: crate::bridge::DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: crate::bridge::DEFAULT_FETCH_SLOTS,
+            record_waits: crate::bridge::DEFAULT_RECORD_WAITS,
             produce_sessions: crate::bridge::ProduceSessionLimits::default(),
             tls: crate::bridge::IggyTls::default(),
             idempotent_producers: false,
@@ -730,6 +750,7 @@ impl IggyBridge {
             client,
             produce_pool: Arc::new(ProducePool::new(config.produce_sessions)),
             fetch_pool: Arc::new(FetchPool::new(config.fetch_slots)),
+            record_waits: RecordWaits::new(config.record_waits),
             config,
             probe_client: LazyClient::default(),
             lookup_client: LazyClient::default(),

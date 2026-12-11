@@ -41,6 +41,18 @@ use server_common::sharding::IggyNamespace;
 
 use tracing::warn;
 
+/// Who hands a request to the partition. A send is taken only from the
+/// source the partition's log comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestSource {
+    /// A client of this cluster.
+    Client,
+    /// The node's upload path, with a placed batch.
+    Placed,
+    /// The node's link to another cluster, with a batch of that cluster.
+    Linked,
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -110,7 +122,8 @@ where
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
-        self.admit_request(message, reply, false).await;
+        self.admit_request(message, reply, RequestSource::Client)
+            .await;
         self.release_send_space();
     }
 
@@ -129,13 +142,27 @@ where
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
-        self.admit_request(message, reply, true).await;
+        self.admit_request(message, reply, RequestSource::Placed)
+            .await;
+        self.release_send_space();
+    }
+
+    /// [`Self::on_request`] for a linked request that
+    /// [`Self::on_linked_request`] checked against the end of the log.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn admit_linked_request(
+        &mut self,
+        message: Message<RoutedRequestHeader>,
+        reply: Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) {
+        self.admit_request(message, reply, RequestSource::Linked)
+            .await;
         self.release_send_space();
     }
 
     /// Whether this replica answers every client request as not accepted for
     /// now: it is not a primary in normal status, or it is on its way out.
-    fn refuses_requests(&self) -> bool {
+    pub(crate) fn refuses_requests(&self) -> bool {
         let consensus = self.consensus();
         self.fatal.is_some()
             || self.maintenance.shutdown.is_some()
@@ -148,21 +175,45 @@ where
     }
 
     /// Whether a send may go to the object store for this partition now: the
-    /// partition places its batches, and this replica would not refuse the
-    /// request that commits where they sit, which it does while its geo
-    /// topic's object is unread. The node's upload path asks before it
-    /// stores a send's messages, and again before it hands the request over.
+    /// partition keeps the long-term log, and this replica would not refuse
+    /// the request that commits where they sit, which it does while its geo
+    /// topic's object is unread or while it holds a whole batch above the
+    /// floor of the manifest it last stored, see
+    /// [`Self::holds_whole_batches_above_the_stored_floor`]. The node's
+    /// upload path asks before
+    /// it stores a send's messages, and again before it hands the request
+    /// over.
+    ///
+    /// It does not ask whether the partition places its next send: a send
+    /// that was uploading when the partition stopped placing still commits
+    /// as placed.
     #[must_use]
     pub fn takes_placed_sends(&self) -> bool {
-        self.places_batches() && !self.refuses_requests() && self.takes_messages_of_its_topic()
+        self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && !self.holds_whole_batches_above_the_stored_floor()
+    }
+
+    /// Whether a send would go to the object store for this partition but
+    /// for the whole batches it holds above the floor of its stored
+    /// manifest, which the rewrite and the next store publish. The node's
+    /// upload path holds such a send instead of refusing it.
+    #[must_use]
+    pub fn waits_for_whole_tail_publish(&self) -> bool {
+        self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && self.holds_whole_batches_above_the_stored_floor()
     }
 
     /// Whether this replica proves the placed batches its partition
-    /// committed: it places them, and it is a primary in normal status that
-    /// is not on its way out.
+    /// committed: it keeps the long-term log, which may hold placed batches
+    /// in any mode, and it is a primary in normal status that is not on its
+    /// way out.
     #[must_use]
     pub fn proves_placed_batches(&self) -> bool {
-        self.places_batches() && !self.refuses_requests()
+        self.keeps_long_term_log() && !self.refuses_requests()
     }
 
     /// The proof rows of the placed batches this replica committed, `None`
@@ -216,7 +267,7 @@ where
 
     /// Whether `message` is a request [`Self::on_placed_request`] takes: a
     /// `SendMessages` whose body is one placed batch for this partition.
-    fn is_placed_request(&self, message: &Message<RoutedRequestHeader>) -> bool {
+    pub(super) fn is_placed_request(&self, message: &Message<RoutedRequestHeader>) -> bool {
         let header = message.header();
         header.operation == Operation::SendMessages
             && header.size as usize == size_of::<RoutedRequestHeader>() + PLACED_BATCH_SIZE
@@ -235,7 +286,7 @@ where
         &mut self,
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
-        placed: bool,
+        source: RequestSource,
     ) {
         // Taken by whichever arm answers: the deny paths, the NoAck fast path,
         // or the pipeline entry that fires it at commit. Exactly one runs.
@@ -257,7 +308,11 @@ where
                 },
             );
 
-            let message = if placed {
+            let (placed, linked) = (
+                source == RequestSource::Placed,
+                source == RequestSource::Linked,
+            );
+            let message = if placed || linked {
                 message
             } else if message.header().operation == Operation::SendMessages {
                 // Skip the batch-checksum pass: on the partition ingest path
@@ -310,18 +365,22 @@ where
                 .await;
                 return;
             }
-            // A partition takes what its segments hold. One that places its
-            // batches gets them from the node's upload path, and a send that
-            // reached it any other way was stored nowhere. One that follows
-            // another cluster's log holds what the origin's manifests list
-            // and nothing else.
+            // A partition takes what its segments may hold. Placed batches
+            // come from the node's upload path only, and only a partition
+            // that keeps the long-term log holds them, in any mode: a send
+            // uploaded before the partition stopped placing still commits.
+            // One that follows another cluster's log holds what the origin's
+            // manifests list and nothing else. One that a link feeds takes
+            // the batches of the link, and no other partition takes those.
             let sends = message.header().operation == Operation::SendMessages;
-            let refusal = if placed != (self.places_batches() && sends)
-                || (placed && !self.is_placed_request(&message))
+            let refusal = if placed
+                && !(sends && self.keeps_long_term_log() && self.is_placed_request(&message))
             {
                 Some("send does not carry what the partition's segments hold")
             } else if self.peer_log.is_some() && sends {
                 Some("send to a partition that follows another cluster's log")
+            } else if sends && linked != self.linked {
+                Some("send does not come from where the partition's log does")
             } else {
                 None
             };
@@ -342,6 +401,20 @@ where
                     message.header(),
                     IggyError::TransientNotAccepted.as_code(),
                     refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
+            // Behind a whole batch no stored manifest lists yet, a placed one
+            // would be lost with it in an origin recovery. The rewrite
+            // publishes the whole batch, and the producer sends again.
+            if placed && self.holds_whole_batches_above_the_stored_floor() {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
+                    "placed send behind an unpublished whole batch reply send failed",
                     reply.take(),
                 )
                 .await;
@@ -885,7 +958,6 @@ where
                 .await;
                 return;
             }
-
             // A group's offsets wait for its installation, or they would land
             // behind the install under the old owner token. The latch names only
             // the last install, so after a view change every group waits for the
@@ -1069,6 +1141,20 @@ where
                 // request room -> buffer; both full -> drop+warn (client retries
                 // via read-timeout).
                 let queued = self.local_request_must_queue() || offset_blocked;
+                // A linked batch was checked against the end of the log. A
+                // wait in the queue would let that end move under it, and the
+                // caller hands the batch over again in any case.
+                if linked && (queued || !self.linked_request_continues_log(&message)) {
+                    Self::send_partition_deny_or_log(
+                        consensus,
+                        message.header(),
+                        IggyError::TransientNotAccepted.as_code(),
+                        "linked batch cannot be proposed now",
+                        reply.take(),
+                    )
+                    .await;
+                    return;
+                }
                 let reservation = if queued {
                     crate::PartitionIoVerdict::Pending
                 } else {
@@ -1108,7 +1194,10 @@ where
                         .await;
                     return;
                 }
-                if !self.admit_producer_batch(&message, &mut reply).await {
+                // The producers of a linked batch were admitted by the
+                // cluster that wrote it. Their sequences are recorded at
+                // commit and judged nowhere else.
+                if !linked && !self.admit_producer_batch(&message, &mut reply).await {
                     return;
                 }
                 if let Some((kind, consumer_id, Some(_), _)) = consumer_offset

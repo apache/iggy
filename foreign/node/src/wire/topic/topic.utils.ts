@@ -223,8 +223,9 @@ export const deserializeBaseTopic = (p: Buffer, pos = 0): BaseTopicSerialized =>
   const topicType = setting('topic_type') === TopicType.Geo ? TopicType.Geo : TopicType.Normal;
   // A normal topic refuses a mode and the durations at create, so stored ones
   // are ignored.
+  const storedGeoMode = setting('geo_mode');
   const geoMode = topicType === TopicType.Normal ? null
-    : setting('geo_mode') === GeoMode.GeoTiered ? GeoMode.GeoTiered : GeoMode.Geo;
+    : storedGeoMode === GeoMode.GeoTiered || storedGeoMode === GeoMode.GeoLink ? storedGeoMode : GeoMode.Geo;
   const duration = (key: string) => {
     const value = setting(key);
     return topicType === TopicType.Geo && typeof value === 'bigint' ? value : null;
@@ -369,7 +370,8 @@ export type PartitionResizePolicy = typeof PartitionResizePolicy[keyof typeof Pa
 
 /**
  * What a topic is, fixed at create. A geo topic's messages also become
- * readable in the other datacenters through the object store.
+ * readable in the other datacenters: through the object store, or over a link
+ * between the clusters in the `geo_link` mode.
  */
 export const TopicType = {
   Normal: 'normal',
@@ -381,11 +383,14 @@ export type TopicType = typeof TopicType[keyof typeof TopicType];
 /**
  * How a geo topic writes its messages, fixed at create. `geo` uploads a batch
  * to the object store before it commits, `geo_tiered` replicates it first and
- * uploads sealed segments later.
+ * uploads sealed segments later. `geo_link` replicates it first and tiers
+ * sealed segments into the cluster's own store later, and the other
+ * datacenters pull the committed messages over a link between the clusters.
  */
 export const GeoMode = {
   Geo: 'geo',
-  GeoTiered: 'geo_tiered'
+  GeoTiered: 'geo_tiered',
+  GeoLink: 'geo_link'
 } as const;
 
 export type GeoMode = typeof GeoMode[keyof typeof GeoMode];

@@ -71,6 +71,7 @@ use partitions::{
 };
 
 use crate::IggyShard;
+use crate::peer_links::PeerLinks;
 use crate::peer_manifest_follows::PeerManifestSource;
 use crate::shards_table::ShardsTable;
 use crate::tier_service::{TierService, TierServiceConfig};
@@ -740,6 +741,19 @@ where
     #[must_use]
     pub fn peer_stores(&self) -> Rc<PeerStores<B>> {
         Rc::clone(&self.peer_stores.borrow())
+    }
+
+    /// Give this shard the links to its geo peers, in place of the ones it
+    /// had.
+    pub fn set_peer_links(&self, links: PeerLinks) {
+        *self.peer_links.borrow_mut() = Rc::new(links);
+    }
+
+    /// This shard's links to the geo peers that the cluster dials, empty on
+    /// a node without peers.
+    #[must_use]
+    pub fn peer_links(&self) -> Rc<PeerLinks> {
+        Rc::clone(&self.peer_links.borrow())
     }
 }
 

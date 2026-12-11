@@ -472,6 +472,7 @@ fn topic_object(
         geo_mode: match topic.resolved.geo_mode.unwrap_or_default() {
             GeoMode::Geo => TopicGeoMode::Geo,
             GeoMode::GeoTiered => TopicGeoMode::GeoTiered,
+            GeoMode::GeoLink => TopicGeoMode::GeoLink,
         },
         created_at: topic.created_at.as_micros(),
         published_at: now.as_micros(),

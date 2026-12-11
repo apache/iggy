@@ -1,0 +1,881 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::time::{Duration, Instant};
+
+use consensus::PartitionsHandle;
+use iggy_binary_protocol::PartitionContext;
+use iggy_binary_protocol::batch::{
+    BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, calculate_batch_checksum,
+};
+use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
+use iggy_common::{GeoMode, ResourceOptions, calculate_checksum};
+use partitions::LinkedAppendError;
+use peer_link::{FetchedBatch, FetchedPartition, LinkError};
+use server_common::iobuf::Owned;
+use server_common::sharding::IggyNamespace;
+
+use super::task::{plain_reads_for, probed};
+use super::{
+    AfterHandover, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, NextRead,
+    PartitionFollow, PositionPacer, Probed, PullState, SkipReason, Step,
+};
+use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
+use crate::partition_placement_tests::{PlacementShard, insert, owner};
+use crate::{LifecycleFrame, ShardFrame};
+
+/// One batch record of `count` messages from `base_offset`, starting at its
+/// message `first_delta` as a read that began inside the batch returns it.
+pub(super) fn record(partition_id: u64, base_offset: u64, first_delta: u32, count: u32) -> Vec<u8> {
+    let mut blob = Vec::new();
+    for position in 0..count {
+        let delta = first_delta + position;
+        let payload = format!("message {}", base_offset + u64::from(delta));
+        let mut frame = vec![0_u8; BATCH_MESSAGE_HEADER_SIZE];
+        frame[8..24].copy_from_slice(&u128::from(base_offset + u64::from(delta)).to_le_bytes());
+        frame[24..28].copy_from_slice(&delta.to_le_bytes());
+        frame[28..32].copy_from_slice(&(delta * 10).to_le_bytes());
+        frame[36..40].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        frame.extend_from_slice(payload.as_bytes());
+        let checksum = calculate_checksum(&frame[8..]);
+        frame[..8].copy_from_slice(&checksum.to_le_bytes());
+        blob.extend_from_slice(&frame);
+    }
+    let mut header = BatchHeader::new(
+        partition_id,
+        1_000,
+        (BATCH_HEADER_SIZE + blob.len()) as u64,
+        count,
+    );
+    header.base_offset = base_offset;
+    header.base_timestamp = 5_000;
+    header.batch_checksum = calculate_batch_checksum(&header, &blob);
+    let mut record = vec![0_u8; BATCH_HEADER_SIZE];
+    header.encode_into(&mut record);
+    record.extend_from_slice(&blob);
+    record
+}
+
+fn piece(base_offset: u64, first_delta: u32, count: u32) -> FetchedBatch {
+    let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+    buffer.extend_from_slice(&record(0, base_offset, first_delta, count));
+    FetchedBatch::from_buffer(buffer).unwrap()
+}
+
+fn batch(base_offset: u64, count: u32) -> FetchedBatch {
+    piece(base_offset, 0, count)
+}
+
+pub(super) fn piece_of(base_offset: u64, count: u32) -> FetchedBatch {
+    batch(base_offset, count)
+}
+
+/// A reply of a partition whose last committed offset is `current_offset`.
+fn reply(batches: Vec<FetchedBatch>, current_offset: u64, next_offset: u64) -> FetchedPartition {
+    FetchedPartition {
+        partition_id: 0,
+        status: Ok(()),
+        current_offset,
+        next_offset,
+        messages_count: batches
+            .iter()
+            .map(|batch| batch.header().message_count)
+            .sum(),
+        context: PartitionContext::default(),
+        batches,
+    }
+}
+
+fn failed(error: LinkError) -> FetchedPartition {
+    FetchedPartition {
+        status: Err(error),
+        ..reply(Vec::new(), 0, 0)
+    }
+}
+
+fn spans(step: &Step) -> Vec<(u64, u64, HandoverGap)> {
+    step.handovers
+        .iter()
+        .map(|handover| {
+            (
+                handover.batch.first_offset(),
+                handover.batch.end_offset(),
+                handover.gap,
+            )
+        })
+        .collect()
+}
+
+/// Read from where the follow says for a shadow at `shadow_next`, and take
+/// `fetched` as the reply.
+fn read(follow: &mut PartitionFollow, shadow_next: u64, fetched: FetchedPartition) -> Step {
+    let from = follow.fetch_from(shadow_next);
+    follow.on_fetched(shadow_next, from, fetched)
+}
+
+#[test]
+fn given_batches_at_the_shadows_end_when_read_should_hand_them_over_in_order() {
+    let mut follow = PartitionFollow::new();
+    assert_eq!(follow.fetch_from(10), 10);
+
+    let step = read(
+        &mut follow,
+        10,
+        reply(vec![batch(10, 2), batch(12, 3)], 14, 15),
+    );
+
+    assert_eq!(
+        spans(&step),
+        [(10, 12, HandoverGap::Next), (12, 15, HandoverGap::Next)]
+    );
+    assert_eq!(step.skips, []);
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.origin_end(), Some(15));
+    assert_eq!(follow.fetch_from(15), 15);
+}
+
+#[test]
+fn given_a_shadow_at_the_origins_end_when_the_read_comes_back_empty_should_read_again_at_once() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 15, reply(Vec::new(), 14, 15));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips, []);
+    assert_eq!(step.starts_at, None);
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.fetch_from(15), 15);
+}
+
+#[test]
+fn given_a_batch_that_a_read_cut_when_the_rest_arrives_should_hand_over_the_joined_batch() {
+    let mut follow = PartitionFollow::new();
+
+    // The read stopped at a limit inside the batch 10..13.
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+    assert_eq!(follow.fetch_from(10), 11);
+
+    let step = read(&mut follow, 10, reply(vec![piece(10, 1, 2)], 12, 13));
+
+    assert_eq!(spans(&step), [(10, 13, HandoverGap::Next)]);
+    let joined = &step.handovers[0].batch;
+    assert!(!joined.is_head_cut());
+    assert_eq!(joined.header().message_count, 3);
+    assert_eq!(joined.bytes(), record(0, 10, 0, 3));
+    assert_eq!(step.skips, []);
+}
+
+#[test]
+fn given_a_batch_the_shadow_holds_when_read_or_refused_should_read_on_from_the_logs_end() {
+    let mut follow = PartitionFollow::new();
+
+    // The shadow holds 10..12 already.
+    let step = read(
+        &mut follow,
+        12,
+        reply(vec![batch(10, 2), batch(12, 1)], 12, 13),
+    );
+    assert_eq!(spans(&step), [(12, 13, HandoverGap::Next)]);
+
+    // Another pull appended the batch first.
+    let next = follow.on_refused(LinkedAppendError::RepeatsOffsets {
+        base_offset: 12,
+        next_offset: 13,
+    });
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.fetch_from(13), 13);
+}
+
+#[test]
+fn given_a_refusal_for_skipped_offsets_when_handled_should_drop_the_held_piece_and_read_from_the_logs_end()
+ {
+    let mut follow = PartitionFollow::new();
+    let step = read(
+        &mut follow,
+        0,
+        reply(vec![batch(0, 2), piece(2, 0, 1)], 9, 3),
+    );
+    assert_eq!(spans(&step), [(0, 2, HandoverGap::Next)]);
+    assert_eq!(
+        follow.fetch_from(2),
+        3,
+        "the piece of 2.. waits for its rest"
+    );
+
+    // The batch 0..2 did not reach the log.
+    let next = follow.on_refused(LinkedAppendError::SkipsOffsets {
+        base_offset: 2,
+        next_offset: 0,
+    });
+
+    assert_eq!(next, NextRead::AfterBackoff);
+    assert_eq!(follow.fetch_from(0), 0);
+}
+
+#[test]
+fn given_batches_the_partition_denies_when_the_next_read_is_due_should_back_off_longer_each_time_until_a_commit()
+ {
+    let (min, max) = (Duration::from_millis(50), Duration::from_secs(5));
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+
+    follow.on_not_committed();
+
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min);
+    assert_eq!(
+        follow.next_read(NextRead::Now),
+        NextRead::Now,
+        "one denial defers one read"
+    );
+
+    // The origin answers, and the partition denies the same batch again.
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+    follow.on_not_committed();
+    assert_eq!(follow.next_read(step.next), NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), min * 2);
+    for _ in 0..20 {
+        follow.on_not_committed();
+    }
+    assert_eq!(follow.backoff(min, max), max);
+
+    follow.on_committed();
+
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
+    assert_eq!(follow.backoff(min, max), min);
+}
+
+#[test]
+fn given_a_batch_the_partition_denies_during_a_handover_when_reads_are_planned_should_hold_them_until_the_backoff_is_set()
+ {
+    let mut follow = PartitionFollow::new();
+    assert!(!follow.holds_reads());
+
+    follow.on_not_committed();
+    follow.on_not_committed();
+
+    assert!(follow.holds_reads(), "a pipeline sends no read behind it");
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::AfterBackoff);
+    assert!(
+        !follow.holds_reads(),
+        "the backoff now keeps the reads apart"
+    );
+
+    follow.on_not_committed();
+    follow.on_committed();
+
+    assert!(!follow.holds_reads());
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
+}
+
+#[test]
+fn given_an_empty_shadow_when_the_origin_starts_above_zero_should_start_there_without_a_skip() {
+    let mut follow = PartitionFollow::new();
+
+    // A read below the first offset the origin holds points past it.
+    let step = read(&mut follow, 0, reply(Vec::new(), 149, 100));
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.starts_at, Some(100));
+    assert_eq!(step.skipped(), 0);
+    assert_eq!(follow.fetch_from(0), 100);
+
+    let step = read(&mut follow, 0, reply(vec![batch(100, 5)], 104, 105));
+
+    assert_eq!(
+        spans(&step),
+        [(100, 105, HandoverGap::AfterGap { from: 0 })]
+    );
+    assert_eq!(step.starts_at, None, "reported once");
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
+fn given_an_empty_shadow_when_the_first_reply_starts_above_zero_should_start_at_its_first_batch() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 0, reply(vec![batch(40, 2)], 41, 42));
+
+    assert_eq!(spans(&step), [(40, 42, HandoverGap::AfterGap { from: 0 })]);
+    assert_eq!(step.starts_at, Some(40));
+    assert_eq!(step.skipped(), 0);
+}
+
+#[test]
+fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_after_it_and_report_it()
+{
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips.len(), 1);
+    let skip = step.skips[0];
+    assert_eq!(
+        (skip.from, skip.to, skip.reason),
+        (50, 80, SkipReason::Gone)
+    );
+    assert_eq!(step.skipped(), 30);
+    assert_eq!(follow.fetch_from(50), 80);
+
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(step.skips, [], "each offset is reported once");
+    assert_eq!(follow.fetch_from(84), 84);
+}
+
+#[test]
+fn given_a_reply_whose_first_batch_starts_above_the_read_when_read_should_continue_after_the_gap() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(
+        &mut follow,
+        50,
+        reply(vec![batch(70, 2), batch(72, 1)], 72, 73),
+    );
+
+    assert_eq!(
+        spans(&step),
+        [
+            (70, 72, HandoverGap::AfterGap { from: 50 }),
+            (72, 73, HandoverGap::Next)
+        ]
+    );
+    assert_eq!(step.skipped(), 20);
+}
+
+#[test]
+fn given_a_hole_between_batches_of_one_reply_when_read_should_hand_over_up_to_it_and_read_again() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(
+        &mut follow,
+        10,
+        reply(vec![batch(10, 2), batch(20, 2)], 21, 22),
+    );
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(step.skips, [], "nothing proves 12..20 gone");
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.fetch_from(12), 12);
+}
+
+#[test]
+fn given_a_batch_inside_which_the_shadow_ends_when_read_should_skip_the_batch_and_report_it() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(
+        &mut follow,
+        12,
+        reply(vec![piece(10, 2, 3), batch(15, 1)], 15, 16),
+    );
+
+    assert_eq!(spans(&step), [(15, 16, HandoverGap::AfterGap { from: 12 })]);
+    let skip = step.skips[0];
+    assert_eq!(
+        (skip.from, skip.to, skip.reason),
+        (12, 15, SkipReason::InsideBatch)
+    );
+}
+
+#[test]
+fn given_an_origin_that_lost_its_tail_when_read_should_pull_nothing_until_it_passes_the_shadow() {
+    let mut follow = PartitionFollow::new();
+
+    // The shadow holds up to 99. The origin's log ends at 49.
+    let step = read(&mut follow, 100, reply(Vec::new(), 49, 100));
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips, [], "the shadow is never truncated");
+    assert_eq!(step.next, NextRead::AfterPause);
+    assert_eq!(follow.state(), PullState::OriginLostTail);
+
+    let step = read(&mut follow, 100, reply(Vec::new(), 99, 100));
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(step.next, NextRead::Now);
+
+    let step = read(&mut follow, 100, reply(vec![batch(100, 2)], 101, 102));
+    assert_eq!(spans(&step), [(100, 102, HandoverGap::Next)]);
+}
+
+#[test]
+fn given_a_wait_that_brought_nothing_at_the_shadows_end_when_handled_should_probe_its_last_offset()
+{
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 100, failed(LinkError::NotRead));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips, []);
+    assert_eq!(step.next, NextRead::Probe);
+}
+
+#[test]
+fn given_a_read_that_another_partition_ended_when_handled_should_read_again_without_a_probe() {
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(100);
+
+    let step = follow.on_not_read(100, from, false);
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_an_empty_shadow_when_a_wait_brought_nothing_should_read_again_without_a_probe() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 0, failed(LinkError::NotRead));
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_a_probe_the_origin_answers_when_handled_should_keep_pulling() {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        100,
+        99,
+        Probed {
+            current_offset: 99,
+            found: true,
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.origin_end(), Some(100));
+}
+
+#[test]
+fn given_a_probe_the_origin_answers_below_the_shadows_end_when_handled_should_report_the_lost_tail()
+{
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        100,
+        99,
+        Probed {
+            current_offset: 97,
+            found: false,
+        },
+    );
+
+    assert_eq!(next, NextRead::AfterPause);
+    assert_eq!(follow.state(), PullState::OriginLostTail);
+
+    let step = read(&mut follow, 100, failed(LinkError::NotRead));
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(
+        follow.state(),
+        PullState::OriginLostTail,
+        "a quiet read does not clear the lost tail"
+    );
+}
+
+#[test]
+fn given_a_shadow_that_moved_while_probing_when_the_probe_returns_should_read_on() {
+    let mut follow = PartitionFollow::new();
+
+    let next = follow.on_probed(
+        102,
+        99,
+        Probed {
+            current_offset: 97,
+            found: false,
+        },
+    );
+
+    assert_eq!(next, NextRead::Now);
+    assert_eq!(follow.state(), PullState::Pulling);
+}
+
+#[test]
+fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_the_origins_answer() {
+    let answered =
+        |current_offset: u64, messages_count: u32, incarnation: u64| PollMessagesResponseHeader {
+            partition_id: 0,
+            current_offset,
+            messages_count,
+            context: PartitionContext {
+                incarnation,
+                ..PartitionContext::default()
+            },
+        };
+
+    assert_eq!(
+        probed(&answered(97, 0, 5), 5).unwrap(),
+        Probed {
+            current_offset: 97,
+            found: false,
+        }
+    );
+    assert_eq!(
+        probed(&answered(120, 1, 5), 5).unwrap(),
+        Probed {
+            current_offset: 120,
+            found: true,
+        }
+    );
+    // The empty reply of a poll the server could not serve names no
+    // incarnation and no last offset.
+    assert!(matches!(
+        probed(&answered(0, 0, 0), 5),
+        Err(LinkError::Transient(_))
+    ));
+}
+
+#[test]
+fn given_a_fenced_partition_when_read_should_stop_for_good() {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 10, failed(LinkError::Fenced));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.next, NextRead::Never);
+    assert_eq!(follow.state(), PullState::Fenced);
+}
+
+#[test]
+fn given_a_link_that_fails_when_it_comes_back_should_back_off_longer_each_time_then_pull() {
+    let (min, max) = (Duration::from_millis(50), Duration::from_millis(300));
+    let mut follow = PartitionFollow::new();
+
+    assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
+    assert_eq!(follow.state(), PullState::WaitingForLink);
+    assert_eq!(follow.backoff(min, max), Duration::from_millis(50));
+    let step = read(&mut follow, 10, failed(LinkError::ConnectionLost));
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), Duration::from_millis(100));
+    for _ in 0..5 {
+        follow.on_link_failed();
+    }
+    assert_eq!(follow.backoff(min, max), max);
+
+    let step = read(&mut follow, 10, reply(vec![batch(10, 1)], 10, 11));
+
+    assert_eq!(spans(&step), [(10, 11, HandoverGap::Next)]);
+    assert_eq!(follow.state(), PullState::Pulling);
+    assert_eq!(follow.backoff(min, max), min);
+}
+
+#[test]
+fn given_a_shadow_that_moved_while_reading_when_the_reply_returns_should_drop_it() {
+    let mut follow = PartitionFollow::new();
+    let from = follow.fetch_from(10);
+
+    // Another pull appended 10..12 meanwhile.
+    let step = follow.on_fetched(12, from, reply(vec![batch(10, 2), batch(12, 1)], 12, 13));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(follow.fetch_from(12), 12);
+}
+
+#[test]
+fn given_a_batch_whose_checksum_fails_when_read_should_hand_over_the_ones_before_and_back_off() {
+    let mut follow = PartitionFollow::new();
+    let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+    let mut corrupt = record(0, 12, 0, 1);
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    buffer.extend_from_slice(&corrupt);
+    let corrupt = FetchedBatch::from_buffer(buffer).unwrap();
+
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2), corrupt], 12, 13));
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+}
+
+/// A record of `count` messages at `base_offset` whose header claims
+/// `claimed`, with the checksum of the batch it was.
+fn damaged(base_offset: u64, count: u32, claimed: u64) -> FetchedBatch {
+    let mut record = record(0, base_offset, 0, count);
+    let mut header = BatchHeader::decode(&record).unwrap();
+    header.base_offset = claimed;
+    header.encode_into(&mut record[..BATCH_HEADER_SIZE]);
+    let mut buffer = Owned::zeroed(FetchedBatch::HEADER_ROOM);
+    buffer.extend_from_slice(&record);
+    FetchedBatch::from_buffer(buffer).unwrap()
+}
+
+#[test]
+fn given_a_damaged_first_record_that_claims_a_later_offset_when_read_should_skip_nothing_and_read_it_again()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(&mut follow, 10, reply(vec![damaged(10, 1, 50)], 60, 51));
+
+    assert!(step.handovers.is_empty());
+    assert_eq!(step.skips, []);
+    assert_eq!(step.starts_at, None);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.fetch_from(10), 10);
+}
+
+#[test]
+fn given_a_damaged_record_that_claims_an_earlier_offset_after_a_good_one_when_read_should_resume_after_the_good_one()
+ {
+    let mut follow = PartitionFollow::new();
+
+    let step = read(
+        &mut follow,
+        10,
+        reply(vec![batch(10, 2), damaged(12, 2, 11)], 13, 14),
+    );
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(step.skips, []);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.fetch_from(12), 12);
+}
+
+#[test]
+fn given_the_pumps_answer_to_a_handover_when_handled_should_stop_only_once_primacy_is_lost() {
+    let mut follow = PartitionFollow::new();
+    assert!(matches!(
+        follow.after_handover(None, NextRead::Now),
+        AfterHandover::Read(NextRead::Now)
+    ));
+    assert!(matches!(
+        follow.after_handover(None, NextRead::AfterBackoff),
+        AfterHandover::Read(NextRead::AfterBackoff)
+    ));
+    // The pump proposed the batches before it and found this replica no
+    // longer the primary.
+    assert!(matches!(
+        follow.after_handover(Some(HandoverStop::NotPrimary), NextRead::Now),
+        AfterHandover::Stop
+    ));
+    assert!(matches!(
+        follow.after_handover(Some(HandoverStop::Gone), NextRead::Now),
+        AfterHandover::Stop
+    ));
+    let rest = vec![Handover {
+        batch: batch(3, 1),
+        gap: HandoverGap::Next,
+    }];
+    assert!(matches!(
+        follow.after_handover(Some(HandoverStop::NoRoom(rest)), NextRead::Now),
+        AfterHandover::WaitForRoom(rest) if rest.len() == 1
+    ));
+    assert!(matches!(
+        follow.after_handover(
+            Some(HandoverStop::Refused(LinkedAppendError::NotLinked)),
+            NextRead::Now
+        ),
+        AfterHandover::Read(NextRead::Never)
+    ));
+    assert!(matches!(
+        follow.after_handover(Some(HandoverStop::Malformed), NextRead::Now),
+        AfterHandover::Read(NextRead::AfterBackoff)
+    ));
+}
+
+#[test]
+fn given_a_committed_offset_when_storing_positions_should_store_once_per_interval_and_only_when_it_moved()
+ {
+    let interval = Duration::from_secs(1);
+    let start = Instant::now();
+    let mut pacer = PositionPacer::default();
+
+    assert_eq!(pacer.due(0, start, interval), None, "nothing committed");
+    assert_eq!(pacer.due(10, start, interval), Some(9));
+    assert_eq!(pacer.due(12, start, interval), None, "one store at a time");
+    pacer.on_stored(9);
+    assert_eq!(pacer.stored(), Some(9));
+    assert_eq!(
+        pacer.due(12, start + interval / 2, interval),
+        None,
+        "at most once per interval"
+    );
+    assert_eq!(pacer.due(12, start + interval, interval), Some(11));
+    pacer.on_stored(11);
+    assert_eq!(
+        pacer.due(12, start + interval * 3, interval),
+        None,
+        "the position did not move"
+    );
+    assert_eq!(pacer.due(13, start + interval * 3, interval), Some(12));
+    pacer.on_failed();
+    assert_eq!(pacer.due(13, start + interval * 4, interval), Some(12));
+}
+
+#[test]
+fn given_pull_states_when_reported_should_show_one_state_and_count_skips() {
+    let metrics = ShardMetrics::for_shard();
+    let label = LinkedPartitionLabel {
+        origin: "dc-a".to_owned(),
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 3,
+    };
+
+    metrics.set_geo_link_pull_state(&label, PullState::OriginLostTail);
+    metrics.record_geo_link_skipped(&label, 30);
+    assert_eq!(
+        metrics.geo_link_pull_state_value(&label),
+        Some(PullState::OriginLostTail)
+    );
+    metrics.set_geo_link_pull_state(&label, PullState::Pulling);
+    assert_eq!(
+        metrics.geo_link_pull_state_value(&label),
+        Some(PullState::Pulling)
+    );
+    assert_eq!(metrics.geo_link_skipped_value(&label), 30);
+}
+
+/// A shard with the linked shadow partition `(0, 0, 0)` at incarnation 7,
+/// whose primary is this replica unless `view` names another.
+fn shard_with_linked_partition(view: u32) -> (PlacementShard, crate::Receiver<ShardFrame>) {
+    let (shard, inbox) = owner(0);
+    let namespace = insert(&shard, 0, 7, view);
+    let mut options = ResourceOptions::default();
+    let runtime = iggy_common::fix_options_by_mode(&mut options, Some(GeoMode::GeoLink)).runtime;
+    shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .set_runtime_options(runtime);
+    assert_eq!(namespace, IggyNamespace::new(0, 0, 0));
+    (shard, inbox)
+}
+
+fn next_offset(shard: &PlacementShard) -> u64 {
+    match shard.linked_log(IggyNamespace::new(0, 0, 0), 7) {
+        LinkedLogView::Leading { next, .. } => next,
+        view => panic!("not leading: {view:?}"),
+    }
+}
+
+#[compio::test]
+async fn given_pulled_batches_when_the_pump_takes_their_handover_should_propose_them_in_order() {
+    let (shard, inbox) = shard_with_linked_partition(0);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert_eq!(next_offset(&shard), 0);
+    let handovers = vec![
+        Handover {
+            batch: batch(0, 2),
+            gap: HandoverGap::Next,
+        },
+        Handover {
+            batch: batch(5, 3),
+            gap: HandoverGap::AfterGap { from: 2 },
+        },
+    ];
+
+    let outcome = shard.hand_over(namespace, 7, handovers).unwrap();
+    let ShardFrame::Lifecycle(LifecycleFrame::LinkedHandover { ticket }) =
+        inbox.try_recv().unwrap()
+    else {
+        panic!("a handover frame");
+    };
+    shard.on_linked_handover(ticket).await;
+    let outcome = outcome.await.unwrap();
+
+    assert!(outcome.stop.is_none(), "{:?}", outcome.stop);
+    let ends: Vec<u64> = outcome
+        .proposed
+        .iter()
+        .map(|proposed| proposed.end_offset)
+        .collect();
+    assert_eq!(ends, [2, 8]);
+    assert_eq!(next_offset(&shard), 8);
+}
+
+#[compio::test]
+async fn given_a_gap_that_the_log_no_longer_starts_at_when_handed_over_should_refuse_the_batch() {
+    let (shard, _inbox) = shard_with_linked_partition(0);
+    let handovers = vec![Handover {
+        batch: batch(5, 1),
+        gap: HandoverGap::AfterGap { from: 3 },
+    }];
+
+    let outcome = shard
+        .propose_linked(IggyNamespace::new(0, 0, 0), 7, handovers)
+        .await;
+
+    assert!(outcome.proposed.is_empty());
+    assert!(matches!(
+        outcome.stop,
+        Some(HandoverStop::Refused(LinkedAppendError::SkipsOffsets {
+            base_offset: 5,
+            next_offset: 0
+        }))
+    ));
+}
+
+#[compio::test]
+async fn given_a_replica_that_is_not_the_primary_when_handed_over_should_propose_nothing() {
+    // View 1 makes replica 1 the primary.
+    let (shard, _inbox) = shard_with_linked_partition(1);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert_eq!(shard.linked_log(namespace, 7), LinkedLogView::NotLeading);
+    assert_eq!(shard.linked_partitions(), []);
+
+    let outcome = shard
+        .propose_linked(
+            namespace,
+            7,
+            vec![Handover {
+                batch: batch(0, 1),
+                gap: HandoverGap::Next,
+            }],
+        )
+        .await;
+
+    assert!(outcome.proposed.is_empty());
+    assert!(matches!(outcome.stop, Some(HandoverStop::NotPrimary)));
+}
+
+#[compio::test]
+async fn given_another_incarnation_when_handed_over_should_propose_nothing() {
+    let (shard, _inbox) = shard_with_linked_partition(0);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert_eq!(shard.linked_log(namespace, 8), LinkedLogView::Gone);
+
+    let outcome = shard
+        .propose_linked(
+            namespace,
+            8,
+            vec![Handover {
+                batch: batch(0, 1),
+                gap: HandoverGap::Next,
+            }],
+        )
+        .await;
+
+    assert!(outcome.proposed.is_empty());
+    assert!(matches!(outcome.stop, Some(HandoverStop::Gone)));
+}
+
+#[test]
+fn given_refusals_of_chained_reads_when_reading_plainly_should_try_chains_again_later_each_time_up_to_a_bound()
+ {
+    let waits: Vec<Duration> = (0..7).map(plain_reads_for).collect();
+
+    assert_eq!(waits[0], Duration::from_mins(1));
+    assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(waits[4], Duration::from_mins(16));
+    assert_eq!(waits[6], Duration::from_mins(16));
+    assert_eq!(plain_reads_for(u32::MAX), Duration::from_mins(16));
+}

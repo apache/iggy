@@ -391,11 +391,12 @@ pub(crate) fn authorize(
             let Ok(request) = CreateConsumerGroupRequest::decode_from(body) else {
                 return None;
             };
-            topic_scoped(
+            group_scoped(
                 users,
                 streams,
-                &request.stream_id,
-                &request.topic_id,
+                user_id,
+                (&request.stream_id, &request.topic_id),
+                &WireIdentifier::String(request.name),
                 |perm, sid, tid| perm.create_consumer_group(user_id, sid, tid),
             )
         }
@@ -403,11 +404,12 @@ pub(crate) fn authorize(
             let Ok(request) = DeleteConsumerGroupRequest::decode_from(body) else {
                 return None;
             };
-            topic_scoped(
+            group_scoped(
                 users,
                 streams,
-                &request.stream_id,
-                &request.topic_id,
+                user_id,
+                (&request.stream_id, &request.topic_id),
+                &request.group_id,
                 |perm, sid, tid| perm.delete_consumer_group(user_id, sid, tid),
             )
         }
@@ -664,6 +666,27 @@ fn topic_scoped(
     check(users, |perm| rule(perm, stream_id, topic_id))
 }
 
+/// [`topic_scoped`] for an op on the consumer group `group`. A link group of a
+/// `geo_link` topic also needs [`Permissioner::manage_link_group`].
+fn group_scoped(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    (stream_id, topic_id): (&WireIdentifier, &WireIdentifier),
+    group: &WireIdentifier,
+    rule: impl FnOnce(&Permissioner, usize, usize) -> Result<(), IggyError>,
+) -> Option<ApplyReply> {
+    let (stream_id, topic_id) = streams.resolve_topic_ids(stream_id, topic_id)?;
+    let link_group = streams.names_link_group(stream_id, topic_id, group);
+    check(users, |perm| {
+        rule(perm, stream_id, topic_id)?;
+        if link_group {
+            perm.manage_link_group(user_id, stream_id, topic_id)?;
+        }
+        Ok(())
+    })
+}
+
 /// The recovery unit tests exercise WAL-replay mechanics with an empty state
 /// list (`MuxStateMachine<()>`), which has no permission state and so needs no
 /// gate. Production always uses the `variadic!(Users, Streams)` machine above.
@@ -733,7 +756,9 @@ mod tests {
     use iggy_binary_protocol::requests::topics::CreateTopicRequest;
     use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdateUserResolvedRequest};
     use iggy_binary_protocol::{Command, WireEncode, WireName, WireOptions};
-    use iggy_common::{StreamPermissions, UserStatus};
+    use iggy_common::{
+        GeoMode, StreamPermissions, TopicCreateOptions, TopicType, UserStatus, link_group_name,
+    };
     use server_common::iobuf::Owned;
     use server_common::sharding::IggyNamespace;
     use std::collections::BTreeMap;
@@ -1783,5 +1808,167 @@ mod tests {
                 .retirement_debt_for(namespace, created_revision),
             Some(DEBT_OP)
         );
+    }
+
+    const BOB: u32 = 2;
+    const LINKED: u32 = 0;
+    const PLAIN: u32 = 1;
+
+    /// A stream with the `geo_link` topic 0 and the normal topic 1, a user
+    /// that reads the stream, and a user that also manages its topics.
+    fn link_group_gate() -> MuxStateMachine<variadic!(Users, Streams)> {
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        let geo_link = TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::GeoLink),
+            ..TopicCreateOptions::default()
+        };
+        for (op, name, options) in [
+            (2, "linked", geo_link.to_wire().unwrap()),
+            (3, "plain", WireOptions::empty()),
+        ] {
+            let create = CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    partitions_count: 1,
+                    name: WireName::new(name).unwrap(),
+                    options,
+                },
+                derived_options: WireOptions::empty(),
+                partitions: vec![CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id: 0,
+                    consensus_group_id: op,
+                    members: Vec::new(),
+                }],
+            };
+            commit_as_root(
+                &mux,
+                op,
+                Operation::CreateTopicWithAssignments,
+                &create.to_bytes(),
+            );
+        }
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), vec![stream_read(0)]),
+        );
+        let read_and_manage = WireStreamPermissions {
+            manage_topics: true,
+            ..stream_read(0)
+        };
+        commit_as_root(
+            &mux,
+            5,
+            Operation::CreateUser,
+            &create_user_body("bob", no_grants(), vec![read_and_manage]),
+        );
+        mux
+    }
+
+    fn create_group_body(topic_id: u32, name: &str) -> bytes::Bytes {
+        CreateConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            name: WireName::new(name).unwrap(),
+        }
+        .to_bytes()
+    }
+
+    fn delete_group_body(topic_id: u32, group: WireIdentifier) -> bytes::Bytes {
+        DeleteConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            group_id: group,
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn given_a_link_group_name_when_a_user_without_update_topic_creates_it_should_deny_only_on_a_geo_link_topic()
+     {
+        let link_group = link_group_name("dc-b");
+        for (user_id, topic_id, name, code, reason) in [
+            (ALICE, LINKED, link_group.as_str(), UNAUTHORIZED, "reserved"),
+            (ALICE, LINKED, "readers", 0, "a normal group"),
+            (ALICE, PLAIN, link_group.as_str(), 0, "not a geo_link topic"),
+            (
+                BOB,
+                LINKED,
+                link_group.as_str(),
+                0,
+                "bob may update the topic",
+            ),
+        ] {
+            let mux = link_group_gate();
+            let create = create_group_body(topic_id, name);
+            let reply = mux
+                .gated_update(make_prepare(
+                    10,
+                    Operation::CreateConsumerGroup,
+                    user_id,
+                    &create,
+                ))
+                .unwrap();
+            assert_eq!(reply.code, code, "{reason}");
+        }
+    }
+
+    #[test]
+    fn given_a_link_group_when_a_user_without_update_topic_deletes_it_should_deny_only_on_a_geo_link_topic()
+     {
+        let link_group = WireIdentifier::named(link_group_name("dc-b")).unwrap();
+        // Root gives the geo_link topic `readers` (id 0) and the link group
+        // (id 1), and the normal topic the link group's name.
+        let seeded = || {
+            let mux = link_group_gate();
+            for (op, topic_id, name) in [
+                (10, LINKED, "readers"),
+                (11, LINKED, link_group_name("dc-b").as_str()),
+                (12, PLAIN, link_group_name("dc-b").as_str()),
+            ] {
+                commit_as_root(
+                    &mux,
+                    op,
+                    Operation::CreateConsumerGroup,
+                    &create_group_body(topic_id, name),
+                );
+            }
+            mux
+        };
+        for (user_id, topic_id, group, code, reason) in [
+            (
+                ALICE,
+                LINKED,
+                WireIdentifier::numeric(1),
+                UNAUTHORIZED,
+                "by id",
+            ),
+            (ALICE, LINKED, link_group.clone(), UNAUTHORIZED, "by name"),
+            (
+                ALICE,
+                LINKED,
+                WireIdentifier::numeric(0),
+                0,
+                "a normal group",
+            ),
+            (ALICE, PLAIN, link_group.clone(), 0, "not a geo_link topic"),
+            (BOB, LINKED, link_group, 0, "bob may update the topic"),
+        ] {
+            let mux = seeded();
+            let delete = delete_group_body(topic_id, group);
+            let reply = mux
+                .gated_update(make_prepare(
+                    20,
+                    Operation::DeleteConsumerGroup,
+                    user_id,
+                    &delete,
+                ))
+                .unwrap();
+            assert_eq!(reply.code, code, "{reason}");
+        }
     }
 }

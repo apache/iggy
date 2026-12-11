@@ -215,7 +215,16 @@ where
                 }
                 validate_segment_max_age(resolved.runtime)?;
                 validate_geo_topic(&admitted.explicit)?;
-                admit_geo_topic(&admitted.explicit, self.tiered_storage_cluster_ready())?;
+                admit_geo_topic(&admitted.explicit, self.geo_topic_admission()).inspect_err(
+                    |error| {
+                        if *error == IggyError::InvalidConfiguration {
+                            warn!(
+                                "refusing a geo topic in the geo_link mode: this cluster has no \
+                                 [geo] origin, and no peer can link a topic without it"
+                            );
+                        }
+                    },
+                )?;
                 admit_tiered_storage(&admitted.explicit, self.tiered_storage_cluster_ready())?;
                 validate_local_retention(&stored)?;
                 validate_read_cache(&stored)?;
