@@ -25,8 +25,8 @@ use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentPosition, SegmentReference,
-    WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentBodies, SegmentPosition,
+    SegmentReference, WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -324,6 +324,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     checkpoint_requested: Cell<u64>,
     checkpoint_running: Cell<bool>,
     checkpoint_needed: Cell<bool>,
+    checkpoint_needed_through: Cell<u64>,
     dirty_segments: RefCell<BTreeSet<u64>>,
     dirty_offsets: [RefCell<BTreeSet<u32>>; ConsumerKind::COUNT],
     dirty_offset_directories: [Cell<bool>; ConsumerKind::COUNT],
@@ -600,8 +601,8 @@ enum Mutation<S: DurableStorage> {
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
-        /// Whether the segments hold placed batches.
-        placed: bool,
+        /// What the segments hold.
+        bodies: SegmentBodies,
     },
     ReanchorSegments {
         epoch: u64,
@@ -656,7 +657,7 @@ enum Mutation<S: DurableStorage> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     },
 }
 
@@ -771,7 +772,6 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         );
         let head = accepted.head();
         let journal = &logs.data;
-        let recovered_frontier = journal.recovered_frontier();
         let checkpoint = journal.checkpoint_op();
         let checkpoint_checksum = journal.checkpoint_checksum();
         let certified_log_view = logs.certified_log_view();
@@ -784,7 +784,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group,
             incarnation,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-            recovered_frontier,
+            recovered_frontier: journal.recovered_frontier(),
             lease,
             epoch: Cell::new(0),
             accepted_head: Cell::new(head),
@@ -797,6 +797,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             checkpoint_requested: Cell::new(checkpoint),
             checkpoint_running: Cell::new(false),
             checkpoint_needed: Cell::new(false),
+            checkpoint_needed_through: Cell::new(checkpoint),
             dirty_segments: RefCell::new(BTreeSet::new()),
             dirty_offsets: std::array::from_fn(|_| RefCell::new(BTreeSet::new())),
             // Recovery may have completed a rename or unlink without its final barrier.
@@ -954,24 +955,25 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             initial,
             max_size,
             max_age,
-            placed: false,
+            bodies: SegmentBodies::Whole,
         });
     }
 
-    /// [`Self::enable_segment_storage`] for a partition that places its
-    /// batches, whose segments hold placed batches.
-    pub fn enable_placed_segment_storage(
+    /// [`Self::enable_segment_storage`] for segments that hold what
+    /// `bodies` says.
+    pub fn enable_segment_storage_of(
         &self,
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
+        bodies: SegmentBodies,
     ) {
         self.queue.borrow_mut().push_back(Mutation::EnableSegments {
             epoch: self.epoch.get(),
             initial,
             max_size,
             max_age,
-            placed: true,
+            bodies,
         });
     }
 
@@ -1252,6 +1254,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.checkpoint_needed.set(true);
     }
 
+    pub(crate) fn request_checkpoint_through(&self, op: u64) {
+        self.checkpoint_needed_through
+            .set(self.checkpoint_needed_through.get().max(op));
+    }
+
     pub fn truncate_from(&self, from_op: u64) {
         if from_op > self.accepted_head.get() {
             return;
@@ -1330,12 +1337,13 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     ) {
         self.offset_files.clear();
         self.certified_log_view.set(None);
         self.requested_log_view.set(None);
         self.checkpoint_requested.set(op);
+        self.checkpoint_needed_through.set(op);
         for dirty in &self.dirty_offset_directories {
             dirty.set(true);
         }
@@ -1363,6 +1371,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     pub fn needs_checkpoint(&self) -> bool {
         !self.checkpoint_pending()
             && (self.checkpoint_needed.get()
+                || self.checkpoint_needed_through.get() > self.checkpoint.get()
                 || self.retained_bytes.get() + self.queued_bytes.get() + self.in_flight_bytes.get()
                     >= checkpoint_bytes(self.capacity, self.group, self.checkpoint.get())
                 || self.dirty_segments.borrow().len() * 2
@@ -1724,11 +1733,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 initial,
                 max_size,
                 max_age,
-                placed,
+                bodies,
                 ..
             } => {
                 logs.data
-                    .enable_segment_storage_of(initial, max_size, max_age, placed)
+                    .enable_segment_storage_of(initial, max_size, max_age, bodies)
                     .await
             }
             Mutation::ReanchorSegments { next_offset, .. } => {
@@ -1882,7 +1891,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match prepare {
             Some(prepare)
@@ -1892,7 +1901,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             prepare => (prepare, None),
         };
-        if let Some((position, max_size, max_age, placed)) = segments {
+        if let Some((position, max_size, max_age, bodies)) = segments {
             logs.data
                 .reset_with_segment_checkpoint(
                     op,
@@ -1901,7 +1910,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     position,
                     max_size,
                     max_age,
-                    placed,
+                    bodies,
                 )
                 .await?;
         } else if let Some(prepare) = data_prepare {

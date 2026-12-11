@@ -950,6 +950,19 @@ async fn await_stdout(harness: &TestHarness, node: usize, marker: &str, count: u
 #[serial_test::parallel]
 #[ignore = "requires two historical server builds"]
 async fn audit_stopped_three_voter_cluster() {
+    restart_three_voter_cluster(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires revision 12 and candidate server builds"]
+async fn given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_three_voter_cluster(preflight: bool) {
     let old_build = ServerBuild::from_env("OLD");
     let new_build = ServerBuild::from_env("NEW");
     old_build.assert_distinct(&new_build);
@@ -1020,8 +1033,22 @@ async fn audit_stopped_three_voter_cluster() {
         .unwrap();
     drop(old);
     harness.stop_all_at_once().await.unwrap();
-    for node in harness.all_servers() {
+    for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
+        if preflight {
+            let output = node
+                .storage_preflight(Path::new(&new_build.executable), slot)
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "replica {slot}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("Replica {slot}, storage marker"))
+            );
+        }
         let meta = node.data_path().join("metadata");
         assert!(meta.join("snapshot.bin").is_file() && meta.join("journal.wal").is_file());
         let stream_segments: Vec<_> = std::fs::read_dir(&meta)

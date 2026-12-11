@@ -256,6 +256,7 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
     let multi_node = Rc::new(ClusterRoster {
         enabled: true,
         name: "test-cluster".to_owned(),
+        geo_origin: String::new(),
         nodes: ["node-0", "node-1"]
             .map(|name| {
                 configs::cluster::ResolvedClusterNode::try_from(roster_node(name))

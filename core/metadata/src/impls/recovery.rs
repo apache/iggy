@@ -549,6 +549,14 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
     }
 }
 
+/// Committed metadata available to offline storage preflight.
+pub struct RecoveryInspection {
+    /// Last snapshot on disk, if one has been written.
+    pub snapshot: Option<IggySnapshot>,
+    /// Change log identity established by the first committed prepare.
+    pub log_id: Option<u128>,
+}
+
 /// Read a stopped replica's checkpoint and WAL without opening recovery writers.
 ///
 /// # Errors
@@ -558,7 +566,7 @@ pub async fn inspect_recovery(
     data_dir: &Path,
     identity: MetadataRecoveryIdentity,
     journal_slots: usize,
-) -> Result<Option<IggySnapshot>, RecoveryError> {
+) -> Result<RecoveryInspection, RecoveryError> {
     let dir = data_dir.join(super::METADATA_DIR);
     let (snapshot, checksum) = read_disk_snapshot(&dir)?;
     let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
@@ -579,7 +587,12 @@ pub async fn inspect_recovery(
 
     let path = dir.join(METADATA_JOURNAL_FILE);
     let headers = PrepareJournal::inspect(&path, snapshot_op, journal_slots).await?;
-    let prefix = replay_prefix(&headers, snapshot_op, false);
+    let solo = match &identity {
+        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
+        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
+        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
+    };
+    let prefix = replay_prefix(&headers, snapshot_op, solo);
     let local_head = prefix
         .headers
         .last()
@@ -599,7 +612,17 @@ pub async fn inspect_recovery(
         ))
         .into());
     }
-    Ok(snapshot)
+    let log_id = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
+        .or_else(|| {
+            prefix
+                .headers
+                .first()
+                .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
+                .map(|header| header.checksum)
+        });
+    Ok(RecoveryInspection { snapshot, log_id })
 }
 
 /// Recover metadata state from disk.

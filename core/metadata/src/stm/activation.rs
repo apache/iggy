@@ -742,21 +742,15 @@ impl ClusterState {
             return Err(ActivationError::HistoryFull);
         }
         let static_members = static_members(roster);
-        let mut groups = BTreeMap::new();
-        self.inventory_metadata(&static_members, roster, &mut groups)?;
-        if groups
-            .values()
-            .any(|group| 2 * group.participants.len() + 1 > HISTORY_ENTRIES)
-        {
-            return Err(ActivationError::HistoryFull);
-        }
-        let mut charged = 2
+        let (key, metadata) = self.inventory_metadata(&static_members, roster)?;
+        let mut charged = 3
             + self.store.releases.len()
             + usize::from(self.store.claim.is_some())
-            + groups
-                .values()
-                .map(|group| 1 + 2 * group.participants.len())
-                .sum::<usize>();
+            + 2 * metadata.participants.len();
+        if charged > HISTORY_ENTRIES {
+            return Err(ActivationError::HistoryFull);
+        }
+        let mut groups = BTreeMap::from([(key, metadata)]);
         for (_, stream) in &streams.items {
             for (_, topic) in &stream.topics {
                 for partition in &topic.partitions {
@@ -809,8 +803,7 @@ impl ClusterState {
         &self,
         static_members: &[u8],
         roster: u32,
-        groups: &mut BTreeMap<ActivationGroupKey, ActivationGroup>,
-    ) -> Result<(), ActivationError> {
+    ) -> Result<(ActivationGroupKey, ActivationGroup), ActivationError> {
         let mut key = METADATA;
         let (members, incarnations) = match &self.metadata_configuration {
             Some(StoredConfiguration {
@@ -826,7 +819,10 @@ impl ClusterState {
         let mut participants = self.activation_bindings(members, incarnations, roster)?;
         participants.extend(
             self.bound_nodes()
-                .filter(|record| !members.contains(&record.slot.get()))
+                .filter(|record| {
+                    let slot = record.slot.get();
+                    !members.contains(&slot) && self.removed_metadata_voter(slot).is_none()
+                })
                 .map(|record| ActivationBinding {
                     slot: record.slot.get(),
                     disk: record.bound_incarnation,
@@ -845,8 +841,7 @@ impl ClusterState {
                 });
             }
         }
-        groups.insert(key, new_group(participants));
-        Ok(())
+        Ok((key, new_group(participants)))
     }
 
     fn activation_bindings(
@@ -903,14 +898,13 @@ impl StreamsSnapshot {
             return Err(invalid());
         }
         let roster = static_members(operation.static_roster);
-        let mut metadata = BTreeMap::new();
-        self.cluster
-            .inventory_metadata(&roster, operation.static_roster, &mut metadata)
+        let (key, group) = self
+            .cluster
+            .inventory_metadata(&roster, operation.static_roster)
             .map_err(|_| invalid())?;
-        let (key, group) = metadata.first_key_value().ok_or_else(invalid)?;
         if !operation
             .groups
-            .get(key)
+            .get(&key)
             .is_some_and(|stored| stored.participants == group.participants)
         {
             return Err(invalid());
@@ -920,7 +914,8 @@ impl StreamsSnapshot {
         for (_, stream) in &self.items {
             for (_, topic) in &stream.topics {
                 let resolved = TopicResolvedOptions::from(&topic.options);
-                keeps_store_data |= resolved.tiered_storage || resolved.runtime.places_batches;
+                keeps_store_data |=
+                    resolved.tiered_storage || resolved.runtime.keeps_long_term_log();
                 for partition in &topic.partitions {
                     let key = ActivationGroupKey {
                         namespace: IggyNamespace::try_new(stream.id, topic.id, partition.id)

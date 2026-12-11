@@ -2199,6 +2199,9 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// The metadata view in which shard 0 last found every member able to
     /// tier topics. See [`Self::observe_tiered_storage_readiness`].
     tiered_storage_ready_view: Cell<Option<(u32, u64)>>,
+    /// Whether `[geo] origin` names this cluster. See
+    /// [`Self::set_geo_origin_configured`].
+    geo_origin_configured: Cell<bool>,
     /// Highest metadata op whose apply has been PUBLISHED on this node, plus
     /// the reads parked on it. Shared by every shard; see
     /// [`AppliedFrontier`] for the ordering and the wake contract.
@@ -2287,6 +2290,7 @@ where
             pinned_slots: Cell::new(None),
             staged_learners: RefCell::new(BTreeMap::new()),
             tiered_storage_ready_view: Cell::new(None),
+            geo_origin_configured: Cell::new(false),
             applied_frontier: Arc::default(),
             stream_key_context: Arc::default(),
             change_log: Rc::new(MetadataChangeLog::new(ChangeLogCapacities::default())),
@@ -2644,6 +2648,14 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     /// stores the factor it resolved, so every node needs the same value.
     pub fn set_default_replication_factor(&self, factor: Option<u8>) {
         self.default_replication_factor.set(factor);
+    }
+
+    /// Say whether `[geo] origin` names this cluster among the datacenters.
+    /// Only the primary reads it, when it admits the create of a geo topic in
+    /// the `geo_link` mode, which no peer can link without the name, so every
+    /// node needs the same `[geo]` section.
+    pub fn set_geo_origin_configured(&self, configured: bool) {
+        self.geo_origin_configured.set(configured);
     }
 
     /// Name nodes `0..nodes` as the static roster a membership change refuses
@@ -3705,6 +3717,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
         error,
         IggyError::TransientNotAccepted
             | IggyError::FeatureUnavailable
+            | IggyError::InvalidConfiguration
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )

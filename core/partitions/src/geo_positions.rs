@@ -366,6 +366,24 @@ impl PartitionStateMachine for GeoPositions {
         }
     }
 
+    fn snapshot_size(&self) -> usize {
+        let fixed_entry = 3 * size_of::<u64>() + size_of::<u32>() + 3;
+        1 + size_of::<u32>()
+            + self
+                .entries
+                .keys()
+                .map(|holder| {
+                    fixed_entry
+                        + match holder {
+                            PositionHolder::Group(name) | PositionHolder::ExternalGroup(name) => {
+                                1 + name.len()
+                            }
+                            PositionHolder::Consumer(_) => size_of::<u32>(),
+                        }
+                })
+                .sum::<usize>()
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         out.push(SNAPSHOT_VERSION);
         let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);

@@ -36,6 +36,11 @@ mod iggy_partitions;
 pub mod install_backup;
 mod io;
 mod journal;
+mod linked_append;
+pub use linked_append::{
+    LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
+    linked_request_in,
+};
 mod log;
 mod messages_writer;
 mod offset_recovery;
@@ -103,13 +108,19 @@ pub use fresh_sweep::{
     FreshListRequest, FreshListScope, FreshListedScope, FreshListing, FreshObjectSweeper,
     FreshObjectsInUse, FreshScanFailed, FreshSettled, FreshSweep, ProofFloors, list_fresh_objects,
 };
+mod link_recovery;
+pub use link_recovery::{
+    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_PAGE_BYTES, LINK_RECOVERY_TAIL_PAGES_MAX,
+    LinkRecoveryPlan, LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, TailPage,
+    TailPageWriter, walk_store, walk_stored_segments,
+};
 mod origin_recovery;
 mod placed_read;
 mod proven_batch;
 pub use manifest_publish::{
-    ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
-    ManifestReceipt,
+    ExecutorManifestPublisher, MANIFEST_PUT_ATTEMPTS, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
+    ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,
@@ -178,8 +189,9 @@ pub use iggy_index::IggyIndex;
 pub use iggy_index_reader::IggyIndexReader;
 pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, IggyPartition, LocalEnvelope,
-    RetirementDebtStatus, SegmentEviction, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
+    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentEviction, SegmentRemoval,
+    copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
@@ -229,8 +241,9 @@ pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollRead
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments,
+    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
+    read_gap_start,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};

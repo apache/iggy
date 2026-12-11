@@ -832,7 +832,6 @@ async fn given_candidate_source_level_writes_when_the_previous_build_reopens_sho
         );
         sleep(POLL_INTERVAL).await;
     }
-    drop(writer);
     harness
         .stop_all_at_once()
         .await
@@ -863,7 +862,7 @@ async fn given_candidate_source_level_writes_when_the_previous_build_reopens_sho
             .expect("read the tail stream")
             .is_some()
     );
-    send(&reader, &stream, &topic, 0, 8..9).await;
+    send(&writer, &stream, &topic, 0, 8..9).await;
     expect_messages(&reader, &stream, &topic, 0, 9).await;
 }
 
@@ -909,7 +908,7 @@ async fn given_an_activated_candidate_checkpoint_when_the_previous_build_reopens
         candidate.select(harness.node_mut(slot));
         assert!(
             refusal.contains(
-                "snapshot format version 25 is incompatible with this build, which reads version 24"
+                "snapshot format version 26 is incompatible with this build, which reads version 25"
             ),
             "the previous reader refused for an unexpected reason: {refusal}"
         );

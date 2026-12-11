@@ -167,7 +167,7 @@ async fn given_a_published_long_term_segment_when_building_the_manifest_should_l
     assert_eq!(manifest.floor, Some(2));
     assert_eq!(manifest.trim_point, None);
     assert_eq!(manifest.segments, [segment]);
-    let (_, published, _) = partition.begin_manifest_publish(now).unwrap();
+    let (_, published, _, _) = partition.begin_manifest_publish(now).unwrap();
     assert_eq!(published, manifest);
 }
 
@@ -342,11 +342,12 @@ async fn given_a_primary_when_a_replace_commits_twice_should_note_that_the_log_c
 #[compio::test]
 async fn given_a_replace_at_an_unchanged_floor_when_a_manifest_pass_runs_should_publish_the_shorter_list()
  {
-    const STORED: crate::ManifestPublishOutcome = Ok(Ok(()));
+    const STORED: crate::ManifestPublishOutcome =
+        Ok(Ok(crate::ManifestPublished::Stored { etag: None }));
     let (_directory, mut partition, [first, second, third]) =
         Box::pin(leader_with_three_long_term_segments()).await;
     let now = IggyTimestamp::now();
-    let (id, manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     assert_eq!(manifest.segments, [first, second, third]);
     assert!(!partition.finish_manifest_publish(id, &STORED, now));
     assert!(
@@ -358,7 +359,7 @@ async fn given_a_replace_at_an_unchanged_floor_when_a_manifest_pass_runs_should_
     Box::pin(commit_long_term_request(&mut partition, replace, false)).await;
     let later = next_store_at(now);
 
-    let (id, manifest, _scope) = partition.begin_manifest_publish(later).unwrap();
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(later).unwrap();
 
     assert_eq!(manifest.floor, Some(3));
     assert_eq!(manifest.trim_point, None);
@@ -380,11 +381,12 @@ fn next_store_at(started: IggyTimestamp) -> IggyTimestamp {
 /// next one.
 #[compio::test]
 async fn given_a_replace_during_a_manifest_publish_when_it_ends_should_ask_for_another() {
-    const STORED: crate::ManifestPublishOutcome = Ok(Ok(()));
+    const STORED: crate::ManifestPublishOutcome =
+        Ok(Ok(crate::ManifestPublished::Stored { etag: None }));
     let (_directory, mut partition, [first, second, _]) =
         Box::pin(leader_with_three_long_term_segments()).await;
     let now = IggyTimestamp::now();
-    let (id, _, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     let replace = partition
         .replace_segments_request(&merged_of(&first, &second), 10)
         .unwrap();
@@ -402,12 +404,16 @@ async fn given_a_trimmed_long_term_log_when_building_the_manifest_should_carry_t
         Box::pin(leader_with_three_long_term_segments()).await;
     let now = IggyTimestamp::now();
     assert_eq!(partition.long_term_trim_point(), None);
-    let (id, _, _scope) = partition.begin_manifest_publish(now).unwrap();
-    partition.finish_manifest_publish(id, &Ok(Ok(())), now);
+    let (id, _, _, _scope) = partition.begin_manifest_publish(now).unwrap();
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        now,
+    );
     let trim = partition.trim_segments_request(0, 10).unwrap();
     Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
 
-    let (_, manifest, _scope) = partition
+    let (_, manifest, _, _scope) = partition
         .begin_manifest_publish(next_store_at(now))
         .expect("a trim is a change of the manifest");
 
@@ -619,14 +625,15 @@ async fn given_a_segment_that_ends_before_the_commit_point_when_stored_should_sa
 /// the next one.
 #[compio::test]
 async fn given_a_segment_published_during_a_manifest_publish_when_it_ends_should_ask_for_another() {
-    const STORED: crate::ManifestPublishOutcome = Ok(Ok(()));
+    const STORED: crate::ManifestPublishOutcome =
+        Ok(Ok(crate::ManifestPublished::Stored { etag: None }));
     let (_whole, placed, object) = whole_and_placed(4);
     let store = Box::pin(store_with(object)).await;
     let (_directory, mut partition) = Box::pin(placing_primary_with(&placed[..2], &store)).await;
     let writer = writer(&store);
     let now = IggyTimestamp::now();
     Box::pin(rewrite_pass(&mut partition, &writer, 100)).await;
-    let (id, manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     assert_eq!(manifest.floor, Some(1));
     Box::pin(commit_records(&mut partition, 3, &placed[2..])).await;
     Box::pin(rewrite_pass(&mut partition, &writer, 102)).await;
@@ -638,7 +645,7 @@ async fn given_a_segment_published_during_a_manifest_publish_when_it_ends_should
     assert!(partition.finish_manifest_publish(id, &STORED, now));
 
     let later = next_store_at(now);
-    let (id, manifest, _scope) = partition.begin_manifest_publish(later).unwrap();
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(later).unwrap();
     assert_eq!(manifest.floor, Some(3));
     assert!(
         !partition.finish_manifest_publish(id, &STORED, later),
@@ -652,7 +659,8 @@ async fn given_a_segment_published_during_a_manifest_publish_when_it_ends_should
 #[compio::test]
 async fn given_committed_long_term_segments_when_the_replica_leads_a_later_view_should_await_a_manifest_pass_that_lists_them()
  {
-    const STORED: crate::ManifestPublishOutcome = Ok(Ok(()));
+    const STORED: crate::ManifestPublishOutcome =
+        Ok(Ok(crate::ManifestPublished::Stored { etag: None }));
     let (_whole, placed, object) = whole_and_placed(3);
     let store = Box::pin(store_with(object)).await;
     let (_directory, mut partition) = Box::pin(placing_leader_of_three_with(&placed, &store)).await;
@@ -661,7 +669,7 @@ async fn given_committed_long_term_segments_when_the_replica_leads_a_later_view_
     let segment = Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
         .await
         .unwrap();
-    let (id, _manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     partition.finish_manifest_publish(id, &STORED, now);
     assert!(!partition.manifest_awaits_first_pass());
 
@@ -670,7 +678,7 @@ async fn given_committed_long_term_segments_when_the_replica_leads_a_later_view_
     regain_primacy(&mut partition);
 
     assert!(partition.manifest_awaits_first_pass());
-    let (_id, manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (_id, manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     assert_eq!(manifest.segments, [segment]);
     assert!(!partition.manifest_awaits_first_pass(), "its pass ran");
 }

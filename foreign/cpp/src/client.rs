@@ -1634,6 +1634,22 @@ impl Client {
         })
     }
 
+    pub fn get_cluster_identity(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterIdentity, String> {
+        *error_info = ffi::ErrorInfo::default();
+        RUNTIME.block_on(async {
+            let identity = self
+                .inner
+                .get_cluster_identity()
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not get cluster identity: {error}"))?;
+            Ok(ffi::ClusterIdentity::from(identity))
+        })
+    }
+
     pub fn retire_geo_origin(
         &self,
         origin: &str,

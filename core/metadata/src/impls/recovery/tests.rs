@@ -271,6 +271,42 @@ async fn recover_snapshot_only() {
 }
 
 #[compio::test]
+async fn given_a_journal_only_identity_when_preflighting_should_read_the_committed_first_checksum()
+{
+    let dir = tempdir().unwrap();
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::create_dir(&metadata_dir).unwrap();
+    let path = metadata_dir.join(METADATA_JOURNAL_FILE);
+    let first = make_chained_prepare(1, 0, 0);
+    let checksum = first.header().checksum;
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    journal.append(first).await.unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
+    let solo = inspect_recovery(dir.path(), SOLO.into(), slots)
+        .await
+        .unwrap();
+    assert!(solo.snapshot.is_none());
+    assert_eq!(solo.log_id, Some(checksum));
+    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+        .await
+        .unwrap();
+    assert_eq!(clustered.log_id, None);
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    journal
+        .append(make_chained_prepare(2, 1, checksum))
+        .await
+        .unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+        .await
+        .unwrap();
+    assert_eq!(clustered.log_id, Some(checksum));
+}
+
+#[compio::test]
 async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
  {
     let dir = tempdir().unwrap();
@@ -291,6 +327,7 @@ async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_
         inspect_recovery(dir.path(), CLUSTERED.into(), slots)
             .await
             .unwrap()
+            .snapshot
             .is_none()
     );
 
@@ -1099,6 +1136,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             retired_origins: std::collections::BTreeMap::default(),
             cluster: crate::stm::cluster::ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,

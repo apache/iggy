@@ -21,9 +21,9 @@ use std::ops::Range;
 use super::registry::MachineId;
 
 const MAGIC: &[u8; 8] = b"IGGYSMS1";
-const FIXED: usize = MAGIC.len() + size_of::<u64>() + size_of::<u32>();
+pub(super) const FIXED: usize = MAGIC.len() + size_of::<u64>() + size_of::<u32>();
 const COUNT_AT: usize = MAGIC.len() + size_of::<u64>();
-const MACHINE_FIXED: usize = size_of::<u16>() + size_of::<u32>();
+pub(super) const MACHINE_FIXED: usize = size_of::<u16>() + size_of::<u32>();
 
 /// Largest snapshot a partition writes or accepts from disk or a peer.
 /// Machines hold state about the partition, never user data.

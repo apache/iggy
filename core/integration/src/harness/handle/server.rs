@@ -236,6 +236,31 @@ impl ServerHandle {
         self.config.extra_envs.get(key).map(String::as_str)
     }
 
+    /// Run the candidate against this stopped replica with its last launch environment.
+    ///
+    /// # Errors
+    /// Returns the process error if the candidate cannot be run.
+    pub fn storage_preflight(
+        &self,
+        executable: &Path,
+        replica_id: usize,
+    ) -> io::Result<std::process::Output> {
+        let mut command = Command::new(executable);
+        command
+            .arg("--storage-preflight")
+            .arg("--replica-id")
+            .arg(replica_id.to_string())
+            .env("IGGY_PATH", self.data_path())
+            .envs(&self.envs);
+        for key in &self.config.removed_envs {
+            command.env_remove(key);
+        }
+        if let Some(directory) = &self.config.current_dir {
+            command.current_dir(directory);
+        }
+        command.output()
+    }
+
     pub fn collect_logs(&self) -> (String, String) {
         super::common::collect_logs(&self.stdout_path, &self.stderr_path)
     }

@@ -39,6 +39,7 @@ use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingCon
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
 use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::Placement;
 
 use iggy_binary_protocol::requests::partitions::{
@@ -94,6 +95,7 @@ mod persistence_state;
 mod poll_plans;
 mod polls;
 mod settings;
+mod whole_tail;
 
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
@@ -176,6 +178,9 @@ where
     /// The other cluster's log that this partition serves in place of its
     /// own, `None` for a partition that holds its own messages.
     pub(crate) peer_log: Option<Box<crate::peer_log::PeerLog>>,
+    /// Whether a link feeds this partition's log with the batches of another
+    /// cluster, see [`Self::set_linked`].
+    pub(crate) linked: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
@@ -186,6 +191,10 @@ where
     /// How much of the partition stays on local disk, as the segment cleaner
     /// last resolved it from the topic. `None` until it has.
     local_envelope: Option<LocalEnvelope>,
+    /// The local copies this partition removed of segments its long-term
+    /// log still holds, oldest first. `None` until they are counted after a
+    /// boot or an install, and on a partition without the long-term log.
+    evicted_copies: Option<Box<EvictedCopies>>,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
     segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
@@ -239,6 +248,9 @@ where
     /// The proof rows of the placed batches it committed, `None` until it
     /// commits one.
     pub(crate) fresh_proofs: Option<Box<crate::fresh_proofs::FreshProofs>>,
+    /// The highest whole batch this replica journaled, which a placed send
+    /// waits behind until the long-term log holds it.
+    pub(crate) whole_end: Cell<whole_tail::WholeEnd>,
     /// Number of the last manifest publish this partition started. It
     /// outlives the view, so the late result of an earlier view's publish is
     /// never taken for the one in flight.
@@ -1063,7 +1075,12 @@ impl SuperblockIntent {
 enum MaterializationPhase {
     Inspect,
     Save(MaterializationChunk),
-    Rotate(u64),
+    /// Plant a segment at `start_offset`, and say whether its first batch
+    /// continues the log above a gap.
+    Rotate {
+        start_offset: u64,
+        after_gap: bool,
+    },
     Saving(MaterializationChunk),
     Rotating,
 }
@@ -1077,6 +1094,9 @@ struct MaterializationChunk {
     allocation_charge: usize,
     index: Option<crate::iggy_index::IggyIndex>,
     info: JournalInfo,
+    /// Whether the chunk's batches are placed. A chunk holds one shape, as
+    /// the segment it extends does.
+    placed: bool,
 }
 
 enum MaterializationStep {
@@ -1370,6 +1390,8 @@ pub fn materialization_batch_meta(
         base_timestamp: batch.header.base_timestamp,
         total_size: batch.body_length,
         message_count,
+        starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
+        placed: batch.placement.is_some(),
     }))
 }
 
@@ -1644,6 +1666,22 @@ pub struct LocalEnvelope {
     pub size: Option<u64>,
 }
 
+/// A local copy of a segment that local retention removed while the
+/// long-term log holds its messages. A poll still reads those messages from
+/// the long-term segments, so they stay in the partition's message and byte
+/// counts until a trim of the long-term log passes them.
+#[derive(Debug, Clone, Copy)]
+struct EvictedCopy {
+    end_offset: u64,
+    messages: u64,
+    bytes: u64,
+}
+
+/// The evicted copies of a partition, behind one pointer in the partition,
+/// which only a partition with the long-term log fills.
+#[derive(Debug, Default)]
+struct EvictedCopies(VecDeque<EvictedCopy>);
+
 /// Counter shortfalls from removing one segment, reported with its offset range.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CleanupShortfall {
@@ -1825,9 +1863,11 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
 }
 
 mod checkpoint_policy;
+mod link_hold;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
+pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};

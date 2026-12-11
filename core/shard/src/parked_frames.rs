@@ -22,6 +22,7 @@ use super::{
 };
 
 use crate::poll::ConsumerAttachment;
+use crate::send_routes::SendRoute;
 use crate::shards_table::ShardsTable;
 use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
 use iggy_binary_protocol::{Command, GenericHeader, Operation, PrepareHeader, RoutedRequestHeader};
@@ -821,40 +822,13 @@ where
                     Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
                     return;
                 }
-                if self.places_send(request.header()) {
-                    let upload_interval = self
-                        .geo_durations(IggyNamespace::from_raw(request.header().group))
-                        .fresh_upload_interval
-                        .map(|interval| interval.get_duration());
-                    self.offer_fresh_send(request, reply, upload_interval);
-                    return;
-                }
-                let hold = self.geo_commit_hold(&request);
-                // Counted until its reply settles, so that the shard's
-                // rewrites keep to their share while it waits.
-                let direct_send = (routing.0 == Operation::SendMessages)
-                    .then(|| self.rewrite_pacing.borrow().direct_send());
-                let (sender, receiver) = consensus::oneshot_channel();
-                self.plane
-                    .partitions()
-                    .on_request_with_reply(request, Some(sender))
-                    .await;
-                // Await OFF the pump: the commit that fires this receiver needs
-                // the pump to keep draining acks, so blocking here would
-                // deadlock the very reply being waited on. The task holds only
-                // owned channel halves, never a partitions borrow.
-                //
-                // Through the bus, not the runtime directly: the simulator
-                // supplies its own executor and virtual clock.
-                self.bus.spawn(async move {
-                    match (receiver.await.ok(), hold) {
-                        (Some(committed), Some(hold)) => hold.keep(committed, reply),
-                        (committed, _) => {
-                            let _ = reply.try_send(committed.map(Message::into_generic));
-                        }
+                match self.route_send(request.header()) {
+                    SendRoute::Place => {
+                        self.offer_routed_fresh_send(request, reply);
                     }
-                    drop(direct_send);
-                });
+                    SendRoute::Hold => self.hold_send(request, reply),
+                    SendRoute::Direct => self.submit_paced_direct_send(request, reply).await,
+                }
             }
             ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
                 Self::answer_partition_submit_deny(
@@ -867,6 +841,55 @@ where
             // or wakes the awaiter with a receive error when the frame expires.
             ParkOutcome::Parked => {}
         }
+    }
+
+    /// Hand `request` to its partition with its messages, and answer its
+    /// producer once it commits.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn submit_direct_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: Sender<Option<Message<GenericHeader>>>,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        T: ShardsTable,
+    {
+        let hold = self.geo_commit_hold(&request);
+        let sends = request.header().operation == Operation::SendMessages;
+        // Counted until its reply settles, so that the shard's rewrites keep
+        // to their share while it waits.
+        let direct_send = sends.then(|| self.rewrite_pacing.borrow().direct_send());
+        // Counted until then too, so that no send placed after it commits
+        // before it.
+        let routed = sends
+            .then(|| self.count_direct_send(IggyNamespace::from_raw(request.header().group)))
+            .flatten();
+        let (sender, receiver) = consensus::oneshot_channel();
+        self.plane
+            .partitions()
+            .on_request_with_reply(request, Some(sender))
+            .await;
+        // Await OFF the pump: the commit that fires this receiver needs
+        // the pump to keep draining acks, so blocking here would
+        // deadlock the very reply being waited on. The task holds only
+        // owned channel halves, never a partitions borrow.
+        //
+        // Through the bus, not the runtime directly: the simulator
+        // supplies its own executor and virtual clock.
+        self.bus.spawn(async move {
+            match (receiver.await.ok(), hold) {
+                (Some(committed), Some(hold)) => hold.keep(committed, reply),
+                (committed, _) => {
+                    let _ = reply.try_send(committed.map(Message::into_generic));
+                }
+            }
+            drop(direct_send);
+            drop(routed);
+        });
     }
 
     /// Answer a refused `PartitionSubmit` over its own channel. A failed send

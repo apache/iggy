@@ -56,9 +56,10 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
     let bootstrap = metadata_bootstrap::load(&path, identity.cluster, identity.replica_id).await?;
     let recovery_identity =
         metadata_recovery_identity(identity, disk, bootstrap, topology.admission.as_ref())?;
-    let snapshot = inspect_recovery(&path, recovery_identity, config.metadata.journal_slots)
+    let inspection = inspect_recovery(&path, recovery_identity, config.metadata.journal_slots)
         .await
         .map_err(ServerError::MetadataRecovery)?;
+    let snapshot = inspection.snapshot;
     if let Some(cluster) = snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.snapshot().streams.as_ref())
@@ -83,9 +84,8 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
         })?;
     let external = match config.tiered_storage.backend {
         TieredStorageBackend::Fs => {
-            let cluster = snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
+            let cluster = inspection
+                .log_id
                 .ok_or(ServerError::StoragePreflightStoreCheckpoint)?;
             inspect_fs_claim(&config.tiered_storage, cluster).await?;
             "filesystem claim verified"

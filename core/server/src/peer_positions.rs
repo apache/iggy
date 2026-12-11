@@ -61,12 +61,13 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::geo_positions::{GeoPositionSettings, PeerPositions, local_logs};
+use shard::geo_positions::{GeoPositionSettings, LocalLog, PeerPositions, local_logs};
 use shard::metrics::ShardMetrics;
 use shard::peers::{IdentityBracket, SharedPeerStatus};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, warn};
 
+use crate::geo_links::NodeLinks;
 use crate::peer_manifests::{NodePlace, backoff, list_all, micros};
 use crate::shell::{ShellBus, ShellShard};
 
@@ -98,20 +99,28 @@ type Objects = BTreeMap<String, (String, PositionsObject)>;
 type PartitionPositions = BTreeMap<PositionHolder, GeoPosition>;
 
 /// What every shard of a node needs to carry its groups' positions, `None`
-/// on a node without an origin.
+/// on a node without an origin. `links` holds what the node serves of the
+/// positions of `geo_link` topics.
 #[must_use]
-pub fn settings(config: &GeoConfig) -> Option<GeoPositionSettings> {
+pub fn settings(config: &GeoConfig, links: &NodeLinks) -> Option<GeoPositionSettings> {
     (!config.origin.is_empty()).then(|| GeoPositionSettings {
         origin: config.origin.clone(),
+        // Only a peer with a store publishes positions there. A peer that
+        // this cluster only dials would hold the resume of every group for
+        // positions that never come.
         peers: config
-            .peers
-            .iter()
-            .map(|peer| peer.origin.clone())
+            .store_peers()
+            .map(|(_, peer)| peer.origin.clone())
             .collect(),
         publish_interval: config.positions_publish_interval.get_duration(),
         offset_upload_interval: (!config.consumer_offset_upload_interval.is_zero())
             .then(|| config.consumer_offset_upload_interval.get_duration()),
         resume_timeout: config.positions_resume_timeout.get_duration(),
+        link_peers: config
+            .link_peers()
+            .map(|(_, peer)| peer.origin.clone())
+            .collect(),
+        link_positions: links.positions().clone(),
     })
 }
 
@@ -119,7 +128,7 @@ impl PeerPositionLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (!config.peers.is_empty() && !config.origin.is_empty())
+            interval: (config.has_store_peers() && !config.origin.is_empty())
                 .then(|| micros(config.positions_poll_interval.get_duration())),
             origin: config.origin.clone(),
             state: Rc::default(),
@@ -454,7 +463,7 @@ fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     objects: &Objects,
-    logs: &[shard::geo_positions::LocalLog],
+    logs: &[LocalLog],
     partition_shards: PartitionShards,
 ) where
     B: ShellBus + Unpin,
@@ -475,6 +484,7 @@ fn hand_out<B, MJ, S, SB>(
             PeerPositions {
                 origin: origin.to_owned(),
                 partitions,
+                linked: false,
             },
         );
     }
@@ -486,7 +496,7 @@ fn hand_out<B, MJ, S, SB>(
 /// pass, so the position reaches the partition once it exists here.
 fn by_shard(
     objects: &Objects,
-    logs: &[shard::geo_positions::LocalLog],
+    logs: &[LocalLog],
     partition_shards: PartitionShards,
 ) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
     let merged = merged(objects);
@@ -512,7 +522,13 @@ fn by_shard(
 /// Whether this node leads a partition of a geo or shadow topic, as the
 /// partition's last reported view names it.
 fn leads_geo_partition(inner: &StreamsInner, origin: &str, place: NodePlace) -> bool {
-    local_logs(inner, origin).iter().any(|local| {
+    leads_partition_of(inner, &local_logs(inner, origin), place)
+}
+
+/// Whether this node leads a partition of one of `logs`, as the partition's
+/// last reported view names it.
+pub fn leads_partition_of(inner: &StreamsInner, logs: &[LocalLog], place: NodePlace) -> bool {
+    logs.iter().any(|local| {
         let Some(topic) = inner
             .items
             .get(local.stream_id)
@@ -542,7 +558,7 @@ mod tests {
 
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PositionValue,
-        PositionsKey, PutBody, PutOptions, ReadOnlyStore, RecordingStore, StoreCalls,
+        PositionsKey, PutBody, PutOptions, PutOutcome, ReadOnlyStore, RecordingStore, StoreCalls,
     };
     use shard::peers::{PeerIdentity, PeerStatus, PeerStore};
     use shard::tier_service::TierServiceConfig;
@@ -579,7 +595,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.inner.put(key, body, options).await
         }
 

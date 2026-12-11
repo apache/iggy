@@ -2207,7 +2207,12 @@ pub fn promote(inner: &mut StreamsInner, op: u64, nodes: &[u8], primary_node: u8
 }
 
 /// Removes `node` at `op`, with request id `op`.
-fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -> ApplyReply {
+pub(in crate::stm) fn remove_voter(
+    inner: &mut StreamsInner,
+    op: u64,
+    node: u8,
+    primary_node: u8,
+) -> ApplyReply {
     let request = resolved_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2218,7 +2223,7 @@ fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -
 
 /// Stage `staged` at `operation_id + 1`, cut at `+ 3` in `cut_view` and
 /// confirm at `+ 4`.
-fn publish(
+pub(in crate::stm) fn publish(
     inner: &mut StreamsInner,
     operation_id: u64,
     staged_nodes: &[(u8, u128)],

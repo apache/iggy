@@ -489,7 +489,7 @@ macro_rules! collect_handlers {
                 /// `RestoreSnapshotInPlace`); absorbed on both left-right
                 /// buffers like any op, which is what makes an in-place
                 /// restore sound under the double-apply contract.
-                RestoreSnapshot([<$state Snapshot>], u64),
+                RestoreSnapshot(Box<[<$state Snapshot>]>, u64),
             }
 
             impl $crate::stm::Command for [<$state Inner>] {
@@ -543,7 +543,7 @@ macro_rules! collect_handlers {
                             },
                         )*)?
                         [<$state Command>]::RestoreSnapshot(snapshot, op) => {
-                            self.restore_in_place(snapshot.clone());
+                            self.restore_in_place(snapshot.as_ref().clone());
                             self.installed_snapshot_op = *op;
                             $crate::stm::result::ApplyReply::default()
                         },

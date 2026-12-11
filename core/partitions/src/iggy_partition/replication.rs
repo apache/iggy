@@ -971,9 +971,10 @@ where
     /// merge takes a header no sender can serve as proof that sender never
     /// journaled the op.
     pub(super) async fn journal_append(&self, entry: Frozen<4096>) -> Result<(), IggyError> {
-        let appended = self.log.journal().inner.append(entry).await;
+        let appended = self.log.journal().inner.append(entry.clone()).await;
         self.consensus.note_journal_mutation();
         if appended.is_ok() {
+            self.note_journaled_batch(&entry);
             self.stamp_checkpoint_op();
         }
         appended.map_err(|_| IggyError::CannotAppendMessage)
@@ -1000,7 +1001,8 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        let validated = self.decode_received_batch(&message)?;
+        let received = self.decode_received_batch(&message)?;
+        let validated = received.header;
         if validated.message_count == 0 {
             return Err(IggyError::InvalidCommand);
         }
@@ -1012,10 +1014,18 @@ where
         } else {
             0
         };
-        if validated.base_timestamp != header.timestamp {
-            return Err(IggyError::CannotAppendMessage);
-        }
-        if validated.base_offset == expected_offset {
+        // A linked batch keeps the stamps of the cluster that wrote it, so
+        // its timestamp is not the prepare's, and the primary may have let
+        // it continue the log above the next offset.
+        let continues_log = if let Some(start) = received.linked {
+            Self::linked_batch_continues_log(start, validated.base_offset, expected_offset)
+        } else {
+            if validated.base_timestamp != header.timestamp {
+                return Err(IggyError::CannotAppendMessage);
+            }
+            validated.base_offset == expected_offset
+        };
+        if continues_log {
             return self
                 .append_stamped_messages(message, validated)
                 .await

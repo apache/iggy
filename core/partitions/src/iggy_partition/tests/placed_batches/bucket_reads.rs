@@ -40,7 +40,7 @@ impl iggy_object_store::ObjectStore for DirectoryAtPut {
         key: &str,
         body: iggy_object_store::PutBody,
         options: &iggy_object_store::PutOptions,
-    ) -> Result<(), iggy_object_store::ObjectStoreError> {
+    ) -> Result<iggy_object_store::PutOutcome, iggy_object_store::ObjectStoreError> {
         self.files.borrow_mut().push(files_of(&self.directory));
         self.store.put(key, body, options).await
     }

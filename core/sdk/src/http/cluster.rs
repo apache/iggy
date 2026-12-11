@@ -21,10 +21,10 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata,
-    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
-    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use serde::Serialize;
 
@@ -42,6 +42,14 @@ impl ClusterClient for HttpClient {
             .await
             .map_err(|_| IggyError::InvalidJsonResponse)?;
         Ok(metadata)
+    }
+
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        let response = self.get("/cluster/identity").await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
     }
 
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {

@@ -37,7 +37,7 @@
 
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
-use iggy_object_store::{ManifestSegment, ObjectPrefix, PartitionManifest};
+use iggy_object_store::{ManifestSegment, ManifestWriter, ObjectPrefix, PartitionManifest};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -208,9 +208,15 @@ impl PeerManifestDelta {
         Some(PartitionManifest {
             prefix: self.prefix,
             published_at: self.published_at,
+            // A shadow follows the peer's manifests without fencing anything,
+            // so a delta does not carry their writer.
+            writer: ManifestWriter::default(),
             floor: self.floor,
             trim_point: self.trim_point,
             segments_keyed_by_both_offsets: self.segments_keyed_by_both_offsets,
+            // What the origin's disks may hold past its segments never
+            // reaches a peer, so a delta does not carry the mark.
+            may_hold_unpublished_whole_batches: false,
             segments: kept.iter().chain(&self.segments).copied().collect(),
         })
     }
@@ -336,6 +342,12 @@ impl PartitionStateMachine for PeerManifests {
         };
         self.applied = Some(manifest);
         Applied::Changed
+    }
+
+    fn snapshot_size(&self) -> usize {
+        self.applied
+            .as_ref()
+            .map_or(0, PartitionManifest::encoded_size)
     }
 
     fn snapshot_into(&self, out: &mut Vec<u8>) {
@@ -496,7 +508,8 @@ where
     }
 }
 
-/// Whether two manifests list the same, apart from when they were published.
+/// Whether two manifests list the same, apart from when they were published
+/// and whether the origin may hold whole batches past them.
 fn lists_the_same(left: &PartitionManifest, right: &PartitionManifest) -> bool {
     left.prefix == right.prefix
         && left.floor == right.floor

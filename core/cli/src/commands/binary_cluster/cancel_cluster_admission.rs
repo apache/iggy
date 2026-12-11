@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{cluster_revision, print_result};
+use super::print_result;
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -77,8 +77,7 @@ impl CliCommand for CancelClusterAdmissionCmd {
             (None, Some(_), true) => anyhow::bail!(
                 "Repeat an activation cancellation with its original --expected-revision"
             ),
-            (None, None, true) => operation.revision,
-            (None, _, false) => cluster_revision(client).await?.revision,
+            (None, _, _) => operation.revision,
         };
         if activation || self.expected_revision.is_some() {
             print_result(

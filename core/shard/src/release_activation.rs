@@ -18,7 +18,7 @@
 use crate::partition_release_activation::PartitionReleaseActivation;
 use crate::primary_rebalance::consensus_ready;
 use crate::{FrameOrigin, IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable};
-use consensus::MetadataHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::requests::cluster::{
     ReportClusterTransitionRequest, WireActivationReadiness,
 };
@@ -34,10 +34,9 @@ use metadata::stm::activation::{
     ActivationGroup, ActivationGroupKey, ActivationOperation, ActivationPhase, TARGET_RELEASE_LEVEL,
 };
 use partitions::release_activation::ReleaseActivationBarrier;
-use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+use server_common::sharding::METADATA_GROUP;
 use server_common::{Message, MessageBag};
 use std::collections::BTreeMap;
-use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 
 const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -50,7 +49,43 @@ pub struct ReleaseActivationCoordinator {
     round: Option<ReadinessRound>,
     next_step: Option<Instant>,
     next_partition_step: Option<Instant>,
-    partition_scan: Option<(u64, ActivationGroupKey)>,
+    partition_slot: usize,
+    inventory: Option<ReadinessInventory>,
+}
+
+struct ReadinessInventory {
+    generation: u64,
+    request_id: u128,
+    digest: [u8; 32],
+    required: BTreeMap<u8, StorageIncarnation>,
+}
+
+impl ReleaseActivationCoordinator {
+    fn inventory(&mut self, activation: &ActivationOperation) -> &ReadinessInventory {
+        if self.inventory.as_ref().is_none_or(|inventory| {
+            (inventory.generation, inventory.request_id)
+                != (activation.generation, activation.request.request_id)
+        }) {
+            self.inventory = Some(ReadinessInventory {
+                generation: activation.generation,
+                request_id: activation.request.request_id,
+                digest: activation.inventory_digest(),
+                required: activation
+                    .groups
+                    .values()
+                    .flat_map(|group| {
+                        group
+                            .participants
+                            .iter()
+                            .map(|member| (member.slot, member.disk))
+                    })
+                    .collect(),
+            });
+        }
+        self.inventory
+            .as_ref()
+            .expect("activation inventory initialized")
+    }
 }
 
 struct ReadinessRound {
@@ -99,9 +134,7 @@ where
             let activation = state.cluster.activation.active()?;
             if activation.phase == ActivationPhase::Intent {
                 if consensus.is_primary() {
-                    return Some(
-                        self.activation_probe_or_dispatch(activation, own, disk, view, now),
-                    );
+                    return Some(self.activation_probe_or_dispatch(activation, own, view, now));
                 }
                 return None;
             }
@@ -175,39 +208,47 @@ where
         &self,
         activation: &ActivationOperation,
         own: u8,
-        disk: StorageIncarnation,
         view: u32,
         now: Instant,
     ) -> Step {
         let mut coordinator = self.release_activation.borrow_mut();
+        if coordinator.round.as_ref().is_none_or(|round| {
+            round.probe.generation != activation.generation
+                || round.view != view
+                || now >= round.expires
+        }) {
+            let inventory = coordinator.inventory(activation);
+            coordinator.round = Some(ReadinessRound {
+                probe: WireActivationReadiness {
+                    generation: activation.generation,
+                    challenge: self.next_forward_nonce(own),
+                    inventory_digest: inventory.digest,
+                    target_level: activation.target_level,
+                    boot: 0,
+                    disk: 0,
+                },
+                required: inventory.required.clone(),
+                view,
+                expires: now + ROUND_TIMEOUT,
+                ready: BTreeMap::new(),
+            });
+        }
         let round = coordinator
             .round
-            .get_or_insert_with(|| new_round(activation, self.next_forward_nonce(own), view, now));
-        if round.probe.generation != activation.generation
-            || round.view != view
-            || now >= round.expires
-        {
-            *round = new_round(activation, self.next_forward_nonce(own), view, now);
-        }
-        if round.required.get(&own) == Some(&disk)
-            && round.required.keys().all(|&node| {
-                node == own
-                    || round.ready.get(&node).is_some_and(|&link| {
-                        self.bus.authenticated_metadata_link(node) == Some(link)
-                    })
-            })
-        {
+            .as_ref()
+            .expect("readiness round initialized");
+        let targets: Vec<_> = round
+            .required
+            .keys()
+            .copied()
+            .filter(|&node| node != own && !round.is_ready(node, own, &self.bus))
+            .collect();
+        if targets.is_empty() && round.is_ready(own, own, &self.bus) {
             return Step::Commit(ReportClusterTransitionRequest::AuthorizeActivation {
                 generation: activation.generation,
                 inventory_digest: round.probe.inventory_digest,
             });
         }
-        let targets = round
-            .required
-            .keys()
-            .copied()
-            .filter(|&node| node != own)
-            .collect();
         Step::Challenge {
             probe: round.probe,
             targets,
@@ -224,14 +265,8 @@ where
             return None;
         }
         round.required.iter().find_map(|(&node, &disk)| {
-            let ready = if node == consensus.node_id() {
-                self.bus.release_activation_disk() == Some(disk)
-            } else {
-                self.bus.monotonic_now() < round.expires
-                    && round.ready.get(&node).is_some_and(|&link| {
-                        self.bus.authenticated_metadata_link(node) == Some(link)
-                    })
-            };
+            let ready = (node == consensus.node_id() || self.bus.monotonic_now() < round.expires)
+                && round.is_ready(node, consensus.node_id(), &self.bus);
             (!ready).then_some((round.probe.generation, node, disk))
         })
     }
@@ -254,15 +289,10 @@ where
             && self.bus.monotonic_now() < round.expires
             && round.probe.generation == generation
             && round.probe.inventory_digest == inventory_digest
-            && round.required.iter().all(|(&node, &disk)| {
-                if node == consensus.node_id() {
-                    self.bus.release_activation_disk() == Some(disk)
-                } else {
-                    round.ready.get(&node).is_some_and(|&link| {
-                        self.bus.authenticated_metadata_link(node) == Some(link)
-                    })
-                }
-            })
+            && round
+                .required
+                .keys()
+                .all(|&node| round.is_ready(node, consensus.node_id(), &self.bus))
     }
 
     #[expect(
@@ -289,22 +319,29 @@ where
                 return Vec::new();
             }
             coordinator.next_partition_step = Some(now + STEP_INTERVAL);
-            let start = coordinator
-                .partition_scan
-                .filter(|(generation, _)| *generation == activation.generation)
-                .map_or(Unbounded, |(_, cursor)| Excluded(cursor));
-            let inspected = activation.groups.range((start, Unbounded));
-            let mut last = None;
+            let partitions = self.plane.partitions();
+            let slots = partitions.slot_namespaces(coordinator.partition_slot, PARTITION_BATCH);
+            let next = coordinator.partition_slot + slots.len();
+            coordinator.partition_slot = if next < partitions.slot_count() {
+                next
+            } else {
+                0
+            };
             let mut plans = Vec::new();
-            for (key, group) in inspected {
-                if key.namespace == METADATA_GROUP
-                    || self
-                        .partition_shards
-                        .shard_for(&IggyNamespace::from_raw(key.namespace))
-                        != self.id
-                {
+            for namespace in slots.into_iter().flatten() {
+                let first = ActivationGroupKey {
+                    namespace: namespace.inner(),
+                    incarnation: 0,
+                    configuration_epoch: 0,
+                };
+                let Some((key, group)) = activation
+                    .groups
+                    .range(first..)
+                    .next()
+                    .filter(|(key, _)| key.namespace == namespace.inner())
+                else {
                     continue;
-                }
+                };
                 if let Some(binding) = group.participants.iter().find(|binding| {
                     binding.disk == disk && group.crossed_slots & (1 << binding.slot) == 0
                 }) {
@@ -321,13 +358,8 @@ where
                             inventory_digest: activation.inventory_digest(),
                         },
                     ));
-                    if plans.len() == PARTITION_BATCH {
-                        last = Some((activation.generation, *key));
-                        break;
-                    }
                 }
             }
-            coordinator.partition_scan = last;
             plans
         });
 
@@ -429,13 +461,12 @@ where
                     state.cluster.activation.active().is_some_and(|activation| {
                         activation.generation == frame.generation
                             && activation.phase == ActivationPhase::Intent
-                            && activation.inventory_digest() == frame.inventory_digest
-                            && activation.groups.values().any(|group| {
-                                group
-                                    .participants
-                                    .iter()
-                                    .any(|member| member.slot == own && member.disk == disk)
-                            })
+                            && {
+                                let mut coordinator = self.release_activation.borrow_mut();
+                                let inventory = coordinator.inventory(activation);
+                                inventory.digest == frame.inventory_digest
+                                    && inventory.required.get(&own) == Some(&disk)
+                            }
                     })
                 })
             {
@@ -475,34 +506,17 @@ enum Step {
     },
 }
 
-fn new_round(
-    activation: &ActivationOperation,
-    challenge: u128,
-    view: u32,
-    now: Instant,
-) -> ReadinessRound {
-    ReadinessRound {
-        probe: WireActivationReadiness {
-            generation: activation.generation,
-            challenge,
-            inventory_digest: activation.inventory_digest(),
-            target_level: activation.target_level,
-            boot: 0,
-            disk: 0,
-        },
-        required: activation
-            .groups
-            .values()
-            .flat_map(|group| {
-                group
-                    .participants
-                    .iter()
-                    .map(|member| (member.slot, member.disk))
-            })
-            .collect(),
-        view,
-        expires: now + ROUND_TIMEOUT,
-        ready: BTreeMap::new(),
+impl ReadinessRound {
+    fn is_ready(&self, node: u8, own: u8, bus: &impl MessageBus) -> bool {
+        if node == own {
+            self.required
+                .get(&own)
+                .is_some_and(|&disk| bus.release_activation_disk() == Some(disk))
+        } else {
+            self.ready
+                .get(&node)
+                .is_some_and(|&link| bus.authenticated_metadata_link(node) == Some(link))
+        }
     }
 }
 

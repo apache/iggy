@@ -241,6 +241,14 @@ impl PartitionStateMachine for ReleaseActivation {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        match self.floor {
+            Some(PartitionReleaseFloor::Crossed(_)) => CROSSING_BYTES,
+            Some(PartitionReleaseFloor::Initialized(_)) => INITIALIZED_BYTES,
+            None => 0,
+        }
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         match self.floor {
             Some(PartitionReleaseFloor::Crossed(crossed)) => {
@@ -407,10 +415,10 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             self.required_metadata_frontier = self
                 .required_metadata_frontier
                 .max(crossed.barrier.authorized_op);
-        }
-        if let Some(persistence) = &self.persistence {
-            persistence.request_checkpoint();
-            self.notify_io();
+            if let Some(persistence) = &self.persistence {
+                persistence.request_checkpoint_through(crossed.op);
+                self.notify_io();
+            }
         }
     }
 
@@ -421,7 +429,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             Some(PartitionReleaseFloor::Initialized(_)) => CROSSING_BYTES - INITIALIZED_BYTES,
             Some(PartitionReleaseFloor::Crossed(_)) => 0,
         };
-        machines.capture(machines.applied_op()).encoded_size() + additional <= SNAPSHOT_BYTES_MAX
+        machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
     }
 }
 

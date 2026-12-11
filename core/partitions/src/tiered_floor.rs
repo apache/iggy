@@ -167,6 +167,10 @@ impl PartitionStateMachine for TieredFloor {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        usize::from(self.tiered_up_to_offset.is_some()) * size_of::<u64>()
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(floor) = self.tiered_up_to_offset {
             out.extend_from_slice(&floor.to_le_bytes());

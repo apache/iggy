@@ -17,9 +17,9 @@
 
 use bytes::Bytes;
 use iggy::prelude::{
-    Consumer as RustConsumer, IggyClient as RustIggyClient, IggyExpiry as RustIggyExpiry,
-    IggyMessage as RustMessage, MaxTopicSize as RustMaxTopicSize, OptionKey as RustOptionKey,
-    Partitioning as RustPartitioning, PollOptions as RustPollOptions,
+    Consumer as RustConsumer, GeoMode as RustGeoMode, IggyClient as RustIggyClient,
+    IggyExpiry as RustIggyExpiry, IggyMessage as RustMessage, MaxTopicSize as RustMaxTopicSize,
+    OptionKey as RustOptionKey, Partitioning as RustPartitioning, PollOptions as RustPollOptions,
     PollingStrategy as RustPollingStrategy, ReadError as RustReadError, *,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -59,7 +59,8 @@ use crate::producer::{IggyProducer, ProducerMode, u32_param as producer_u32_para
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 use crate::resource_options::{
-    OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations, topic_read_cache,
+    GeoMode, OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations,
+    topic_read_cache,
 };
 use crate::send_message::{SendMessage, SendMessagesResponse as PySendMessagesResponse};
 use crate::snapshot::{
@@ -1654,9 +1655,10 @@ impl IggyClient {
     ///         `datetime.timedelta | None`, unchanged when `None`. This and
     ///         the five durations below have the meaning and bounds
     ///         `TopicOptions` gives them, zero is a value, and none of them
-    ///         can be reset. With `read_cache_size` and `read_ahead` they are
-    ///         the only options an update changes on a geo topic, and the
-    ///         server refuses them on a normal topic.
+    ///         can be reset. With `read_cache_size`, `read_ahead`,
+    ///         `geo_mode` and the two local retention limits they are the
+    ///         only options an update changes on a geo topic, and the server
+    ///         refuses them on a normal topic.
     ///     consumer_offset_upload_interval: As `fresh_upload_interval`.
     ///     positions_publish_interval: As `fresh_upload_interval`.
     ///     tombstone_grace: As `fresh_upload_interval`.
@@ -1667,6 +1669,12 @@ impl IggyClient {
     ///         and bounds `TopicOptions` gives them, zero is a value, and
     ///         neither can be reset. An update can change them on any topic.
     ///     read_ahead: As `read_cache_size`.
+    ///     geo_mode: The mode to switch a geo topic to as `GeoMode | None`,
+    ///         unchanged when `None`. The server switches only between
+    ///         `GeoMode.Geo` and `GeoMode.GeoTiered`, and the topic stays
+    ///         `Durability.PERSISTED`. It refuses any other change, and a mode
+    ///         on a normal topic, with an `OptionError` of kind
+    ///         `invalid_option_value`. A mode cannot be reset.
     ///
     /// Returns:
     ///     An awaitable that resolves to `None` when the topic is updated.
@@ -1682,7 +1690,7 @@ impl IggyClient {
     ///         nothing, names a key both set and reset, the name does not fit,
     ///         or a reset key cannot be reset. Otherwise if the request fails.
     #[pyo3(
-        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, read_cache_size = None, read_ahead = None)
+        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, read_cache_size = None, read_ahead = None, geo_mode = None)
     )]
     #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -1726,6 +1734,7 @@ impl IggyClient {
         long_term_rewrite_max_interval: Option<Py<PyDelta>>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_cache_size: Option<u64>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_ahead: Option<u64>,
+        #[gen_stub(override_type(type_repr = "GeoMode | None"))] geo_mode: Option<GeoMode>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let update_options = TopicUpdateOptions {
             name,
@@ -1746,6 +1755,7 @@ impl IggyClient {
                 positions_resume_timeout,
                 long_term_rewrite_max_interval,
             ])?,
+            geo_mode: geo_mode.map(RustGeoMode::from),
             read_cache: topic_read_cache(read_cache_size, read_ahead),
             reset: reset_keys(reset),
             raw_reset: raw_reset.into_iter().flatten().collect(),

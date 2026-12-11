@@ -67,9 +67,10 @@ use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
     AdmittedOptions, IggyByteSize, IggyError, MaxTopicSize, OptionAdmissionContext, OptionColumns,
     OptionOperation, OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions,
-    TopicResolvedOptions, UserStatus, admit, derived_defaults, validate_geo_topic,
-    validate_local_retention, validate_preallocated_topic_bytes, validate_read_cache,
-    validate_segment_max_age, validate_topic_segment_size,
+    TopicResolvedOptions, UserStatus, admit, admit_geo_link_origin, derived_defaults,
+    validate_geo_mode_switch, validate_geo_topic, validate_local_retention,
+    validate_preallocated_topic_bytes, validate_read_cache, validate_segment_max_age,
+    validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -417,6 +418,7 @@ where
                     return Err(IggyError::InvalidReplicationFactor);
                 }
                 validate_geo_topic(&admitted.explicit)?;
+                refuse_geo_link_without_origin(shard, &admitted.explicit)?;
                 // No ruling on `tiered_storage` or a geo `topic_type` here:
                 // whether the cluster can tier or hold a geo topic is known to
                 // the metadata primary alone, and it checks every request it
@@ -487,6 +489,32 @@ where
         _ => {}
     }
     Ok(Bounded::Request(request))
+}
+
+/// Refuse a create of a `geo_link` topic on a node that sets no `[geo]
+/// origin`.
+///
+/// The primary answers a request it refuses for anything but readiness by
+/// ending the session, so the missing origin is refused here, with this
+/// node's setting, which every node of a cluster shares.
+fn refuse_geo_link_without_origin<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    explicit: &ResourceOptions,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let has_origin = shard.plane.metadata().geo_topic_admission().has_origin;
+    admit_geo_link_origin(explicit, has_origin).inspect_err(|_| {
+        warn!(
+            "refusing a geo topic in the geo_link mode: this node sets no [geo] origin, and no \
+             peer can link a topic without it"
+        );
+    })
 }
 
 /// Refuse a client write to a shadow stream before it takes a replicated
@@ -735,6 +763,7 @@ where
         let patched = admitted.patched(&current)?;
         validate_local_retention(&patched)?;
         validate_read_cache(&patched)?;
+        validate_geo_mode_switch(&current, &patched)?;
     }
     if matches!(patch.target, ResourceTarget::Stream { .. })
         && admitted
@@ -1627,6 +1656,67 @@ mod tests {
             Err(IggyError::InvalidOptionValue(
                 OptionKey::TombstoneGrace.to_string()
             ))
+        );
+    }
+
+    /// A geo topic in the `geo` mode switches to `geo_tiered` on either
+    /// chain, and refuses `geo_link`. A normal topic refuses any mode.
+    #[test]
+    fn given_a_geo_topic_when_patching_its_mode_should_take_only_geo_tiered_on_either_chain() {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        commit_geo_topic(&shard, 3);
+        let sessions = root_sessions(&shard, 1);
+        let patch_mode = |topic_id: u32, geo_mode: GeoMode| {
+            let patch = TopicUpdateOptions {
+                geo_mode: Some(geo_mode),
+                ..TopicUpdateOptions::default()
+            }
+            .to_patch()
+            .expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(topic_id),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let both_chains = |body: &Bytes| {
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ());
+            (tcp, http)
+        };
+        let refused = IggyError::InvalidOptionValue(OptionKey::GeoMode.to_string());
+
+        assert_eq!(
+            both_chains(&patch_mode(1, GeoMode::GeoTiered)),
+            (Ok(()), Ok(()))
+        );
+        assert_eq!(
+            both_chains(&patch_mode(1, GeoMode::GeoLink)),
+            (Err(refused.clone()), Err(refused.clone()))
+        );
+        assert_eq!(
+            both_chains(&patch_mode(0, GeoMode::GeoTiered)),
+            (Err(refused.clone()), Err(refused))
         );
     }
 

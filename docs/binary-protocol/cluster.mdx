@@ -424,22 +424,22 @@ A metadata voter behind a configuration cut can request its next source operatio
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 uses revision 12 and skips revision 11 on purpose, because a separate change claims it. The revision 12 build uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12, 13 and 14. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 14 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 24, readers accept 21 through 24 |
+| 0 | Metadata snapshot | MessagePack version 25 before the metadata barrier and 26 after it, readers accept 21 through 26 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 before activation and 10 with a release floor, readers accept 8 through 10 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 13 requires a coordinated restart from revision 12. The client protocol adds release activation status at 0.12.5. The manage-cluster action kind is 18. Transition kinds 25 through 28 record dispatch authorization, a durable crossing, publication and the metadata barrier, respectively.
+Revision 14 requires a coordinated restart from revision 13. The client protocol adds release activation status at 0.12.5. The manage-cluster action kind is 18. Transition kinds 25 through 28 record dispatch authorization, a durable crossing, publication and the metadata barrier, respectively.
 
 Replica command 37 carries readiness challenges and replies on the current authenticated metadata link. Its sealed header identifies the sender and view. Its 92-byte body contains the generation (8 bytes), challenge (16), inventory digest (32), target level (4), boot identity (16) and disk identity (16). Both identities are zero in a challenge.
 
-The partition barrier uses command kind 12 and machine ID 6. Once the corresponding barrier crosses, metadata snapshots use format 25 and partition checkpoints use format 10.
+The partition barrier uses command kind 12 and machine ID 6. Once the corresponding barrier crosses, metadata snapshots use format 26 and partition checkpoints use format 10.
 
 The offset artifact also retains partition history, retry state and producer state. These internal readability windows do not provide migration from a 0.9 data directory. Use the [upgrade procedure](/docs/server/upgrading).
 

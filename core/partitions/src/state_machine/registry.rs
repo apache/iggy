@@ -96,6 +96,13 @@ pub trait PartitionStateMachine: Any {
     /// in [`Self::apply`] instead.
     fn snapshot_into(&self, out: &mut Vec<u8>);
 
+    /// Number of bytes written by this machine to a snapshot.
+    fn snapshot_size(&self) -> usize {
+        let mut bytes = Vec::new();
+        self.snapshot_into(&mut bytes);
+        bytes.len()
+    }
+
     /// Whether the machine holds state a command produced. One that does not
     /// writes no part into a snapshot, so a partition whose machines hold no
     /// state checkpoints and transfers byte for byte as one that registers
@@ -315,6 +322,16 @@ impl StateMachines {
         Ok(snapshot)
     }
 
+    pub(crate) fn snapshot_size(&self) -> usize {
+        super::snapshot::FIXED
+            + self
+                .machines
+                .iter()
+                .filter(|machine| machine.holds_state())
+                .map(|machine| super::snapshot::MACHINE_FIXED + machine.snapshot_size())
+                .sum::<usize>()
+    }
+
     /// [`Self::snapshot_at`] without the size bound, for state that never
     /// leaves memory.
     pub(crate) fn capture(&self, op: u64) -> StateMachineSnapshot {
@@ -323,7 +340,9 @@ impl StateMachines {
         for machine in self.machines.iter().filter(|machine| machine.holds_state()) {
             writer.machine(machine.id(), |out| machine.snapshot_into(out));
         }
-        writer.finish()
+        let snapshot = writer.finish();
+        debug_assert_eq!(snapshot.encoded_size(), self.snapshot_size());
+        snapshot
     }
 
     /// Whether every machine `snapshot` names is registered. A registered

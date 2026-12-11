@@ -1168,10 +1168,12 @@ where
         }
         self.widest_batch_bytes
             .set(self.widest_batch_bytes.get().max(batch_stats.size_bytes));
+        let end_offset = batch_stats.end_offset();
         if let Some((placement, placed_checksum)) = batch_stats.placed {
             self.take_proof_row(&batch_stats, placement, placed_checksum);
+        } else if let Some(proofs) = self.fresh_proofs.as_deref_mut() {
+            proofs.pass(batch_stats.base_offset, end_offset.saturating_add(1));
         }
-        let end_offset = batch_stats.end_offset();
         // The committed counter now names data, which is what makes
         // it pollable and persistable. Outside the recovered-offset
         // guard below: that guard only skips re-counting stats a

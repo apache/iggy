@@ -69,7 +69,7 @@ pub enum ServerError {
         found: iggy_common::StorageIncarnation,
     },
     #[error(
-        "local storage preflight requires a checkpoint with the cluster identity to verify the configured filesystem store"
+        "local storage preflight requires the cluster identity from the metadata checkpoint or committed WAL to verify the configured filesystem store"
     )]
     StoragePreflightStoreCheckpoint,
     #[error("local storage preflight timed out reading the filesystem store identity at {key}")]
@@ -599,12 +599,13 @@ pub enum ServerError {
         source: iggy_object_store::ObjectStoreError,
     },
     #[error(
-        "tiered storage cannot start: the object store took a create-only put over the \
-         existing store identity object {key:?}, so it ignores conditional creates, which \
-         uploads rely on. Point tiered_storage.backend ({backend}) and tiered_storage.endpoint \
-         at a store that refuses a create over an existing object"
+        "tiered storage cannot start: the object store ignores a conditional put under \
+         {key:?} ({source}), and uploads and partition manifests rely on both conditions. Point tiered_storage.backend ({backend}) and \
+         tiered_storage.endpoint at a store that refuses a create over an existing object \
+         and a replace of an object whose etag changed: If-None-Match and If-Match on s3, \
+         ifGenerationMatch on gcs"
     )]
-    TieredStorageConditionalCreate {
+    TieredStorageConditionalWrites {
         key: String,
         backend: configs::tiered_storage::TieredStorageBackend,
         #[source]
@@ -639,6 +640,11 @@ pub enum ServerError {
     GeoPeer { origin: String, reason: String },
     #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
     GeoPeerCopy { origin: String, reason: String },
+    #[error("the resolver of the geo peers' links cannot start")]
+    GeoLinkResolver {
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A storage format marker as a refusal prints it, `None` for no marker

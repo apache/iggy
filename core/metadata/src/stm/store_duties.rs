@@ -304,14 +304,16 @@ impl ClusterState {
 }
 
 impl StreamsInner {
-    /// Whether a topic keeps data in the store: it tiers, or places its batches.
+    /// Whether a topic keeps data in the store: it tiers, or it is a geo topic
+    /// in the `geo` or the `geo_tiered` mode, which keeps its long-term
+    /// segments there whichever mode it writes in now.
     #[must_use]
     pub fn keeps_store_data(&self) -> bool {
         self.items
             .iter()
             .flat_map(|(_, stream)| stream.topics.iter())
             .any(|(_, topic)| {
-                topic.resolved.tiered_storage || topic.resolved.runtime.places_batches
+                topic.resolved.tiered_storage || topic.resolved.runtime.keeps_long_term_log()
             })
     }
 

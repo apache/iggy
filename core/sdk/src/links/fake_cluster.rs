@@ -338,6 +338,13 @@ impl FakeCluster {
                     .then(|| BindSessionRequest::decode_from(&body).ok())
                     .flatten()
                     .map(|bind| bind.identity.session);
+                let version = self.protocol_version.load(Ordering::Acquire);
+                let incompatible = matches!(code, LOGIN_REGISTER_CODE | BIND_SESSION_CODE)
+                    && iggy_binary_protocol::ClientVersionInfo::decode(&body).is_ok_and(
+                        |(info, _)| {
+                            info.protocol_version & !iggy_binary_protocol::ROUTES_BY_EPOCH > version
+                        },
+                    );
                 let username = register_username(code, &body);
                 // The server refuses a fetch that does not validate, for example a fetch from a
                 // start other than an offset or `Next`.
@@ -351,7 +358,21 @@ impl FakeCluster {
                         body,
                     },
                 ));
-                let answer = if invalid {
+                if incompatible && code == LOGIN_REGISTER_CODE {
+                    let header = EvictionHeader::incompatible_protocol(
+                        0,
+                        0,
+                        0,
+                        request.client,
+                        version,
+                        iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
+                    );
+                    let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
+                    return;
+                }
+                let answer = if incompatible {
+                    Answer::Refuse(IggyError::IncompatibleProtocolVersion(0, 0, 0))
+                } else if invalid {
                     Answer::Refuse(IggyError::InvalidCommand)
                 } else {
                     self.answer(

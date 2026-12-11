@@ -36,6 +36,7 @@ use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
 use async_broadcast::{Receiver, Sender};
 use futures::{FutureExt, future::join_all};
+use iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
 use iggy_binary_protocol::requests::system::{
@@ -716,6 +717,9 @@ impl LinksShared {
         self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
+        if !self.session.epoch().bound {
+            self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
+        }
         if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
             if failure.link_lost {
                 warn!(
@@ -993,8 +997,17 @@ impl LinksShared {
 
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
-        let declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
-        let reply = self.bind_identity(link, identity, declared).await?;
+        let mut declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = match self.bind_identity(link, identity, declared).await {
+            Err(IggyError::IncompatibleProtocolVersion(..))
+                if declared != IGGY_PROTOCOL_VERSION_MIN =>
+            {
+                declared = IGGY_PROTOCOL_VERSION_MIN;
+                self.session.record_protocol(declared);
+                self.bind_identity(link, identity, declared).await?
+            }
+            result => result?,
+        };
         let version = SessionOwner::server_protocol(reply.server_protocol_version);
         if version != declared {
             self.bind_identity(link, identity, version).await?;

@@ -156,6 +156,7 @@ run_case() {
 
 build_historical 10 'v0.2.1-edge.4^'
 build_historical 12 v0.2.1-edge.4
+build_historical 13 ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest'
 settle_source_segments 10
 settle_source_segments 12
 use_baseline 10 seed-10
@@ -210,18 +211,23 @@ export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
 run_case 'Revision 8 to candidate bound-learner restart' "$repo" "$candidate_target" "$learner"
 run_case 'Revision 8 to candidate checkpointed learner restart' "$repo" "$candidate_target" "$checkpointed_learner"
 run_case 'Revision 8 to candidate cancelled and expired grants' "$repo" "$candidate_target" "$refused_grants"
-run_case 'Candidate origin move with revision 8 shadow' "$repo" "$candidate_target" "$fixed_geo"
-run_case 'Revision 8 shadow first adopting a grown candidate topic' "$repo" "$candidate_target" "$first_geo"
+export AUDIT_NEW_SERVER="$scratch/12/target/debug/iggy-server"
+export AUDIT_NEW_CONFIG="$scratch/12/core/server/config.toml"
+run_case 'Revision 12 origin move with revision 8 shadow' "$repo" "$candidate_target" "$fixed_geo"
+run_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$repo" "$candidate_target" "$first_geo"
 run_case 'Revision 8 existing shadow staying at its original partition count' "$repo" "$candidate_target" "$existing_geo"
+export AUDIT_NEW_SERVER="$candidate_target/debug/iggy-server"
+export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
 export AUDIT_OLD_SERVER="$scratch/10/target/debug/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/10/core/server/config.toml"
 run_case 'Revision 10 to candidate three-voter restart' "$repo" "$candidate_target" "$voters"
 
 export AUDIT_OLD_SERVER="$scratch/12/target/debug/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
+run_case 'Candidate preflight and restart of stopped revision 12 voters' "$repo" "$candidate_target" \
+  'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
 run_case 'Revision 12 to candidate interrupted partition move' "$repo" "$candidate_target" "$cut"
 run_case 'Revision 12 to candidate returning retired disk' "$repo" "$candidate_target" "$retired"
-run_case 'Revision 12 shadow follows candidate origin growth' "$repo" "$candidate_target" "$growth_geo"
 export AUDIT_NEW_SERVER="$AUDIT_OLD_SERVER"
 export AUDIT_NEW_CONFIG="$AUDIT_OLD_CONFIG"
 run_case 'Revision 12 same-build interrupted partition move' "$repo" "$candidate_target" "$cut"
@@ -234,10 +240,17 @@ export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
 export AUDIT_NEW_SERVER="$candidate_target/debug/iggy-server"
 export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
 AUDIT_OLD_REVISION=12 AUDIT_NEW_REVISION="$candidate_wire" \
+  run_case 'Authenticated revision 12 and candidate replica links' "$repo" "$candidate_target" "$links"
+export AUDIT_OLD_SERVER="$scratch/13/target/debug/iggy-server"
+export AUDIT_OLD_CONFIG="$scratch/13/core/server/config.toml"
+run_case 'Revision 13 shadow follows candidate origin growth' "$repo" "$candidate_target" "$growth_geo"
+run_case 'Candidate origin move with revision 13 shadow' "$repo" "$candidate_target" "$fixed_geo"
+run_case 'Revision 13 shadow first adopting a grown candidate topic' "$repo" "$candidate_target" "$first_geo"
+AUDIT_OLD_REVISION=13 AUDIT_NEW_REVISION="$candidate_wire" \
   run_case 'Authenticated previous-release and candidate replica links' "$repo" "$candidate_target" "$links"
-run_case 'Revision 12 reopens candidate source-level writes' "$repo" "$candidate_target" \
+run_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
   "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
-run_case 'Revision 12 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
+run_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
   "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
 for case in \
   given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
@@ -250,11 +263,11 @@ for case in \
   run_case "$case" "$repo" "$candidate_target" "$activation::$case" "" active
 done
 
-if [[ $passed_cases != 33 || $refused_cases != 1 ]]; then
+if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
   echo "Incomplete scaling compatibility matrix: $passed_cases passed, $refused_cases expected refusals" >&2
   exit 1
 fi
-report 'Scaling compatibility matrix passed (34 exact test executions, including one expected refusal and eight replica-link assignments).'
+report 'Scaling compatibility matrix passed (38 exact test executions, including one expected refusal and twelve replica-link assignments).'
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   echo 'passed' >"$RUNNER_TEMP/scaling-compat-result"
 fi

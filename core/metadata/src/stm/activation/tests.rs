@@ -20,7 +20,7 @@ use crate::impls::metadata::IggySnapshot;
 use crate::stm::ApplyContext;
 use crate::stm::cluster::tests::{
     STATIC_ROSTER, apply_at, cancel, client, learner_fixture, movable, move_partition, promote,
-    reply, report,
+    publish, remove_voter, reply, report,
 };
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::{
@@ -586,6 +586,32 @@ fn given_activation_intent_when_scaling_should_allow_promotion_after_cancellatio
         0
     );
     assert_eq!(promote(&mut inner, 23, &[3], 0).code, 0);
+}
+
+#[test]
+fn given_a_removed_voter_with_a_bound_admission_when_activating_should_exclude_its_disk() {
+    let mut inner = learner_fixture();
+    reply(&promote(&mut inner, 20, &[3], 0));
+    publish(&mut inner, 20, &[(3, 0x13)], 0);
+    reply(&remove_voter(&mut inner, 25, 3, 0));
+    publish(&mut inner, 25, &[], 0);
+    assert!(
+        inner
+            .cluster
+            .bound_nodes()
+            .any(|admission| admission.slot.get() == 3)
+    );
+    let request = activate(91, inner.cluster.revision);
+    reply(&apply_at(&mut inner, &request, client(30)));
+    let operation = inner.cluster.activation.active().unwrap();
+    assert!(
+        operation
+            .metadata_group()
+            .unwrap()
+            .participants
+            .iter()
+            .all(|member| member.slot != 3)
+    );
 }
 
 #[test]

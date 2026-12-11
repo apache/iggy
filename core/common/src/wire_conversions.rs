@@ -26,12 +26,13 @@ use crate::{
     ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission,
     ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
-    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
-    ClusterMetadata, ClusterMetadataTransition, ClusterMutation, ClusterNode, ClusterNodeEndpoint,
-    ClusterNodeId, ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation,
-    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice,
-    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase,
-    ClusterPlacementStatus, ClusterReachability, ClusterRequestId, ClusterStoreBlocker, Consumer,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataTransition,
+    ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole,
+    ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, ClusterUid, Consumer,
     ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
     ConsumerOffsetInfo, EvacuateClusterNode, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue,
     IdKind, Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, MaintainClusterNode,
@@ -80,6 +81,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 };
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -535,6 +537,27 @@ impl TryFrom<ClusterMetadataResponse> for ClusterMetadata {
             name: w.name,
             nodes,
         })
+    }
+}
+
+impl From<ClusterIdentityResponse> for ClusterIdentity {
+    fn from(wire: ClusterIdentityResponse) -> Self {
+        Self {
+            name: wire.name,
+            geo_origin: Some(wire.geo_origin).filter(|origin| !origin.is_empty()),
+            cluster_uid: wire.cluster_uid.map(ClusterUid::from),
+        }
+    }
+}
+
+impl From<ClusterIdentity> for ClusterIdentityResponse {
+    fn from(identity: ClusterIdentity) -> Self {
+        Self {
+            name: identity.name,
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            cluster_uid: identity.cluster_uid.map(u128::from),
+            predecessors: Vec::new(),
+        }
     }
 }
 
@@ -1028,6 +1051,13 @@ impl From<&PromoteMetadataVoters> for ManageClusterRequest {
     }
 }
 
+mirror_wire_enum!(
+    ClusterActivationBlockerReason,
+    WireActivationBlockerReason,
+    Readiness,
+    DurableCrossing
+);
+
 impl TryFrom<WireActivationStatus> for ClusterActivationStatus {
     type Error = IggyError;
 
@@ -1035,16 +1065,8 @@ impl TryFrom<WireActivationStatus> for ClusterActivationStatus {
         let blocker = activation
             .blocker
             .map(|blocker| {
-                let reason = match blocker.reason {
-                    WireActivationBlockerReason::Readiness => {
-                        ClusterActivationBlockerReason::Readiness
-                    }
-                    WireActivationBlockerReason::DurableCrossing => {
-                        ClusterActivationBlockerReason::DurableCrossing
-                    }
-                };
                 Ok::<_, IggyError>(ClusterActivationBlocker {
-                    reason,
+                    reason: blocker.reason.into(),
                     namespace: blocker.namespace,
                     incarnation: blocker.incarnation,
                     configuration_epoch: blocker.configuration_epoch,

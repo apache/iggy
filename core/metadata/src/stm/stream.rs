@@ -81,7 +81,7 @@ use iggy_binary_protocol::{WireIdentifier, WireName};
 use iggy_common::{
     IggyTimestamp, NodeStats, NodeStatsSample, PartitionStats, ResourceOptions, StorageIncarnation,
     StreamStats, TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType,
-    store_fixed_durability,
+    fix_options_by_mode,
 };
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,7 @@ use std::time::Instant;
 mod groups;
 mod handlers;
 mod lookups;
+pub use lookups::{GeoLinkHolder, LinkedShadowSource};
 mod partition_queries;
 mod replication;
 #[cfg(any(test, feature = "simulator"))]
@@ -640,7 +641,7 @@ impl Topic {
     /// the durability that the topic's mode fixes.
     pub fn set_options(&mut self, mut options: ResourceOptions) {
         self.resolved =
-            store_fixed_durability(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
+            fix_options_by_mode(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
         self.options = options;
     }
 
@@ -651,10 +652,26 @@ impl Topic {
     }
 
     /// Whether the deletes of removed incarnations leave the objects of the
-    /// topic's partitions alone. A geo topic's objects wait for the topic's
-    /// tombstone, and a shadow topic keeps none in this cluster's store.
+    /// topic's partitions alone. The objects of a geo topic that places its
+    /// batches wait for the topic's tombstone, because its peers read them,
+    /// and a shadow topic that reads its peer's store keeps none in this
+    /// cluster's store. A geo topic in the `geo_link` mode and a linked
+    /// shadow topic tier their own logs into this cluster's store, where no
+    /// peer reads them, so their objects go with the incarnation.
     #[must_use]
     pub fn skips_object_deletes(&self) -> bool {
+        (self.is_geo() && !self.resolved.runtime.geo_link_origin)
+            || self.shadow.is_some_and(|shadow| !shadow.is_linked())
+    }
+
+    /// Whether every partition of the topic carries one incarnation, the
+    /// revision of its first partition. The peers address the partitions of
+    /// a geo topic in any mode under one incarnation: in its store, in its
+    /// positions, and in the fence of the reads of a link. A shadow topic
+    /// keeps the same shape. Neither deletes a partition, so no partition id
+    /// comes back under it.
+    #[must_use]
+    pub fn shares_one_incarnation(&self) -> bool {
         self.is_geo() || self.shadow.is_some()
     }
 
@@ -1346,6 +1363,9 @@ define_state! {
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
         // The membership revision, the admission operations and their requests.
         pub cluster: ClusterState,
+        // The clusters whose geo topics a recovery restored, kept after
+        // those topics are gone.
+        pub predecessors: BTreeSet<u128>,
         // Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         // Locations are (stream, topic, group, member); never persisted.
@@ -1455,6 +1475,10 @@ pub enum PartitionChangeKind {
     /// The partition's topic turned tiered storage on, so every replica of
     /// the partition starts its chain file.
     TieringEnabled,
+    /// The partition's geo topic switched between `geo` and `geo_tiered`, so
+    /// the replica that leads the partition writes its next sends the other
+    /// way.
+    GeoModeSwitched,
     /// A move named another voter configuration for the partition.
     Reconfigured,
 }
@@ -2250,6 +2274,13 @@ pub struct StreamsSnapshot {
     /// this list. Its streams are in `items`, which is what an empty list says.
     #[serde(default)]
     pub segments: Vec<StreamSegmentRef>,
+    /// The clusters whose geo topics a recovery restored, kept after those
+    /// topics are gone.
+    ///
+    /// `#[serde(default)]` because a section of an earlier format ends ahead
+    /// of it.
+    #[serde(default)]
+    pub predecessors: BTreeSet<u128>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -2287,6 +2318,7 @@ pub struct StreamsCapture {
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
     pub(crate) segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
 }
 
 impl StreamsInner {
@@ -2313,6 +2345,7 @@ impl StreamsInner {
             retired_origins: self.retired_origins.clone(),
             cluster: self.cluster.clone(),
             segments: Vec::new(),
+            predecessors: self.predecessors.clone(),
         }
     }
 
@@ -2349,7 +2382,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 7;
+const STREAMS_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -2361,7 +2394,7 @@ const KEYED_FIELDS: usize = 2;
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
 /// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
-/// membership and the segment list.
+/// membership, the segment list and the predecessors.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2379,6 +2412,7 @@ pub(crate) struct StreamsEncoder {
     cluster: ClusterState,
     /// One entry for each segment file, so the last step writes them whole.
     segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
     headers_written: bool,
 }
 
@@ -2392,6 +2426,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
             headers_written: false,
         }
     }
@@ -2426,6 +2461,7 @@ impl StreamsEncoder {
         encode_value(out, &self.retired_origins)?;
         encode_value(out, &self.cluster)?;
         encode_value(out, &self.segments)?;
+        encode_value(out, &self.predecessors)?;
         Ok(false)
     }
 }
@@ -2700,6 +2736,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
         }
     }
 }
@@ -2960,7 +2997,7 @@ impl StreamsInner {
                     stats_registry.topic(slab_key, topic_slab_key, stream_stats.clone());
                 let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
                 let mut options = topic_snap.options;
-                let resolved = store_fixed_durability(
+                let resolved = fix_options_by_mode(
                     &mut options,
                     topic_snap.shadow.map(|shadow| shadow.geo_mode),
                 );
@@ -3066,6 +3103,7 @@ impl StreamsInner {
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
             cluster: snapshot.cluster,
+            predecessors: snapshot.predecessors,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

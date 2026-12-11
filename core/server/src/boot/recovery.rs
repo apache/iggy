@@ -262,7 +262,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: TopicRuntimeOptions::from_resource_options(&topic.options),
+                            runtime: topic.resolved.runtime,
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption

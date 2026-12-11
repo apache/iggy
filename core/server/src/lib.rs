@@ -57,6 +57,7 @@ pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
+pub(crate) mod fetch_chains;
 pub(crate) mod namespace;
 pub(crate) mod pat;
 pub(crate) mod reply_frame;
@@ -74,12 +75,16 @@ pub(crate) mod wire;
 pub(crate) mod http;
 
 // background: per-shard maintenance loops.
+pub(crate) mod geo_links;
 pub(crate) mod geo_passes;
 pub use geo_passes::GeoPasses;
 pub(crate) mod geo_peers;
 pub use geo_peers::{ServedPeer, serve_peers};
 pub(crate) mod geo_topics;
 pub(crate) mod incarnation_deletes;
+pub(crate) mod link_positions;
+pub(crate) mod link_shadow;
+pub(crate) mod link_topics;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;

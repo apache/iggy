@@ -81,13 +81,13 @@ Scaling follows a fixed order. To scale out, admit the node as a learner, promot
 
 Call the Rust method `activate_release(&ActivateRelease { request_id, expected_revision, source_level: 1, target_level: 2 })` or send `POST /cluster/activations` with those four fields. In JSON, encode the request ID as a 32-digit hexadecimal string. Read the expected revision from cluster members. Keep the request and retry it unchanged if the reply is lost. Read the returned operation ID with `get_cluster_operation`. Binary clients need protocol 0.12.5 to read activation status.
 
-If stored data needs a store root and no node claims it, activation returns `ClusterStoreAuthorityUnknown` (15056). After dispatch is authorized, cancellation returns `ClusterActivationCancellationClosed` (15055).
+If stored data needs a store root and no node claims it, activation returns `ClusterStoreAuthorityUnknown` (15056). While the intent is pending, call `cancel_cluster_admission` with its operation ID, a new request ID and the expected revision, or send `POST /cluster/operations/{operation_id}/cancel`. Retry a lost cancellation reply with the same request ID and expected revision. After dispatch is authorized, cancellation returns `ClusterActivationCancellationClosed` (15055).
 
 The operation waits for authenticated readiness from the frozen participants. Error 15053 (`ClusterActivationRequiresAuth`) means the cluster needs authenticated replica links.
 
 While activation is pending or in progress, membership changes and catalog changes such as creating topics or changing partition assignments fail with `ClusterOperationActive` (15002). Applications that create topics on demand can retry after the operation finishes or is cancelled. Partition truncation can continue. Finish open placement, voter, and lifecycle changes before activation.
 
-If a disk goes offline after dispatch, bring that same disk back so it can report its durable checkpoint. Voter removal requires a node to shed its partition copies and store duties first. A replacement disk cannot acknowledge the original disk's barrier. For permanent loss, see the [revision 12 to 13 recovery procedure](/docs/server/upgrading#upgrade-from-replica-wire-revision-12-to-13).
+If a disk goes offline after dispatch, bring that same disk back so it can report its durable checkpoint. Voter removal requires a node to shed its partition copies and store duties first. A replacement disk cannot acknowledge the original disk's barrier. For permanent loss, see the [revision 13 to 14 recovery procedure](/docs/server/upgrading#upgrade-from-replica-wire-revision-13-to-14).
 
 Operation status reports the number of groups with durable receipts from every participant, the total groups, the blocking disk when known, and history capacity. Each group in an activation page has an `activation` field. Its `barrier_op` is zero until the barrier is recorded, and `crossed` becomes true once every frozen participant has reported its checkpoint.
 
