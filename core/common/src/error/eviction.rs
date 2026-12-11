@@ -38,6 +38,10 @@ use super::iggy_error::IggyError;
 /// `EvictionHeader`, the SDK by wire offset off an unaligned buffer - then grade
 /// through here so the mappings cannot drift apart.
 #[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the Go and .NET drift tests pin unknown reason bytes to this catch-all"
+)]
 pub const fn eviction_reason_to_error(
     reason: EvictionReason,
     server_protocol_version: u32,
@@ -66,11 +70,6 @@ pub const fn eviction_reason_to_error(
             }
         }
         EvictionReason::MalformedLogin => IggyError::InvalidFormat,
-        EvictionReason::Reserved
-        | EvictionReason::ClientReleaseTooLow
-        | EvictionReason::ClientReleaseTooHigh
-        | EvictionReason::InvalidRequestOperation
-        | EvictionReason::InvalidRequestBody
-        | EvictionReason::InvalidRequestBodySize => IggyError::InvalidCommand,
+        _ => IggyError::InvalidCommand,
     }
 }
