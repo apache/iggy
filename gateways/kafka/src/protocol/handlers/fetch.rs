@@ -562,9 +562,10 @@ impl<'a> Fetch<'a> {
     /// passes. Holds no slot while it waits.
     ///
     /// Each probe interval of the board, [`PROBE_INTERVAL`] by default, a round probes the next
-    /// [`MAX_ROUND_TOPICS`] topics. A gateway write to a topic probes it at once. A record that the
-    /// record watch of a topic sees past a partition that waits wakes it with no probe, and a
-    /// write to another partition wakes nothing. A topic not probed keeps its last probe.
+    /// [`MAX_ROUND_TOPICS`] topics. A gateway write to a topic probes it at once, unless a record
+    /// wait in Iggy covers the Fetch there. A record that the record watch of a topic sees past a
+    /// partition that waits wakes it with no probe, and a write to another partition wakes
+    /// nothing. A topic not probed keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
@@ -635,10 +636,19 @@ impl<'a> Fetch<'a> {
             // The probes in hand already fell short, so only a raised watermark can make the
             // first look ready. Their size estimate can reach `min_bytes` while the read did not.
             let first = matches!(cause, Woke::Missed);
-            // A write needs a probe that started after it. A round needs one newer than the last.
+            // A write needs a probe that started after it, unless a record wait covers the Fetch
+            // there or handed it records already: the wait reads the records of the write and
+            // wakes it with them. A round needs a probe newer than the last.
             let due = match cause {
                 Woke::Missed | Woke::Seen => Vec::new(),
-                Woke::Written(written) => written,
+                Woke::Written(written) => written
+                    .into_iter()
+                    .filter(|(topic, _)| {
+                        !waits
+                            .get(topic)
+                            .is_some_and(|wait| wait.covered() || wait.has_pages())
+                    })
+                    .collect(),
                 Woke::Round => {
                     turn += 1;
                     let since = board.recent(Instant::now());

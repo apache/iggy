@@ -21,7 +21,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -168,6 +168,11 @@ struct Topic {
     seen: Mutex<HashMap<u32, (SeenEnd, Instant)>>,
     /// Whether a record watch of the topic runs. See [`ProbeBoard::watch`].
     watched: AtomicBool,
+    /// The start of the record wait in Iggy on each partition, and the id of its cover. See
+    /// [`TopicWatch::cover`].
+    covers: Mutex<HashMap<u32, (u64, u64)>>,
+    /// The id of the next cover.
+    next_cover: AtomicU64,
 }
 
 impl Topic {
@@ -443,6 +448,35 @@ impl WaitGuard {
         &self.partitions
     }
 
+    /// Whether a record wait in Iggy covers each partition of this wait: it waits there from the
+    /// offset of this wait or below, so it reads the next record there and wakes the Fetch with
+    /// it. See [`TopicWatch::cover`].
+    #[must_use]
+    pub fn covered(&self) -> bool {
+        let covers = self
+            .topic
+            .covers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let covered = self.partitions.iter().all(|from| {
+            covers
+                .get(&from.partition)
+                .is_some_and(|&(start, _)| start <= from.offset)
+        });
+        drop(covers);
+        covered
+    }
+
+    /// Whether a record wait handed this wait records that it did not take yet.
+    #[must_use]
+    pub fn has_pages(&self) -> bool {
+        !self
+            .pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// The records that record waits read for this wait so far, by partition, the newest of
     /// each. Takes them, so the next call returns only newer ones.
     #[must_use]
@@ -601,6 +635,28 @@ impl TopicWatch {
         self.topic.new_waits.notified()
     }
 
+    /// Marks each partition of `starts` as covered by a record wait in Iggy from its start, until
+    /// the returned cover drops. A write through this gateway then wakes no Fetch that the wait
+    /// covers, since the wait reads the records of the write. See [`WaitGuard::covered`].
+    #[must_use]
+    pub fn cover(&self, starts: &[(u32, u64)]) -> Cover {
+        let id = self.topic.next_cover.fetch_add(1, Ordering::Relaxed);
+        let mut covers = self
+            .topic
+            .covers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &(partition, start) in starts {
+            let _ = covers.insert(partition, (start, id));
+        }
+        drop(covers);
+        Cover {
+            topic: Arc::clone(&self.topic),
+            id,
+            partitions: starts.iter().map(|&(partition, _)| partition).collect(),
+        }
+    }
+
     /// Hands each page in `pages` to the Fetches that wait on its partition, in the same history,
     /// from an offset in the page, so they serve its records with no poll. Call it before
     /// [`Self::observe`] wakes them. A newer page of a partition replaces an older one.
@@ -690,6 +746,29 @@ impl TopicWatch {
         }
         self.released.store(true, Ordering::SeqCst);
         true
+    }
+}
+
+/// The partitions that one record wait in Iggy covers, until it drops. See [`TopicWatch::cover`].
+pub struct Cover {
+    topic: Arc<Topic>,
+    id: u64,
+    partitions: Vec<u32>,
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        let mut covers = self
+            .topic
+            .covers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for partition in &self.partitions {
+            // A newer wait of the partition covers it now.
+            if covers.get(partition).is_some_and(|&(_, id)| id == self.id) {
+                let _ = covers.remove(partition);
+            }
+        }
     }
 }
 
@@ -1202,6 +1281,32 @@ mod tests {
         let pages = wait.take_pages();
         let page = pages.get(&0).expect("a page of partition 0");
         assert_eq!((page.first, page.next), (4, 7));
+    }
+
+    #[tokio::test]
+    async fn given_a_record_wait_in_flight_should_cover_only_the_fetches_at_or_past_its_start() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let at_start = board.wait_on("a", vec![from(0, 5)], &wake());
+        let past = board.wait_on("a", vec![from(0, 9)], &wake());
+        let below = board.wait_on("a", vec![from(0, 4)], &wake());
+        let two = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake());
+        assert!(!at_start.covered(), "no wait in flight");
+
+        let cover = watch.cover(&[(0, 5)]);
+        assert!(at_start.covered());
+        assert!(past.covered());
+        assert!(!below.covered(), "the wait reads nothing below its start");
+        assert!(!two.covered(), "no wait on partition 1");
+
+        let newer = watch.cover(&[(0, 3)]);
+        drop(cover);
+        assert!(
+            below.covered(),
+            "the end of the older wait leaves the newer one"
+        );
+        drop(newer);
+        assert!(!at_start.covered(), "the last wait ended");
     }
 
     #[tokio::test(start_paused = true)]

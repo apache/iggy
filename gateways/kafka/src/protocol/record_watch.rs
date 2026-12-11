@@ -46,7 +46,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::bridge::iggy_bridge::Arrivals;
 use crate::bridge::{BridgeError, IggyBridge};
-use crate::protocol::probe_board::{Floor, ProbeBoard, TopicWatch};
+use crate::protocol::probe_board::{Cover, Floor, ProbeBoard, TopicWatch};
 
 /// The longest one wait in Iggy lasts. Iggy shortens a longer one to its own maximum, 30 s by
 /// default.
@@ -251,6 +251,8 @@ struct Waiting {
     /// The offset that the wait starts each partition at.
     starts: HashMap<u32, u64>,
     abort: AbortHandle,
+    /// Covers the partitions on the board while the wait runs.
+    _cover: Cover,
 }
 
 /// What the watch knows of one partition, besides the ends on the board.
@@ -301,6 +303,7 @@ impl Watcher {
         let mut arm = Arm {
             source,
             topic,
+            watch,
             tasks,
             spare,
             shares,
@@ -539,6 +542,7 @@ impl Watcher {
 struct Arm<'a, 'p, S> {
     source: &'a S,
     topic: &'a str,
+    watch: &'p TopicWatch,
     tasks: &'p FuturesUnordered<Task<'a>>,
     spare: &'p mut Option<Place>,
     shares: &'p Arc<Semaphore>,
@@ -626,11 +630,13 @@ impl Group {
         arm.tasks.push(Box::pin(
             wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
         ));
+        let cover = arm.watch.cover(&starts);
         // Dropping the wait in flight cancels it.
         self.waiting = Some(Waiting {
             id,
             starts: starts.into_iter().collect(),
             abort,
+            _cover: cover,
         });
         held_until
     }

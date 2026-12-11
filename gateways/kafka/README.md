@@ -843,7 +843,8 @@ Limits:
   After that, Fetch polls it and the log warns once. Counters that drift read the same way.
   `ListOffsets` answers 6 for it all along, and warns too.
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
-  Produce that ends during the Fetch's first read.
+  Produce that ends during the Fetch's first read. Where a record wait covers the Fetch, the wait
+  reads the records of the Produce and hands them over, so the Fetch neither probes nor polls.
 - Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
   soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
