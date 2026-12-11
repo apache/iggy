@@ -67,7 +67,7 @@ use crate::boot::threads::{
 };
 use crate::boot::topology::{
     RosterCells, TcpTopology, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
-    warn_listeners_off_roster_ip,
+    warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
@@ -203,6 +203,16 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                     identity.storage_incarnation
                 });
             config.cluster.nodes = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+            if config.cluster.join.enabled
+                && let Some(admission) =
+                    crate::join::inspect_join_record(&config, Some(node)).await?
+                && let Some(voters) = admission.configuration
+            {
+                config
+                    .validate_formation(voters.released_slots)
+                    .map_err(ServerError::Config)?;
+                return Ok(config);
+            }
         }
     }
     config.validate().map_err(ServerError::Config)?;
@@ -1166,7 +1176,7 @@ async fn resolve_topology_and_record(
     let recorded =
         metadata_bootstrap::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
     if shard_id == 0 {
-        warn_listeners_off_roster_ip(&topology, config);
+        warn_listener_bindings(&topology, config);
     }
     Ok((topology, recorded))
 }
@@ -1780,14 +1790,15 @@ async fn wire_metadata_owner(
                 topology.admission.as_ref().and_then(|record| {
                     record.configuration.as_ref().map(|group| {
                         (
-                            record.operation_id,
+                            record.directory_revision,
+                            group.released_slots,
                             group
                                 .members
                                 .iter()
                                 .filter(|peer| {
                                     !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
                                 })
-                                .copied()
+                                .cloned()
                                 .collect(),
                         )
                     })
@@ -1801,15 +1812,9 @@ async fn wire_metadata_owner(
                 .map_or(StorageIncarnation::UNBOUND, |identity| {
                     identity.storage_incarnation
                 });
-        let static_endpoints = topology
-            .peers
-            .iter()
-            .copied()
-            .chain(
-                topology
-                    .replica_listen_addr
-                    .map(|address| (topology.self_replica_id, address)),
-            )
+        let static_endpoints = config
+            .cluster
+            .roster_replica_endpoints()
             .map(|(slot, endpoint)| {
                 let certificate = bus
                     .replica_handshake_ctx()

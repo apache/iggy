@@ -21,13 +21,15 @@ use super::defaults::SERVER_CONFIG;
 use crate::ConfigurationError;
 use crate::http::HttpJwtConfig;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
+use iggy_common::ReplicaEndpoint;
+pub use iggy_common::{AdvertisedAddress, AdvertisedAddressError};
 use iggy_common::{IggyDuration, JoinGrantSecret, Validatable};
 use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::cmp::Reverse;
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -115,13 +117,6 @@ const MIN_SHARED_SECRET_LEN: usize = 32;
 
 /// Length of a join secret in its text form: 32 bytes as hex.
 const JOIN_SECRET_HEX_LEN: usize = 64;
-
-/// DNS caps a full name at 255 octets on the wire, which leaves 253
-/// characters of presentation text (RFC 1035).
-const MAX_HOSTNAME_LEN: usize = 253;
-
-/// Per-label limit from RFC 1035.
-const MAX_HOSTNAME_LABEL_LEN: usize = 63;
 
 #[expect(
     clippy::unwrap_used,
@@ -564,13 +559,13 @@ pub struct ClusterJoinConfig {
     /// Requires `cluster.auth.enabled`.
     #[serde(default)]
     pub enabled: bool,
-    /// Replica addresses (`ip:port`, literal IP) of running members, tried in order.
+    /// Replica addresses (`host:port`, literal IP or DNS name) of running members, tried in order.
     #[serde(default)]
     pub seeds: Vec<String>,
     /// Id of the admission operation an operator created for this node.
     #[serde(default)]
     pub operation_id: u64,
-    /// Replica address (`ip:port`, literal IP) this node binds and peers dial.
+    /// Admitted replica endpoint (`host:port` or `[IPv6]:port`).
     #[serde(default)]
     pub endpoint: String,
     /// Admission secret, 64 hex characters, needed only until the node is
@@ -582,12 +577,12 @@ pub struct ClusterJoinConfig {
 }
 
 impl ClusterJoinConfig {
-    /// The seeds as socket addresses, in configured order.
+    /// The seeds as logical endpoints, in configured order.
     ///
     /// # Errors
     ///
-    /// A seed that is not a literal `ip:port` with a nonzero port.
-    pub fn seed_addresses(&self) -> Result<Vec<SocketAddr>, ConfigurationError> {
+    /// A seed that is not a valid `host:port` with a nonzero port.
+    pub fn seed_addresses(&self) -> Result<Vec<ReplicaEndpoint>, ConfigurationError> {
         self.seeds
             .iter()
             .map(|seed| replica_address("cluster.join.seeds", seed))
@@ -598,12 +593,16 @@ impl ClusterJoinConfig {
     ///
     /// # Errors
     ///
-    /// An endpoint that is not a literal `ip:port` with a nonzero port.
-    pub fn endpoint_address(&self) -> Result<SocketAddr, ConfigurationError> {
+    /// An endpoint that is not a valid `host:port` with a nonzero port.
+    pub fn endpoint_address(&self) -> Result<ReplicaEndpoint, ConfigurationError> {
         replica_address("cluster.join.endpoint", &self.endpoint)
     }
 
-    fn validate(&self, cluster: &ClusterConfig) -> Result<(), ConfigurationError> {
+    fn validate(
+        &self,
+        cluster: &ClusterConfig,
+        released_slots: u32,
+    ) -> Result<(), ConfigurationError> {
         if !cluster.auth.enabled {
             eprintln!(
                 "Invalid cluster configuration: cluster.join.enabled = true requires \
@@ -636,7 +635,7 @@ impl ClusterJoinConfig {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         let mut seen = std::collections::HashSet::new();
-        if let Some(duplicate) = seeds.iter().find(|seed| !seen.insert(**seed)) {
+        if let Some(duplicate) = seeds.iter().find(|seed| !seen.insert(*seed)) {
             eprintln!("Invalid cluster configuration: cluster.join.seeds lists {duplicate} twice");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -644,7 +643,7 @@ impl ClusterJoinConfig {
         if seeds.contains(&endpoint)
             || cluster
                 .roster_replica_endpoints()
-                .any(|(_, node)| node == endpoint)
+                .any(|(slot, node)| released_slots & (1 << slot) == 0 && node == endpoint)
         {
             eprintln!(
                 "Invalid cluster configuration: cluster.join.endpoint {endpoint} is the replica \
@@ -656,23 +655,11 @@ impl ClusterJoinConfig {
     }
 }
 
-/// Parse a replica address: a literal IP, never the unspecified one, and a
-/// nonzero port. `field` names the option in the refusal.
-fn replica_address(field: &str, text: &str) -> Result<SocketAddr, ConfigurationError> {
-    let address = text.parse::<SocketAddr>().map_err(|error| {
-        eprintln!(
-            "Invalid cluster configuration: {field} '{text}' is not a literal ip:port: {error}"
-        );
+fn replica_address(field: &str, text: &str) -> Result<ReplicaEndpoint, ConfigurationError> {
+    text.parse().map_err(|error| {
+        eprintln!("Invalid cluster configuration: {field} '{text}': {error}");
         ConfigurationError::InvalidConfigurationValue
-    })?;
-    if address.ip().to_canonical().is_unspecified() || address.port() == 0 {
-        eprintln!(
-            "Invalid cluster configuration: {field} '{text}' must name a reachable address and \
-             a nonzero port"
-        );
-        return Err(ConfigurationError::InvalidConfigurationValue);
-    }
-    Ok(SocketAddr::new(address.ip().to_canonical(), address.port()))
+    })
 }
 
 /// Replica-to-replica TLS for the consensus (`tcp_replica`) port.
@@ -723,11 +710,14 @@ pub struct ClusterTlsConfig {
 pub struct ClusterNodeConfig {
     /// Name of the node, unique in the roster and not empty.
     pub name: String,
-    /// Replica-plane address, dialed verbatim by every peer, a literal IP.
-    pub ip: String,
+    /// Literal replica address. Set exactly one of ip or hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Stable DNS name resolved on each replica connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     /// Optional client-facing address: a literal IP or a DNS hostname,
-    /// validated as [`AdvertisedAddress`] at boot. Replica traffic continues
-    /// to use [`Self::ip`].
+    /// validated as [`AdvertisedAddress`] at boot. Replica traffic uses the roster host.
     #[serde(default)]
     pub advertised_address: Option<String>,
     /// Client-network-scoped overrides of [`Self::advertised_address`],
@@ -791,38 +781,75 @@ pub struct ResolvedClusterNode {
     /// Truncated, canonicalized selector networks with their parsed
     /// addresses, in declaration order.
     selectors: Vec<(IpNet, AdvertisedAddress)>,
-    /// Parsed catch-all: [`ClusterNodeConfig::advertised_address`], else the
-    /// roster [`ClusterNodeConfig::ip`]. A set `advertised_address` never
-    /// falls through to the private roster ip.
+    /// The client override or, when absent, the configured replica host.
     catch_all: AdvertisedAddress,
-    /// Parsed roster [`ClusterNodeConfig::ip`], the replica-plane dial
-    /// address.
-    replica_ip: IpAddr,
+    replica_host: AdvertisedAddress,
+}
+
+impl ClusterNodeConfig {
+    /// Validate the mutually exclusive replica host fields without resolving DNS.
+    ///
+    /// # Errors
+    /// Rejects missing, conflicting or invalid host fields.
+    pub fn replica_host(&self) -> Result<AdvertisedAddress, ConfigurationError> {
+        let invalid = |reason: std::fmt::Arguments<'_>| {
+            eprintln!(
+                "Invalid cluster configuration: node '{}': {reason}",
+                self.name
+            );
+            ConfigurationError::InvalidConfigurationValue
+        };
+        match (&self.ip, &self.hostname) {
+            (Some(value), None) => {
+                let ip = value
+                    .parse::<IpAddr>()
+                    .map_err(|error| {
+                        invalid(format_args!(
+                            "ip {value:?}: {error}. Use hostname for a DNS name"
+                        ))
+                    })?
+                    .to_canonical();
+                if ip.is_unspecified() {
+                    return Err(invalid(format_args!(
+                        "ip {value:?}: {}",
+                        AdvertisedAddressError::Unspecified
+                    )));
+                }
+                Ok(AdvertisedAddress::Ip(ip))
+            }
+            (None, Some(value)) => {
+                let host = AdvertisedAddress::replica_host(value)
+                    .map_err(|error| invalid(format_args!("hostname {value:?}: {error}")))?;
+                if matches!(host, AdvertisedAddress::Ip(_)) {
+                    return Err(invalid(format_args!(
+                        "hostname {value:?} is a literal address. Use ip"
+                    )));
+                }
+                Ok(host)
+            }
+            (None, None) => Err(invalid(format_args!("set either ip or hostname"))),
+            (Some(ip), Some(name)) => Err(invalid(format_args!(
+                "ip {ip:?} and hostname {name:?} are mutually exclusive"
+            ))),
+        }
+    }
+
+    /// The logical replica endpoint when this node has a replica port.
+    #[must_use]
+    pub fn replica_target(&self) -> Option<ReplicaEndpoint> {
+        let port = self.ports.tcp_replica?;
+        match self.replica_host().ok()? {
+            AdvertisedAddress::Ip(ip) => SocketAddr::new(ip, port).try_into().ok(),
+            AdvertisedAddress::Hostname(name) => ReplicaEndpoint::new(&name, port).ok(),
+        }
+    }
 }
 
 impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
     type Error = ConfigurationError;
 
     fn try_from(config: ClusterNodeConfig) -> Result<Self, Self::Error> {
-        let replica_ip = config.ip.parse::<IpAddr>().map_err(|error| {
-            eprintln!(
-                "Invalid cluster configuration: IP '{}' for node '{}' is not a literal IP \
-                 address: {error}; set cluster.nodes[*].advertised_address for the name clients \
-                 dial",
-                config.ip, config.name
-            );
-            ConfigurationError::InvalidConfigurationValue
-        })?;
-
-        if replica_ip.to_canonical().is_unspecified() {
-            eprintln!(
-                "Invalid cluster configuration: IP '{}' for node '{}' is the unspecified \
-                 address; declare the address peers and clients reach this node at",
-                config.ip, config.name
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
+        let replica_host = config.replica_host()?;
         let catch_all =
             match config.advertised_address.as_deref() {
                 Some(advertised_address) => advertised_address
@@ -835,7 +862,7 @@ impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
                         );
                         ConfigurationError::InvalidConfigurationValue
                     })?,
-                None => AdvertisedAddress::Ip(replica_ip.to_canonical()),
+                None => replica_host.clone(),
             };
 
         let mut selectors = Vec::with_capacity(config.advertised_addresses.len());
@@ -866,7 +893,7 @@ impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
             config,
             selectors,
             catch_all,
-            replica_ip,
+            replica_host,
         })
     }
 }
@@ -879,12 +906,10 @@ impl ResolvedClusterNode {
         &self.config
     }
 
-    /// The roster `ip` as a dialable address for the replica plane and
-    /// internal request forwarding. Never routed through the advertised
-    /// ladder: this is what servers dial, not what clients are told.
+    /// Internal destination independent of client address overrides.
     #[must_use]
-    pub const fn replica_ip(&self) -> IpAddr {
-        self.replica_ip
+    pub const fn replica_host(&self) -> &AdvertisedAddress {
+        &self.replica_host
     }
 
     /// The client-facing address for a client connecting from `client_ip`:
@@ -937,10 +962,9 @@ const fn canonical_ip_net(network: IpNet) -> IpNet {
 ///
 /// In cluster mode the roster is the single source of ports: every enabled
 /// transport needs an explicit per-node port (validated at startup, no fallback
-/// to the transport's top-level `address` port). The roster entry's `ip` is the
-/// advertised address only: tcp/ws/quic/http bind the interface from their own
-/// `address` config, and followers forward HTTP requests to the primary at
-/// `ip:http`.
+/// to the transport's top-level `address` port). Client transports bind the
+/// interface from their own `address` settings. HTTP relays dial the primary's
+/// replica host on its HTTP port.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, ConfigEnv)]
 pub struct TransportPorts {
     /// Port of the TCP client listener.
@@ -953,126 +977,6 @@ pub struct TransportPorts {
     pub websocket: Option<u16>,
     /// Dedicated port for replica-to-replica consensus traffic.
     pub tcp_replica: Option<u16>,
-}
-
-/// A validated client-facing node address: a literal IP or a DNS hostname.
-///
-/// Hostnames follow RFC 1123: ASCII letters, digits and hyphens in labels of
-/// 1-63 characters that do not start or end with a hyphen, at most
-/// `MAX_HOSTNAME_LEN` characters total, no port and no trailing dot. Names
-/// consisting solely of digits and dots are rejected as malformed IPv4 rather
-/// than accepted as hostnames, so `10.0.0.256` fails loudly instead of being
-/// handed to DNS. Hostnames normalize to lowercase and IPs to their canonical
-/// form ([`IpAddr::to_canonical`]), so textual variants of one address
-/// (`Broker.Example.COM`, `2001:DB8::1`, `[2001:db8::1]`, `::ffff:10.0.0.1`)
-/// compare equal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum AdvertisedAddress {
-    /// A literal IP address, in canonical form.
-    Ip(IpAddr),
-    /// A DNS hostname, in lowercase.
-    Hostname(String),
-}
-
-impl AdvertisedAddress {
-    /// Render `host:port` for a URL or endpoint listing, bracketing IPv6
-    /// hosts (`[::1]:8080`) so the port separator stays unambiguous.
-    #[must_use]
-    pub fn authority(&self, port: u16) -> String {
-        match self {
-            Self::Ip(ip) => SocketAddr::new(*ip, port).to_string(),
-            Self::Hostname(hostname) => format!("{hostname}:{port}"),
-        }
-    }
-
-    /// Canonicalize first, so the v4-mapped spellings of one address
-    /// (`::ffff:10.0.0.1`, `::ffff:0.0.0.0`) are the same value as their v4
-    /// form for both the comparison and the wildcard refusal.
-    const fn from_ip(ip: IpAddr) -> Result<Self, AdvertisedAddressError> {
-        let ip = ip.to_canonical();
-        if ip.is_unspecified() {
-            return Err(AdvertisedAddressError::Unspecified);
-        }
-        Ok(Self::Ip(ip))
-    }
-}
-
-impl FromStr for AdvertisedAddress {
-    type Err = AdvertisedAddressError;
-
-    fn from_str(address: &str) -> Result<Self, Self::Err> {
-        if address.is_empty() {
-            return Err(AdvertisedAddressError::Empty);
-        }
-        if let Ok(ip) = address.parse::<IpAddr>() {
-            return Self::from_ip(ip);
-        }
-        // URL-style bracketed IPv6 (`[2001:db8::1]`) is unambiguous; accept
-        // it and store the inner address.
-        if let Some(inner) = address
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            && let Ok(ip) = inner.parse::<Ipv6Addr>()
-        {
-            return Self::from_ip(IpAddr::V6(ip));
-        }
-        if let Some((host, port)) = address.rsplit_once(':') {
-            // `host:port` and `[v6]:port` are the common misconfigurations;
-            // anything else with a colon can only be a broken IPv6 literal,
-            // since ':' never appears in a hostname.
-            let bracketed_host = host.starts_with('[') && host.ends_with(']');
-            if !port.is_empty()
-                && port.bytes().all(|byte| byte.is_ascii_digit())
-                && (bracketed_host || !host.contains(':'))
-            {
-                return Err(AdvertisedAddressError::PortNotAllowed);
-            }
-            return Err(AdvertisedAddressError::MalformedIpv6);
-        }
-        if address.len() > MAX_HOSTNAME_LEN {
-            return Err(AdvertisedAddressError::HostnameTooLong {
-                length: address.len(),
-            });
-        }
-        let mut all_labels_numeric = true;
-        for label in address.split('.') {
-            if label.is_empty() {
-                return Err(AdvertisedAddressError::EmptyLabel);
-            }
-            if label.len() > MAX_HOSTNAME_LABEL_LEN {
-                return Err(AdvertisedAddressError::LabelTooLong {
-                    label: label.to_owned(),
-                });
-            }
-            if label.starts_with('-') || label.ends_with('-') {
-                return Err(AdvertisedAddressError::LabelHyphen {
-                    label: label.to_owned(),
-                });
-            }
-            if let Some(character) = label
-                .chars()
-                .find(|character| !character.is_ascii_alphanumeric() && *character != '-')
-            {
-                return Err(AdvertisedAddressError::InvalidCharacter { character });
-            }
-            all_labels_numeric &= label.bytes().all(|byte| byte.is_ascii_digit());
-        }
-        if all_labels_numeric {
-            return Err(AdvertisedAddressError::MalformedIpv4);
-        }
-        // DNS resolution is case-insensitive; normalizing here makes equality
-        // (and thus endpoint-conflict detection) case-insensitive too.
-        Ok(Self::Hostname(address.to_ascii_lowercase()))
-    }
-}
-
-impl fmt::Display for AdvertisedAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ip(ip) => write!(formatter, "{ip}"),
-            Self::Hostname(hostname) => write!(formatter, "{hostname}"),
-        }
-    }
 }
 
 /// What a topic created without a replication factor gets.
@@ -1197,92 +1101,6 @@ impl fmt::Display for ReplicationFactorDefaultError {
 
 impl std::error::Error for ReplicationFactorDefaultError {}
 
-/// Why a string is not a valid [`AdvertisedAddress`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AdvertisedAddressError {
-    /// The string is empty.
-    Empty,
-    /// The address is the unspecified address (`0.0.0.0` or `::`).
-    Unspecified,
-    /// The string carries a port.
-    PortNotAllowed,
-    /// Only digits and dots, but not a valid IPv4 address.
-    MalformedIpv4,
-    /// Contains `:`, but is not a valid IPv6 address.
-    MalformedIpv6,
-    /// The hostname is longer than 253 characters.
-    HostnameTooLong {
-        /// Length of the hostname in characters.
-        length: usize,
-    },
-    /// The hostname has an empty label: a leading, trailing or doubled dot.
-    EmptyLabel,
-    /// A label of the hostname is longer than 63 characters.
-    LabelTooLong {
-        /// The label that is too long.
-        label: String,
-    },
-    /// A label of the hostname starts or ends with a hyphen.
-    LabelHyphen {
-        /// The label with the hyphen.
-        label: String,
-    },
-    /// The hostname has a character other than an ASCII letter, a digit, `-`
-    /// or `.`.
-    InvalidCharacter {
-        /// The character that is not allowed.
-        character: char,
-    },
-}
-
-impl fmt::Display for AdvertisedAddressError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => write!(formatter, "address cannot be empty"),
-            Self::Unspecified => write!(
-                formatter,
-                "address is the unspecified address, which tells a client which interfaces this \
-                 node accepts on rather than where to reach it; declare a routable address"
-            ),
-            Self::PortNotAllowed => write!(
-                formatter,
-                "address must not include a port; each transport's port comes from its own \
-                 listener address in single-node mode and from cluster.nodes.ports in a cluster"
-            ),
-            Self::MalformedIpv4 => write!(
-                formatter,
-                "address consists only of digits and dots but is not a valid IPv4 address"
-            ),
-            Self::MalformedIpv6 => write!(
-                formatter,
-                "address contains ':' but is not a valid IPv6 address, and ':' cannot appear in a hostname"
-            ),
-            Self::HostnameTooLong { length } => write!(
-                formatter,
-                "hostname is {length} characters long; the limit is {MAX_HOSTNAME_LEN}"
-            ),
-            Self::EmptyLabel => write!(
-                formatter,
-                "hostname contains an empty label (leading, trailing, or doubled dot)"
-            ),
-            Self::LabelTooLong { label } => write!(
-                formatter,
-                "hostname label '{label}' exceeds {MAX_HOSTNAME_LABEL_LEN} characters"
-            ),
-            Self::LabelHyphen { label } => write!(
-                formatter,
-                "hostname label '{label}' cannot start or end with a hyphen"
-            ),
-            Self::InvalidCharacter { character } => write!(
-                formatter,
-                "character '{character}' is not allowed in a hostname (allowed: ASCII letters, digits, '-', '.')"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AdvertisedAddressError {}
-
 /// The cluster-wide JWT key material, when it exists: a configured `http.jwt`
 /// secret, else the cluster PSK the signing key derives from - the precedence
 /// the JWT manager applies.
@@ -1293,7 +1111,7 @@ impl std::error::Error for AdvertisedAddressError {}
 /// exactly where bearers do. Callers gate `http.enabled` themselves; this
 /// covers only the key material.
 ///
-/// Forwarding targets resolve from the roster (`ip:ports.http`); the config
+/// Forwarding targets resolve from the roster (`host:ports.http`); the config
 /// validator unconditionally requires a roster port for every enabled
 /// transport, so a forward never dials a node without a declared http port.
 pub fn http_forwarding_key_material<'a>(
@@ -1381,13 +1199,11 @@ const fn is_whole_multiple(value: Duration, unit: Duration) -> bool {
 }
 
 impl ClusterConfig {
-    /// The replica id and endpoint of each roster node with a literal IP and a replica port.
-    pub fn roster_replica_endpoints(&self) -> impl Iterator<Item = (u8, SocketAddr)> + '_ {
-        self.nodes.iter().filter_map(|node| {
-            let ip = node.ip.parse::<IpAddr>().ok()?.to_canonical();
-            let endpoint = SocketAddr::new(ip, node.ports.tcp_replica?);
-            Some((node.replica_id, endpoint))
-        })
+    /// Logical replica destinations of the validated roster.
+    pub fn roster_replica_endpoints(&self) -> impl Iterator<Item = (u8, ReplicaEndpoint)> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|node| Some((node.replica_id, node.replica_target()?)))
     }
 
     /// The first rule of the Commit heartbeat schedule these values break.
@@ -1426,6 +1242,12 @@ impl ClusterConfig {
 
 impl Validatable<ConfigurationError> for ClusterConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_formation(0)
+    }
+}
+
+impl ClusterConfig {
+    pub(super) fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.validate_repair_and_superblock_limits()?;
 
         if !self.enabled {
@@ -1439,7 +1261,7 @@ impl Validatable<ConfigurationError> for ClusterConfig {
         self.validate_auth()?;
 
         if self.join.enabled {
-            self.join.validate(self)?;
+            self.join.validate(self, released_slots)?;
         }
         self.validate_tls()
     }
@@ -1824,7 +1646,7 @@ const fn node_client_ports(node: &ClusterNodeConfig) -> [(&'static str, Option<u
 fn validate_node_ports(
     node: &ClusterNodeConfig,
     resolved: &ResolvedClusterNode,
-    used_endpoints: &mut std::collections::HashSet<SocketAddr>,
+    used_endpoints: &mut std::collections::HashSet<(AdvertisedAddress, u16)>,
 ) -> Result<(), ConfigurationError> {
     let client_ports = node_client_ports(node);
     let replica_port = ("TCP_REPLICA", node.ports.tcp_replica);
@@ -1839,14 +1661,11 @@ fn validate_node_ports(
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }
 
-            // Keyed on the canonical form, and rendered from it, so
-            // two spellings of one address ('::ffff:10.0.0.1' and
-            // '10.0.0.1') cannot claim the same port twice and an IPv6
-            // endpoint reads back with its port separable.
-            let endpoint = SocketAddr::new(resolved.replica_ip().to_canonical(), port);
-            if !used_endpoints.insert(endpoint) {
+            let host = resolved.replica_host();
+            if !used_endpoints.insert((host.clone(), port)) {
                 eprintln!(
-                    "Invalid cluster configuration: port conflict - {endpoint} is already bound (node '{}', transport {name})",
+                    "Invalid cluster configuration: port conflict - {} is already bound (node '{}', transport {name})",
+                    host.authority(port),
                     node.name
                 );
                 return Err(ConfigurationError::InvalidConfigurationValue);
@@ -1951,7 +1770,7 @@ fn collect_advertised_endpoints<'roster>(
 /// One advertised client endpoint and the clients it wins, pooled by
 /// [`ClusterConfig::validate`] so selectors and catch-all conflict-check
 /// against each other. `network: None` is the catch-all (`advertised_address`,
-/// or the roster `ip` as fallback); `clients` is the entry's effective set
+/// or the roster host as fallback); `clients` is the entry's effective set
 /// after its node's longest-prefix shadowing.
 struct AdvertisedEndpoint<'roster> {
     node_name: &'roster str,
@@ -2388,7 +2207,8 @@ mod advertised_for_tests {
         ClusterNodeConfig {
             rack: None,
             name: "node-0".to_owned(),
-            ip: "10.0.1.5".to_owned(),
+            ip: Some("10.0.1.5".to_owned()),
+            hostname: None,
             advertised_address: Some("203.0.113.10".to_owned()),
             advertised_addresses: selectors,
             replica_id: 0,
@@ -2436,7 +2256,7 @@ mod advertised_for_tests {
         // the conversion is where such a node has to stop.
         let mut node = node_with_selectors(Vec::new());
         node.advertised_address = None;
-        node.ip = "iggy_node".to_owned();
+        node.ip = Some("iggy_node".to_owned());
         assert!(ResolvedClusterNode::try_from(node).is_err());
     }
 
@@ -2448,7 +2268,7 @@ mod advertised_for_tests {
         for wildcard in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
             let mut roster_ip = node_with_selectors(Vec::new());
             roster_ip.advertised_address = None;
-            roster_ip.ip = wildcard.to_owned();
+            roster_ip.ip = Some(wildcard.to_owned());
             assert!(
                 ResolvedClusterNode::try_from(roster_ip).is_err(),
                 "roster ip '{wildcard}' is not dialable"

@@ -19,8 +19,9 @@ use crate::{
     AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupAuthority,
     GroupConfiguration, Learner, REPLICAS_MAX, RecordedConfiguration, ReplicaSet, RestoredRole,
 };
-use iggy_common::{StorageIncarnation, calculate_checksum};
+use iggy_common::{ReplicaEndpoint, StorageIncarnation, calculate_checksum};
 use serde::{Deserialize, Serialize};
+use server_common::replica_endpoint::{MAX_ENDPOINT_LEN, decode_endpoint, encode_endpoint};
 use server_common::sharding::METADATA_GROUP;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::{error::Error, fmt};
@@ -28,7 +29,8 @@ use strum::IntoStaticStr;
 
 /// "MBST".
 const MAGIC: u32 = 0x4D42_5354;
-const VERSION: u16 = 1;
+const IP_VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const METADATA_TARGET_CONTEXT: &str = "apache.iggy metadata target v1";
 /// Magic, version, cluster, node, operation, primary, phase, cut op, cut
 /// view, target view, confirm op and directory revision.
@@ -39,7 +41,7 @@ const CONFIGURATION_HEADER_LEN: usize = 8 + 1;
 const MEMBER_LEN: usize = 1 + 16;
 /// Slot, address family, address, port, storage incarnation, certificate
 /// flag and certificate digest.
-const ENDPOINT_LEN: usize = 1 + 1 + 16 + 2 + 16 + 1 + 32;
+const ENDPOINT_LEN: usize = 1 + MAX_ENDPOINT_LEN + 16 + 1 + 32;
 const CHECKSUM_LEN: usize = 8;
 const PHASE_AUTHORIZED: u8 = 0;
 const PHASE_CUT: u8 = 1;
@@ -101,12 +103,12 @@ pub enum BootstrapPhase {
 }
 
 /// The replica endpoint of one target voter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapEndpoint {
     /// Node slot of the target voter.
     pub slot: u8,
     /// Replica address to dial for this slot.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
     /// Storage identity bound to the target voter.
     pub storage_incarnation: StorageIncarnation,
     /// SHA-256 of the replica certificate pinned to the slot, when replica
@@ -456,14 +458,8 @@ impl MetadataBootstrap {
         }
         bytes.push(u8::try_from(self.endpoints.len()).unwrap_or(u8::MAX));
         for endpoint in &self.endpoints {
-            let (family, address) = match endpoint.endpoint.ip() {
-                IpAddr::V4(address) => (FAMILY_IPV4, address.to_ipv6_compatible()),
-                IpAddr::V6(address) => (FAMILY_IPV6, address),
-            };
             bytes.push(endpoint.slot);
-            bytes.push(family);
-            bytes.extend_from_slice(&address.octets());
-            bytes.extend_from_slice(&endpoint.endpoint.port().to_le_bytes());
+            encode_endpoint(&mut bytes, &endpoint.endpoint);
             bytes.extend_from_slice(&u128::from(endpoint.storage_incarnation).to_le_bytes());
             bytes.push(u8::from(endpoint.certificate.is_some()));
             bytes.extend_from_slice(&endpoint.certificate.unwrap_or_default());
@@ -493,15 +489,15 @@ impl MetadataBootstrap {
             return Err(MetadataBootstrapError::Corrupt);
         }
         let version = reader.u16().ok_or(MetadataBootstrapError::Corrupt)?;
-        if version != VERSION {
+        if !matches!(version, IP_VERSION | VERSION) {
             return Err(MetadataBootstrapError::UnsupportedVersion { version });
         }
-        Self::decode_fields(&mut reader)
+        Self::decode_fields(&mut reader, version)
             .filter(|_| reader.bytes.is_empty())
             .ok_or(MetadataBootstrapError::Corrupt)
     }
 
-    fn decode_fields(reader: &mut Reader<'_>) -> Option<Self> {
+    fn decode_fields(reader: &mut Reader<'_>, version: u16) -> Option<Self> {
         let cluster = reader.u128()?;
         let node = reader.u8()?;
         let operation_id = reader.u64()?;
@@ -536,9 +532,12 @@ impl MetadataBootstrap {
             return None;
         }
         let count = reader.u8()?;
+        if usize::from(count) > REPLICAS_MAX {
+            return None;
+        }
         let mut endpoints: Vec<BootstrapEndpoint> = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
-            let endpoint = reader.endpoint()?;
+            let endpoint = reader.endpoint(version)?;
             if endpoints
                 .last()
                 .is_some_and(|previous| previous.slot >= endpoint.slot)
@@ -609,19 +608,24 @@ impl Reader<'_> {
         GroupConfiguration::new(epoch, members, &incarnations).ok()
     }
 
-    fn endpoint(&mut self) -> Option<BootstrapEndpoint> {
+    fn endpoint(&mut self, version: u16) -> Option<BootstrapEndpoint> {
         let slot = self.u8()?;
-        let family = self.u8()?;
-        let address = Ipv6Addr::from(self.take::<16>()?);
-        let port = self.u16()?;
+        let endpoint = if version == IP_VERSION {
+            // Bootstrap v1 right-aligned IPv4, unlike the join wire encoding.
+            let family = self.u8()?;
+            let address = Ipv6Addr::from(self.take::<16>()?);
+            let ip = match family {
+                FAMILY_IPV4 => IpAddr::V4(address.to_ipv4()?),
+                FAMILY_IPV6 => IpAddr::V6(address),
+                _ => return None,
+            };
+            SocketAddr::new(ip, self.u16()?).try_into().ok()?
+        } else {
+            decode_endpoint(&mut self.bytes).ok()?
+        };
         let storage_incarnation = StorageIncarnation::from(self.u128()?);
         let pinned = self.u8()?;
         let digest = self.take::<32>()?;
-        let ip = match family {
-            FAMILY_IPV4 => IpAddr::V4(address.to_ipv4()?),
-            FAMILY_IPV6 => IpAddr::V6(address),
-            _ => return None,
-        };
         let certificate = match pinned {
             0 if digest == [0; 32] => None,
             1 => Some(digest),
@@ -632,7 +636,7 @@ impl Reader<'_> {
         }
         Some(BootstrapEndpoint {
             slot,
-            endpoint: SocketAddr::new(ip, port),
+            endpoint,
             storage_incarnation,
             certificate,
         })
@@ -726,9 +730,39 @@ mod tests {
     const CLUSTER: u128 = 0x00C0_FFEE;
 
     #[test]
+    fn given_a_v1_bootstrap_when_reopened_should_retain_right_aligned_ipv4_addresses() {
+        let mut bytes = b"TSBM\x01\x00".to_vec();
+        bytes.extend_from_slice(&1u128.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&30u64.to_le_bytes());
+        bytes.extend_from_slice(&[0; 26]);
+        bytes.extend_from_slice(&35u64.to_le_bytes());
+        for epoch in [2u64, 3] {
+            bytes.extend_from_slice(&epoch.to_le_bytes());
+            bytes.extend_from_slice(&[1, 0]);
+            bytes.extend_from_slice(&0x10u128.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[1, 0, 4]);
+        bytes.extend_from_slice(&[0; 12]);
+        bytes.extend_from_slice(&[10, 0, 0, 1]);
+        bytes.extend_from_slice(&8100u16.to_le_bytes());
+        bytes.extend_from_slice(&0x10u128.to_le_bytes());
+        bytes.extend_from_slice(&[0; 33]);
+        bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
+
+        let restored = MetadataBootstrap::decode(&bytes).unwrap();
+        assert_eq!(restored.endpoints[0].endpoint.to_string(), "10.0.0.1:8100");
+        assert_eq!(
+            MetadataBootstrap::decode(&restored.to_bytes()),
+            Ok(restored)
+        );
+    }
+
+    #[test]
     fn given_a_record_in_each_phase_when_round_tripping_should_decode_it_whole() {
         for phase in phases() {
-            let record = grow_to_7_and_31(phase);
+            let mut record = grow_to_7_and_31(phase);
+            record.endpoints[0].endpoint = "voter.example:8100".parse().unwrap();
             assert_eq!(
                 MetadataBootstrap::decode(&record.to_bytes()),
                 Ok(record),
@@ -770,13 +804,13 @@ mod tests {
             "a trailing byte"
         );
         let mut later = intact;
-        later[4..6].copy_from_slice(&2u16.to_le_bytes());
+        later[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
         let checksum_offset = later.len() - CHECKSUM_LEN;
         let checksum = calculate_checksum(&later[..checksum_offset]);
         later[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(
             MetadataBootstrap::decode(&later),
-            Err(MetadataBootstrapError::UnsupportedVersion { version: 2 })
+            Err(MetadataBootstrapError::UnsupportedVersion { version: 3 })
         );
     }
 
@@ -1002,7 +1036,9 @@ mod tests {
                 endpoint(1, 0x11),
                 endpoint(2, 0x12),
                 BootstrapEndpoint {
-                    endpoint: SocketAddr::from((Ipv6Addr::LOCALHOST, 8107)),
+                    endpoint: SocketAddr::from((Ipv6Addr::LOCALHOST, 8107))
+                        .try_into()
+                        .unwrap(),
                     certificate: Some([7; 32]),
                     ..endpoint(7, 0x17)
                 },
@@ -1034,7 +1070,9 @@ mod tests {
     fn endpoint(slot: u8, incarnation: u128) -> BootstrapEndpoint {
         BootstrapEndpoint {
             slot,
-            endpoint: SocketAddr::from(([10, 0, 0, slot], 8100 + u16::from(slot))),
+            endpoint: SocketAddr::from(([10, 0, 0, slot], 8100 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
             storage_incarnation: disk(incarnation),
             certificate: None,
         }

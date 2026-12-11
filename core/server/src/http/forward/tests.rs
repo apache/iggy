@@ -638,7 +638,8 @@ fn state_with_metadata_primary_at(address: SocketAddr) -> HttpState {
         ResolvedClusterNode::try_from(ClusterNodeConfig {
             rack: None,
             name: "primary".to_owned(),
-            ip: address.ip().to_string(),
+            ip: Some(address.ip().to_string()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,

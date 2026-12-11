@@ -49,6 +49,7 @@ pub mod log;
 mod memory_pool;
 pub mod poll;
 mod reactor_yield;
+pub mod replica_endpoint;
 mod segment_storage;
 pub mod send_messages;
 pub mod sharding;

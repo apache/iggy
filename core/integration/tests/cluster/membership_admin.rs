@@ -224,7 +224,7 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
         .map(|_| ()),
     );
 
-    let accepted = admission(after.revision, "10.250.0.10");
+    let accepted = admission(after.revision, "joiner.example.invalid");
     let committed = root
         .admit_cluster_node(&accepted)
         .await
@@ -240,6 +240,7 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
         .iter()
         .find(|member| member.node_id == committed.node_id)
         .expect("the admitted node is listed");
+    assert_eq!(joining.endpoint.ip, accepted.endpoint.ip);
     assert_eq!(joining.intent, ClusterMemberIntent::Learner);
     assert_eq!(joining.committed_role, ClusterCommittedRole::None);
     assert_eq!(members.active_operation, Some(committed.operation_id));

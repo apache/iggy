@@ -332,15 +332,17 @@ pub fn install_replica_outbound(
                     }
                     Some(tls) => {
                         let directory = bus.peer_directory();
-                        let name = tls
-                            .peer_names
-                            .get(&peer_id)
-                            .filter(|_| directory.released_slots() & (1 << peer_id) == 0);
-                        let Some(peer_name) = name.cloned().or_else(|| {
-                            directory
-                                .peer(peer_id)
-                                .map(|directory_peer| directory_peer.endpoint.ip().into())
-                        }) else {
+                        let name = match directory.peer(peer_id) {
+                            Some(occupant) => rustls::pki_types::ServerName::try_from(
+                                occupant.endpoint.host().to_string(),
+                            )
+                            .ok(),
+                            None if directory.released_slots() & (1 << peer_id) == 0 => {
+                                tls.peer_names.get(&peer_id).cloned()
+                            }
+                            None => None,
+                        };
+                        let Some(peer_name) = name else {
                             warn!(
                                 peer = %peer,
                                 "no TLS peer name for replica id; dropping dialed connection"

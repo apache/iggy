@@ -19,10 +19,11 @@
 //! issuer, per-credential VSR session table, cluster roster) plus the axum
 //! `State` newtype and the per-response view-header stamp.
 
+use iggy_common::ReplicaEndpoint;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ use crate::consumer_group::lease::{ConsumerGroupLiveness, SessionActivity};
 use crate::dispatch::session_ops::{submit_logout_on_owner, submit_register_on_owner};
 use crate::external_auth::{AccountRejection, validate_provisioned_account};
 use crate::http::admission::RelayTargets;
-use crate::http::error::{AuthError, ReadError, primary_http_socket, primary_redirect_location};
+use crate::http::error::{AuthError, ReadError, primary_http_authority, primary_redirect_location};
 use crate::http::relay_proof::RelayKey;
 
 use crate::http::jwt::{JwtManager, TrustedIssuer};
@@ -334,6 +335,11 @@ pub(in crate::http) struct HttpInner {
     pub(in crate::http) metadata_watermarks: Rc<MetadataWatermarks>,
 }
 
+enum HttpOwner {
+    Roster,
+    Admitted(ReplicaEndpoint),
+}
+
 impl HttpInner {
     /// True when this shard-0 node is the current VSR metadata primary, i.e.
     /// `primary_index(current_view) == own_replica_id` - the check consensus
@@ -371,25 +377,29 @@ impl HttpInner {
         })
     }
 
-    pub(in crate::http) fn node_http_socket(&self, node: u8) -> Option<SocketAddr> {
-        self.admitted_http_socket(node)
-            .or_else(|| primary_http_socket(&self.roster, node))
+    pub(in crate::http) fn node_http_authority(&self, node: u8) -> Option<String> {
+        match self.http_owner(node)? {
+            HttpOwner::Roster => primary_http_authority(&self.roster, node),
+            HttpOwner::Admitted(target) => Some(target.to_string()),
+        }
     }
 
-    fn admitted_http_socket(&self, node: u8) -> Option<SocketAddr> {
+    // A replacement with HTTP disabled must never fall back to the old occupant.
+    fn http_owner(&self, node: u8) -> Option<HttpOwner> {
         self.shard
             .plane
             .metadata()
             .mux_stm
             .streams()
             .read(|streams| {
-                let endpoint = &streams
-                    .cluster
-                    .bound_nodes()
-                    .find(|peer| peer.slot.get() == node)?
-                    .endpoint;
-                let ip = endpoint.replica_endpoint()?.ip();
-                (endpoint.http != 0).then(|| SocketAddr::new(ip, endpoint.http))
+                let cluster = &streams.cluster;
+                if let Some(peer) = cluster.bound_nodes().find(|peer| peer.slot.get() == node) {
+                    let endpoint = &peer.endpoint;
+                    return ReplicaEndpoint::new(&endpoint.ip, endpoint.http)
+                        .ok()
+                        .map(HttpOwner::Admitted);
+                }
+                (cluster.released_slots() & (1 << node) == 0).then_some(HttpOwner::Roster)
             })
     }
 
@@ -398,19 +408,21 @@ impl HttpInner {
         path_and_query: &str,
         client_ip: Option<IpAddr>,
     ) -> ReadError {
-        let location = self.metadata_primary_node().and_then(|primary| {
-            self.admitted_http_socket(primary)
-                .map(|address| format!("{}://{address}{path_and_query}", self.forward.scheme))
-                .or_else(|| {
-                    primary_redirect_location(
+        let location =
+            self.metadata_primary_node()
+                .and_then(|primary| match self.http_owner(primary)? {
+                    HttpOwner::Admitted(address) => Some(format!(
+                        "{}://{address}{path_and_query}",
+                        self.forward.scheme
+                    )),
+                    HttpOwner::Roster => primary_redirect_location(
                         &self.roster,
                         primary,
                         self.forward.scheme,
                         path_and_query,
                         client_ip,
-                    )
-                })
-        });
+                    ),
+                });
         location.map_or(ReadError::NotPrimary, ReadError::RedirectToPrimary)
     }
 

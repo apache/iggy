@@ -108,24 +108,26 @@ the pod is already scheduled.
   {{- if not $cluster.nodes }}
     {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Every node runs the identical roster; see the Cluster Mode section of the chart README." }}
   {{- end }}
-  {{- if and $cluster.requireHostNetwork (not .Values.server.hostNetwork) }}
-    {{- fail "server.cluster.enabled is true but server.hostNetwork is false. The replica listener binds the roster ip verbatim, which is not an address a pod owns on the cluster network, so the pod dies at boot with CannotBindToSocket. Set server.hostNetwork to true, or server.cluster.requireHostNetwork to false if the roster ip really is one this pod owns." }}
+  {{- $self := int $cluster.selfReplicaId }}
+  {{- if or (lt $self 0) (gt $self 31) }}
+    {{- fail "server.cluster.selfReplicaId must be in 0..31" }}
   {{- end }}
   {{- $count := len $cluster.nodes }}
+  {{- if gt $count 32 }}
+    {{- fail "the server supports at most 32 replica slots" }}
+  {{- end }}
   {{- $seen := dict }}
   {{- range $cluster.nodes }}
     {{- if not .name }}
       {{- fail "every server.cluster.nodes entry needs a name" }}
     {{- end }}
-    {{- if not .ip }}
-      {{- fail (printf "server.cluster.nodes entry %q has no ip. The replica listener binds this address verbatim, so it must be a literal IP the pod owns." .name) }}
+    {{- if eq (hasKey . "ip") (hasKey . "hostname") }}
+      {{- fail (printf "cluster node %q needs exactly one of ip or hostname" .name) }}
     {{- end }}
-    {{- $ip := toString .ip }}
-    {{- if not (regexMatch "^[0-9a-fA-F.:]+$" $ip) }}
-      {{- fail (printf "server.cluster.nodes entry %q has ip %q, which the server parses as an IP address and rejects. Use server.cluster.nodes[*].advertisedAddress for the hostname clients dial." .name $ip) }}
-    {{- end }}
-    {{- if or (eq $ip "0.0.0.0") (eq $ip "::") }}
-      {{- fail (printf "server.cluster.nodes entry %q has the wildcard ip %q. Every peer dials this address verbatim, so it has to name one interface." .name $ip) }}
+    {{- if hasKey . "hostname" }}
+      {{- include "iggy.validateHostname" .hostname }}
+    {{- else if or (not (kindIs "string" .ip)) (not (regexMatch "^([0-9]+[.]){3}[0-9]+$|^[0-9a-fA-F:]*:[0-9a-fA-F:.]+$" .ip)) (has .ip (list "0.0.0.0" "::")) }}
+      {{- fail (printf "cluster node %q needs a literal IP in ip. Use hostname for DNS" .name) }}
     {{- end }}
     {{- if kindIs "invalid" .replicaId }}
       {{- fail (printf "server.cluster.nodes entry %q has no replicaId" .name) }}
@@ -138,12 +140,63 @@ the pod is already scheduled.
       {{- fail (printf "server.cluster.nodes has two entries with replicaId %d; ids must be unique" $id) }}
     {{- end }}
     {{- $_ := set $seen (printf "%d" $id) .name }}
-    {{- if not (and .ports .ports.tcpReplica) }}
+    {{- if not (and .ports .ports.tcpReplica (gt (int .ports.tcpReplica) 0) (le (int .ports.tcpReplica) 65535)) }}
       {{- fail (printf "server.cluster.nodes entry %q has no ports.tcpReplica. In cluster mode the server takes every listener port from the roster and refuses to start without it." .name) }}
     {{- end }}
   {{- end }}
-  {{- if not (hasKey $seen (printf "%d" (int $cluster.selfReplicaId))) }}
-    {{- fail (printf "server.cluster.selfReplicaId is %d but no server.cluster.nodes entry declares that replicaId. Each release picks its own identity out of the shared roster." (int $cluster.selfReplicaId)) }}
+  {{- $member := hasKey $seen (toString $self) }}
+  {{- $join := $cluster.join }}
+  {{- if $join.enabled }}
+    {{- if or $member (not $cluster.auth.enabled) }}
+      {{- fail "a joiner needs replica auth and a reserved selfReplicaId outside the discovery roster" }}
+    {{- end }}
+    {{- if or (not (kindIs "string" $join.operationId)) (not (regexMatch "^[1-9][0-9]{0,19}$" $join.operationId)) (and (eq (len $join.operationId) 20) (gt $join.operationId "18446744073709551615")) }}
+      {{- fail "server.cluster.join.operationId must be a quoted nonzero u64" }}
+    {{- end }}
+    {{- if or (not (kindIs "slice" $join.seeds)) (empty $join.seeds) (gt (len $join.seeds) 32) }}
+      {{- fail "server.cluster.join.seeds must contain 1 to 32 endpoints" }}
+    {{- end }}
+    {{- $endpoints := dict }}
+    {{- range append $join.seeds $join.endpoint }}
+      {{- if or (not (kindIs "string" .)) (not (regexMatch "^([^:]+|\\[[0-9a-fA-F:.]+\\]):[0-9]{1,5}$" .)) }}
+        {{- fail "join endpoint and seeds require host:port or [IPv6]:port" }}
+      {{- end }}
+      {{- $port := int (last (splitList ":" .)) }}
+      {{- if or (lt $port 1) (gt $port 65535) (hasKey $endpoints (lower .)) }}
+        {{- fail "join endpoints must be distinct and have a valid port" }}
+      {{- end }}
+      {{- $_ := set $endpoints (lower .) true }}
+      {{- if not (hasPrefix "[" .) }}
+        {{- $host := first (splitList ":" .) }}
+        {{- if not (regexMatch "^[0-9.]+$" $host) }}
+          {{- include "iggy.validateHostname" $host }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- if or (hasKey $join "secret") (and $join.existingSecret.name (not $join.existingSecret.key)) }}
+      {{- fail "use server.cluster.join.existingSecret.name and key for the join secret" }}
+    {{- end }}
+  {{- else if not $member }}
+    {{- fail "server.cluster.selfReplicaId must match a roster member unless joining" }}
+  {{- end }}
+  {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- if $ports.dns }}
+    {{- if ne .Values.server.service.type "ClusterIP" }}
+      {{- fail "DNS replicas require an internal ClusterIP Service" }}
+    {{- end }}
+  {{- else if and $cluster.requireHostNetwork (not .Values.server.hostNetwork) }}
+    {{- fail "a literal replica IP requires server.hostNetwork unless the Pod owns that IP and server.cluster.requireHostNetwork is false" }}
+  {{- end }}
+{{- end }}
+
+{{- define "iggy.validateHostname" -}}
+  {{- if or (not (kindIs "string" .)) (gt (len .) 253) (regexMatch "^([0-9]+|0[xX][[:xdigit:]]*)$" (last (splitList "." .))) }}
+    {{- fail "replica hostname must be a DNS name" }}
+  {{- end }}
+  {{- range splitList "." . }}
+    {{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" .) }}
+      {{- fail "invalid DNS label in replica hostname" }}
+    {{- end }}
   {{- end }}
 {{- end }}
 
@@ -168,7 +221,13 @@ mandatory on every entry and there is no replica listener outside cluster mode.
             {{- $_ := set $resolved $name $port }}
           {{- end }}
         {{- end }}
+        {{- $_ := set $resolved "dns" (hasKey . "hostname") }}
       {{- end }}
+    {{- end }}
+    {{- if .Values.server.cluster.join.enabled }}
+      {{- $endpoint := .Values.server.cluster.join.endpoint }}
+      {{- $_ := set $resolved "tcpReplica" (int (last (splitList ":" $endpoint))) }}
+      {{- $_ := set $resolved "dns" (not (regexMatch "^(\\[|[0-9.]+:)" $endpoint)) }}
     {{- end }}
   {{- end }}
   {{- $resolved | toJson }}
@@ -188,8 +247,13 @@ the whole cluster config this way, so the chart needs no config file mount.
     {{- $id := int .replicaId }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_NAME
   value: {{ .name | quote }}
+    {{- if .hostname }}
+- name: IGGY_CLUSTER_NODES_{{ $id }}_HOSTNAME
+  value: {{ .hostname | quote }}
+    {{- else }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_IP
   value: {{ .ip | quote }}
+    {{- end }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_REPLICA_ID
   value: {{ $id | quote }}
     {{- if .advertisedAddress }}
@@ -206,6 +270,24 @@ the whole cluster config this way, so the chart needs no config file mount.
   value: {{ (default $ports.websocket (and .ports .ports.websocket)) | quote }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_PORTS_TCP_REPLICA
   value: {{ .ports.tcpReplica | quote }}
+  {{- end }}
+  {{- $join := .Values.server.cluster.join }}
+  {{- if $join.enabled }}
+- name: IGGY_CLUSTER_JOIN_ENABLED
+  value: "true"
+- name: IGGY_CLUSTER_JOIN_SEEDS
+  value: {{ $join.seeds | toJson | quote }}
+- name: IGGY_CLUSTER_JOIN_OPERATION_ID
+  value: {{ $join.operationId | quote }}
+- name: IGGY_CLUSTER_JOIN_ENDPOINT
+  value: {{ $join.endpoint | quote }}
+    {{- if $join.existingSecret.name }}
+- name: IGGY_CLUSTER_JOIN_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ $join.existingSecret.name | quote }}
+      key: {{ $join.existingSecret.key | quote }}
+    {{- end }}
   {{- end }}
 {{- end }}
 

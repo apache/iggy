@@ -49,7 +49,18 @@ const WS_DEFAULT_WRITE_BUFFER_SIZE: u64 = 128 * 1024;
 
 impl Validatable<ConfigurationError> for ServerConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
-        self.validate_sections()?;
+        self.validate_formation(0)
+    }
+}
+
+impl ServerConfig {
+    /// Validate a durable formation. Only a proven release can free a historical
+    /// replica endpoint for a joiner. The formation itself is still checked in full.
+    ///
+    /// # Errors
+    /// Returns the first invalid setting or unresolved roster conflict.
+    pub fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
+        self.validate_sections(released_slots)?;
         self.validate_http()?;
         self.validate_cluster_ports()?;
 
@@ -109,7 +120,7 @@ fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
 
 impl ServerConfig {
     /// Validate each section on its own, in boot order.
-    fn validate_sections(&self) -> Result<(), ConfigurationError> {
+    fn validate_sections(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.memory_pool
             .validate()
             .error(|e: &ConfigurationError| {
@@ -133,9 +144,11 @@ impl ServerConfig {
         self.sharding.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate sharding config")
         })?;
-        self.cluster.validate().error(|e: &ConfigurationError| {
-            format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
-        })?;
+        self.cluster
+            .validate_formation(released_slots)
+            .error(|e: &ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
+            })?;
         self.node.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate node config")
         })?;
@@ -1335,7 +1348,8 @@ mod tests {
         ClusterNodeConfig {
             rack: None,
             name: format!("node-{replica_id}"),
-            ip: "127.0.0.1".to_string(),
+            ip: Some("127.0.0.1".to_string()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id,

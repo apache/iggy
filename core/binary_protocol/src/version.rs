@@ -228,7 +228,12 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// the primary that wrote it after its publication time, which an earlier
 /// build cannot decode.
 /// Revision 14 adds activation transition kinds 25 through 28, replica command 37 for authenticated readiness, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 26 and activated partitions use checkpoint format 10. Revisions 13 and 14 refuse links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 14;
+///
+/// Revision 15 adds DNS endpoints to join requests, answers and voter records.
+/// Reconfigured voters also carry released slots. Revision 14 cannot read them.
+/// It rejects DNS hosts when applying an `AdmitNode` prepare or restoring
+/// an admission from a format 26 metadata snapshot.
+pub const REPLICA_WIRE_REVISION: u32 = 15;
 
 /// Oldest protocol version this build accepts at login.
 ///

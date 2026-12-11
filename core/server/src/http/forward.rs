@@ -84,6 +84,8 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::net::IpAddr;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -189,6 +191,34 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// budget with no per-attempt bound (the HTTP client itself has no timeout).
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
+
+// Leave time for the request inside the shorter partition relay deadline.
+const ADDRESS_SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct PeerResolver;
+
+impl cyper::resolve::Resolve for PeerResolver {
+    type Err = std::io::Error;
+
+    async fn resolve(
+        &self,
+        uri: &axum::http::Uri,
+    ) -> Result<impl Stream<Item = IpAddr> + '_, Self::Err> {
+        let host = uri.host().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        // Cyper collects every result before dialing serially, with no
+        // per-address timeout. A stalled first address can exhaust the relay.
+        let port = uri.port_u16().unwrap_or_else(|| match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        let ip = message_bus::resolver::resolve_peer(host, port, ADDRESS_SELECTION_TIMEOUT).await?;
+        Ok(futures::stream::iter([ip]))
+    }
+}
 
 /// Cadence between retryable attempts, mirroring the binary SDKs' in-client
 /// replay loop and the local submit path's transient replay interval.
@@ -469,6 +499,7 @@ pub(in crate::http) fn build_forward_state(
     key_material: Option<&str>,
 ) -> Result<ForwardState, ServerError> {
     let builder = cyper::Client::builder()
+        .custom_resolver(PeerResolver)
         // The retry loop re-resolves the primary from the local roster; a
         // followed `Location` would let the peer steer the bearer anywhere.
         .redirect(cyper::redirect::Policy::none());
@@ -711,7 +742,7 @@ async fn relay_to_primary(
     let Some(relay_key) = &state.forward.relay_key else {
         return AttemptOutcome::Relay(not_admitted());
     };
-    let Some(socket) = state.node_http_socket(primary.replica) else {
+    let Some(socket) = state.node_http_authority(primary.replica) else {
         return AttemptOutcome::Retry(None);
     };
     let Ok(partition_id) = u32::try_from(namespace.partition_id()) else {
@@ -803,7 +834,7 @@ pub(in crate::http) async fn metadata_floor(
         .ok_or(ReadError::NotPrimary)?;
     loop {
         let read = state.forward.floor_reads.read(|| async {
-            let Some(socket) = primary_socket(state) else {
+            let Some(socket) = primary_authority(state) else {
                 return ControlFlow::Continue(());
             };
             let _: u64 = state.metrics.metadata_floor_reads.inc();
@@ -826,7 +857,7 @@ pub(in crate::http) async fn metadata_floor(
 async fn read_metadata_floor(
     state: &HttpInner,
     relay_key: &RelayKey,
-    socket: SocketAddr,
+    socket: impl fmt::Display,
 ) -> ControlFlow<Option<u64>> {
     let Ok(proof) = relay_key.prove(
         &Method::GET,
@@ -1150,7 +1181,7 @@ async fn forward(state: &HttpInner, parts: &Parts, body: &Bytes, deadline: Insta
         .path_and_query()
         .map_or("/", |path_and_query| path_and_query.as_str());
     loop {
-        let outcome = match primary_socket(state) {
+        let outcome = match primary_authority(state) {
             // No resolvable primary (mid-election, or a roster hole): count it
             // as a retryable attempt so a completing election is picked up.
             None => AttemptOutcome::Retry(None),
@@ -1515,11 +1546,9 @@ fn error_code(body: &[u8]) -> Option<u32> {
         .map(|error| error.id)
 }
 
-/// HTTP socket of the current metadata primary, from the live consensus view
-/// and the static roster. `None` mid-election or when the roster has no HTTP
-/// address for the primary.
-fn primary_socket(state: &HttpInner) -> Option<SocketAddr> {
-    state.node_http_socket(state.metadata_primary_node()?)
+/// HTTP authority of the current metadata primary, if it serves HTTP.
+fn primary_authority(state: &HttpInner) -> Option<String> {
+    state.node_http_authority(state.metadata_primary_node()?)
 }
 
 /// Read the relay marker and the partition route of a request. Only a marked

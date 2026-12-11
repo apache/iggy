@@ -635,11 +635,81 @@ EOF
   assert_render_rejected "selfReplicaId outside the roster" \
     -f "$CHART_DIR/examples/cluster-3-node.yaml" --set server.cluster.selfReplicaId=9
 
+  validate_dns_cluster
   validate_yamllint
   validate_helmfmt
   validate_helm_docs
 
   validate_kafka_gateway
+}
+
+validate_dns_cluster() {
+  local roster="$CHART_DIR/examples/cluster-dns.yaml"
+  local join="$CHART_DIR/examples/cluster-join.yaml"
+  local values="$HELM_RENDER_DIR/dns-values.yaml"
+  local service="$HELM_RENDER_DIR/dns-service.yaml"
+  local render="$HELM_RENDER_DIR/dns.yaml"
+  local replica
+  sed '/tcpReplica: 9090/a\          http: 4343' "$roster" > "$values"
+  for replica in 0 1 2; do
+    local options=("iggy-n$replica" "$CHART_DIR" --namespace antithesis -f "$values" --set "server.cluster.selfReplicaId=$replica")
+    helm template "${options[@]}" > "$render"
+    test "$(grep -c 'name: IGGY_CLUSTER_NODES_[0-9]_HOSTNAME$' "$render")" -eq 3
+    test "$(grep -Ec 'name: IGGY_CLUSTER_NODES_[0-9]_IP$|hostNetwork: true' "$render")" -eq 0
+    grep -A1 "name: IGGY_CLUSTER_NODES_${replica}_HOSTNAME$" "$render" | grep -F "iggy-n$replica.antithesis.svc.cluster.local" > /dev/null
+    grep -q '^    type: Recreate$' "$render"
+    grep -q 'containerPort: 4343$' "$render"
+    test "$(grep -c 'name: IGGY_HTTP_ADDRESS$' "$render")" -eq 1
+    grep -A1 'name: IGGY_HTTP_ADDRESS$' "$render" | grep -F '0.0.0.0:4343' > /dev/null
+    helm template "${options[@]}" --show-only templates/service.yaml > "$service"
+    grep -A2 '^  selector:' "$service" | grep "instance: iggy-n$replica$" > /dev/null
+    grep -A1 'port: 4343$' "$service" | grep 'targetPort: http$' > /dev/null
+    grep -A1 'port: 9090$' "$service" | grep 'targetPort: tcp-replica$' > /dev/null
+  done
+
+  helm template iggy-n3 "$CHART_DIR" -f "$roster" -f "$join" \
+    --set-string server.cluster.join.operationId=18446744073709551615 \
+    --set-string server.cluster.join.endpoint=iggy-n3.antithesis.svc.cluster.local:9191 > "$render"
+  grep -A1 'name: IGGY_CLUSTER_JOIN_SEEDS$' "$render" | grep -F '[\"iggy-n0.antithesis.svc.cluster.local:9090\",\"iggy-n1.antithesis.svc.cluster.local:9090\"]' > /dev/null
+  grep -A1 'name: IGGY_CLUSTER_JOIN_OPERATION_ID$' "$render" | grep '"18446744073709551615"' > /dev/null
+  grep -A4 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render" | grep 'name: "iggy-n3-join"' > /dev/null
+  grep -A4 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render" | grep 'key: "secret"' > /dev/null
+  grep -A1 'port: 9191$' "$render" | grep 'targetPort: tcp-replica$' > /dev/null
+  grep -q 'containerPort: 9191$' "$render"
+  helm template iggy-n3 "$CHART_DIR" -f "$roster" -f "$join" \
+    --set-string server.cluster.join.existingSecret.name="" > "$render"
+  test "$(grep -c 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render")" -eq 0
+  grep -q 'name: IGGY_CLUSTER_JOIN_ENDPOINT$' "$render"
+
+  sed '/hostname:/a\        ip: 10.1.1.1' "$roster" > "$values"
+  assert_render_rejected "both ip and hostname" -f "$values"
+  sed '/hostname:/d' "$roster" > "$values"
+  assert_render_rejected "neither ip nor hostname" -f "$values"
+  sed 's/hostname:/ip:/' "$roster" > "$values"
+  assert_render_rejected "DNS in ip" -f "$values" --set server.hostNetwork=true
+  sed 's/hostname: .*/hostname: 10.0.0.1/' "$roster" > "$values"
+  assert_render_rejected "an IP in hostname" -f "$values"
+  sed 's/hostname: iggy-n0.*/ip: 10.1.1.1/' "$roster" > "$values"
+  assert_render_rejected "an unowned local IP in a mixed roster" -f "$values"
+  helm template iggy-n1 "$CHART_DIR" -f "$values" --set server.cluster.selfReplicaId=1 > "$render"
+  grep -q 'name: IGGY_CLUSTER_NODES_0_IP$' "$render"
+  grep -q 'name: IGGY_CLUSTER_NODES_1_HOSTNAME$' "$render"
+  assert_render_rejected "a public replica port" -f "$roster" --set server.service.type=LoadBalancer
+  assert_render_rejected "a joiner without auth" -f "$roster" -f "$join" --set server.cluster.auth.enabled=false
+  assert_render_rejected "a joiner without seeds" -f "$roster" -f "$join" --set-json 'server.cluster.join.seeds=[]'
+  assert_render_rejected "an inline join grant" -f "$roster" -f "$join" --set server.cluster.join.secret=inline
+  assert_render_rejected "duplicate environment names" -f "$roster" \
+    --set 'server.env[0].name=RUST_LOG,server.env[0].value=info,server.env[1].name=RUST_LOG,server.env[1].value=debug'
+  assert_render_rejected "a roster address override" -f "$roster" \
+    --set 'server.env[0].name=IGGY_CLUSTER_NODES_0_IP,server.env[0].value=10.1.1.1'
+  assert_render_rejected "a cluster setting override" -f "$roster" \
+    --set 'server.env[0].name=IGGY_CLUSTER_NAME,server.env[0].value=other'
+  assert_render_rejected "a join grant override" -f "$roster" -f "$join" \
+    --set 'server.env[0].name=IGGY_CLUSTER_JOIN_SECRET,server.env[0].value=inline'
+  helm template iggy-n0 "$CHART_DIR" -f "$roster" \
+    --set 'server.env[0].name=IGGY_HTTP_ADDRESS,server.env[0].value=0.0.0.0:4343' > "$render"
+  test "$(grep -c 'name: IGGY_HTTP_ADDRESS$' "$render")" -eq 1
+  grep -A1 'name: IGGY_HTTP_ADDRESS$' "$render" | grep -F '0.0.0.0:4343' > /dev/null
 }
 
 validate_kafka_gateway() {

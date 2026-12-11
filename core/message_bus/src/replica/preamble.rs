@@ -345,7 +345,7 @@ mod tests {
         directory.replace([5, 7].map(|slot| DirectoryPeer {
             certificate: None,
             slot,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 1)),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 1)).try_into().unwrap(),
             storage_incarnation: StorageIncarnation::from(7),
         }));
         let lower = Preamble { dialer: 5, link: 1 };

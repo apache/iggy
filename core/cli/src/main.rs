@@ -362,7 +362,7 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
         ClusterAction::Admit(args) => Box::new(AdmitClusterNodeCmd::new(
             ClusterNodeEndpoint {
                 name: args.name.clone(),
-                ip: args.ip.to_string(),
+                ip: args.host.to_string(),
                 tcp: args.tcp_port,
                 quic: args.quic_port,
                 http: args.http_port,

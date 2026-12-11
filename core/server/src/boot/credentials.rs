@@ -368,9 +368,8 @@ fn validate_credential_length(
 /// uses mutual TLS. Both modes also run the replica PSK handshake.
 ///
 /// Both rustls configs are TLS 1.3 only with the [`REPLICA_ALPN`]
-/// protocol pinned. The dialer's SNI / certificate-verify name for each
-/// peer is the roster entry's `ip` field (a hostname or IP literal, the
-/// same string the connector dials).
+/// protocol pinned. Peers verify the configured replica host even when
+/// DNS returns a different address on the next dial.
 pub(in crate::boot) fn load_replica_tls_ctx(
     config: &ServerConfig,
     topology: &TcpTopology,
@@ -390,24 +389,26 @@ pub(in crate::boot) fn load_replica_tls_ctx(
     }
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
-        let admitted_ip = topology
+        let san = topology
             .admission
             .as_ref()
-            .map(|record| record.endpoint.ip().to_string());
-        let san = config
-            .cluster
-            .nodes
-            .iter()
-            .find(|node| node.replica_id == topology.self_replica_id)
-            .map(|node| node.ip.as_str())
-            .or(admitted_ip.as_deref())
+            .map(|record| record.endpoint.host().to_string())
+            .or_else(|| {
+                config
+                    .cluster
+                    .nodes
+                    .iter()
+                    .find(|node| node.replica_id == topology.self_replica_id)
+                    .and_then(configs::cluster::ClusterNodeConfig::replica_target)
+                    .map(|endpoint| endpoint.host().to_string())
+            })
             .ok_or_else(|| {
                 credential_error(std::io::Error::other(format!(
                     "replica id {} not present in cluster.nodes",
                     topology.self_replica_id
                 )))
             })?;
-        let (cert_chain, key_der) = server_common::generate_self_signed_certificate(san)
+        let (cert_chain, key_der) = server_common::generate_self_signed_certificate(&san)
             .map_err(|error| credential_error(std::io::Error::other(error.to_string())))?;
         TlsServerCredentials {
             cert_chain,
@@ -446,12 +447,13 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         .nodes
         .iter()
         .map(|node| {
-            let name = ServerName::try_from(node.ip.clone()).map_err(|error| {
+            let host = node.replica_host().map_err(ServerError::Config)?;
+            let name = ServerName::try_from(host.to_string()).map_err(|error| {
                 credential_error(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "cluster node '{}' ip '{}' is not a valid TLS server name: {error}",
-                        node.name, node.ip
+                        "cluster node '{}' host '{host}' is not a valid TLS server name: {error}",
+                        node.name
                     ),
                 ))
             })?;
@@ -624,13 +626,13 @@ mod tests {
         cluster.tls.enabled = true;
         cluster.tls.self_signed = false;
         assert_eq!(
-            restored_replica_tls(&cluster, &[endpoint])
+            restored_replica_tls(&cluster, std::slice::from_ref(&endpoint))
                 .expect("restored")
                 .voter_certificate_sha256[3],
             "09".repeat(32)
         );
         cluster.tls.self_signed = true;
-        assert!(restored_replica_tls(&cluster, &[endpoint]).is_err());
+        assert!(restored_replica_tls(&cluster, std::slice::from_ref(&endpoint)).is_err());
     }
 
     #[test]

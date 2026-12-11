@@ -19,9 +19,9 @@ use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
-    ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US,
+    AdvertisedAddress, ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret,
+    MAX_ADMISSION_TTL_US,
 };
-use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
 #[expect(
@@ -177,9 +177,11 @@ impl ClusterOperationArgs {
 pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
-    /// Replica plane address of the joining node, a literal IP
-    pub(crate) ip: IpAddr,
+    /// Replica plane host of the joining node, a literal IP or DNS name
+    #[clap(value_parser = AdvertisedAddress::replica_host)]
+    pub(crate) host: AdvertisedAddress,
     /// Replica port of the joining node
+    #[clap(value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) replica_port: u16,
     /// TCP client port, 0 when not served
     #[clap(long, default_value_t = 0)]
@@ -435,7 +437,7 @@ mod tests {
         let action = parse(&[
             "admit",
             "joiner",
-            "10.0.0.9",
+            "Joiner.Example.org",
             "8091",
             "--request-id",
             REQUEST_ID,
@@ -449,6 +451,7 @@ mod tests {
             panic!("expected cluster admit, got {action:?}");
         };
 
+        assert_eq!(args.host.to_string(), "joiner.example.org");
         assert_eq!(
             (
                 args.request_id.map(|id| id.to_string()),
@@ -466,7 +469,8 @@ mod tests {
     #[test]
     fn given_invalid_admission_inputs_when_parsing_should_fail_before_login() {
         for args in [
-            vec!["admit", "node", "host", "8091"],
+            vec!["admit", "node", "bad..host", "8091"],
+            vec!["admit", "node", "host", "0"],
             vec!["admit", "node", "127.0.0.1", "8091", "--slot", "32"],
             vec!["operation", "--request-id", "invalid"],
             vec!["cancel", "42", "--request-id", "invalid"],

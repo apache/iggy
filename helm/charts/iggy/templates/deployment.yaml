@@ -22,6 +22,9 @@
   {{- if gt (int .Values.server.replicaCount) 1 }}
     {{- fail "server.replicaCount > 1 is refused: the replicas share one PVC at one subPath and one advertised address, so they would run as independent servers writing the same data directory, and the server takes no lock against that. Run cluster mode instead: one release per node, each with server.cluster.enabled and its own server.cluster.selfReplicaId. See the Cluster Mode section of the chart README." }}
   {{- end }}
+  {{- if and .Values.server.cluster.join.enabled (not .Values.server.cluster.enabled) }}
+    {{- fail "server.cluster.join requires server.cluster.enabled" }}
+  {{- end }}
   {{- if .Values.server.cluster.enabled }}
     {{- include "iggy.validateCluster" . }}
   {{- end }}
@@ -39,7 +42,7 @@ spec:
   {{- if .Values.server.strategy }}
   strategy:
     {{- toYaml .Values.server.strategy | nindent 4 }}
-  {{- else if or .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" .) }}
+  {{- else if or .Values.server.cluster.enabled .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" .) }}
   strategy:
     type: Recreate
   {{- end }}
@@ -145,8 +148,22 @@ spec:
                   name: {{ include "iggy.fullname" . }}-root-credentials
                   key: password
   {{- end }}{{- end}}
+  {{- $env := dict }}
+  {{- $clusterEnv := "" }}
+  {{- if .Values.server.cluster.enabled }}
+    {{- $clusterEnv = include "iggy.clusterEnv" . }}
+    {{- range $clusterEnv | fromYamlArray }}
+      {{- $_ := set $env .name true }}
+    {{- end }}
+  {{- end }}
   {{- $declaredInEnv := false }}
   {{- range .Values.server.env }}
+    {{- $rosterAddress := and $.Values.server.cluster.enabled (regexMatch "^IGGY_CLUSTER_NODES_[0-9]+_(IP|HOSTNAME)$" .name) }}
+    {{- $grant := and $.Values.server.cluster.join.enabled (eq .name "IGGY_CLUSTER_JOIN_SECRET") }}
+    {{- if or (hasKey $env .name) $rosterAddress $grant }}
+      {{- fail (printf "duplicate or chart-managed server.env variable %s" .name) }}
+    {{- end }}
+    {{- $_ := set $env .name true }}
     {{- if eq .name "IGGY_NODE_ADVERTISED_ADDRESS" }}
       {{- if not .value }}
         {{- fail "IGGY_NODE_ADVERTISED_ADDRESS is declared in server.env with an empty value. The server reads that as unset and refuses to start behind a wildcard bind. Give the entry the address clients dial, or drop it and set server.advertisedAddress." }}
@@ -155,7 +172,7 @@ spec:
     {{- end }}
   {{- end }}
   {{- if and .Values.server.cluster.enabled .Values.server.advertisedAddress }}
-    {{- fail "server.advertisedAddress is set together with server.cluster.enabled. In cluster mode the server ignores IGGY_NODE_ADVERTISED_ADDRESS and publishes the roster entry's ip, or its advertisedAddress when one is given, so set it on this node's server.cluster.nodes entry instead." }}
+    {{- fail "server.advertisedAddress is set together with server.cluster.enabled. In cluster mode the server ignores IGGY_NODE_ADVERTISED_ADDRESS and publishes the roster entry's hostname or ip, or its advertisedAddress when one is given, so set it on this node's server.cluster.nodes entry instead." }}
   {{- end }}
   {{- if and $declaredInEnv .Values.server.advertisedAddress }}
     {{- fail "IGGY_NODE_ADVERTISED_ADDRESS is set in server.env and server.advertisedAddress is also set. The server.env entry wins and server.advertisedAddress is ignored. Please set only one." }}
@@ -164,11 +181,18 @@ spec:
             - name: IGGY_NODE_ADVERTISED_ADDRESS
               value: {{ .Values.server.advertisedAddress | default (printf "%s.%s.svc.cluster.local" (include "iggy.fullname" .) .Release.Namespace) | quote }}
   {{- end }}
-  {{- if .Values.server.cluster.enabled }}
-            {{- include "iggy.clusterEnv" . | nindent 12 }}
+  {{- if $clusterEnv }}
+            {{- $clusterEnv | nindent 12 }}
   {{- end }}
   {{- with (include "iggy.secretEnv" . | trim) }}
             {{- . | nindent 12 }}
+  {{- end }}
+  {{- range $transport := list "http" "tcp" "quic" "websocket" }}
+    {{- $name := printf "IGGY_%s_ADDRESS" (upper $transport) }}
+    {{- if not (hasKey $env $name) }}
+            - name: {{ $name }}
+              value: {{ printf "0.0.0.0:%d" (int (get $ports $transport)) | quote }}
+    {{- end }}
   {{- end }}
   {{- if .Values.server.env }}
     {{- range .Values.server.env }}
@@ -282,7 +306,7 @@ spec:
   {{- if .Values.ui.server.endpoint }}
               value: {{ .Values.ui.server.endpoint }}
   {{- else }}
-              value: http://{{ include "iggy.fullname" . }}:{{ .Values.server.ports.http }}{{- end }}
+              value: http://{{ include "iggy.fullname" . }}:{{ int (include "iggy.serverPorts" . | fromJson).http }}{{- end }}
     {{- with .Values.ui.env }}
           {{ . | toYaml | nindent 10 }}
     {{- end }}

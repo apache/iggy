@@ -157,6 +157,22 @@ fn given_an_expiry_past_the_longest_grant_when_admitting_should_refuse_and_chang
 }
 
 #[test]
+fn given_a_replica_host_when_admitting_should_store_its_canonical_form() {
+    for (host, canonical) in [
+        ("Node.Example.org", "node.example.org"),
+        ("[2001:DB8::1]", "2001:db8::1"),
+        ("::ffff:10.0.0.9", "10.0.0.9"),
+    ] {
+        let mut state = ClusterState::default();
+        let request = admission_from(1, 0, None, host);
+        let committed =
+            reply(&state.manage(&request, &StreamsInner::new(), &client(10), at(START_US)));
+        let admission = state.admission(committed.operation_id).unwrap();
+        assert_eq!(admission.endpoint.ip, canonical);
+    }
+}
+
+#[test]
 fn given_a_taken_slot_or_endpoint_when_admitting_should_refuse_as_a_conflict() {
     let mut state = ClusterState::default();
     let roster_slot = admission_request(1, 0, Some(1), EXPIRES_US);

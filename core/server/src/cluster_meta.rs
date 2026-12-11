@@ -273,7 +273,11 @@ impl ClusterRoster {
                     let config = node.config();
                     RosterMember {
                         node_id: config.replica_id,
-                        endpoint: endpoint(&config.name, &config.ip, &config.ports),
+                        endpoint: endpoint(
+                            &config.name,
+                            &node.replica_host().to_string(),
+                            &config.ports,
+                        ),
                         rack: config.rack.clone(),
                     }
                 })
@@ -307,7 +311,7 @@ impl ClusterRoster {
 /// matching what boot validation compared and what redirect URLs render, so
 /// textual config variants of one address publish identical metadata. The
 /// per-client-network selectors, the catch-all `advertised_address`, and the
-/// roster `ip` are consulted in that order
+/// roster host are consulted in that order
 /// ([`ResolvedClusterNode::advertised_for`]), which always resolves: a node
 /// whose sources do not parse never becomes a [`ResolvedClusterNode`].
 fn client_host(node: &ResolvedClusterNode, client_ip: Option<IpAddr>) -> String {
@@ -356,7 +360,8 @@ mod tests {
         ClusterNodeConfig {
             rack: None,
             name: "node-0".to_owned(),
-            ip: "10.0.0.1".to_owned(),
+            ip: Some("10.0.0.1".to_owned()),
+            hostname: None,
             advertised_address,
             advertised_addresses: Vec::new(),
             replica_id: 0,
@@ -500,7 +505,7 @@ mod tests {
             enabled: false,
             ..ClusterConfig::default()
         };
-        cluster.nodes[0].ip = "iggy-server".to_owned();
+        cluster.nodes[0].ip = Some("iggy-server".to_owned());
 
         assert!(
             resolved_roster_nodes(&cluster)
@@ -515,7 +520,7 @@ mod tests {
             enabled: true,
             ..ClusterConfig::default()
         };
-        cluster.nodes[0].ip = "iggy-server".to_owned();
+        cluster.nodes[0].ip = Some("iggy-server".to_owned());
 
         assert!(resolved_roster_nodes(&cluster).is_err());
     }

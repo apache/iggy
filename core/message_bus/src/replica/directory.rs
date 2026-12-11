@@ -18,17 +18,17 @@
 //! Peers outside the static roster that joined through a join operation,
 //! and this node's storage incarnation, shared by every shard.
 
+use iggy_common::ReplicaEndpoint;
 use iggy_common::StorageIncarnation;
-use std::net::SocketAddr;
 use std::sync::{PoisonError, RwLock};
 
 /// A node outside the static roster that this node links to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryPeer {
     /// Replica id of the peer, at or above the roster size.
     pub slot: u8,
     /// Replica address of the peer that the lower id of a pair dials.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
     /// SHA-256 fingerprint pinned to this replica slot when TLS pinning is enabled.
     pub certificate: Option<[u8; 32]>,
     /// Storage incarnation that every link with the peer binds.
@@ -98,7 +98,7 @@ impl PeerDirectory {
     /// The directory peer in `slot`, if there is one.
     #[must_use]
     pub fn peer(&self, slot: u8) -> Option<DirectoryPeer> {
-        self.read(|state| state.peers.iter().find(|peer| peer.slot == slot).copied())
+        self.read(|state| state.peers.iter().find(|peer| peer.slot == slot).cloned())
     }
 
     /// The storage incarnation of this node's disk, `UNBOUND` until set.
@@ -128,7 +128,9 @@ mod tests {
     fn peer(slot: u8, port: u16, incarnation: u128) -> DirectoryPeer {
         DirectoryPeer {
             slot,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+            endpoint: std::net::SocketAddr::from(([127, 0, 0, 1], port))
+                .try_into()
+                .unwrap(),
             storage_incarnation: StorageIncarnation::from(incarnation),
             certificate: None,
         }

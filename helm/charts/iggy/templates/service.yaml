@@ -16,6 +16,7 @@
 # under the License.
 
 {{ if .Values.server.enabled }}
+  {{- $ports := include "iggy.serverPorts" . | fromJson }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -26,21 +27,27 @@ spec:
   type: {{ .Values.server.service.type }}
   ports:
     - name: http
-      port: {{ .Values.server.ports.http }}
+      port: {{ int $ports.http }}
       targetPort: http
       protocol: TCP
     - name: quic
-      port: {{ .Values.server.ports.quic }}
+      port: {{ int $ports.quic }}
       targetPort: quic
       protocol: UDP
     - name: tcp
-      port: {{ .Values.server.ports.tcp }}
+      port: {{ int $ports.tcp }}
       targetPort: tcp
       protocol: TCP
     - name: websocket
-      port: {{ .Values.server.ports.websocket }}
+      port: {{ int $ports.websocket }}
       targetPort: websocket
       protocol: TCP
+  {{- if $ports.dns }}
+    - name: tcp-replica
+      port: {{ int $ports.tcpReplica }}
+      targetPort: tcp-replica
+      protocol: TCP
+  {{- end }}
   selector:
     {{- include "iggy.selectorLabels" . | nindent 4 }}
 {{- end }}

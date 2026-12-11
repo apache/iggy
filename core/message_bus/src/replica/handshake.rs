@@ -265,16 +265,19 @@ impl ReplicaTlsCtx {
         digest: Option<[u8; 32]>,
         directory: &PeerDirectory,
     ) -> bool {
-        if let Some(pin) = directory
-            .peer(slot)
-            .and_then(|peer| peer.certificate)
-            .or_else(|| {
+        let pin = match directory.peer(slot) {
+            Some(peer) => peer.certificate,
+            None if u32::from(slot) < u32::BITS
+                && directory.released_slots() & (1 << slot) == 0 =>
+            {
                 self.voter_certificates
                     .get(usize::from(slot))
                     .copied()
                     .flatten()
-            })
-        {
+            }
+            None => return false,
+        };
+        if let Some(pin) = pin {
             return Some(pin) == digest;
         }
         self.voter_certificates.is_empty()

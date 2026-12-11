@@ -19,7 +19,7 @@
 //! read / partition-write error enums, their `IntoResponse` renderings, the
 //! `?consistency=` and `?ack=` query DTOs, and the primary-redirect helpers.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use axum::Json;
 use axum::http::header::{LOCATION, RETRY_AFTER};
@@ -712,23 +712,23 @@ pub(in crate::http) fn primary_redirect_location(
     Some(format!("{scheme}://{authority}{path_and_query}"))
 }
 
-/// Resolve the VSR primary's HTTP socket from the static roster: the node
+/// Resolve the VSR primary's HTTP authority from the static roster: the node
 /// whose `replica_id` equals `primary_index`, its `ports.http`, and its
-/// private roster `ip` (parsed once at roster build). Internal replica
+/// private roster host (parsed once at roster build). Internal replica
 /// forwarding uses this address; it must never route through
 /// [`ResolvedClusterNode::advertised_for`], which picks client-facing hosts.
-pub(in crate::http) fn primary_http_socket(
+pub(in crate::http) fn primary_http_authority(
     roster: &ClusterRoster,
     primary_index: u8,
-) -> Option<SocketAddr> {
+) -> Option<String> {
     let (node, http_port) = primary_node(roster, primary_index)?;
-    Some(SocketAddr::new(node.replica_ip(), http_port))
+    Some(node.replica_host().authority(http_port))
 }
 
 /// Resolve the client-facing HTTP authority (`host:port`) for a redirect
 /// through [`ResolvedClusterNode::advertised_for`]: a client-network selector
 /// match first, then the catch-all advertised address, then the private
-/// roster IP as the compatibility fallback. `AdvertisedAddress::authority`
+/// roster host as the fallback. `AdvertisedAddress::authority`
 /// brackets IPv6 hosts and passes hostnames through, so the redirect URL
 /// stays valid. `None` here means the roster has no node at `primary_index`
 /// or that node declares no HTTP port, never that its address failed to
@@ -764,7 +764,8 @@ mod tests {
         ClusterNodeConfig {
             rack: None,
             name: format!("node-{replica_id}"),
-            ip: ip.to_owned(),
+            ip: Some(ip.to_owned()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id,
@@ -928,14 +929,14 @@ mod tests {
     }
 
     #[test]
-    fn primary_http_socket_uses_private_roster_ip() {
+    fn primary_http_authority_uses_private_roster_ip() {
         let mut primary = node(0, "10.0.0.1", Some(8080));
         primary.advertised_address = Some("203.0.113.1".to_owned());
         let roster = roster(vec![primary]);
 
         assert_eq!(
-            primary_http_socket(&roster, 0),
-            Some("10.0.0.1:8080".parse().expect("valid socket address"))
+            primary_http_authority(&roster, 0),
+            Some("10.0.0.1:8080".to_owned())
         );
     }
 

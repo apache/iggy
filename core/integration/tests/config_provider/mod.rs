@@ -222,7 +222,10 @@ async fn validate_cluster_config_env_override() {
     );
 
     assert_eq!(config.cluster.nodes[0].name, expected_node_0_name);
-    assert_eq!(config.cluster.nodes[0].ip, expected_node_0_ip);
+    assert_eq!(
+        config.cluster.nodes[0].ip.as_deref(),
+        Some(expected_node_0_ip)
+    );
     assert_eq!(
         config.cluster.nodes[0].replica_id,
         expected_node_0_replica_id
@@ -230,7 +233,10 @@ async fn validate_cluster_config_env_override() {
     assert_eq!(config.cluster.nodes[0].ports.tcp, Some(expected_node_0_tcp));
 
     assert_eq!(config.cluster.nodes[1].name, expected_node_1_name);
-    assert_eq!(config.cluster.nodes[1].ip, expected_node_1_ip);
+    assert_eq!(
+        config.cluster.nodes[1].ip.as_deref(),
+        Some(expected_node_1_ip)
+    );
     assert_eq!(
         config.cluster.nodes[1].replica_id,
         expected_node_1_replica_id
@@ -250,7 +256,10 @@ async fn validate_cluster_config_env_override() {
     );
 
     assert_eq!(config.cluster.nodes[2].name, expected_node_2_name);
-    assert_eq!(config.cluster.nodes[2].ip, expected_node_2_ip);
+    assert_eq!(
+        config.cluster.nodes[2].ip.as_deref(),
+        Some(expected_node_2_ip)
+    );
     assert_eq!(
         config.cluster.nodes[2].replica_id,
         expected_node_2_replica_id
@@ -308,7 +317,7 @@ async fn validate_four_node_cluster_config_env_override() {
         ),
     ];
     let sparse_name = "node-4";
-    let sparse_ip = "10.0.0.4";
+    let sparse_hostname = "iggy-n3.antithesis.svc.cluster.local";
     let sparse_replica_id = 3_u8;
     let sparse_tcp = 8096_u16;
     let sparse_http = 3006_u16;
@@ -345,7 +354,7 @@ async fn validate_four_node_cluster_config_env_override() {
         // 4th node intentionally omits QUIC and WebSocket to exercise the
         // defaults-applied-at-runtime path.
         env::set_var("IGGY_CLUSTER_NODES_3_NAME", sparse_name);
-        env::set_var("IGGY_CLUSTER_NODES_3_IP", sparse_ip);
+        env::set_var("IGGY_CLUSTER_NODES_3_HOSTNAME", sparse_hostname);
         env::set_var(
             "IGGY_CLUSTER_NODES_3_REPLICA_ID",
             sparse_replica_id.to_string(),
@@ -372,7 +381,7 @@ async fn validate_four_node_cluster_config_env_override() {
 
     for (idx, (name, ip, replica_id, tcp, quic, http, websocket)) in nodes.iter().enumerate() {
         assert_eq!(config.cluster.nodes[idx].name, *name);
-        assert_eq!(config.cluster.nodes[idx].ip, *ip);
+        assert_eq!(config.cluster.nodes[idx].ip.as_deref(), Some(*ip));
         assert_eq!(config.cluster.nodes[idx].replica_id, *replica_id);
         assert_eq!(config.cluster.nodes[idx].ports.tcp, Some(*tcp));
         assert_eq!(config.cluster.nodes[idx].ports.quic, Some(*quic));
@@ -382,7 +391,11 @@ async fn validate_four_node_cluster_config_env_override() {
 
     // Sparse node: TCP and HTTP set, QUIC and WebSocket unset.
     assert_eq!(config.cluster.nodes[3].name, sparse_name);
-    assert_eq!(config.cluster.nodes[3].ip, sparse_ip);
+    assert_eq!(config.cluster.nodes[3].ip, None);
+    assert_eq!(
+        config.cluster.nodes[3].hostname.as_deref(),
+        Some(sparse_hostname)
+    );
     assert_eq!(config.cluster.nodes[3].replica_id, sparse_replica_id);
     assert_eq!(config.cluster.nodes[3].ports.tcp, Some(sparse_tcp));
     assert_eq!(
@@ -398,6 +411,7 @@ async fn validate_four_node_cluster_config_env_override() {
     unsafe {
         env::remove_var("IGGY_CLUSTER_ENABLED");
         env::remove_var("IGGY_CLUSTER_NAME");
+        env::remove_var("IGGY_CLUSTER_NODES_3_HOSTNAME");
         for idx in 0..=3 {
             env::remove_var(format!("IGGY_CLUSTER_NODES_{idx}_NAME"));
             env::remove_var(format!("IGGY_CLUSTER_NODES_{idx}_IP"));
