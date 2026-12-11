@@ -16,6 +16,7 @@
 // under the License.
 
 use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachability};
+use iggy_common::StorageIncarnation;
 
 /// What shard 0 of a node observes of the metadata group, for the membership
 /// reads. Node local, never replicated, built on demand.
@@ -35,6 +36,8 @@ pub struct ClusterEvidence {
     /// observes its peers. Any other observer lists only itself, and a node
     /// without consensus lists none.
     pub nodes: Vec<NodeEvidence>,
+    /// Activation generation, node slot and disk whose readiness is outstanding.
+    pub activation_readiness_blocker: Option<(u64, u8, StorageIncarnation)>,
 }
 
 /// What the observer saw of one node in `metadata_view`.
@@ -83,6 +86,7 @@ mod tests {
                 seen(2, WireReachability::Unknown, 900),
                 seen(0, WireReachability::Reachable, 10),
             ],
+            activation_readiness_blocker: None,
         };
 
         assert_eq!(

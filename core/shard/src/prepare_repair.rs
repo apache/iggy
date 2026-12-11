@@ -35,6 +35,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::RepairIngest;
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
@@ -513,6 +514,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StreamsFrontend,
     {
         tracing::debug!(
             target: "shard",
@@ -532,6 +534,15 @@ where
             new.command = Command::Prepare;
         });
         let header = *msg.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            Some(header.configuration_epoch),
+            msg.body(),
+        ) {
+            return;
+        }
         let planes = self.plane.inner();
         // Legacy acceptance: pre-upgrade metadata WAL entries were journaled
         // before prepares stamped `consensus.group()`, and repair ships
