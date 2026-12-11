@@ -18,25 +18,28 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
-    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterIdentity,
+    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
     EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
-    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
-    MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
+    GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CLUSTER_OPERATION_CODE, MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::requests::cluster::{
     GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
 };
-use iggy_binary_protocol::requests::system::{GetClusterMetadataRequest, RetireGeoOriginRequest};
+use iggy_binary_protocol::requests::system::{
+    GetClusterIdentityRequest, GetClusterMetadataRequest, RetireGeoOriginRequest,
+};
 use iggy_binary_protocol::responses::cluster::{
     ClusterMembersResponse, ClusterOperationResponse, ManageClusterResponse,
 };
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
 
 #[async_trait::async_trait]
@@ -50,6 +53,18 @@ impl<B: BinaryClient> ClusterClient for B {
             .await?;
         let wire_resp = super::decode_response::<ClusterMetadataResponse>(&response)?;
         cluster_metadata_from_wire(wire_resp)
+    }
+
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let response = self
+            .send_raw_with_response(
+                GET_CLUSTER_IDENTITY_CODE,
+                GetClusterIdentityRequest.to_bytes(),
+            )
+            .await?;
+        let identity = super::decode_response::<ClusterIdentityResponse>(&response)?;
+        Ok(ClusterIdentity::from(identity))
     }
 
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {

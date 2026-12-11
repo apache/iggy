@@ -154,6 +154,7 @@ impl TryFrom<ProvenBatch<'_>> for PlacedBatch {
                 batch_checksum: 0,
                 message_count: batch.message_count,
                 producer,
+                linked: None,
             },
             Placement {
                 object_id: proof.object_id.get(),

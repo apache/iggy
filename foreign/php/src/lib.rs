@@ -42,7 +42,9 @@ pub mod user_header;
 use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
-use crate::cluster::{ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints};
+use crate::cluster::{
+    ClusterIdentity, ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints,
+};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
@@ -109,6 +111,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
         .class::<ConnectionInfo>()
+        .class::<ClusterIdentity>()
         .class::<ClusterMetadata>()
         .class::<ClusterNode>()
         .class::<TransportEndpoints>()

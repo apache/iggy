@@ -653,7 +653,7 @@ where
     /// batches, which names none.
     #[must_use]
     pub fn fresh_objects_in_use(&self) -> Option<FreshObjectsInUse> {
-        self.places_batches().then(|| FreshObjectsInUse {
+        self.keeps_long_term_log().then(|| FreshObjectsInUse {
             plan: self.placed_read_plan(None),
             floor: self.long_term_floor(),
         })
@@ -680,7 +680,7 @@ where
     pub fn proof_floors(&self) -> ProofFloors {
         let mut floors = ProofFloors::default();
         for (namespace, partition) in self.stored() {
-            if partition.places_batches() && !self.is_tombstoned(namespace) {
+            if partition.keeps_long_term_log() && !self.is_tombstoned(namespace) {
                 floors.insert(
                     *namespace,
                     partition.created_revision(),
@@ -705,7 +705,7 @@ where
         // Asked of every partition before any read is planned: one that
         // cannot tell makes all the plans useless.
         for (namespace, partition) in self.stored() {
-            if !partition.places_batches() {
+            if !partition.keeps_long_term_log() {
                 continue;
             }
             if !self.is_tombstoned(namespace) && partition.holds_its_placed_batches() {

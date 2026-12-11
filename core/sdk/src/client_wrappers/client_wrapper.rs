@@ -43,18 +43,19 @@ use iggy_common::{
 use async_broadcast::Receiver;
 use iggy_common::{
     AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client, ClientInfo,
-    ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
-    ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
-    DecodeError, DiagnosticEvent, EvacuateClusterNode, IdentityInfo, MaintainClusterNode,
-    MetadataChanges, MetadataChangesQuery, MoveClusterPartition, NamedPageQuery,
-    NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition, PartitionClient,
-    Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo,
-    PolledMessages, PromoteMetadataVoters, RawPersonalAccessToken, RedistributeClusterNodes,
-    RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, Snapshot, SnapshotCompression, Stats,
-    Stream, StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions,
-    SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions,
-    UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
+    ClientInfoDetails, ClusterClient, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, ConsumerGroup,
+    ConsumerGroupAssignment, ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient,
+    ConsumerOffsetInfo, DecodeError, DiagnosticEvent, EvacuateClusterNode, IdentityInfo,
+    MaintainClusterNode, MetadataChanges, MetadataChangesQuery, MoveClusterPartition,
+    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
+    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
+    PersonalAccessTokenInfo, PolledMessages, PromoteMetadataVoters, RawPersonalAccessToken,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, Snapshot,
+    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
+    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
+    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
+    UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -251,8 +252,12 @@ impl ClientWrapper {
     /// One `FetchMessages` (109) request for the `targets` of one readiness group, with the
     /// contract of [`fetch_binary_messages`]. The sections of a nested [`IggyClient`] decode
     /// with its encryptor. HTTP has no fetch and returns `FeatureUnavailable`.
+    ///
+    /// Public but hidden for the Kafka gateway, which waits in Iggy for the next record of a
+    /// topic. Name the partitions of one group of [`Self::readiness_groups`].
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fetch_messages(
+    pub async fn fetch_messages(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
@@ -360,7 +365,11 @@ impl ClientWrapper {
     /// in flight per group. Each group keeps the order of `partitions`, and the first
     /// failed route lookup in that order is the error. HTTP has no groups and
     /// returns `FeatureUnavailable`.
-    pub(crate) async fn readiness_groups(
+    ///
+    /// Public but hidden for the Kafka gateway, which waits in Iggy with
+    /// [`Self::fetch_messages`].
+    #[doc(hidden)]
+    pub async fn readiness_groups(
         &self,
         stream: &Identifier,
         topic: &Identifier,

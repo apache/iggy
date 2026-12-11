@@ -162,22 +162,32 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
     let cursor = SegmentCursor {
         generation: 0,
         position: SegmentPosition::default(),
+        placed: false,
     };
-    for (placed, max_age) in [
-        (false, None),
-        (false, Some(SEGMENT_AGE_MICROS)),
-        (true, None),
-        (true, Some(SEGMENT_AGE_MICROS)),
+    for (bodies, max_age) in [
+        (SegmentBodies::Whole, None),
+        (SegmentBodies::Whole, Some(SEGMENT_AGE_MICROS)),
+        (SegmentBodies::Placed, None),
+        (SegmentBodies::Placed, Some(SEGMENT_AGE_MICROS)),
+        (SegmentBodies::Either, None),
+        (SegmentBodies::Either, Some(SEGMENT_AGE_MICROS)),
     ] {
         let referenced = JournalState {
             segment_references: true,
             segment_storage: Some(SegmentState {
-                placed,
+                bodies,
                 max_size: PARTITION_WAL_BLOCK_SIZE as u64,
                 max_age,
                 next_generation: 1,
-                tail: cursor,
-                checkpoint: cursor,
+                // An either-shape layout keeps each cursor's shape.
+                tail: SegmentCursor {
+                    placed: bodies != SegmentBodies::Whole,
+                    ..cursor
+                },
+                checkpoint: SegmentCursor {
+                    placed: bodies == SegmentBodies::Placed,
+                    ..cursor
+                },
             }),
             ..JournalState::default()
         };
@@ -186,7 +196,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
                 .unwrap()
                 .0,
             referenced,
-            "placed {placed}, age {max_age:?}"
+            "bodies {bodies:?}, age {max_age:?}"
         );
         let unreferenced = JournalState {
             segment_references: false,
@@ -194,7 +204,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
         };
         assert!(
             JournalState::decode(unreferenced.encode(1).as_slice()).is_err(),
-            "placed {placed}, age {max_age:?}"
+            "bodies {bodies:?}, age {max_age:?}"
         );
     }
 }
@@ -236,11 +246,12 @@ fn given_an_aged_layout_when_encoding_a_frontier_should_place_the_sequence_and_a
             next_offset: 1,
             first_timestamp,
         },
+        placed: false,
     };
     let state = JournalState {
         segment_references: true,
         segment_storage: Some(SegmentState {
-            placed: false,
+            bodies: SegmentBodies::Whole,
             max_size: PARTITION_WAL_BLOCK_SIZE as u64,
             max_age: Some(11),
             next_generation: 3,
@@ -398,6 +409,7 @@ fn segment_cursor(
             next_offset,
             first_timestamp,
         },
+        placed: false,
     }
 }
 
@@ -407,7 +419,7 @@ fn segment_state(
     max_age: Option<u64>,
 ) -> SegmentState {
     SegmentState {
-        placed: false,
+        bodies: SegmentBodies::Whole,
         max_size: 1024 * 1024,
         max_age,
         next_generation: tail.generation.max(checkpoint.generation) + 1,
@@ -496,7 +508,7 @@ fn given_a_body_already_in_a_segment_when_replaying_it_should_extend_the_tail_or
     };
     let replay = |mut segments: SegmentState, reference| {
         segments
-            .replay_reference(reference, 13, 99)
+            .replay_reference(reference, 13, 99, false, false)
             .map(|()| segments.tail)
     };
 
@@ -1185,7 +1197,7 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
                 initial,
                 max_size,
                 max_age,
-                false,
+                SegmentBodies::Whole,
             )
             .await
         else {
@@ -1193,7 +1205,15 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
         };
         assert_eq!(refused.to_string(), refusal, "{label}");
         journal
-            .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, false)
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                empty,
+                MAX_SIZE,
+                None,
+                SegmentBodies::Whole,
+            )
             .await
             .unwrap();
     }
@@ -1210,14 +1230,22 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
         first_timestamp: 0,
     };
     let Err(missing) = journal
-        .reset_with_segment_checkpoint(0, None, None, unwritten, MAX_SIZE, None, false)
+        .reset_with_segment_checkpoint(
+            0,
+            None,
+            None,
+            unwritten,
+            MAX_SIZE,
+            None,
+            SegmentBodies::Whole,
+        )
         .await
     else {
         panic!("installed a boundary without its segment");
     };
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     journal
-        .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, false)
+        .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, SegmentBodies::Whole)
         .await
         .unwrap();
 }
@@ -1897,7 +1925,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
                 SegmentPosition::default(),
                 BODY_BYTES as u64,
                 None,
-                false,
+                SegmentBodies::Whole,
             )
             .await
             .is_err()
@@ -1920,7 +1948,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
             initial,
             BODY_BYTES as u64,
             None,
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();
@@ -2184,6 +2212,7 @@ async fn given_a_roll_when_taking_the_segment_boundary_through_it_should_name_th
             next_offset: offset,
             first_timestamp: 0,
         },
+        placed: false,
     };
 
     assert_eq!(journal.segment_boundary(2), Some(empty(1, 1)));

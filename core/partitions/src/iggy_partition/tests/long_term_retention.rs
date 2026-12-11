@@ -215,10 +215,14 @@ async fn given_a_backup_when_deciding_should_name_nothing() {
 }
 
 #[compio::test]
-async fn given_a_partition_of_whole_batches_when_deciding_should_name_nothing() {
+async fn given_a_partition_without_a_long_term_log_when_deciding_should_name_nothing() {
     let (_directory, mut partition) = Box::pin(leader_with_log_of(&A_SECOND_APART)).await;
 
-    partition.set_places_batches(false);
+    partition.set_runtime_options(iggy_common::TopicRuntimeOptions {
+        places_batches: false,
+        long_term_log: false,
+        ..partition.runtime_options()
+    });
 
     assert_eq!(
         partition.long_term_retention_end(at(10 * ONE_SECOND_MICROS), one_second(), Some(0)),
@@ -496,10 +500,14 @@ async fn given_expired_long_term_segments_when_the_trim_retention_decides_commit
     assert_eq!(partition.long_term_trim_point(), Some(second.end_offset));
     assert_eq!(partition.long_term_segments(), [third]);
     assert!(partition.take_long_term_changed());
-    let (id, manifest, _scope) = partition
+    let (id, manifest, _, _scope) = partition
         .begin_manifest_publish(much_later)
         .expect("the manifest changed");
-    partition.finish_manifest_publish(id, &Ok(Ok(())), much_later);
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        much_later,
+    );
     assert_eq!(manifest.trim_point, Some(second.end_offset));
     assert_eq!(manifest.segments, [third]);
     assert_eq!(partition.queued_dead_long_term_objects(), 2);

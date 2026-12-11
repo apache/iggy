@@ -24,6 +24,7 @@ use consensus::{
     Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
     repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
 };
+use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
 use journal::superblock::SuperblockStore;
@@ -921,7 +922,11 @@ where
             .journal()
             .inner
             .lowest_resident_send_in(from..=commit_to_op)?;
-        if self.places_batches() {
+        let placed = entry
+            .as_slice()
+            .get(size_of::<PrepareHeader>()..)
+            .is_some_and(placement::is_placed);
+        if placed && self.keeps_long_term_log() {
             // A placed batch's own checksum covers its header, so its check
             // does here what the batch checksum does for a whole batch.
             let batch = decode_prepare_batch(entry.as_slice())
@@ -1005,7 +1010,7 @@ where
         if !self.prepare_history_available(message.header()) {
             return Err(IggyError::HistoryUnavailable);
         }
-        let batch = self.decode_received_batch(&message)?;
+        let batch = self.decode_received_batch(&message)?.header;
         self.append_canonical_send_messages(message, batch).await?;
         Ok(())
     }

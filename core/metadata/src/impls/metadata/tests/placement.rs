@@ -411,21 +411,25 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
     let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
     let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
 
-    let restored = assigned(
-        &metadata,
-        create(&TopicCreateOptions {
-            topic_type: Some(TopicType::Geo),
-            geo_mode: Some(GeoMode::Geo),
-            ..TopicCreateOptions::default()
-        }),
-    )
-    .unwrap();
-    let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
-    let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
-    for key in Durability::KEYS {
-        let key = HeaderKey::from(key);
-        assert!(!explicit.contains_key(&key), "{key:?}");
-        assert_eq!(derived.get(&key), Some(&persisted), "{key:?}");
+    // The topic object in the bucket records no durability, so a restored
+    // create names the default, and the mode of each geo topic caps it.
+    for geo_mode in [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink] {
+        let restored = assigned(
+            &metadata,
+            create(&TopicCreateOptions {
+                topic_type: Some(TopicType::Geo),
+                geo_mode: Some(geo_mode),
+                ..TopicCreateOptions::default()
+            }),
+        )
+        .unwrap();
+        let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
+        let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
+        for key in Durability::KEYS {
+            let key = HeaderKey::from(key);
+            assert!(!explicit.contains_key(&key), "{geo_mode} {key:?}");
+            assert_eq!(derived.get(&key), Some(&persisted), "{geo_mode} {key:?}");
+        }
     }
 
     // A shadow adoption is stored as a normal topic and keeps its block.

@@ -17,6 +17,8 @@
 
 /// `DescribeOptions`, code 13: the option catalog of a resource scope.
 pub mod describe_options;
+/// `GetClusterIdentity`, code 19: the name, geo origin and change log id of the cluster.
+pub mod get_cluster_identity;
 /// `GetClusterMetadata`, code 12: the configured roster.
 pub mod get_cluster_metadata;
 /// `GetMe`, code 20: the client of this connection.
@@ -32,6 +34,7 @@ mod update_resource;
 
 pub use super::EmptyResponse;
 pub use describe_options::{DescribeOptionsResponse, OptionDescriptor};
+pub use get_cluster_identity::ClusterIdentityResponse;
 pub use get_cluster_metadata::{ClusterMetadataResponse, ClusterNodeResponse};
 pub use get_me::GetMeResponse;
 pub use get_metadata_changes::{

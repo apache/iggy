@@ -19,11 +19,15 @@
 pub mod delete_consumer_offset;
 /// `GetConsumerOffset`, code 120.
 pub mod get_consumer_offset;
+/// `GetGeoPositions`, code 125: the consumer positions a node holds of one log of a `geo_link`
+/// topic.
+pub mod get_geo_positions;
 /// `StoreConsumerOffset`, code 121.
 pub mod store_consumer_offset;
 
 pub use delete_consumer_offset::DeleteConsumerOffsetRequest;
 pub use get_consumer_offset::GetConsumerOffsetRequest;
+pub use get_geo_positions::GetGeoPositionsRequest;
 pub use store_consumer_offset::StoreConsumerOffsetRequest;
 
 /// Server projection appends this immutable owner token to replicated offset bodies.

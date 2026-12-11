@@ -210,7 +210,7 @@ fn given_a_topic_type_when_preparing_create_topic_should_admit_geo_only_in_a_rea
     for cluster_ready in [false, true] {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(cluster_ready);
-        for geo_mode in [None, Some(GeoMode::Geo)] {
+        for geo_mode in [None, Some(GeoMode::Geo), Some(GeoMode::GeoTiered)] {
             let admitted = prepare_topic_on(&plane, &typed(Some(TopicType::Geo), geo_mode));
             if cluster_ready {
                 assert!(admitted.is_ok(), "mode {geo_mode:?}: {admitted:?}");
@@ -222,15 +222,6 @@ fn given_a_topic_type_when_preparing_create_topic_should_admit_geo_only_in_a_rea
                 );
             }
         }
-        assert_eq!(
-            prepare_topic_on(
-                &plane,
-                &typed(Some(TopicType::Geo), Some(GeoMode::GeoTiered))
-            )
-            .err(),
-            Some(IggyError::FeatureUnavailable),
-            "geo_tiered, ready {cluster_ready}"
-        );
         for (refused, key) in [
             (
                 iggy_common::TopicCreateOptions {
@@ -344,14 +335,128 @@ fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_grow_o
 }
 
 #[test]
+fn given_a_geo_link_topic_when_preparing_create_topic_should_need_an_origin_and_a_ready_cluster() {
+    let geo_link = |tiered_storage: Option<bool>| iggy_common::TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage,
+        ..Default::default()
+    };
+    for (cluster_ready, has_origin, expected) in [
+        (true, true, None),
+        (false, true, Some(IggyError::FeatureUnavailable)),
+        (true, false, Some(IggyError::InvalidConfiguration)),
+        (false, false, Some(IggyError::InvalidConfiguration)),
+    ] {
+        let plane = metadata_plane();
+        plane.observe_tiered_storage_readiness(cluster_ready);
+        plane.set_geo_origin_configured(has_origin);
+        for tiered_storage in [None, Some(true)] {
+            assert_eq!(
+                prepare_topic_on(&plane, &geo_link(tiered_storage)).err(),
+                expected,
+                "ready {cluster_ready}, origin {has_origin}, tiered {tiered_storage:?}"
+            );
+        }
+        assert_eq!(
+            prepare_topic_on(&plane, &geo_link(Some(false))).err(),
+            Some(IggyError::InvalidOptionValue("tiered_storage".to_owned())),
+            "ready {cluster_ready}, origin {has_origin}"
+        );
+        // The `geo` mode asks nothing of the origin here: a cluster without
+        // one admits it as before.
+        assert_eq!(
+            prepare_topic_on(
+                &plane,
+                &iggy_common::TopicCreateOptions {
+                    topic_type: Some(TopicType::Geo),
+                    ..Default::default()
+                }
+            )
+            .is_ok(),
+            cluster_ready,
+            "geo, ready {cluster_ready}, origin {has_origin}"
+        );
+    }
+}
+
+#[test]
+fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_store_a_tiered_persisted_local_log()
+ {
+    let plane = metadata_plane();
+    plane.observe_tiered_storage_readiness(true);
+    plane.set_geo_origin_configured(true);
+    let persisted = prepare_topic_on(
+        &plane,
+        &iggy_common::TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::GeoLink),
+            ..Default::default()
+        },
+    )
+    .expect("a ready cluster with an origin admits a geo_link topic");
+    let explicit = resource_options_from_wire(&persisted.request.options, true)
+        .expect("explicit block decodes");
+    let derived = resource_options_from_wire(&persisted.derived_options, false)
+        .expect("derived block decodes");
+    assert_eq!(
+        explicit[&HeaderKey::from(OptionKey::CriticalKeys)]
+            .value
+            .as_bytes(),
+        b"geo_mode,topic_type"
+    );
+    assert_eq!(
+        explicit[&HeaderKey::from(OptionKey::GeoMode)]
+            .value
+            .as_bytes(),
+        b"geo_link"
+    );
+    assert!(!explicit.contains_key(&HeaderKey::from(OptionKey::TieredStorage)));
+    assert!(!explicit.contains_key(&HeaderKey::from(OptionKey::Durability)));
+    assert_eq!(
+        derived[&HeaderKey::from(OptionKey::TieredStorage)].value,
+        HeaderValue::from(true)
+    );
+    for key in Durability::KEYS {
+        assert_eq!(
+            derived[&HeaderKey::from(key)].value.as_bytes(),
+            b"persisted",
+            "{key}"
+        );
+    }
+    let mut stored = derived;
+    stored.extend(explicit);
+    assert_eq!(check_critical_options(&stored), Ok(()));
+    let resolved = TopicResolvedOptions::from(&stored);
+    assert_eq!(resolved.geo_mode, Some(GeoMode::GeoLink));
+    assert!(resolved.tiered_storage);
+    assert_eq!(
+        resolved.partition_resize_policy,
+        PartitionResizePolicy::GrowOnly
+    );
+    let runtime = resolved.runtime;
+    assert!(runtime.tiered_storage && runtime.geo_topic && runtime.geo_link_origin);
+    assert!(!runtime.places_batches && !runtime.geo_link_shadow);
+    assert!(!runtime.awaits_topic_object());
+    assert_eq!(runtime.durability, Durability::Persisted);
+    assert_eq!(runtime.consumer_offset_durability, Durability::Persisted);
+}
+
+#[test]
 fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_derive_persisted() {
-    for named in [Durability::Replicated, Durability::Persisted] {
+    for (named, geo_mode) in [Durability::Replicated, Durability::Persisted]
+        .into_iter()
+        .flat_map(|named| {
+            [None, Some(GeoMode::Geo), Some(GeoMode::GeoTiered)].map(|mode| (named, mode))
+        })
+    {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(true);
         let persisted = prepare_topic_on(
             &plane,
             &iggy_common::TopicCreateOptions {
                 topic_type: Some(TopicType::Geo),
+                geo_mode,
                 durability: named,
                 consumer_offset_durability: named,
                 ..Default::default()
@@ -364,13 +469,16 @@ fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_der
             .expect("derived block decodes");
         for key in Durability::KEYS {
             let key = HeaderKey::from(key);
-            assert!(!explicit.contains_key(&key), "{named} {key:?} is ignored");
+            assert!(
+                !explicit.contains_key(&key),
+                "{geo_mode:?} {named} {key:?} is ignored"
+            );
             assert_eq!(
                 derived.get(&key),
                 Some(&OptionValue::derived(
                     Durability::Persisted.encode().unwrap()
                 )),
-                "{named} {key:?}"
+                "{geo_mode:?} {named} {key:?}"
             );
         }
     }

@@ -20,6 +20,7 @@
 package org.apache.iggy.client.blocking.http;
 
 import org.apache.iggy.client.blocking.SystemClient;
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.message.HeaderKind;
@@ -42,6 +43,7 @@ class SystemHttpClient implements SystemClient {
 
     private static final String STATS = "/stats";
     private static final String CLUSTER_METADATA = "/cluster/metadata";
+    private static final String CLUSTER_IDENTITY = "/cluster/identity";
     private static final String CLIENTS = "/clients";
     private static final String PING = "/ping";
     private static final String OPTIONS = "/options";
@@ -63,6 +65,12 @@ class SystemHttpClient implements SystemClient {
     public ClusterMetadata getClusterMetadata() {
         var request = httpClient.prepareGetRequest(CLUSTER_METADATA);
         return httpClient.execute(request, ClusterMetadata.class);
+    }
+
+    @Override
+    public ClusterIdentity getClusterIdentity() {
+        var request = httpClient.prepareGetRequest(CLUSTER_IDENTITY);
+        return httpClient.execute(request, ClusterIdentity.class);
     }
 
     @Override
