@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name};
-use crate::stm::stream::LinkedShadowSource;
+use crate::stm::stream::{GeoLinkHolder, LinkedShadowSource};
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_common::{TopicCreateOptions, TopicType, link_group_name};
@@ -205,22 +205,32 @@ fn link_origin_topics(groups: &[&str]) -> StreamsInner {
 }
 
 #[test]
-fn given_the_groups_of_a_geo_link_topic_when_asking_what_holds_it_should_name_only_the_link_groups()
-{
+fn given_the_groups_of_a_geo_link_topic_when_asking_what_holds_it_should_name_only_the_link_groups_of_configured_peers()
+ {
+    const GONE: &str = "dc-gone";
     let link_group = link_group_name(PEER);
-    let inner = link_origin_topics(&["readers", &link_group, "link_dc-b"]);
+    let gone_group = link_group_name(GONE);
+    let inner = link_origin_topics(&["readers", &link_group, "link_dc-b", &gone_group]);
     let linked = inner.items[0]
         .topics
         .iter()
         .find(|(_, topic)| &*topic.name == "linked");
     let (linked_id, linked) = linked.unwrap();
     assert!(linked.resolved.runtime.geo_link_origin);
-    let expected = linked
-        .consumer_groups
-        .values()
-        .find(|group| *group.name == *link_group)
-        .map(|group| u32::try_from(group.id).unwrap())
-        .unwrap();
+    let group_id = |name: &str| {
+        linked
+            .consumer_groups
+            .values()
+            .find(|group| *group.name == *name)
+            .map(|group| u32::try_from(group.id).unwrap())
+            .unwrap()
+    };
+    let holder = |name: &str, origin: &str| GeoLinkHolder {
+        group_id: group_id(name),
+        origin: origin.to_owned(),
+    };
+    let expected = holder(&link_group, PEER);
+    let gone = holder(&gone_group, GONE);
     let plain_id = inner.items[0]
         .topics
         .iter()
@@ -228,19 +238,30 @@ fn given_the_groups_of_a_geo_link_topic_when_asking_what_holds_it_should_name_on
         .unwrap()
         .0;
     let streams = Streams::from(inner);
+    let namespace = IggyNamespace::new(0, linked_id, 0);
+    let configured = [PEER.to_owned()];
 
     assert_eq!(
-        streams.geo_link_holders(IggyNamespace::new(0, linked_id, 0)),
-        [expected]
+        streams.geo_link_holders(namespace, &configured),
+        std::slice::from_ref(&expected)
     );
     assert_eq!(
-        streams.geo_link_holders(IggyNamespace::new(0, plain_id, 0)),
-        Vec::<u32>::new(),
+        streams.geo_link_holders(namespace, &[PEER.to_owned(), GONE.to_owned()]),
+        [expected, gone]
+    );
+    assert_eq!(
+        streams.geo_link_holders(namespace, &[]),
+        Vec::<GeoLinkHolder>::new(),
+        "the group of a peer this node does not configure holds nothing"
+    );
+    assert_eq!(
+        streams.geo_link_holders(IggyNamespace::new(0, plain_id, 0), &configured),
+        Vec::<GeoLinkHolder>::new(),
         "a link group holds only a geo_link topic"
     );
     assert_eq!(
-        streams.geo_link_holders(IggyNamespace::new(0, 99, 0)),
-        Vec::<u32>::new()
+        streams.geo_link_holders(IggyNamespace::new(0, 99, 0), &configured),
+        Vec::<GeoLinkHolder>::new()
     );
 }
 
@@ -347,13 +368,14 @@ fn given_a_geo_link_topic_when_adding_partitions_should_keep_one_incarnation_and
         "a peer fetches and positions every partition under one incarnation"
     );
     let holders = Streams::from(inner);
+    let peers = [PEER.to_owned()];
     assert_eq!(
-        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 2)),
-        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 0)),
+        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 2), &peers),
+        holders.geo_link_holders(IggyNamespace::new(0, topic_id, 0), &peers),
     );
     assert_eq!(
         holders
-            .geo_link_holders(IggyNamespace::new(0, topic_id, 2))
+            .geo_link_holders(IggyNamespace::new(0, topic_id, 2), &peers)
             .len(),
         1
     );

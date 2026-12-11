@@ -610,7 +610,7 @@ async fn read_listing<S: ObjectStore>(
 }
 
 /// What a HEAD finds of the `.log` object of the segment keyed `start`.
-async fn head_log<S: ObjectStore>(
+pub async fn head_log<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: ObjectPrefix,

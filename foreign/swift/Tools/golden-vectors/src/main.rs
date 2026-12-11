@@ -1748,6 +1748,9 @@ fn main() {
             name: "prod-cluster".to_owned(),
             geo_origin: "dc-a".to_owned(),
             cluster_uid: Some(u128::MAX - 2),
+            // A recovered cluster names the clusters it took over. The SDK
+            // has no use for them and must read past them.
+            predecessors: vec![u128::MAX - 7],
         },
     );
     // A cluster that sets no origin, read before its first metadata
@@ -1759,6 +1762,7 @@ fn main() {
             name: "prod-cluster".to_owned(),
             geo_origin: String::new(),
             cluster_uid: None,
+            predecessors: Vec::new(),
         },
     );
     let stream_created = WireMetadataChange::StreamCreated(WireStreamBody {

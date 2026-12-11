@@ -1029,11 +1029,18 @@ mod tests {
             ("IGGY_GEO_PEERS_0_LINK_TLS_ENABLED", "true"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_CA_FILE", "/etc/iggy/dc-b-ca.pem"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_DOMAIN", "dc-b.example.com"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID",
+                "0123456789abcdef0011223344556677",
+            ),
             ("IGGY_GEO_LINK_READ_WAIT", "2 s"),
             ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
             ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
             ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
+            ("IGGY_GEO_LINK_READS_IN_FLIGHT", "8"),
             ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
+            ("IGGY_GEO_LINK_HOLD_MAX_AGE", "3 days"),
+            ("IGGY_GEO_LINK_HOLD_MAX_SIZE", "50 GiB"),
         ];
         let known = ServerConfig::all_env_var_names();
         for (name, value) in vars {
@@ -1071,16 +1078,26 @@ mod tests {
         assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
         assert_eq!(link.tls.domain, "dc-b.example.com");
         assert_eq!(
+            link.accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
+        assert_eq!(
             cfg.geo.link_read_wait.get_duration(),
             Duration::from_secs(2)
         );
         assert_eq!(cfg.geo.link_read_bytes.as_bytes_u64(), 8 << 20);
         assert_eq!(cfg.geo.link_partition_read_bytes.as_bytes_u64(), 512 << 10);
         assert_eq!(cfg.geo.link_partitions_per_read, 64);
+        assert_eq!(cfg.geo.link_reads_in_flight, 8);
         assert_eq!(
             cfg.geo.link_position_interval.get_duration(),
             Duration::from_millis(500)
         );
+        assert_eq!(
+            cfg.geo.link_hold_max_age.get_duration(),
+            Duration::from_hours(3 * 24)
+        );
+        assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
         for secret in [
             "IGGY_GEO_PEERS_0_LINK_PASSWORD",
             "IGGY_GEO_PEERS_0_LINK_TOKEN",

@@ -29,7 +29,7 @@ use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
-use super::task::probed;
+use super::task::{plain_reads_for, probed};
 use super::{
     AfterHandover, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, NextRead,
     PartitionFollow, PositionPacer, Probed, PullState, SkipReason, Step,
@@ -40,7 +40,7 @@ use crate::{LifecycleFrame, ShardFrame};
 
 /// One batch record of `count` messages from `base_offset`, starting at its
 /// message `first_delta` as a read that began inside the batch returns it.
-fn record(partition_id: u64, base_offset: u64, first_delta: u32, count: u32) -> Vec<u8> {
+pub(super) fn record(partition_id: u64, base_offset: u64, first_delta: u32, count: u32) -> Vec<u8> {
     let mut blob = Vec::new();
     for position in 0..count {
         let delta = first_delta + position;
@@ -78,6 +78,10 @@ fn piece(base_offset: u64, first_delta: u32, count: u32) -> FetchedBatch {
 
 fn batch(base_offset: u64, count: u32) -> FetchedBatch {
     piece(base_offset, 0, count)
+}
+
+pub(super) fn piece_of(base_offset: u64, count: u32) -> FetchedBatch {
+    batch(base_offset, count)
 }
 
 /// A reply of a partition whose last committed offset is `current_offset`.
@@ -257,6 +261,29 @@ fn given_batches_the_partition_denies_when_the_next_read_is_due_should_back_off_
 
     assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
     assert_eq!(follow.backoff(min, max), min);
+}
+
+#[test]
+fn given_a_batch_the_partition_denies_during_a_handover_when_reads_are_planned_should_hold_them_until_the_backoff_is_set()
+ {
+    let mut follow = PartitionFollow::new();
+    assert!(!follow.holds_reads());
+
+    follow.on_not_committed();
+    follow.on_not_committed();
+
+    assert!(follow.holds_reads(), "a pipeline sends no read behind it");
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::AfterBackoff);
+    assert!(
+        !follow.holds_reads(),
+        "the backoff now keeps the reads apart"
+    );
+
+    follow.on_not_committed();
+    follow.on_committed();
+
+    assert!(!follow.holds_reads());
+    assert_eq!(follow.next_read(NextRead::Now), NextRead::Now);
 }
 
 #[test]
@@ -839,4 +866,16 @@ async fn given_another_incarnation_when_handed_over_should_propose_nothing() {
 
     assert!(outcome.proposed.is_empty());
     assert!(matches!(outcome.stop, Some(HandoverStop::Gone)));
+}
+
+#[test]
+fn given_refusals_of_chained_reads_when_reading_plainly_should_try_chains_again_later_each_time_up_to_a_bound()
+ {
+    let waits: Vec<Duration> = (0..7).map(plain_reads_for).collect();
+
+    assert_eq!(waits[0], Duration::from_mins(1));
+    assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(waits[4], Duration::from_mins(16));
+    assert_eq!(waits[6], Duration::from_mins(16));
+    assert_eq!(plain_reads_for(u32::MAX), Duration::from_mins(16));
 }

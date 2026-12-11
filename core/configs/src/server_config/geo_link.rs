@@ -26,7 +26,7 @@
 //! How the link pulls, the same for every peer, is set by the `link_*` keys
 //! of `[geo]`, see [`GeoLinkPullFault`].
 
-use super::geo::GeoConfig;
+use super::geo::{GeoConfig, parse_cluster_uid};
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyDuration, MAX_DEFERRED_POLL_WAIT_US, MIN_DEFERRED_POLL_MAX_BYTES};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,12 @@ pub const LINK_REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(1);
 /// The most partitions that one read of the link names: the most that a
 /// `FetchMessages` request carries.
 pub const LINK_PARTITIONS_PER_READ_MAX: u32 = 1000;
+
+/// The most reads of one partition that the link keeps at the origin at once.
+///
+/// Each one waits there as a deferred poll of the link's session, which the
+/// origin's `sharding.deferred_poll_max_pending_per_session` bounds as well.
+pub const LINK_READS_IN_FLIGHT_MAX: u32 = 32;
 
 /// How this cluster dials one peer cluster.
 #[serde_as]
@@ -89,6 +95,15 @@ pub struct GeoPeerLinkConfig {
     #[serde(default = "default_request_timeout")]
     #[config_env(leaf)]
     pub request_timeout: IggyDuration,
+    /// The `cluster_uid` of a cluster that recovered the peer, as 32
+    /// lowercase hex digits, which the link may follow as the successor of
+    /// the peer's cluster. Empty, the default, follows no successor unless
+    /// this cluster reads the peer's store, where the recovery record proves
+    /// one. A cluster restored from a copy of the peer's store names the
+    /// peer's cluster as its predecessor too, and only the operator can tell
+    /// the two apart for a peer that this cluster only dials.
+    #[serde(default)]
+    pub accept_successor_uid: String,
 }
 
 /// TLS of the connections of one link.
@@ -174,6 +189,11 @@ pub enum GeoPeerLinkFault {
     },
     /// `request_timeout` is shorter than [`LINK_REQUEST_TIMEOUT_MIN`].
     RequestTimeoutTooShort,
+    /// `accept_successor_uid` is not 32 lowercase hex digits.
+    SuccessorUid {
+        /// The configured value.
+        uid: String,
+    },
 }
 
 impl Default for GeoPeerLinkConfig {
@@ -186,6 +206,7 @@ impl Default for GeoPeerLinkConfig {
             token: String::new(),
             connect_timeout: default_connect_timeout(),
             request_timeout: default_request_timeout(),
+            accept_successor_uid: String::new(),
         }
     }
 }
@@ -195,6 +216,13 @@ impl GeoPeerLinkConfig {
     #[must_use]
     pub const fn is_configured(&self) -> bool {
         !self.addresses.is_empty()
+    }
+
+    /// The `cluster_uid` that [`Self::accept_successor_uid`] names, `None`
+    /// when it is empty or not 32 lowercase hex digits.
+    #[must_use]
+    pub fn accepted_successor_uid(&self) -> Option<u128> {
+        parse_cluster_uid(&self.accept_successor_uid)
     }
 
     /// What the link logs in with: the token when one is set, or else the
@@ -277,6 +305,11 @@ impl GeoPeerLinkConfig {
         if self.request_timeout.get_duration() < LINK_REQUEST_TIMEOUT_MIN {
             return Some(GeoPeerLinkFault::RequestTimeoutTooShort);
         }
+        if !self.accept_successor_uid.is_empty() && self.accepted_successor_uid().is_none() {
+            return Some(GeoPeerLinkFault::SuccessorUid {
+                uid: self.accept_successor_uid.clone(),
+            });
+        }
         None
     }
 
@@ -289,6 +322,8 @@ impl GeoPeerLinkConfig {
             Some("password")
         } else if !self.token.is_empty() {
             Some("token")
+        } else if !self.accept_successor_uid.is_empty() {
+            Some("accept_successor_uid")
         } else if self.tls.enabled {
             Some("tls.enabled")
         } else {
@@ -360,13 +395,14 @@ impl Display for GeoPeerLinkConfig {
         write!(
             f,
             "{{ addresses: {:?}, tls: {}, username: {}, credentials: {}, connect_timeout: {}, \
-             request_timeout: {} }}",
+             request_timeout: {}, accept_successor_uid: {} }}",
             self.addresses,
             self.tls,
             self.username,
             self.shown_credentials(),
             self.connect_timeout,
             self.request_timeout,
+            self.accept_successor_uid,
         )
     }
 }
@@ -416,6 +452,10 @@ impl Display for GeoPeerLinkFault {
                 "link.request_timeout must be at least {}",
                 IggyDuration::new(LINK_REQUEST_TIMEOUT_MIN)
             ),
+            Self::SuccessorUid { uid } => write!(
+                f,
+                "link.accept_successor_uid {uid:?} must be 32 lowercase hex digits"
+            ),
         }
     }
 }
@@ -449,6 +489,11 @@ pub enum GeoLinkPullFault {
         /// The configured count.
         count: u32,
     },
+    /// `link_reads_in_flight` is outside 1 to [`LINK_READS_IN_FLIGHT_MAX`].
+    ReadsInFlight {
+        /// The configured count.
+        count: u32,
+    },
 }
 
 impl Display for GeoLinkPullFault {
@@ -475,6 +520,11 @@ impl Display for GeoLinkPullFault {
                 f,
                 "link_partitions_per_read is {count}, and must be from 1 to \
                  {LINK_PARTITIONS_PER_READ_MAX}"
+            ),
+            Self::ReadsInFlight { count } => write!(
+                f,
+                "link_reads_in_flight is {count}, and must be from 1 to \
+                 {LINK_READS_IN_FLIGHT_MAX}"
             ),
         }
     }
@@ -517,6 +567,11 @@ impl GeoConfig {
         if !(1..=LINK_PARTITIONS_PER_READ_MAX).contains(&self.link_partitions_per_read) {
             return Some(GeoLinkPullFault::PartitionsPerRead {
                 count: self.link_partitions_per_read,
+            });
+        }
+        if !(1..=LINK_READS_IN_FLIGHT_MAX).contains(&self.link_reads_in_flight) {
+            return Some(GeoLinkPullFault::ReadsInFlight {
+                count: self.link_reads_in_flight,
             });
         }
         None
@@ -574,6 +629,10 @@ mod tests {
             ),
             (without(|link| link.password = "p".to_owned()), "password"),
             (without(|link| link.token = "t".to_owned()), "token"),
+            (
+                without(|link| link.accept_successor_uid = "0".repeat(32)),
+                "accept_successor_uid",
+            ),
             (without(|link| link.tls.enabled = true), "tls.enabled"),
             (
                 without(|link| link.tls.ca_file = "/etc/ca.pem".to_owned()),
@@ -587,6 +646,37 @@ mod tests {
             assert_eq!(
                 fault,
                 Some(GeoPeerLinkFault::SettingWithoutAddresses { key })
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_accepted_successor_uid_when_checked_should_take_only_32_lowercase_hex_digits() {
+        let uid = "0123456789abcdef0011223344556677";
+        let with_uid = |accept_successor_uid: &str| GeoPeerLinkConfig {
+            accept_successor_uid: accept_successor_uid.to_owned(),
+            ..link()
+        };
+
+        assert_eq!(link().accepted_successor_uid(), None);
+        assert_eq!(with_uid(uid).fault(), None);
+        assert_eq!(
+            with_uid(uid).accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
+        assert!(format!("{}", with_uid(uid)).contains(uid));
+        for refused in [
+            "0123456789ABCDEF0011223344556677",
+            "0123456789abcdef001122334455667",
+            "0x23456789abcdef0011223344556677",
+            " 123456789abcdef0011223344556677",
+        ] {
+            assert_eq!(
+                with_uid(refused).fault(),
+                Some(GeoPeerLinkFault::SuccessorUid {
+                    uid: refused.to_owned()
+                }),
+                "{refused}"
             );
         }
     }
@@ -820,6 +910,7 @@ mod tests {
         assert_eq!(config.link_read_bytes.as_bytes_u64(), 16 << 20);
         assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 1 << 20);
         assert_eq!(config.link_partitions_per_read, 32);
+        assert_eq!(config.link_reads_in_flight, 4);
         assert_eq!(
             config.link_position_interval.get_duration(),
             Duration::from_secs(1)
@@ -830,7 +921,7 @@ mod tests {
     #[test]
     fn given_link_keys_when_loading_should_take_them() {
         let config: GeoConfig = serde_json::from_str(
-            r#"{"origin":"dc-a","link_read_wait":"2 s","link_read_bytes":"32 MiB","link_partition_read_bytes":"4 MiB","link_partitions_per_read":8,"link_position_interval":"250 ms"}"#,
+            r#"{"origin":"dc-a","link_read_wait":"2 s","link_read_bytes":"32 MiB","link_partition_read_bytes":"4 MiB","link_partitions_per_read":8,"link_reads_in_flight":2,"link_position_interval":"250 ms"}"#,
         )
         .unwrap();
 
@@ -838,6 +929,7 @@ mod tests {
         assert_eq!(config.link_read_bytes.as_bytes_u64(), 32 << 20);
         assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 4 << 20);
         assert_eq!(config.link_partitions_per_read, 8);
+        assert_eq!(config.link_reads_in_flight, 2);
         assert_eq!(
             config.link_position_interval.get_duration(),
             Duration::from_millis(250)
@@ -899,13 +991,47 @@ mod tests {
                 with(|config| config.link_partitions_per_read = 1001),
                 GeoLinkPullFault::PartitionsPerRead { count: 1001 },
             ),
+            (
+                with(|config| config.link_reads_in_flight = 0),
+                GeoLinkPullFault::ReadsInFlight { count: 0 },
+            ),
+            (
+                with(|config| config.link_reads_in_flight = 33),
+                GeoLinkPullFault::ReadsInFlight { count: 33 },
+            ),
         ] {
             assert_eq!(fault.as_ref(), Some(&expected));
         }
-        let config = GeoConfig {
-            link_partitions_per_read: 0,
-            ..GeoConfig::default()
-        };
-        assert!(config.validate().is_err());
+        for config in [
+            GeoConfig {
+                link_partitions_per_read: 0,
+                ..GeoConfig::default()
+            },
+            GeoConfig {
+                link_reads_in_flight: 0,
+                ..GeoConfig::default()
+            },
+        ] {
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_reads_in_flight_fault_when_displayed_should_name_the_bounds() {
+        assert_eq!(
+            GeoLinkPullFault::ReadsInFlight { count: 33 }.to_string(),
+            "link_reads_in_flight is 33, and must be from 1 to 32"
+        );
+    }
+
+    #[test]
+    fn given_reads_in_flight_at_the_bounds_when_checked_should_have_no_fault() {
+        for count in [1, LINK_READS_IN_FLIGHT_MAX] {
+            let config = GeoConfig {
+                link_reads_in_flight: count,
+                ..GeoConfig::default()
+            };
+            assert_eq!(config.link_pull_fault(), None);
+        }
     }
 }

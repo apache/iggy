@@ -360,7 +360,15 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     const LINK_GROUP: u32 = 5;
     let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
     let decide = |holders: &[u32]| {
-        partition.total_retention_end_held(an_hour_from_now(), one_second(), Some(0), holders)
+        partition
+            .total_retention_end_held(
+                an_hour_from_now(),
+                one_second(),
+                Some(0),
+                holders,
+                LinkHoldCap::default(),
+            )
+            .and_then(|retention| retention.end)
     };
     // A holder that stored nothing yet holds nothing.
     assert_eq!(decide(&[LINK_GROUP]), Some(SEALED[1].1));
@@ -389,4 +397,31 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     // Deleting the group of a holder deletes its offset, which releases it.
     partition.forget_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[1].1));
+}
+
+#[compio::test]
+async fn given_a_link_position_past_its_cap_when_the_primary_decides_should_release_it() {
+    const LINK_GROUP: u32 = 5;
+    let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
+    partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP, 0, 0);
+    let decide = |max_age: Duration| {
+        let cap = LinkHoldCap {
+            max_age: Some(IggyDuration::from(max_age)),
+            max_bytes: None,
+        };
+        partition
+            .total_retention_end_held(an_hour_from_now(), one_second(), None, &[LINK_GROUP], cap)
+            .expect("the primary decides")
+    };
+
+    // The fixture's messages carry old timestamps, so only a cap of ages
+    // keeps them.
+    let within = decide(Duration::from_hours(1_000 * 365 * 24));
+    assert_eq!(within.end, None);
+    assert!(!within.released());
+
+    let past = decide(Duration::from_secs(1));
+    assert_eq!(past.end, Some(SEALED[1].1));
+    assert!(past.released());
+    assert_eq!(past.holds[0].kept_bytes, 0);
 }

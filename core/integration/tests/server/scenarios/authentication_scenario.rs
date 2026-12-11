@@ -37,6 +37,7 @@ use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
     GetPartitionRouteRequest, PollMessagesRequest,
 };
+use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
@@ -311,6 +312,24 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
             }
             GET_PARTITIONS_CODE => client
                 .get_partitions_page(&ctx.stream_id, &ctx.topic_id, &PageQuery::default())
+                .await
+                .map(|_| ()),
+            // A recovering peer cluster sends it over a geo link, so no SDK
+            // method does.
+            GET_SHADOW_PARTITION_CODE => client
+                .send_binary_request(
+                    code,
+                    GetShadowPartitionRequest {
+                        origin: "dc-a".to_owned(),
+                        stream_id: 1,
+                        topic_id: 1,
+                        created_revision: 1,
+                        origin_cluster_uid: 1,
+                        successor_cluster_uid: 2,
+                        partition_id: 0,
+                    }
+                    .to_bytes(),
+                )
                 .await
                 .map(|_| ()),
 

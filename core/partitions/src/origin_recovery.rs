@@ -207,6 +207,10 @@ pub enum RecoveryInstallError {
     },
     #[error("the partition does not place its batches")]
     DoesNotPlaceBatches,
+    #[error("the partition places its batches, and the plan is of a local log")]
+    PlacesBatches,
+    #[error("the plan of a geo_link partition cannot be installed: {0}")]
+    LinkPlan(String),
     #[error("the partition holds messages or applied an operation already")]
     NotEmpty,
     #[error("the manifest's segments are no run of offsets a long-term log takes")]
@@ -904,8 +908,8 @@ impl RecoveryPlan {
         Ok(plan)
     }
 
-    /// Store the plan under its key, over any object there. The recovery
-    /// stores it before the rebuilt cluster owns the root, and builds the
+    /// Store the plan of the recovery by `successor_cluster_uid` under its
+    /// key, over any object there. The recovery stores it before the rebuilt cluster owns the root, and builds the
     /// same plan from the same store when it runs again.
     ///
     /// # Errors
@@ -915,6 +919,7 @@ impl RecoveryPlan {
         &self,
         store: &S,
         layout: &KeyLayout,
+        successor_cluster_uid: u128,
     ) -> Result<(), ObjectStoreError> {
         let bytes = self
             .encode()
@@ -927,15 +932,15 @@ impl RecoveryPlan {
         };
         store
             .put(
-                &layout.recovery_plan_key(self.retired_cluster_uid, &self.prefix),
+                &layout.recovery_plan_key(successor_cluster_uid, &self.prefix),
                 PutBody::from_bytes(Bytes::from(bytes)),
                 &options,
             )
             .await
     }
 
-    /// The plan of `prefix` that the recovery of `retired_cluster_uid`
-    /// stored, `None` when it stored none.
+    /// The plan of `prefix` that `successor_cluster_uid` stored in its
+    /// recovery of `retired_cluster_uid`, `None` when it stored none.
     ///
     /// # Errors
     /// Any error of the read but a missing object, and a plan that does not
@@ -944,10 +949,10 @@ impl RecoveryPlan {
     pub async fn read<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
-        retired_cluster_uid: u128,
+        (successor_cluster_uid, retired_cluster_uid): (u128, u128),
         prefix: &ObjectPrefix,
     ) -> Result<Option<Self>, ObjectStoreError> {
-        let key = layout.recovery_plan_key(retired_cluster_uid, prefix);
+        let key = layout.recovery_plan_key(successor_cluster_uid, prefix);
         let size = match store.head(&key).await {
             Ok(head) => head.size,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),

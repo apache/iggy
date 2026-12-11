@@ -107,6 +107,12 @@ pub use fresh_sweep::{
     FreshListRequest, FreshListScope, FreshListedScope, FreshListing, FreshObjectSweeper,
     FreshObjectsInUse, FreshScanFailed, FreshSettled, FreshSweep, ProofFloors, list_fresh_objects,
 };
+mod link_recovery;
+pub use link_recovery::{
+    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_PAGE_BYTES, LINK_RECOVERY_TAIL_PAGES_MAX,
+    LinkRecoveryPlan, LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, TailPage,
+    TailPageWriter, walk_store, walk_stored_segments,
+};
 mod origin_recovery;
 mod placed_read;
 mod proven_batch;
@@ -182,8 +188,9 @@ pub use iggy_index::IggyIndex;
 pub use iggy_index_reader::IggyIndexReader;
 pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, IggyPartition, LocalEnvelope,
-    RetirementDebtStatus, SegmentEviction, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
+    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentEviction, SegmentRemoval,
+    copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;

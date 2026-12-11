@@ -1,0 +1,138 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! How far the positions of the peers that pull a `geo_link` topic hold its
+//! retention: down to the lowest of them, but never longer than a cap past
+//! the topic's own limits.
+
+use super::retention_end;
+use crate::segment::{RetainedSegment, Segment};
+use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
+
+/// How much longer, and how much more, the holds of the peers may keep a
+/// partition than the retention of its topic does. A limit that is `None`
+/// does not bound the holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkHoldCap {
+    /// Kept past the topic's `message_expiry`. Bounds nothing on a topic
+    /// that never expires.
+    pub max_age: Option<IggyDuration>,
+    /// Bytes kept past the partition's share of `max_topic_size`. Bounds
+    /// nothing on a topic without one.
+    pub max_bytes: Option<u64>,
+}
+
+impl LinkHoldCap {
+    fn widened_expiry(self, expiry: IggyExpiry) -> IggyExpiry {
+        match (expiry, self.max_age) {
+            (IggyExpiry::ExpireDuration(expiry), Some(max_age)) => IggyExpiry::ExpireDuration(
+                IggyDuration::new(expiry.get_duration().saturating_add(max_age.get_duration())),
+            ),
+            _ => IggyExpiry::NeverExpire,
+        }
+    }
+
+    fn widened_max_bytes(self, max_bytes: Option<u64>) -> Option<u64> {
+        max_bytes
+            .zip(self.max_bytes)
+            .map(|(max_bytes, extra)| max_bytes.saturating_add(extra))
+    }
+}
+
+/// What retention removes from a partition whose topic the peers hold, as
+/// [`IggyPartition::total_retention_end_held`] judges it.
+///
+/// [`IggyPartition::total_retention_end_held`]: crate::IggyPartition::total_retention_end_held
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldRetention {
+    /// The offset that retention removes through, `None` for nothing.
+    pub end: Option<u64>,
+    /// One per holder, in the order of the holds asked for.
+    pub holds: Vec<HoldEffect>,
+}
+
+impl HeldRetention {
+    /// Whether the partition lost what any hold held.
+    #[must_use]
+    pub fn released(&self) -> bool {
+        self.holds.iter().any(|hold| hold.released)
+    }
+}
+
+/// What one hold does to the retention of a partition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoldEffect {
+    /// Bytes of the segments that the hold keeps past the topic's own
+    /// retention.
+    pub kept_bytes: u64,
+    /// Whether retention removes, or removed before, messages above the
+    /// hold's position, which the cap alone lets it do. It stays so until
+    /// the position passes the gap.
+    pub released: bool,
+}
+
+/// The end that retention removes through when the positions `holds` hold
+/// the partition beside the consumers' `barrier`: the end at the lowest
+/// position, never below the end that the topic's limits widened by `cap`
+/// give, and never above the end without holds. A hold that is `None` holds
+/// nothing.
+pub fn held_retention(
+    segments: &[Segment],
+    now: IggyTimestamp,
+    expiry: IggyExpiry,
+    max_bytes: Option<u64>,
+    barrier: Option<u64>,
+    holds: &[Option<u64>],
+    cap: LinkHoldCap,
+) -> HeldRetention {
+    let unheld = retention_end(segments, now, expiry, max_bytes, barrier);
+    let lowest_hold = holds.iter().flatten().min().copied();
+    let held_barrier = barrier.into_iter().chain(lowest_hold).min();
+    let held = retention_end(segments, now, expiry, max_bytes, held_barrier);
+    let hard = retention_end(
+        segments,
+        now,
+        cap.widened_expiry(expiry),
+        cap.widened_max_bytes(max_bytes),
+        barrier,
+    );
+    let end = held.max(hard.min(unheld));
+    let first_offset = segments.first().map(|segment| segment.start_offset);
+    let holds = holds
+        .iter()
+        .map(|position| {
+            let Some(position) = *position else {
+                return HoldEffect::default();
+            };
+            let kept_above = end.map_or(position, |end| end.max(position));
+            let kept_bytes = unheld.map_or(0, |unheld| {
+                segments
+                    .iter()
+                    .take_while(|segment| segment.last_offset() <= unheld)
+                    .filter(|segment| segment.last_offset() > kept_above)
+                    .map(RetainedSegment::stored_bytes)
+                    .sum()
+            });
+            HoldEffect {
+                kept_bytes,
+                released: end.is_some_and(|end| position < end)
+                    || first_offset.is_some_and(|first| position.saturating_add(1) < first),
+            }
+        })
+        .collect();
+    HeldRetention { end, holds }
+}

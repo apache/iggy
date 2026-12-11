@@ -236,6 +236,26 @@ where
         .flatten()
 }
 
+/// The clusters whose geo topics a recovery restored into committed
+/// metadata, each once, in ascending order: the ones this cluster succeeded
+/// in an origin recovery, also after those topics are gone.
+pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(predecessors_of)
+}
+
+fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {
+    inner.predecessors.iter().copied().collect()
+}
+
 impl<S: ObjectStore> IdentityChecker<S> {
     pub const fn new(
         store: S,
@@ -681,6 +701,7 @@ mod tests {
         ObjectRange, PutBody, PutMode, PutOptions, RecordingStore, StoreCall,
     };
     use metadata::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
+    use metadata::stm::snapshot::Snapshotable;
     use metadata::stm::{StateHandler, StateMachine as _};
     use partitions::{
         ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
@@ -1211,6 +1232,23 @@ mod tests {
 
         assert!(restores_from(&inner, THEIRS));
         assert!(!restores_from(&inner, OURS));
+    }
+
+    #[test]
+    fn given_a_restored_topic_when_it_is_deleted_should_still_name_its_cluster_a_predecessor() {
+        let mut inner = StreamsInner::new();
+        let now = IggyTimestamp::now();
+        for request in restore_requests(THEIRS) {
+            assert_eq!(request.apply(&mut inner, now).code, 0);
+        }
+
+        // What a committed delete of the topic leaves.
+        inner.items.make_mut(0, 1).unwrap().topics.remove(0);
+
+        assert!(!restores_from(&inner, THEIRS));
+        assert_eq!(predecessors_of(&inner), [THEIRS]);
+        let restored = Streams::from_snapshot(Streams::from(inner).to_snapshot()).unwrap();
+        assert_eq!(restored.read(predecessors_of), [THEIRS]);
     }
 
     /// A node that found the claim before replica 0 restored the topics

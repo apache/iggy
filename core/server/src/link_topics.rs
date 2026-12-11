@@ -60,6 +60,9 @@ use shard::peer_links::{LinkUnusable, PeerLinks};
 pub struct LinkListing {
     /// The cluster that the link proved to reach.
     pub cluster_uid: u128,
+    /// The clusters whose stores that cluster took back in an origin
+    /// recovery.
+    pub predecessors: Vec<u128>,
     /// The live `geo_link` topics of the peer.
     pub topics: Vec<TopicObject>,
     /// The incarnations that the caller knew of and that the peer no longer
@@ -184,7 +187,7 @@ pub async fn list_peer(
     now: u64,
 ) -> Result<LinkListing, LinkListError> {
     let verified = links.verified(origin).await?;
-    let listing = list(
+    let mut listing = list(
         verified.link(),
         origin,
         verified.cluster_uid(),
@@ -197,6 +200,7 @@ pub async fn list_peer(
     if !verified.is_current() {
         return Err(LinkListError::SessionChanged);
     }
+    listing.predecessors = verified.predecessors().to_vec();
     Ok(listing)
 }
 

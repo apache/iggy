@@ -31,6 +31,9 @@ use super::HandoverStop;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PullState {
     Pulling,
+    /// The shadow takes the origin's sealed segments from the origin's
+    /// bucket, and the link pulls the rest after them.
+    CatchingUp,
     /// The link to the origin, or the origin's partition, does not answer.
     WaitingForLink,
     /// The origin's partition ends below the shadow's: the origin lost a
@@ -43,8 +46,9 @@ pub enum PullState {
 }
 
 impl PullState {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Pulling,
+        Self::CatchingUp,
         Self::WaitingForLink,
         Self::OriginLostTail,
         Self::Fenced,
@@ -54,6 +58,7 @@ impl PullState {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pulling => "pulling",
+            Self::CatchingUp => "catching_up",
             Self::WaitingForLink => "waiting_for_link",
             Self::OriginLostTail => "origin_lost_tail",
             Self::Fenced => "fenced",
@@ -249,6 +254,14 @@ impl PartitionFollow {
         }
     }
 
+    /// Whether the partition denied a batch since its next read was last
+    /// decided, so that no read goes out before [`Self::next_read`] sets
+    /// the backoff, however many reads its pipeline allows.
+    #[must_use]
+    pub const fn holds_reads(&self) -> bool {
+        self.deferred
+    }
+
     /// The partition committed a handed over batch, so it takes them again.
     pub const fn on_committed(&mut self) {
         self.denials = 0;
@@ -353,6 +366,11 @@ impl PartitionFollow {
         }
         self.state = Some(PullState::Pulling);
         NextRead::Now
+    }
+
+    /// The partition took batches from the origin's bucket.
+    pub const fn on_bucket_taken(&mut self) {
+        self.state = Some(PullState::CatchingUp);
     }
 
     /// The whole fetch failed before any partition was read.

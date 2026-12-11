@@ -155,6 +155,9 @@ pub const CREATE_PARTITIONS_CODE: u32 = 402;
 pub const DELETE_PARTITIONS_CODE: u32 = 403;
 /// One page of the partitions of a topic.
 pub const GET_PARTITIONS_CODE: u32 = 404;
+/// Where a cluster holds the linked shadow of one partition of a peer's
+/// `geo_link` topic, which the peer reads over its link when it recovers.
+pub const GET_SHADOW_PARTITION_CODE: u32 = 405;
 
 // -- Segments --
 /// Deletes the oldest sealed segments of a partition, never the active one. Replicated.
@@ -251,6 +254,7 @@ mod tests {
         CREATE_PARTITIONS_CODE,
         DELETE_PARTITIONS_CODE,
         GET_PARTITIONS_CODE,
+        GET_SHADOW_PARTITION_CODE,
         DELETE_SEGMENTS_CODE,
         GET_CONSUMER_GROUP_CODE,
         GET_CONSUMER_GROUPS_CODE,

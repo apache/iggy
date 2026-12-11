@@ -366,6 +366,14 @@ pub enum ShadowTopicRequest {
         partition_count: u32,
         create: Box<CreatePartitionsWithAssignmentsRequest>,
     },
+    /// The peer `source.origin` took back the store of `source.cluster_uid`
+    /// in an origin recovery, as the cluster `successor`: every shadow stream
+    /// of the peer that came from `source.cluster_uid` comes from `successor`
+    /// from now on. `source.stream_id` is not read.
+    FollowSuccessor {
+        source: ShadowStream,
+        successor: u128,
+    },
 }
 
 const CREATE_STREAM: u8 = 1;
@@ -379,6 +387,7 @@ const RESTORE_TOPIC: u8 = 8;
 const SET_READ_CACHE: u8 = 9;
 const ADD_PARTITIONS: u8 = 10;
 const RESTORE_PARTITIONS: u8 = 11;
+const FOLLOW_SUCCESSOR: u8 = 12;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
@@ -452,6 +461,7 @@ impl ShadowTopicRequest {
             Self::SetReadCache { .. } => SET_READ_CACHE,
             Self::AddPartitions { .. } => ADD_PARTITIONS,
             Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
+            Self::FollowSuccessor { .. } => FOLLOW_SUCCESSOR,
         }
     }
 
@@ -460,7 +470,8 @@ impl ShadowTopicRequest {
             Self::CreateStream { source, .. }
             | Self::RenameStream { source, .. }
             | Self::RemoveStream { source, .. }
-            | Self::RestoreStream { source, .. } => source,
+            | Self::RestoreStream { source, .. }
+            | Self::FollowSuccessor { source, .. } => source,
             Self::AdoptTopic { target, .. }
             | Self::DetachTopic { target, .. }
             | Self::RemoveTopic { target }
@@ -492,6 +503,7 @@ impl ShadowTopicRequest {
 //   add partitions: stream_id u32 | topic_id u32 | created_revision u64
 //                  | partition_count u32 | create length u32 | create
 //   restore partitions: as add partitions
+//   follow successor: successor cluster_uid u128
 //
 // A retention is message_expiry u64 | max_topic_size u64.
 //
@@ -526,6 +538,7 @@ impl WireEncode for ShadowTopicRequest {
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 TARGET_LEN + 4 + 4 + create.encoded_size()
             }
+            Self::FollowSuccessor { .. } => 16,
         }
     }
 
@@ -582,6 +595,7 @@ impl WireEncode for ShadowTopicRequest {
                 buf.put_u32_le(length);
                 create.encode(buf);
             }
+            Self::FollowSuccessor { successor, .. } => buf.put_u128_le(*successor),
         }
     }
 }
@@ -707,6 +721,11 @@ impl WireDecode for ShadowTopicRequest {
                 let stream_id = read_u32_le(buf, position)?;
                 position += 4;
                 Self::RemoveStream { stream_id, source }
+            }
+            FOLLOW_SUCCESSOR => {
+                let successor = read_u128_le(buf, position)?;
+                position += 16;
+                Self::FollowSuccessor { source, successor }
             }
             ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE
             | ADD_PARTITIONS | RESTORE_PARTITIONS => {
@@ -931,10 +950,60 @@ impl StateHandler for ShadowTopicRequest {
                 partition_count,
                 create,
             } => restore_partitions(state, target, *partition_count, create, timestamp),
+            Self::FollowSuccessor { source, successor } => {
+                follow_successor(state, source, *successor)
+            }
         };
         state.shadow_write = false;
         reply
     }
+}
+
+/// Move every shadow stream of `source.origin` that came from
+/// `source.cluster_uid` to `successor`. A stream that came from `successor`
+/// already shadows the same peer stream as one that would move: the request
+/// changes nothing then.
+fn follow_successor(
+    state: &mut StreamsInner,
+    source: &ShadowStream,
+    successor: u128,
+) -> ApplyReply {
+    let follows = |shadow: &ShadowStream| {
+        shadow.origin == source.origin && shadow.cluster_uid == source.cluster_uid
+    };
+    let moving: Vec<(usize, u64)> = state
+        .items
+        .iter()
+        .filter_map(|(stream_id, stream)| {
+            stream
+                .shadow
+                .as_ref()
+                .filter(|shadow| follows(shadow))
+                .map(|shadow| (stream_id, shadow.stream_id))
+        })
+        .collect();
+    let taken = state.items.iter().any(|(_, stream)| {
+        stream.shadow.as_ref().is_some_and(|shadow| {
+            shadow.origin == source.origin
+                && shadow.cluster_uid == successor
+                && moving
+                    .iter()
+                    .any(|(_, peer_stream)| *peer_stream == shadow.stream_id)
+        })
+    });
+    if taken || successor == source.cluster_uid {
+        return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists);
+    }
+    for (stream_id, _) in moving {
+        if let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+            && let Some(shadow) = stream.shadow.as_mut()
+        {
+            shadow.cluster_uid = successor;
+        }
+    }
+    ApplyReply::ok(Bytes::new())
 }
 
 /// The shadow stream `stream_id` when it still shadows `source`.

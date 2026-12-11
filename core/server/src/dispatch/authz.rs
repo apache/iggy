@@ -32,8 +32,8 @@ use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
     GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
-    GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     GetConsumerGroupRequest, GetConsumerGroupsRequest,
@@ -433,6 +433,9 @@ where
         // that holds it here, and checks `get_consumer_offset` on that topic,
         // so a login is the gate.
         GET_GEO_POSITIONS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // The handler finds the shadow topic that the request names and
+        // checks `poll_messages` on it, so a login is the gate.
+        GET_SHADOW_PARTITION_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         GET_CONSUMER_GROUPS_CODE => gate_topic_scoped::<GetConsumerGroupsRequest, _, _, _, _>(
             shard,
             user_id,
@@ -685,6 +688,7 @@ mod tests {
             (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
             (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
+            (GET_SHADOW_PARTITION_CODE, unauthenticated, allow),
         ]
     }
 

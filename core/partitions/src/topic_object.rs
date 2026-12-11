@@ -31,6 +31,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use consensus::Consensus;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -45,8 +46,8 @@ use message_bus::MessageBus;
 use tracing::{debug, warn};
 
 use crate::IggyPartition;
+use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
-use crate::origin_recovery::RecoveryPlan;
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -92,14 +93,26 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<usize>>;
 
-    /// Read the plan that the recovery of `retired_cluster_uid` stored for
-    /// the partition incarnation `prefix`, `None` when it stored none.
+    /// Read the plan that a cluster stored for the partition incarnation
+    /// `prefix` in its recovery of another, `None` when it stored none.
+    /// `clusters` is `(successor_cluster_uid, retired_cluster_uid)`.
     fn read_recovery_plan(
         &self,
-        retired_cluster_uid: u128,
+        clusters: (u128, u128),
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>>;
+
+    /// Read `page`, the page `index` of the tail of a `geo_link` plan, which
+    /// `stored_by`, `(successor_cluster_uid, attempt)`, names the attempt of
+    /// the recovery that stored it, see [`TailPage::read`].
+    fn read_recovery_tail_page(
+        &self,
+        stored_by: (u128, u128),
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
     /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
     /// `key`, over any object there.
@@ -205,15 +218,32 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
 
     fn read_recovery_plan(
         &self,
-        retired_cluster_uid: u128,
+        clusters: (u128, u128),
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>> {
         let layout = self.layout.clone();
         let request = TierJobRequest::new(TierJobClass::DemandFetch, scope);
         self.executor
             .submit(request, move |store| async move {
-                RecoveryPlan::read(&*store, &layout, retired_cluster_uid, &prefix).await
+                StoredRecoveryPlan::read(&*store, &layout, clusters, &prefix).await
+            })
+            .boxed_local()
+    }
+
+    fn read_recovery_tail_page(
+        &self,
+        (successor_cluster_uid, attempt): (u128, u128),
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::DemandFetch, scope).with_bytes(page.len);
+        self.executor
+            .submit(request, move |store| async move {
+                page.read(&*store, &layout, (successor_cluster_uid, attempt, index))
+                    .await
             })
             .boxed_local()
     }

@@ -45,15 +45,18 @@ use configs::geo::GeoConfig;
 use configs::geo_link::{GeoPeerLinkConfig, GeoPeerLinkCredentials, LINK_PARTITIONS_PER_READ_MAX};
 use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
 use iggy_common::{Credentials, IggyByteSize};
+use partitions::LinkHoldCap;
 use peer_link::PeerTlsSettings;
 use rustls::pki_types::ServerName;
 use secrecy::SecretString;
 use shard::geo_link_positions::LinkPositions;
+use shard::link_holds::LinkHoldSettings;
 use shard::link_pulls::LinkPullSettings;
 use shard::peer_links::{
     LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
     SharedLinkAddresses, SharedLinkStatus,
 };
+use shard::peers::PeerStores;
 use tracing::{info, warn};
 
 use crate::server_error::ServerError;
@@ -85,6 +88,7 @@ struct NodeLink {
     dial: Option<LinkDial>,
     addresses: SharedLinkAddresses,
     status: SharedLinkStatus,
+    accepted_successor: Option<u128>,
 }
 
 /// One seed address of a link, as `link.addresses` names it.
@@ -162,8 +166,9 @@ pub fn link_dial(link: &GeoPeerLinkConfig) -> Option<LinkDial> {
 const _: () = assert!(LINK_PARTITIONS_PER_READ_MAX == MAX_PARTITIONS_PER_REQUEST);
 
 /// How the shards pull the linked shadow topics: the `link_*` keys of
-/// `[geo]`, which `Validatable::validate` bounded, over the defaults of the
-/// rest.
+/// `[geo]`, which `Validatable::validate` bounded, and its
+/// `manifest_poll_interval` for the manifests that a catch-up from a peer's
+/// bucket reads, over the defaults of the rest.
 #[must_use]
 pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
     let defaults = LinkPullSettings::new(config.origin.clone());
@@ -171,10 +176,30 @@ pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
     LinkPullSettings {
         read_wait: config.link_read_wait.get_duration(),
         partitions_per_read: config.link_partitions_per_read as usize,
+        reads_in_flight: config.link_reads_in_flight as usize,
         read_bytes: bytes(config.link_read_bytes),
         partition_read_bytes: bytes(config.link_partition_read_bytes),
         position_interval: config.link_position_interval.get_duration(),
+        manifest_interval: config.manifest_poll_interval.get_duration(),
         ..defaults
+    }
+}
+
+/// Which peers hold the retention of this cluster's `geo_link` topics: every
+/// peer of `[geo]`, with a link or not, up to the `link_hold_*` cap.
+#[must_use]
+pub fn hold_settings(config: &GeoConfig) -> LinkHoldSettings {
+    let max_bytes = config.link_hold_max_size.as_bytes_u64();
+    LinkHoldSettings {
+        peers: config
+            .peers
+            .iter()
+            .map(|peer| peer.origin.clone())
+            .collect(),
+        cap: LinkHoldCap {
+            max_age: Some(config.link_hold_max_age),
+            max_bytes: (max_bytes > 0).then_some(max_bytes),
+        },
     }
 }
 
@@ -257,6 +282,7 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
                 dial,
                 addresses,
                 status,
+                accepted_successor: peer.link.accepted_successor_uid(),
             }
         })
         .collect();
@@ -277,8 +303,9 @@ impl NodeLinks {
         &self.positions
     }
 
-    /// The entries of a shard's [`PeerLinks`].
-    fn entries(&self) -> Vec<PeerLinkEntry> {
+    /// The entries of a shard's [`PeerLinks`], each with the identity
+    /// checks of the peer's store when `stores` holds one.
+    fn entries<B>(&self, stores: &PeerStores<B>) -> Vec<PeerLinkEntry> {
         self.peers
             .iter()
             .map(|peer| PeerLinkEntry {
@@ -286,6 +313,10 @@ impl NodeLinks {
                 dial: peer.dial.clone(),
                 addresses: peer.addresses.clone(),
                 status: peer.status.clone(),
+                store_status: stores
+                    .get(&peer.origin)
+                    .map(|store| store.shared_status().clone()),
+                accepted_successor: peer.accepted_successor,
             })
             .collect()
     }
@@ -298,7 +329,9 @@ pub fn start(shard: &Rc<ServerShard>, links: &NodeLinks) {
     if links.peers.is_empty() {
         return;
     }
-    shard.set_peer_links(PeerLinks::new(links.entries(), shard.metrics().clone()));
+    // The stores come first, see `geo_peers::start`.
+    let entries = links.entries(&shard.peer_stores());
+    shard.set_peer_links(PeerLinks::new(entries, shard.metrics().clone()));
     shard.peer_links().build();
     if shard.id != 0 {
         return;
@@ -471,7 +504,9 @@ mod tests {
             link_read_bytes: IggyByteSize::from(8 << 20),
             link_partition_read_bytes: IggyByteSize::from(512 << 10),
             link_partitions_per_read: 64,
+            link_reads_in_flight: 8,
             link_position_interval: IggyDuration::new(Duration::from_millis(500)),
+            manifest_poll_interval: IggyDuration::new_from_secs(3),
             ..GeoConfig::default()
         };
         let defaults = LinkPullSettings::new("dc-a".to_owned());
@@ -483,7 +518,9 @@ mod tests {
         assert_eq!(settings.read_bytes, 8 << 20);
         assert_eq!(settings.partition_read_bytes, 512 << 10);
         assert_eq!(settings.partitions_per_read, 64);
+        assert_eq!(settings.reads_in_flight, 8);
         assert_eq!(settings.position_interval, Duration::from_millis(500));
+        assert_eq!(settings.manifest_interval, Duration::from_secs(3));
         assert_eq!(settings.scan_interval, defaults.scan_interval);
         assert_eq!(settings.read_count, defaults.read_count);
         assert_eq!(settings.tick, defaults.tick);
@@ -493,6 +530,7 @@ mod tests {
         assert_eq!(unset.read_bytes, defaults.read_bytes);
         assert_eq!(unset.partition_read_bytes, defaults.partition_read_bytes);
         assert_eq!(unset.partitions_per_read, defaults.partitions_per_read);
+        assert_eq!(unset.reads_in_flight, defaults.reads_in_flight);
         assert_eq!(unset.position_interval, defaults.position_interval);
     }
 
@@ -706,7 +744,13 @@ mod tests {
     fn given_peers_with_and_without_links_when_built_should_keep_an_entry_for_each() {
         let config = GeoConfig {
             peers: vec![
-                geo_peer("dc-b", link(&["10.0.0.1:8090"])),
+                geo_peer(
+                    "dc-b",
+                    GeoPeerLinkConfig {
+                        accept_successor_uid: "0000000000000000000000000000c0c0".to_owned(),
+                        ..link(&["10.0.0.1:8090"])
+                    },
+                ),
                 geo_peer("dc-c", GeoPeerLinkConfig::default()),
             ],
             ..GeoConfig::default()
@@ -714,9 +758,12 @@ mod tests {
 
         let links = node_links(&config).expect("links");
 
-        let entries = links.entries();
+        let entries = links.entries(&PeerStores::<()>::default());
         assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.store_status.is_none()));
         assert!(entries[0].dial.is_some());
+        assert_eq!(entries[0].accepted_successor, Some(0xc0c0));
+        assert_eq!(entries[1].accepted_successor, None);
         assert_eq!(entries[0].status.get().state, LinkState::Connecting);
         assert_eq!(
             entries[0].addresses.read().1.seeds,

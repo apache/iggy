@@ -53,7 +53,7 @@ The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
 Every older marker requires fresh storage, and the gate rejects those directories
 without modifying them.
 The metadata snapshot keeps its streams in segment files, and snapshot format 23
-lists them. This build writes format 24 and still reads formats 21, 22 and 23, so
+lists them. This build writes format 25 and still reads formats 21 through 24, so
 a restart of all nodes on it keeps the data of such a directory. A build from
 before that change reads no format 23 snapshot. So boot replaces the marker ahead of every other write, and
 such a build then refuses the directory.
@@ -111,7 +111,7 @@ To move to revision 12 from revision 4, 5, 6, 7, 8, 9 or 10 on `IGGY-TIERED-SEGM
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 12, because that backup is the only rollback.
 
-Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. It writes the same snapshot format 24 as revision 12.
+Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. It raises the metadata snapshot to format 25, which records the clusters an origin recovery took over, and still reads formats 21 through 24.
 
 To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
@@ -1601,11 +1601,13 @@ This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire 
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot formats 21 through 24 are readable, and this build writes 24. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
+Metadata snapshot formats 21 through 25 are readable, and this build writes 25. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, and a revision 10 build fails when it decodes a format 24 snapshot. Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, and a revision 12 build fails when it decodes a format 25 snapshot.
 
-Each node keeps its format 21, 22 or 23 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 24 snapshot. Until then a state transfer can ship the older snapshot.
+Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+
+Each node keeps its format 21, 22, 23 or 24 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 25 snapshot. Until then a state transfer can ship the older snapshot.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The

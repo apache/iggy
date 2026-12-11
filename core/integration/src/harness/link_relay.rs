@@ -27,22 +27,28 @@
 //! from the cluster and dials those, past the relays. A cut covers a link to
 //! a cluster of one node, which the link keeps reaching at the address it
 //! dialled.
+//!
+//! A relay can also hold every byte for a one-way delay before it passes it
+//! on, so a test sees the link behave as it does across regions.
 
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::harness::error::TestBinaryError;
 
 const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(50);
+const RELAY_CHUNK: usize = 64 * 1024;
 
 /// One relay per node of the cluster that a link dials.
 pub struct LinkRelay {
@@ -60,6 +66,14 @@ struct RelayState {
     cut_now: Notify,
     /// The client listener that each relay forwards to, by relay.
     targets: Mutex<Vec<Option<SocketAddr>>>,
+    /// How long each byte waits in either direction, in microseconds.
+    delay_micros: AtomicU64,
+}
+
+impl RelayState {
+    fn delay(&self) -> Duration {
+        Duration::from_micros(self.delay_micros.load(Ordering::Relaxed))
+    }
 }
 
 impl LinkRelay {
@@ -153,6 +167,15 @@ impl LinkRelay {
     pub fn is_cut(&self) -> bool {
         self.state.cut.load(Ordering::SeqCst)
     }
+
+    /// Hold what crosses the relays for `one_way` in each direction, which
+    /// makes a round trip of twice that. It applies to live connections
+    /// from the next byte on.
+    pub fn delay(&self, one_way: Duration) {
+        let micros = u64::try_from(one_way.as_micros()).unwrap_or(u64::MAX);
+        self.state.delay_micros.store(micros, Ordering::Relaxed);
+        info!(relays = ?self.addresses, ?one_way, "delayed the geo link");
+    }
 }
 
 impl Drop for LinkRelay {
@@ -203,7 +226,7 @@ async fn relay(listener: TcpListener, index: usize, state: Arc<RelayState>) {
 
 /// Copies both ways until either side closes or the relays are cut. The
 /// drop on return closes both sockets.
-async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<RelayState>) {
+async fn forward(inbound: TcpStream, outbound: TcpStream, state: Arc<RelayState>) {
     let cut = state.cut_now.notified();
     tokio::pin!(cut);
     // Register before reading the flag, so a cut between the accept and
@@ -212,17 +235,53 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Rel
     if state.cut.load(Ordering::SeqCst) {
         return;
     }
+    let (inbound_read, inbound_write) = inbound.into_split();
+    let (outbound_read, outbound_write) = outbound.into_split();
+    let both_ways = async {
+        tokio::join!(
+            pipe(inbound_read, outbound_write, &state),
+            pipe(outbound_read, inbound_write, &state),
+        );
+    };
     tokio::select! {
-        _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+        () = both_ways => {}
         () = &mut cut => {}
     }
+}
+
+/// Copies one way until `from` ends, holding each chunk for the delay of
+/// the relays. The reads go on while a chunk waits, so the delay adds
+/// latency and leaves the bandwidth alone.
+async fn pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, state: &RelayState) {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let read = async move {
+        let mut buffer = vec![0; RELAY_CHUNK];
+        while let Ok(read) = from.read(&mut buffer).await {
+            if read == 0 {
+                return;
+            }
+            let due = Instant::now() + state.delay();
+            if sender.send((due, buffer[..read].to_vec())).is_err() {
+                return;
+            }
+        }
+    };
+    let write = async move {
+        while let Some((due, bytes)) = receiver.recv().await {
+            sleep_until(due).await;
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+        let _ = to.shutdown().await;
+    };
+    tokio::join!(read, write);
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
 
     use super::*;
@@ -289,5 +348,25 @@ mod tests {
 
         relay.restore();
         assert!(echoes(address).await);
+    }
+
+    #[tokio::test]
+    async fn given_a_delayed_relay_when_a_round_trip_crosses_it_should_take_twice_the_delay() {
+        const ONE_WAY: Duration = Duration::from_millis(40);
+        let target = echo_server().await;
+        let relay = LinkRelay::bind(LOOPBACK, 1).unwrap();
+        relay.aim(&[Some(target)]);
+        let mut live = TcpStream::connect(relay.addresses()[0]).await.unwrap();
+        relay.delay(ONE_WAY);
+
+        let started = Instant::now();
+        live.write_all(b"ping").await.unwrap();
+        let mut reply = [0; 4];
+        timeout(PROMPTLY, live.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"ping");
+        assert!(started.elapsed() >= 2 * ONE_WAY);
     }
 }

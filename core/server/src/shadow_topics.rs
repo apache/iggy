@@ -125,7 +125,7 @@ use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use partitions::{ExecutorTopicObjects, TopicObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::peer_links::PeerLinks;
+use shard::peer_links::{PeerLinks, accepts_successor};
 use tracing::{debug, info, warn};
 
 use crate::link_topics::{self, Incarnations, LinkListError, LinkListing};
@@ -225,6 +225,12 @@ struct PeerView {
     share: Share,
     /// The cluster that owned the store when the pass read it.
     cluster_uid: Option<u128>,
+    /// The clusters that the link's cluster names its predecessors. Empty
+    /// for a store.
+    predecessors: Vec<u128>,
+    /// The successor that the operator named in the peer's
+    /// `link.accept_successor_uid`. `None` for a store.
+    accepted_successor: Option<u128>,
     /// The last listing failed, or the node reads nothing from the peer.
     stale: bool,
     /// The last listing succeeded, so a key that it lacks is gone from the
@@ -308,6 +314,14 @@ enum Report {
     /// A stream of a peer that the node reads as the successor of the
     /// cluster its shadow streams came from has no shadow stream.
     SuccessorStream { origin: String, stream_id: u64 },
+    /// The link reaches a cluster that names the one the shadow streams
+    /// came from its predecessor, and the operator did not name it in
+    /// `link.accept_successor_uid`.
+    UnacceptedSuccessor {
+        origin: String,
+        predecessor: u128,
+        successor: u128,
+    },
     /// An operation committed as a no-op with this code.
     Refused { proposal: String, code: u32 },
     /// A shadow topic of a `geo_link` topic that the link's listing does
@@ -522,6 +536,7 @@ fn start_listings<B, MJ, S, SB>(
             links: Rc::clone(&links),
             origin: origin.to_owned(),
             with_store: stores.iter().any(|peer| peer.origin() == origin),
+            accepted_successor: links.accepted_successor(origin),
             epoch: state.epoch,
             now: now.as_micros(),
         };
@@ -557,6 +572,7 @@ struct ListingTask {
     links: Rc<PeerLinks>,
     origin: String,
     with_store: bool,
+    accepted_successor: Option<u128>,
     /// The stops of the pass when the listing started.
     epoch: u64,
     /// In microseconds since the Unix epoch.
@@ -581,17 +597,24 @@ impl ListingTask {
             listing.running = false;
             listing.incarnations = incarnations;
         }
-        record_listing(&mut state, &self.origin, self.with_store, listed, self.now);
+        record_listing(
+            &mut state,
+            &self.origin,
+            (self.with_store, self.accepted_successor),
+            listed,
+            self.now,
+        );
     }
 }
 
 /// Record what one listing over the link of the peer `origin` found at
-/// `now`. A failed listing keeps what the view held, and no longer says
-/// what the peer lacks.
+/// `now`, with whether the node reads the peer's store too and the
+/// successor that the operator named. A failed listing keeps what the view
+/// held, and no longer says what the peer lacks.
 fn record_listing(
     state: &mut State,
     origin: &str,
-    with_store: bool,
+    (with_store, accepted_successor): (bool, Option<u128>),
     listed: Result<LinkListing, LinkListError>,
     now: u64,
 ) {
@@ -600,6 +623,7 @@ fn record_listing(
     } = state;
     let view = links.entry(origin.to_owned()).or_default();
     view.share = Share::Linked { with_store };
+    view.accepted_successor = accepted_successor;
     let listing = match listed {
         Ok(listing) => listing,
         Err(error) => {
@@ -656,6 +680,7 @@ fn record_listing(
         }
     }
     view.cluster_uid = Some(listing.cluster_uid);
+    view.predecessors = listing.predecessors;
     view.stale = false;
     view.complete = true;
 }
@@ -988,6 +1013,17 @@ where
                     cluster_uid = format!("{cluster_uid:032x}"),
                     "the shadow streams of a peer came from another cluster than the one that owns its store now; they stay as they are"
                 ),
+                Report::UnacceptedSuccessor {
+                    origin,
+                    predecessor,
+                    successor,
+                } => warn!(
+                    origin,
+                    predecessor = format!("{predecessor:032x}"),
+                    successor = format!("{successor:032x}"),
+                    to_accept = format!("link.accept_successor_uid = \"{successor:032x}\""),
+                    "the link to a geo peer reaches a cluster that names itself the successor of the cluster that the shadow streams came from; they stay as they are until the operator confirms that this cluster recovered the peer and sets to_accept in the peer's [[geo.peers]] entry on every node"
+                ),
                 Report::SuccessorStream { origin, stream_id } => warn!(
                     origin,
                     stream_id,
@@ -1196,6 +1232,13 @@ fn plan<'a>(
     let followed = views
         .each()
         .filter(|(origin, ..)| !inner.retired_origins.contains_key(*origin));
+    for (origin, view, sibling) in followed.clone() {
+        if let Some(proposal) = follow_successor(inner, origin, (view, sibling), &mut plan.reports)
+        {
+            plan.proposal = Some(proposal);
+            return plan;
+        }
+    }
     let mut change = TopicChange::new(growths);
     for (origin, view, sibling) in followed.clone() {
         if let Some(proposal) = retire(
@@ -1524,6 +1567,56 @@ impl Lineage {
     }
 }
 
+/// The move of the shadow streams of `origin` to the cluster that its link
+/// reaches, when that cluster names the one they came from its
+/// predecessor: it took back that cluster's store in an origin recovery,
+/// and goes on with the logs the shadows follow.
+///
+/// Of a peer whose store the node reads, `store` is the view of that store,
+/// and the move waits until it names the successor too: its identity checks
+/// accept a successor only through the recovery record under the peer's
+/// root, which a cluster recovered from a copy of the store cannot write.
+/// The move also waits for the operator to name the successor where
+/// [`accepts_successor`] asks for it, which a node that restarted needs as
+/// well: its link takes the first cluster it reaches.
+fn follow_successor(
+    inner: &StreamsInner,
+    origin: &str,
+    (view, store): (&PeerView, Option<&PeerView>),
+    reports: &mut Vec<Report>,
+) -> Option<ShadowTopicRequest> {
+    let Share::Linked { with_store } = view.share else {
+        return None;
+    };
+    if view.stale {
+        return None;
+    }
+    let successor = view.cluster_uid?;
+    if with_store && store.and_then(|store| store.cluster_uid) != Some(successor) {
+        return None;
+    }
+    let predecessor = inner
+        .recorded_cluster_uids(origin)
+        .into_iter()
+        .find(|recorded| *recorded != successor && view.predecessors.contains(recorded))?;
+    if !accepts_successor(view.accepted_successor, with_store, successor) {
+        reports.push(Report::UnacceptedSuccessor {
+            origin: origin.to_owned(),
+            predecessor,
+            successor,
+        });
+        return None;
+    }
+    Some(ShadowTopicRequest::FollowSuccessor {
+        source: ShadowStream {
+            origin: origin.to_owned(),
+            cluster_uid: predecessor,
+            stream_id: 0,
+        },
+        successor,
+    })
+}
+
 /// A detach or a removal that committed metadata lacks for `origin`.
 ///
 /// It notes in `change` the partition growth and the change of the read
@@ -1845,6 +1938,11 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
         ShadowTopicRequest::SetReadCache { target, read_cache } => format!(
             "set read_cache_size {:?} and read_ahead {:?} of topic {} of stream {}",
             read_cache.size, read_cache.read_ahead, target.topic_id, target.stream_id
+        ),
+        ShadowTopicRequest::FollowSuccessor { source, successor } => format!(
+            "follow cluster {successor:032x}, the successor of cluster {:032x}, in the shadow \
+             streams of {}",
+            source.cluster_uid, source.origin
         ),
         ShadowTopicRequest::AddPartitions {
             target,

@@ -65,6 +65,8 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
 
 fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
     let view = PeerView {
+        predecessors: Vec::new(),
+        accepted_successor: None,
         share: Share::All,
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,

@@ -27,7 +27,7 @@ use crate::namespace::{ensure_topic_exists, resolve_topic, stream_not_found};
 use crate::reply_frame::{build_empty_reply, build_reply_from_bytes};
 use crate::session_manager::SessionManager;
 use crate::shell::{ShellBus, ShellShard};
-use crate::store_identity::own_cluster_uid;
+use crate::store_identity::{own_cluster_uid, recovered_predecessors};
 use crate::sysinfo_probe::probe_system_stats;
 use crate::wire::{transport_kind_to_wire, usize_to_u32};
 use bytes::Bytes;
@@ -36,8 +36,8 @@ use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
     GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
-    GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::primitives::page::{WirePageCursor, WirePageQuery};
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -391,7 +391,11 @@ where
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
         GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
-            ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard))).to_bytes(),
+            ClusterIdentityResponse {
+                predecessors: recovered_predecessors(shard),
+                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
+            }
+            .to_bytes(),
         )),
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_stats_response(shard, clients_count)?.to_bytes(),
@@ -457,6 +461,9 @@ where
         GET_CONSUMER_GROUP_CODE => build_consumer_group_response(shard, body),
         GET_GEO_POSITIONS_CODE => Ok(NonReplicatedResponse::Bytes(
             crate::link_positions::build_geo_positions_response(shard, body, user_id)?.to_bytes(),
+        )),
+        GET_SHADOW_PARTITION_CODE => Ok(NonReplicatedResponse::Bytes(
+            crate::link_shadow::build_shadow_partition_response(shard, body, user_id)?.to_bytes(),
         )),
         GET_CONSUMER_GROUPS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_consumer_groups_response(shard, body)?.to_bytes(),

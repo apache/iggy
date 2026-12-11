@@ -41,6 +41,7 @@ const FRESH_SHARD_DIGITS: usize = 4;
 const TOPICS: &str = "topics";
 const POSITIONS: &str = "positions";
 const RECOVERY: &str = "recovery";
+const RECOVERED: &str = "recovered";
 const RECOVERY_RECORD: &str = "record";
 const RECOVERY_REPORT: &str = "report.json";
 const PEERS: &str = "peers";
@@ -602,19 +603,51 @@ impl KeyLayout {
         )
     }
 
-    /// The key of what the recovery of `retired_cluster_uid` took of the
-    /// partition incarnation `prefix`. Its four ids share one segment, so
-    /// the key is no longer and has no more segments than a long-term
-    /// segment's.
+    /// The listing prefix of the plans and tail pages that the cluster
+    /// `successor_cluster_uid` stored in a recovery, with a trailing `/`. Two
+    /// clusters that recover the same retired cluster write under prefixes
+    /// of their own, so the one that loses cannot replace what the other's
+    /// record leads to. No id of a stream is `recovered`, so no manifest key
+    /// is under it.
     #[must_use]
-    pub fn recovery_plan_key(&self, retired_cluster_uid: u128, prefix: &ObjectPrefix) -> String {
+    pub fn recovered_prefix(&self, successor_cluster_uid: u128) -> String {
         format!(
-            "{}{}-{}-{}-{}",
-            self.recovery_prefix(retired_cluster_uid),
+            "{}/{META}/{RECOVERED}/{successor_cluster_uid:0width$x}/",
+            self.root,
+            width = FRESH_ID_DIGITS
+        )
+    }
+
+    /// The key of what the recovery by `successor_cluster_uid` took of the
+    /// partition incarnation `prefix`. Its ids are in hex, so the key is no
+    /// longer than a long-term segment's.
+    #[must_use]
+    pub fn recovery_plan_key(&self, successor_cluster_uid: u128, prefix: &ObjectPrefix) -> String {
+        format!(
+            "{}{:x}-{:x}-{:x}-{:x}",
+            self.recovered_prefix(successor_cluster_uid),
             prefix.stream_id,
             prefix.topic_id,
             prefix.partition_id,
             prefix.created_revision
+        )
+    }
+
+    /// The key of the tail page `page` that the attempt `attempt` of the
+    /// recovery by `successor_cluster_uid` stored. Each attempt writes keys
+    /// of its own, which its plan names, so no later put changes a page that
+    /// a stored plan lists. The page index, a `u32` at most, is in hex.
+    #[must_use]
+    pub fn recovery_tail_key(
+        &self,
+        successor_cluster_uid: u128,
+        attempt: u128,
+        page: usize,
+    ) -> String {
+        format!(
+            "{}{attempt:0width$x}.tail-{page:08x}",
+            self.recovered_prefix(successor_cluster_uid),
+            width = FRESH_ID_DIGITS
         )
     }
 
@@ -1375,7 +1408,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 5] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1392,6 +1425,7 @@ mod tests {
             layout.manifest_key(&WIDEST),
             topic,
             layout.recovery_plan_key(u128::MAX, &WIDEST),
+            layout.recovery_tail_key(u128::MAX, u128::MAX, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
         ]
     }

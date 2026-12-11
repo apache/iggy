@@ -292,7 +292,7 @@ impl ChainRecord {
     /// `None` for anything this build did not write: an unknown kind, hash
     /// source or flag, padding that is not zero, or a checksum that does not
     /// match.
-    fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
         let mut reader = FieldReader::new(bytes);
         let [kind, source, flags, padding] = reader.array::<4>();
         let crc32c = u32::from_le_bytes(reader.array());

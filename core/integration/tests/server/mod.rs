@@ -73,6 +73,18 @@ mod geo_link_flow_retention_fs;
 // Consumer positions of a geo_link topic whose messages the peer pulled: a
 // group or a plain consumer resumes in the peer after a failover.
 mod geo_link_flow_positions;
+// A peer that also reads the origin's bucket takes the sealed segments it
+// lacks from there and pulls the rest over the link, and the link's position
+// still releases the origin's retention.
+mod geo_link_catchup_fs;
+// An origin of geo_link topics that lost every disk: the recovery takes the
+// sealed segments from the bucket and the tail from the peer's shadow, waits
+// for the peer or restarts at the bucket's end, and the peer's shadow goes
+// on pulling from the successor.
+mod geo_link_recovery_fs;
+// How soon the shadow serves a committed message across a delayed link, with
+// one link read in flight and with several. Run by hand.
+mod geo_link_latency_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;

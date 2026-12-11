@@ -49,7 +49,7 @@ use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyByteSize, IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
@@ -100,6 +100,12 @@ pub struct GeoConfig {
     /// offsets their writer expected: at least once instead of at most once.
     #[serde(default = "default_recover_unproven")]
     pub recover_unproven: bool,
+    /// Whether a recovery takes the `geo_link` topics back while a linked
+    /// peer gives no answer, without what that peer's shadow holds past the
+    /// sealed segments in the store. False, the default, waits for every
+    /// peer and retries.
+    #[serde(default)]
+    pub recover_accept_link_loss: bool,
     /// How often a node lists the manifests of each peer stream that a
     /// shadow stream serves, so its shadow partitions follow the peer.
     #[serde_as(as = "DisplayFromStrOrNumber")]
@@ -165,6 +171,12 @@ pub struct GeoConfig {
     /// names. From 1 to 1000.
     #[serde(default = "default_link_partitions_per_read")]
     pub link_partitions_per_read: u32,
+    /// How many reads of one partition the link keeps at the origin at once.
+    /// Each starts where the one before it ends, so a message that commits
+    /// while an answer travels back finds the next read already waiting.
+    /// From 1 to 32.
+    #[serde(default = "default_link_reads_in_flight")]
+    pub link_reads_in_flight: u32,
     /// How often, at most, the link stores on the origin the offset up to
     /// which each linked shadow partition holds the origin's messages. The
     /// origin keeps every message above it.
@@ -172,6 +184,23 @@ pub struct GeoConfig {
     #[serde(default = "default_link_position_interval")]
     #[config_env(leaf)]
     pub link_position_interval: IggyDuration,
+    /// How much longer than its `message_expiry` a `geo_link` topic keeps
+    /// the messages that a peer did not pull yet. Past it, retention removes
+    /// them whatever the peer's position. Has no effect on a topic that
+    /// never expires.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_hold_max_age")]
+    #[config_env(leaf)]
+    pub link_hold_max_age: IggyDuration,
+    /// How many bytes more than its share of `max_topic_size` each partition
+    /// of a `geo_link` topic keeps for a peer that did not pull them yet.
+    /// Zero, the default, is unlimited. Has no effect on a topic without a
+    /// `max_topic_size`.
+    // The derived parser of a byte size takes no "unlimited".
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(default)]
+    #[config_env(leaf)]
+    pub link_hold_max_size: IggyByteSize,
 }
 
 impl Default for GeoConfig {
@@ -182,6 +211,7 @@ impl Default for GeoConfig {
             tombstone_grace: default_tombstone_grace(),
             recover_cluster_uid: String::new(),
             recover_unproven: default_recover_unproven(),
+            recover_accept_link_loss: false,
             manifest_poll_interval: default_manifest_poll_interval(),
             long_term_rewrite_max_interval: default_long_term_rewrite_max_interval(),
             positions_publish_interval: default_positions_publish_interval(),
@@ -192,7 +222,10 @@ impl Default for GeoConfig {
             link_read_bytes: default_link_read_bytes(),
             link_partition_read_bytes: default_link_partition_read_bytes(),
             link_partitions_per_read: default_link_partitions_per_read(),
+            link_reads_in_flight: default_link_reads_in_flight(),
             link_position_interval: default_link_position_interval(),
+            link_hold_max_age: default_link_hold_max_age(),
+            link_hold_max_size: IggyByteSize::default(),
         }
     }
 }
@@ -367,7 +400,9 @@ impl Display for GeoConfig {
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
              positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
              link_partition_read_bytes: {}, link_partitions_per_read: {}, \
-             link_position_interval: {}, recover_cluster_uid: {}, recover_unproven: {} }}",
+             link_reads_in_flight: {}, link_position_interval: {}, link_hold_max_age: {}, \
+             link_hold_max_size: {}, recover_cluster_uid: {}, recover_unproven: {}, \
+             recover_accept_link_loss: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -379,9 +414,14 @@ impl Display for GeoConfig {
             self.link_read_bytes,
             self.link_partition_read_bytes,
             self.link_partitions_per_read,
+            self.link_reads_in_flight,
             self.link_position_interval,
+            self.link_hold_max_age,
+            self.link_hold_max_size
+                .as_human_string_with_zero_as_unlimited(),
             self.recover_cluster_uid,
-            self.recover_unproven
+            self.recover_unproven,
+            self.recover_accept_link_loss
         )
     }
 }
@@ -886,7 +926,7 @@ fn exact_splits(entry: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// 32 lowercase hex digits, as the store identity object writes a
 /// `cluster_uid`.
-fn parse_cluster_uid(text: &str) -> Option<u128> {
+pub(super) fn parse_cluster_uid(text: &str) -> Option<u128> {
     let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     (text.len() == 32 && text.bytes().all(hex))
         .then(|| u128::from_str_radix(text, 16).ok())
@@ -968,10 +1008,20 @@ const fn default_link_partitions_per_read() -> u32 {
     32
 }
 
+/// 4: a busy partition gets up to four reads of `link_partition_read_bytes`
+/// per round trip.
+const fn default_link_reads_in_flight() -> u32 {
+    4
+}
+
 /// A second, as `positions_publish_interval`: the origin holds about a
 /// second more than the shadow lacks.
 fn default_link_position_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
+}
+
+fn default_link_hold_max_age() -> IggyDuration {
+    IggyDuration::new_from_secs(7 * 24 * 60 * 60)
 }
 
 #[cfg(test)]
@@ -1176,11 +1226,41 @@ mod tests {
     }
 
     #[test]
+    fn given_the_link_hold_keys_when_loading_should_default_to_a_week_and_no_size_limit() {
+        let defaults: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
+        let tuned: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"2 h","link_hold_max_size":"10 GiB"}"#,
+        )
+        .unwrap();
+        let unlimited: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"0 s","link_hold_max_size":"unlimited"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            defaults.link_hold_max_age.get_duration(),
+            Duration::from_hours(7 * 24)
+        );
+        assert_eq!(defaults.link_hold_max_size.as_bytes_u64(), 0);
+        assert_eq!(
+            tuned.link_hold_max_age.get_duration(),
+            Duration::from_hours(2)
+        );
+        assert_eq!(tuned.link_hold_max_size.as_bytes_u64(), 10 << 30);
+        assert!(unlimited.link_hold_max_age.is_zero());
+        assert_eq!(unlimited.link_hold_max_size.as_bytes_u64(), 0);
+        for config in [defaults, tuned, unlimited] {
+            assert!(config.validate().is_ok(), "{config}");
+        }
+    }
+
+    #[test]
     fn given_no_recovery_keys_when_loading_should_take_nothing_back() {
         let config: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
 
         assert_eq!(config.recovered_cluster_uid(), None);
         assert!(config.recover_unproven);
+        assert!(!config.recover_accept_link_loss);
         assert!(config.validate().is_ok());
     }
 

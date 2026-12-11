@@ -22,10 +22,22 @@
 //! origin node that is their primary, with at most
 //! [`LinkPullSettings::partitions_per_read`] partitions each. A read
 //! returns as soon as one of its partitions has a message, or after
-//! [`LinkPullSettings::read_wait`]. A partition goes into the next read as
+//! [`LinkPullSettings::read_wait`].
+//!
+//! Each partition keeps up to [`LinkPullSettings::reads_in_flight`] reads at
+//! the origin, as a chain that the origin answers in turn (see
+//! [`super::pipeline`]): a read joins as soon as one came back, also while
+//! the pump still proposes what that one brought, so the next message that
+//! commits finds a read already waiting at the origin. The answers of a
+//! partition are taken in the order its reads went out, and the next one as
 //! soon as the pump proposed what the last one brought, without waiting for
-//! the commit, so a partition whose appends are slow is in no read and holds
-//! back no other partition.
+//! the commit, so a partition whose appends are slow holds back no other
+//! partition, and holds at most that many answers beside the one the pump
+//! proposes.
+//!
+//! On a node that reads the origin's bucket, a partition that `catch_up`
+//! sends there reads one piece of a sealed segment at a time on its own, and
+//! hands its batches to the pump the same way.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -47,6 +59,7 @@ use iggy_binary_protocol::{
     AckLevel, PartitionContext, WireConsumer, WireIdentifier, WireName, WirePollingStrategy,
 };
 use iggy_common::{IggyError, IggyTimestamp, link_group_name};
+use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use message_bus::ShutdownToken;
 use peer_link::{
     FetchRequest, FetchStart, FetchTarget, FetchedPartition, LinkError, PartitionKey,
@@ -55,15 +68,24 @@ use peer_link::{
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, error, info, warn};
 
+use super::bucket::{BucketReadError, PeerBucket, SegmentChunk, read_manifest, read_segment};
+use super::catch_up::{CatchUp, CatchUpRead, SegmentRead, behind_by_more_than_a_read};
 use super::follow::{
     AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState, Step,
 };
+use super::pipeline::{Answer, ReadPipeline, Taken, continues_at};
 use super::{
     HandoverOutcome, HandoverStop, LinkPullSettings, LinkedLogView, LinkedLogs,
     LinkedShadowPartition,
 };
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{LinkUnusable, VerifiedLink};
+
+/// How long a topic reads plainly after the origin first refused chained
+/// reads, before it tries them again.
+const PLAIN_READS_MIN: Duration = Duration::from_mins(1);
+/// The longest a topic reads plainly before it tries chained reads again.
+const PLAIN_READS_MAX: Duration = Duration::from_mins(16);
 
 /// One shadow topic of one origin incarnation: what one pull serves.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -133,7 +155,9 @@ impl TopicMembers {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// Free to take the answers of the link and to send reads.
     Idle,
+    /// A read of the origin's bucket, or a probe, is out.
     Reading,
     HandingOver,
     /// Until a wake-up or, with `room`, until a commit frees the pipeline.
@@ -142,13 +166,24 @@ enum Phase {
     },
 }
 
+/// Where the batches of a handover come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Link,
+    Bucket,
+}
+
 struct Pulled {
     member: LinkedShadowPartition,
     label: LinkedPartitionLabel,
     follow: PartitionFollow,
+    catch_up: CatchUp,
     phase: Phase,
+    /// The link reads out, beside whatever the phase says.
+    pipeline: ReadPipeline,
     /// Batches the partition did not take yet.
     pending: Vec<Handover>,
+    pending_source: Source,
     /// When to read after the pump proposed `pending`.
     then: NextRead,
     /// The next read is a probe of the last offset the shadow holds.
@@ -159,17 +194,160 @@ struct Pulled {
     reported: Option<PullState>,
 }
 
+impl Pulled {
+    /// Whether the scheduler decides where the partition reads next: it is
+    /// idle, or reads on behind the answer it hands over.
+    fn decides_read(&self) -> bool {
+        match self.phase {
+            Phase::Idle => true,
+            Phase::HandingOver | Phase::Waiting { room: true } => {
+                self.then == NextRead::Now
+                    && !self.follow.holds_reads()
+                    && self.pipeline.resumes_at().is_some()
+            }
+            Phase::Reading | Phase::Waiting { room: false } => false,
+        }
+    }
+
+    /// The read `seq` of a partition that hands over an answer, if one goes
+    /// out now. The shadow's offset moves with the handover, so a read goes
+    /// out only where the pipeline knows its start: behind the reads out, or
+    /// at the end of the answer handed over, and only where an idle
+    /// partition would read the link too. None goes out when the answer
+    /// wants a pause after its batches, or once the partition denied a
+    /// batch, until the end of the handover sets the backoff.
+    fn read_on(
+        &mut self,
+        seq: u64,
+        bucket: bool,
+        now: Instant,
+        manifest_interval: Duration,
+    ) -> Option<FetchStart> {
+        if self.then != NextRead::Now || self.follow.holds_reads() {
+            return None;
+        }
+        if let Some(next) = self.pipeline.resumes_at()
+            && !matches!(
+                self.catch_up_read(next, bucket, now, manifest_interval),
+                CatchUpRead::Link
+            )
+        {
+            return None;
+        }
+        self.pipeline.extend(seq)
+    }
+
+    /// What a partition whose shadow ends at `next` reads next: the link,
+    /// unless a readable bucket of the origin catches it up faster.
+    fn catch_up_read(
+        &self,
+        next: u64,
+        bucket: bool,
+        now: Instant,
+        manifest_interval: Duration,
+    ) -> CatchUpRead {
+        if !bucket {
+            return CatchUpRead::Link;
+        }
+        self.catch_up.next_read(
+            next,
+            self.follow.origin_end(),
+            self.follow.state(),
+            now,
+            manifest_interval,
+        )
+    }
+}
+
+/// What a pass of the scheduler starts beside the reads of the link.
+#[derive(Default)]
+struct Planned {
+    probes: Vec<(u32, u64)>,
+    manifests: Vec<u32>,
+    segments: Vec<(u32, SegmentRead)>,
+    gone: Vec<u32>,
+}
+
+impl Planned {
+    /// Plan what an idle partition whose shadow ends at `next` reads, and
+    /// return the start of its link read, `seq`, if one goes out.
+    fn idle(
+        &mut self,
+        partition_id: u32,
+        pulled: &mut Pulled,
+        next: u64,
+        read: CatchUpRead,
+        seq: u64,
+    ) -> Option<FetchStart> {
+        let idle = pulled.pipeline.is_empty();
+        match (next.checked_sub(1), read) {
+            (Some(last), _) if idle && std::mem::take(&mut pulled.probe) => {
+                pulled.phase = Phase::Reading;
+                self.probes.push((partition_id, last));
+                None
+            }
+            (_, CatchUpRead::Segment(read)) => {
+                // The reads of the link out end first.
+                if idle {
+                    // The link reads again from the shadow's end, which the
+                    // segment moves past the last answer of the link.
+                    pulled.pipeline.reset();
+                    pulled.phase = Phase::Reading;
+                    self.segments.push((partition_id, read));
+                } else {
+                    pulled.pipeline.drain();
+                }
+                None
+            }
+            (_, CatchUpRead::Manifest) => {
+                if idle {
+                    pulled.phase = Phase::Reading;
+                    self.manifests.push(partition_id);
+                } else {
+                    pulled.pipeline.drain();
+                }
+                None
+            }
+            (_, CatchUpRead::Link) => {
+                if idle {
+                    Some(pulled.pipeline.start(seq, pulled.follow.fetch_from(next)))
+                } else {
+                    pulled.pipeline.extend(seq)
+                }
+            }
+        }
+    }
+}
+
+/// One partition of a read of the link: the read `seq` of its pipeline.
+#[derive(Debug, Clone, Copy)]
+struct ReadTarget {
+    partition_id: u32,
+    seq: u64,
+    start: FetchStart,
+}
+
 enum Event {
     Tick,
     Wake(u32),
     Routed {
         link: Result<VerifiedLink, LinkUnusable>,
-        groups: Vec<Vec<(u32, u64)>>,
+        groups: Vec<Vec<ReadTarget>>,
     },
     Read {
         link: VerifiedLink,
+        /// Each partition with the read of its pipeline.
         targets: Vec<(u32, u64)>,
         result: Result<Vec<FetchedPartition>, LinkError>,
+    },
+    ManifestRead {
+        partition_id: u32,
+        result: Result<PartitionManifest, BucketReadError>,
+    },
+    SegmentRead {
+        partition_id: u32,
+        read: SegmentRead,
+        result: Result<SegmentChunk, BucketReadError>,
     },
     /// `None` when the link could not read.
     Probed {
@@ -183,6 +361,7 @@ enum Event {
     },
     Committed {
         partition_id: u32,
+        source: Source,
         bytes: u64,
         origin_timestamp: u64,
         status: Option<u32>,
@@ -208,6 +387,13 @@ pub struct TopicPull<L: LinkedLogs> {
     events: FuturesUnordered<LocalBoxFuture<'static, Event>>,
     routing: bool,
     creating_group: bool,
+    next_seq: u64,
+    /// The origin refused chained reads: until then each partition has one
+    /// plain read out at a time.
+    plain_reads_until: Option<Instant>,
+    /// The refusals of chained reads since the origin last took one, which
+    /// lengthen the time before the next try.
+    chain_refusals: u32,
 }
 
 impl<L: LinkedLogs> TopicPull<L> {
@@ -232,6 +418,9 @@ impl<L: LinkedLogs> TopicPull<L> {
             events: FuturesUnordered::new(),
             routing: false,
             creating_group: false,
+            next_seq: 0,
+            plain_reads_until: None,
+            chain_refusals: 0,
         }
     }
 
@@ -272,6 +461,7 @@ impl<L: LinkedLogs> TopicPull<L> {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Tick => {
+                self.retry_chained_reads(Instant::now());
                 self.refresh();
                 self.store_positions();
                 self.report();
@@ -284,6 +474,15 @@ impl<L: LinkedLogs> TopicPull<L> {
                 targets,
                 result,
             } => self.on_read(&link, targets, result),
+            Event::ManifestRead {
+                partition_id,
+                result,
+            } => self.on_manifest_read(partition_id, result),
+            Event::SegmentRead {
+                partition_id,
+                read,
+                result,
+            } => self.on_segment_read(partition_id, read, result),
             Event::Probed {
                 partition_id,
                 offset,
@@ -295,10 +494,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             } => self.on_handed_over(partition_id, outcome),
             Event::Committed {
                 partition_id,
+                source,
                 bytes,
                 origin_timestamp,
                 status,
-            } => self.on_committed(partition_id, bytes, origin_timestamp, status),
+            } => self.on_committed(partition_id, source, bytes, origin_timestamp, status),
             Event::PositionStored {
                 partition_id,
                 offset,
@@ -330,6 +530,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             .map(|member| (partition_id(member.namespace), member))
             .collect();
         drop(fenced);
+        let depth = self.reads_in_flight();
         let metrics = &self.metrics;
         self.partitions.retain(|partition_id, pulled| {
             let keep = wanted
@@ -352,8 +553,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                     },
                     member,
                     follow: PartitionFollow::new(),
+                    catch_up: CatchUp::default(),
                     phase: Phase::Idle,
+                    pipeline: ReadPipeline::new(depth),
                     pending: Vec::new(),
+                    pending_source: Source::Link,
                     then: NextRead::Now,
                     probe: false,
                     commits: 0,
@@ -364,43 +568,160 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// Start a read of every idle partition.
+    /// Take the answers that the partitions are free to handle, then start
+    /// the reads they want: the first read of an idle partition's pipeline,
+    /// one more behind the reads out, a probe or a read of the origin's
+    /// bucket.
     fn schedule(&mut self) {
+        let partition_ids: Vec<u32> = self.partitions.keys().copied().collect();
+        for partition_id in partition_ids {
+            self.advance(partition_id);
+        }
         if self.routing {
             return;
         }
         let mut targets = Vec::new();
-        let mut probes = Vec::new();
-        let mut gone = Vec::new();
+        let mut planned = Planned::default();
+        let bucket = self.readable_bucket();
+        let now = Instant::now();
+        let mut next_seq = self.next_seq;
         for (&partition_id, pulled) in &mut self.partitions {
-            if pulled.phase != Phase::Idle {
-                continue;
-            }
-            match self
-                .logs
-                .linked_log(pulled.member.namespace, pulled.member.created_revision)
-            {
-                LinkedLogView::Leading { next, .. } => {
-                    pulled.phase = Phase::Reading;
-                    match next.checked_sub(1) {
-                        Some(last) if std::mem::take(&mut pulled.probe) => {
-                            probes.push((partition_id, last));
-                        }
-                        _ => targets.push((partition_id, pulled.follow.fetch_from(next))),
+            let start = match pulled.phase {
+                Phase::HandingOver | Phase::Waiting { room: true } => pulled.read_on(
+                    next_seq,
+                    bucket.is_some(),
+                    now,
+                    self.settings.manifest_interval,
+                ),
+                Phase::Reading | Phase::Waiting { room: false } => None,
+                Phase::Idle => match self
+                    .logs
+                    .linked_log(pulled.member.namespace, pulled.member.created_revision)
+                {
+                    LinkedLogView::Leading { next, .. } => {
+                        let read = pulled.catch_up_read(
+                            next,
+                            bucket.is_some(),
+                            now,
+                            self.settings.manifest_interval,
+                        );
+                        planned.idle(partition_id, pulled, next, read, next_seq)
                     }
-                }
-                LinkedLogView::Gone | LinkedLogView::NotLeading => gone.push(partition_id),
+                    LinkedLogView::Gone | LinkedLogView::NotLeading => {
+                        planned.gone.push(partition_id);
+                        None
+                    }
+                },
+            };
+            if let Some(start) = start {
+                targets.push(ReadTarget {
+                    partition_id,
+                    seq: next_seq,
+                    start,
+                });
+                next_seq += 1;
             }
         }
-        for partition_id in gone {
+        self.next_seq = next_seq;
+        for partition_id in planned.gone {
             self.stop(partition_id);
         }
-        for (partition_id, offset) in probes {
+        for (partition_id, offset) in planned.probes {
             self.probe(partition_id, offset);
         }
-        if targets.is_empty() {
+        if let Some(bucket) = bucket {
+            for partition_id in planned.manifests {
+                self.read_manifest(&bucket, partition_id);
+            }
+            for (partition_id, read) in planned.segments {
+                self.read_segment(&bucket, partition_id, read);
+            }
+        }
+        if !targets.is_empty() {
+            self.read_over_link(targets);
+        }
+    }
+
+    /// Take the answers of a partition that is free to handle them, in the
+    /// order its reads went out.
+    fn advance(&mut self, partition_id: u32) {
+        loop {
+            let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+                return;
+            };
+            if pulled.phase != Phase::Idle {
+                return;
+            }
+            if pulled.follow.holds_reads() {
+                // The partition denied a batch while it handed over or
+                // waited, so the reads out come back to a partition that
+                // denies them, and no read goes out before the backoff.
+                return self.after(partition_id, NextRead::Now);
+            }
+            let Some(taken) = pulled.pipeline.take() else {
+                return;
+            };
+            self.on_taken(partition_id, taken);
+        }
+    }
+
+    fn on_taken(&mut self, partition_id: u32, taken: Taken) {
+        match taken.answer {
+            Answer::Fetched { fetched, waited } => {
+                self.on_fetched(
+                    partition_id,
+                    taken.requested,
+                    fetched,
+                    waited,
+                    taken.chained,
+                );
+            }
+            Answer::Failed => {
+                let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+                    return;
+                };
+                let next = pulled.follow.on_link_failed();
+                self.after(partition_id, next);
+            }
+        }
+    }
+
+    /// The most reads of one partition out at once.
+    fn reads_in_flight(&self) -> usize {
+        if self.plain_reads() {
+            1
+        } else {
+            self.settings.reads_in_flight.max(1)
+        }
+    }
+
+    const fn plain_reads(&self) -> bool {
+        self.plain_reads_until.is_some()
+    }
+
+    /// Try chained reads again once the plain reads after a refusal of them
+    /// lasted their time: the refusal can have come from an origin node
+    /// that a rolling upgrade has replaced since, or from another cause.
+    fn retry_chained_reads(&mut self, now: Instant) {
+        if self.plain_reads_until.is_none_or(|until| now < until) {
             return;
         }
+        self.plain_reads_until = None;
+        let depth = self.reads_in_flight();
+        info!(
+            target: "shard",
+            origin = %self.key.origin,
+            depth,
+            "the link tries chained reads of the linked shadow topic again"
+        );
+        for pulled in self.partitions.values_mut() {
+            pulled.pipeline.widen(depth);
+        }
+    }
+
+    /// Route `targets` to the origin's nodes that lead them, and read each
+    /// node's share once routed.
+    fn read_over_link(&mut self, targets: Vec<ReadTarget>) {
         self.routing = true;
         let links = self.logs.peer_links();
         let origin = self.key.origin.clone();
@@ -417,13 +738,13 @@ impl<L: LinkedLogs> TopicPull<L> {
                     };
                 }
             };
-            let mut by_node: BTreeMap<u8, Vec<(u32, u64)>> = BTreeMap::new();
+            let mut by_node: BTreeMap<u8, Vec<ReadTarget>> = BTreeMap::new();
             let mut unrouted = Vec::new();
             for target in targets {
                 let key = PartitionKey {
                     stream_id: stream_id.clone(),
                     topic_id: topic_id.clone(),
-                    partition_id: target.0,
+                    partition_id: target.partition_id,
                 };
                 match link.link().partition_route(&key).await {
                     Ok(route) => by_node
@@ -434,16 +755,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                     Err(_) => unrouted.push(target),
                 }
             }
-            let mut groups: Vec<Vec<(u32, u64)>> = by_node
+            let mut groups: Vec<Vec<ReadTarget>> = by_node
                 .into_values()
                 .flat_map(|targets| {
                     targets
                         .chunks(per_read)
-                        .map(<[(u32, u64)]>::to_vec)
+                        .map(<[ReadTarget]>::to_vec)
                         .collect::<Vec<_>>()
                 })
                 .collect();
-            groups.extend(unrouted.chunks(per_read).map(<[(u32, u64)]>::to_vec));
+            groups.extend(unrouted.chunks(per_read).map(<[ReadTarget]>::to_vec));
             Event::Routed {
                 link: Ok(link),
                 groups,
@@ -451,10 +772,153 @@ impl<L: LinkedLogs> TopicPull<L> {
         }));
     }
 
+    /// The origin's bucket, while this node reads it as the cluster that the
+    /// shadow topic was adopted from and a partition decides where it reads
+    /// next.
+    fn readable_bucket(&self) -> Option<PeerBucket> {
+        if !self.partitions.values().any(Pulled::decides_read) {
+            return None;
+        }
+        self.logs
+            .peer_bucket(&self.key.origin)
+            .filter(|bucket| bucket.reads(self.cluster_uid))
+    }
+
+    /// Where the origin's bucket holds the objects of its partition
+    /// `partition_id`.
+    fn origin_prefix(&self, partition_id: u32) -> ObjectPrefix {
+        ObjectPrefix {
+            stream_id: self.key.peer_stream_id,
+            topic_id: u64::try_from(self.key.topic_id).unwrap_or(u64::MAX),
+            partition_id: u64::from(partition_id),
+            created_revision: self.key.incarnation,
+        }
+    }
+
+    fn read_manifest(&self, bucket: &PeerBucket, partition_id: u32) {
+        let read = read_manifest(
+            bucket.clone(),
+            self.cluster_uid,
+            self.origin_prefix(partition_id),
+        );
+        self.events.push(Box::pin(async move {
+            Event::ManifestRead {
+                partition_id,
+                result: read.await,
+            }
+        }));
+    }
+
+    fn read_segment(&self, bucket: &PeerBucket, partition_id: u32, read: SegmentRead) {
+        let reading = read_segment(
+            bucket.clone(),
+            self.cluster_uid,
+            self.origin_prefix(partition_id),
+            read,
+            self.settings.bucket_read_bytes,
+        );
+        self.events.push(Box::pin(async move {
+            Event::SegmentRead {
+                partition_id,
+                read,
+                result: reading.await,
+            }
+        }));
+    }
+
+    fn on_manifest_read(
+        &mut self,
+        partition_id: u32,
+        result: Result<PartitionManifest, BucketReadError>,
+    ) {
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        if pulled.phase != Phase::Reading {
+            return;
+        }
+        let now = Instant::now();
+        match result {
+            Ok(manifest) => pulled.catch_up.on_manifest(manifest, now),
+            Err(error) => {
+                debug!(
+                    target: "shard",
+                    origin = %self.key.origin,
+                    namespace_raw = pulled.member.namespace.inner(),
+                    %error,
+                    "the link pulls the linked shadow partition alone: the manifest of the \
+                     origin's partition could not be read from the origin's bucket"
+                );
+                pulled.catch_up.pause(now, self.settings.bucket_pause);
+            }
+        }
+        self.after(partition_id, NextRead::Now);
+    }
+
+    fn on_segment_read(
+        &mut self,
+        partition_id: u32,
+        read: SegmentRead,
+        result: Result<SegmentChunk, BucketReadError>,
+    ) {
+        let Some(pulled) = self.partitions.get(&partition_id) else {
+            return;
+        };
+        if pulled.phase != Phase::Reading {
+            return;
+        }
+        let LinkedLogView::Leading { next, .. } = self
+            .logs
+            .linked_log(pulled.member.namespace, pulled.member.created_revision)
+        else {
+            return self.stop(partition_id);
+        };
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        if next != read.after_gap.unwrap_or(read.from) {
+            // The shadow moved since the read started.
+            return self.after(partition_id, NextRead::Now);
+        }
+        let now = Instant::now();
+        let chunk = match result {
+            Ok(chunk) if !chunk.batches.is_empty() => chunk,
+            // The next batch ends past the origin's end that the link saw:
+            // the link pulls it.
+            Ok(_) => {
+                pulled.catch_up.pause(now, self.settings.bucket_pause);
+                return self.after(partition_id, NextRead::Now);
+            }
+            Err(error) => {
+                warn!(
+                    target: "shard",
+                    origin = %self.key.origin,
+                    namespace_raw = pulled.member.namespace.inner(),
+                    segment = read.segment.start_offset,
+                    %error,
+                    "the link pulls the linked shadow partition alone for a while: a read of \
+                     the origin's bucket failed"
+                );
+                pulled.catch_up.pause(now, self.settings.bucket_pause);
+                return self.after(partition_id, NextRead::Now);
+            }
+        };
+        let end = chunk
+            .batches
+            .last()
+            .map_or(read.from, peer_link::FetchedBatch::end_offset);
+        pulled.catch_up.on_taken(&read, chunk.next_position, end);
+        pulled.follow.on_bucket_taken();
+        pulled.pending = read.handovers(chunk.batches);
+        pulled.pending_source = Source::Bucket;
+        pulled.then = NextRead::Now;
+        self.hand_over(partition_id);
+    }
+
     fn on_routed(
         &mut self,
         link: Result<VerifiedLink, LinkUnusable>,
-        groups: Vec<Vec<(u32, u64)>>,
+        groups: Vec<Vec<ReadTarget>>,
     ) {
         self.routing = false;
         let link = match link {
@@ -467,15 +931,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                     found = format_args!("{:032x}", link.cluster_uid()),
                     "the link reached another cluster than the one the shadow topic was adopted from"
                 );
-                return self.fail_reads(groups.into_iter().flatten());
+                return self.fail_reads(groups.into_iter().flatten().map(Self::pipelined));
             }
             Err(error) => {
                 debug!(target: "shard", origin = %self.key.origin, %error, "the link cannot read now");
-                return self.fail_reads(groups.into_iter().flatten());
+                return self.fail_reads(groups.into_iter().flatten().map(Self::pipelined));
             }
         };
-        for targets in groups {
-            let request = self.read_request(&targets);
+        for group in groups {
+            let request = self.read_request(&group);
+            let targets = group.into_iter().map(Self::pipelined).collect();
             let link = link.clone();
             self.events.push(Box::pin(async move {
                 let result = link.link().fetch(&request).await;
@@ -488,7 +953,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    fn read_request(&self, targets: &[(u32, u64)]) -> FetchRequest {
+    const fn pipelined(target: ReadTarget) -> (u32, u64) {
+        (target.partition_id, target.seq)
+    }
+
+    fn read_request(&self, targets: &[ReadTarget]) -> FetchRequest {
         let consumer = WireIdentifier::named(&self.group).unwrap_or(WireIdentifier::numeric(0));
         FetchRequest {
             consumer: WireConsumer::consumer(consumer),
@@ -502,9 +971,9 @@ impl<L: LinkedLogs> TopicPull<L> {
             metadata_op: 0,
             targets: targets
                 .iter()
-                .map(|&(partition_id, offset)| FetchTarget {
-                    partition_id,
-                    start: FetchStart::Offset(offset),
+                .map(|target| FetchTarget {
+                    partition_id: target.partition_id,
+                    start: target.start,
                     max_bytes: self
                         .settings
                         .partition_read_bytes
@@ -516,14 +985,22 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    fn fail_reads(&mut self, partition_ids: impl Iterator<Item = (u32, u64)>) {
-        for (partition_id, _) in partition_ids {
-            let Some(pulled) = self.partitions.get_mut(&partition_id) else {
-                continue;
-            };
-            let next = pulled.follow.on_link_failed();
-            self.after(partition_id, next);
+    /// The reads `(partition_id, seq)` came back without an answer.
+    fn fail_reads(&mut self, reads: impl Iterator<Item = (u32, u64)>) {
+        for (partition_id, seq) in reads {
+            if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                pulled.pipeline.answer(seq, Answer::Failed);
+            }
         }
+    }
+
+    /// A probe of a partition came back without an answer.
+    fn fail_probe(&mut self, partition_id: u32) {
+        let Some(pulled) = self.partitions.get_mut(&partition_id) else {
+            return;
+        };
+        let next = pulled.follow.on_link_failed();
+        self.after(partition_id, next);
     }
 
     fn on_read(
@@ -534,6 +1011,11 @@ impl<L: LinkedLogs> TopicPull<L> {
     ) {
         let fetched = match result {
             Ok(fetched) => fetched,
+            // An origin that does not know the chained kinds refuses the
+            // whole request when it decodes it.
+            Err(LinkError::Rejected(IggyError::InvalidCommand)) if !self.plain_reads() => {
+                return self.read_plainly(Instant::now());
+            }
             Err(error) => {
                 self.logs
                     .peer_links()
@@ -552,39 +1034,84 @@ impl<L: LinkedLogs> TopicPull<L> {
             );
             return self.fail_reads(targets.into_iter());
         }
+        if !self.plain_reads() {
+            if fetched.iter().any(refuses_chains) {
+                return self.read_plainly(Instant::now());
+            }
+            self.chain_refusals = 0;
+        }
         // A partition that brought messages ended the wait of the others.
         let waited = !fetched.iter().any(|partition| partition.status.is_ok());
         let mut answered: BTreeMap<u32, FetchedPartition> = fetched
             .into_iter()
             .map(|partition| (partition.partition_id, partition))
             .collect();
-        for (partition_id, requested) in targets {
+        for (partition_id, seq) in targets {
             let fetched = answered
                 .remove(&partition_id)
                 .unwrap_or_else(|| unanswered(partition_id));
-            self.on_fetched(partition_id, requested, fetched, waited);
+            if let Some(pulled) = self.partitions.get_mut(&partition_id) {
+                pulled
+                    .pipeline
+                    .answer(seq, Answer::Fetched { fetched, waited });
+            }
         }
     }
 
+    /// The origin refused chained reads: every partition drops the reads
+    /// out and reads one plain read at a time until
+    /// [`plain_reads_for`] of the refusals ends.
+    fn read_plainly(&mut self, now: Instant) {
+        let lasts = plain_reads_for(self.chain_refusals);
+        self.chain_refusals = self.chain_refusals.saturating_add(1);
+        warn!(
+            target: "shard",
+            origin = %self.key.origin,
+            retry_in = ?lasts,
+            "the origin refuses chained reads: the link reads each partition of the linked \
+             shadow topic one read at a time, and tries chained reads again later"
+        );
+        self.plain_reads_until = Some(now + lasts);
+        for pulled in self.partitions.values_mut() {
+            pulled.pipeline = ReadPipeline::new(1);
+        }
+    }
+
+    /// Handle the answer for a read that the origin started at `requested`.
     fn on_fetched(
         &mut self,
         partition_id: u32,
         requested: u64,
         fetched: FetchedPartition,
         waited: bool,
+        chained: bool,
     ) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
-        if pulled.phase != Phase::Reading {
-            return;
-        }
         let LinkedLogView::Leading { next, .. } = self
             .logs
             .linked_log(pulled.member.namespace, pulled.member.created_revision)
         else {
             return self.stop(partition_id);
         };
+        let expected = pulled.follow.fetch_from(next);
+        if expected != requested || (chained && !continues_at(&fetched, requested)) {
+            // The shadow moved since the read went out, or the origin did not
+            // chain the read as expected: the reads out do not continue the
+            // shadow, so the next one starts a chain at its end.
+            pulled.pipeline.reset();
+            if expected != requested {
+                let _ = pulled.follow.on_fetched(next, requested, fetched);
+            }
+            return self.after(partition_id, NextRead::Now);
+        }
+        if fetched.status.is_ok() {
+            pulled.catch_up.note_link_read(behind_by_more_than_a_read(
+                &fetched,
+                self.settings.partition_read_bytes,
+            ));
+        }
         let step = if matches!(fetched.status, Err(LinkError::NotRead)) {
             pulled.follow.on_not_read(next, requested, waited)
         } else {
@@ -598,6 +1125,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             return self.after(partition_id, step.next);
         }
         pulled.pending = step.handovers;
+        pulled.pending_source = Source::Link;
         // A batch that failed its checksums ends a step after the ones
         // before it, which go to the pump first.
         pulled.then = step.next;
@@ -676,11 +1204,13 @@ impl<L: LinkedLogs> TopicPull<L> {
             return self.stop(partition_id);
         };
         pulled.commits += outcome.proposed.len();
+        let source = pulled.pending_source;
         for proposed in outcome.proposed {
             self.events.push(Box::pin(async move {
                 let status = proposed.reply.await.ok().map(|reply| reply.header().status);
                 Event::Committed {
                     partition_id,
+                    source,
                     bytes: proposed.bytes,
                     origin_timestamp: proposed.origin_timestamp,
                     status,
@@ -722,6 +1252,7 @@ impl<L: LinkedLogs> TopicPull<L> {
     fn on_committed(
         &mut self,
         partition_id: u32,
+        source: Source,
         bytes: u64,
         origin_timestamp: u64,
         status: Option<u32>,
@@ -731,7 +1262,10 @@ impl<L: LinkedLogs> TopicPull<L> {
         };
         pulled.commits = pulled.commits.saturating_sub(1);
         if status == Some(0) {
-            self.metrics.record_geo_link_pulled(&pulled.label, 1, bytes);
+            match source {
+                Source::Link => self.metrics.record_geo_link_pulled(&pulled.label, 1, bytes),
+                Source::Bucket => self.metrics.record_geo_link_bucket(&pulled.label, 1, bytes),
+            }
             pulled.last_origin_timestamp = Some(origin_timestamp);
             pulled.follow.on_committed();
         } else {
@@ -773,7 +1307,13 @@ impl<L: LinkedLogs> TopicPull<L> {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
-        let wait = match pulled.follow.next_read(next) {
+        let next = pulled.follow.next_read(next);
+        if next != NextRead::Now {
+            // The partition reads again only after a backoff, a pause, a
+            // probe or never.
+            pulled.pipeline.reset();
+        }
+        let wait = match next {
             NextRead::Now => {
                 if pulled.pending.is_empty() {
                     pulled.phase = Phase::Idle;
@@ -872,9 +1412,9 @@ impl<L: LinkedLogs> TopicPull<L> {
                 self.logs
                     .peer_links()
                     .note_failure(&self.key.origin, &error);
-                return self.fail_reads(std::iter::once((partition_id, offset)));
+                return self.fail_probe(partition_id);
             }
-            Some(_) | None => return self.fail_reads(std::iter::once((partition_id, offset))),
+            Some(_) | None => return self.fail_probe(partition_id),
         };
         let LinkedLogView::Leading { next, .. } = self
             .logs
@@ -1118,6 +1658,11 @@ fn log_state(
             target: "shard", origin, namespace_raw, ?before,
             "the link pulls the linked shadow partition"
         ),
+        PullState::CatchingUp => info!(
+            target: "shard", origin, namespace_raw, ?before,
+            "the linked shadow partition takes the origin's sealed segments from the origin's \
+             bucket, and the link pulls the rest after them"
+        ),
         PullState::WaitingForLink => warn!(
             target: "shard", origin, namespace_raw, ?before,
             "the link waits for the origin to answer the reads of the linked shadow partition"
@@ -1145,6 +1690,23 @@ const fn is_missing_group(error: &LinkError) -> bool {
         LinkError::Rejected(
             IggyError::ConsumerGroupNameNotFound(..) | IggyError::ConsumerGroupIdNotFound(..)
         )
+    )
+}
+
+/// How long a topic reads plainly after `refusals` earlier refusals of
+/// chained reads since the origin last took one: [`PLAIN_READS_MIN`],
+/// doubled for each, at most [`PLAIN_READS_MAX`].
+pub(super) fn plain_reads_for(refusals: u32) -> Duration {
+    PLAIN_READS_MIN
+        .saturating_mul(1 << refusals.min(31))
+        .min(PLAIN_READS_MAX)
+}
+
+/// The answer of an origin that does not know chained reads.
+const fn refuses_chains(partition: &FetchedPartition) -> bool {
+    matches!(
+        partition.status,
+        Err(LinkError::Rejected(IggyError::InvalidCommand))
     )
 }
 

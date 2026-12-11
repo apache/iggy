@@ -26,11 +26,12 @@ use bytes::{BufMut, BytesMut};
 /// ```text
 /// [name_len:4 LE][name:N][geo_origin_len:4 LE][geo_origin:N]
 /// [has_cluster_uid:1][cluster_uid:16 LE]
+/// [predecessor_count:4 LE][predecessor:16 LE]*
 /// ```
 ///
 /// `cluster_uid` is on the wire in both cases, and zero when
-/// `has_cluster_uid` is 0, so the reply has one length for a given pair of
-/// names.
+/// `has_cluster_uid` is 0. A reply that ends after `cluster_uid` names no
+/// predecessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterIdentityResponse {
     /// `cluster.name` of the answering node.
@@ -40,14 +41,21 @@ pub struct ClusterIdentityResponse {
     /// The id of the cluster's metadata change log, `None` until its first
     /// metadata operation committed.
     pub cluster_uid: Option<u128>,
+    /// The clusters that lost every disk and whose stores and topics this
+    /// cluster took back in an origin recovery. A peer that followed one of
+    /// them follows this cluster as its successor.
+    pub predecessors: Vec<u128>,
 }
 
-// name_len + geo_origin_len + has_cluster_uid + cluster_uid
-const FIXED_SIZE: usize = 4 + 4 + 1 + 16;
+// name_len + geo_origin_len + has_cluster_uid + cluster_uid + predecessor_count
+const FIXED_SIZE: usize = 4 + 4 + 1 + 16 + 4;
+
+/// The most predecessors a reply names.
+pub const MAX_PREDECESSORS: usize = 1024;
 
 impl WireEncode for ClusterIdentityResponse {
     fn encoded_size(&self) -> usize {
-        FIXED_SIZE + self.name.len() + self.geo_origin.len()
+        FIXED_SIZE + self.name.len() + self.geo_origin.len() + self.predecessors.len() * 16
     }
 
     #[expect(
@@ -61,6 +69,10 @@ impl WireEncode for ClusterIdentityResponse {
         buf.put_slice(self.geo_origin.as_bytes());
         buf.put_u8(u8::from(self.cluster_uid.is_some()));
         buf.put_u128_le(self.cluster_uid.unwrap_or_default());
+        buf.put_u32_le(self.predecessors.len() as u32);
+        for predecessor in &self.predecessors {
+            buf.put_u128_le(*predecessor);
+        }
     }
 }
 
@@ -84,14 +96,31 @@ impl WireDecode for ClusterIdentityResponse {
             }
         };
         let cluster_uid = read_u128_le(buf, pos + 1)?;
+        let mut pos = pos + 17;
+        let mut predecessors = Vec::new();
+        if buf.len() > pos {
+            let count = read_u32_le(buf, pos)? as usize;
+            if count > MAX_PREDECESSORS {
+                return Err(WireError::Validation(
+                    format!("a cluster identity names at most {MAX_PREDECESSORS} predecessors, got {count}").into(),
+                ));
+            }
+            pos += 4;
+            predecessors.reserve(count);
+            for _ in 0..count {
+                predecessors.push(read_u128_le(buf, pos)?);
+                pos += 16;
+            }
+        }
 
         Ok((
             Self {
                 name,
                 geo_origin,
                 cluster_uid: has_cluster_uid.then_some(cluster_uid),
+                predecessors,
             },
-            pos + 17,
+            pos,
         ))
     }
 }
@@ -105,6 +134,7 @@ mod tests {
             name: "iggy-cluster".to_owned(),
             geo_origin: "dc-a".to_owned(),
             cluster_uid,
+            predecessors: Vec::new(),
         }
     }
 
@@ -118,6 +148,11 @@ mod tests {
                 name: String::new(),
                 geo_origin: String::new(),
                 cluster_uid: None,
+                predecessors: Vec::new(),
+            },
+            ClusterIdentityResponse {
+                predecessors: vec![7, u128::MAX],
+                ..identity(Some(9))
             },
         ] {
             let bytes = response.to_bytes();
@@ -134,16 +169,36 @@ mod tests {
             name: "c".to_owned(),
             geo_origin: "dc".to_owned(),
             cluster_uid: Some(0x0102),
+            predecessors: vec![3],
         };
         let mut expected = vec![1, 0, 0, 0, b'c', 2, 0, 0, 0, b'd', b'c', 1, 2, 1];
         expected.extend_from_slice(&[0; 14]);
+        expected.extend_from_slice(&[1, 0, 0, 0, 3]);
+        expected.extend_from_slice(&[0; 15]);
         assert_eq!(response.to_bytes().as_ref(), expected.as_slice());
     }
 
     #[test]
+    fn given_a_reply_that_ends_after_the_cluster_uid_when_decoding_should_name_no_predecessor() {
+        let response = identity(Some(9));
+        let bytes = response.to_bytes();
+        let without_count = &bytes[..bytes.len() - 4];
+
+        let (decoded, consumed) = ClusterIdentityResponse::decode(without_count).unwrap();
+
+        assert_eq!(decoded, response);
+        assert_eq!(consumed, without_count.len());
+    }
+
+    #[test]
     fn given_a_truncated_identity_when_decoding_should_fail() {
-        let bytes = identity(Some(9)).to_bytes();
-        for end in 0..bytes.len() {
+        let bytes = ClusterIdentityResponse {
+            predecessors: vec![5],
+            ..identity(Some(9))
+        }
+        .to_bytes();
+        let without_predecessors = bytes.len() - 4 - 16;
+        for end in (0..bytes.len()).filter(|end| *end != without_predecessors) {
             assert!(
                 ClusterIdentityResponse::decode(&bytes[..end]).is_err(),
                 "expected error for truncation at byte {end}"
@@ -154,7 +209,7 @@ mod tests {
     #[test]
     fn given_an_unknown_uid_marker_when_decoding_should_fail() {
         let mut bytes = identity(Some(9)).to_bytes().to_vec();
-        let marker = bytes.len() - 17;
+        let marker = bytes.len() - 4 - 17;
         bytes[marker] = 2;
         assert!(ClusterIdentityResponse::decode(&bytes).is_err());
     }
