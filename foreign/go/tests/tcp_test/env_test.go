@@ -26,6 +26,11 @@ import (
 // skips the suite when it is unset, as the other suites of foreign/go/tests do.
 const addressVariable = "IGGY_TCP_ADDRESS"
 
+// tlsVariable is "true" when the server under test speaks TLS on its TCP
+// port, as in the other suites of foreign/go/tests. TestTcp then skips the
+// suite, because its client dials plaintext.
+const tlsVariable = "IGGY_TCP_TLS_ENABLED"
+
 // required reads a variable that a run against a server must set. A default
 // here would run the specs against whatever listens on the fallback address,
 // so a missing value aborts the suite instead.

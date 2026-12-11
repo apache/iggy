@@ -25,11 +25,14 @@ import (
 	"github.com/onsi/gomega"
 )
 
-// TestTcp runs the specs of this folder against the server at IGGY_TCP_ADDRESS,
-// signed in with IGGY_ROOT_USERNAME and IGGY_ROOT_PASSWORD.
+// TestTcp runs the specs of this folder against the plaintext server at
+// IGGY_TCP_ADDRESS, signed in with IGGY_ROOT_USERNAME and IGGY_ROOT_PASSWORD.
 func TestTcp(t *testing.T) {
 	if os.Getenv(addressVariable) == "" {
 		t.Skip("set IGGY_TCP_ADDRESS, IGGY_ROOT_USERNAME and IGGY_ROOT_PASSWORD to run the TCP suite against a server")
+	}
+	if os.Getenv(tlsVariable) == "true" {
+		t.Skip("the TCP suite dials plaintext, so it does not run against a server with IGGY_TCP_TLS_ENABLED=true")
 	}
 	gomega.RegisterFailHandler(ginkgo.Fail)
 	ginkgo.RunSpecs(t, "My Feature Suite")
