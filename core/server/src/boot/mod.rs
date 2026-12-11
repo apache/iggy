@@ -31,6 +31,7 @@ mod listeners;
 mod memory;
 pub mod metadata_transition;
 mod recovery;
+mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 mod threads;
@@ -39,6 +40,7 @@ mod topology;
 pub use crate::dispatch::host::ServerHost;
 pub use credentials::{apply_default_root_credentials, initialize_root_user};
 pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
+pub use storage_preflight::storage_preflight;
 pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
@@ -87,7 +89,7 @@ use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
-use consensus::{Learner, MetadataHandle, MetadataRestore, PartitionsHandle};
+use consensus::{Learner, MetadataBootstrap, MetadataHandle, MetadataRestore, PartitionsHandle};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{StorageIncarnation, Validatable};
@@ -833,33 +835,14 @@ async fn shard_main(
                 };
                 let bootstrap = recorded.clone();
                 let metadata_source = bootstrap.as_ref().map(|bootstrap| bootstrap.source);
-                let recovery_identity = match bootstrap {
-                    Some(bootstrap) => {
-                        let replica_count = bootstrap.in_force().members().len();
-                        MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
-                            identity: ReplicaIdentity {
-                                replica_count,
-                                ..identity
-                            },
-                            storage: stored_identity
-                                .map_or(StorageIncarnation::UNBOUND, |stored| {
-                                    stored.storage_incarnation
-                                }),
-                            bootstrap,
-                        }))
-                    }
-                    None if let Some(admission) = &topology.admission => {
-                        let group = admission.learner_configuration()?;
-                        let identity = ReplicaIdentity {
-                            replica_count: group
-                                .as_ref()
-                                .map_or(identity.replica_count, |group| group.members().len()),
-                            ..identity
-                        };
-                        MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
-                    }
-                    None => MetadataRecoveryIdentity::Voter(identity),
-                };
+                let recovery_identity = metadata_recovery_identity(
+                    identity,
+                    stored_identity.map_or(StorageIncarnation::UNBOUND, |stored| {
+                        stored.storage_incarnation
+                    }),
+                    bootstrap,
+                    topology.admission.as_ref(),
+                )?;
                 let recovered = recover::<ServerMuxStateMachine>(
                     data_dir,
                     recovery_identity,
@@ -934,6 +917,7 @@ async fn shard_main(
                     }
                 };
                 let storage_incarnation = disk_identity.storage_incarnation;
+                bus.set_release_activation_disk(storage_incarnation);
                 info!(
                     %storage_incarnation,
                     "The disk of this node has storage incarnation {storage_incarnation}."
@@ -1661,6 +1645,38 @@ async fn shard_main(
 
     info!(shard = shard_id, "server shard exited cleanly");
     Ok(())
+}
+
+fn metadata_recovery_identity(
+    identity: ReplicaIdentity,
+    storage: StorageIncarnation,
+    bootstrap: Option<MetadataBootstrap>,
+    admission: Option<&JoinRecord>,
+) -> Result<MetadataRecoveryIdentity, ServerError> {
+    Ok(match bootstrap {
+        Some(bootstrap) => {
+            let replica_count = bootstrap.in_force().members().len();
+            MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                identity: ReplicaIdentity {
+                    replica_count,
+                    ..identity
+                },
+                storage,
+                bootstrap,
+            }))
+        }
+        None if let Some(admission) = admission => {
+            let group = admission.learner_configuration()?;
+            let identity = ReplicaIdentity {
+                replica_count: group
+                    .as_ref()
+                    .map_or(identity.replica_count, |group| group.members().len()),
+                ..identity
+            };
+            MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
+        }
+        None => MetadataRecoveryIdentity::Voter(identity),
+    })
 }
 
 /// Skipping shard 0 on a node with one shard leaves no shard to own a

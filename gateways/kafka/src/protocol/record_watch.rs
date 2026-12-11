@@ -27,9 +27,10 @@
 //! topic without a watch, or a wait that fails, waits as before.
 //!
 //! One task runs the watch of a topic. It starts, re-arms and cancels the waits of its groups as
-//! Fetches come and go, and looks groups up beside the waits. A wait reads the record that ends
-//! it, so the watch waits only on the partitions where a Fetch waits for a record, not on the ones
-//! where the Fetches have records to read.
+//! Fetches come and go, and looks groups up beside the waits. A wait reads the records that end it
+//! and hands them to the Fetches that it wakes, which serve them with no poll. So the watch waits
+//! only on the partitions where a Fetch waits for a record, not on the ones where the Fetches have
+//! records to read.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -43,9 +44,9 @@ use futures::{FutureExt, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep_until};
 
-use crate::bridge::iggy_bridge::Arrivals;
+use crate::bridge::iggy_bridge::{Arrivals, WaitPlace};
 use crate::bridge::{BridgeError, IggyBridge};
-use crate::protocol::probe_board::{Floor, ProbeBoard, TopicWatch};
+use crate::protocol::probe_board::{Cover, Floor, ProbeBoard, TopicWatch};
 
 /// The longest one wait in Iggy lasts. Iggy shortens a longer one to its own maximum, 30 s by
 /// default.
@@ -67,22 +68,27 @@ const MAX_GROUP: usize = 1000;
 
 /// What a record watch needs of Iggy: the bridge, or a fake in the tests.
 pub trait RecordSource: Send + Sync + 'static {
-    /// A free place of the waits that the gateway holds in Iggy at once, if any.
-    fn place(&self) -> Option<OwnedSemaphorePermit>;
+    /// A free place of the waits that the gateway holds in Iggy at once, if any, on one of the
+    /// record-wait clients.
+    fn place(&self) -> Option<WaitPlace>;
 
-    /// The partitions of `topic` in the groups that one wait can name.
+    /// The partitions of `topic` in the groups that one wait can name, by the routes of
+    /// record-wait client `client`.
     fn groups(
         &self,
         topic: &str,
         partitions: &[u32],
+        client: usize,
     ) -> impl Future<Output = Result<Vec<Vec<u32>>, BridgeError>> + Send;
 
-    /// Waits up to `wait` for a record of `topic` at or past the start offsets.
+    /// Waits up to `wait`, on record-wait client `client`, for a record of `topic` at or past the
+    /// start offsets.
     fn wait(
         &self,
         topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        client: usize,
     ) -> impl Future<Output = Result<Arrivals, BridgeError>> + Send;
 
     /// Ends when the watches must stop.
@@ -90,12 +96,17 @@ pub trait RecordSource: Send + Sync + 'static {
 }
 
 impl RecordSource for Arc<IggyBridge> {
-    fn place(&self) -> Option<OwnedSemaphorePermit> {
+    fn place(&self) -> Option<WaitPlace> {
         self.record_wait_place()
     }
 
-    async fn groups(&self, topic: &str, partitions: &[u32]) -> Result<Vec<Vec<u32>>, BridgeError> {
-        self.record_wait_groups(topic, partitions).await
+    async fn groups(
+        &self,
+        topic: &str,
+        partitions: &[u32],
+        client: usize,
+    ) -> Result<Vec<Vec<u32>>, BridgeError> {
+        self.record_wait_groups(topic, partitions, client).await
     }
 
     async fn wait(
@@ -103,8 +114,9 @@ impl RecordSource for Arc<IggyBridge> {
         topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        client: usize,
     ) -> Result<Arrivals, BridgeError> {
-        self.wait_for_records(topic, starts, wait).await
+        self.wait_for_records(topic, starts, wait, client).await
     }
 
     async fn closed(&self) {
@@ -130,10 +142,10 @@ pub fn start<S: RecordSource + Clone>(
     })
 }
 
-/// A place of the record waits, and the share of it that the connection that started the watch
-/// gave up.
+/// A place of the record waits, on one of their clients, and the share of it that the connection
+/// that started the watch gave up.
 struct Place {
-    _global: OwnedSemaphorePermit,
+    wait: WaitPlace,
     _share: OwnedSemaphorePermit,
 }
 
@@ -142,11 +154,16 @@ impl Place {
     /// so a connection with none takes no place from the others.
     fn take<S: RecordSource>(source: &S, shares: &Arc<Semaphore>) -> Option<Self> {
         let share = Arc::clone(shares).try_acquire_owned().ok()?;
-        let global = source.place()?;
+        let wait = source.place()?;
         Some(Self {
-            _global: global,
+            wait,
             _share: share,
         })
+    }
+
+    /// The record-wait client of the waits of this place.
+    const fn client(&self) -> usize {
+        self.wait.client()
     }
 }
 
@@ -181,6 +198,8 @@ async fn run<S: RecordSource>(
 ) {
     let mut watcher = Watcher::new(place, shares);
     let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
+    // One timer for the whole watch, reset when the next look moves, so an event costs no timer.
+    let mut look = pin!(sleep_until(Instant::now() + RECORD_WAIT));
     loop {
         // Before the waits are read, so a Fetch that starts to wait meanwhile ends the select.
         let mut new_waits = pin!(watch.new_waits());
@@ -193,12 +212,15 @@ async fn run<S: RecordSource>(
             }
             continue;
         }
+        if look.deadline() != next {
+            look.as_mut().reset(next);
+        }
         let event = tokio::select! {
             biased;
             () = source.closed() => return,
             Some(event) = tasks.next() => Some(event),
             () = &mut new_waits => None,
-            () = sleep_until(next) => None,
+            () = &mut look => None,
         };
         if let Some(event) = event {
             watcher.handle(event, &watch, &topic, Instant::now());
@@ -222,6 +244,10 @@ struct Watcher {
     answers: u64,
     /// The id of the last group or wait.
     last_id: u64,
+    /// The record-wait client whose wait saw each partition move. Each client keeps routes of its
+    /// own, and only that one looks the route of the partition up again, so the look-up of the
+    /// partition asks it.
+    moved_on: HashMap<u32, usize>,
 }
 
 /// Partitions with the same Iggy primary, which one wait names.
@@ -242,6 +268,10 @@ struct Group {
     /// The answer in which each partition last had a record. Iggy reads the first partition of a
     /// wait that holds a record, so a wait names the others first.
     served: HashMap<u32, u64>,
+    /// Covers the partitions of the last wait on the board, from its start until the next wait
+    /// starts or the group stops waiting, as after a failure. So the answer of a wait that the
+    /// group sends again at once leaves no gap. See [`TopicWatch::cover`].
+    cover: Option<Cover>,
 }
 
 /// The wait of a group in Iggy. Dropping it cancels the wait.
@@ -274,6 +304,7 @@ impl Watcher {
             look_up_pause: RETRY_PAUSE,
             answers: 0,
             last_id: 0,
+            moved_on: HashMap::new(),
         }
     }
 
@@ -300,6 +331,7 @@ impl Watcher {
         let mut arm = Arm {
             source,
             topic,
+            watch,
             tasks,
             spare,
             shares,
@@ -335,6 +367,9 @@ impl Watcher {
             if let Some(again) = group.arm(&mut arm, wanted.starts) {
                 next = next.min(again);
             }
+            if group.waiting.is_none() {
+                group.cover = None;
+            }
             true
         });
         if self.looking_up {
@@ -349,6 +384,13 @@ impl Watcher {
             .into_iter()
             .filter(|partition| !grouped.contains(partition))
             .collect();
+        // The partitions that moved go to the client that saw them move, one client at a time.
+        let moved_on = &self.moved_on;
+        let client = asked
+            .iter()
+            .find_map(|partition| moved_on.get(partition).copied())
+            .unwrap_or(0);
+        asked.retain(|partition| moved_on.get(partition).is_none_or(|&on| on == client));
         if !asked.is_empty() {
             // One partition of each group with room, so that a new partition with the same
             // primary joins that group.
@@ -359,7 +401,7 @@ impl Watcher {
                     .filter_map(|group| group.partitions.first().copied()),
             );
             self.looking_up = true;
-            tasks.push(Box::pin(look_up(source, topic, asked)));
+            tasks.push(Box::pin(look_up(source, topic, asked, client)));
         }
         next
     }
@@ -402,6 +444,8 @@ impl Watcher {
             }
         }
         let grouped = self.grouped();
+        self.moved_on
+            .retain(|partition, _| !grouped.contains(partition));
         if asked.iter().all(|partition| grouped.contains(partition)) {
             self.look_up_pause = RETRY_PAUSE;
         } else {
@@ -460,6 +504,8 @@ impl Watcher {
             Ok(arrivals) => {
                 self.learn(&arrivals);
                 if !arrivals.records.is_empty() {
+                    // The records first, so each Fetch that the ends wake finds them.
+                    watch.deliver(&arrivals.pages);
                     watch.observe(&arrivals.records);
                 }
                 let answers = self.answers;
@@ -470,6 +516,9 @@ impl Watcher {
                 self.groups[at].served.extend(served);
                 self.groups[at].hold(&arrivals, now);
                 if !arrivals.moved.is_empty() {
+                    let client = self.groups[at].place.as_ref().map_or(0, Place::client);
+                    self.moved_on
+                        .extend(arrivals.moved.iter().map(|&partition| (partition, client)));
                     self.groups[at]
                         .partitions
                         .retain(|partition| !arrivals.moved.contains(partition));
@@ -536,6 +585,7 @@ impl Watcher {
 struct Arm<'a, 'p, S> {
     source: &'a S,
     topic: &'a str,
+    watch: &'p TopicWatch,
     tasks: &'p FuturesUnordered<Task<'a>>,
     spare: &'p mut Option<Place>,
     shares: &'p Arc<Semaphore>,
@@ -555,6 +605,7 @@ impl Group {
             held: HashMap::new(),
             waited_at: now,
             served: HashMap::new(),
+            cover: None,
         }
     }
 
@@ -617,12 +668,15 @@ impl Group {
         });
         *arm.last_id += 1;
         let id = *arm.last_id;
+        let client = self.place.as_ref().map_or(0, Place::client);
         let (abort, registration) = AbortHandle::new_pair();
-        let wait = wait_for(arm.source, arm.topic, starts.clone(), self.id, id);
+        let wait = wait_for(arm.source, arm.topic, (starts.clone(), client), self.id, id);
         let wait = Abortable::new(wait, registration);
         arm.tasks.push(Box::pin(
             wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
         ));
+        // The new cover before the old one drops, so a partition of both never looks uncovered.
+        self.cover = Some(arm.watch.cover(&starts));
         // Dropping the wait in flight cancels it.
         self.waiting = Some(Waiting {
             id,
@@ -649,15 +703,16 @@ impl Drop for Waiting {
     }
 }
 
+/// The wait `wait` of group `group`, from `starts` on record-wait client `client`.
 async fn wait_for<S: RecordSource>(
     source: &S,
     topic: &str,
-    starts: Vec<(u32, u64)>,
+    (starts, client): (Vec<(u32, u64)>, usize),
     group: u64,
     wait: u64,
 ) -> Event {
     let asked = Instant::now();
-    let answer = source.wait(topic, &starts, RECORD_WAIT).await;
+    let answer = source.wait(topic, &starts, RECORD_WAIT, client).await;
     Event::Waited {
         group,
         wait,
@@ -666,8 +721,14 @@ async fn wait_for<S: RecordSource>(
     }
 }
 
-async fn look_up<S: RecordSource>(source: &S, topic: &str, asked: Vec<u32>) -> Event {
-    let answer = source.groups(topic, &asked).await;
+/// The groups of `asked`, by the routes of record-wait client `client`.
+async fn look_up<S: RecordSource>(
+    source: &S,
+    topic: &str,
+    asked: Vec<u32>,
+    client: usize,
+) -> Event {
+    let answer = source.groups(topic, &asked, client).await;
     Event::Grouped { asked, answer }
 }
 

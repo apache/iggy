@@ -90,6 +90,13 @@ where
     if let Some(denied) = authorize(&prepare, mux.users(), mux.streams()) {
         return Ok(denied);
     }
+    if super::activation::freezes_catalog(prepare.header().operation)
+        && mux
+            .streams()
+            .read(|state| state.cluster.activation.active().is_some())
+    {
+        return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
+    }
     if let Some(result) = apply_scoped_grants(&prepare, mux.users(), mux.streams()) {
         return result;
     }
@@ -866,6 +873,10 @@ mod tests {
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
     };
+    use iggy_binary_protocol::requests::cluster::{
+        ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+        WireClusterAction,
+    };
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::CreateTopicRequest;
     use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdateUserResolvedRequest};
@@ -1220,6 +1231,76 @@ mod tests {
 
         commit_as_root(&mux, 3, Operation::ManageClusterResolved, &admission);
         assert_eq!(mux.streams().cluster_revision(), 3);
+    }
+
+    #[test]
+    fn given_a_committed_activation_when_a_caller_loses_management_rights_should_refuse_its_retry()
+    {
+        let mux = mux();
+        for slot in 0..3u8 {
+            let report = ReportClusterTransitionRequest::BindStaticDisk {
+                slot,
+                incarnation: u128::from(slot) + 1,
+            };
+            commit_as_root(
+                &mux,
+                u64::from(slot) + 1,
+                Operation::ReportClusterTransition,
+                &report.to_bytes(),
+            );
+        }
+        let rights = WireGlobalPermissions {
+            manage_servers: true,
+            ..no_grants()
+        };
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("alice", rights, Vec::new()),
+        );
+        let request = ManageClusterResolvedRequest {
+            static_roster: 0b111,
+            request: ManageClusterRequest {
+                request_id: 17,
+                expected_revision: 3,
+                action: WireClusterAction::ActivateRelease {
+                    source_level: 1,
+                    target_level: 2,
+                },
+            },
+        };
+        let body = request.to_bytes();
+        let apply = |op| {
+            mux.gated_update(make_prepare(
+                op,
+                Operation::ManageClusterResolved,
+                ALICE,
+                &body,
+            ))
+            .unwrap()
+            .code
+        };
+        assert_eq!(apply(5), 0);
+        assert_eq!(apply(6), 0);
+        let create = mux
+            .gated_update(make_prepare(
+                7,
+                Operation::CreateStream,
+                ROOT,
+                &create_stream_body("late-stream"),
+            ))
+            .unwrap();
+        assert_eq!(create.code, IggyError::ClusterOperationActive.as_code());
+
+        commit_as_root(
+            &mux,
+            8,
+            Operation::UpdatePermissions,
+            &update_permissions_body("alice", Vec::new()),
+        );
+        assert_eq!(apply(9), UNAUTHORIZED);
+        assert_eq!(mux.streams().cluster_revision(), 5);
     }
 
     #[test]
