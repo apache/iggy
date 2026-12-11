@@ -5981,6 +5981,7 @@ dependencies = [
  "gloo-net 0.8.0",
  "iggy_common",
  "js-sys",
+ "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

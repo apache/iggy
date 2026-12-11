@@ -423,6 +423,17 @@ impl GatewayState {
         }
     }
 
+    /// This state with probe rounds each `interval`, not each [`PROBE_INTERVAL`], for a test that
+    /// tells a record wait from a probe round.
+    ///
+    /// [`PROBE_INTERVAL`]: crate::protocol::probe_board::PROBE_INTERVAL
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
+        self.probe_board = ProbeBoard::with_interval(interval);
+        self
+    }
+
     /// Who leads each partition now. This gateway leads everything without the coordinator log.
     #[must_use]
     pub fn placement(&self) -> Placement {
@@ -556,6 +567,9 @@ pub struct ConnectionState {
     client_host: StrBytes,
     /// Keys the Produce session of a producer without a producer id that this gateway gave out.
     id: ConnectionId,
+    /// The record watches that this connection's Fetches can start. See
+    /// [`IggyBridge::record_watches_per_connection`].
+    record_watch_shares: OnceLock<Arc<Semaphore>>,
 }
 
 /// A Kafka connection's number, unique in the process.
@@ -629,6 +643,12 @@ impl ConnectionState {
 
     pub(crate) const fn id(&self) -> u64 {
         self.id.0
+    }
+
+    /// The record watches that this connection's Fetches can start, `limit` at first.
+    pub(crate) fn record_watch_shares(&self, limit: usize) -> &Arc<Semaphore> {
+        self.record_watch_shares
+            .get_or_init(|| Arc::new(Semaphore::new(limit)))
     }
 
     pub(crate) fn note_heartbeat(&self, member: GroupMember) {
