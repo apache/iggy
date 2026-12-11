@@ -27,9 +27,10 @@
 //! topic without a watch, or a wait that fails, waits as before.
 //!
 //! One task runs the watch of a topic. It starts, re-arms and cancels the waits of its groups as
-//! Fetches come and go, and looks groups up beside the waits. A wait reads the record that ends
-//! it, so the watch waits only on the partitions where a Fetch waits for a record, not on the ones
-//! where the Fetches have records to read.
+//! Fetches come and go, and looks groups up beside the waits. A wait reads the records that end it
+//! and hands them to the Fetches that it wakes, which serve them with no poll. So the watch waits
+//! only on the partitions where a Fetch waits for a record, not on the ones where the Fetches have
+//! records to read.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -460,6 +461,8 @@ impl Watcher {
             Ok(arrivals) => {
                 self.learn(&arrivals);
                 if !arrivals.records.is_empty() {
+                    // The records first, so each Fetch that the ends wake finds them.
+                    watch.deliver(&arrivals.pages);
                     watch.observe(&arrivals.records);
                 }
                 let answers = self.answers;

@@ -22,8 +22,8 @@
 //! wrote it, so a record from another gateway or from a native Iggy client wakes the Fetch at once
 //! too. See `protocol::record_watch`.
 //!
-//! Iggy has no wait that answers with an offset only. A wait reads the record that ends it, and
-//! the Fetch that it wakes reads that record again.
+//! A wait reads the records that end it, up to [`WAIT_COUNT`] and [`WAIT_MAX_BYTES`], and the
+//! Fetches that it wakes serve them with no poll of their own. See [`WaitPage`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,18 +31,28 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use iggy::prelude::locking::IggyRwLockFn;
-use iggy::prelude::{Consumer, IggyClient, IggyError, PollingStrategy};
+use iggy::prelude::{
+    Consumer, DEFAULT_POLL_MAX_BYTES, IggyClient, IggyError, PolledMessages, PollingStrategy,
+};
 use iggy_common::{DeferredPollOptions, FetchedSection};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::fetch::{LazyClient, ONE_MESSAGE_MAX_BYTES, SeenEnd};
+use super::fetch::{LazyClient, SeenEnd};
 use super::{IggyBridge, REQUEST_TIMEOUT};
 use crate::bridge::error::BridgeError;
 
 /// Time after the wait for Iggy to read and answer. The SDK leaves the same.
 const ANSWER_ROOM: Duration = Duration::from_secs(10);
+
+/// Most messages that one wait reads, as many as one Fetch poll asks for.
+pub const WAIT_COUNT: u32 = 1000;
+
+/// Most bytes that one wait reads over its partitions, Iggy's default for one poll. Iggy reserves
+/// only the bytes that a ready partition holds, so a wait that ends on a small batch costs no more
+/// than one that reads a single record.
+pub const WAIT_MAX_BYTES: u32 = DEFAULT_POLL_MAX_BYTES;
 
 /// The starts of each record wait in flight, by a number of its own.
 type WaitsInFlight = HashMap<u64, Vec<(u32, u64)>>;
@@ -123,6 +133,72 @@ pub struct Arrivals {
     /// Each partition that Iggy refused for another reason, as `TransientNotAccepted` from a
     /// primary that cannot serve it for now. Its route stands.
     pub refused: Vec<(u32, IggyError)>,
+    /// The records of each partition in `records`, for the Fetches that the wait wakes.
+    pub pages: Vec<WaitPage>,
+}
+
+/// The records that one record wait read from one partition, from `first` up to `next`.
+///
+/// A Fetch that the wait wakes at an offset in that range decodes its own copy and serves it, so
+/// the record that ended the wait costs Iggy one read, not a second one by a poll.
+#[derive(Debug, Clone)]
+pub struct WaitPage {
+    pub partition: u32,
+    /// The history of the partition that served the records. See [`SeenEnd::incarnation`].
+    pub incarnation: u64,
+    /// The offset of the first record.
+    pub first: u64,
+    /// The offset after the last record.
+    pub next: u64,
+    /// The stored bytes of the records, batch headers included.
+    bytes: u64,
+    section: Arc<FetchedSection>,
+}
+
+impl WaitPage {
+    /// Whether the page holds the record at `offset`.
+    #[must_use]
+    pub const fn covers(&self, offset: u64) -> bool {
+        self.first <= offset && offset < self.next
+    }
+
+    /// About how many stored bytes the records from `offset` on take, by their share of the
+    /// records of the page. 0 when the page does not hold the record at `offset`.
+    #[must_use]
+    pub fn bytes_from(&self, offset: u64) -> usize {
+        if !self.covers(offset) {
+            return 0;
+        }
+        let share = self.bytes.saturating_mul(self.next - offset) / (self.next - self.first);
+        usize::try_from(share).unwrap_or(usize::MAX)
+    }
+
+    /// The records from `offset` on, as a poll at `offset` would return them. `None` when no
+    /// record of the page is at `offset`, or the records do not decode. The poll then decides.
+    #[must_use]
+    pub fn records_from(&self, offset: u64) -> Option<PolledMessages> {
+        if !self.covers(offset) {
+            return None;
+        }
+        let page = self.section.decode().ok()?;
+        let context = page.context();
+        let messages: Vec<_> = page
+            .messages
+            .into_iter()
+            .filter(|message| message.header.offset >= offset)
+            .collect();
+        if messages.first()?.header.offset != offset {
+            return None;
+        }
+        let count = u32::try_from(messages.len()).ok()?;
+        Some(PolledMessages::new(
+            context,
+            page.partition_id,
+            page.current_offset,
+            count,
+            messages,
+        ))
+    }
 }
 
 impl Arrivals {
@@ -156,6 +232,18 @@ impl Arrivals {
                             incarnation: section.incarnation,
                             record_size: section.records_len / u64::from(section.messages_count),
                         });
+                        if let Some(records) = section.page {
+                            // Iggy reads a run of offsets, so the run ends at the next offset.
+                            let count = u64::from(section.messages_count);
+                            arrivals.pages.push(WaitPage {
+                                partition,
+                                incarnation: section.incarnation,
+                                first: section.next_offset.saturating_sub(count).max(start),
+                                next: section.next_offset,
+                                bytes: section.records_len,
+                                section: records,
+                            });
+                        }
                     } else if section.next_offset > start {
                         arrivals.advanced.push((partition, section.next_offset));
                     }
@@ -177,18 +265,22 @@ struct Section {
     messages_count: u32,
     next_offset: u64,
     records_len: u64,
+    /// The section itself when it served records, for a [`WaitPage`].
+    page: Option<Arc<FetchedSection>>,
 }
 
 impl From<FetchedSection> for Section {
     fn from(section: FetchedSection) -> Self {
+        let served = section.status.is_ok() && section.messages_count > 0;
         Self {
             partition: section.partition_id,
-            status: section.status,
+            status: section.status.clone(),
             incarnation: section.context.incarnation,
             current_offset: section.current_offset,
             messages_count: section.messages_count,
             next_offset: section.next_offset,
             records_len: u64::try_from(section.records.len()).unwrap_or(u64::MAX),
+            page: served.then(|| Arc::new(section)),
         }
     }
 }
@@ -276,7 +368,8 @@ impl IggyBridge {
     }
 
     /// Waits up to `wait` until a partition of `starts` holds a record at its start offset or
-    /// past it. Iggy serves the partitions in the order of `starts`, and reads one record at most.
+    /// past it. Iggy serves the partitions in the order of `starts`, and reads at most
+    /// [`WAIT_COUNT`] records and [`WAIT_MAX_BYTES`] bytes, which [`Arrivals::pages`] keeps.
     ///
     /// # Errors
     ///
@@ -298,7 +391,7 @@ impl IggyBridge {
         let options = DeferredPollOptions {
             max_wait: wait.into(),
             min_count: 1,
-            max_bytes: ONE_MESSAGE_MAX_BYTES,
+            max_bytes: WAIT_MAX_BYTES,
             request_timeout: request_timeout.into(),
         };
         let (target, targets) = (&target, &targets);
@@ -312,7 +405,7 @@ impl IggyBridge {
                     &target.topic_id,
                     targets,
                     &Consumer::default(),
-                    1,
+                    WAIT_COUNT,
                     false,
                     options,
                 )
@@ -335,6 +428,92 @@ impl IggyBridge {
 }
 
 #[cfg(test)]
+pub mod test_pages {
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+    use iggy_binary_protocol::batch::BatchHeader;
+    use iggy_binary_protocol::requests::messages::{RawMessage, SendMessagesEncoder};
+    use iggy_binary_protocol::responses::messages::{
+        FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
+    };
+    use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireIdentifier, WirePartitioning};
+    use iggy_common::FetchedSection;
+
+    use super::WaitPage;
+
+    /// The section of a fetch reply that served `partition`, in history `incarnation`, one
+    /// message for each of `payloads`, from offset `base` on, at the end of the partition.
+    pub fn section(
+        partition: u32,
+        incarnation: u64,
+        base: u64,
+        payloads: &[&[u8]],
+    ) -> FetchedSection {
+        let messages: Vec<RawMessage<'_>> = (1..)
+            .zip(payloads.iter().copied())
+            .map(|(id, payload)| RawMessage {
+                id,
+                origin_timestamp: 0,
+                headers: None,
+                payload,
+            })
+            .collect();
+        let mut send = BytesMut::new();
+        SendMessagesEncoder::encode(
+            &mut send,
+            &WireIdentifier::numeric(1),
+            &WireIdentifier::numeric(1),
+            &WirePartitioning::PartitionId(partition),
+            &messages,
+        )
+        .expect("a batch");
+        let metadata_len = u32::from_le_bytes(send[..4].try_into().expect("4 bytes"));
+        let mut records = send.split_off(4 + usize::try_from(metadata_len).expect("a length"));
+        let mut header = BatchHeader::decode(&records).expect("a batch header");
+        header.base_offset = base;
+        header.encode_into(&mut records);
+        let count = u32::try_from(payloads.len()).expect("a count");
+        let next = base + u64::from(count);
+        let body = FetchMessagesResponse {
+            sections: vec![FetchMessagesSection {
+                header: FetchMessagesSectionHeader {
+                    partition_id: partition,
+                    status: STATUS_OK,
+                    current_offset: next - 1,
+                    messages_count: count,
+                    context: PartitionContext {
+                        incarnation,
+                        ..PartitionContext::default()
+                    },
+                    next_offset: next,
+                    records_len: u32::try_from(records.len()).expect("a length"),
+                },
+                records: &records,
+            }],
+        }
+        .to_bytes()
+        .expect("a fetch reply body");
+        FetchedSection::from_reply(&body)
+            .expect("a fetch reply")
+            .remove(0)
+    }
+
+    /// The page of a record wait that read [`section`].
+    pub fn page(partition: u32, incarnation: u64, base: u64, payloads: &[&[u8]]) -> WaitPage {
+        let section = section(partition, incarnation, base, payloads);
+        WaitPage {
+            partition,
+            incarnation,
+            first: base,
+            next: section.next_offset,
+            bytes: u64::try_from(section.records.len()).expect("a length"),
+            section: Arc::new(section),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -347,6 +526,7 @@ mod tests {
             messages_count,
             next_offset: current_offset.saturating_add(1),
             records_len: u64::from(messages_count) * 100,
+            page: None,
         }
     }
 
@@ -359,6 +539,7 @@ mod tests {
             messages_count: 0,
             next_offset: 0,
             records_len: 0,
+            page: None,
         }
     }
 
@@ -369,6 +550,64 @@ mod tests {
             incarnation: 3,
             record_size: 100,
         }
+    }
+
+    /// The offsets of the messages of `page`.
+    fn offsets(page: &PolledMessages) -> Vec<u64> {
+        page.messages
+            .iter()
+            .map(|message| message.header.offset)
+            .collect()
+    }
+
+    #[test]
+    fn given_a_section_with_records_should_keep_them_as_a_page_from_its_first_offset() {
+        let section = test_pages::section(0, 3, 5, &[b"first", b"second", b"third"]);
+        let arrivals = Arrivals::sort(&[(0, 5)], [Section::from(section)]);
+
+        let ends: Vec<(u32, u64)> = arrivals
+            .records
+            .iter()
+            .map(|seen| (seen.partition, seen.end))
+            .collect();
+        assert_eq!(ends, vec![(0, 8)]);
+        let [page] = arrivals.pages.as_slice() else {
+            panic!("expected one page: {:?}", arrivals.pages);
+        };
+        assert_eq!(
+            (page.partition, page.incarnation, page.first, page.next),
+            (0, 3, 5, 8)
+        );
+        let from_six = page.records_from(6).expect("records from 6");
+        assert_eq!(offsets(&from_six), vec![6, 7]);
+        assert_eq!(from_six.count, 2);
+        assert_eq!(from_six.current_offset, 7);
+        assert_eq!(from_six.context().incarnation, 3);
+        assert_eq!(
+            offsets(&page.records_from(5).expect("records from 5")),
+            vec![5, 6, 7]
+        );
+        assert!(
+            page.records_from(4).is_none(),
+            "below the page, a poll reads"
+        );
+        assert!(page.records_from(8).is_none(), "past the page");
+        assert!(page.covers(5) && page.covers(7) && !page.covers(8));
+        assert_eq!(page.bytes_from(8), 0);
+        assert!(page.bytes_from(7) > 0 && page.bytes_from(7) < page.bytes_from(5));
+    }
+
+    #[test]
+    fn given_sections_without_records_should_keep_no_page() {
+        let arrivals = Arrivals::sort(
+            &[(0, 5), (1, 7)],
+            [served(0, 9, 1), refused(1, IggyError::NotPrimary)],
+        );
+        assert_eq!(arrivals.records, vec![end(0, 10)]);
+        assert!(
+            arrivals.pages.is_empty(),
+            "the test sections carry no records"
+        );
     }
 
     #[test]

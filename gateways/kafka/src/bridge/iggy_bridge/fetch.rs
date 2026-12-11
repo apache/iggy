@@ -332,7 +332,7 @@ pub struct SeenEnd {
     /// The history of the partition that served the wait. The end applies only to a probe of the
     /// same history.
     pub incarnation: u64,
-    /// The stored bytes of the record that the wait read.
+    /// The stored bytes of the records that the wait read, on average.
     pub record_size: u64,
 }
 

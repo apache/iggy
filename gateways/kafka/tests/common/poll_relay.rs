@@ -47,12 +47,14 @@ const CHUNK: usize = 64 * 1024;
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
 /// ends. Iggy then answers them late, on the connections they came in on. While [`Self::pace`]
-/// holds a rate, it passes replies back at that many bytes a second.
+/// holds a rate, it passes replies back at that many bytes a second. It counts the polls that
+/// pass, see [`Self::polls`].
 pub struct PollRelay {
     address: String,
     stall: watch::Sender<Stalls>,
     pace: watch::Sender<Option<u64>>,
     connections: Arc<AtomicUsize>,
+    polls: Arc<AtomicUsize>,
 }
 
 impl PollRelay {
@@ -65,16 +67,20 @@ impl PollRelay {
         let (pace, paces) = watch::channel(None);
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = Arc::clone(&connections);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
                 let outbound = TcpStream::connect(&upstream).await.expect("upstream");
                 let (stalls, paces) = (stalls.clone(), paces.clone());
+                let counted = Arc::clone(&counted);
                 tokio::spawn(async move {
                     let (requests, mut replies) = inbound.into_split();
                     let (mut responses, mut writes) = outbound.into_split();
+                    let stalls = (stalled, stalls);
                     tokio::select! {
-                        () = pass_requests(requests, &mut writes, stalled, stalls) => {}
+                        () = pass_requests(requests, &mut writes, stalls, &counted) => {}
                         () = pass_replies(&mut responses, &mut replies, paces) => {}
                     }
                 });
@@ -85,6 +91,7 @@ impl PollRelay {
             stall,
             pace,
             connections,
+            polls,
         }
     }
 
@@ -114,6 +121,12 @@ impl PollRelay {
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
+
+    /// Polls of messages that came through the relay so far, held back or not. A record wait is a
+    /// fetch, not a poll.
+    pub fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
 }
 
 /// What the relay holds back.
@@ -132,13 +145,14 @@ impl Stalls {
     }
 }
 
-/// Passes request frames on until a side closes. Keeps each frame that `stalls` holds, and sends
-/// the kept ones on, in order, once it no longer does.
+/// Passes request frames on until a side closes. Keeps each frame that `stalls` holds for the
+/// `stalled` partitions, and sends the kept ones on, in order, once it no longer does. Counts each
+/// poll in `polls`.
 async fn pass_requests(
     requests: OwnedReadHalf,
     writes: &mut OwnedWriteHalf,
-    stalled: &[u32],
-    mut stalls: watch::Receiver<Stalls>,
+    (stalled, mut stalls): (&[u32], watch::Receiver<Stalls>),
+    polls: &AtomicUsize,
 ) {
     // Frames come through a channel, so the end of a stall never wakes the relay mid-frame.
     let (frames, mut incoming) = mpsc::channel(64);
@@ -148,6 +162,9 @@ async fn pass_requests(
         let frames = tokio::select! {
             frame = incoming.recv() => {
                 let Some(frame) = frame else { break };
+                if polled_partition(&frame).is_some() {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                }
                 if stalls.borrow().hold(&frame, stalled) {
                     kept.push(frame);
                     continue;

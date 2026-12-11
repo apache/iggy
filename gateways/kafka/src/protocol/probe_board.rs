@@ -29,7 +29,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::bridge::iggy_bridge::{SeenEnd, TopicProbe};
+use crate::bridge::iggy_bridge::{SeenEnd, TopicProbe, WaitPage};
 
 /// How long a probe counts as new, and how often a waiting Fetch asks for one.
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(100);
@@ -67,11 +67,17 @@ pub struct Floor {
     pub incarnation: u64,
 }
 
-/// A Fetch that waits on a partition: the history in its probe, and its wake.
+/// A Fetch that waits on a partition: the history in its probe, its wake, and where the records
+/// that a record wait reads for it go.
 struct Waiter {
     incarnation: u64,
     wake: Arc<Notify>,
+    pages: Arc<Pages>,
 }
+
+/// The records that record waits read for one registration of a Fetch, by partition. See
+/// [`TopicWatch::deliver`].
+type Pages = Mutex<HashMap<u32, WaitPage>>;
 
 /// A probe, and when its `get_topic` started.
 #[derive(Debug)]
@@ -317,6 +323,7 @@ impl ProbeBoard {
             drop(seen);
             ends
         };
+        let pages = Arc::new(Pages::default());
         let mut lower = false;
         {
             let mut waits = topic.waits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -332,6 +339,7 @@ impl ProbeBoard {
                 offsets.entry(from.offset).or_default().push(Waiter {
                     incarnation: from.incarnation,
                     wake: Arc::clone(wake),
+                    pages: Arc::clone(&pages),
                 });
             }
             drop(waits);
@@ -343,6 +351,7 @@ impl ProbeBoard {
             topic,
             partitions,
             wake: Arc::clone(wake),
+            pages,
         }
     }
 
@@ -424,6 +433,7 @@ pub struct WaitGuard {
     topic: Arc<Topic>,
     partitions: Vec<WaitFrom>,
     wake: Arc<Notify>,
+    pages: Arc<Pages>,
 }
 
 impl WaitGuard {
@@ -431,6 +441,13 @@ impl WaitGuard {
     #[must_use]
     pub fn partitions(&self) -> &[WaitFrom] {
         &self.partitions
+    }
+
+    /// The records that record waits read for this wait so far, by partition, the newest of
+    /// each. Takes them, so the next call returns only newer ones.
+    #[must_use]
+    pub fn take_pages(&self) -> HashMap<u32, WaitPage> {
+        std::mem::take(&mut *self.pages.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -584,6 +601,36 @@ impl TopicWatch {
         self.topic.new_waits.notified()
     }
 
+    /// Hands each page in `pages` to the Fetches that wait on its partition, in the same history,
+    /// from an offset in the page, so they serve its records with no poll. Call it before
+    /// [`Self::observe`] wakes them. A newer page of a partition replaces an older one.
+    pub fn deliver(&self, pages: &[WaitPage]) {
+        if pages.is_empty() {
+            return;
+        }
+        let waits = self
+            .topic
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for page in pages.iter().filter(|page| page.first < page.next) {
+            let Some(offsets) = waits.get(&page.partition) else {
+                continue;
+            };
+            let waiters = offsets
+                .range(page.first..page.next)
+                .flat_map(|(_, waiters)| waiters);
+            for waiter in waiters.filter(|waiter| waiter.incarnation == page.incarnation) {
+                let _ = waiter
+                    .pages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(page.partition, page.clone());
+            }
+        }
+        drop(waits);
+    }
+
     /// Marks the end of each partition in `ends`, which a record wait saw, and wakes the Fetches
     /// that wait on one of those partitions from an offset below its end, in the same history.
     ///
@@ -664,6 +711,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+    use crate::bridge::iggy_bridge::test_pages;
 
     /// A load that counts itself and ends when `release` says so.
     fn gated(
@@ -1085,6 +1133,75 @@ mod tests {
             "an end never goes back"
         );
         assert_eq!(board.seen("a", later + SEEN_TTL), Vec::new());
+    }
+
+    /// The partitions and first offsets of the pages that `wait` got.
+    fn pages_of(wait: &WaitGuard) -> Vec<(u32, u64)> {
+        let mut pages: Vec<(u32, u64)> = wait
+            .take_pages()
+            .into_values()
+            .map(|page| (page.partition, page.first))
+            .collect();
+        pages.sort_unstable();
+        pages
+    }
+
+    #[tokio::test]
+    async fn given_a_page_that_a_record_wait_read_should_hand_it_only_to_the_fetches_inside_it() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let at_start = board.wait_on("a", vec![from(0, 5)], &wake());
+        let inside = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake());
+        let below = board.wait_on("a", vec![from(0, 4)], &wake());
+        let past = board.wait_on("a", vec![from(0, 7)], &wake());
+        let other_history = WaitFrom {
+            incarnation: 2,
+            ..from(0, 5)
+        };
+        let recreated = board.wait_on("a", vec![other_history], &wake());
+
+        watch.deliver(&[test_pages::page(0, 1, 5, &[b"x", b"y"])]);
+
+        assert_eq!(pages_of(&at_start), vec![(0, 5)]);
+        assert_eq!(
+            pages_of(&inside),
+            vec![(0, 5)],
+            "only its partition 0 has a page"
+        );
+        assert_eq!(
+            pages_of(&below),
+            Vec::new(),
+            "records below the page wait for a poll"
+        );
+        assert_eq!(
+            pages_of(&past),
+            Vec::new(),
+            "no record of the page at its offset"
+        );
+        assert_eq!(
+            pages_of(&recreated),
+            Vec::new(),
+            "the page is of another history"
+        );
+        assert_eq!(
+            pages_of(&at_start),
+            Vec::new(),
+            "a take leaves nothing behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_newer_page_of_a_partition_should_replace_the_older_one() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let wait = board.wait_on("a", vec![from(0, 5)], &wake());
+
+        watch.deliver(&[test_pages::page(0, 1, 5, &[b"x"])]);
+        watch.deliver(&[test_pages::page(0, 1, 4, &[b"w", b"x", b"y"])]);
+
+        let pages = wait.take_pages();
+        let page = pages.get(&0).expect("a page of partition 0");
+        assert_eq!((page.first, page.next), (4, 7));
     }
 
     #[tokio::test(start_paused = true)]

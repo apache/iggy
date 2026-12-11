@@ -862,9 +862,19 @@ fn planned(
     found: &[(u32, PartitionProbe)],
     bytes_left: usize,
 ) -> Vec<Option<(u32, u32)>> {
+    planned_with(wanted, found, &vec![None; wanted.len()], bytes_left)
+}
+
+/// [`planned`], with the bytes of the records that record waits read for each partition.
+fn planned_with(
+    wanted: &[Wanted<'_>],
+    found: &[(u32, PartitionProbe)],
+    kept: &[Option<usize>],
+    bytes_left: usize,
+) -> Vec<Option<(u32, u32)>> {
     let probes = probes(found);
     let positions: Vec<Position> = wanted.iter().map(|want| position(want, &probes)).collect();
-    plan_first_polls(wanted, &positions, bytes_left, true)
+    plan_first_polls(wanted, &positions, kept, bytes_left, true)
         .into_iter()
         .map(|poll| poll.map(|poll| (poll.options.count, poll.options.max_bytes)))
         .collect()
@@ -931,6 +941,17 @@ fn given_no_budget_left_when_planning_first_polls_should_still_poll_for_the_reco
         planned(&wanted, &found, 0),
         vec![Some((1, ONE_MESSAGE_MAX_BYTES)), None],
         "the first record is owed past every limit, and once polled for, it is not owed again"
+    );
+}
+
+#[test]
+fn given_records_that_a_record_wait_read_when_planning_first_polls_should_poll_none_for_them() {
+    let found = [(0, probe(1000, 100)), (1, probe(1000, 100))];
+    let wanted = [want(0, 0), want(1, 0)];
+    assert_eq!(
+        planned_with(&wanted, &found, &[Some(100_000), None], 150_000),
+        vec![None, Some((500, MIB))],
+        "the kept records spend 100 kB, and the next partition polls for the rest"
     );
 }
 

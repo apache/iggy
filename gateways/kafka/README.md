@@ -852,9 +852,10 @@ Limits:
   more Iggy client. The waits that the Fetches of one connection start take at most 8 places, a
   quarter of that limit, so a consumer of many topics leaves room for the others. A group stays
   until no Fetch waits on its partitions for 2 s.
-- A record wait reads the record that ends it, and the Fetch that it wakes reads that record
-  again. Iggy has no wait that answers with an offset only. So a wait names only the partitions
-  where a Fetch waits for a new record, not the ones where the Fetches have records to read.
+- A record wait reads the records that end it, up to 1,000 records and 1 MiB, and hands them to
+  the Fetches that it wakes from an offset among them. Those Fetches serve them with no poll of
+  their own. A wait names only the partitions where a Fetch waits for a new record, not the ones
+  where the Fetches have records to read.
 - Record waits count against Iggy's quota of deferred polls, which the long polls of native
   clients share: `sharding.deferred_poll_max_pending_per_session` (64) for the record-wait client,
   and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
@@ -1115,9 +1116,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 Fetches share topic probes: one `get_topic` per topic at a time, for all consumers together, on
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
-Each record that a record wait sees costs one new wait and no probe: the wait gives the end of
-the partition to the Fetches that it wakes. The wait reads that record, and the Fetches read it
-again.
+Each batch that a record wait sees costs one new wait and no probe or poll: the wait gives the
+end of the partition and its records to the Fetches that it wakes.
 
 ### Error mapping
 

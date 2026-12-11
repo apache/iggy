@@ -76,8 +76,10 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
-pub(crate) use record_waits::Arrivals;
 use record_waits::RecordWaits;
+#[cfg(test)]
+pub(crate) use record_waits::test_pages;
+pub(crate) use record_waits::{Arrivals, WaitPage};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,

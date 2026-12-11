@@ -626,6 +626,50 @@ async fn held_waits(http_address: &str, token: &str) -> Option<u64> {
         .sum()
 }
 
+/// A Fetch that a record wait wakes serves the records that the wait read, so the records that end
+/// the wait cost Iggy no poll of the Fetch. The gateway probes each minute, and each round writes
+/// only once the record wait of the round is in flight, so the first read finds no record and only
+/// the record wait ends the wait.
+#[tokio::test]
+#[serial]
+async fn given_a_record_wait_that_native_writes_end_when_fetching_should_serve_its_records_with_no_poll()
+ {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = gateway_on(relay.config(&server), 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    for round in 0..WAKE_ROUNDS {
+        let offset = round * 2;
+        let start = (0, u64::try_from(offset).expect("a round offset"));
+        let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
+        let polls = relay.polls();
+        let (response, ()) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+            tokio::time::timeout(PROMPT, async {
+                while !bridge
+                    .record_waits_in_flight()
+                    .iter()
+                    .any(|wait| wait.contains(&start))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the record wait of this round is in flight");
+            store(&server, 0, &[keyed(b"first"), keyed(b"second")]).await;
+        });
+        assert_eq!(
+            offsets(only(&response)),
+            vec![offset, offset + 1],
+            "round {round}"
+        );
+        assert_eq!(relay.polls(), polls, "round {round} polled Iggy");
+    }
+}
+
 /// A short record after large ones: the average size of the probe puts it above `min_bytes`,
 /// though the read found less. So the Fetch waits for more, and no first look on that estimate
 /// ends the wait. The probe rounds are a minute apart, so the wait runs to `max_wait_ms`.
