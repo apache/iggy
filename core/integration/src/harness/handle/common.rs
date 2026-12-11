@@ -162,7 +162,9 @@ pub fn is_process_alive(pid: u32) -> bool {
     })
 }
 
+/// Checks whether the caller can signal the process without sending a signal.
 #[cfg(all(unix, not(target_os = "linux")))]
+#[must_use]
 #[expect(
     unsafe_code,
     reason = "`kill` with signal 0 takes only integers and sends no signal: it only checks that the process exists"
