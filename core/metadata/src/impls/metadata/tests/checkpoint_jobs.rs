@@ -66,7 +66,6 @@ async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_a
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn persist_initial_snapshot(md: &JobMetadata) {
     IggySnapshot::create(&TestMux::default(), 0, 1)
         .unwrap()
@@ -585,7 +584,6 @@ async fn given_commits_lagging_the_journal_when_committing_should_start_one_job_
 /// Damages `segment`, a file that the primary `md` lists, and builds an
 /// offer, which reads every listed file. Fails unless the offer is
 /// refused and the file is recorded as one that did not read.
-#[allow(clippy::future_not_send)]
 async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
     let coordinator = md.coordinator.as_ref().unwrap();
     break_listed_file(

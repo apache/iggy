@@ -556,7 +556,7 @@ fn store_location(config: &TieredStorageConfig) -> String {
     }
 }
 
-fn mock_s3_latency(config: &TieredStorageConfig) -> MockS3Latency {
+const fn mock_s3_latency(config: &TieredStorageConfig) -> MockS3Latency {
     let mock = &config.mock_s3;
     MockS3Latency {
         put: mock.put_latency.get_duration(),

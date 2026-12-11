@@ -40,10 +40,10 @@ use tracing::error;
 
 /// A replica that drops the SYN or never finishes a handshake fails its dial
 /// after this long, so it cannot hold up the dials of other replicas.
-pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
-pub(crate) enum Dialer {
+pub enum Dialer {
     Tcp(Arc<TcpClientConfig>),
     /// Every QUIC link of one client shares `endpoint`.
     Quic {
@@ -57,7 +57,7 @@ pub(crate) enum Dialer {
 }
 
 impl Dialer {
-    pub(crate) fn protocol(&self) -> TransportProtocol {
+    pub(crate) const fn protocol(&self) -> TransportProtocol {
         match self {
             Self::Tcp(_) => TransportProtocol::Tcp,
             Self::Quic { .. } => TransportProtocol::Quic,
@@ -85,7 +85,9 @@ impl Dialer {
             .flatten()
             .min()
             .map(|size| size.saturating_sub(iggy_binary_protocol::HEADER_SIZE)),
-            _ => None,
+            Self::Tcp(_) => None,
+            #[cfg(test)]
+            Self::Scripted(_) => None,
         }
     }
 
@@ -187,10 +189,10 @@ async fn dial_quic(
                     .parse::<SocketAddr>()
                     .map_err(|_| IggyError::InvalidClientAddress)?
             };
-            let mut endpoint =
+            let mut quic_endpoint =
                 Endpoint::client(client_address).map_err(|_| IggyError::CannotCreateEndpoint)?;
-            endpoint.set_default_client_config(client_config.clone());
-            Ok::<_, IggyError>(endpoint)
+            quic_endpoint.set_default_client_config(client_config.clone());
+            Ok::<_, IggyError>(quic_endpoint)
         })
         .await?;
     let connecting = quic
@@ -199,7 +201,11 @@ async fn dial_quic(
             error!("Failed to start a QUIC connection to {endpoint}: {error}");
             match error {
                 ConnectError::InvalidServerName(_) => IggyError::InvalidTlsDomain,
-                _ => IggyError::CannotEstablishConnection,
+                ConnectError::EndpointStopping
+                | ConnectError::CidsExhausted
+                | ConnectError::InvalidRemoteAddress(_)
+                | ConnectError::NoDefaultClientConfig
+                | ConnectError::UnsupportedVersion => IggyError::CannotEstablishConnection,
             }
         })?;
     let connection = connecting.await.map_err(|error| {
@@ -208,7 +214,7 @@ async fn dial_quic(
     })?;
     Ok(Link::Quic(QuicLink::new(
         connection,
-        config.response_buffer_size as usize,
+        usize::try_from(config.response_buffer_size).unwrap_or(usize::MAX),
     )))
 }
 
@@ -232,7 +238,7 @@ async fn dial_websocket(config: &WebSocketClientConfig, endpoint: &str) -> Resul
             .strip_prefix('[')
             .and_then(|name| name.strip_suffix(']'))
             .unwrap_or(&domain);
-        ServerName::try_from(server_name).map_err(|error| {
+        let _: ServerName<'_> = ServerName::try_from(server_name).map_err(|error| {
             error!("Failed to create a server name from the domain. {error}");
             IggyError::InvalidTlsDomain
         })?;
@@ -281,7 +287,10 @@ fn tls_client_config(
     validate_certificate: bool,
     ca_file: Option<&str>,
 ) -> Result<rustls::ClientConfig, IggyError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // An error means that a provider is installed already, and that one serves too.
+    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
     if !validate_certificate {
         return Ok(rustls::ClientConfig::builder()
             .dangerous()
@@ -326,7 +335,7 @@ fn tls_server_name(endpoint: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+pub mod test_support {
     use super::Link;
     use crate::links::mux::MuxLink;
     use futures::future::BoxFuture;
@@ -336,13 +345,13 @@ pub(crate) mod test_support {
     use tokio::io::DuplexStream;
 
     /// One end of a dialed connection, and the address that it reached.
-    pub(crate) type Accepted = (DuplexStream, SocketAddr);
+    pub type Accepted = (DuplexStream, SocketAddr);
 
     type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>> + Send + Sync;
 
     /// Dials in-memory connections. The test serves the other end of each
     /// one, or fails the dial.
-    pub(crate) struct ScriptedDialer(Box<Accept>);
+    pub struct ScriptedDialer(Box<Accept>);
 
     impl ScriptedDialer {
         pub(crate) fn new(
@@ -369,6 +378,11 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::links::test_support::{LOCALHOST, SERVER_NAME, quic_server};
@@ -441,9 +455,10 @@ mod tests {
                     accept_async(stream).await.is_ok()
                 }
             };
-            let (result, server_connected) = timeout(DIAL_TIMEOUT, async {
-                tokio::join!(dialer.dial(&endpoint), server_handshake)
-            })
+            let (result, server_connected) = timeout(
+                DIAL_TIMEOUT,
+                Box::pin(async { tokio::join!(dialer.dial(&endpoint), server_handshake) }),
+            )
             .await
             .unwrap();
             assert_eq!(server_connected, should_connect, "{query}");

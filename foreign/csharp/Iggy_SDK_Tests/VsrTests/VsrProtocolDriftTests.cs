@@ -506,7 +506,7 @@ public sealed class VsrProtocolDriftTests
     public void EvictionReasonErrors_MatchTheRustGrader()
     {
         IReadOnlyDictionary<string, int> errorCodes = RustErrorCodes();
-        var body = RustItem.Body(ReadRustSource(EvictionGraderPath), "pub fn eviction_reason_to_error(");
+        var body = RustItem.Body(ReadRustSource(EvictionGraderPath), "pub const fn eviction_reason_to_error(");
 
         // Arms list one or more reasons separated by `|`; IncompatibleProtocol is a block arm and is asserted
         // separately below, on both of its branches.

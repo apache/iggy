@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks the binary and HTTP representations against the shared release activation fixtures.
+
 use iggy_binary_protocol::codes::{
     GET_CLUSTER_OPERATION_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
     MANAGE_CLUSTER_CODE,

@@ -55,6 +55,8 @@ pub struct ExecutorSegmentVerifier<E> {
 }
 
 impl<E> ExecutorSegmentVerifier<E> {
+    /// A verifier that runs its jobs on `executor`, under the object keys of
+    /// `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }

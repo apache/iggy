@@ -220,7 +220,7 @@ fn populated_streams_snapshot_reencode_is_byte_stable() {
 }
 
 #[test]
-fn current_partition_count_scans_existing_topic_state() {
+fn partition_count_context_scans_existing_topic_state() {
     let mut inner = StreamsInner::new();
     create_stream(&mut inner, "stream");
     let create_topic = CreateTopicWithAssignmentsRequest {
@@ -245,7 +245,9 @@ fn current_partition_count_scans_existing_topic_state() {
     let streams: Streams = inner.into();
 
     assert_eq!(
-        streams.current_partition_count(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0)),
+        streams
+            .partition_count_context(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0))
+            .map(|(_, next_partition_id)| next_partition_id),
         Some(2)
     );
 }

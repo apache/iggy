@@ -22,21 +22,28 @@ mod iggy_message;
 mod index;
 mod index_view;
 mod indexes;
+/// Byte ranges of the messages in a batch buffer.
 pub mod message_boundaries;
 mod message_header;
 mod message_header_view;
 mod message_header_view_mut;
 mod message_view;
 mod messages_batch;
+/// How a producer picks the partition of a message.
 pub mod partitioning;
+/// The wire codes of the partitioning kinds.
 pub mod partitioning_kind;
 mod poll_metadata;
 mod poll_options;
+/// Messages that a poll returned, and their decoding.
 pub mod polled_messages;
+/// The wire codes of the polling kinds.
 pub mod polling_kind;
+/// Where a poll starts reading.
 pub mod polling_strategy;
 mod user_headers;
 
+/// Size in bytes of one index entry, `[offset:u32][position:u32][timestamp:u64]`.
 pub const INDEX_SIZE: usize = 16;
 
 pub use commit_outcome::CommitErrorScope;
@@ -70,6 +77,10 @@ pub use poll_options::{AutoCommit, CommitAfter, CommitEvery, CommitPolicy, PollO
 pub use polled_messages::{DecodeError, PolledMessages, UndecodedRecord, record_at};
 pub use polling_kind::PollingKind;
 pub use polling_strategy::PollingStrategy;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "a glob re-export in lib.rs would make the item public"
+)]
 pub(crate) use user_headers::RawHeaderEntry;
 pub use user_headers::{
     HeaderEntry, HeaderField, HeaderFieldMarker, HeaderKey, HeaderKind, HeaderValue, KeyMarker,

@@ -15,25 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod binary_auth;
-pub(crate) mod binary_client;
+pub mod binary_auth;
+pub mod binary_client;
 mod binary_impls;
-pub(crate) mod binary_transport;
-pub(crate) mod client;
-pub(crate) mod cluster_client;
-pub(crate) mod consumer_group_client;
-pub(crate) mod consumer_offset_client;
-pub(crate) mod message_client;
-pub(crate) mod partition_client;
-pub(crate) mod partitioner;
-pub(crate) mod personal_access_token_client;
-pub(crate) mod segment_client;
-pub(crate) mod sizeable;
-pub(crate) mod stream_client;
-pub(crate) mod system_client;
-pub(crate) mod topic_client;
-pub(crate) mod user_client;
-pub(crate) mod validatable;
+pub mod binary_transport;
+pub mod client;
+pub mod cluster_client;
+pub mod consumer_group_client;
+pub mod consumer_offset_client;
+pub mod message_client;
+pub mod partition_client;
+pub mod partitioner;
+pub mod personal_access_token_client;
+pub mod segment_client;
+pub mod sizeable;
+pub mod stream_client;
+pub mod system_client;
+pub mod topic_client;
+pub mod user_client;
+pub mod validatable;
 
 pub use binary_impls::{
     BinarySendPartitioning, decode_send_confirmations, fetch_binary_messages,

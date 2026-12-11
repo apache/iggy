@@ -24,7 +24,7 @@ use iggy_common::Stats;
 use iggy_common::SystemClient;
 use iggy_common::get_snapshot::GetSnapshot;
 use iggy_common::{ClientInfo, ClientInfoDetails};
-use iggy_common::{MetadataChanges, MetadataChangesQuery};
+use iggy_common::{MetadataChangeGroups, MetadataChanges, MetadataChangesQuery};
 use iggy_common::{OptionSpec, OptionsScope};
 use iggy_common::{SnapshotCompression, SystemSnapshotType};
 
@@ -84,7 +84,7 @@ impl SystemClient for HttpClient {
     }
 
     async fn ping(&self) -> Result<(), IggyError> {
-        self.get(PING).await?;
+        let _: reqwest::Response = self.get(PING).await?;
         Ok(())
     }
 
@@ -118,7 +118,7 @@ impl SystemClient for HttpClient {
         &self,
         query: &MetadataChangesQuery,
     ) -> Result<MetadataChanges, IggyError> {
-        query.validate()?;
+        let _: MetadataChangeGroups = query.validate()?;
         let response = self
             .get_with_query(METADATA_CHANGES, &query.http_query_pairs())
             .await?;

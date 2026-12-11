@@ -44,7 +44,7 @@ async fn new_generation_resumes_after_the_last_delivered_message() {
             !worker.apply(stale),
             "a refresh from before the new epoch is read again"
         );
-        assert!(worker.partitions.is_empty());
+        assert_eq!(worker.partitions, Vec::<u32>::new());
         assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0])));
         assert_eq!(worker.partitions, [0]);
         assert_eq!(
@@ -1047,7 +1047,7 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
             worker
                 .positions
                 .entry(partition)
-                .or_insert(next_at(partition, 0));
+                .or_insert_with(|| next_at(partition, 0));
         }
     }
     worker.schedule();

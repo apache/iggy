@@ -148,6 +148,10 @@ impl TryFrom<GetStreamResponse> for StreamDetails {
 
 /// A wire page with each item converted by `convert`. The items keep the
 /// order of the server.
+///
+/// # Errors
+///
+/// The first error that `convert` returns.
 pub fn page_from_wire<W, T>(
     page: PageResponse<W>,
     convert: impl FnMut(W) -> Result<T, IggyError>,
@@ -322,6 +326,7 @@ impl From<ClientDetailsResponse> for ClientInfoDetails {
     }
 }
 
+/// The clients of a `GetClients` reply, sorted by client id.
 pub fn clients_from_wire(w: GetClientsResponse) -> Vec<ClientInfo> {
     let mut clients: Vec<ClientInfo> = w.clients.into_iter().map(ClientInfo::from).collect();
     clients.sort_by_key(|c| c.client_id);
@@ -403,6 +408,7 @@ impl From<PersonalAccessTokenResponse> for PersonalAccessTokenInfo {
     }
 }
 
+/// The tokens of a `GetPersonalAccessTokens` reply, sorted by name.
 pub fn personal_access_tokens_from_wire(
     w: GetPersonalAccessTokensResponse,
 ) -> Vec<PersonalAccessTokenInfo> {
@@ -427,7 +433,7 @@ impl From<RawPersonalAccessTokenResponse> for RawPersonalAccessToken {
 // System - Stats
 // ---------------------------------------------------------------------------
 
-fn cache_metric_from_wire(w: CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics) {
+const fn cache_metric_from_wire(w: &CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics) {
     (
         CacheMetricsKey {
             stream_id: w.stream_id,
@@ -444,11 +450,8 @@ fn cache_metric_from_wire(w: CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics
 
 impl From<StatsResponse> for Stats {
     fn from(w: StatsResponse) -> Self {
-        let cache_metrics: HashMap<CacheMetricsKey, CacheMetrics> = w
-            .cache_metrics
-            .into_iter()
-            .map(cache_metric_from_wire)
-            .collect();
+        let cache_metrics: HashMap<CacheMetricsKey, CacheMetrics> =
+            w.cache_metrics.iter().map(cache_metric_from_wire).collect();
         Self {
             process_id: w.process_id,
             cpu_usage: w.cpu_usage,
@@ -562,7 +565,11 @@ impl From<ClusterIdentity> for ClusterIdentityResponse {
 }
 
 /// Helper to convert a `ClusterMetadataResponse` into domain `ClusterMetadata`.
-/// Errors if node role or status codes are unrecognized.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidCommand`] when a node has an unknown role or status
+/// code.
 pub fn cluster_metadata_from_wire(
     w: ClusterMetadataResponse,
 ) -> Result<ClusterMetadata, IggyError> {
@@ -856,7 +863,7 @@ impl TryFrom<WirePlacementStatus> for ClusterPlacementStatus {
     }
 }
 
-fn move_phase(phase: WireGroupMovePhase) -> Option<ClusterGroupMovePhase> {
+const fn move_phase(phase: WireGroupMovePhase) -> Option<ClusterGroupMovePhase> {
     match phase {
         WireGroupMovePhase::None => None,
         WireGroupMovePhase::Planned => Some(ClusterGroupMovePhase::Planned),
@@ -1150,6 +1157,11 @@ impl TryFrom<&WireIdentifier> for Identifier {
 // ---------------------------------------------------------------------------
 
 /// Convert a domain `Identifier` to `WireIdentifier`.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIdentifier`] when the value does not match its kind,
+/// or a name does not fit a wire identifier.
 pub fn identifier_to_wire(
     id: &crate::Identifier,
 ) -> Result<iggy_binary_protocol::WireIdentifier, IggyError> {
@@ -1167,6 +1179,10 @@ pub fn identifier_to_wire(
 }
 
 /// Convert a domain `Consumer` to `WireConsumer`.
+///
+/// # Errors
+///
+/// The error of [`identifier_to_wire`] for the consumer id.
 pub fn consumer_to_wire(consumer: &Consumer) -> Result<WireConsumer, IggyError> {
     let wire_id = identifier_to_wire(&consumer.id)?;
     Ok(WireConsumer {
@@ -1176,7 +1192,8 @@ pub fn consumer_to_wire(consumer: &Consumer) -> Result<WireConsumer, IggyError> 
 }
 
 /// Convert a domain `PollingStrategy` to `WirePollingStrategy`.
-pub fn polling_strategy_to_wire(
+#[must_use]
+pub const fn polling_strategy_to_wire(
     strategy: &crate::PollingStrategy,
 ) -> iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy {
     iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy {
@@ -1186,6 +1203,11 @@ pub fn polling_strategy_to_wire(
 }
 
 /// Convert a domain `Partitioning` to `WirePartitioning`.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidCommand`] when a partition id value holds fewer than
+/// 4 bytes.
 pub fn partitioning_to_wire(
     partitioning: &crate::Partitioning,
 ) -> Result<iggy_binary_protocol::primitives::partitioning::WirePartitioning, IggyError> {
@@ -1227,7 +1249,7 @@ impl From<WireGlobalPermissions> for GlobalPermissions {
     }
 }
 
-fn wire_topic_permissions_to_domain(w: WireTopicPermissions) -> (usize, TopicPermissions) {
+const fn wire_topic_permissions_to_domain(w: &WireTopicPermissions) -> (usize, TopicPermissions) {
     (
         w.topic_id as usize,
         TopicPermissions {
@@ -1239,13 +1261,13 @@ fn wire_topic_permissions_to_domain(w: WireTopicPermissions) -> (usize, TopicPer
     )
 }
 
-fn wire_stream_permissions_to_domain(w: WireStreamPermissions) -> (usize, StreamPermissions) {
+fn wire_stream_permissions_to_domain(w: &WireStreamPermissions) -> (usize, StreamPermissions) {
     let topics: Option<BTreeMap<usize, TopicPermissions>> = if w.topics.is_empty() {
         None
     } else {
         Some(
             w.topics
-                .into_iter()
+                .iter()
                 .map(wire_topic_permissions_to_domain)
                 .collect(),
         )
@@ -1271,7 +1293,7 @@ impl From<WirePermissions> for Permissions {
         } else {
             Some(
                 w.streams
-                    .into_iter()
+                    .iter()
                     .map(wire_stream_permissions_to_domain)
                     .collect(),
             )
@@ -1284,6 +1306,7 @@ impl From<WirePermissions> for Permissions {
 }
 
 /// Convert `&WirePermissions` to domain `Permissions` without consuming the input.
+#[must_use]
 pub fn wire_permissions_to_permissions(wp: &WirePermissions) -> Permissions {
     Permissions::from(wp.clone())
 }
@@ -1293,6 +1316,7 @@ pub fn wire_permissions_to_permissions(wp: &WirePermissions) -> Permissions {
 // ---------------------------------------------------------------------------
 
 /// Convert domain `Permissions` to `WirePermissions`.
+#[must_use]
 pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
     let streams: Vec<WireStreamPermissions> = perms
         .streams
@@ -1320,6 +1344,10 @@ pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "permission keys come from u32 stream ids"
+)]
 fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireStreamPermissions {
     let topics: Vec<WireTopicPermissions> = sp
         .topics
@@ -1342,7 +1370,11 @@ fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireS
     }
 }
 
-fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopicPermissions {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "permission keys come from u32 topic ids"
+)]
+const fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopicPermissions {
     WireTopicPermissions {
         topic_id: topic_id as u32,
         manage_topic: tp.manage_topic,
@@ -1355,6 +1387,7 @@ fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopi
 // -- User Headers conversions --
 
 /// Encode domain user headers into a [`WireUserHeaders`](iggy_binary_protocol::WireUserHeaders) wrapper.
+#[must_use]
 pub fn user_headers_to_wire(
     headers: &BTreeMap<HeaderKey, HeaderValue>,
 ) -> iggy_binary_protocol::WireUserHeaders {
@@ -1371,11 +1404,17 @@ pub fn user_headers_to_wire(
     let mut buf = BytesMut::with_capacity(size);
     for (key, value) in headers {
         buf.put_u8(key.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(key.as_bytes().len() as u32);
         buf.put_slice(key.as_bytes());
         buf.put_u8(value.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(value.as_bytes().len() as u32);
         buf.put_slice(value.as_bytes());
     }
@@ -1393,6 +1432,12 @@ pub fn user_headers_to_wire(
 /// Wire-level validation accepts unknown kind codes for forward compatibility
 /// (VSR rolling upgrades). Domain-level `from_code()` rejects them - the wire
 /// layer stores structurally valid data, the domain layer requires known semantics.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+/// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+/// field that does not fit its kind.
 pub fn user_headers_from_wire(
     wire: &iggy_binary_protocol::WireUserHeaders,
 ) -> Result<BTreeMap<HeaderKey, HeaderValue>, IggyError> {
@@ -1447,7 +1492,7 @@ fn headers_from_validated_slice(
             }
         };
 
-        headers.insert(
+        let _: Option<HeaderValue> = headers.insert(
             HeaderKey::from_raw(key_kind, entry.key)?,
             HeaderValue::from_raw(value_kind, entry.value)?,
         );
@@ -1457,9 +1502,10 @@ fn headers_from_validated_slice(
 
 // -- Options conversions --
 
-/// The `DescribeOptions` response for `scope`: every catalog entry a client
-/// may see, with its kind, flags, default and description. Internal keys stay
-/// out. `server_defaults` fills in the defaults a server setting decides,
+/// The `DescribeOptions` response for `scope`.
+///
+/// It holds every catalog entry a client may see, with its kind, flags,
+/// default and description. Internal keys stay out. `server_defaults` fills in the defaults a server setting decides,
 /// such as `replication_factor`.
 ///
 /// # Errors
@@ -1584,8 +1630,10 @@ pub fn resource_options_to_wire_split(
 const OPTION_ENTRY_OVERHEAD: usize = 2 * (1 + 4);
 
 /// Encode domain resource options into a [`WireOptions`] block, keeping only
-/// the entries matching `provenance`. Encoding just the explicit ones is what
-/// lets a client round-trip a create without pinning server defaults.
+/// the entries matching `provenance`.
+///
+/// Encoding just the explicit ones is what lets a client round-trip a create
+/// without pinning server defaults.
 ///
 /// # Errors
 ///
@@ -1618,11 +1666,17 @@ pub fn resource_options_to_wire(
             "option key must be a string"
         );
         buf.put_u8(key.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(key.as_bytes().len() as u32);
         buf.put_slice(key.as_bytes());
         buf.put_u8(option.value.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(option.value.as_bytes().len() as u32);
         buf.put_slice(option.value.as_bytes());
     }
@@ -1744,7 +1798,7 @@ mod tests {
             cut_op: 90,
             confirm_op: 0,
         };
-        let wire = |status: WireMetadataTransitionStatus| ClusterOperationResponse {
+        let wire = |transition: WireMetadataTransitionStatus| ClusterOperationResponse {
             operation_id: 40,
             request_id: 6,
             kind: WireClusterOperationKind::MetadataMembership,
@@ -1764,7 +1818,7 @@ mod tests {
                 served_at_us: 13,
             },
             placement: None,
-            metadata: Some(status),
+            metadata: Some(transition),
             activation: None,
             groups: PageResponse {
                 items: vec![],
@@ -2017,7 +2071,7 @@ mod tests {
         let wire = ClusterNodeResponse::from(node);
         assert_eq!(wire.replica_id, 2);
 
-        let node = ClusterNode::try_from(wire).unwrap();
-        assert_eq!(node.replica_id, 2);
+        let decoded = ClusterNode::try_from(wire).unwrap();
+        assert_eq!(decoded.replica_id, 2);
     }
 }

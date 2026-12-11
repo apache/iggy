@@ -24,6 +24,7 @@ use crate::{
     MoveClusterPartition, PageQuery, PromoteMetadataVoters, RedistributeClusterNodes,
     RemoveMetadataVoter, ReplaceClusterNode,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -71,11 +72,12 @@ impl<B: BinaryClient> ClusterClient for B {
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let origin = WireName::new(origin).map_err(|_| IggyError::InvalidFormat)?;
-        self.send_raw_with_response(
-            RETIRE_GEO_ORIGIN_CODE,
-            RetireGeoOriginRequest { origin }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                RETIRE_GEO_ORIGIN_CODE,
+                RetireGeoOriginRequest { origin }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 

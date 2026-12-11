@@ -18,9 +18,11 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
     /// Inheritance: `manage_streams` -> `read_streams` -> `read_topics`
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the topic.
     pub fn get_topic(
         &self,
         user_id: u32,
@@ -34,6 +36,9 @@ impl Permissioner {
     }
 
     /// Inheritance: `manage_streams` -> `manage_topics`
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the topics of the stream.
     pub fn create_topic(&self, user_id: u32, stream_id: usize) -> Result<(), IggyError> {
         if let Some(global) = self.users_permissions.get(&user_id)
             && (global.manage_streams || global.manage_topics)
@@ -50,6 +55,12 @@ impl Permissioner {
         Err(IggyError::Unauthorized)
     }
 
+    /// Checks that `user_id` may update the topic: the global `manage_streams` or
+    /// `manage_topics` grant, the stream `manage_stream` or `manage_topics`
+    /// grant, or the topic `manage_topic` grant.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the topic.
     pub fn update_topic(
         &self,
         user_id: u32,
@@ -59,6 +70,11 @@ impl Permissioner {
         self.manage_topic(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may delete the topic, under the same gate as
+    /// [`Self::update_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the topic.
     pub fn delete_topic(
         &self,
         user_id: u32,

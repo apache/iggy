@@ -46,10 +46,11 @@ pub enum CommitPolicy {
     Auto(AutoCommit),
 }
 
-/// When [`CommitPolicy::Auto`] stores. It needs `interval` or `every`. It also stores on close,
-/// on shutdown and before a rebalance takes a partition away. A store only moves forward, and a
-/// position of an older generation of its partition, after a seek or a new assignment, is
-/// dropped.
+/// When [`CommitPolicy::Auto`] stores.
+///
+/// It needs `interval` or `every`. It also stores on close, on shutdown and before a rebalance
+/// takes a partition away. A store only moves forward, and a position of an older generation of
+/// its partition, after a seek or a new assignment, is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoCommit {
     /// Store the latest counted position at this interval, when it moved.
@@ -86,9 +87,11 @@ pub enum CommitAfter {
 }
 
 /// The limits of one read: a poll of one partition, or a fetch that a partition reader sends
-/// for several partitions of one primary. A fetch applies `count`, `min_count` and `max_bytes`
-/// to all of its partitions together. A reader runs several fetches at once, each within these
-/// limits, for partitions with more messages waiting.
+/// for several partitions of one primary.
+///
+/// A fetch applies `count`, `min_count` and `max_bytes` to all of its partitions together. A
+/// reader runs several fetches at once, each within these limits, for partitions with more
+/// messages waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollOptions {
     /// Most messages in one read, over all partitions of a fetch. Default 1000.
@@ -129,6 +132,7 @@ impl Default for AutoCommit {
 
 impl PollOptions {
     /// The defaults with a wait of up to `max_wait` for `min_count` messages.
+    #[must_use]
     pub fn wait(max_wait: IggyDuration) -> Self {
         Self {
             max_wait,
@@ -157,6 +161,7 @@ impl PollOptions {
     }
 
     /// The limit of the whole request: `max_wait` plus 10 s.
+    #[must_use]
     pub fn request_timeout(&self) -> IggyDuration {
         self.max_wait
             .get_duration()

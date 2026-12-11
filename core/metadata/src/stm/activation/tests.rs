@@ -134,7 +134,7 @@ fn given_tiered_data_when_authorizing_activation_should_require_the_frozen_store
         successor: None,
         ..claim
     });
-    inner.cluster.store.releases.insert(
+    let _: Option<StoreRelease> = inner.cluster.store.releases.insert(
         1,
         StoreRelease {
             incarnation: StorageIncarnation::from(0x11),
@@ -511,7 +511,7 @@ fn given_activation_history_when_reserving_should_reclaim_cancelled_records_only
     let groups = (available_for_history - 2) / 2;
     previous.groups = BTreeMap::from([(METADATA, new_group(bindings.clone()))]);
     for namespace in 0..groups - 1 {
-        previous.groups.insert(
+        let _: Option<ActivationGroup> = previous.groups.insert(
             ActivationGroupKey {
                 namespace: namespace as u64,
                 incarnation: 1,
@@ -525,7 +525,7 @@ fn given_activation_history_when_reserving_should_reclaim_cancelled_records_only
         successor: None,
     };
     if available_for_history % 2 == 1 {
-        previous.store.releases.insert(1, release);
+        let _: Option<StoreRelease> = previous.store.releases.insert(1, release);
     }
     let mut exactly_enough = ActivationState {
         operations: BTreeMap::from([(2, previous.clone())]),
@@ -534,7 +534,7 @@ fn given_activation_history_when_reserving_should_reclaim_cancelled_records_only
     assert_eq!(exactly_enough.begin(next.clone()), Ok(20));
     assert_eq!(exactly_enough.capacity().remaining, 0);
 
-    previous.store.releases.insert(2, release);
+    let _: Option<StoreRelease> = previous.store.releases.insert(2, release);
     let mut one_short = ActivationState {
         operations: BTreeMap::from([(2, previous)]),
         active: None,
@@ -547,7 +547,7 @@ fn given_activation_history_when_reserving_should_reclaim_cancelled_records_only
             incarnation: 1,
             configuration_epoch: 0,
         };
-        oversized.groups.insert(key, new_group(bindings.clone()));
+        let _: Option<ActivationGroup> = oversized.groups.insert(key, new_group(bindings.clone()));
         namespace += 1;
     }
     let before = one_short.clone();
@@ -591,9 +591,9 @@ fn given_activation_intent_when_scaling_should_allow_promotion_after_cancellatio
 #[test]
 fn given_a_removed_voter_with_a_bound_admission_when_activating_should_exclude_its_disk() {
     let mut inner = learner_fixture();
-    reply(&promote(&mut inner, 20, &[3], 0));
+    assert_eq!(reply(&promote(&mut inner, 20, &[3], 0)).operation_id, 20);
     publish(&mut inner, 20, &[(3, 0x13)], 0);
-    reply(&remove_voter(&mut inner, 25, 3, 0));
+    assert_eq!(reply(&remove_voter(&mut inner, 25, 3, 0)).operation_id, 25);
     publish(&mut inner, 25, &[], 0);
     assert!(
         inner
@@ -602,7 +602,10 @@ fn given_a_removed_voter_with_a_bound_admission_when_activating_should_exclude_i
             .any(|admission| admission.slot.get() == 3)
     );
     let request = activate(91, inner.cluster.revision);
-    reply(&apply_at(&mut inner, &request, client(30)));
+    assert_eq!(
+        reply(&apply_at(&mut inner, &request, client(30))).operation_id,
+        30
+    );
     let operation = inner.cluster.activation.active().unwrap();
     assert!(
         operation
@@ -617,7 +620,7 @@ fn given_a_removed_voter_with_a_bound_admission_when_activating_should_exclude_i
 #[test]
 fn given_a_missing_frozen_voter_disk_when_submitting_intent_should_refuse_without_changing_state() {
     let mut inner = learner_fixture();
-    inner.cluster.static_bindings.remove(&2);
+    assert!(inner.cluster.static_bindings.remove(&2).is_some());
     let request = activate(91, inner.cluster.revision);
     let before = inner.cluster.clone();
     assert_eq!(

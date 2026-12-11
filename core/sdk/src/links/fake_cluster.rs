@@ -18,6 +18,14 @@
 //! Fake replicas over in-memory streams, for the tests of the links and the
 //! driver.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::dial::test_support::{Accepted, ScriptedDialer};
 use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
@@ -53,13 +61,13 @@ use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-pub(crate) const PORT: u16 = 8090;
-pub(crate) const FIRST_SESSION: u64 = 100;
-pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
-pub(crate) const TEST_BUDGET: Duration = Duration::from_secs(120);
+pub const PORT: u16 = 8090;
+pub const FIRST_SESSION: u64 = 100;
+pub const INTERVAL: Duration = Duration::from_secs(1);
+pub const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
+pub const TEST_BUDGET: Duration = Duration::from_secs(120);
 /// A request code that the fake replicas never answer.
-pub(crate) const UNANSWERED_CODE: u32 = GET_STATS_CODE;
+pub const UNANSWERED_CODE: u32 = GET_STATS_CODE;
 const USER_ID: u32 = 1;
 /// The partition that a refused offset write names: the fake does not decode request bodies.
 const REFUSED_PARTITION: u32 = 0;
@@ -67,7 +75,7 @@ const POLL_STEP: Duration = Duration::from_millis(10);
 
 /// How a replica answers one scripted request.
 #[derive(Debug, Clone)]
-pub(crate) enum Answer {
+pub enum Answer {
     Body(Vec<u8>),
     /// Keeps the old operation live independently of its connection until released.
     GatedBody {
@@ -85,6 +93,7 @@ pub(crate) enum Answer {
     /// table. The session stays.
     Detached,
     Evict(EvictionReason),
+    IncompatibleProtocol(u32),
     /// The connection ends once the request arrives.
     HangUp,
     Silence,
@@ -92,7 +101,7 @@ pub(crate) enum Answer {
 
 /// A request as a replica received it.
 #[derive(Debug, Clone)]
-pub(crate) struct Received {
+pub struct Received {
     pub(crate) endpoint: String,
     pub(crate) header: RequestHeader,
     pub(crate) body: Vec<u8>,
@@ -103,7 +112,7 @@ pub(crate) struct Received {
 /// other session fails with `Unauthenticated`, and a scripted refusal or
 /// rejection with `StaleClient` ends it.
 #[derive(Default)]
-pub(crate) struct FakeCluster {
+pub struct FakeCluster {
     pub(crate) protocol_version: std::sync::atomic::AtomicU32,
     pub(crate) nodes: Mutex<Vec<ClusterNodeResponse>>,
     /// Endpoints that refuse each dial.
@@ -157,7 +166,8 @@ impl FakeCluster {
     }
 
     pub(crate) fn release(&self, code: u32) {
-        for reply in self.held_replies.lock().unwrap().remove(&code).unwrap() {
+        let replies = self.held_replies.lock().unwrap().remove(&code).unwrap();
+        for reply in replies {
             reply.sender.send(reply.frame).unwrap();
         }
     }
@@ -314,11 +324,11 @@ impl FakeCluster {
             return Err(IggyError::CannotEstablishConnection);
         }
         let (client, server) = tokio::io::duplex(DUPLEX_CAPACITY);
-        let served = tokio::spawn(Arc::clone(&self).serve(endpoint.clone(), server));
+        let serving = tokio::spawn(Arc::clone(&self).serve(endpoint.clone(), server));
         self.connections
             .lock()
             .unwrap()
-            .push((endpoint, served.abort_handle()));
+            .push((endpoint, serving.abort_handle()));
         Ok((client, peer))
     }
 
@@ -334,55 +344,7 @@ impl FakeCluster {
                     return;
                 }
                 let code = request_code(&request);
-                let binding_session = (code == BIND_SESSION_CODE)
-                    .then(|| BindSessionRequest::decode_from(&body).ok())
-                    .flatten()
-                    .map(|bind| bind.identity.session);
-                let version = self.protocol_version.load(Ordering::Acquire);
-                let incompatible = matches!(code, LOGIN_REGISTER_CODE | BIND_SESSION_CODE)
-                    && iggy_binary_protocol::ClientVersionInfo::decode(&body).is_ok_and(
-                        |(info, _)| {
-                            info.protocol_version & !iggy_binary_protocol::ROUTES_BY_EPOCH > version
-                        },
-                    );
-                let username = register_username(code, &body);
-                // The server refuses a fetch that does not validate, for example a fetch from a
-                // start other than an offset or `Next`.
-                let invalid = code == FETCH_MESSAGES_CODE
-                    && FetchMessagesRequest::decode_from(&body).is_err();
-                self.received.lock().unwrap().push((
-                    code,
-                    Received {
-                        endpoint: endpoint.clone(),
-                        header: request,
-                        body,
-                    },
-                ));
-                if incompatible && code == LOGIN_REGISTER_CODE {
-                    let header = EvictionHeader::incompatible_protocol(
-                        0,
-                        0,
-                        0,
-                        request.client,
-                        version,
-                        iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
-                    );
-                    let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
-                    return;
-                }
-                let answer = if incompatible {
-                    Answer::Refuse(IggyError::IncompatibleProtocolVersion(0, 0, 0))
-                } else if invalid {
-                    Answer::Refuse(IggyError::InvalidCommand)
-                } else {
-                    self.answer(
-                        &endpoint,
-                        &request,
-                        code,
-                        username.as_deref(),
-                        binding_session,
-                    )
-                };
+                let (username, answer) = self.receive_request(&endpoint, &request, code, body);
                 let frame = match answer {
                     Answer::Body(body) => reply(request.request, &body),
                     Answer::GatedBody {
@@ -407,6 +369,18 @@ impl FakeCluster {
                     }
                     Answer::Evict(reason) => {
                         let header = EvictionHeader::new(0, 0, 0, request.client, reason);
+                        let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
+                        return;
+                    }
+                    Answer::IncompatibleProtocol(version) => {
+                        let header = EvictionHeader::incompatible_protocol(
+                            0,
+                            0,
+                            0,
+                            request.client,
+                            version,
+                            iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
+                        );
                         let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
                         return;
                     }
@@ -437,6 +411,53 @@ impl FakeCluster {
             }
         };
         tokio::join!(receive, send);
+    }
+
+    fn receive_request(
+        &self,
+        endpoint: &str,
+        request: &RequestHeader,
+        code: u32,
+        body: Vec<u8>,
+    ) -> (Option<String>, Answer) {
+        let binding_session = (code == BIND_SESSION_CODE)
+            .then(|| BindSessionRequest::decode_from(&body).ok())
+            .flatten()
+            .map(|bind| bind.identity.session);
+        let version = self.protocol_version.load(Ordering::Acquire);
+        let incompatible = matches!(code, LOGIN_REGISTER_CODE | BIND_SESSION_CODE)
+            && iggy_binary_protocol::ClientVersionInfo::decode(&body).is_ok_and(|(info, _)| {
+                info.protocol_version & !iggy_binary_protocol::ROUTES_BY_EPOCH > version
+            });
+        let username = register_username(code, &body);
+        // The server refuses a fetch that does not validate, for example a fetch from a
+        // start other than an offset or `Next`.
+        let invalid =
+            code == FETCH_MESSAGES_CODE && FetchMessagesRequest::decode_from(&body).is_err();
+        self.received.lock().unwrap().push((
+            code,
+            Received {
+                endpoint: endpoint.to_owned(),
+                header: *request,
+                body,
+            },
+        ));
+        let answer = if incompatible && code == LOGIN_REGISTER_CODE {
+            Answer::IncompatibleProtocol(version)
+        } else if incompatible {
+            Answer::Refuse(IggyError::IncompatibleProtocolVersion(0, 0, 0))
+        } else if invalid {
+            Answer::Refuse(IggyError::InvalidCommand)
+        } else {
+            self.answer(
+                endpoint,
+                request,
+                code,
+                username.as_deref(),
+                binding_session,
+            )
+        };
+        (username, answer)
     }
 
     fn answer(
@@ -494,10 +515,13 @@ impl FakeCluster {
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),
-            GET_PARTITION_EPOCH_ROUTE_CODE => match *self.route.lock().unwrap() {
-                Some(route) => Answer::Body(route.to_bytes().to_vec()),
-                None => Answer::Refuse(IggyError::TransientNotAccepted),
-            },
+            GET_PARTITION_EPOCH_ROUTE_CODE => {
+                let route = *self.route.lock().unwrap();
+                route.map_or_else(
+                    || Answer::Refuse(IggyError::TransientNotAccepted),
+                    |route| Answer::Body(route.to_bytes().to_vec()),
+                )
+            }
             // No partition has the history 0, and a server checks the history first.
             STORE_CONSUMER_OFFSET_CODE | DELETE_CONSUMER_OFFSET_CODE | GET_CONSUMER_OFFSET_CODE
                 if request.partition_incarnation == 0 =>
@@ -512,9 +536,8 @@ impl FakeCluster {
                     REFUSED_PARTITION,
                 ))
             }
-            UNANSWERED_CODE => Answer::Silence,
             // The server answers the cancelled request, never the cancel.
-            CANCEL_DEFERRED_REQUEST_CODE => Answer::Silence,
+            UNANSWERED_CODE | CANCEL_DEFERRED_REQUEST_CODE => Answer::Silence,
             FETCH_MESSAGES_CODE => Answer::Body(0_u32.to_le_bytes().to_vec()),
             _ if !matches!(
                 request.operation,
@@ -575,7 +598,7 @@ impl Drop for OpenDial {
     }
 }
 
-pub(crate) fn topic_body(partitions_count: u32) -> Vec<u8> {
+pub fn topic_body(partitions_count: u32) -> Vec<u8> {
     GetTopicResponse {
         topic: TopicResponse {
             id: 1,
@@ -609,15 +632,15 @@ pub(crate) fn topic_body(partitions_count: u32) -> Vec<u8> {
     .to_vec()
 }
 
-pub(crate) fn ip(id: u8) -> String {
+pub fn ip(id: u8) -> String {
     format!("10.0.0.{}", u16::from(id) + 1)
 }
 
-pub(crate) fn endpoint(id: u8) -> String {
+pub fn endpoint(id: u8) -> String {
     format!("{}:{PORT}", ip(id))
 }
 
-pub(crate) fn node(id: u8, ip: &str, tcp_port: u16, leader: bool) -> ClusterNodeResponse {
+pub fn node(id: u8, ip: &str, tcp_port: u16, leader: bool) -> ClusterNodeResponse {
     let role = if leader {
         ClusterNodeRole::Leader
     } else {
@@ -636,7 +659,7 @@ pub(crate) fn node(id: u8, ip: &str, tcp_port: u16, leader: bool) -> ClusterNode
     }
 }
 
-pub(crate) fn policy() -> ReconnectPolicy {
+pub fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
         enabled: true,
         max_retries: None,
@@ -645,7 +668,7 @@ pub(crate) fn policy() -> ReconnectPolicy {
     }
 }
 
-pub(crate) fn links(
+pub fn links(
     cluster: &Arc<FakeCluster>,
     configured: &str,
     policy: ReconnectPolicy,
@@ -656,12 +679,12 @@ pub(crate) fn links(
 }
 
 /// Connects, and waits until `count` slots serve the session.
-pub(crate) async fn connected(cluster: &Arc<FakeCluster>, count: usize) -> ReplicaLinks {
+pub async fn connected(cluster: &Arc<FakeCluster>, count: usize) -> ReplicaLinks {
     connected_with(cluster, count, policy()).await
 }
 
 /// Connects under `policy`, and waits until `count` slots serve the session.
-pub(crate) async fn connected_with(
+pub async fn connected_with(
     cluster: &Arc<FakeCluster>,
     count: usize,
     policy: ReconnectPolicy,
@@ -675,7 +698,7 @@ pub(crate) async fn connected_with(
     links
 }
 
-pub(crate) async fn eventually(what: &str, condition: impl Fn() -> bool) {
+pub async fn eventually(what: &str, condition: impl Fn() -> bool + Send + Sync) {
     let waited = timeout(TEST_BUDGET, async {
         while !condition() {
             sleep(POLL_STEP).await;
@@ -706,6 +729,10 @@ fn register_username(code: u32, body: &[u8]) -> Option<String> {
         .map(|request| request.username.as_str().to_owned())
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` of the protocol but these three maps through `to_command_code`"
+)]
 fn request_code(request: &RequestHeader) -> u32 {
     match request.operation {
         Operation::Register => LOGIN_REGISTER_CODE,
@@ -728,16 +755,21 @@ fn committed(
     payload: &[u8],
 ) -> Vec<u8> {
     // An empty result section: no error, then the payload.
-    let mut body = if let Some(error) = rejection {
-        assert!(request.operation.is_result_framed());
-        let mut body = vec![0; REJECTION_SECTION_LEN];
-        write_rejection_section(&mut body, error.as_code());
-        body
-    } else if request.operation.is_result_framed() {
-        0_u32.to_le_bytes().to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut body = rejection.map_or_else(
+        || {
+            if request.operation.is_result_framed() {
+                0_u32.to_le_bytes().to_vec()
+            } else {
+                Vec::new()
+            }
+        },
+        |error| {
+            assert!(request.operation.is_result_framed());
+            let mut body = vec![0; REJECTION_SECTION_LEN];
+            write_rejection_section(&mut body, error.as_code());
+            body
+        },
+    );
     body.extend_from_slice(payload);
     let prepare = PrepareHeader {
         operation: request.operation,

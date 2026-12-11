@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The replicated cluster membership: the admissions of joining nodes, the
+//! disks they bind, and the moves, placements and voter transitions that
+//! change which nodes serve each group.
+
 use crate::stm::activation::{
     ActivationError, ActivationGroupKey, ActivationOperation, ActivationReceipt, ActivationRequest,
     ActivationState,
@@ -71,7 +75,12 @@ const REQUEST_FINGERPRINT_CONTEXT: &str = "apache.iggy cluster request v1";
 pub struct ClusterState {
     /// The metadata op of the last membership change, 0 before the first.
     pub revision: u64,
+    /// The admission operations by operation id, at most
+    /// [`MAX_CLUSTER_OPERATIONS`].
     pub admissions: BTreeMap<u64, AdmissionRecord>,
+    /// The applied request identities by request id, so a retry returns its
+    /// operation. Each names an operation in exactly one of `admissions`,
+    /// `moves`, `metadata_transitions` and `placements`.
     pub requests: BTreeMap<u128, RequestRecord>,
     /// The disk each static roster node runs on, recorded once by the node.
     /// `#[serde(default)]` so a version 22 snapshot restores with none.
@@ -94,8 +103,11 @@ pub struct ClusterState {
     /// none.
     #[serde(default)]
     pub placements: BTreeMap<u64, PlacementRecord>,
+    /// Which node claims the store root, and which nodes settled their store
+    /// objects. `#[serde(default)]` so an older snapshot restores with none.
     #[serde(default)]
     pub store: StoreDuties,
+    /// Release activation history and the current activation, if any.
     #[serde(default, skip_serializing_if = "ActivationState::is_empty")]
     pub activation: ActivationState,
 }
@@ -103,19 +115,33 @@ pub struct ClusterState {
 /// One admission operation. Its id is the metadata op that created it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionRecord {
+    /// The metadata op that created the admission, its key in
+    /// [`ClusterState::admissions`].
     pub operation_id: u64,
+    /// The request identity that created the admission.
     pub request_id: u128,
+    /// The node slot the admission holds.
     pub slot: ClusterNodeId,
+    /// The endpoints of the joining node.
     pub endpoint: ClusterNodeEndpoint,
+    /// The rack of the joining node, when the request named one.
     pub rack: Option<String>,
     /// `None` once cancelled, so no secret binds the operation again.
     pub verifier: Option<JoinGrantVerifier>,
+    /// The disk that bound the admission, `StorageIncarnation::UNBOUND` until
+    /// a bind.
     pub bound_incarnation: StorageIncarnation,
+    /// The prepare timestamp of the admission, in microseconds.
     pub created_at_us: u64,
     /// The prepare timestamp after which no disk binds.
     pub expires_at_op_timestamp: u64,
+    /// The metadata op of the last change: the admission, the bind, the
+    /// cancellation or the release.
     pub updated_op: u64,
+    /// The durable state, which [`Self::state_at`] reads at a time.
     pub state: AdmissionState,
+    /// The certificate fingerprint the joining node presented at its bind,
+    /// `None` without one. No two bound nodes present the same one.
     #[serde(default)]
     pub certificate: Option<[u8; 32]>,
 }
@@ -132,16 +158,26 @@ pub enum NodeBinding {
 /// The durable part of an admission's state, see [`AdmissionRecord::state_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionState {
+    /// Waiting for the joining node to bind its disk. Past
+    /// `expires_at_op_timestamp`, [`AdmissionRecord::state_at`] reads it as
+    /// expired.
     Pending,
+    /// The joining node bound its disk.
     Bound,
+    /// A cancellation ended the admission before a bind.
     Cancelled,
+    /// A completed evacuation or replacement retired the disk that the
+    /// admission bound.
     Released,
 }
 
 /// A request identity the cluster applied, with what it asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestRecord {
+    /// The `blake3` key of what the request asked for, without its identity
+    /// and expected revision. A retry with the same identity must match it.
     pub fingerprint: [u8; 32],
+    /// The operation the request started or changed.
     pub operation_id: u64,
 }
 
@@ -149,26 +185,38 @@ pub struct RequestRecord {
 /// Its id is the metadata op that created it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveRecord {
+    /// The metadata op that created the move, its key in
+    /// [`ClusterState::moves`].
     pub operation_id: u64,
+    /// The request identity that started the move, the identity of its
+    /// placement for a move that a placement started.
     pub request_id: u128,
     /// The packed namespace of the partition, which names its consensus group.
     pub namespace: u64,
     /// The `created_revision` of the partition incarnation that moves.
     pub partition_incarnation: u64,
+    /// The voters of the partition before the move.
     pub source: StoredConfiguration,
+    /// The voters of the partition after the move.
     pub target: StoredConfiguration,
     /// The target node that leads the target configuration.
     pub primary_node: u8,
+    /// Where the move stands.
     pub phase: MovePhase,
     /// Bit `n` for each target node known to store the target configuration.
     pub acked_nodes: u32,
     /// Bit `n` for each source-only node whose release committed.
     pub released_nodes: u32,
+    /// The prepare timestamp of the op that created the move, in
+    /// microseconds.
     pub created_at_us: u64,
+    /// The metadata op of the last change of the record.
     pub updated_op: u64,
     /// Bit `n` for each incoming node the source primary last reported staged.
     #[serde(default)]
     pub staged_nodes: u32,
+    /// The last store check each source or target node reported, by node:
+    /// why the check could not complete, `None` once it did.
     #[serde(default)]
     pub store_checks: BTreeMap<u8, Option<PartitionStoreBlocker>>,
 }
@@ -181,8 +229,11 @@ pub enum MovePhase {
     Staging,
     /// The source configuration committed its last op at `cut_op`.
     CutCommitted {
+        /// The last committed op of the source configuration.
         cut_op: u64,
+        /// The checksum of the entry at `cut_op`.
         cut_checksum: u128,
+        /// The view in which the source primary proposed the cut.
         cut_view: u32,
         /// The first view of the target configuration.
         target_view: u32,
@@ -190,9 +241,13 @@ pub enum MovePhase {
     /// The target configuration committed its first op and the partition
     /// names it.
     Confirmed {
+        /// The last committed op of the source configuration.
         cut_op: u64,
+        /// The checksum of the entry at `cut_op`.
         cut_checksum: u128,
+        /// The first view of the target configuration.
         target_view: u32,
+        /// The first committed op of the target configuration.
         confirm_op: u64,
     },
     /// Every source-only node released its copy.
@@ -204,6 +259,8 @@ pub enum MovePhase {
 /// One ordered voter set, as a partition move stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredConfiguration {
+    /// The configuration epoch. Each transition adds one, and epoch 0 is the
+    /// configuration that a static roster derives.
     pub epoch: u64,
     /// Node ids in member order.
     pub members: Vec<u8>,
@@ -215,16 +272,26 @@ pub struct StoredConfiguration {
 /// that authorized it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataTransitionRecord {
+    /// The metadata op that authorized the change, its key in
+    /// [`ClusterState::metadata_transitions`].
     pub operation_id: u64,
+    /// The request identity that started the change, the identity of its
+    /// placement for a change that a placement started.
     pub request_id: u128,
+    /// The metadata voters before the change.
     pub source: StoredConfiguration,
+    /// The metadata voters after the change.
     pub target: StoredConfiguration,
     /// The target voter that leads the target configuration first.
     pub primary_node: u8,
     /// Bit `n` for each promoted node that stored the authorization on its disk.
     pub staged_nodes: u32,
+    /// Where the change stands.
     pub phase: BootstrapPhase,
+    /// The prepare timestamp of the op that authorized the change, in
+    /// microseconds.
     pub created_at_us: u64,
+    /// The metadata op of the last change of the record.
     pub updated_op: u64,
 }
 
@@ -238,6 +305,8 @@ pub(crate) struct MoveSubject {
 }
 
 impl ClusterState {
+    /// The admission operation `operation_id`, `None` when it is unknown or
+    /// was dropped from a full history.
     #[must_use]
     pub fn admission(&self, operation_id: u64) -> Option<&AdmissionRecord> {
         self.admissions.get(&operation_id)
@@ -269,6 +338,8 @@ impl ClusterState {
         self.in_slot_order(|admission| admission.state == AdmissionState::Bound)
     }
 
+    /// The partition move `operation_id`, `None` when it is unknown or was
+    /// dropped from a full history.
     #[must_use]
     pub fn move_record(&self, operation_id: u64) -> Option<&MoveRecord> {
         self.moves.get(&operation_id)
@@ -304,6 +375,9 @@ impl ClusterState {
             .find(|record| !record.is_confirmed())
     }
 
+    /// The newest cut or confirmed change of the metadata voters that names
+    /// `node`, when it removed `node` and no later admission bound a disk in
+    /// the slot of `node`.
     #[must_use]
     pub fn removed_metadata_voter(&self, node: u8) -> Option<&MetadataTransitionRecord> {
         let record = self.metadata_transitions.values().rev().find(|record| {
@@ -426,7 +500,7 @@ impl ClusterState {
             Err(result) => return ApplyReply::err(result),
         };
         self.revision = metadata_op;
-        self.requests.insert(
+        let _: Option<RequestRecord> = self.requests.insert(
             request.request_id,
             RequestRecord {
                 fingerprint,
@@ -490,7 +564,14 @@ impl ClusterState {
                 self.activation
                     .cancel(operation_id, activation_request, metadata_op)
             }
-            _ => return None,
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::EvacuateNode { .. }
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::ReplaceNode { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. } => return None,
         };
         Some(match applied {
             Ok(operation_id) => {
@@ -545,7 +626,15 @@ impl ClusterState {
                 return self.operation_reply(request.operation_id, true);
             }
             ClusterOperationState::Pending if incarnation.is_bound() => {}
-            _ => return ApplyReply::err(BindClusterNodeResult::AdmissionRefused),
+            ClusterOperationState::Pending
+            | ClusterOperationState::Bound
+            | ClusterOperationState::Cancelled
+            | ClusterOperationState::Expired
+            | ClusterOperationState::InProgress
+            | ClusterOperationState::Completed
+            | ClusterOperationState::Abandoned => {
+                return ApplyReply::err(BindClusterNodeResult::AdmissionRefused);
+            }
         }
         if self.activation.active().is_some() {
             return ApplyReply::err(BindClusterNodeResult::ActivationActive);
@@ -596,7 +685,7 @@ impl ClusterState {
         {
             return Err(ReportClusterTransitionResult::StaticDiskConflict);
         }
-        self.static_bindings.insert(slot, incarnation);
+        let _: Option<StorageIncarnation> = self.static_bindings.insert(slot, incarnation);
         self.revision = metadata_op;
         Ok(())
     }
@@ -985,7 +1074,7 @@ impl ClusterState {
                 .find(|record| record.is_prunable(now_us))
                 .map(|record| record.operation_id)
                 .ok_or(ManageClusterResult::HistoryFull)?;
-            self.admissions.remove(&oldest);
+            let _: Option<AdmissionRecord> = self.admissions.remove(&oldest);
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
@@ -1003,7 +1092,7 @@ impl ClusterState {
             state: AdmissionState::Pending,
             certificate: None,
         };
-        self.admissions.insert(metadata_op, record);
+        let _: Option<AdmissionRecord> = self.admissions.insert(metadata_op, record);
         Ok(metadata_op)
     }
 
@@ -1046,7 +1135,7 @@ impl ClusterState {
         }
         // A source no group can run, such as an unsorted static member list,
         // has no cut to report.
-        GroupConfiguration::try_from(&subject.source)
+        let _: GroupConfiguration = GroupConfiguration::try_from(&subject.source)
             .map_err(|_| ManageClusterResult::InvalidCommand)?;
         if movement.target_nodes.len() != subject.source.members.len() {
             return Err(ManageClusterResult::InvalidReplicationFactor);
@@ -1076,15 +1165,24 @@ impl ClusterState {
             members: movement.target_nodes.clone(),
             incarnations,
         };
-        GroupConfiguration::try_from(&target).map_err(|error| match error {
-            ConfigurationError::EpochExhausted => ManageClusterResult::ConfigurationEpochExhausted,
-            _ => ManageClusterResult::InvalidCommand,
-        })?;
+        let _: GroupConfiguration =
+            GroupConfiguration::try_from(&target).map_err(|error| match error {
+                ConfigurationError::EpochExhausted => {
+                    ManageClusterResult::ConfigurationEpochExhausted
+                }
+                ConfigurationError::NotStaticDerivation
+                | ConfigurationError::Members(_)
+                | ConfigurationError::IncarnationCount { .. }
+                | ConfigurationError::Incarnation { .. }
+                | ConfigurationError::UnboundLearner { .. }
+                | ConfigurationError::LearnerConflict { .. }
+                | ConfigurationError::TooManyNodes { .. } => ManageClusterResult::InvalidCommand,
+            })?;
         if self.moves.len() >= MAX_CLUSTER_OPERATIONS {
             let oldest = self
                 .oldest_prunable_move()
                 .ok_or(ManageClusterResult::HistoryFull)?;
-            self.moves.remove(&oldest);
+            let _: Option<MoveRecord> = self.moves.remove(&oldest);
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
@@ -1104,7 +1202,7 @@ impl ClusterState {
             updated_op: metadata_op,
             staged_nodes: 0,
         };
-        self.moves.insert(metadata_op, record);
+        let _: Option<MoveRecord> = self.moves.insert(metadata_op, record);
         Ok(metadata_op)
     }
 
@@ -1263,10 +1361,19 @@ impl ClusterState {
             members,
             incarnations,
         };
-        GroupConfiguration::try_from(&target).map_err(|error| match error {
-            ConfigurationError::EpochExhausted => ManageClusterResult::ConfigurationEpochExhausted,
-            _ => ManageClusterResult::InvalidCommand,
-        })?;
+        let _: GroupConfiguration =
+            GroupConfiguration::try_from(&target).map_err(|error| match error {
+                ConfigurationError::EpochExhausted => {
+                    ManageClusterResult::ConfigurationEpochExhausted
+                }
+                ConfigurationError::NotStaticDerivation
+                | ConfigurationError::Members(_)
+                | ConfigurationError::IncarnationCount { .. }
+                | ConfigurationError::Incarnation { .. }
+                | ConfigurationError::UnboundLearner { .. }
+                | ConfigurationError::LearnerConflict { .. }
+                | ConfigurationError::TooManyNodes { .. } => ManageClusterResult::InvalidCommand,
+            })?;
         if self.metadata_transitions.len() >= MAX_CLUSTER_OPERATIONS {
             let oldest = self
                 .metadata_transitions
@@ -1280,11 +1387,11 @@ impl ClusterState {
                 })
                 .map(|record| record.operation_id)
                 .ok_or(ManageClusterResult::HistoryFull)?;
-            self.metadata_transitions.remove(&oldest);
+            let _: Option<MetadataTransitionRecord> = self.metadata_transitions.remove(&oldest);
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
-        self.metadata_transitions.insert(
+        let _: Option<MetadataTransitionRecord> = self.metadata_transitions.insert(
             metadata_op,
             MetadataTransitionRecord {
                 operation_id: metadata_op,
@@ -1821,7 +1928,10 @@ impl StateHandler for BindClusterNodeRequest {
 impl StateHandler for ReportClusterTransitionRequest {
     type State = StreamsInner;
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat dispatch over the 11 report kinds, and each arm makes one call"
+    )]
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
         let context = state.apply_context;
         // The operation class keeps clients out, this keeps out any other
@@ -2061,21 +2171,21 @@ impl StreamsInner {
         confirmation: Confirmation,
         metadata_op: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
-        let record = self
+        let movement = self
             .cluster
             .moves
             .get(&operation_id)
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
-        if record.namespace != namespace
-            || record.partition_incarnation != partition_incarnation
-            || record.target.epoch != target_epoch
+        if movement.namespace != namespace
+            || movement.partition_incarnation != partition_incarnation
+            || movement.target.epoch != target_epoch
         {
             return Err(ReportClusterTransitionResult::TransitionMismatch);
         }
-        if confirmation.acked_nodes & !node_mask(&record.target.members) != 0 {
+        if confirmation.acked_nodes & !node_mask(&movement.target.members) != 0 {
             return Err(ReportClusterTransitionResult::InvalidCommand);
         }
-        let (cut_op, cut_checksum, target_view) = match record.phase {
+        let (cut_op, cut_checksum, target_view) = match movement.phase {
             MovePhase::CutCommitted {
                 cut_op,
                 cut_checksum,
@@ -2083,8 +2193,8 @@ impl StreamsInner {
                 ..
             } => (cut_op, cut_checksum, target_view),
             MovePhase::Confirmed { confirm_op, .. } if confirm_op == confirmation.op => {
-                let acked_nodes = record.acked_nodes | confirmation.acked_nodes;
-                if acked_nodes != record.acked_nodes
+                let acked_nodes = movement.acked_nodes | confirmation.acked_nodes;
+                if acked_nodes != movement.acked_nodes
                     && let Some(record) = self.cluster.moves.get_mut(&operation_id)
                 {
                     record.acked_nodes = acked_nodes;
@@ -2111,9 +2221,9 @@ impl StreamsInner {
         }
         // Each target node witnesses only its own copy, so the confirmation
         // publishes once the witnesses form a target write quorum.
-        let acked_nodes = record.acked_nodes | confirmation.acked_nodes;
-        if !is_quorum(acked_nodes, &record.target.members) {
-            if acked_nodes != record.acked_nodes
+        let acked_nodes = movement.acked_nodes | confirmation.acked_nodes;
+        if !is_quorum(acked_nodes, &movement.target.members) {
+            if acked_nodes != movement.acked_nodes
                 && let Some(record) = self.cluster.moves.get_mut(&operation_id)
             {
                 record.acked_nodes = acked_nodes;
@@ -2122,8 +2232,8 @@ impl StreamsInner {
             }
             return Ok(());
         }
-        let completed = record.source_only_nodes() == 0;
-        let target = record.target.clone();
+        let completed = movement.source_only_nodes() == 0;
+        let target = movement.target.clone();
         if let Some(record) = self.cluster.moves.get_mut(&operation_id) {
             record.phase = if completed {
                 MovePhase::Completed
@@ -2198,36 +2308,42 @@ impl StreamsInner {
         incarnation: u128,
         metadata_op: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
-        let record = self
+        let movement = self
             .cluster
             .moves
             .get(&operation_id)
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
-        let source_only = record.source_only_nodes();
+        let source_only = movement.source_only_nodes();
         let released = node_mask(&[node]);
         if source_only & released == 0
-            || record.source_incarnation(node, &self.cluster.static_bindings)
+            || movement.source_incarnation(node, &self.cluster.static_bindings)
                 != Some(StorageIncarnation::from(incarnation))
         {
             return Err(ReportClusterTransitionResult::TransitionMismatch);
         }
-        match record.phase {
+        match movement.phase {
             MovePhase::Confirmed { .. } | MovePhase::Completed
-                if record.released_nodes & released != 0 =>
+                if movement.released_nodes & released != 0 =>
             {
                 return Ok(());
             }
             // A dropped source copy is gone for good, so every target node
             // must store the target configuration first.
             MovePhase::Confirmed { .. }
-                if record.acked_nodes == node_mask(&record.target.members) => {}
-            _ => return Err(ReportClusterTransitionResult::TransitionOutOfOrder),
+                if movement.acked_nodes == node_mask(&movement.target.members) => {}
+            MovePhase::Staging
+            | MovePhase::CutCommitted { .. }
+            | MovePhase::Confirmed { .. }
+            | MovePhase::Completed
+            | MovePhase::Abandoned => {
+                return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+            }
         }
-        let released_nodes = record.released_nodes | released;
+        let released_nodes = movement.released_nodes | released;
         let completed = released_nodes == source_only;
         let partition = (
-            IggyNamespace::from_raw(record.namespace),
-            record.partition_incarnation,
+            IggyNamespace::from_raw(movement.namespace),
+            movement.partition_incarnation,
         );
         if let Some(record) = self.cluster.moves.get_mut(&operation_id) {
             record.released_nodes = released_nodes;
@@ -2293,4 +2409,11 @@ fn request_fingerprint(request: &ManageClusterRequest) -> [u8; 32] {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    reason = "test code discards the results that it does not assert on, reuses names for \
+              each step, and ignores the result of a `write!` to a `String`, which cannot fail"
+)]
 pub(crate) mod tests;

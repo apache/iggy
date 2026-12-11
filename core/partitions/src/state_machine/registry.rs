@@ -47,6 +47,7 @@ impl fmt::Display for MachineId {
 /// What a machine did with a committed command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
+    /// The machine took the command and its state reflects it.
     Changed,
     /// The machine refused the command. It commits as a no-op, so a refusal
     /// never stops a replica.
@@ -65,6 +66,8 @@ pub enum Applied {
 /// through [`StateMachines::machine`]: the reply to a command only says that
 /// it committed.
 pub trait PartitionStateMachine: Any {
+    /// The id that names this machine in snapshots and lookups. Unique per
+    /// partition and the same on every replica.
     fn id(&self) -> MachineId;
 
     /// The command kinds this machine owns. Read once, at registration.
@@ -82,6 +85,7 @@ pub trait PartitionStateMachine: Any {
     /// [`Self::snapshot_into`] may write, see there.
     fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied;
 
+    /// Apply a committed command with its prepare header so a machine can retain the barrier checksum.
     fn apply_prepared(&mut self, header: &PrepareHeader, command: MachineCommand<'_>) -> Applied {
         self.apply(header.op, command)
     }
@@ -122,6 +126,7 @@ pub trait PartitionStateMachine: Any {
 /// Why a machine refused a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineRestoreError {
+    /// What is wrong with the bytes, for the log.
     pub reason: &'static str,
 }
 
@@ -203,12 +208,13 @@ impl StateMachines {
             }
         }
         for kind in kinds {
-            self.owners.insert(*kind, position);
+            let _: Option<usize> = self.owners.insert(*kind, position);
         }
         self.machines.insert(position, machine);
         Ok(())
     }
 
+    /// Whether no machine is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.machines.is_empty()
@@ -221,6 +227,7 @@ impl StateMachines {
         self.machines.iter().any(|machine| machine.holds_state())
     }
 
+    /// Whether a registered machine owns commands of `kind`.
     #[must_use]
     pub fn owns(&self, kind: CommandKind) -> bool {
         self.owners.contains_key(&kind)
@@ -250,6 +257,7 @@ impl StateMachines {
     }
 
     /// The op through which every committed command applied.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn applied_op(&self) -> u64 {
         self.applied_op
@@ -403,18 +411,29 @@ impl StateMachines {
     }
 }
 
+/// Why a machine was not registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationError {
+    /// A machine with the same id is already registered.
     DuplicateMachine(MachineId),
+    /// Another machine already owns one of the kinds.
     DuplicateOwner {
+        /// The kind that is owned twice.
         kind: CommandKind,
+        /// The machine that owns it already.
         owner: MachineId,
     },
+    /// The machine lists one kind more than once.
     DuplicateKind {
+        /// The machine being registered.
         machine: MachineId,
+        /// The kind it lists twice.
         kind: CommandKind,
     },
+    /// The partition already restored or applied an op, so a new machine
+    /// would miss commands that other replicas applied.
     AfterApply {
+        /// The op the registry is at.
         applied_op: u64,
     },
 }
@@ -442,28 +461,46 @@ impl fmt::Display for RegistrationError {
 
 impl std::error::Error for RegistrationError {}
 
+/// Why the machines did not apply a command, cut a snapshot or restore one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateMachineError {
+    /// The command's op is not above the last applied one.
     Reapplied {
+        /// The op of the command.
         op: u64,
+        /// The op through which the machines applied.
         applied_op: u64,
     },
+    /// No registered machine owns the command's kind.
     UnownedCommand {
+        /// The op of the command.
         op: u64,
+        /// The kind of the command.
         kind: CommandKind,
     },
+    /// The snapshot holds the state of a machine that is not registered.
     UnregisteredMachine {
+        /// The machine the snapshot names.
         id: MachineId,
     },
+    /// The snapshot was cut at another op than the checkpoint or install
+    /// that carries it.
     SnapshotOp {
+        /// The op of the checkpoint or install.
         expected: u64,
+        /// The op the snapshot was cut at.
         found: u64,
     },
+    /// The snapshot is above [`SNAPSHOT_BYTES_MAX`].
     SnapshotTooLarge {
+        /// Length of the snapshot in bytes.
         length: usize,
     },
+    /// A machine refused its part of the snapshot.
     Restore {
+        /// The machine that refused.
         id: MachineId,
+        /// Why it refused.
         source: MachineRestoreError,
     },
 }
@@ -499,6 +536,10 @@ impl fmt::Display for StateMachineError {
 impl std::error::Error for StateMachineError {}
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 pub mod tests {
     use super::*;
 

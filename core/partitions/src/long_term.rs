@@ -52,6 +52,7 @@
 use std::fmt;
 use std::slice::ChunksExact;
 use std::time::Duration;
+use std::vec::{Drain, Splice};
 
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_object_store::{ManifestSegment, SEGMENT_HASH_LEN};
@@ -182,6 +183,7 @@ impl TryFrom<&[u8]> for ReplaceSegments {
 /// `up_to_offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrimSegments {
+    /// The highest last offset a removed segment can have.
     pub up_to_offset: u64,
 }
 
@@ -212,7 +214,9 @@ impl TryFrom<&[u8]> for TrimSegments {
 /// carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectRegistration {
+    /// The first offset of the object.
     pub start_offset: u64,
+    /// The last offset of the object.
     pub end_offset: u64,
     /// When the primary registered it, in microseconds of its own clock.
     pub registered_at: u64,
@@ -279,6 +283,7 @@ impl TryFrom<&[u8]> for RegisterObject {
 /// same ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpireRegistrations {
+    /// Registrations made before this time expire, in microseconds.
     pub before: u64,
 }
 
@@ -305,7 +310,9 @@ impl TryFrom<&[u8]> for ExpireRegistrations {
 /// A command payload of another size than its kind has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PayloadSizeError {
+    /// Bytes in the payload.
     pub length: usize,
+    /// Bytes in a payload of the command's kind.
     pub expected: usize,
 }
 
@@ -344,6 +351,7 @@ fn decode_u64s<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {
 /// A command payload that is not one long-term segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentDecodeError {
+    /// Bytes in the payload.
     pub length: usize,
 }
 
@@ -362,6 +370,7 @@ impl std::error::Error for SegmentDecodeError {}
 /// A command payload that is not a [`TrimSegments`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrimDecodeError {
+    /// Bytes in the payload.
     pub length: usize,
 }
 
@@ -446,6 +455,7 @@ pub struct LongTermLog {
 }
 
 impl LongTermLog {
+    /// The segments in offset order.
     #[must_use]
     pub fn segments(&self) -> &[ManifestSegment] {
         &self.segments
@@ -586,7 +596,7 @@ impl LongTermLog {
         if concatenated(&self.segments[first..=last], merged.hash) != Some(merged) {
             return Applied::Refused;
         }
-        self.segments.splice(first..=last, [merged]);
+        let _: Splice<'_, _> = self.segments.splice(first..=last, [merged]);
         self.forget_settled();
         Applied::Changed
     }
@@ -597,7 +607,7 @@ impl LongTermLog {
         let removable = self.segments.len().saturating_sub(1);
         let ended = self.segments[..removable]
             .partition_point(|segment| segment.end_offset <= up_to_offset);
-        self.segments.drain(..ended);
+        let _: Drain<'_, ManifestSegment> = self.segments.drain(..ended);
         self.forget_settled();
         Applied::Changed
     }

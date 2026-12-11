@@ -28,7 +28,7 @@
 //! so no variant may encode a carrier assumption (no index, no framing).
 
 use crate::change_log::AppliedChange;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::consensus::{
     REJECTION_SECTION_LEN, RESULT_COUNT_LEN, write_rejection_section,
@@ -45,7 +45,7 @@ pub use iggy_binary_protocol::consensus::result_code;
 /// the next create. So the grants on a deleted id must go in the same apply, or
 /// they reach the stream or topic that reuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeletedResource {
+pub(crate) enum DeletedResource {
     Stream(usize),
     Topic { stream_id: usize, topic_id: usize },
 }
@@ -53,7 +53,7 @@ pub enum DeletedResource {
 /// A personal access token a committed delete removed, so the sessions it
 /// opened end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevokedToken {
+pub(crate) struct RevokedToken {
     pub user: WireUserKey,
     /// The op that created the token.
     pub token_id: u64,
@@ -67,7 +67,9 @@ pub struct RevokedToken {
 /// (error included) idempotently.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyReply {
+    /// The result code: zero for success, else the rejection.
     pub code: u32,
+    /// The typed reply payload, empty for a rejection.
     pub body: Bytes,
     /// The user whose sessions end. A local apply effect, recomputed from the
     /// committed operation on every replay and never part of the client reply
@@ -146,9 +148,10 @@ impl ApplyReply {
 
     /// Allocating form of [`Self::write_reply_body`]. The commit path uses the
     /// in-place writer; this stays for tests and ad-hoc callers.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn to_reply_body(&self) -> Bytes {
-        let mut buf = BytesMut::zeroed(self.reply_body_len());
+        let mut buf = bytes::BytesMut::zeroed(self.reply_body_len());
         self.write_reply_body(&mut buf);
         buf.freeze()
     }
@@ -162,11 +165,16 @@ impl ApplyReply {
 macro_rules! result_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident = $code:expr),* $(,)? }) => {
         $(#[$meta])*
+        #[doc = concat!("The result codes that the state machine commits for `", stringify!($name), "`.")]
         #[repr(u32)]
         #[derive(Copy, Clone, Eq, PartialEq, Debug)]
         pub enum $name {
+            /// Success.
             Ok = 0,
-            $($variant = $code,)*
+            $(
+                #[doc = concat!("Rejection with the `IggyError` code ", stringify!($code), ".")]
+                $variant = $code,
+            )*
         }
 
         impl From<$name> for u32 {
@@ -439,6 +447,11 @@ const CLUSTER_OPERATION_ACTIVE_CODE: u32 = 15002;
 /// code). Enriched internal ops map to their client-op enum; ops with no result
 /// section (partition plane) return `true`.
 #[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the operations named here have a result enum, and every other operation \
+              of the protocol commits no result section, so any code passes"
+)]
 pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
     // The in-apply RBAC gate can deny any control-plane op, committing a no-op,
     // so accept its code globally rather than per-op enum.
@@ -930,8 +943,23 @@ mod tests {
     // most variants are fieldful, which `as` cannot cast, hence `as_code`'s
     // pointer read.)
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn given_result_discriminants_then_match_iggy_error_codes() {
+        let stream_not_found = assert_stream_codes();
+        let topic_not_found = assert_topic_codes();
+        assert_partition_codes();
+        assert_option_codes();
+        assert_user_codes();
+        assert_consumer_group_codes(stream_not_found, topic_not_found);
+        assert_ceiling_codes();
+
+        // Unauthorized (41) - the global in-apply RBAC denial code.
+        assert_eq!(UNAUTHORIZED_CODE, IggyError::Unauthorized.as_code());
+        // LifecycleBusy (88) and InvalidCommand (3) - the lifecycle gate codes.
+        assert_eq!(LIFECYCLE_BUSY_CODE, IggyError::LifecycleBusy.as_code());
+        assert_eq!(INVALID_COMMAND_CODE, IggyError::InvalidCommand.as_code());
+    }
+
+    fn assert_stream_codes() -> u32 {
         let id = Identifier::default;
 
         // StreamIdNotFound (1009).
@@ -991,6 +1019,11 @@ mod tests {
             u32::from(UpdateStreamResult::NameAlreadyExists),
             stream_name_exists
         );
+        stream_not_found
+    }
+
+    fn assert_topic_codes() -> u32 {
+        let id = Identifier::default;
 
         // TopicIdNotFound (2010).
         let topic_not_found = IggyError::TopicIdNotFound(id(), id()).as_code();
@@ -1034,6 +1067,11 @@ mod tests {
             u32::from(UpdateTopicResult::InvalidTopicSize),
             IggyError::InvalidTopicSize(MaxTopicSize::default(), IggyByteSize::default()).as_code(),
         );
+        topic_not_found
+    }
+
+    fn assert_partition_codes() {
+        let id = Identifier::default;
 
         // InvalidPartitionsCount (2019).
         assert_eq!(
@@ -1065,7 +1103,9 @@ mod tests {
             u32::from(TruncatePartitionResult::PartitionNotFound),
             IggyError::PartitionNotFound(0, id(), id()).as_code(),
         );
+    }
 
+    fn assert_option_codes() {
         // InvalidOptionValue (4042) / OptionsBlockTooLarge (4043).
         let too_large = IggyError::OptionsBlockTooLarge(String::new()).as_code();
         assert_eq!(
@@ -1121,7 +1161,9 @@ mod tests {
             u32::from(UpdateTopicResult::OptionNotUpdatable),
             IggyError::OptionNotUpdatable(String::new()).as_code()
         );
+    }
 
+    fn assert_user_codes() {
         // UserAlreadyExists (46) - also stands in for username-already-exists.
         let user_exists = IggyError::UserAlreadyExists.as_code();
         assert_eq!(u32::from(CreateUserResult::UserAlreadyExists), user_exists);
@@ -1196,6 +1238,10 @@ mod tests {
             u32::from(CreatePersonalAccessTokenResult::InvalidExpiry),
             IggyError::InvalidPersonalAccessTokenExpiry.as_code(),
         );
+    }
+
+    fn assert_consumer_group_codes(stream_not_found: u32, topic_not_found: u32) {
+        let id = Identifier::default;
 
         // ConsumerGroupNameAlreadyExists (5004) / ConsumerGroupIdNotFound (5000).
         assert_eq!(
@@ -1251,7 +1297,9 @@ mod tests {
             u32::from(LeaveConsumerGroupResult::ConsumerGroupMemberNotFound),
             IggyError::ConsumerGroupMemberNotFound(0, id(), id()).as_code(),
         );
+    }
 
+    fn assert_ceiling_codes() {
         // Namespace ceilings. 1020 and 2021 sit above gaps left by retired
         // variants that shipped SDK tables still map, so a renumber here is the
         // drift this test exists to catch.
@@ -1281,11 +1329,5 @@ mod tests {
             u32::from(TruncatePartitionResult::HistoryChanged),
             IggyError::PartitionHistoryChanged.as_code(),
         );
-
-        // Unauthorized (41) - the global in-apply RBAC denial code.
-        assert_eq!(UNAUTHORIZED_CODE, IggyError::Unauthorized.as_code());
-        // LifecycleBusy (88) and InvalidCommand (3) - the lifecycle gate codes.
-        assert_eq!(LIFECYCLE_BUSY_CODE, IggyError::LifecycleBusy.as_code());
-        assert_eq!(INVALID_COMMAND_CODE, IggyError::InvalidCommand.as_code());
     }
 }

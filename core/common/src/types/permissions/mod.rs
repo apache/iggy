@@ -15,5 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod permissions_global;
-pub(crate) mod personal_access_token;
+pub mod permissions_global;
+pub mod personal_access_token;

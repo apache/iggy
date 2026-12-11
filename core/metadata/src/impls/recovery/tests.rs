@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use super::*;
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
@@ -168,12 +175,12 @@ fn make_prepare_with_commit(op: u64, commit: u64, body_size: usize) -> Message<P
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..HEADER_SIZE],
     );
-    header.size = total_size as u32;
+    header.size = u32::try_from(total_size).unwrap();
     header.command = Command::Prepare;
     header.op = op;
     header.commit = commit;
     header.operation = Operation::CreateStream;
-    header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
+    header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
     header.checksum_body = checksum_body;
     Message::try_from(buffer).unwrap()
 }
@@ -206,7 +213,7 @@ fn make_client_prepare(
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..HEADER_SIZE],
     );
-    header.size = total_size as u32;
+    header.size = u32::try_from(total_size).unwrap();
     header.command = Command::Prepare;
     header.op = op;
     header.commit = op.saturating_sub(1);
@@ -215,7 +222,7 @@ fn make_client_prepare(
     header.user_id = user_id;
     header.request = request;
     header.session = 1;
-    header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
+    header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
     header.checksum_body = checksum_body;
     Message::try_from(buffer).unwrap()
 }
@@ -670,7 +677,9 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
         let certificate = HistoryCertificate::new(
             CERTIFIED_VIEW,
             BINDING,
-            messages[BINDING as usize - 1].header().checksum,
+            messages[usize::try_from(BINDING).unwrap() - 1]
+                .header()
+                .checksum,
         );
         let adopted = consensus::AdoptedView {
             view: ANNOUNCED_VIEW,
@@ -696,13 +705,13 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
             let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
                 .await
                 .unwrap();
-            for prepare in &messages[..COMMITTED as usize] {
+            for prepare in &messages[..usize::try_from(COMMITTED).unwrap()] {
                 if Some(prepare.header().op) != missing_op {
                     journal.append(prepare.clone()).await.unwrap();
                 }
             }
             // A resident tail with a different identity must still be discarded.
-            let mut divergent = messages[ANNOUNCED_HEAD as usize - 1].clone();
+            let mut divergent = messages[usize::try_from(ANNOUNCED_HEAD).unwrap() - 1].clone();
             let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
                 &mut divergent.as_mut_slice()[..HEADER_SIZE],
             );
@@ -733,19 +742,29 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
             );
             let retained = recovered
                 .journal
-                .entry(messages[COMMITTED as usize - 1].header())
+                .entry(messages[usize::try_from(COMMITTED).unwrap() - 1].header())
                 .await
                 .unwrap();
             assert_eq!(
                 retained.as_slice(),
-                messages[COMMITTED as usize - 1].as_slice()
+                messages[usize::try_from(COMMITTED).unwrap() - 1].as_slice()
             );
-            assert!(recovered.journal.header(ANNOUNCED_HEAD as usize).is_none());
+            assert!(
+                recovered
+                    .journal
+                    .header(usize::try_from(ANNOUNCED_HEAD).unwrap())
+                    .is_none()
+            );
             // A retained body beyond a gap cannot establish the replay commit point.
             assert_eq!(recovered.last_applied_op, Some(expected_applied));
             assert_eq!(recovered.chain_break_op, expected_chain_break);
             if let Some(missing) = missing_op {
-                assert!(recovered.journal.header(missing as usize).is_none());
+                assert!(
+                    recovered
+                        .journal
+                        .header(usize::try_from(missing).unwrap())
+                        .is_none()
+                );
             }
             assert_eq!(
                 recovered
@@ -1245,7 +1264,12 @@ async fn recover_rebuilds_client_table_from_wal() {
         RequestStatus::Duplicate(cached) => {
             assert_eq!(cached.header().request, 1, "retry replays the cached reply");
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(
         matches!(
@@ -1330,7 +1354,6 @@ async fn recover_retains_the_logout_result_and_ended_session() {
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_reused_user_id_when_pending_operations_commit_should_reject_the_old_session() {
     const CLIENT: u128 = 1;
     const ROOT_CLIENT: u128 = 2;
@@ -1793,7 +1816,6 @@ async fn given_revoked_user_when_replaying_wal_should_preserve_session_revocatio
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_token_delete_and_a_self_password_change_when_replaying_wal_should_end_the_sessions_live_apply_ended()
  {
     const CLIENT: u128 = 0x21;
@@ -2091,7 +2113,6 @@ async fn given_a_token_delete_and_a_self_password_change_when_replaying_wal_shou
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_should_rebuild_the_live_change_log()
  {
     const ROOT_CLIENT: u128 = 0x10;

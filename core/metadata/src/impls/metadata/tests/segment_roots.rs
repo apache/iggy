@@ -27,7 +27,6 @@ fn segment_refusal(refusal: SnapshotError, expected_path: &Path) -> SnapshotErro
 
 /// Boots the directory of `checkpoint`, which must refuse, and fails if
 /// the boot changed a file. Returns the refusal.
-#[allow(clippy::future_not_send)]
 async fn refused_boot(checkpoint: &SegmentedCheckpoint) -> RecoveryError {
     let before = checkpoint.files();
     let refused = recover_checkpoint(checkpoint.directory.path())

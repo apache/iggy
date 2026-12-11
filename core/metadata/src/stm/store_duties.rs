@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The replicated store duties: which node claims the store root of the
+//! cluster, and which nodes settled the objects they wrote there. A node
+//! with a duty keeps its metadata vote.
+
 use crate::applied_frontier::AppliedFrontier;
 use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
@@ -43,9 +47,12 @@ pub struct StoreDuties {
     pub releases: BTreeMap<u8, StoreRelease>,
 }
 
+/// The claim of one node on the store root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreClaim {
+    /// The node that holds the claim.
     pub node: u8,
+    /// The disk `node` ran on when the claim passed to it.
     pub incarnation: StorageIncarnation,
     /// The node a planned transfer hands the claim to, until it commits.
     pub successor: Option<u8>,
@@ -53,8 +60,10 @@ pub struct StoreClaim {
     pub revision: u64,
 }
 
+/// The record that a node settled the store objects it wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreRelease {
+    /// The disk the node ran on when it settled them.
     pub incarnation: StorageIncarnation,
     /// The node that took over the objects left behind, `None` when none were.
     pub successor: Option<u8>,
@@ -139,7 +148,7 @@ impl ClusterState {
                 });
             }
             (WireStoreDuty::ObjectsSettled { successor }, _) => {
-                self.store.releases.insert(
+                let _: Option<StoreRelease> = self.store.releases.insert(
                     node,
                     StoreRelease {
                         incarnation,
@@ -173,28 +182,28 @@ impl ClusterState {
                 && !self.stores_copies(node, static_roster, streams))
     }
 
-    /// The store duty report `node` owes now: its claim once its check
+    /// The store duty report `reporter` owes now: its claim once its check
     /// `verified` the root, the claim's release once a successor is named, the
     /// transfer to itself of a leaving owner's claim as the caught-up metadata
     /// `primary`, or, leaving with no copy, its settled objects.
     #[must_use]
     pub fn store_duty_report(
         &self,
-        node: u8,
+        reporter: u8,
         static_roster: u32,
         streams: &StreamsInner,
         verified: bool,
         primary: bool,
         frontier: &AppliedFrontier,
     ) -> Option<WireStoreDuty> {
-        let fenced = self.fences_store_writes(node, static_roster, streams);
+        let fenced = self.fences_store_writes(reporter, static_roster, streams);
         let idle = frontier.fence_store_mutations(fenced);
         let leaving = |node| self.leaving_nodes() & node_mask(&[node]) != 0;
         match self.store.claim {
-            None if verified && self.store_claimer(static_roster) == Some(node) => {
+            None if verified && self.store_claimer(static_roster) == Some(reporter) => {
                 Some(WireStoreDuty::Claimed)
             }
-            Some(claim) if claim.node == node => claim
+            Some(claim) if claim.node == reporter => claim
                 .successor
                 .filter(|_| verified)
                 .map(|_| WireStoreDuty::ClaimReleased),
@@ -203,18 +212,19 @@ impl ClusterState {
                     && verified
                     && primary
                     && leaving(claim.node)
-                    && !leaving(node) =>
+                    && !leaving(reporter) =>
             {
                 Some(WireStoreDuty::TransferClaim)
             }
             _ if fenced
                 && idle
-                && leaving(node)
-                && self.store_duty(node, static_roster, streams) == Some(StoreDuty::Objects) =>
+                && leaving(reporter)
+                && self.store_duty(reporter, static_roster, streams)
+                    == Some(StoreDuty::Objects) =>
             {
                 let heirs = self.metadata_voters(static_roster)
                     & !self.leaving_nodes()
-                    & !node_mask(&[node]);
+                    & !node_mask(&[reporter]);
                 Some(WireStoreDuty::ObjectsSettled {
                     successor: u8::try_from(heirs.trailing_zeros())
                         .ok()
@@ -276,10 +286,10 @@ impl ClusterState {
     /// No object of `replica` is left, so its heir is done with them and the
     /// nodes that handed theirs to `replica` hand them to that heir.
     fn end_namespace_duty(&mut self, replica: u8) {
-        let Some(release) = self.store.releases.get_mut(&replica) else {
+        let Some(replica_release) = self.store.releases.get_mut(&replica) else {
             return;
         };
-        let heir = release.successor.take();
+        let heir = replica_release.successor.take();
         for release in self.store.releases.values_mut() {
             if release.successor == Some(replica) {
                 release.successor = heir;
@@ -297,6 +307,7 @@ impl ClusterState {
         )
     }
 
+    /// Disk incarnation recorded for a node slot.
     #[must_use]
     pub fn node_disk(&self, node: u8) -> Option<StorageIncarnation> {
         self.storage_incarnation(node, u32::MAX)
@@ -356,6 +367,12 @@ impl From<StoreDuty> for ManageClusterResult {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::{AppliedFrontier, StoreClaim, StoreDuty, StoreRelease};
     use crate::stm::cluster::tests::{

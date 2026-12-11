@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Release activation barriers and evidence of the release level reached by a partition.
+
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
@@ -28,25 +30,36 @@ use crate::state_machine::{
     SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
 };
 
+/// Command kind that orders a release activation barrier on a partition.
 pub const RELEASE_ACTIVATION: CommandKind = CommandKind(12);
 pub(crate) const RELEASE_ACTIVATION_MACHINE: MachineId = MachineId(6);
 const BARRIER_BYTES: usize = 5 * size_of::<u64>() + 2 * size_of::<u32>() + 32;
 const CROSSING_BYTES: usize = BARRIER_BYTES + size_of::<u64>() + size_of::<u128>();
 const INITIALIZED_BYTES: usize = 4 * size_of::<u64>() + size_of::<u32>();
 
+/// Release change authorized by metadata for one partition configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseActivationBarrier {
+    /// Metadata op that started the activation.
     pub generation: u64,
+    /// Metadata op that authorized dispatch of the barrier.
     pub authorized_op: u64,
+    /// Namespace of the target partition.
     pub namespace: u64,
+    /// Creation revision of the target partition.
     pub incarnation: u64,
+    /// Epoch of the partition configuration that must cross the barrier.
     pub configuration_epoch: u64,
+    /// Release level before the crossing.
     pub source_level: u32,
+    /// Release level established by the crossing.
     pub target_level: u32,
+    /// Digest of the inventory that metadata authorized.
     pub inventory_digest: [u8; 32],
 }
 
 impl ReleaseActivationBarrier {
+    /// Decode an activation command after checking its kind and barrier fields.
     #[must_use]
     pub fn from_command(command: MachineCommand<'_>) -> Option<Self> {
         (command.kind == RELEASE_ACTIVATION)
@@ -96,10 +109,14 @@ impl ReleaseActivationBarrier {
     }
 }
 
+/// A partition barrier paired with the committed prepare that crossed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurableReleaseActivationBarrier {
+    /// Authorized release change recorded by the partition.
     pub barrier: ReleaseActivationBarrier,
+    /// Partition op that applied the barrier.
     pub op: u64,
+    /// Checksum of the prepare at that op.
     pub checksum: u128,
 }
 
@@ -121,18 +138,27 @@ impl DurableReleaseActivationBarrier {
     }
 }
 
+/// Published release level inherited by a newly initialized partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InitializedReleaseFloor {
+    /// Generation of the activation that published the level.
     pub generation: u64,
+    /// Metadata op that published the release level.
     pub published_op: u64,
+    /// Namespace of the partition inheriting the level.
     pub namespace: u64,
+    /// Creation revision of the partition.
     pub incarnation: u64,
+    /// Published release level.
     pub level: u32,
 }
 
+/// Minimum release level and its evidence for a partition incarnation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionReleaseFloor {
+    /// The partition inherited the published level when it was created.
     Initialized(InitializedReleaseFloor),
+    /// The partition applied a barrier in its own log.
     Crossed(DurableReleaseActivationBarrier),
 }
 
@@ -292,6 +318,7 @@ pub(crate) fn release_part(snapshot: Option<&StateMachineSnapshot>) -> Option<&[
 }
 
 impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
+    /// Build a barrier request if this partition can apply it in its current configuration.
     #[must_use]
     pub fn release_activation_request(
         &self,
@@ -313,6 +340,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             .ok()
     }
 
+    /// Return the applied barrier once a durable checkpoint covers its op.
     #[must_use]
     pub fn durable_release_activation_barrier(&self) -> Option<DurableReleaseActivationBarrier> {
         if self.fatal.is_some() || self.requires_state_transfer() {
@@ -334,6 +362,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             .floor
     }
 
+    /// Install an inherited floor on an empty partition or require recovery to prove the expected floor.
     pub fn enforce_release_floor(&mut self, expected: PartitionReleaseFloor) {
         if self.local_release_floor_is_current(expected) {
             return;

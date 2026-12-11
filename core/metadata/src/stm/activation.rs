@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Initial release level before the first activation completes.
 pub const SOURCE_RELEASE_LEVEL: u32 = 1;
+/// Highest release level this implementation can activate.
 pub const TARGET_RELEASE_LEVEL: u32 = 2;
 
 const HISTORY_ENTRIES: usize = MAX_CLUSTER_OPERATIONS * u32::BITS as usize;
@@ -39,50 +41,76 @@ const METADATA: ActivationGroupKey = ActivationGroupKey {
     configuration_epoch: 0,
 };
 
+/// Identity of a group configuration captured in the activation inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ActivationGroupKey {
+    /// Packed partition namespace or the metadata group.
     pub namespace: u64,
+    /// Creation revision of the partition, zero for metadata.
     pub incarnation: u64,
+    /// Configuration epoch when the inventory was frozen.
     pub configuration_epoch: u64,
 }
 
+/// Duty that requires a disk to participate in the activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivationRole {
+    /// A voting member of the group.
     Voter,
+    /// An admitted learner of the metadata group.
     Learner,
+    /// The store claimant included in the metadata barrier.
     Store,
 }
 
+/// A node and disk required to cross a group barrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationBinding {
+    /// Cluster node slot.
     pub slot: u8,
+    /// Storage incarnation bound to that slot.
     pub disk: StorageIncarnation,
+    /// Duty that includes this disk in the group.
     pub role: ActivationRole,
 }
 
+/// Identity of a committed barrier in a group log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationBarrier {
+    /// Op of the barrier prepare.
     pub op: u64,
+    /// Checksum of the barrier prepare.
     pub checksum: u128,
 }
 
+/// Evidence from one participant that its group barrier is durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationReceipt {
+    /// Group configuration that crossed the barrier.
     pub group: ActivationGroupKey,
+    /// Slot of the reporting participant.
     pub slot: u8,
+    /// Incarnation of the reporting disk.
     pub disk: StorageIncarnation,
+    /// Group op of the durable barrier.
     pub barrier_op: u64,
+    /// Checksum of the prepare at the barrier op.
     pub barrier_checksum: u128,
 }
 
+/// Frozen group membership and durable crossing evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationGroup {
+    /// Participants whose receipts are required.
     pub participants: Vec<ActivationBinding>,
+    /// Barrier that all receipts for the group must match.
     pub barrier: Option<ActivationBarrier>,
+    /// Bit mask of node slots with accepted receipts.
     pub crossed_slots: u32,
 }
 
 impl ActivationGroup {
+    /// Whether every required disk has acknowledged the same barrier.
     #[must_use]
     pub fn all_crossed(&self) -> bool {
         self.barrier.is_some()
@@ -139,47 +167,73 @@ impl ActivationGroup {
     }
 }
 
+/// Committed phase of the activation operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivationPhase {
+    /// The inventory is frozen and cancellation is still possible.
     Intent,
+    /// Metadata has authorized the dispatch of group barriers.
     DispatchAuthorized,
+    /// All groups crossed and metadata published the target level.
     Complete,
+    /// The operation was cancelled before dispatch.
     Cancelled,
 }
 
 impl ActivationPhase {
+    /// Whether the operation can still authorize or record crossings.
     #[must_use]
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Intent | Self::DispatchAuthorized)
     }
 }
 
+/// Identity and revision that distinguish a request from a conflicting retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationRequest {
+    /// Identifier retained across retries.
     pub request_id: u128,
+    /// Membership revision supplied by the requester.
     pub expected_revision: u64,
 }
 
+/// Replicated record of a release change and its frozen inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationOperation {
+    /// Metadata op that created this activation.
     pub generation: u64,
+    /// Request that started the activation.
     pub request: ActivationRequest,
+    /// Cluster release level before this operation.
     pub source_level: u32,
+    /// Release level to publish on completion.
     pub target_level: u32,
+    /// Last committed phase.
     pub phase: ActivationPhase,
+    /// Namespace revision used to construct the inventory.
     pub catalog_revision: u64,
+    /// Bit mask of the static node slots at the start of activation.
     pub static_roster: u32,
+    /// Time the intent was created, in microseconds.
     pub created_at_us: u64,
+    /// Most recent metadata op that changed this record.
     pub updated_op: u64,
+    /// Metadata op that authorized dispatch, once committed.
     pub dispatch_authorized_op: Option<u64>,
+    /// Inventory digest recorded when dispatch was authorized.
     pub dispatch_inventory_digest: Option<[u8; 32]>,
+    /// Frozen group configurations and their crossing receipts.
     pub groups: BTreeMap<ActivationGroupKey, ActivationGroup>,
+    /// Store claim and release records captured with the inventory.
     pub store: StoreDuties,
+    /// Store duties owed by each participating node.
     pub store_duties: BTreeMap<u8, StoreDuty>,
+    /// Request that cancelled the operation, if any.
     pub cancellation: Option<ActivationRequest>,
 }
 
 impl ActivationOperation {
+    /// Digest identifying the frozen inventory used to authorize dispatch.
     #[must_use]
     pub fn inventory_digest(&self) -> [u8; 32] {
         self.dispatch_inventory_digest
@@ -189,52 +243,58 @@ impl ActivationOperation {
     fn compute_inventory_digest(&self) -> [u8; 32] {
         let mut hash =
             blake3::Hasher::new_derive_key("apache.iggy release activation inventory v1");
-        hash.update(&self.generation.to_le_bytes());
-        hash.update(&self.request.request_id.to_le_bytes());
-        hash.update(&self.request.expected_revision.to_le_bytes());
-        hash.update(&self.source_level.to_le_bytes());
-        hash.update(&self.target_level.to_le_bytes());
-        hash.update(&self.catalog_revision.to_le_bytes());
-        hash.update(&self.static_roster.to_le_bytes());
-        hash.update(&(self.groups.len() as u64).to_le_bytes());
+        let _: &mut blake3::Hasher = hash
+            .update(&self.generation.to_le_bytes())
+            .update(&self.request.request_id.to_le_bytes())
+            .update(&self.request.expected_revision.to_le_bytes())
+            .update(&self.source_level.to_le_bytes())
+            .update(&self.target_level.to_le_bytes())
+            .update(&self.catalog_revision.to_le_bytes())
+            .update(&self.static_roster.to_le_bytes())
+            .update(&(self.groups.len() as u64).to_le_bytes());
         for (key, group) in &self.groups {
-            hash.update(&key.namespace.to_le_bytes());
-            hash.update(&key.incarnation.to_le_bytes());
-            hash.update(&key.configuration_epoch.to_le_bytes());
-            hash.update(&(group.participants.len() as u64).to_le_bytes());
+            let _: &mut blake3::Hasher = hash
+                .update(&key.namespace.to_le_bytes())
+                .update(&key.incarnation.to_le_bytes())
+                .update(&key.configuration_epoch.to_le_bytes())
+                .update(&(group.participants.len() as u64).to_le_bytes());
             for member in &group.participants {
                 let role = match member.role {
                     ActivationRole::Voter => 0,
                     ActivationRole::Learner => 1,
                     ActivationRole::Store => 2,
                 };
-                hash.update(&[member.slot, role]);
-                hash.update(&u128::from(member.disk).to_le_bytes());
+                let _: &mut blake3::Hasher = hash
+                    .update(&[member.slot, role])
+                    .update(&u128::from(member.disk).to_le_bytes());
             }
         }
         if let Some(claim) = self.store.claim {
-            hash.update(&[1, claim.node, claim.successor.unwrap_or(u8::MAX)]);
-            hash.update(&u128::from(claim.incarnation).to_le_bytes());
-            hash.update(&claim.revision.to_le_bytes());
+            let _: &mut blake3::Hasher = hash
+                .update(&[1, claim.node, claim.successor.unwrap_or(u8::MAX)])
+                .update(&u128::from(claim.incarnation).to_le_bytes())
+                .update(&claim.revision.to_le_bytes());
         } else {
-            hash.update(&[0]);
+            let _: &mut blake3::Hasher = hash.update(&[0]);
         }
-        hash.update(&(self.store.releases.len() as u64).to_le_bytes());
+        let _: &mut blake3::Hasher = hash.update(&(self.store.releases.len() as u64).to_le_bytes());
         for (slot, release) in &self.store.releases {
-            hash.update(&[*slot, release.successor.unwrap_or(u8::MAX)]);
-            hash.update(&u128::from(release.incarnation).to_le_bytes());
+            let _: &mut blake3::Hasher = hash
+                .update(&[*slot, release.successor.unwrap_or(u8::MAX)])
+                .update(&u128::from(release.incarnation).to_le_bytes());
         }
-        hash.update(&(self.store_duties.len() as u64).to_le_bytes());
+        let _: &mut blake3::Hasher = hash.update(&(self.store_duties.len() as u64).to_le_bytes());
         for (slot, duty) in &self.store_duties {
             let duty = match duty {
                 StoreDuty::Claim => 0,
                 StoreDuty::Objects => 1,
             };
-            hash.update(&[*slot, duty]);
+            let _: &mut blake3::Hasher = hash.update(&[*slot, duty]);
         }
         *hash.finalize().as_bytes()
     }
 
+    /// Metadata group in the frozen inventory.
     #[must_use]
     pub fn metadata_group(&self) -> Option<&ActivationGroup> {
         self.groups
@@ -242,6 +302,7 @@ impl ActivationOperation {
             .find_map(|(key, group)| (key.namespace == METADATA_GROUP).then_some(group))
     }
 
+    /// First voter of the frozen metadata group, used as the operation subject.
     #[must_use]
     pub fn subject_node(&self) -> Option<u8> {
         self.metadata_group()?
@@ -267,7 +328,14 @@ impl ActivationOperation {
             WireClusterAction::CancelAdmission { operation_id } => {
                 self.generation == *operation_id && self.cancellation == Some(request)
             }
-            _ => false,
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::EvacuateNode { .. }
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::ReplaceNode { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. } => false,
         }
     }
 
@@ -340,41 +408,68 @@ impl ActivationOperation {
                         && request.request_id != self.request.request_id
                         && request.expected_revision >= self.generation
                 }),
-                _ => self.cancellation.is_none(),
+                ActivationPhase::Intent
+                | ActivationPhase::DispatchAuthorized
+                | ActivationPhase::Complete => self.cancellation.is_none(),
             }
     }
 }
 
+/// Space used and reserved in the bounded activation history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationCapacity {
+    /// Number of occupied history entries.
     pub used: usize,
+    /// Entries reserved for progress on recorded operations.
     pub reserved: usize,
+    /// Entries available after reservations.
     pub remaining: usize,
+    /// Upper bound on the bytes occupied by recorded entries.
     pub used_bytes_upper_bound: usize,
+    /// Upper bound on the bytes reserved for outstanding entries.
     pub reserved_bytes_upper_bound: usize,
+    /// Available history capacity in bytes.
     pub remaining_bytes: usize,
 }
 
+/// Reason a requested activation transition cannot be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationError {
+    /// The requested source level differs from the published level.
     LevelMismatch,
+    /// The source and target do not form a supported release step.
     InvalidLevels,
+    /// Another activation is still in progress.
     OperationActive,
+    /// The identified membership operation must finish first.
     Membership(u64),
+    /// The identified lifecycle operation must finish first.
     Lifecycle(u64),
+    /// Store ownership is moving to the identified successor.
     StoreTransfer(u8),
+    /// The catalog requires store data but has no recorded store claimant.
     StoreAuthorityUnknown,
+    /// The named slot lacks the expected bound disk.
     MissingDisk(u8),
+    /// The captured inventory is inconsistent.
     InvalidInventory,
+    /// The activation would exceed the history capacity.
     HistoryFull,
+    /// The requested generation has no retained record.
     OperationNotFound,
+    /// Barrier dispatch was authorized before the cancellation request.
     DispatchAuthorized,
+    /// The requested transition is invalid in the current phase.
     OutOfOrder,
+    /// The reported digest differs from the frozen inventory.
     InventoryMismatch,
+    /// The reported participant or its barrier differs from the frozen group.
     ReceiptMismatch,
+    /// At least one group still lacks a required crossing.
     Incomplete,
 }
 
+/// Bounded history of release activations and the current operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationState {
     operations: BTreeMap<u64, ActivationOperation>,
@@ -382,17 +477,20 @@ pub struct ActivationState {
 }
 
 impl ActivationState {
+    /// Whether the history and its active operation are both empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty() && self.active.is_none()
     }
 
+    /// Published cluster release level.
     #[must_use]
     pub fn level(&self) -> u32 {
         self.published()
             .map_or(SOURCE_RELEASE_LEVEL, |operation| operation.target_level)
     }
 
+    /// Most recent operation that published its target level.
     #[must_use]
     pub fn published(&self) -> Option<&ActivationOperation> {
         self.operations
@@ -401,6 +499,7 @@ impl ActivationState {
             .find(|operation| operation.phase == ActivationPhase::Complete)
     }
 
+    /// Whether a recorded metadata barrier requires the activated snapshot format.
     #[must_use]
     pub fn requires_activated_snapshot(&self) -> bool {
         self.operations.values().rev().any(|operation| {
@@ -410,11 +509,13 @@ impl ActivationState {
         })
     }
 
+    /// Operation currently coordinating a release change.
     #[must_use]
     pub fn active(&self) -> Option<&ActivationOperation> {
         self.active.and_then(|id| self.operation(id))
     }
 
+    /// Most recent retained operation, including a cancelled one.
     #[must_use]
     pub fn latest(&self) -> Option<&ActivationOperation> {
         self.operations
@@ -422,11 +523,13 @@ impl ActivationState {
             .map(|(_, operation)| operation)
     }
 
+    /// Retained operation identified by its generation.
     #[must_use]
     pub fn operation(&self, generation: u64) -> Option<&ActivationOperation> {
         self.operations.get(&generation)
     }
 
+    /// Operation associated with a start or cancellation request.
     #[must_use]
     pub fn operation_of_request(&self, request_id: u128) -> Option<&ActivationOperation> {
         self.operations.values().find(|operation| {
@@ -437,6 +540,7 @@ impl ActivationState {
         })
     }
 
+    /// Used, reserved and remaining capacity across retained operations.
     #[must_use]
     pub fn capacity(&self) -> ActivationCapacity {
         let (used, reserved) = self
@@ -499,10 +603,11 @@ impl ActivationState {
             return Err(ActivationError::HistoryFull);
         }
         for generation in discard {
-            self.operations.remove(&generation);
+            let _discarded = self.operations.remove(&generation);
         }
         let generation = operation.generation;
-        self.operations.insert(generation, operation);
+        let previous = self.operations.insert(generation, operation);
+        debug_assert!(previous.is_none());
         self.active = Some(generation);
         Ok(generation)
     }
@@ -742,7 +847,7 @@ impl ClusterState {
             return Err(ActivationError::HistoryFull);
         }
         let static_members = static_members(roster);
-        let (key, metadata) = self.inventory_metadata(&static_members, roster)?;
+        let (metadata_key, metadata) = self.inventory_metadata(&static_members, roster)?;
         let mut charged = 3
             + self.store.releases.len()
             + usize::from(self.store.claim.is_some())
@@ -750,7 +855,7 @@ impl ClusterState {
         if charged > HISTORY_ENTRIES {
             return Err(ActivationError::HistoryFull);
         }
-        let mut groups = BTreeMap::from([(key, metadata)]);
+        let mut groups = BTreeMap::from([(metadata_key, metadata)]);
         for (_, stream) in &streams.items {
             for (_, topic) in &stream.topics {
                 for partition in &topic.partitions {
@@ -898,14 +1003,14 @@ impl StreamsSnapshot {
             return Err(invalid());
         }
         let roster = static_members(operation.static_roster);
-        let (key, group) = self
+        let (metadata_key, metadata_group) = self
             .cluster
             .inventory_metadata(&roster, operation.static_roster)
             .map_err(|_| invalid())?;
         if !operation
             .groups
-            .get(&key)
-            .is_some_and(|stored| stored.participants == group.participants)
+            .get(&metadata_key)
+            .is_some_and(|stored| stored.participants == metadata_group.participants)
         {
             return Err(invalid());
         }

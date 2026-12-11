@@ -51,6 +51,7 @@ pub trait SystemClient {
     async fn describe_options(&self, scope: OptionsScope) -> Result<Vec<OptionSpec>, IggyError>;
     /// Ping the server to check if it's alive.
     async fn ping(&self) -> Result<(), IggyError>;
+    /// The interval between the pings that keep the connection alive.
     async fn heartbeat_interval(&self) -> NonZeroIggyDuration;
     /// Re-sync the cached consumer-group assignments from the coordinator.
     ///

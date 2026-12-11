@@ -619,9 +619,21 @@ fn commit_at<R: StateHandler<State = StreamsInner>>(
     );
 }
 
+/// What one draw of `random` picks from the live catalog for the random
+/// ops. Each target is `None` when the catalog has nothing of its kind.
+struct RandomTargets {
+    stream: Option<usize>,
+    topic: Option<(usize, usize)>,
+    /// `(stream id, topic id, partition id, created revision, watermark)`.
+    partition: Option<(usize, usize, usize, u64, u64)>,
+    /// `(stream id, topic id, group id, client id of a member)`.
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    pending: Option<(usize, usize, usize, InstallConsumerGroupOwnerRequest)>,
+    rewrap: Option<(usize, u64, WrapSet, WrapSet)>,
+}
+
 /// Runs op `kind` of [`RANDOM_OP_KINDS`] on a target `random` picks from
 /// the live catalog, so most ops apply. Does nothing without a target.
-#[allow(clippy::too_many_lines)]
 fn apply_random_op(
     inner: &mut StreamsInner,
     kind: usize,
@@ -630,6 +642,36 @@ fn apply_random_op(
     old_key: &ServerKeyContext,
     rotated_key: &ServerKeyContext,
 ) {
+    let targets = random_targets(inner, random, rotated_key);
+    match kind {
+        0 => random_create_stream(inner, random, step, old_key),
+        1 => random_update_stream(inner, targets.stream, step),
+        2 => random_delete_stream(inner, targets.stream, step),
+        3 => random_create_topic(inner, targets.stream, random, step),
+        4 => random_update_topic(inner, targets.topic, step),
+        5 => random_rewrap_stream_keys(inner, targets.rewrap, step),
+        6 => random_begin_topic_delete(inner, targets.topic, step),
+        7 => random_create_partition(inner, targets.topic, step),
+        8 => random_delete_partition(inner, targets.partition, step),
+        9 => random_truncate_partition(inner, targets.partition, random, step),
+        10 => random_record_retirement_debt(inner, targets.partition, step),
+        11 => random_create_group(inner, targets.topic, step),
+        12 => random_delete_group(inner, targets.group, step),
+        13 => random_join_group(inner, targets.group, random, step),
+        14 => random_leave_group(inner, targets.group, step),
+        15 => random_remove_group_members(inner, targets.group, random, step),
+        16 => random_complete_revocation(inner, targets.pending, step),
+        17 => random_refresh_session(inner, targets.group, step),
+        18 => random_complete_lifecycle(inner, step),
+        _ => unreachable!("no op kind {kind}"),
+    }
+}
+
+fn random_targets(
+    inner: &StreamsInner,
+    random: u64,
+    rotated_key: &ServerKeyContext,
+) -> RandomTargets {
     let streams: Vec<usize> = inner.items.iter().map(|(id, _)| id).collect();
     let topics: Vec<(usize, usize)> = inner
         .items
@@ -714,305 +756,380 @@ fn apply_random_op(
     let rewrap = pick(&rewraps, random).cloned();
     let stream = pick(&streams, random).copied();
     let topic = pick(&topics, random).copied();
-    let name = |prefix: &str| WireName::new(format!("{prefix}{step}")).unwrap();
-    let session = 1 + (random >> 24) % 3;
+    RandomTargets {
+        stream,
+        topic,
+        partition,
+        group,
+        pending,
+        rewrap,
+    }
+}
 
-    match kind {
-        0 if random.is_multiple_of(4) => {
-            let seed = u8::try_from(1 + step % 200).unwrap();
-            let set = WrapSet::from(envelope(old_key, seed, StreamKeyOrigin::Server));
-            let op = inner.apply_context.metadata_op + 1;
-            create_encrypted_stream(inner, &format!("e{step}"), &set, op);
-        }
-        0 => commit_at(
+fn step_name(prefix: &str, step: u64) -> WireName {
+    WireName::new(format!("{prefix}{step}")).unwrap()
+}
+
+fn random_create_stream(
+    inner: &mut StreamsInner,
+    random: u64,
+    step: u64,
+    old_key: &ServerKeyContext,
+) {
+    if random.is_multiple_of(4) {
+        let seed = u8::try_from(1 + step % 200).unwrap();
+        let set = WrapSet::from(envelope(old_key, seed, StreamKeyOrigin::Server));
+        let op = inner.apply_context.metadata_op + 1;
+        create_encrypted_stream(inner, &format!("e{step}"), &set, op);
+    } else {
+        commit_at(
             inner,
             &CreateStreamRequest {
-                name: name("s"),
+                name: step_name("s", step),
                 options: WireOptions::empty(),
             },
             step,
-        ),
-        1 => {
-            let Some(stream_id) = stream else { return };
-            commit_at(
-                inner,
-                &UpdateStreamResolvedRequest {
-                    stream_id: numeric_id(stream_id),
-                    name: Some(name("r")),
-                    explicit_options: WireOptions::empty(),
-                    derived_options: WireOptions::empty(),
-                },
-                step,
-            );
-        }
-        2 => {
-            let Some(stream_id) = stream else { return };
-            commit_at(
-                inner,
-                &DeleteStreamRequest {
-                    stream_id: numeric_id(stream_id),
-                },
-                step,
-            );
-        }
-        3 => {
-            let Some(stream_id) = stream else { return };
-            let count = 1 + u32::try_from(random % 3).unwrap();
-            let members = if random.is_multiple_of(2) {
-                vec![0, 1, 2]
-            } else {
-                Vec::new()
-            };
-            commit_at(
-                inner,
-                &CreateTopicWithAssignmentsRequest {
-                    request: WireCreateTopicRequest {
-                        stream_id: numeric_id(stream_id),
-                        partitions_count: count,
-                        name: name("t"),
-                        options: WireOptions::empty(),
-                    },
-                    derived_options: WireOptions::empty(),
-                    partitions: (0..count)
-                        .map(|partition_id| CreatedPartitionAssignment {
-                            initial_view: 0,
-                            partition_id,
-                            consensus_group_id: step * 8 + u64::from(partition_id),
-                            members: members.clone(),
-                        })
-                        .collect(),
-                },
-                step,
-            );
-        }
-        4 => {
-            let Some((stream_id, topic_id)) = topic else {
-                return;
-            };
-            commit_at(
-                inner,
-                &UpdateTopicResolvedRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    name: Some(name("u")),
-                    explicit_options: WireOptions::empty(),
-                    derived_options: WireOptions::empty(),
-                },
-                step,
-            );
-        }
-        5 => {
-            let Some((stream_id, created_op, stored, target)) = rewrap else {
-                return;
-            };
-            commit_at(
-                inner,
-                &RewrapStreamKeysRequest {
-                    entries: vec![rewrap_entry(
-                        u32::try_from(stream_id).unwrap(),
-                        created_op,
-                        &stored,
-                        target.as_ref(),
-                    )],
-                },
-                step,
-            );
-        }
-        // Left pending, so captures hold lifecycle intents. Kind 18
-        // finishes it.
-        6 => {
-            let Some((stream_id, topic_id)) = topic else {
-                return;
-            };
-            inner.apply_context.metadata_op += 1;
-            let _ = StateHandler::apply(
-                &DeleteTopicRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                },
-                inner,
-                IggyTimestamp::from(step),
-            );
-        }
-        7 => {
-            let Some((stream_id, topic_id)) = topic else {
-                return;
-            };
-            commit_at(
-                inner,
-                &CreatePartitionsWithAssignmentsRequest {
-                    request: WireCreatePartitionsRequest {
-                        stream_id: numeric_id(stream_id),
-                        topic_id: numeric_id(topic_id),
-                        partitions_count: 1,
-                    },
-                    partitions: vec![CreatedPartitionAssignment {
-                        initial_view: 0,
-                        partition_id: 0,
-                        consensus_group_id: step * 8,
-                        members: Vec::new(),
-                    }],
-                },
-                step,
-            );
-        }
-        8 => {
-            let Some((stream_id, topic_id, ..)) = partition else {
-                return;
-            };
-            commit_at(
-                inner,
-                &DeletePartitionsRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    partitions_count: 1,
-                },
-                step,
-            );
-        }
-        9 => {
-            let Some((stream_id, topic_id, partition_id, created_revision, watermark)) = partition
-            else {
-                return;
-            };
-            commit_at(
-                inner,
-                &TruncatePartitionRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    partition_id: u32::try_from(partition_id).unwrap(),
-                    up_to_offset: watermark + 1 + random % 7,
-                    expected_history: Some(created_revision),
-                },
-                step,
-            );
-        }
-        10 => {
-            let Some((stream_id, topic_id, partition_id, created_revision, _)) = partition else {
-                return;
-            };
-            commit_at(
-                inner,
-                &RecordRetirementDebtRequest {
-                    debts: vec![RetirementDebt {
-                        namespace: IggyNamespace::new(stream_id, topic_id, partition_id).inner(),
-                        created_revision,
-                    }],
-                },
-                step,
-            );
-        }
-        11 => {
-            let Some((stream_id, topic_id)) = topic else {
-                return;
-            };
-            commit_at(
-                inner,
-                &CreateConsumerGroupRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    name: name("g"),
-                },
-                step,
-            );
-        }
-        12 => {
-            let Some((stream_id, topic_id, group_id, _)) = group else {
-                return;
-            };
-            commit_at(
-                inner,
-                &DeleteConsumerGroupRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
-                },
-                step,
-            );
-        }
-        13 => {
-            let Some((stream_id, topic_id, group_id, _)) = group else {
-                return;
-            };
-            commit_at(
-                inner,
-                &JoinConsumerGroupRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
-                    client_id: u128::from(1 + (random >> 32) % 4),
-                    session,
-                },
-                step,
-            );
-        }
-        14 => {
-            let Some((stream_id, topic_id, group_id, Some(client_id))) = group else {
-                return;
-            };
-            commit_at(
-                inner,
-                &LeaveConsumerGroupRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
-                    client_id,
-                },
-                step,
-            );
-        }
-        15 => {
-            let Some((.., Some(client_id))) = group else {
-                return;
-            };
-            commit_at(
-                inner,
-                &RemoveConsumerGroupMembersRequest {
-                    // A second client, drawn as a join draws its client.
-                    client_ids: vec![client_id, u128::from(1 + (random >> 32) % 4)],
-                    actor_user_id: None,
-                },
-                step,
-            );
-        }
-        16 => {
-            let Some((stream_id, topic_id, partition_id, installation)) = pending else {
-                return;
-            };
-            commit_at(
-                inner,
-                &CompleteConsumerGroupRevocationRequest {
-                    stream_id: numeric_id(stream_id),
-                    topic_id: numeric_id(topic_id),
-                    partition_id: u32::try_from(partition_id).unwrap(),
-                    installation,
-                    partition_op: step,
-                },
-                step,
-            );
-        }
-        17 => {
-            let Some((.., Some(client_id))) = group else {
-                return;
-            };
-            commit_at(
-                inner,
-                &RefreshConsumerGroupSessionRequest {
-                    client_id,
-                    session: step,
-                    actor_user_id: None,
-                },
-                step,
-            );
-        }
-        18 => {
-            let Some(&intent_op) = inner.lifecycle_intents.keys().next() else {
-                return;
-            };
-            crate::stm::lifecycle::complete_lifecycle(intent_op, inner, IggyTimestamp::from(step));
-        }
-        _ => unreachable!("no op kind {kind}"),
+        );
     }
+}
+
+fn random_update_stream(inner: &mut StreamsInner, stream: Option<usize>, step: u64) {
+    let Some(stream_id) = stream else { return };
+    commit_at(
+        inner,
+        &UpdateStreamResolvedRequest {
+            stream_id: numeric_id(stream_id),
+            name: Some(step_name("r", step)),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        },
+        step,
+    );
+}
+
+fn random_delete_stream(inner: &mut StreamsInner, stream: Option<usize>, step: u64) {
+    let Some(stream_id) = stream else { return };
+    commit_at(
+        inner,
+        &DeleteStreamRequest {
+            stream_id: numeric_id(stream_id),
+        },
+        step,
+    );
+}
+
+fn random_create_topic(inner: &mut StreamsInner, stream: Option<usize>, random: u64, step: u64) {
+    let Some(stream_id) = stream else { return };
+    let count = 1 + u32::try_from(random % 3).unwrap();
+    let members = if random.is_multiple_of(2) {
+        vec![0, 1, 2]
+    } else {
+        Vec::new()
+    };
+    commit_at(
+        inner,
+        &CreateTopicWithAssignmentsRequest {
+            request: WireCreateTopicRequest {
+                stream_id: numeric_id(stream_id),
+                partitions_count: count,
+                name: step_name("t", step),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: (0..count)
+                .map(|partition_id| CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id,
+                    consensus_group_id: step * 8 + u64::from(partition_id),
+                    members: members.clone(),
+                })
+                .collect(),
+        },
+        step,
+    );
+}
+
+fn random_update_topic(inner: &mut StreamsInner, topic: Option<(usize, usize)>, step: u64) {
+    let Some((stream_id, topic_id)) = topic else {
+        return;
+    };
+    commit_at(
+        inner,
+        &UpdateTopicResolvedRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            name: Some(step_name("u", step)),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        },
+        step,
+    );
+}
+
+fn random_rewrap_stream_keys(
+    inner: &mut StreamsInner,
+    rewrap: Option<(usize, u64, WrapSet, WrapSet)>,
+    step: u64,
+) {
+    let Some((stream_id, created_op, stored, target)) = rewrap else {
+        return;
+    };
+    commit_at(
+        inner,
+        &RewrapStreamKeysRequest {
+            entries: vec![rewrap_entry(
+                u32::try_from(stream_id).unwrap(),
+                created_op,
+                &stored,
+                target.as_ref(),
+            )],
+        },
+        step,
+    );
+}
+
+/// Left pending, so captures hold lifecycle intents. Kind 18 finishes it.
+fn random_begin_topic_delete(inner: &mut StreamsInner, topic: Option<(usize, usize)>, step: u64) {
+    let Some((stream_id, topic_id)) = topic else {
+        return;
+    };
+    inner.apply_context.metadata_op += 1;
+    let _ = StateHandler::apply(
+        &DeleteTopicRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+        },
+        inner,
+        IggyTimestamp::from(step),
+    );
+}
+
+fn random_create_partition(inner: &mut StreamsInner, topic: Option<(usize, usize)>, step: u64) {
+    let Some((stream_id, topic_id)) = topic else {
+        return;
+    };
+    commit_at(
+        inner,
+        &CreatePartitionsWithAssignmentsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: numeric_id(stream_id),
+                topic_id: numeric_id(topic_id),
+                partitions_count: 1,
+            },
+            partitions: vec![CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id: 0,
+                consensus_group_id: step * 8,
+                members: Vec::new(),
+            }],
+        },
+        step,
+    );
+}
+
+fn random_delete_partition(
+    inner: &mut StreamsInner,
+    partition: Option<(usize, usize, usize, u64, u64)>,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, ..)) = partition else {
+        return;
+    };
+    commit_at(
+        inner,
+        &DeletePartitionsRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            partitions_count: 1,
+        },
+        step,
+    );
+}
+
+fn random_truncate_partition(
+    inner: &mut StreamsInner,
+    partition: Option<(usize, usize, usize, u64, u64)>,
+    random: u64,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, partition_id, created_revision, watermark)) = partition else {
+        return;
+    };
+    commit_at(
+        inner,
+        &TruncatePartitionRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            partition_id: u32::try_from(partition_id).unwrap(),
+            up_to_offset: watermark + 1 + random % 7,
+            expected_history: Some(created_revision),
+        },
+        step,
+    );
+}
+
+fn random_record_retirement_debt(
+    inner: &mut StreamsInner,
+    partition: Option<(usize, usize, usize, u64, u64)>,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, partition_id, created_revision, _)) = partition else {
+        return;
+    };
+    commit_at(
+        inner,
+        &RecordRetirementDebtRequest {
+            debts: vec![RetirementDebt {
+                namespace: IggyNamespace::new(stream_id, topic_id, partition_id).inner(),
+                created_revision,
+            }],
+        },
+        step,
+    );
+}
+
+fn random_create_group(inner: &mut StreamsInner, topic: Option<(usize, usize)>, step: u64) {
+    let Some((stream_id, topic_id)) = topic else {
+        return;
+    };
+    commit_at(
+        inner,
+        &CreateConsumerGroupRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            name: step_name("g", step),
+        },
+        step,
+    );
+}
+
+fn random_delete_group(
+    inner: &mut StreamsInner,
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, group_id, _)) = group else {
+        return;
+    };
+    commit_at(
+        inner,
+        &DeleteConsumerGroupRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+        },
+        step,
+    );
+}
+
+fn random_join_group(
+    inner: &mut StreamsInner,
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    random: u64,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, group_id, _)) = group else {
+        return;
+    };
+    let session = 1 + (random >> 24) % 3;
+    commit_at(
+        inner,
+        &JoinConsumerGroupRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+            client_id: u128::from(1 + (random >> 32) % 4),
+            session,
+        },
+        step,
+    );
+}
+
+fn random_leave_group(
+    inner: &mut StreamsInner,
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, group_id, Some(client_id))) = group else {
+        return;
+    };
+    commit_at(
+        inner,
+        &LeaveConsumerGroupRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+            client_id,
+        },
+        step,
+    );
+}
+
+fn random_remove_group_members(
+    inner: &mut StreamsInner,
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    random: u64,
+    step: u64,
+) {
+    let Some((.., Some(client_id))) = group else {
+        return;
+    };
+    commit_at(
+        inner,
+        &RemoveConsumerGroupMembersRequest {
+            // A second client, drawn as a join draws its client.
+            client_ids: vec![client_id, u128::from(1 + (random >> 32) % 4)],
+            actor_user_id: None,
+        },
+        step,
+    );
+}
+
+fn random_complete_revocation(
+    inner: &mut StreamsInner,
+    pending: Option<(usize, usize, usize, InstallConsumerGroupOwnerRequest)>,
+    step: u64,
+) {
+    let Some((stream_id, topic_id, partition_id, installation)) = pending else {
+        return;
+    };
+    commit_at(
+        inner,
+        &CompleteConsumerGroupRevocationRequest {
+            stream_id: numeric_id(stream_id),
+            topic_id: numeric_id(topic_id),
+            partition_id: u32::try_from(partition_id).unwrap(),
+            installation,
+            partition_op: step,
+        },
+        step,
+    );
+}
+
+fn random_refresh_session(
+    inner: &mut StreamsInner,
+    group: Option<(usize, usize, u64, Option<u128>)>,
+    step: u64,
+) {
+    let Some((.., Some(client_id))) = group else {
+        return;
+    };
+    commit_at(
+        inner,
+        &RefreshConsumerGroupSessionRequest {
+            client_id,
+            session: step,
+            actor_user_id: None,
+        },
+        step,
+    );
+}
+
+fn random_complete_lifecycle(inner: &mut StreamsInner, step: u64) {
+    let Some(&intent_op) = inner.lifecycle_intents.keys().next() else {
+        return;
+    };
+    crate::stm::lifecycle::complete_lifecycle(intent_op, inner, IggyTimestamp::from(step));
 }
 
 /// A handler that wrote through a shared stream would change what an
@@ -1932,7 +2049,6 @@ fn given_random_ops_between_checkpoints_when_folding_the_segments_should_restore
 /// checkpoint and on a list where the merge that the rule picks replaces
 /// its inputs, so merged runs are inputs too.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_restore_every_stream() {
     const STEPS: u64 = 1_500;
     const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -1950,8 +2066,8 @@ fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_rest
     let mut compacted: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut next_run = 0;
     let mut floor = None;
-    let (mut hid, mut removed_over_base, mut removed_dropped, mut split) = (0, 0, 0, 0);
-    let (mut rule_merges, mut rule_merges_of_all, mut longest) = (0, 0, 0);
+    let mut counts = MergeCounts::default();
+    let mut longest = 0;
     for step in 1..=STEPS {
         let random = next_random(&mut seed);
         let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
@@ -1977,48 +2093,10 @@ fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_rest
                 state,
                 "checkpoint at step {step} of seed {SEED:#x}"
             );
-            let run_starts = (0..list.len())
-                .filter(|&position| position == 0 || list[position - 1].0 != list[position].0);
-            for start in run_starts {
-                let (outputs, counts) = merged(&payloads, start, FILE_BYTES_MAX, KEEPS_REMOVED);
-                hid += usize::from(counts.dropped > 0);
-                split += usize::from(outputs.len() > 1);
-                if start > 0 {
-                    removed_over_base += usize::from(outputs.iter().any(|output| {
-                        segment_entries(output)
-                            .unwrap()
-                            .iter()
-                            .any(|entry| entry.record.is_empty())
-                    }));
-                } else {
-                    let (_, without_removed) =
-                        merged(&payloads, start, FILE_BYTES_MAX, DROPS_REMOVED);
-                    removed_dropped += usize::from(without_removed.kept < counts.kept);
-                }
-            }
+            merge_every_run_start(list, &payloads, FILE_BYTES_MAX, &mut counts);
         }
 
-        let segments: Vec<StreamSegmentRef> = compacted
-            .iter()
-            .map(|(run, payload)| StreamSegmentRef {
-                id: 0,
-                run: *run,
-                len: payload.len() as u64,
-                checksum: 0,
-            })
-            .collect();
-        if let Some(start) = first_merge_input(&segments) {
-            let payloads: Vec<Vec<u8>> = compacted
-                .iter()
-                .map(|(_, payload)| payload.clone())
-                .collect();
-            let (outputs, _) = merged(&payloads, start, FILE_BYTES_MAX, start > 0);
-            compacted.truncate(start);
-            compacted.extend(outputs.into_iter().map(|output| (next_run, output)));
-            next_run += 1;
-            rule_merges += 1;
-            rule_merges_of_all += usize::from(start == 0);
-        }
+        merge_by_rule(&mut compacted, &mut next_run, FILE_BYTES_MAX, &mut counts);
         let runs = compacted
             .chunk_by(|older, newer| older.0 == newer.0)
             .count();
@@ -2037,20 +2115,93 @@ fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_rest
         checkpoint_runs >= CHECKPOINT_RUNS_MIN,
         "{checkpoint_runs} checkpoints wrote files"
     );
-    assert!(hid > 0, "no merge dropped an older entry");
+    assert!(counts.hid > 0, "no merge dropped an older entry");
     assert!(
-        removed_over_base > 0,
+        counts.removed_over_base > 0,
         "no merge kept a removed entry over a base"
     );
     assert!(
-        removed_dropped > 0,
+        counts.removed_dropped > 0,
         "no merge of the oldest file dropped a removed entry"
     );
-    assert!(split > 0, "no merge wrote two outputs");
-    assert!(rule_merges_of_all > 0, "the rule never merged every run");
+    assert!(counts.split > 0, "no merge wrote two outputs");
     assert!(
-        rule_merges > rule_merges_of_all,
+        counts.rule_merges_of_all > 0,
+        "the rule never merged every run"
+    );
+    assert!(
+        counts.rule_merges > counts.rule_merges_of_all,
         "the rule never merged over a base"
     );
     assert!(longest > 2, "the compacted list never held three runs");
+}
+
+/// What the merges of the merge test did, counted over the whole run.
+#[derive(Default)]
+struct MergeCounts {
+    hid: usize,
+    removed_over_base: usize,
+    removed_dropped: usize,
+    split: usize,
+    rule_merges: usize,
+    rule_merges_of_all: usize,
+}
+
+/// Merges every suffix of `list` that starts at the first file of a run, in
+/// each mode that its place allows.
+fn merge_every_run_start(
+    list: &[(u64, Vec<u8>)],
+    payloads: &[Vec<u8>],
+    file_bytes_max: u64,
+    counts: &mut MergeCounts,
+) {
+    let run_starts = (0..list.len())
+        .filter(|&position| position == 0 || list[position - 1].0 != list[position].0);
+    for start in run_starts {
+        let (outputs, merge) = merged(payloads, start, file_bytes_max, KEEPS_REMOVED);
+        counts.hid += usize::from(merge.dropped > 0);
+        counts.split += usize::from(outputs.len() > 1);
+        if start > 0 {
+            counts.removed_over_base += usize::from(outputs.iter().any(|output| {
+                segment_entries(output)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.record.is_empty())
+            }));
+        } else {
+            let (_, without_removed) = merged(payloads, start, file_bytes_max, DROPS_REMOVED);
+            counts.removed_dropped += usize::from(without_removed.kept < merge.kept);
+        }
+    }
+}
+
+/// Replaces the files of `compacted` that the merge rule picks with their
+/// merge, as a checkpoint does.
+fn merge_by_rule(
+    compacted: &mut Vec<(u64, Vec<u8>)>,
+    next_run: &mut u64,
+    file_bytes_max: u64,
+    counts: &mut MergeCounts,
+) {
+    let segments: Vec<StreamSegmentRef> = compacted
+        .iter()
+        .map(|(run, payload)| StreamSegmentRef {
+            id: 0,
+            run: *run,
+            len: payload.len() as u64,
+            checksum: 0,
+        })
+        .collect();
+    if let Some(start) = first_merge_input(&segments) {
+        let payloads: Vec<Vec<u8>> = compacted
+            .iter()
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        let (outputs, _) = merged(&payloads, start, file_bytes_max, start > 0);
+        compacted.truncate(start);
+        compacted.extend(outputs.into_iter().map(|output| (*next_run, output)));
+        *next_run += 1;
+        counts.rule_merges += 1;
+        counts.rule_merges_of_all += usize::from(start == 0);
+    }
 }

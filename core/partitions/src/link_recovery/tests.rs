@@ -121,7 +121,7 @@ fn given_a_segment_the_walk_cannot_take_when_walking_should_stop_before_it_and_l
                 crc32c: None,
                 metadata: match found(30, 39, false) {
                     StoredLog::Found { metadata, .. } => metadata,
-                    _ => unreachable!(),
+                    StoredLog::Gone | StoredLog::Failed(_) => unreachable!(),
                 },
             },
             Some(16),
@@ -134,7 +134,7 @@ fn given_a_segment_the_walk_cannot_take_when_walking_should_stop_before_it_and_l
                 metadata: Ok(metadata),
                 ..
             } => metadata.start_offset,
-            _ => 30,
+            StoredLog::Found { .. } | StoredLog::Gone | StoredLog::Failed(_) => 30,
         };
         let mut listed = listed(&[10, 20, start, 90]);
         listed.get_mut(&start).unwrap().index_size = index_size;

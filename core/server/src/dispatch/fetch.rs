@@ -1005,7 +1005,7 @@ impl FetchTarget {
         )
     }
 
-    fn readiness(&self) -> ReadinessTarget {
+    const fn readiness(&self) -> ReadinessTarget {
         ReadinessTarget {
             namespace: self.namespace,
             partition_id: self.partition_id,

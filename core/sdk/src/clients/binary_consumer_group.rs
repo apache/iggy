@@ -101,6 +101,7 @@ impl ConsumerGroupClient for IggyClient {
 #[async_trait]
 impl AsyncDrop for IggyClient {
     async fn async_drop(&mut self) {
-        let _ = super::with_client!(self, client => client.logout_user().await);
+        // A drop has no caller to report a failed logout to.
+        let _: Option<()> = super::with_client!(self, client => client.logout_user().await).ok();
     }
 }

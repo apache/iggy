@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use iggy_common::IggyError;
 use message_bus::IggyMessageBus;
 
