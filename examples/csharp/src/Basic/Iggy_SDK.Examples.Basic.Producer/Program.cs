@@ -29,7 +29,7 @@ using Microsoft.Extensions.Logging;
 
 var loggerFactory = LoggerFactory.Create(b => { b.AddConsole(); });
 var logger = loggerFactory.CreateLogger<Program>();
-;
+
 var configuration = new ConfigurationBuilder().AddJsonFile("appsettings.json").Build();
 var settings = configuration.Get<Settings>() ?? new Settings();
 
