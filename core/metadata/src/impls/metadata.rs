@@ -23,13 +23,18 @@ use crate::change_log::{
 };
 use crate::impls::placement::PlacementState;
 use crate::permissioner::GrantsByCreation;
+use std::collections::BTreeMap;
+
 use crate::stm::authz::{gated_apply, reject_stale_session};
 
 use crate::stm::result::RevokedToken;
+#[cfg(test)]
+use crate::stm::segment::SEGMENT_FILE_PREFIX;
+use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage, Snapshot,
-    SnapshotError, peek_sequence_number,
+    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -47,6 +52,10 @@ use futures::lock::Mutex;
 use iggy_binary_protocol::WireIdentifier;
 
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
+
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+};
 
 use iggy_binary_protocol::requests::streams::UpdateStreamResolvedRequest;
 use iggy_binary_protocol::requests::system::{
@@ -85,8 +94,10 @@ use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
-use iggy_binary_protocol::requests::cluster::ManageClusterResolvedRequest;
+use segments::fold_segments;
+#[cfg(any(test, feature = "simulator"))]
+use segments::verify_checkpoint_streams;
+use std::collections::BTreeSet;
 #[cfg(any(test, feature = "simulator"))]
 use std::future::poll_fn;
 use std::hash::Hasher;
@@ -94,7 +105,7 @@ use std::io;
 use std::mem::size_of;
 #[cfg(feature = "simulator")]
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 #[cfg(any(test, feature = "simulator"))]
@@ -109,6 +120,7 @@ mod in_process;
 mod placement_admission;
 mod plane;
 mod replication;
+mod segments;
 mod state_transfer;
 
 // The writer retains this gate after caller cancellation, until the rename is durable.
@@ -116,8 +128,32 @@ static SNAPSHOT_IO: Mutex<()> = Mutex::new(());
 
 /// Snapshot bytes encoded and written between two yields to the runtime. Encoding
 /// one chunk holds the core for a few milliseconds, so the chunk size bounds each
-/// stall, not the catalog size.
+/// stall, not the catalog size. A merge of segment files takes steps of the same
+/// size, see [`merge_listed_segment`].
 const SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
+
+/// The record bytes at which a segment file of a checkpoint ends. A load holds
+/// one segment file in memory at a time, so the limit bounds that memory.
+const SEGMENT_BYTES_MAX: u64 = 64 << 20;
+
+/// The average rate at which a merge of segment files reads its inputs. The
+/// merge runs beside the commits of shard 0, so it leaves them most of the
+/// disk and of the core.
+const MERGE_BYTES_PER_SECOND: u64 = 64 << 20;
+
+/// The artifacts of a state transfer offer besides its segment files: the root
+/// and the client table.
+const OFFER_FIXED_ARTIFACTS: usize = 2;
+
+/// The most segment files that one state transfer offer can ship: the rest of
+/// the entries of a state manifest.
+const OFFER_SEGMENTS_MAX: usize =
+    consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize - OFFER_FIXED_ARTIFACTS;
+
+/// The refusal of a state transfer offer whose artifacts hold more bytes than
+/// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`].
+const OFFER_BYTES_PAST_LIMIT: &str =
+    "a state transfer offer holds more bytes than a receiver takes";
 
 /// A checkpoint job starts once `slot_count / CHECKPOINT_JOB_TRIGGER_DIVISOR`
 /// ops committed above the checkpoint the superblock pairs: half the WAL, so the
@@ -126,7 +162,9 @@ const CHECKPOINT_JOB_TRIGGER_DIVISOR: u64 = 2;
 
 /// After a failed job, the next one waits for `slot_count /
 /// CHECKPOINT_JOB_RETRY_DIVISOR` more commits, so a failing disk does not start
-/// a full snapshot write on every commit.
+/// a full snapshot write on every commit. The same distance spaces the jobs
+/// that an unreadable listed segment file starts, see
+/// `IggyMetadata::start_checkpoint_job_if_due`.
 const CHECKPOINT_JOB_RETRY_DIVISOR: u64 = 16;
 
 /// Starts a checkpoint job off the commit path, see
@@ -160,13 +198,28 @@ impl Drop for PendingTrim<'_> {
     }
 }
 
-/// Who took a checkpoint and how long each step took, for its completion log.
+/// Who took a checkpoint, how long each step took and what it wrote, for its
+/// completion log.
 #[derive(Clone, Copy, Debug, Default)]
 struct CheckpointTimings {
     origin: CheckpointOrigin,
     capture: Duration,
     write: Duration,
     superblock: Duration,
+    sizes: CheckpointSizes,
+}
+
+/// What the write of a checkpoint produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CheckpointSizes {
+    /// The streams that the new segment files hold, the removed ones too.
+    changed_streams: usize,
+    /// The bytes of the new segment files.
+    segment_bytes: u64,
+    /// The bytes of the root.
+    root_bytes: u64,
+    /// The segment files that the root lists.
+    listed_segments: usize,
 }
 
 /// Who captured and wrote a checkpoint.
@@ -216,24 +269,46 @@ fn freeze_client_reply(
 /// Absence of a newer report preserves this view; it is not a health signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionPlacementView {
+    /// The stream, topic and partition ids of the partition.
     pub namespace: IggyNamespace,
+    /// [`Partition::created_revision`](crate::stm::stream::Partition::created_revision)
+    /// of the incarnation that this view belongs to.
     pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`. Only views of the
+    /// committed epoch count, since a sealed source keeps changing views.
+    pub configuration_epoch: u64,
+    /// The newest normal view that this replica saw in the consensus group of
+    /// the partition.
     pub view: u32,
 }
 
-/// One suggested transfer, fenced by the observed view and committed incarnation.
+/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
 /// Execution must separately confirm source and target partition readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionPrimaryTransfer {
+    /// The stream, topic and partition ids of the partition to move.
     pub namespace: IggyNamespace,
+    /// The committed incarnation that the suggestion is for.
     pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`, as the placement view of
+    /// the partition reported it.
+    pub configuration_epoch: u64,
+    /// The observed view of the current primary. A group that moved past it
+    /// makes the suggestion stale.
     pub view: u32,
+    /// The replica id of the member that is to become the primary.
     pub target: u8,
 }
 
+/// Read access to the users and streams state machines of the metadata mux,
+/// for the code that reads them without naming the mux type.
 pub trait StreamsFrontend {
+    /// The users state machine: users, their permissions and their personal
+    /// access tokens.
     #[must_use]
     fn users(&self) -> &Users;
+    /// The streams state machine: streams, topics, partitions and consumer
+    /// groups.
     #[must_use]
     fn streams(&self) -> &Streams;
 
@@ -299,44 +374,123 @@ enum CheckpointBoundary {
     WalDrained,
 }
 
+/// Where the write of a segment file stops, see [`STOP_SEGMENT_WRITE_AFTER`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct SegmentWriteStop {
+    boundary: CheckpointBoundary,
+    /// The segment files that reach `boundary` first and go on.
+    files_before: usize,
+}
+
 #[cfg(test)]
 thread_local! {
     static STOP_CHECKPOINT_AFTER: Cell<Option<CheckpointBoundary>> = const { Cell::new(None) };
+    /// Stops the write of a segment file. [`STOP_CHECKPOINT_AFTER`] stops no
+    /// such write, so it still names a boundary of the root that follows them.
+    static STOP_SEGMENT_WRITE_AFTER: Cell<Option<SegmentWriteStop>> = const { Cell::new(None) };
     static COMPLETED_CHECKPOINTS: Cell<u64> = const { Cell::new(0) };
     static LAST_COMPLETED_CHECKPOINT: Cell<Option<(CheckpointOrigin, CheckpointTrimmer)>> =
         const { Cell::new(None) };
+    /// The sizes in the completion log of the last checkpoint.
+    static LAST_COMPLETED_SIZES: Cell<Option<CheckpointSizes>> = const { Cell::new(None) };
+    /// The error lines of merges that found a listed input damaged.
+    static DAMAGED_MERGE_INPUTS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn checkpoint_boundary(boundary: CheckpointBoundary) -> Result<(), SnapshotError> {
     if STOP_CHECKPOINT_AFTER.get() == Some(boundary) {
         STOP_CHECKPOINT_AFTER.set(None);
-        return Err(SnapshotError::Io(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "checkpoint crash boundary",
-        )));
+        return Err(crash_boundary_error());
     }
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-#[allow(unused)]
-pub struct IggySnapshot {
-    snapshot: MetadataSnapshot,
+/// The boundary of the write of the snapshot file at `path`. The file name
+/// picks the seam: a segment file or a root.
+#[cfg(test)]
+fn snapshot_file_boundary(path: &Path, boundary: CheckpointBoundary) -> Result<(), SnapshotError> {
+    let is_segment = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.starts_with(SEGMENT_FILE_PREFIX));
+    if !is_segment {
+        return checkpoint_boundary(boundary);
+    }
+    match STOP_SEGMENT_WRITE_AFTER.get() {
+        Some(stop) if stop.boundary == boundary && stop.files_before == 0 => {
+            STOP_SEGMENT_WRITE_AFTER.set(None);
+            Err(crash_boundary_error())
+        }
+        Some(stop) if stop.boundary == boundary => {
+            STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+                files_before: stop.files_before - 1,
+                ..stop
+            }));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
-#[allow(unused)]
+#[cfg(test)]
+fn crash_boundary_error() -> SnapshotError {
+    SnapshotError::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "checkpoint crash boundary",
+    ))
+}
+
+/// A metadata checkpoint as it is stored on disk: the state of every state
+/// machine at one committed op, with the segment files that its root lists.
+#[derive(Debug, Clone)]
+pub struct IggySnapshot {
+    snapshot: MetadataSnapshot,
+    /// The segment files that the root listed, oldest first, when
+    /// [`Self::load`] or a state transfer install read the snapshot from
+    /// them. Their streams are inline in `snapshot`.
+    segments: Vec<StreamSegmentRef>,
+    /// What the files of `segments` hold, as the fold that read them counted
+    /// it.
+    segment_counts: SegmentCounts,
+}
+
 impl IggySnapshot {
+    /// A snapshot with `sequence_number` and no users, streams or client table
+    /// section, an empty change log, and no segment file.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn new(sequence_number: u64) -> Self {
         Self {
             snapshot: MetadataSnapshot::new(sequence_number),
+            segments: Vec::new(),
+            segment_counts: SegmentCounts {
+                entries: 0,
+                streams: 0,
+            },
         }
     }
 
+    /// The state of every state machine, with the streams of the segment
+    /// files inline.
     #[must_use]
     pub const fn snapshot(&self) -> &MetadataSnapshot {
         &self.snapshot
+    }
+
+    /// The segment files that the loaded root listed, oldest first. Empty
+    /// for a snapshot that no load read from segment files.
+    #[must_use]
+    pub const fn segments(&self) -> &[StreamSegmentRef] {
+        self.segments.as_slice()
+    }
+
+    /// What the files of [`Self::segments`] hold, counted by the fold that
+    /// read them. Zero for a snapshot that no load read from segment files.
+    #[must_use]
+    pub const fn segment_counts(&self) -> SegmentCounts {
+        self.segment_counts
     }
 
     /// Mutable view for tests that need to fold state into a checkpoint by hand,
@@ -350,13 +504,14 @@ impl IggySnapshot {
     ///
     /// # Errors
     /// Returns `SnapshotError` if serialization or I/O fails.
+    #[cfg(any(test, feature = "simulator"))]
     pub async fn persist(&self, path: &Path) -> Result<(), SnapshotError> {
-        Self::write_durably(path, self.encode()?).await?;
+        let _: WrittenFile = Self::write_durably(path, self.encode()?).await?;
         Ok(())
     }
 
     /// Write `payload` to `path` durably with [`write_snapshot_file`] in a task of
-    /// its own, and return the payload's [`checkpoint_checksum`].
+    /// its own, and return what that write returns.
     ///
     /// The task holds [`SNAPSHOT_IO`] until the rename is durable, also after the
     /// caller stops waiting, so the next writer cannot rename under it.
@@ -367,7 +522,7 @@ impl IggySnapshot {
     pub(super) async fn write_durably(
         path: &Path,
         payload: impl SnapshotPayload + 'static,
-    ) -> Result<u128, SnapshotError> {
+    ) -> Result<WrittenFile, SnapshotError> {
         let permit = SNAPSHOT_IO.lock().await;
         let path = path.to_path_buf();
         let (sender, receiver) = oneshot::channel();
@@ -389,11 +544,15 @@ impl IggySnapshot {
     /// Load a snapshot from disk, with the [`checkpoint_checksum`] of the exact bytes
     /// read.
     ///
+    /// A root that lists segment files loads as a self-contained snapshot. The
+    /// streams of its files, which are beside the root, go inline, and
+    /// [`Self::segments`] keeps the list. The checksum is that of the root.
+    ///
     /// The checksum comes from the file's bytes, never from re-encoding what was
     /// decoded: the pairing must survive a schema change. Adding a trailing
     /// `#[serde(default)]` field is the repo's forward-compatible migration (see
-    /// [`SNAPSHOT_FORMAT_VERSION`](crate::stm::snapshot::SNAPSHOT_FORMAT_VERSION) for
-    /// the rules), and an older file re-encodes with one MORE msgpack array element
+    /// [`SNAPSHOT_FORMAT_VERSION`] for the rules), and an older file re-encodes
+    /// with one MORE msgpack array element
     /// after it, so a re-encode checksum would diverge on the first boot of the new
     /// build and refuse every checkpointed node with its WAL prefix already drained.
     ///
@@ -402,11 +561,31 @@ impl IggySnapshot {
     /// `SnapshotError::ChecksumMismatch` if the trailer does not match its payload,
     /// `SnapshotError::UnsupportedFormatVersion` if it was
     /// written in a format version this build does not read, or `SnapshotError` if the
-    /// file cannot be read or deserialized.
+    /// file cannot be read or deserialized. A listed segment file that is
+    /// absent or is not the file that the root lists is an error too.
     pub fn load(path: &Path) -> Result<(Self, u128), SnapshotError> {
-        let data = std::fs::read(path)?;
-        let (payload, checksum) = split_trailer(&data)?;
-        Ok((Self::decode(payload)?, checksum))
+        let (mut snapshot, checksum) = {
+            let data = std::fs::read(path)?;
+            let (payload, checksum) = split_trailer(&data)?;
+            (MetadataSnapshot::decode_root(payload)?, checksum)
+        };
+        let mut segments = Vec::new();
+        let mut segment_counts = SegmentCounts::default();
+        if let Some(streams) = &mut snapshot.streams
+            && !streams.segments.is_empty()
+        {
+            segments = std::mem::take(&mut streams.segments);
+            (streams.items, segment_counts) = fold_segments(path, &segments)?;
+        }
+        snapshot.validate()?;
+        Ok((
+            Self {
+                snapshot,
+                segments,
+                segment_counts,
+            },
+            checksum,
+        ))
     }
 
     /// The sequence number of the snapshot at `path`. The trailer is verified as
@@ -426,8 +605,8 @@ impl IggySnapshot {
 /// a time.
 pub(super) trait SnapshotPayload {
     /// Move the next bytes into the empty `chunk`, cutting where the payload can
-    /// be cut once `chunk` holds at least `chunk_bytes`. Returns whether bytes
-    /// remain.
+    /// be cut once `chunk` holds at least `chunk_bytes`, or with fewer bytes,
+    /// even none, after work that adds no byte. Returns whether bytes remain.
     fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError>;
 }
 
@@ -435,6 +614,18 @@ impl SnapshotPayload for Vec<u8> {
     fn fill(&mut self, chunk: &mut Vec<u8>, _chunk_bytes: usize) -> Result<bool, SnapshotError> {
         std::mem::swap(self, chunk);
         Ok(false)
+    }
+}
+
+/// Bytes in memory, handed out `chunk_bytes` at a time, so that their write
+/// yields between chunks as the write of an encoder does.
+impl SnapshotPayload for &[u8] {
+    fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError> {
+        let bytes = *self;
+        let (head, rest) = bytes.split_at(chunk_bytes.min(bytes.len()));
+        chunk.extend_from_slice(head);
+        *self = rest;
+        Ok(!rest.is_empty())
     }
 }
 
@@ -449,33 +640,54 @@ impl SnapshotPayload for CaptureEncoder {
     }
 }
 
+/// The payload of the next segment file of the encoder. The encoder is
+/// borrowed, so the file after it starts where this one ends.
+impl SnapshotPayload for &mut SegmentEncoder {
+    fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError> {
+        SegmentEncoder::fill(self, chunk, chunk_bytes)
+    }
+}
+
+/// A snapshot file that [`write_snapshot_file`] wrote.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WrittenFile {
+    /// The [`checkpoint_checksum`] of the payload, hashed as the bytes went to
+    /// the file, so a pairing is over exactly what the file holds.
+    checksum: u128,
+    /// The bytes of the file, with its trailer.
+    len: u64,
+}
+
 fn persist_failure(stage: PersistStage) -> impl FnOnce(io::Error) -> SnapshotError {
     move |source| SnapshotError::Persist { stage, source }
 }
 
+/// The file that [`write_snapshot_file`] writes ahead of its rename to `path`.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("bin.tmp")
+}
+
 /// Write `payload` and its integrity trailer to `path` durably: a temporary file,
 /// fsync, rename, then a parent directory fsync. Returns the payload's
-/// [`checkpoint_checksum`], hashed as the bytes go to the file, so the pairing is
-/// over exactly what the file holds.
+/// [`checkpoint_checksum`] and the length of the file, see [`WrittenFile`].
 ///
 /// The payload is encoded, hashed and written in chunks of about `chunk_bytes`,
 /// with a yield after each chunk, so the other tasks of this core run in
 /// between.
-#[allow(clippy::future_not_send)]
 async fn write_snapshot_file(
     path: &Path,
     mut payload: impl SnapshotPayload,
     io: SnapshotIo,
     chunk_bytes: usize,
-) -> Result<u128, SnapshotError> {
-    let tmp_path = path.with_extension("bin.tmp");
+) -> Result<WrittenFile, SnapshotError> {
+    let tmp_path = temporary_path(path);
     let mut file = io
         .create(&tmp_path)
         .await
         .note_descriptor_exhaustion(|| format!("creating {}", tmp_path.display()))
         .map_err(persist_failure(PersistStage::Write))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::TemporaryCreated)?;
+    snapshot_file_boundary(path, CheckpointBoundary::TemporaryCreated)?;
     let mut hasher = XxHash3_64::new();
     let mut chunk = Vec::new();
     let mut offset = 0;
@@ -496,23 +708,25 @@ async fn write_snapshot_file(
     let checksum = u128::from(hasher.finish());
     // A separate write: appending to a payload handed over whole would copy it.
     chunk.extend_from_slice(&snapshot_trailer(checksum));
-    file.write_all_at(chunk, offset)
+    let len = offset + chunk.len() as u64;
+    let _: Vec<u8> = file
+        .write_all_at(chunk, offset)
         .await
         .map_err(persist_failure(PersistStage::Write))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::Written)?;
+    snapshot_file_boundary(path, CheckpointBoundary::Written)?;
     file.sync_all()
         .await
         .map_err(persist_failure(PersistStage::Sync))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::FileSynced)?;
+    snapshot_file_boundary(path, CheckpointBoundary::FileSynced)?;
     drop(file);
 
     io.rename(&tmp_path, path)
         .await
         .map_err(persist_failure(PersistStage::Rename))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::Renamed)?;
+    snapshot_file_boundary(path, CheckpointBoundary::Renamed)?;
 
     // Fsync the parent directory to ensure the rename is durable.
     if let Some(parent) = path.parent() {
@@ -526,8 +740,56 @@ async fn write_snapshot_file(
             .map_err(persist_failure(PersistStage::DirSync))?;
     }
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::DirectorySynced)?;
-    Ok(checksum)
+    snapshot_file_boundary(path, CheckpointBoundary::DirectorySynced)?;
+    Ok(WrittenFile { checksum, len })
+}
+
+/// Whether `error` proves that a write by [`write_snapshot_file`] stopped
+/// ahead of its rename, so the file at its path is the one from before.
+///
+/// - `Persist` at `Write` or `Sync` comes from the create, the writes and the
+///   sync of the temporary file. The rename follows all of them.
+/// - `Serialize` comes only from the payload encoder, which runs between two
+///   writes of the temporary file.
+///
+/// Every other error can come from the rename or after it. That includes
+/// `Io`: a writer task that ended without a result gives it too.
+const fn failed_ahead_of_rename(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Persist {
+            stage: PersistStage::Write | PersistStage::Sync,
+            ..
+        } | SnapshotError::Serialize(_)
+    )
+}
+
+/// The errors of a read that pass with no repair: the process or the host is
+/// short of descriptors or of memory, or the call was interrupted or must be
+/// tried again.
+const PASSING_READ_ERRNOS: [i32; 5] = [
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::ENOMEM,
+    libc::EINTR,
+    libc::EAGAIN,
+];
+
+/// Whether `error` is a read of a listed segment file that failed with one of
+/// [`PASSING_READ_ERRNOS`]. Such a failure says nothing about the file.
+///
+/// The list names the passing kinds, not the damage kinds. An error that is
+/// wrongly taken as passing leaves a damaged file listed until the next boot
+/// refuses its root. An error that is wrongly taken as damage costs one
+/// checkpoint that writes every stream.
+fn is_passing_read_error(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Io(source)
+            if source
+                .raw_os_error()
+                .is_some_and(|errno| PASSING_READ_ERRNOS.contains(&errno))
+    )
 }
 
 /// Pending once, after waking its own task, so any executor polls it again. On
@@ -559,7 +821,6 @@ enum SnapshotFile {
     Synchronous(std::fs::File),
 }
 
-#[allow(clippy::future_not_send)]
 impl SnapshotIo {
     async fn create(self, path: &Path) -> io::Result<SnapshotFile> {
         match self {
@@ -595,6 +856,14 @@ impl SnapshotIo {
         }
     }
 
+    async fn remove(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Compio => compio::fs::remove_file(path).await,
+            #[cfg(feature = "simulator")]
+            Self::Synchronous => std::fs::remove_file(path),
+        }
+    }
+
     /// Hand the core back between chunks. On compio a task that wakes itself runs
     /// again in the same executor pass, before the reactor reaps any I/O, so the
     /// pump would wait for many chunks. The simulator has no compio timer.
@@ -607,7 +876,6 @@ impl SnapshotIo {
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl SnapshotFile {
     /// Write all of `buf` at `offset` and hand `buf` back for reuse.
     async fn write_all_at(&mut self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
@@ -661,9 +929,15 @@ pub enum CommitWalkStop {
     /// The next op is the pipeline head; the pipeline driver commits it.
     PipelineHead,
     /// No header is resident at `op`.
-    HeaderMissing { op: u64 },
+    HeaderMissing {
+        /// The first op that the walk did not apply.
+        op: u64,
+    },
     /// The header at `op` is resident but the WAL cannot produce its body.
-    BodyMissing { op: u64 },
+    BodyMissing {
+        /// The first op that the walk did not apply.
+        op: u64,
+    },
 }
 
 /// Integrity framing is mandatory because the superblock can lag snapshot publication.
@@ -684,6 +958,32 @@ fn snapshot_trailer(checksum: u128) -> [u8; SNAPSHOT_TRAILER_LEN] {
 
 /// Verify the mandatory trailer before exposing the snapshot payload.
 fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    verify_sealed_checksum(expected, checkpoint_checksum(payload))?;
+    Ok((payload, expected))
+}
+
+/// As [`split_trailer`], with the payload hashed `chunk_bytes` at a time and a
+/// yield after each chunk.
+async fn split_trailer_in_steps(
+    data: &[u8],
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    let mut hasher = XxHash3_64::new();
+    // `chunks` panics at a size of 0.
+    for chunk in payload.chunks(chunk_bytes.max(1)) {
+        hasher.write(chunk);
+        io.yield_between_chunks().await;
+    }
+    verify_sealed_checksum(expected, u128::from(hasher.finish()))?;
+    Ok((payload, expected))
+}
+
+/// The payload of `data` and the checksum that its trailer holds for it. The
+/// payload is not hashed.
+fn sealed_payload(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
     if data.len() < SNAPSHOT_TRAILER_LEN {
         return Err(SnapshotError::Truncated {
             size: data.len() as u64,
@@ -694,16 +994,26 @@ fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
     if trailer[..SNAPSHOT_TRAILER_MAGIC_LEN] != SNAPSHOT_TRAILER_MAGIC.to_le_bytes() {
         return Err(SnapshotError::InvalidTrailer);
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "the split above leaves `SNAPSHOT_TRAILER_LEN` trailer bytes, and 16 of them \
+                  follow the magic"
+    )]
     let expected = u128::from_le_bytes(
         trailer[SNAPSHOT_TRAILER_MAGIC_LEN..]
             .try_into()
             .expect("a sealed trailer holds 16 checksum bytes"),
     );
-    let actual = checkpoint_checksum(payload);
+    Ok((payload, expected))
+}
+
+/// Refuses a payload whose hash is `actual` unless its trailer holds that
+/// checksum, `expected`.
+const fn verify_sealed_checksum(expected: u128, actual: u128) -> Result<(), SnapshotError> {
     if actual != expected {
         return Err(SnapshotError::ChecksumMismatch { expected, actual });
     }
-    Ok((payload, expected))
+    Ok(())
 }
 
 /// The superblock's `checkpoint_checksum` over a snapshot's on-disk bytes: the same
@@ -783,7 +1093,11 @@ impl Snapshot for IggySnapshot {
 
         stm.fill_snapshot(&mut snapshot)?;
 
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            segments: Vec::new(),
+            segment_counts: SegmentCounts::default(),
+        })
     }
 
     fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
@@ -792,7 +1106,11 @@ impl Snapshot for IggySnapshot {
 
     fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let snapshot = MetadataSnapshot::decode(bytes)?;
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            segments: Vec::new(),
+            segment_counts: SegmentCounts::default(),
+        })
     }
 
     fn sequence_number(&self) -> u64 {
@@ -814,8 +1132,16 @@ impl Snapshot for IggySnapshot {
 /// checkpoint bookkeeping.
 pub struct SnapshotCoordinator<M> {
     data_dir: std::path::PathBuf,
-    capture: fn(&M, u64, u64) -> Result<MetadataCapture, SnapshotError>,
+    capture: fn(&M, u64, u64, Option<u64>) -> Result<MetadataCapture, SnapshotError>,
     io: SnapshotIo,
+    /// The record bytes at which a segment file of a checkpoint ends.
+    /// Defaults to [`SEGMENT_BYTES_MAX`].
+    segment_bytes_max: Cell<u64>,
+    /// Whether each checkpoint is loaded after its write and compared with
+    /// the state it was taken from, see [`verify_checkpoint_streams`]. The
+    /// load reads the whole snapshot, so only tests and the simulator set it.
+    #[cfg(any(test, feature = "simulator"))]
+    verify_checkpoints: Cell<bool>,
     /// Remaining-journal-slots threshold at which a checkpoint is forced.
     /// Defaults to [`Self::CHECKPOINT_MARGIN`]; bootstrap raises it to at
     /// least the configured prepare-queue depth (see the static assert and
@@ -824,7 +1150,57 @@ pub struct SnapshotCoordinator<M> {
     /// `(checkpoint_op, checkpoint_checksum)` of the last snapshot persisted or
     /// recovered at boot, `(0, 0)` when none. A view-change superblock write reads
     /// this so it records the current pairing instead of regressing it to zero.
+    /// Only [`Self::set_last_checkpoint`] writes it, with `checkpoint_segments`.
     last_checkpoint: Cell<(u64, u128)>,
+    /// The format version that the root of `last_checkpoint` carries. Each
+    /// record of a listed file has the layout of that version, see
+    /// [`Self::capture`]. Only [`Self::set_last_checkpoint`] writes it, with
+    /// the list.
+    checkpoint_format_version: Cell<u32>,
+    /// The segment files that the root of `last_checkpoint` lists, oldest first.
+    checkpoint_segments: RefCell<Vec<StreamSegmentRef>>,
+    /// What the files of `checkpoint_segments` hold. No root holds it, so
+    /// each writer of the list gives it. Only [`Self::set_last_checkpoint`]
+    /// writes it, with the list.
+    checkpoint_counts: Cell<SegmentCounts>,
+    /// Whether a merge or a state transfer offer met a listed segment file
+    /// that did not read as its listed file. A read that failed with a
+    /// passing error does not count, see [`is_passing_read_error`]. The next
+    /// capture then holds every stream, and its root lists none of the old
+    /// files. Else each later root lists the file again, and the next boot
+    /// refuses that root. Only a root that lists none of the old files
+    /// clears it: the root of such a capture, see [`Self::write_capture`], or
+    /// the root of an install.
+    listed_segment_unreadable: Cell<bool>,
+    /// The ids of the segment files that this process knows and that
+    /// `checkpoint_segments` does not list, except the outputs of a merge
+    /// that runs or waits. Only [`Self::remove_leftover_segments`] removes
+    /// their files.
+    leftover_segments: RefCell<BTreeSet<u64>>,
+    /// Whether a merge runs. Only a [`RunningMerge`] sets it, and its drop
+    /// clears it.
+    merge_running: Cell<bool>,
+    /// The merge that ended and whose outputs no root lists yet. The next
+    /// checkpoint lists them in place of its inputs, see
+    /// [`Self::adopt_merge`].
+    merge_result: RefCell<Option<MergeResult>>,
+    /// Whether the root on disk is not known to be the root that
+    /// `last_checkpoint` records. It is set while a root write started and
+    /// did not end in a known way. The root on disk can then list a leftover
+    /// segment below `unknown_root_ids_end`, so no such file is removed. Only
+    /// [`Self::write_root`] writes it.
+    root_on_disk_unknown: Cell<bool>,
+    /// While `root_on_disk_unknown` is set: the id of the next segment file
+    /// when the last root write with an unknown end started. A root lists only
+    /// files that were written ahead of its own write, so the root on disk
+    /// lists no id from this one on. Only [`Self::write_root`] writes it.
+    unknown_root_ids_end: Cell<u64>,
+    /// The id of the next segment file of a checkpoint, an install or a
+    /// merge. It only rises, also past the id of a write that failed. A root write
+    /// can fail after its rename. The root on disk then lists files that
+    /// `checkpoint_segments` does not, and a reused id would replace the
+    /// bytes of one of them.
+    next_segment_id: Cell<u64>,
     // The snapshot pairing is published before superblock persistence and WAL drain.
     // An incomplete attempt must remain retryable at the same applied frontier.
     checkpoint_pending: Cell<bool>,
@@ -856,16 +1232,29 @@ impl<M> SnapshotCoordinator<M> {
     pub const CHECKPOINT_MARGIN: usize = 64;
 
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         data_dir: std::path::PathBuf,
-        capture: fn(&M, u64, u64) -> Result<MetadataCapture, SnapshotError>,
+        capture: fn(&M, u64, u64, Option<u64>) -> Result<MetadataCapture, SnapshotError>,
     ) -> Self {
         Self {
             data_dir,
             capture,
             io: SnapshotIo::Compio,
+            segment_bytes_max: Cell::new(SEGMENT_BYTES_MAX),
+            #[cfg(any(test, feature = "simulator"))]
+            verify_checkpoints: Cell::new(cfg!(test)),
             checkpoint_margin: Cell::new(Self::CHECKPOINT_MARGIN),
             last_checkpoint: Cell::new((0, 0)),
+            checkpoint_format_version: Cell::new(SNAPSHOT_FORMAT_VERSION),
+            checkpoint_segments: RefCell::default(),
+            checkpoint_counts: Cell::default(),
+            listed_segment_unreadable: Cell::new(false),
+            leftover_segments: RefCell::default(),
+            merge_running: Cell::new(false),
+            merge_result: RefCell::default(),
+            root_on_disk_unknown: Cell::new(false),
+            unknown_root_ids_end: Cell::new(0),
+            next_segment_id: Cell::new(0),
             checkpoint_pending: Cell::new(false),
             superblock_checkpoint_op: Cell::new(0),
             failed_jobs: Cell::new(0),
@@ -891,6 +1280,11 @@ impl<M> SnapshotCoordinator<M> {
             .set(margin.max(Self::CHECKPOINT_MARGIN));
     }
 
+    #[cfg(test)]
+    fn set_segment_bytes_max(&self, bytes: u64) {
+        self.segment_bytes_max.set(bytes);
+    }
+
     /// On-disk location of the persisted snapshot; also the artifact state
     /// transfer serves and installs.
     #[must_use]
@@ -912,14 +1306,6 @@ impl<M> SnapshotCoordinator<M> {
         checkpoint != (0, 0) && self.superblock_checkpoint_op.get() != checkpoint.0
     }
 
-    /// Seed the last-checkpoint pairing at boot from the recovered snapshot, so the
-    /// first post-boot view-change superblock write records the real pairing rather
-    /// than `(0, 0)`.
-    fn seed_last_checkpoint(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
-        self.last_checkpoint
-            .set((checkpoint_op, checkpoint_checksum));
-    }
-
     /// Whether the journal is low enough on capacity to force a checkpoint. Gates
     /// on the configurable margin, which bootstrap raises to at least the
     /// prepare-queue depth; default [`Self::CHECKPOINT_MARGIN`].
@@ -932,6 +1318,13 @@ impl<M> SnapshotCoordinator<M> {
 
     /// Capture the state at `commit_op` for [`Self::persist_capture`]. Synchronous,
     /// so every part belongs to the same frontier.
+    ///
+    /// The capture holds the streams written after the last checkpoint, which
+    /// it records as its reference. It holds every stream when that
+    /// checkpoint has no segment file, has one that did not read, or has a
+    /// root of another format version than this build writes. The
+    /// caller holds `checkpoint_lock` from here through
+    /// [`Self::persist_capture`], so that checkpoint stays the last one.
     fn capture(
         &self,
         stm: &M,
@@ -939,28 +1332,95 @@ impl<M> SnapshotCoordinator<M> {
         created_at: u64,
         client_table: Option<ClientTableSnapshot>,
         change_log: ChangeLogSnapshot,
-    ) -> Result<MetadataCapture, SnapshotError> {
-        let mut capture = (self.capture)(stm, commit_op, created_at)?;
+    ) -> Result<MetadataCapture, SnapshotError>
+    where
+        M: StreamsFrontend,
+    {
+        let reference = self.last_checkpoint();
+        // A state that came from an inline root, or a new node, has no segment
+        // file to build on. Changes alone would then lose every older stream at
+        // the next boot, so the capture holds every stream.
+        //
+        // A listed file that did not read is the same case. Only memory is
+        // known to hold its streams, and a root that builds on the list would
+        // list it again.
+        //
+        // The files of a root of another format version hold records in the
+        // layout of that version. The new root carries the version of this
+        // build, and its version is all that a reader checks.
+        //
+        // With a floor, the changes complete the files of the reference. An
+        // install can restore the state of a peer and keep those files. That is
+        // sound because each replica holds the same streams at one op.
+        let floor = (!self.checkpoint_segments.borrow().is_empty()
+            && !self.listed_segment_unreadable.get()
+            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
+            .then_some(reference.0);
+        let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
+        capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
         // see since neither is a state machine. Recovery restores the table as the
         // reconstruction floor for the drained WAL prefix.
         capture.client_table = client_table;
         capture.change_log = change_log;
+        #[cfg(any(test, feature = "simulator"))]
+        if self.verify_checkpoints.get() {
+            capture.every_stream = Some(stm.streams().capture());
+        }
         Ok(capture)
     }
 
-    /// Durably persist `capture`, record its pairing, and return its checksum. Does
-    /// NOT drain the WAL: the caller must durably record the pairing in the
-    /// superblock first, so a crash between persist and drain recovers a consistent
-    /// checkpoint with the WAL intact. The capture is encoded and written in chunks
-    /// with a yield after each, so a large catalog does not stall this core.
-    #[allow(clippy::future_not_send)]
-    async fn persist_capture(&self, capture: MetadataCapture) -> Result<u128, SnapshotError> {
+    /// Durably persist `capture`, record its pairing, and return its checksum
+    /// with the sizes of what it wrote. Does NOT drain the WAL: the caller must
+    /// durably record the pairing in the superblock first, so a crash between
+    /// persist and drain recovers a consistent checkpoint with the WAL intact.
+    /// The capture is encoded and written in chunks with a yield after each, so
+    /// a large catalog does not stall this core.
+    ///
+    /// The streams of the capture go to new segment files. The root lists the
+    /// files of the reference, with the outputs of a waiting merge in place
+    /// of its inputs, then the new ones. The root of a capture of every
+    /// stream lists only the new ones. A capture without a stream writes no
+    /// file.
+    ///
+    /// Once the root is durable, the leftover segment files are removed. With
+    /// `leftovers_wait_for_job` they stay leftovers instead, for the next
+    /// checkpoint job, install or boot.
+    ///
+    /// A failed write keeps the pairing. Its new files are removed at once in
+    /// both cases, with the outputs of a merge that it adopted, unless the
+    /// root on disk can list them. The retry can need their space.
+    ///
+    /// # Errors
+    /// [`SnapshotError::InvalidState`] for a capture whose reference is not
+    /// the last checkpoint, ahead of every write. Else what
+    /// [`MetadataCapture::validate_credentials`], [`Self::write_segment`] and
+    /// [`Self::write_root`] return.
+    async fn persist_capture(
+        &self,
+        capture: MetadataCapture,
+        leftovers_wait_for_job: bool,
+    ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         capture.validate_credentials()?;
-        let commit_op = capture.sequence_number;
-        let checksum = self.write_snapshot(capture.into_encoder()).await?;
-        self.last_checkpoint.set((commit_op, checksum));
-        Ok(checksum)
+        // The changes of a capture complete only the files of its reference.
+        if capture.reference != self.last_checkpoint() {
+            return Err(SnapshotError::InvalidState(
+                "the last checkpoint moved after the capture",
+            ));
+        }
+        #[cfg(any(test, feature = "simulator"))]
+        let (checkpoint_op, mut capture) = (capture.sequence_number, capture);
+        #[cfg(any(test, feature = "simulator"))]
+        let every_stream = capture.every_stream.take();
+        let written = self.write_capture(capture).await;
+        if written.is_err() || !leftovers_wait_for_job {
+            self.remove_leftover_segments().await;
+        }
+        #[cfg(any(test, feature = "simulator"))]
+        if let (Ok(_), Some(every_stream)) = (&written, every_stream) {
+            verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
+        }
+        written
     }
 
     /// Back off job starts after a job failed with `commit_min` committed.
@@ -968,25 +1428,14 @@ impl<M> SnapshotCoordinator<M> {
     /// slow write would otherwise use the backoff up.
     fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
         self.failed_jobs.set(self.failed_jobs.get() + 1);
-        self.job_retry_op
-            .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
+        self.hold_next_job_back(commit_min, slot_count);
     }
 
-    /// Write `payload` to [`Self::snapshot_path`] durably and return its
-    /// [`checkpoint_checksum`], taken over the bytes as they reach the file.
-    #[allow(clippy::future_not_send)]
-    async fn write_snapshot(
-        &self,
-        payload: impl SnapshotPayload + 'static,
-    ) -> Result<u128, SnapshotError> {
-        let path = self.snapshot_path();
-        match self.io {
-            SnapshotIo::Compio => IggySnapshot::write_durably(&path, payload).await,
-            #[cfg(feature = "simulator")]
-            SnapshotIo::Synchronous => {
-                write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await
-            }
-        }
+    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
+    /// more ops are committed above `commit_min`.
+    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
+        self.job_retry_op
+            .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
 
     /// Drain the snapshotted prefix below `last_op` to reclaim WAL space. Runs
@@ -1000,7 +1449,6 @@ impl<M> SnapshotCoordinator<M> {
     /// checkpointed at the same op deadlocks the view change
     /// (`dvc_merge::merge_dvc_quorum`). Reclaiming one more entry is not worth
     /// a group that cannot elect.
-    #[allow(clippy::future_not_send)]
     async fn drain<J: JournalHandle>(
         &self,
         journal: &J,
@@ -1009,13 +1457,79 @@ impl<M> SnapshotCoordinator<M> {
         let Some(drain_to) = last_op.checked_sub(1) else {
             return Ok(());
         };
-        journal
+        let _: usize = journal
             .handle()
             .drain(0..=drain_to)
             .await
             .map_err(SnapshotError::Io)?;
         Ok(())
     }
+}
+
+/// A merge that runs. No other merge starts while it lives. Its drop makes a
+/// leftover of each output that no result took, so a merge that fails or
+/// whose future is dropped leaves only known files.
+struct RunningMerge<'a, M> {
+    coordinator: &'a SnapshotCoordinator<M>,
+    /// The id of each output so far, also of one whose write did not end.
+    /// They are no leftovers: a checkpoint that ends during the merge removes
+    /// the leftovers.
+    outputs: RefCell<BTreeSet<u64>>,
+}
+
+impl<'a, M> RunningMerge<'a, M> {
+    /// `None` while a merge runs or a result waits.
+    fn start(coordinator: &'a SnapshotCoordinator<M>) -> Option<Self> {
+        if coordinator.merge_running.get() || coordinator.merge_result.borrow().is_some() {
+            return None;
+        }
+        coordinator.merge_running.set(true);
+        Some(Self {
+            coordinator,
+            outputs: RefCell::default(),
+        })
+    }
+
+    /// Keep `result` for the next checkpoint, which adopts its outputs.
+    fn finish(self, result: MergeResult) {
+        self.outputs.borrow_mut().clear();
+        *self.coordinator.merge_result.borrow_mut() = Some(result);
+    }
+}
+
+impl<M> Drop for RunningMerge<'_, M> {
+    fn drop(&mut self) {
+        self.coordinator
+            .leftover_segments
+            .borrow_mut()
+            .append(self.outputs.get_mut());
+        self.coordinator.merge_running.set(false);
+    }
+}
+
+/// A merge that ended, whose outputs no root lists yet.
+#[derive(Debug)]
+struct MergeResult {
+    /// The files that it read, as the list held them, oldest first.
+    inputs: Vec<StreamSegmentRef>,
+    /// The files that it wrote, in the order they came, as one run. Empty
+    /// when no entry was left.
+    outputs: Vec<StreamSegmentRef>,
+    /// Whether the outputs hold the removed entries. Without them, they fold
+    /// as the inputs do only with no file under them.
+    keeps_removed: bool,
+    /// The entries of the inputs that no output holds.
+    dropped_entries: usize,
+}
+
+/// Why a merge ended without a result.
+enum MergeStop {
+    /// The input at `path` is listed and did not read as the file that the
+    /// list names. A passing read error ends here too, see
+    /// [`is_passing_read_error`].
+    Damaged { path: PathBuf, error: SnapshotError },
+    /// An output was not written.
+    Failed(SnapshotError),
 }
 
 // A checkpoint job runs beside appends. At the margin an append waits for the
@@ -1025,6 +1539,20 @@ impl<M> SnapshotCoordinator<M> {
 const _: () =
     assert!(SnapshotCoordinator::<()>::CHECKPOINT_MARGIN >= consensus::PIPELINE_PREPARE_QUEUE_MAX);
 
+/// A committed bind, as returned by
+/// [`IggyMetadata::submit_register_in_process`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundSession {
+    /// The fence the client must echo in the wire `session` field (the
+    /// register's commit op).
+    pub epoch: u64,
+    /// The entry's highest committed request number: 0 for a fresh session,
+    /// the inherited value on a resume. Callers that kept their own counter
+    /// can ignore it; the HTTP gateway -- whose counter lives in the process
+    /// that restarted -- seeds its per-session numbering at `watermark + 1`.
+    pub watermark: u64,
+}
+
 /// Failures shared by the in-process metadata submit helpers.
 ///
 /// Returned by [`IggyMetadata::submit_register_in_process`],
@@ -1032,21 +1560,6 @@ const _: () =
 /// [`IggyMetadata::submit_request_in_process`], and
 /// [`IggyMetadata::submit_delete_personal_access_token_in_process`]. Every variant is
 /// transient: the caller retries on a later attempt, and the login/register
-/// A committed bind, as returned by
-/// [`IggyMetadata::submit_register_in_process`].
-///
-/// `epoch` is the fence the client must echo in the wire `session` field
-/// (the register's commit op). `watermark` is the entry's highest committed
-/// request number: 0 for a fresh session, the inherited value on a resume.
-/// Callers that kept their own counter can ignore it; the HTTP gateway --
-/// whose counter lives in the process that restarted -- seeds its
-/// per-session numbering at `watermark + 1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundSession {
-    pub epoch: u64,
-    pub watermark: u64,
-}
-
 /// handler wraps them in `LoginRegisterError::Transient` so the SDK
 /// read-timeout replays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1059,7 +1572,7 @@ pub enum MetadataSubmitError {
     /// for `Register` that double-commits a register and bumps the epoch
     /// past the first reply's, fencing a live client.
     NotCaughtUp,
-    /// Prepare queue full.
+    /// Prepare queue full, or an open metadata transition sealed the log.
     PipelineFull,
     /// In-flight prepare from this client.
     InProgress,
@@ -1137,6 +1650,40 @@ impl std::fmt::Display for MetadataSubmitError {
 
 impl std::error::Error for MetadataSubmitError {}
 
+/// What an open metadata transition still admits to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataCutSeal {
+    /// The source configuration holds its cut: nothing more.
+    Source,
+    /// The target configuration takes the cut's confirmation at the op after
+    /// the cut, and nothing else.
+    Confirmation { operation_id: u64, cut_op: u64 },
+}
+
+impl MetadataCutSeal {
+    fn admits(self, operation: Operation, body: &[u8], head_op: u64) -> bool {
+        let Self::Confirmation {
+            operation_id,
+            cut_op,
+        } = self
+        else {
+            return false;
+        };
+        operation == Operation::ReportClusterTransition
+            && head_op == cut_op
+            && ReportClusterTransitionRequest::decode(body).is_ok_and(|(request, _)| {
+                matches!(
+                    request,
+                    ReportClusterTransitionRequest::MetadataConfirmed {
+                        operation_id: confirmed,
+                        cut_op: confirmed_cut,
+                        ..
+                    } if confirmed == operation_id && confirmed_cut == cut_op
+                )
+            })
+    }
+}
+
 /// Log + surface `None` when a metadata callback runs on a peer shard
 /// (whose `consensus` / `journal` slot is `None`). The `Plane` trait
 /// callbacks are addressed to the shard 0 owner; if the routing layer
@@ -1160,11 +1707,13 @@ fn require_shard_zero<'a, T>(
     slot
 }
 
-/// What one committed prepare produced: the reply to cache and send, and the
-/// public changes the change log records for it, in canonical order.
+/// What one committed prepare produced.
 #[derive(Debug)]
 pub struct CommittedApply {
+    /// The reply to cache and send.
     pub reply: Message<ReplyHeader>,
+    /// The public changes the change log records for the prepare, in
+    /// canonical order.
     pub changes: Vec<AppliedChange>,
 }
 
@@ -1189,7 +1738,12 @@ pub struct CommittedApply {
 /// If a committed op fails to apply, which is a decode/corruption bug, since a
 /// business rejection commits as a no-op rather than erroring: the committed log
 /// must apply cleanly on every replica.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::panic,
+    reason = "a committed op that fails to apply is a decode or corruption bug, because a \
+              business rejection commits as a no-op, and the committed log must apply on \
+              every replica"
+)]
 pub fn apply_committed_prepare<M>(
     mux_stm: &M,
     client_table: &RefCell<ClientTable>,
@@ -1220,126 +1774,25 @@ where
         );
     }
     if header.operation == Operation::Register {
-        let registration = RegisterRequest::decode_from(prepare.body()).unwrap_or_else(|_| {
-            fatal(
-                FatalReason::UnreconcilableLogFrontier,
-                "invalid committed Register identity",
-            )
-        });
-        if !mux_stm.users().read(|users| {
-            users.accepts_credential_at(
-                header.user_id,
-                &registration.credential,
-                iggy_common::IggyTimestamp::from(header.timestamp),
-            )
-        }) {
-            let denied = crate::stm::result::ApplyReply::err(IggyError::Unauthenticated.as_code());
-            return CommittedApply {
-                reply: build_reply_message_with(&header, denied.reply_body_len(), |dst| {
-                    denied.write_reply_body(dst);
-                }),
-                changes: Vec::new(),
-            };
-        }
-        // A retry resolves to the existing entry and keeps its epoch, so only
-        // an inserted client is a new session.
-        let inserted = table_mutations_allowed && !client_table.borrow().contains(header.client);
-        if table_mutations_allowed {
-            let reply = build_reply_message(&header, &bytes::Bytes::new());
-            client_table
-                .borrow_mut()
-                .commit_registration(header.client, header.user_id, &registration, reply)
-                .unwrap_or_else(|error| {
-                    fatal(
-                        FatalReason::UnreconcilableLogFrontier,
-                        &format!("cannot retain committed session: {error}"),
-                    )
-                });
-        }
-        let epoch = client_table
-            .borrow()
-            .get_epoch(header.client)
-            .unwrap_or(header.op);
-        // The session record comes first, then the handovers its memberships
-        // took from the session change.
-        let mut changes: Vec<AppliedChange> = inserted
-            .then(|| session_registered(&header, registration.credential.user_created_at, epoch))
-            .into_iter()
-            .collect();
-        changes.extend(mux_stm.streams().refresh_consumer_group_session(
-            header.client,
-            epoch,
-            header.op,
-            iggy_common::IggyTimestamp::from(header.timestamp),
-            change_actor(&ApplyContext::from(&header)),
-        ));
-        return CommittedApply {
-            reply: build_reply_message(&header, &bytes::Bytes::new()),
-            changes,
-        };
+        return apply_committed_register(
+            mux_stm,
+            client_table,
+            table_mutations_allowed,
+            &header,
+            prepare.body(),
+        );
     }
     if header.operation == Operation::Logout {
-        let ended = if table_mutations_allowed {
-            client_table
-                .borrow_mut()
-                .commit_logout(
-                    header.client,
-                    header.user_id,
-                    header.session,
-                    build_reply_message(&header, &bytes::Bytes::new()),
-                )
-                .unwrap_or_else(|error| {
-                    fatal(
-                        FatalReason::UnreconcilableLogFrontier,
-                        &format!("cannot retain Logout receipt: {error}"),
-                    )
-                })
-        } else {
-            mux_stm.streams().consumer_group_session(header.client) == Some(header.session)
-        };
-        let mut changes = Vec::new();
-        if ended {
-            // The session record comes first, then the memberships it ended.
-            let user = mux_stm.users().read(|users| {
-                users
-                    .items
-                    .get(header.user_id as usize)
-                    .map(WireUserKey::from)
-            });
-            let closed = user.map(|user| session_closed(&header, user));
-            let actor = closed.as_ref().and_then(|closed| closed.actor_user_id);
-            changes.extend(closed);
-            changes.extend(mux_stm.streams().remove_consumer_group_member(
-                header.client,
-                iggy_common::IggyTimestamp::from(header.timestamp),
-                header.op,
-                actor,
-            ));
-        }
-        return CommittedApply {
-            reply: build_reply_message(&header, &bytes::Bytes::new()),
-            changes,
-        };
+        return apply_committed_logout(mux_stm, client_table, table_mutations_allowed, &header);
     }
     if header.operation == Operation::FinalizeSession {
-        let request = FinalizeSessionRequest::decode_from(prepare.body()).unwrap_or_else(|_| {
-            fatal(
-                FatalReason::UnreconcilableLogFrontier,
-                "invalid session finalization",
-            )
-        });
-        if table_mutations_allowed {
-            client_table
-                .borrow_mut()
-                .finalize_sessions_through(request.retired_through);
-        }
-        mux_stm
-            .streams()
-            .record_retirement_debt(&request.debt, header.op);
-        return CommittedApply {
-            reply: build_reply_message(&header, &bytes::Bytes::new()),
-            changes: Vec::new(),
-        };
+        return apply_committed_session_finalization(
+            mux_stm,
+            client_table,
+            table_mutations_allowed,
+            &header,
+            prepare.body(),
+        );
     }
     // Normal op: apply, build the reply. `Err` is decode/corruption only; a
     // business rejection commits as a deterministic no-op whose code rides
@@ -1398,6 +1851,151 @@ where
     CommittedApply {
         reply,
         changes: apply.changes,
+    }
+}
+
+/// The `Register` branch of [`apply_committed_prepare`].
+fn apply_committed_register<M: StreamsFrontend>(
+    mux_stm: &M,
+    client_table: &RefCell<ClientTable>,
+    table_mutations_allowed: bool,
+    header: &PrepareHeader,
+    body: &[u8],
+) -> CommittedApply {
+    let registration = RegisterRequest::decode_from(body).unwrap_or_else(|_| {
+        fatal(
+            FatalReason::UnreconcilableLogFrontier,
+            "invalid committed Register identity",
+        )
+    });
+    if !mux_stm.users().read(|users| {
+        users.accepts_credential_at(
+            header.user_id,
+            &registration.credential,
+            iggy_common::IggyTimestamp::from(header.timestamp),
+        )
+    }) {
+        let denied = crate::stm::result::ApplyReply::err(IggyError::Unauthenticated.as_code());
+        return CommittedApply {
+            reply: build_reply_message_with(header, denied.reply_body_len(), |dst| {
+                denied.write_reply_body(dst);
+            }),
+            changes: Vec::new(),
+        };
+    }
+    // A retry resolves to the existing entry and keeps its epoch, so only
+    // an inserted client is a new session.
+    let inserted = table_mutations_allowed && !client_table.borrow().contains(header.client);
+    if table_mutations_allowed {
+        let reply = build_reply_message(header, &bytes::Bytes::new());
+        client_table
+            .borrow_mut()
+            .commit_registration(header.client, header.user_id, &registration, reply)
+            .unwrap_or_else(|error| {
+                fatal(
+                    FatalReason::UnreconcilableLogFrontier,
+                    &format!("cannot retain committed session: {error}"),
+                )
+            });
+    }
+    let epoch = client_table
+        .borrow()
+        .get_epoch(header.client)
+        .unwrap_or(header.op);
+    // The session record comes first, then the handovers its memberships
+    // took from the session change.
+    let mut changes: Vec<AppliedChange> = inserted
+        .then(|| session_registered(header, registration.credential.user_created_at, epoch))
+        .into_iter()
+        .collect();
+    changes.extend(mux_stm.streams().refresh_consumer_group_session(
+        header.client,
+        epoch,
+        header.op,
+        iggy_common::IggyTimestamp::from(header.timestamp),
+        change_actor(&ApplyContext::from(header)),
+    ));
+    CommittedApply {
+        reply: build_reply_message(header, &bytes::Bytes::new()),
+        changes,
+    }
+}
+
+/// The `Logout` branch of [`apply_committed_prepare`].
+fn apply_committed_logout<M: StreamsFrontend>(
+    mux_stm: &M,
+    client_table: &RefCell<ClientTable>,
+    table_mutations_allowed: bool,
+    header: &PrepareHeader,
+) -> CommittedApply {
+    let ended = if table_mutations_allowed {
+        client_table
+            .borrow_mut()
+            .commit_logout(
+                header.client,
+                header.user_id,
+                header.session,
+                build_reply_message(header, &bytes::Bytes::new()),
+            )
+            .unwrap_or_else(|error| {
+                fatal(
+                    FatalReason::UnreconcilableLogFrontier,
+                    &format!("cannot retain Logout receipt: {error}"),
+                )
+            })
+    } else {
+        mux_stm.streams().consumer_group_session(header.client) == Some(header.session)
+    };
+    let mut changes = Vec::new();
+    if ended {
+        // The session record comes first, then the memberships it ended.
+        let user = mux_stm.users().read(|users| {
+            users
+                .items
+                .get(header.user_id as usize)
+                .map(WireUserKey::from)
+        });
+        let closed = user.map(|user| session_closed(header, user));
+        let actor = closed.as_ref().and_then(|closed| closed.actor_user_id);
+        changes.extend(closed);
+        changes.extend(mux_stm.streams().remove_consumer_group_member(
+            header.client,
+            iggy_common::IggyTimestamp::from(header.timestamp),
+            header.op,
+            actor,
+        ));
+    }
+    CommittedApply {
+        reply: build_reply_message(header, &bytes::Bytes::new()),
+        changes,
+    }
+}
+
+/// The `FinalizeSession` branch of [`apply_committed_prepare`].
+fn apply_committed_session_finalization<M: StreamsFrontend>(
+    mux_stm: &M,
+    client_table: &RefCell<ClientTable>,
+    table_mutations_allowed: bool,
+    header: &PrepareHeader,
+    body: &[u8],
+) -> CommittedApply {
+    let request = FinalizeSessionRequest::decode_from(body).unwrap_or_else(|_| {
+        fatal(
+            FatalReason::UnreconcilableLogFrontier,
+            "invalid session finalization",
+        )
+    });
+    if table_mutations_allowed {
+        let _: usize = client_table
+            .borrow_mut()
+            .finalize_sessions_through(request.retired_through);
+    }
+    mux_stm
+        .streams()
+        .record_retirement_debt(&request.debt, header.op);
+    CommittedApply {
+        reply: build_reply_message(header, &bytes::Bytes::new()),
+        changes: Vec::new(),
     }
 }
 
@@ -1502,6 +2100,8 @@ fn apply_user_revocation<M: StreamsFrontend>(
 /// single-thread invariant keeps access safe without [`Sync`].
 pub type CommitNotifier = std::rc::Rc<dyn Fn(Operation)>;
 
+/// The metadata replica of one shard. Shard 0 owns the consensus, the journal,
+/// the superblock and the checkpoints. Every shard holds the state machine.
 pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// `Some` on shard 0, `None` on other shards. Server bootstrap
     /// holds the invariant: only shard 0 owns the metadata consensus
@@ -1570,6 +2170,9 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// handles minted off this writer, and dropping it makes their
     /// `LeftRight::read` panic. See `server/src/boot::shard_main`.
     pub mux_stm: Rc<M>,
+    /// The highest consensus group id that a partition holds. The primary
+    /// assigns the ids of new partitions above it, and every replica raises it
+    /// for each committed assignment, so a promoted backup never reuses an id.
     pub allocator: ConsensusGroupAllocator,
     placement: RefCell<PlacementState>,
     /// Snapshot coordinator - present when persistent checkpointing is configured.
@@ -1654,9 +2257,19 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// `[cluster] default_replication_factor`, `None` for every node. See
     /// [`Self::default_replication_factor`].
     default_replication_factor: Cell<Option<u8>>,
+    /// The node count of the configured static roster. `None` until boot sets
+    /// it, the metadata voters stand in. See [`Self::set_static_roster`].
+    static_roster: Cell<Option<u8>>,
+    /// See [`Self::set_pinned_slots`].
+    pinned_slots: Cell<Option<u32>>,
+    /// See [`Self::note_staged`].
+    staged_learners: RefCell<BTreeMap<u8, u64>>,
     /// The metadata view in which shard 0 last found every member able to
     /// tier topics. See [`Self::observe_tiered_storage_readiness`].
-    tiered_storage_ready_view: Cell<Option<u32>>,
+    tiered_storage_ready_view: Cell<Option<(u32, u64)>>,
+    /// Whether `[geo] origin` names this cluster. See
+    /// [`Self::set_geo_origin_configured`].
+    geo_origin_configured: Cell<bool>,
     /// Highest metadata op whose apply has been PUBLISHED on this node, plus
     /// the reads parked on it. Shared by every shard; see
     /// [`AppliedFrontier`] for the ordering and the wake contract.
@@ -1741,7 +2354,11 @@ where
             partitions_max: Cell::new(0),
             max_tokens_per_user: Cell::new(0),
             default_replication_factor: Cell::new(None),
+            static_roster: Cell::new(None),
+            pinned_slots: Cell::new(None),
+            staged_learners: RefCell::new(BTreeMap::new()),
             tiered_storage_ready_view: Cell::new(None),
+            geo_origin_configured: Cell::new(false),
             applied_frontier: Arc::default(),
             stream_key_context: Arc::default(),
             change_log: Rc::new(MetadataChangeLog::new(ChangeLogCapacities::default())),
@@ -1844,6 +2461,8 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         self
     }
 
+    /// The change log of committed metadata changes: the writer on shard 0, a
+    /// read view of it on every other shard.
     #[must_use]
     pub const fn change_log(&self) -> &Rc<MetadataChangeLog> {
         &self.change_log
@@ -1899,7 +2518,7 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     /// offer build both run on the pump, so a sweep never lands inside an
     /// offer's read.
     pub fn clear_state_transfer_offer_cache(&self) {
-        self.transfer_offer_cache.borrow_mut().take();
+        let _: Option<Rc<StateTransferOffer>> = self.transfer_offer_cache.borrow_mut().take();
         self.snapshot_generation
             .set(self.snapshot_generation.get().wrapping_add(1));
     }
@@ -1940,12 +2559,24 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
 
     /// Seed the coordinator's last-checkpoint pairing at boot from the recovered
     /// snapshot, so the first post-boot view-change superblock write records the real
-    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator
-    /// (peer shards, the simulator). Server bootstrap calls this on shard 0 after
-    /// cross-checking the pairing.
-    pub fn seed_checkpoint_ref(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
+    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator,
+    /// so on a plane without a data directory. Server bootstrap calls this on shard 0
+    /// after cross-checking the pairing.
+    ///
+    /// `snapshot` and `checkpoint_checksum` are the pair that one
+    /// [`IggySnapshot::load`] returned. The op, the segment files that the root
+    /// lists and what those files hold all come from that snapshot, so they
+    /// belong to one root. The first root that drops a listed file removes it.
+    pub fn seed_checkpoint_ref(&self, snapshot: &IggySnapshot, checkpoint_checksum: u128) {
         if let Some(coordinator) = &self.coordinator {
-            coordinator.seed_last_checkpoint(checkpoint_op, checkpoint_checksum);
+            let checkpoint_op = snapshot.sequence_number();
+            coordinator.set_last_checkpoint(
+                checkpoint_op,
+                checkpoint_checksum,
+                snapshot.snapshot().version,
+                snapshot.segments().to_vec(),
+                snapshot.segment_counts(),
+            );
             // The snapshot op, even when the superblock pairing lags it: boot
             // accepts that lag and opens the journal with this op as its floor.
             // So the seed itself trims nothing, and it counts the commits to
@@ -2000,6 +2631,17 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         op > self.client_table_frontier.get()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "mutations of the client table stop only below the frontier of a state \
+                  transfer, and the install keeps the replay table until the walk applies \
+                  that frontier op"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "only a bug makes the change log refuse a committed op, and a change log \
+                  behind the state machine would serve wrong reads, so the replica stops"
+    )]
     fn apply_prepare(&self, prepare: Message<PrepareHeader>) -> Message<ReplyHeader>
     where
         M: StreamsFrontend
@@ -2033,7 +2675,7 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
             );
             drop(history);
             if op == self.client_table_frontier.get() {
-                self.replay_client_table.borrow_mut().take();
+                let _: Option<RefCell<ClientTable>> = self.replay_client_table.borrow_mut().take();
             }
             committed
         };
@@ -2052,6 +2694,16 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     pub fn set_checkpoint_margin(&self, margin: usize) {
         if let Some(coordinator) = &self.coordinator {
             coordinator.set_checkpoint_margin(margin);
+        }
+    }
+
+    /// Load each checkpoint after its write and compare it with the state it
+    /// was taken from. A difference panics. The load reads the whole
+    /// snapshot, so a build with the feature alone leaves it off.
+    #[cfg(feature = "simulator")]
+    pub fn verify_checkpoints(&self) {
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.verify_checkpoints.set(true);
         }
     }
 
@@ -2079,6 +2731,43 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         self.default_replication_factor.set(factor);
     }
 
+    /// Say whether `[geo] origin` names this cluster among the datacenters.
+    /// Only the primary reads it, when it admits the create of a geo topic in
+    /// the `geo_link` mode, which no peer can link without the name, so every
+    /// node needs the same `[geo]` section.
+    pub fn set_geo_origin_configured(&self, configured: bool) {
+        self.geo_origin_configured.set(configured);
+    }
+
+    /// Name nodes `0..nodes` as the static roster a membership change refuses
+    /// to admit or remove. The metadata voters differ from it once the group
+    /// reconfigured.
+    pub fn set_static_roster(&self, nodes: u8) {
+        self.static_roster.set(Some(nodes));
+    }
+
+    /// Name the slots with a replica certificate pin, `None` when the
+    /// deployment pins no certificate.
+    pub fn set_pinned_slots(&self, slots: Option<u32>) {
+        self.pinned_slots.set(slots);
+    }
+
+    /// Records that learner `node` was served this group's history through `op`.
+    pub fn note_staged(&self, node: u8, op: u64) {
+        let mut staged = self.staged_learners.borrow_mut();
+        let through = staged.entry(node).or_default();
+        *through = (*through).max(op);
+    }
+
+    /// Whether learner `node` was served this group's history through `op`.
+    #[must_use]
+    pub fn learner_staged(&self, node: u8, op: u64) -> bool {
+        self.staged_learners
+            .borrow()
+            .get(&node)
+            .is_some_and(|through| *through >= op)
+    }
+
     /// The failure domain of each node, indexed by node id, from `[cluster]
     /// nodes`. Placement spreads a partition's members over as many as it can.
     /// Only the primary reads it, when it admits a create, so every node needs
@@ -2100,7 +2789,8 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
                 })
             })
             .collect();
-        self.placement.borrow_mut().set_racks(domains);
+        let names = names.into_iter().map(str::to_owned).collect();
+        self.placement.borrow_mut().set_racks(domains, names);
     }
 
     /// The replication factor a topic created without one gets in a cluster
@@ -2170,10 +2860,11 @@ where
 
 /// One state-transfer serving payload.
 ///
-/// The on-disk snapshot payload plus the live client table, both
-/// frontier-stamped. Built by [`IggyMetadata::state_transfer_offer`] on the
-/// serving primary; the shard serves chunks out of it and shares one instance
-/// across every requester of the same snapshot generation.
+/// The on-disk snapshot payload, the live client table and the payload of each
+/// segment file that the snapshot lists, all frontier-stamped. Built by
+/// [`IggyMetadata::state_transfer_offer`] on the serving primary; the shard
+/// serves chunks out of it and shares one instance across every requester of
+/// the same snapshot generation.
 pub struct StateTransferOffer {
     /// Serving primary's applied frontier when the offer was built; the
     /// receiver's tail repair targets past this.
@@ -2186,7 +2877,9 @@ pub struct StateTransferOffer {
     /// than two index-aligned `Vec`s: the manifest is encoded in one file and
     /// the chunks served in another, so a desync would be invisible at both
     /// ends. Metadata plane: `[METADATA_SNAPSHOT (frontier = sequence_number),
-    /// CLIENT_TABLE (frontier = commit_min at encode)]`.
+    /// CLIENT_TABLE (frontier = commit_min at encode)]`, then one
+    /// `METADATA_STREAM_SEGMENT` (frontier = segment id) for each segment file
+    /// that the snapshot lists, in list order.
     ///
     /// Payloads are refcounted so n simultaneous rejoiners share one copy
     /// rather than pinning n multi-MB snapshots on shard 0.
@@ -2225,6 +2918,59 @@ impl StateTransferOffer {
     }
 }
 
+/// The manifest entry of `payload`, the bytes of a snapshot file ahead of the
+/// trailer that [`split_trailer`] verified with `checksum`.
+const fn verified_artifact(
+    kind: u8,
+    frontier: u64,
+    payload: &[u8],
+    checksum: u128,
+) -> consensus::StateArtifact {
+    consensus::StateArtifact {
+        kind,
+        frontier,
+        len: payload.len() as u64,
+        // The trailer holds the `XxHash3_64` of the payload, widened to `u128`,
+        // and a manifest entry holds the same hash. So the cast drops only
+        // zero bits, and the payload is not hashed a second time.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the trailer holds a 64-bit `XxHash3_64` widened to a u128, so the cast \
+                      drops only zero bits"
+        )]
+        checksum: checksum as u64,
+    }
+}
+
+/// Refuses `bytes` of a state transfer offer above `limit` with `refusal`, and
+/// logs one error line.
+///
+/// Every receiver ignores a manifest past its limits, so such an offer costs
+/// its reads and its memory and no replica takes it. Its files are sound, so
+/// this is not a file that does not read: the next checkpoint builds on the
+/// listed files as before.
+fn refuse_bytes_past_receiver_limit(
+    replica_id: u8,
+    bytes: u64,
+    limit: u64,
+    refusal: &'static str,
+) -> Result<(), StateTransferUnavailable> {
+    if bytes <= limit {
+        return Ok(());
+    }
+    let error = SnapshotError::InvalidState(refusal);
+    error!(
+        target: "iggy.metadata.diag",
+        plane = "metadata",
+        replica_id,
+        bytes,
+        limit,
+        %error,
+        "a state transfer offer is larger than a receiver takes, so it was refused"
+    );
+    Err(StateTransferUnavailable::SnapshotUnreadable(error))
+}
+
 /// Why this replica cannot serve a state transfer right now.
 ///
 /// Named rather than folded into `None` so the refusal the requester sees is
@@ -2242,10 +2988,15 @@ pub enum StateTransferUnavailable {
     NoSnapshot,
     /// A checkpoint or an install is replacing `snapshot.bin`, or did so while
     /// the offer read it. Transient: a request after it reads the new file.
+    /// Also the answer for a `snapshot.bin` that is not the root of the last
+    /// recorded checkpoint, unless a root write with an unknown end can have
+    /// left it and no checkpoint or install runs. That root is offered with
+    /// the list that it holds.
     SnapshotReplaced,
-    /// `snapshot.bin` exists but could not be read, or failed its integrity
-    /// trailer. Refusing is strictly better than shipping it: the receiver
-    /// would re-seal the corruption under a fresh valid trailer.
+    /// `snapshot.bin` or a segment file that it lists could not be read, or
+    /// failed its integrity check. Refusing is strictly better than shipping
+    /// it: the receiver would re-seal the corruption under a fresh valid
+    /// trailer.
     SnapshotUnreadable(SnapshotError),
 }
 
@@ -2270,7 +3021,10 @@ impl std::error::Error for StateTransferUnavailable {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::SnapshotUnreadable(source) => Some(source),
-            _ => None,
+            Self::NotCaughtUpPrimary
+            | Self::NoCoordinator
+            | Self::NoSnapshot
+            | Self::SnapshotReplaced => None,
         }
     }
 }
@@ -2361,7 +3115,6 @@ where
     ///
     /// Kept on a `B`/`P`-only impl, with no journal/snapshot/state-machine bounds, so
     /// every VSR dispatch site can gate on it regardless of its own bounds.
-    #[allow(clippy::future_not_send)]
     pub async fn persist_superblock_if_needed(&self, consensus: &VsrConsensus<B, P>) -> bool {
         let Some(superblock) = self.superblock.as_ref() else {
             // Nothing to write, so the in-memory state is the durable one, as on a
@@ -2423,7 +3176,6 @@ where
     /// TODO(fail-stop): a replica wedged here is dead weight an operator has to notice
     /// from logs. Fail-stopping the process is the answer, and
     /// [`fatal`] is now that primitive; wire it where the shard owns shutdown.
-    #[allow(clippy::future_not_send)]
     async fn write_superblock(&self, consensus: &VsrConsensus<B, P>, superblock: &SB) -> bool {
         // Carry the last durable pairing forward so a view-change write never
         // regresses the `(checkpoint_op, checksum)` a checkpoint recorded. `(0, 0)`
@@ -2432,11 +3184,15 @@ where
             .coordinator
             .as_ref()
             .map_or((0, 0), SnapshotCoordinator::last_checkpoint);
+        let epoch = consensus.configuration_epoch();
         let state = consensus.vsr_state(checkpoint_op, checkpoint_checksum);
         match superblock.write(&state.to_bytes()).await {
             Ok(()) => {
                 if let Some(coordinator) = &self.coordinator {
                     coordinator.superblock_checkpoint_op.set(checkpoint_op);
+                }
+                if epoch != consensus.configuration_epoch() {
+                    return false;
                 }
                 consensus.mark_superblock_durable(state.view, state.log_view);
                 consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
@@ -2494,6 +3250,11 @@ where
 /// `ClientReleaseTooLow/TooHigh` lands.
 ///
 /// `prepare_request` transmutes the header into `PrepareHeader` without reallocating.
+#[expect(
+    clippy::expect_used,
+    reason = "a new message is zeroed, and zeroed bytes are a valid `RoutedRequestHeader`, and a \
+              register body is a few fixed fields, so its size fits a u32"
+)]
 fn build_register_request_message<B, P>(
     consensus: &VsrConsensus<B, P>,
     client_id: u128,
@@ -2535,6 +3296,11 @@ where
     msg
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a new message is zeroed, and zeroed bytes are a valid `RoutedRequestHeader`, and a \
+              logout is one header, so its size fits a u32"
+)]
 fn build_logout_request_message<B, P>(
     consensus: &VsrConsensus<B, P>,
     client_id: u128,
@@ -2568,6 +3334,12 @@ where
     msg
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a new message is zeroed, and zeroed bytes are a valid `RoutedRequestHeader`, and a \
+              completion body is a revocation or a lifecycle batch of at most \
+              `LIFECYCLE_COMPLETIONS_MAX` entries, so its size fits a u32"
+)]
 fn build_partition_completion_request_message<B, P>(
     consensus: &VsrConsensus<B, P>,
     operation: Operation,
@@ -2613,6 +3385,12 @@ where
 /// # Panics
 /// If the request size exceeds `u32::MAX`; this fixed-size command cannot.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "a new message is zeroed, and zeroed bytes are a valid `RoutedRequestHeader`, and a \
+              truncate body holds fixed fields and two wire identifiers of at most 255 bytes each, \
+              so its size fits a u32"
+)]
 pub fn build_truncate_partition_client_message(
     template: &RoutedRequestHeader,
     client_id: u128,
@@ -2687,7 +3465,7 @@ fn resolve_replication_factor(
 ) -> Result<u8, IggyError> {
     let factor = explicit.unwrap_or_else(|| {
         let factor = u32::from(default);
-        derived.insert(
+        let _: Option<OptionValue> = derived.insert(
             HeaderKey::from(OptionKey::ReplicationFactor),
             OptionValue::derived(HeaderValue::from(factor)),
         );
@@ -2751,7 +3529,7 @@ fn resolve_update_resource(
         .collect();
     let mut explicit = admitted.explicit;
     if !critical.is_empty() {
-        explicit.insert(
+        let _: Option<OptionValue> = explicit.insert(
             HeaderKey::from(OptionKey::CriticalKeys),
             OptionValue::explicit(critical_keys_marker(&critical)?),
         );
@@ -2760,7 +3538,8 @@ fn resolve_update_resource(
     let mut derived = ResourceOptions::new();
     for key in &admitted.reset {
         if let Some(default) = key.descriptor().default_value()? {
-            derived.insert(HeaderKey::from(*key), OptionValue::derived(default));
+            let _: Option<OptionValue> =
+                derived.insert(HeaderKey::from(*key), OptionValue::derived(default));
         }
     }
     let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
@@ -2822,6 +3601,11 @@ fn resolve_manage_cluster(
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a new message is zeroed, and zeroed bytes are a valid `PrepareHeader`, and the \
+              body is one metadata request or a rewrite of one, far below 4 GiB"
+)]
 fn build_prepare_message<B, P>(
     consensus: &VsrConsensus<B, P>,
     request: &RoutedRequestHeader,
@@ -2873,6 +3657,7 @@ where
         // The group's namespace, never the request's: clients send 0, and a
         // journaled 0 mis-routes the entry when repair replays it verbatim.
         group: consensus.group(),
+        configuration_epoch: consensus.configuration_epoch(),
         // Carry the acting user id so the in-apply RBAC gate sees the same
         // identity on every replica. The default projection copies it (see
         // `Project::project`); this helper builds prepares for the ops it
@@ -3046,6 +3831,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
         error,
         IggyError::TransientNotAccepted
             | IggyError::FeatureUnavailable
+            | IggyError::InvalidConfiguration
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )

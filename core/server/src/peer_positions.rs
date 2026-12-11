@@ -61,12 +61,13 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::geo_positions::{GeoPositionSettings, PeerPositions, local_logs};
+use shard::geo_positions::{GeoPositionSettings, LocalLog, PeerPositions, local_logs};
 use shard::metrics::ShardMetrics;
 use shard::peers::{IdentityBracket, SharedPeerStatus};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, warn};
 
+use crate::geo_links::NodeLinks;
 use crate::peer_manifests::{NodePlace, backoff, list_all, micros};
 use crate::shell::{ShellBus, ShellShard};
 
@@ -98,20 +99,28 @@ type Objects = BTreeMap<String, (String, PositionsObject)>;
 type PartitionPositions = BTreeMap<PositionHolder, GeoPosition>;
 
 /// What every shard of a node needs to carry its groups' positions, `None`
-/// on a node without an origin.
+/// on a node without an origin. `links` holds what the node serves of the
+/// positions of `geo_link` topics.
 #[must_use]
-pub fn settings(config: &GeoConfig) -> Option<GeoPositionSettings> {
+pub fn settings(config: &GeoConfig, links: &NodeLinks) -> Option<GeoPositionSettings> {
     (!config.origin.is_empty()).then(|| GeoPositionSettings {
         origin: config.origin.clone(),
+        // Only a peer with a store publishes positions there. A peer that
+        // this cluster only dials would hold the resume of every group for
+        // positions that never come.
         peers: config
-            .peers
-            .iter()
-            .map(|peer| peer.origin.clone())
+            .store_peers()
+            .map(|(_, peer)| peer.origin.clone())
             .collect(),
         publish_interval: config.positions_publish_interval.get_duration(),
         offset_upload_interval: (!config.consumer_offset_upload_interval.is_zero())
             .then(|| config.consumer_offset_upload_interval.get_duration()),
         resume_timeout: config.positions_resume_timeout.get_duration(),
+        link_peers: config
+            .link_peers()
+            .map(|(_, peer)| peer.origin.clone())
+            .collect(),
+        link_positions: links.positions().clone(),
     })
 }
 
@@ -119,7 +128,7 @@ impl PeerPositionLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (!config.peers.is_empty() && !config.origin.is_empty())
+            interval: (config.has_store_peers() && !config.origin.is_empty())
                 .then(|| micros(config.positions_poll_interval.get_duration())),
             origin: config.origin.clone(),
             state: Rc::default(),
@@ -454,7 +463,7 @@ fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     objects: &Objects,
-    logs: &[shard::geo_positions::LocalLog],
+    logs: &[LocalLog],
     partition_shards: PartitionShards,
 ) where
     B: ShellBus + Unpin,
@@ -463,6 +472,33 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    for (owner, partitions) in by_shard(objects, logs, partition_shards)
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(owner) = u16::try_from(owner) else {
+            continue;
+        };
+        shard.send_peer_positions(
+            owner,
+            PeerPositions {
+                origin: origin.to_owned(),
+                partitions,
+                linked: false,
+            },
+        );
+    }
+}
+
+/// The positions in `objects` of each partition of `logs`, by the shard that
+/// owns the partition. A position of a partition that `logs` lacks is left
+/// out: the pass keeps every object it read and hands it out again on each
+/// pass, so the position reaches the partition once it exists here.
+fn by_shard(
+    objects: &Objects,
+    logs: &[LocalLog],
+    partition_shards: PartitionShards,
+) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
     let merged = merged(objects);
     let mut by_shard: Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> =
         vec![Vec::new(); usize::from(partition_shards.shard_count())];
@@ -480,24 +516,19 @@ fn hand_out<B, MJ, S, SB>(
             }
         }
     }
-    for (owner, partitions) in by_shard.into_iter().enumerate() {
-        let Ok(owner) = u16::try_from(owner) else {
-            continue;
-        };
-        shard.send_peer_positions(
-            owner,
-            PeerPositions {
-                origin: origin.to_owned(),
-                partitions,
-            },
-        );
-    }
+    by_shard
 }
 
 /// Whether this node leads a partition of a geo or shadow topic, as the
 /// partition's last reported view names it.
 fn leads_geo_partition(inner: &StreamsInner, origin: &str, place: NodePlace) -> bool {
-    local_logs(inner, origin).iter().any(|local| {
+    leads_partition_of(inner, &local_logs(inner, origin), place)
+}
+
+/// Whether this node leads a partition of one of `logs`, as the partition's
+/// last reported view names it.
+pub fn leads_partition_of(inner: &StreamsInner, logs: &[LocalLog], place: NodePlace) -> bool {
+    logs.iter().any(|local| {
         let Some(topic) = inner
             .items
             .get(local.stream_id)
@@ -527,7 +558,7 @@ mod tests {
 
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PositionValue,
-        PositionsKey, PutBody, PutOptions, ReadOnlyStore, RecordingStore, StoreCalls,
+        PositionsKey, PutBody, PutOptions, PutOutcome, ReadOnlyStore, RecordingStore, StoreCalls,
     };
     use shard::peers::{PeerIdentity, PeerStatus, PeerStore};
     use shard::tier_service::TierServiceConfig;
@@ -564,7 +595,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.inner.put(key, body, options).await
         }
 
@@ -745,6 +776,56 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The local log of the topic of [`led_object`] with the partitions
+    /// `0..count`.
+    fn local_log(count: u32) -> shard::geo_positions::LocalLog {
+        shard::geo_positions::LocalLog {
+            log: led_object(0, &[]).key.log,
+            stream_id: 4,
+            topic_id: 5,
+            partitions: (0..count)
+                .map(|partition_id| {
+                    (
+                        partition_id,
+                        IggyNamespace::new(4, 5, partition_id as usize),
+                        9,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn handed_partitions(objects: &Objects, count: u32) -> Vec<u32> {
+        let mut handed: Vec<u32> =
+            by_shard(objects, &[local_log(count)], PartitionShards::new(1, false))
+                .into_iter()
+                .flatten()
+                .map(|(namespace, _, _)| u32::try_from(namespace.partition_id()).unwrap())
+                .collect();
+        handed.sort_unstable();
+        handed
+    }
+
+    #[test]
+    fn given_positions_of_partitions_this_cluster_lacks_when_handing_out_should_hand_them_once_the_partitions_exist()
+     {
+        let objects = Objects::from([(
+            "a".to_owned(),
+            (
+                "1".to_owned(),
+                led_object(0, &[(0, 10, 0), (1, 20, 0), (2, 30, 0), (3, 40, 0)]),
+            ),
+        )]);
+
+        assert_eq!(handed_partitions(&objects, 2), vec![0, 1]);
+        assert_eq!(
+            objects["a"].1.partitions.len(),
+            4,
+            "the object keeps the positions of the partitions not handed out"
+        );
+        assert_eq!(handed_partitions(&objects, 4), vec![0, 1, 2, 3]);
     }
 
     #[test]

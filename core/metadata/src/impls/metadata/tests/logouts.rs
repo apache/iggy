@@ -569,6 +569,48 @@ async fn given_finalization_with_debt_when_applied_should_record_it_for_the_name
     );
 }
 
+/// A replay that may not touch the client table reads the session from the
+/// group itself, so a logout ends the memberships of its own session only.
+#[compio::test]
+async fn given_a_logout_replayed_without_table_mutations_when_applied_should_end_only_its_session_memberships()
+ {
+    const CLIENT: u128 = 1;
+    let (_dir, metadata) = metadata_with_group_member(CLIENT).await;
+    let session = metadata.client_table.borrow().get_epoch(CLIENT).unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    for (logout_session, memberships) in [(session + 1, 1), (session, 0)] {
+        let logout = build_prepare_message(
+            consensus,
+            &RoutedRequestHeader {
+                client: CLIENT,
+                session: logout_session,
+                user_id: GROUP_MEMBER_USER,
+                ..RoutedRequestHeader::default()
+            },
+            Operation::Logout,
+            &[],
+        );
+
+        apply_committed_prepare(
+            metadata.mux_stm.as_ref(),
+            &metadata.client_table,
+            false,
+            |_| {},
+            logout,
+        );
+
+        assert_eq!(
+            metadata
+                .mux_stm
+                .streams()
+                .consumer_group_memberships(CLIENT)
+                .len(),
+            memberships,
+            "logout of session {logout_session}"
+        );
+    }
+}
+
 #[compio::test]
 async fn stale_logout_preserves_a_newer_session_and_its_membership() {
     const CLIENT: u128 = 1;
@@ -782,7 +824,13 @@ async fn given_user_revocation_when_committed_should_release_group_memberships()
                 metadata.journal = journal;
             }
             metadata
-                .install_state_transfer(&snapshot.encode().unwrap(), table, frontier, frontier)
+                .install_state_transfer(
+                    &snapshot.encode().unwrap(),
+                    Vec::new(),
+                    table,
+                    frontier,
+                    frontier,
+                )
                 .await
                 .unwrap();
         }
@@ -981,6 +1029,7 @@ async fn given_request_pipelined_behind_user_revocation_when_checkpointed_should
         receiver
             .install_state_transfer(
                 &checkpoint.encode().unwrap(),
+                Vec::new(),
                 transferred,
                 pipelined_op,
                 pipelined_op,
@@ -1178,9 +1227,8 @@ fn given_rejected_or_older_user_deletion_when_applying_should_preserve_newer_ses
 }
 
 /// The user of every session that [`join_group_member`] registers.
-const GROUP_MEMBER_USER: u32 = 7;
+pub(super) const GROUP_MEMBER_USER: u32 = 7;
 
-#[allow(clippy::future_not_send)]
 async fn metadata_with_group_member(
     client_id: u128,
 ) -> (
@@ -1240,7 +1288,6 @@ async fn metadata_with_group_member(
 
 /// Registers `client_id` as a session of `GROUP_MEMBER_USER` and commits
 /// its join to the group of [`metadata_with_group_member`].
-#[allow(clippy::future_not_send)]
 async fn join_group_member(
     metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
     client_id: u128,

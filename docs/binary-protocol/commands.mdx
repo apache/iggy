@@ -18,6 +18,7 @@ BIND_SESSION = 15                         # non-replicated
 UPDATE_RESOURCE = 16                      # operation 150
 GET_METADATA_CHANGES = 17                 # non-replicated
 RETIRE_GEO_ORIGIN = 18                    # operation 151
+GET_CLUSTER_IDENTITY = 19                 # non-replicated
 GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
@@ -47,11 +48,13 @@ GET_PARTITION_ROUTE = 105                 # non-replicated
 POLL_MESSAGES_DEFERRED = 106              # non-replicated
 CANCEL_DEFERRED_REQUEST = 108             # non-replicated
 FETCH_MESSAGES = 109                     # non-replicated
+GET_PARTITION_EPOCH_ROUTE = 110          # non-replicated
 
 # Consumer offsets
 GET_CONSUMER_OFFSET = 120                 # non-replicated
 STORE_CONSUMER_OFFSET = 121               # operation 161
 DELETE_CONSUMER_OFFSET = 122              # operation 162
+GET_GEO_POSITIONS = 125                   # non-replicated
 
 # Streams
 GET_STREAM = 200                          # non-replicated
@@ -68,6 +71,7 @@ DELETE_TOPIC = 303                        # operation 134
 # Partitions
 CREATE_PARTITIONS = 402                   # operation 136
 DELETE_PARTITIONS = 403                   # operation 137
+GET_SHADOW_PARTITION = 405                # non-replicated
 
 # Segments
 DELETE_SEGMENTS = 503                     # operation 138
@@ -86,6 +90,10 @@ GET_CLUSTER_MEMBERS = 700                 # non-replicated
 GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
 ```
+
+With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. Any other operation, or an admission state or blocker that layout cannot carry, is refused with `ReplyNeedsNewerProtocol` (99), so the client must read it with protocol 0.12.4. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
+
+An absent blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
 
 Codes 14, 35, 102, 103, 104, 107, 123, 124, 204, 205, 304 and 305 are retired. They are not alternate names for current commands. Use UpdateResource for resource patches and topic durability for persistence requirements.
 
@@ -116,6 +124,15 @@ Compression codes: 1 = Stored, 2 = Deflated, 3 = Bzip2, 4 = Zstd, 5 = Lzma, 6 = 
 ```
 
 Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope: keys, value kinds, defaults, and descriptions. See [Options block](/docs/binary-protocol/encodings#options-block).
+
+**Get cluster identity. Code: 19.** Empty payload. Any signed-in client may send it, and any node answers:
+
+```text
+[name_len: u32][name: N][geo_origin_len: u32][geo_origin: N][has_cluster_uid: u8][cluster_uid: u128]
+[predecessor_count: u32][predecessor: u128]*
+```
+
+`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed. Each `predecessor` is the `cluster_uid` of a cluster that lost every disk and whose geo topics this cluster took back in an origin recovery, at most 1024. A geo link that expects one of them follows this cluster as its successor once the peer proves it: through the recovery record in the origin's bucket, or, for a peer that only dials the origin, its `[geo.peers.link] accept_successor_uid`. A reply that ends after `cluster_uid` names none.
 
 **Get me. Code: 20.** Empty payload.
 
@@ -196,6 +213,22 @@ The server answers Create topic and Create partitions after the commit. The node
 ```text
 [stream_id: Identifier][topic_id: Identifier][partitions_count: u32]
 ```
+
+**Get shadow partition. Code: 405.** A cluster that recovers the `geo_link` topics of a lost cluster sends it over a geo link to find where a peer holds the shadow of one partition. It names the topic as the lost cluster wrote it, so a shadow of an earlier topic of the same name never answers:
+
+```text
+[origin_len: u8][origin: N][stream_id: u64][topic_id: u64][created_revision: u64]
+[origin_cluster_uid: u128][successor_cluster_uid: u128][partition_id: u32]
+```
+
+The peer answers for a linked shadow topic whose stream came from `origin_cluster_uid` or from `successor_cluster_uid`, the recovering cluster. The caller needs `poll_messages` on that shadow topic. The response starts with a state byte:
+
+```text
+[state: u8 = 0]                                          the peer holds no such shadow partition
+[state: u8 = 1][stream_id: u32][topic_id: u32][incarnation: u64]
+```
+
+`stream_id` and `topic_id` are the ids of the shadow topic in the peer, and `incarnation` is the revision the peer created the partition at. The caller reads the partition with them and pins the incarnation, so a shadow that the peer removed and created again in between is refused.
 
 ### Segments
 
@@ -286,6 +319,28 @@ The trailing `ack` byte is mandatory on both write commands. A payload without i
 | ------- | ------- | --------- |
 | 0 | `NoAck` | Local write on a single-replica partition. Replicated partitions use the same consensus path as `Quorum` |
 | 1 | `Quorum` | Replicate through partition consensus. Respond after a quorum commit (default for explicit writes) |
+
+**Get geo positions. Code: 125.** A cluster sends it over a geo link to read the consumer positions of a `geo_link` topic from each node of a peer. It names the log as its origin names it, with the `cluster_uid` of the cluster that writes it, the marker of the last answer the caller holds of that node, zero for none, and the lowest partition id the answer holds, zero for the first page:
+
+```text
+[origin_len: u8][origin: N][stream_id: u64][topic_id: u64][created_revision: u64]
+[origin_cluster_uid: u128][known_marker: u64][from_partition_id: u32]
+```
+
+The node answers for the topic that holds the log there, the origin's own topic or a shadow topic of it that is not detached, and only for that `cluster_uid`. The caller needs `poll_messages` on that topic, which a read or manage grant of streams or topics also gives. A node that has not yet read the positions of its partitions since it started refuses with code 58. The response starts with a state byte:
+
+```text
+[state: u8 = 0]                                    the node holds no topic of the log
+[state: u8 = 1][marker: u64]                       the positions still carry known_marker
+[state: u8 = 2][marker: u64][more: u8][next_partition_id: u32][partition_count: u32] then per partition:
+    [partition_id: u32][entry_count: u32] then per entry:
+        [holder: u8][name_len: u8][name: N] or [holder: u8 = 2][consumer_id: u32]
+        [reset: u64][kind: u8][offset: u64]
+```
+
+The positions are those of the partitions the node leads, and the last ones it held of the partitions it led before. Partitions come in ascending id, and the entries of a partition in ascending holder. `holder` is 0 for a consumer group, 1 for the external offsets of a consumer group and 2 for a plain consumer. `kind` is 0 for a deleted group, 1 for a deleted offset and 2 for an offset, and `offset` is zero unless `kind` is 2. A partition holds at most 12,288 entries. The marker is never zero. Groups whose names start with `__link_` belong to the link itself and are never listed.
+
+State 2 carries one page: the partitions from `from_partition_id` on, up to 4 MiB of them after the first, so no answer exceeds the frame limit. `more` is 1 when partitions from `next_partition_id` on follow, and the caller asks again with that `from_partition_id`. On the last page `more` and `next_partition_id` are zero. Every page carries the marker of all the positions the node holds of the log, and the node answers state 1 to any page whose `known_marker` matches it, so a caller asks for the later pages with `known_marker` zero.
 
 ### Consumer groups
 
@@ -425,6 +480,17 @@ GetPartitionRoute is code 105. Its request contains stream and topic identifiers
 
 The primary value is a configured replica ID, not a roster position. Retain the incarnation and metadata operation when constructing a request. Group ownership adds its own generation.
 
+GetPartitionEpochRoute is code 110. It takes the same request and answers exactly 33 bytes:
+
+```text
+[incarnation: u64][configuration_epoch: u64][metadata_op: u64][view: u32]
+[partitions_count: u32][primary_replica: u8]
+```
+
+A partition moved to another voter set starts a new configuration epoch, and its views can be lower than those of the old voter set. Order routes of one incarnation by configuration epoch, then by view.
+
+A client declares support for code 110 by setting bit 30 (`ROUTES_BY_EPOCH`) in its login or session bind. For a partition at a nonzero configuration epoch, or one being moved, the server refuses code 105 and every partition request on a connection without that bit with `EpochRoutesRequired` (98). Partitions that never moved answer both codes at configuration epoch 0.
+
 ### Deferred polls
 
 PollMessagesDeferred is code 106. It extends the PollMessages body:
@@ -491,7 +557,7 @@ Node ids are below 32 and can be sparse. Intent 1 is a voter, 2 a learner. Commi
 
 `answer_age_us` is `u64::MAX` without an answer in the observation's metadata view. A port of 0 is not served. `revision` is the expected revision of the next ManageCluster request, and `active_operation` is 0 without an operation in progress.
 
-The legacy GetClusterMetadata reply (code 12) is unchanged: it lists only the configured roster and reports each node from configuration.
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the IP and client ports of its admission. That IP is the replica-plane address the admission names, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
 
 GetClusterOperation is code 701:
 
@@ -509,6 +575,36 @@ Selector kind 0 is the operation in progress with an empty selector, 1 an `opera
 
 The groups are what the observer last heard of each partition group, in ascending namespace order. No grant, verifier or secret is part of the reply. An unknown operation is refused with `ClusterOperationNotFound` (15003).
 
+Protocol 0.12.4 inserts the following blocks immediately after the observation and appends movement to each group. Each presence flag is one byte. A zero flag omits its block. Numbers below give byte widths. Integers use little-endian order.
+
+```text
+[has_placement:1][placement if present][has_metadata:1][metadata if present]
+placement (104 bytes):
+  [phase:1][operation_revision:8][subject_nodes:4][awaiting_voters:4]
+  [groups_remaining:8][moves_in_flight:4][moves_started:8][moves_completed:8]
+  [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
+  [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
+  [safe:1][incarnation:16][primaries:4][decided_op:8]
+metadata (38 bytes):
+  [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
+  [staged_nodes:4][cut_op:8][confirm_op:8]
+movement (61 bytes):
+  [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
+  [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
+  [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
+```
+
+Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+
+| Field | Codes |
+| --- | --- |
+| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership |
+| Operation state | 1 Pending, 2 Bound, 3 Cancelled, 4 Expired, 8 InProgress, 9 Completed, 10 Abandoned |
+| Blocker | 0 None, 1 AwaitingJoiner, 2 Expired, 8 NoEligibleDestination, 9 FailureBudget, 10 GroupBusy, 11 AwaitingMetadataMembership, 12 AwaitingMoves, 13 StorageUnknown, 14 HistoryFull, 15 PrimaryDuties, 16 UnavailableVoter, 17 RackLoss, 18 UniqueRepairSource, 19 StoreDuty, 20 ConfigurationEpochExhausted |
+| Placement phase | 1 AwaitingMetadataMembership, 2 Moving, 3 Completed, 4 Cancelled, 5 Maintaining |
+| Move phase | 0 None, 1 Planned, 2 Staging, 3 CutCommitted, 4 Confirmed, 5 Completed, 6 Abandoned |
+| Stop kind | 0 None, 1 Removed, 2 Assessed |
+
 ManageCluster is code 702, operation 152:
 
 ```text
@@ -517,10 +613,19 @@ AdmitNode (1):       [requested_slot: u8][name: Name][ip: Name][tcp: u16][quic: 
                      [http: u16][websocket: u16][replica: u16][rack: Name or 0]
                      [grant_verifier: 32 bytes][expires_at_us: u64]
 CancelAdmission (2): [operation_id: u64]
+MovePartition (3):   [stream_id: u32][topic_id: u32][partition_id: u32][count: u8][target_node: u8] x count [primary_node: u8]
+EvacuateNode (8):    [node: u8]
+RedistributeNodes (9): [count: u8][node: u8] x count
+ReplaceNode (10):    [node: u8][spare: u8]
+MaintainNode (11):   [node: u8]
+PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
+RemoveMetadataVoter (17): [node: u8][primary_node: u8]
 reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u8]
 ```
 
-Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77. A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. Clients send neither.
+Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
+
+A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. The internal bind body carries the operation ID (u64) and disk identity (u128). When the seed authenticated a replica TLS client certificate, the bind appends its 32-byte SHA-256 digest.
 
 `request_id` is a nonzero random identity the client keeps across retries, reconnects and new logins. The request identity is checked before the expected revision: the same request returns its operation with `existing = 1` even after the revision moved, the same identity with other parameters is refused with `ClusterRequestMismatch` (15001), and a new request against a stale revision with `ClusterRevisionChanged` (15000).
 

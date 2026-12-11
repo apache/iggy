@@ -70,6 +70,7 @@ var goOperations = map[string]Operation{
 	"ShadowTopic":                     OperationShadowTopic,
 	"ManageClusterResolved":           OperationManageClusterResolved,
 	"BindClusterNode":                 OperationBindClusterNode,
+	"ReportClusterTransition":         OperationReportClusterTransition,
 	"CreateStream":                    OperationCreateStream,
 	"DeleteStream":                    OperationDeleteStream,
 	"CreateTopic":                     OperationCreateTopic,

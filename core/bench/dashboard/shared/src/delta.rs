@@ -31,18 +31,29 @@ const PERCENT: f64 = 100.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
+    /// Throughput in decimal MB/s. Higher is better.
     Throughput,
+    /// 50th percentile latency in milliseconds. Lower is better, as for every latency.
     P50,
+    /// 90th percentile latency in milliseconds.
     P90,
+    /// 95th percentile latency in milliseconds.
     P95,
+    /// 99th percentile latency in milliseconds.
     P99,
+    /// 99.9th percentile latency in milliseconds.
     P999,
 }
 
+/// The outcome of the delta rule for one metric, from the base runs to the head runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaVerdict {
+    /// Beyond run-to-run noise, no run has a badge, and the head improved: a higher throughput
+    /// or a lower latency.
     Better,
+    /// Beyond run-to-run noise, no run has a badge, and the head regressed: a lower throughput
+    /// or a higher latency.
     Worse,
     /// Within run-to-run noise: not above the threshold, or overlapping ranges. A badge doesn't
     /// change this verdict.
@@ -55,15 +66,22 @@ pub enum DeltaVerdict {
 /// The median and range of one metric over one version's runs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ValueRange {
+    /// The middle value, or the mean of the two middle values for an even count.
     pub median: f64,
+    /// Lowest value, in the unit of the metric.
     pub min: f64,
+    /// Highest value, in the unit of the metric.
     pub max: f64,
 }
 
+/// The delta rule applied to one metric: the verdict and the ranges that it compared.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Delta {
+    /// Whether the change is beyond noise, and in which direction.
     pub verdict: DeltaVerdict,
+    /// Range over the runs of the version that the change compares with.
     pub base: ValueRange,
+    /// Range over the runs of the version under review.
     pub head: ValueRange,
 }
 
@@ -77,6 +95,7 @@ impl Thresholds {
     /// Compares two versions' runs on one history line. Returns `None` if either side has no runs
     /// or a run lacks the group. A latency metric also returns `None` if a run has no rate limit,
     /// because that run only measures throughput.
+    #[must_use]
     pub fn delta(
         &self,
         metric: Metric,
@@ -114,6 +133,7 @@ impl Thresholds {
     }
 
     /// The threshold for `metric`, in percent.
+    #[must_use]
     pub const fn pct(&self, metric: Metric) -> f64 {
         match metric {
             Metric::Throughput => self.throughput_pct,
@@ -128,6 +148,7 @@ impl Thresholds {
 
 impl ValueRange {
     /// `None` when `runs` is empty or a run lacks the group.
+    #[must_use]
     pub fn of(runs: &[&BenchmarkSummary], metric: Metric, group: GroupMetricsKind) -> Option<Self> {
         let values = runs
             .iter()
@@ -143,7 +164,7 @@ impl ValueRange {
         let (&min, &max) = (values.first()?, values.last()?);
         let middle = values.len() / 2;
         let median = if values.len().is_multiple_of(2) {
-            (values[middle - 1] + values[middle]) / 2.0
+            f64::midpoint(values[middle - 1], values[middle])
         } else {
             values[middle]
         };

@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks the resource options golden vectors: they match the live catalog,
+//! command codes and codecs, every SDK copy matches the canonical file, and
+//! each vector decodes or fails as it says.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code stops at the first broken assumption"
+)]
+
 #[path = "../examples/resource_options_fixtures/schema.rs"]
 mod schema;
 
@@ -36,15 +46,17 @@ use iggy_common::wire_conversions::{resource_options_from_wire, resource_options
 use iggy_common::{
     CATALOG, HeaderKey, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE,
     OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionColumns, OptionKey, OptionsScope,
-    ServerKeyContext, StreamDetails, StreamEncryptionSource, TopicDetails, UserInfoDetails,
-    public_options, stream_key_fingerprint,
+    ResourceOptions, ServerKeyContext, StreamDetails, StreamEncryptionSource, TopicDetails,
+    UserInfoDetails, public_options, stream_key_fingerprint,
 };
 use ring::digest::{SHA256, digest};
 use schema::{
-    CANONICAL_PATH, CatalogRow, CommandCode, DescribedOption, ErrorExpectation, GENERATOR,
-    HttpOutcome, KeyInput, LANGUAGE_COPIES, ResourceOptionsFixture, SCHEMA_VERSION, SCOPES,
-    StreamProjection, TopicProjection, UserProjection, WireConstants, admit_create, admit_update,
-    contains_bytes, describe_options_response, evaluate_http_update, update_resource_request,
+    CANONICAL_PATH, CatalogRow, CommandCode, CreateStreamVector, CreateTopicVector,
+    CreateUserVector, DescribedOption, ErrorExpectation, GENERATOR, HttpOutcome, KeyInput,
+    LANGUAGE_COPIES, ResourceOptionsFixture, SCHEMA_VERSION, SCOPES, StreamProjection,
+    StreamResponseVector, TopicProjection, TopicResponseVector, UserProjection, UserResponseVector,
+    WireConstants, admit_create, admit_update, contains_bytes, describe_options_response,
+    evaluate_http_update, update_resource_request,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -65,9 +77,9 @@ fn given_live_wire_constants_when_comparing_fixture_should_match_codes_and_versi
     );
     assert_eq!(
         constants.protocol_version.packed,
-        pack_protocol_version(0, 12, 3)
+        pack_protocol_version(0, 12, 4)
     );
-    assert_eq!(constants.protocol_version.text, "0.12.3");
+    assert_eq!(constants.protocol_version.text, "0.12.4");
     assert_eq!(
         constants.command_codes["update_resource"],
         CommandCode {
@@ -340,7 +352,13 @@ fn given_invalid_update_inputs_when_encoding_should_refuse_before_sending() {
 #[test]
 fn given_create_vectors_when_decoding_should_match_typed_requests() {
     let fixture = fixture();
-    for vector in &fixture.create_stream {
+    check_create_stream_vectors(&fixture.create_stream);
+    check_create_topic_vectors(&fixture.create_topic);
+    check_create_user_vectors(&fixture.create_user);
+}
+
+fn check_create_stream_vectors(vectors: &[CreateStreamVector]) {
+    for vector in vectors {
         let bytes = hex::decode(&vector.body_hex).expect("body is hex");
         let decoded = CreateStreamRequest::decode_from(&bytes).expect("vector decodes");
         let typed = vector.input.request().expect("typed input encodes");
@@ -382,8 +400,7 @@ fn given_create_vectors_when_decoding_should_match_typed_requests() {
         .map(|error| ErrorExpectation::from(&error));
         assert_eq!(http_admission, vector.admission_error, "{}", vector.case);
     }
-    let keyed = fixture
-        .create_stream
+    let keyed = vectors
         .iter()
         .filter_map(|vector| {
             vector
@@ -392,8 +409,10 @@ fn given_create_vectors_when_decoding_should_match_typed_requests() {
         })
         .count();
     assert_eq!(keyed, 1, "exactly one create carries a stream key");
+}
 
-    for vector in &fixture.create_topic {
+fn check_create_topic_vectors(vectors: &[CreateTopicVector]) {
+    for vector in vectors {
         let bytes = hex::decode(&vector.body_hex).expect("body is hex");
         let decoded = CreateTopicRequest::decode_from(&bytes).expect("vector decodes");
         let typed = vector.input.request().expect("typed input encodes");
@@ -435,8 +454,10 @@ fn given_create_vectors_when_decoding_should_match_typed_requests() {
         .map(|error| ErrorExpectation::from(&error));
         assert_eq!(http_admission, vector.admission_error, "{}", vector.case);
     }
+}
 
-    for vector in &fixture.create_user {
+fn check_create_user_vectors(vectors: &[CreateUserVector]) {
+    for vector in vectors {
         let bytes = hex::decode(&vector.body_hex).expect("body is hex");
         let decoded = CreateUserRequest::decode_from(&bytes).expect("vector decodes");
         let typed = vector.input.request().expect("typed input encodes");
@@ -519,108 +540,16 @@ fn given_response_vectors_when_decoding_should_match_typed_projection() {
         .map(|key| HeaderKey::from(*key))
         .collect();
 
+    check_stream_responses(&fixture.stream_responses, &never_returned);
+    check_topic_responses(&fixture.topic_responses);
+    check_user_responses(&fixture.user_responses, &never_returned);
+}
+
+fn check_stream_responses(vectors: &[StreamResponseVector], never_returned: &[HeaderKey]) {
     let mut sources = Vec::new();
-    for vector in &fixture.stream_responses {
-        let bytes = hex::decode(&vector.response_hex).expect("response is hex");
-        let (response, consumed) =
-            GetStreamResponse::decode(&bytes).expect("stream response decodes");
-        assert_eq!(consumed, bytes.len(), "{}", vector.case);
-        let details = StreamDetails::try_from(response).expect("stream converts");
-        assert_eq!(
-            StreamProjection::from(&details),
-            vector.expected,
-            "{}",
-            vector.case
-        );
-
-        let stored = vector.state.stored_options().expect("stored state builds");
-        let public = vector.state.public_options().expect("stream projects");
-        assert_eq!(
-            vector.expected.shadow_origin, vector.state.shadow_origin,
-            "{}",
-            vector.case
-        );
-        let (options, derived_options) =
-            resource_options_to_wire_split(&public).expect("blocks encode");
-        let rebuilt = GetStreamResponse {
-            stream: StreamResponse {
-                id: vector.expected.id,
-                created_at: vector.expected.created_at,
-                topics_count: vector.expected.topics_count,
-                size_bytes: vector.expected.size_bytes,
-                messages_count: vector.expected.messages_count,
-                name: WireName::new(vector.expected.name.as_str()).expect("stream name"),
-                options,
-                derived_options,
-            },
-            topics: Vec::new(),
-        };
-        assert_eq!(
-            rebuilt.to_bytes().as_ref(),
-            bytes.as_slice(),
-            "{}",
-            vector.case
-        );
-
-        for key in &never_returned {
-            assert!(
-                !vector.expected.options.contains_key(key),
-                "{} returns a secret or internal key",
-                vector.case
-            );
-        }
-        if let Some(wrapped) = stored.get(&HeaderKey::from(OptionKey::EncryptionKeyWrapped)) {
-            assert!(
-                !contains_bytes(&bytes, wrapped.value.as_bytes()),
-                "{} carries the wrap set",
-                vector.case
-            );
-        }
-        match &vector.state.data_key {
-            Some(data_key) => {
-                let key = data_key.parse().expect("state key parses");
-                assert!(!contains_bytes(&bytes, key.as_bytes()), "{}", vector.case);
-                assert!(
-                    !contains_bytes(&bytes, STANDARD.encode(key.as_bytes()).as_bytes()),
-                    "{}",
-                    vector.case
-                );
-                assert_eq!(
-                    vector.expected.encryption_key_fingerprint,
-                    Some(key.fingerprint()),
-                    "{}",
-                    vector.case
-                );
-            }
-            None => assert_eq!(
-                vector.expected.encryption_key_fingerprint, None,
-                "{}",
-                vector.case
-            ),
-        }
-        let mut kek_fingerprints: Vec<String> = vector
-            .state
-            .kek_config_keys
-            .iter()
-            .map(|config_key| {
-                ServerKeyContext::from_config(config_key, &[], true)
-                    .expect("config key is valid")
-                    .kek_fingerprint()
-                    .expect("config key derives a KEK")
-            })
-            .collect();
-        kek_fingerprints.sort();
-        assert_eq!(
-            vector.expected.encryption_kek_fingerprints, kek_fingerprints,
-            "{}",
-            vector.case
-        );
-        assert_eq!(
-            vector.expected.encryption_key_source,
-            Some(vector.state.encryption_key_source),
-            "{}",
-            vector.case
-        );
+    for vector in vectors {
+        let (bytes, stored) = check_stream_response_bytes(vector);
+        check_stream_response_secrets(vector, &bytes, &stored, never_returned);
         sources.push(vector.state.encryption_key_source);
     }
     for source in [
@@ -631,15 +560,129 @@ fn given_response_vectors_when_decoding_should_match_typed_projection() {
         assert!(sources.contains(&source), "no stream vector for {source}");
     }
     assert!(
-        fixture.stream_responses.iter().any(|vector| vector
-            .expected
-            .encryption_kek_fingerprints
-            .len()
-            == 2),
+        vectors
+            .iter()
+            .any(|vector| vector.expected.encryption_kek_fingerprints.len() == 2),
         "no stream wrapped under two KEKs"
     );
+}
 
-    for vector in &fixture.topic_responses {
+/// Decodes the response, compares it with its projection and rebuilds the
+/// same bytes from the stored state. Returns the bytes and the stored options.
+fn check_stream_response_bytes(vector: &StreamResponseVector) -> (Vec<u8>, ResourceOptions) {
+    let bytes = hex::decode(&vector.response_hex).expect("response is hex");
+    let (response, consumed) = GetStreamResponse::decode(&bytes).expect("stream response decodes");
+    assert_eq!(consumed, bytes.len(), "{}", vector.case);
+    let details = StreamDetails::try_from(response).expect("stream converts");
+    assert_eq!(
+        StreamProjection::from(&details),
+        vector.expected,
+        "{}",
+        vector.case
+    );
+
+    let stored = vector.state.stored_options().expect("stored state builds");
+    let public = vector.state.public_options().expect("stream projects");
+    assert_eq!(
+        vector.expected.shadow_origin, vector.state.shadow_origin,
+        "{}",
+        vector.case
+    );
+    let (options, derived_options) =
+        resource_options_to_wire_split(&public).expect("blocks encode");
+    let rebuilt = GetStreamResponse {
+        stream: StreamResponse {
+            id: vector.expected.id,
+            created_at: vector.expected.created_at,
+            topics_count: vector.expected.topics_count,
+            size_bytes: vector.expected.size_bytes,
+            messages_count: vector.expected.messages_count,
+            name: WireName::new(vector.expected.name.as_str()).expect("stream name"),
+            options,
+            derived_options,
+        },
+        topics: Vec::new(),
+    };
+    assert_eq!(
+        rebuilt.to_bytes().as_ref(),
+        bytes.as_slice(),
+        "{}",
+        vector.case
+    );
+    (bytes, stored)
+}
+
+/// The response carries no secret, internal key or wrap set, and its key
+/// fingerprints and source match the stored state.
+fn check_stream_response_secrets(
+    vector: &StreamResponseVector,
+    bytes: &[u8],
+    stored: &ResourceOptions,
+    never_returned: &[HeaderKey],
+) {
+    for key in never_returned {
+        assert!(
+            !vector.expected.options.contains_key(key),
+            "{} returns a secret or internal key",
+            vector.case
+        );
+    }
+    if let Some(wrapped) = stored.get(&HeaderKey::from(OptionKey::EncryptionKeyWrapped)) {
+        assert!(
+            !contains_bytes(bytes, wrapped.value.as_bytes()),
+            "{} carries the wrap set",
+            vector.case
+        );
+    }
+    match &vector.state.data_key {
+        Some(data_key) => {
+            let key = data_key.parse().expect("state key parses");
+            assert!(!contains_bytes(bytes, key.as_bytes()), "{}", vector.case);
+            assert!(
+                !contains_bytes(bytes, STANDARD.encode(key.as_bytes()).as_bytes()),
+                "{}",
+                vector.case
+            );
+            assert_eq!(
+                vector.expected.encryption_key_fingerprint,
+                Some(key.fingerprint()),
+                "{}",
+                vector.case
+            );
+        }
+        None => assert_eq!(
+            vector.expected.encryption_key_fingerprint, None,
+            "{}",
+            vector.case
+        ),
+    }
+    let mut kek_fingerprints: Vec<String> = vector
+        .state
+        .kek_config_keys
+        .iter()
+        .map(|config_key| {
+            ServerKeyContext::from_config(config_key, &[], true)
+                .expect("config key is valid")
+                .kek_fingerprint()
+                .expect("config key derives a KEK")
+        })
+        .collect();
+    kek_fingerprints.sort();
+    assert_eq!(
+        vector.expected.encryption_kek_fingerprints, kek_fingerprints,
+        "{}",
+        vector.case
+    );
+    assert_eq!(
+        vector.expected.encryption_key_source,
+        Some(vector.state.encryption_key_source),
+        "{}",
+        vector.case
+    );
+}
+
+fn check_topic_responses(vectors: &[TopicResponseVector]) {
+    for vector in vectors {
         let bytes = hex::decode(&vector.response_hex).expect("response is hex");
         let (response, consumed) =
             GetTopicResponse::decode(&bytes).expect("topic response decodes");
@@ -695,8 +738,10 @@ fn given_response_vectors_when_decoding_should_match_typed_projection() {
             );
         }
     }
+}
 
-    for vector in &fixture.user_responses {
+fn check_user_responses(vectors: &[UserResponseVector], never_returned: &[HeaderKey]) {
+    for vector in vectors {
         let bytes = hex::decode(&vector.response_hex).expect("response is hex");
         let (response, consumed) =
             UserDetailsResponse::decode(&bytes).expect("user response decodes");
@@ -714,7 +759,7 @@ fn given_response_vectors_when_decoding_should_match_typed_projection() {
             "{}",
             vector.case
         );
-        for key in &never_returned {
+        for key in never_returned {
             assert!(
                 !vector.expected.options.contains_key(key),
                 "{}",
@@ -741,8 +786,7 @@ fn given_response_vectors_when_decoding_should_match_typed_projection() {
             vector.case
         );
     }
-    let user_blocks: BTreeSet<(bool, bool)> = fixture
-        .user_responses
+    let user_blocks: BTreeSet<(bool, bool)> = vectors
         .iter()
         .map(|vector| {
             let options = &vector.expected.options;

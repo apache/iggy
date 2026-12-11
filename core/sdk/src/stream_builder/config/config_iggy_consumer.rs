@@ -27,6 +27,8 @@ use tracing::error;
 
 const DEFAULT_PARTITION_ID: u32 = 0;
 
+/// The settings of a consumer that [`IggyStreamConsumer`](crate::stream_builder::IggyStreamConsumer)
+/// builds, and of the stream and topic that it can create.
 #[derive(Builder, Debug, Clone)]
 #[builder(on(String, into))]
 pub struct IggyConsumerConfig {
@@ -70,7 +72,7 @@ pub struct IggyConsumerConfig {
     /// Might be useful when the stream or topic is created dynamically by the producer.
     init_retries: Option<u32>,
     init_interval: NonZeroIggyDuration,
-    /// Sets client-side payload and user-header decryption. Currently only Aes256Gcm is supported.
+    /// Sets client-side payload and user-header decryption. Currently only `Aes256Gcm` is supported.
     /// Note, this is independent of server side encryption meaning you can add client encryption, server encryption, or both.
     encryptor: Option<Arc<EncryptorKind>>,
 }
@@ -93,7 +95,7 @@ impl Default for IggyConsumerConfig {
             encryptor: None,
             polling_retry_interval: NonZeroIggyDuration::ONE_SECOND,
             init_retries: Some(5),
-            init_interval: NonZeroIggyDuration::from_str("3s").unwrap(),
+            init_interval: default_init_interval(),
         }
     }
 }
@@ -123,7 +125,11 @@ impl IggyConsumerConfig {
     ///
     /// Ordinary consumers read partition 0. Use [`Self::with_partitions`] to select others.
     ///
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a public signature of a published crate"
+    )]
+    #[must_use]
     pub fn new(
         stream_name: String,
         topic_name: String,
@@ -170,14 +176,17 @@ impl IggyConsumerConfig {
     /// Returns:
     /// A new `IggyConsumerConfig`.
     ///
+    /// # Errors
+    ///
+    /// The error of [`Identifier::named`] when `stream` or `topic` is not a valid name.
     pub fn from_stream_topic(
         stream: &str,
         topic: &str,
         poll_options: PollOptions,
     ) -> Result<Self, IggyError> {
         // Validate stream and topic names. Returns IggyError if names are not allowed.
-        Identifier::named(stream)?;
-        Identifier::named(topic)?;
+        let _: Identifier = Identifier::named(stream)?;
+        let _: Identifier = Identifier::named(topic)?;
 
         Ok(Self {
             stream_name: stream.to_string(),
@@ -195,85 +204,119 @@ impl IggyConsumerConfig {
             encryptor: None,
             polling_retry_interval: NonZeroIggyDuration::ONE_SECOND,
             init_retries: Some(5),
-            init_interval: NonZeroIggyDuration::from_str("3s").unwrap(),
+            init_interval: default_init_interval(),
         })
     }
 }
 
 impl IggyConsumerConfig {
     /// Selects the partitions of an ordinary consumer. Consumer groups ignore this setting.
+    #[must_use]
     pub fn with_partitions(mut self, partitions: impl IntoIterator<Item = u32>) -> Self {
         self.partitions = partitions.into_iter().collect();
         self
     }
 
     /// Sets the limits of each request and whether the server stores the offset of a read.
-    pub fn with_poll_options(mut self, poll_options: PollOptions) -> Self {
+    #[must_use]
+    pub const fn with_poll_options(mut self, poll_options: PollOptions) -> Self {
         self.poll_options = poll_options;
         self
     }
 
+    /// The name of the stream that the consumer reads.
+    #[must_use]
     pub fn stream_name(&self) -> &str {
         &self.stream_name
     }
 
+    /// The name of the topic that the consumer reads.
+    #[must_use]
     pub fn topic_name(&self) -> &str {
         &self.topic_name
     }
 
-    pub fn prefetch_bytes(&self) -> u32 {
+    /// The encoded bytes that the consumer asks to hold in buffered and in-flight batches.
+    #[must_use]
+    pub const fn prefetch_bytes(&self) -> u32 {
         self.prefetch_bytes
     }
 
-    pub fn prefetch_messages(&self) -> Option<u32> {
+    /// The messages that the consumer asks to hold in buffered and in-flight batches, if set.
+    #[must_use]
+    pub const fn prefetch_messages(&self) -> Option<u32> {
         self.prefetch_messages
     }
 
-    pub fn create_stream_if_not_exists(&self) -> bool {
+    /// Whether the build creates the stream when it does not exist.
+    #[must_use]
+    pub const fn create_stream_if_not_exists(&self) -> bool {
         self.create_stream_if_not_exists
     }
 
-    pub fn create_topic_if_not_exists(&self) -> bool {
+    /// Whether the build creates the topic when it does not exist.
+    #[must_use]
+    pub const fn create_topic_if_not_exists(&self) -> bool {
         self.create_topic_if_not_exists
     }
 
+    /// The name of the consumer. Each member of a consumer group has the same one.
+    #[must_use]
     pub fn consumer_name(&self) -> &str {
         &self.consumer_name
     }
 
-    pub fn consumer_kind(&self) -> ConsumerKind {
+    /// Whether the consumer reads alone or as a member of a consumer group.
+    #[must_use]
+    pub const fn consumer_kind(&self) -> ConsumerKind {
         self.consumer_kind
     }
 
-    pub fn poll_options(&self) -> PollOptions {
+    /// The limits of each poll request and the commit policy.
+    #[must_use]
+    pub const fn poll_options(&self) -> PollOptions {
         self.poll_options
     }
 
-    pub fn polling_strategy(&self) -> PollingStrategy {
+    /// Where the consumer starts to read.
+    #[must_use]
+    pub const fn polling_strategy(&self) -> PollingStrategy {
         self.polling_strategy
     }
 
-    pub fn partitions_count(&self) -> u32 {
+    /// The partition count of a topic that the build creates.
+    #[must_use]
+    pub const fn partitions_count(&self) -> u32 {
         self.partitions_count
     }
 
+    /// The partitions of an ordinary consumer. A consumer group ignores them.
+    #[must_use]
     pub fn partitions(&self) -> &[u32] {
         &self.partitions
     }
 
+    /// The client-side decryption of payloads and user headers, if set.
+    #[must_use]
     pub fn encryptor(&self) -> Option<Arc<EncryptorKind>> {
         self.encryptor.clone()
     }
 
-    pub fn polling_retry_interval(&self) -> NonZeroIggyDuration {
+    /// How long a refused partition waits before the next read.
+    #[must_use]
+    pub const fn polling_retry_interval(&self) -> NonZeroIggyDuration {
         self.polling_retry_interval
     }
 
-    pub fn init_retries(&self) -> Option<u32> {
+    /// How many more times the build looks for a missing stream or topic, if set.
+    #[must_use]
+    pub const fn init_retries(&self) -> Option<u32> {
         self.init_retries
     }
 
-    pub fn init_interval(&self) -> NonZeroIggyDuration {
+    /// The pause between two of those lookups.
+    #[must_use]
+    pub const fn init_interval(&self) -> NonZeroIggyDuration {
         self.init_interval
     }
 }
@@ -297,6 +340,12 @@ impl Validatable<IggyError> for IggyConsumerConfig {
 /// no commit.
 fn default_poll_options() -> PollOptions {
     PollOptions::wait(DEFAULT_MAX_WAIT.into())
+}
+
+/// The default pause between two lookups of a missing stream or topic.
+#[expect(clippy::unwrap_used, reason = "\"3s\" parses to a non-zero duration")]
+fn default_init_interval() -> NonZeroIggyDuration {
+    NonZeroIggyDuration::from_str("3s").unwrap()
 }
 
 #[cfg(test)]

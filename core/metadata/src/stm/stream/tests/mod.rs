@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for \
+              each step, and ignores the outcome of setup steps"
+)]
+
 use super::*;
 use crate::stm::consumer_group::{ConsumerGroupAssignment, ConsumerGroupMember};
 use crate::stm::result::{
@@ -22,8 +30,13 @@ use crate::stm::result::{
     DeleteConsumerGroupResult, DeletePartitionsResult, LeaveConsumerGroupResult,
     UpdateStreamResult, UpdateTopicResult,
 };
+use crate::stm::segment::tests::{
+    DROPS_REMOVED, KEEPS_REMOVED, encode_files, every_stream, folded, merged, snapshot_items,
+};
+use crate::stm::segment::{first_merge_input, segment_entries};
 use crate::stm::shadow::ShadowRetention;
 use crate::stm::snapshot::MetadataSnapshot;
+use crate::stm::stamped_slab::WITHOUT_OP;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::{
@@ -56,6 +69,7 @@ mod captures;
 mod changes;
 mod counts;
 mod durability;
+mod geo_link;
 mod replication;
 mod resolution;
 mod snapshots;

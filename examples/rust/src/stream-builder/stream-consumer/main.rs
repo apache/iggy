@@ -15,14 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Consumes messages with `IggyStreamConsumer` and the default config, and
+//! prints them for 10 seconds. Run `stream-producer` to send some.
+
 use iggy::prelude::*;
 use iggy_examples::shared::stream::PrintEventConsumer;
+use std::error::Error;
 use tokio::sync::oneshot;
 
 const IGGY_URL: &str = "iggy://iggy:iggy@localhost:8090";
 
 #[tokio::main]
-async fn main() -> Result<(), IggyError> {
+async fn main() -> Result<(), Box<dyn Error>> {
     println!("Build iggy client & consumer");
     //For customization, use the `new` or `from_stream_topic` constructor
     // Stores the offset of each polled batch, so a restart continues after it.
@@ -37,21 +41,21 @@ async fn main() -> Result<(), IggyError> {
 
     println!("Start message stream");
     let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         match consumer
             // PrintEventConsumer is imported from examples/src/shared/stream.rs
             .consume_messages(&PrintEventConsumer {}, rx)
             .await
         {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(err) => eprintln!("Failed to consume messages: {err}"),
         }
-    });
+    }));
 
     // Wait a bit for all messages to arrive.
     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
     println!("Stop the message stream and shutdown iggy client");
-    tx.send(()).expect("Failed to send shutdown signal");
+    tx.send(()).map_err(|()| "Failed to send shutdown signal")?;
     client.shutdown().await?;
     Ok(())
 }

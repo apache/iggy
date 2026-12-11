@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! [`ServerConfig`], the root of the `iggy-server` config, and its loader.
+
 use super::COMPONENT;
 use super::cluster::ClusterConfig;
 use super::external_auth::ExternalAuthConfig;
@@ -175,42 +177,71 @@ const RELOCATED_CONFIG_KEYS: &[RelocatedKey] = &[
 #[config_env(prefix = "IGGY_", name = "iggy-server-config")]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// The `[consumer_group]` section.
     pub consumer_group: ConsumerGroupConfig,
+    /// The `[data_maintenance]` section.
     pub data_maintenance: DataMaintenanceConfig,
+    /// The `[node]` section, the settings of this node alone.
     #[serde(default)]
     pub node: NodeConfig,
+    /// The `[personal_access_token]` section.
     #[serde(default)]
     pub personal_access_token: PersonalAccessTokenConfig,
+    /// The `[heartbeat]` section.
     pub heartbeat: HeartbeatConfig,
+    /// Root directory of the server data. The other data paths are relative
+    /// to it.
     pub path: String,
+    /// The `[runtime]` section.
     pub runtime: RuntimeConfig,
+    /// The `[logging]` section.
     pub logging: LoggingConfig,
+    /// The `[encryption]` section.
     pub encryption: EncryptionConfig,
+    /// The `[memory_pool]` section.
     pub memory_pool: MemoryPoolConfig,
+    /// The `[sharding]` section.
     pub sharding: ShardingConfig,
+    /// The `[quic]` section.
     pub quic: QuicConfig,
+    /// The `[tcp]` section.
     pub tcp: TcpConfig,
+    /// The `[http]` section.
     pub http: HttpConfig,
+    /// The `[websocket]` section.
     pub websocket: WebSocketConfig,
+    /// The `[telemetry]` section.
     pub telemetry: TelemetryConfig,
+    /// The `[cluster]` section.
     pub cluster: ClusterConfig,
+    /// The `[metadata]` section.
     pub metadata: MetadataConfig,
+    /// The `[partition]` section.
     pub partition: PartitionConfig,
+    /// The `[message_bus]` section.
     pub message_bus: MessageBusConfig,
+    /// The `[external_auth]` section.
     #[serde(default)]
     pub external_auth: ExternalAuthConfig,
+    /// The `[tiered_storage]` section.
     #[serde(default)]
     pub tiered_storage: TieredStorageConfig,
+    /// The `[geo]` section.
     #[serde(default)]
     pub geo: GeoConfig,
 }
 
 /// One client-facing listener, as the client-facing address derivation and
-/// boot validation see it: the config key naming its bind address, that
-/// address as written, and whether the listener is switched on.
+/// boot validation see it.
+///
+/// It holds the config key naming its bind address, that address as written,
+/// and whether the listener is switched on.
 pub struct ClientListener<'a> {
+    /// Config key of the bind address, for example `tcp.address`.
     pub key: &'static str,
+    /// The bind address as written in the config.
     pub address: &'a str,
+    /// Whether the listener is on.
     pub enabled: bool,
 }
 
@@ -268,25 +299,32 @@ impl ServerConfig {
     /// # Errors
     /// Returns [`ConfigurationError`] when the config cannot be parsed
     /// from the configured source(s) or fails [`Validatable::validate`].
-    pub async fn load() -> Result<ServerConfig, ConfigurationError> {
-        let config_path =
-            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-        let provider = ServerConfig::config_provider(&config_path);
-        let cfg: ServerConfig =
-            provider
-                .load_config()
-                .await
-                .error(|e: &configs::ConfigurationError| {
-                    format!("{COMPONENT} (error: {e}) - failed to load server config")
-                })?;
+    pub async fn load() -> Result<Self, ConfigurationError> {
+        let cfg = Self::read().await?;
         cfg.validate().error(|e: &configs::ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate server config")
         })?;
         Ok(cfg)
     }
 
+    /// Reads the configured settings before boot resolves a durable cluster roster.
+    ///
+    /// # Errors
+    /// Returns the provider's error if the configuration cannot be parsed.
+    pub async fn read() -> Result<Self, ConfigurationError> {
+        let config_path =
+            env::var("IGGY_CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+        Self::config_provider(&config_path)
+            .load_config()
+            .await
+            .error(|e: &configs::ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to load server config")
+            })
+    }
+
     /// Build the file-backed config provider with the embedded default
     /// TOML and the type-safe env-var provider attached.
+    #[must_use]
     pub fn config_provider(config_path: &str) -> FileConfigProvider<ServerConfigEnvProvider> {
         let default_config = Toml::string(include_str!("../../../server/config.toml"));
         FileConfigProvider::new(
@@ -295,7 +333,7 @@ impl ServerConfig {
             true,
             Some(default_config),
         )
-        .with_relocated_keys(ServerConfig::ENV_PREFIX, RELOCATED_CONFIG_KEYS)
+        .with_relocated_keys(Self::ENV_PREFIX, RELOCATED_CONFIG_KEYS)
         .with_known_env_names(
             Self::all_env_var_names()
                 .into_iter()
@@ -306,8 +344,9 @@ impl ServerConfig {
     }
 
     /// All recognised env var names for [`ServerConfig`].
+    #[must_use]
     pub fn all_env_var_names() -> Vec<&'static str> {
-        <ServerConfig as ConfigEnvMappings>::all_env_var_names()
+        <Self as ConfigEnvMappings>::all_env_var_names()
     }
 }
 
@@ -346,49 +385,74 @@ impl Provider for ServerConfigEnvProvider {
 }
 
 impl ServerConfig {
+    /// The root data directory, `path`.
+    #[must_use]
     pub fn get_system_path(&self) -> String {
-        self.path.to_string()
+        self.path.clone()
     }
 
+    /// `{path}/state`, the directory of the state files.
+    #[must_use]
     pub fn get_state_path(&self) -> String {
         format!("{}/state", self.get_system_path())
     }
 
+    /// `{path}/state/log`, the state log file.
+    #[must_use]
     pub fn get_state_messages_file_path(&self) -> String {
         format!("{}/log", self.get_state_path())
     }
 
+    /// `{path}/state/info`.
+    #[must_use]
     pub fn get_state_info_path(&self) -> String {
         format!("{}/info", self.get_state_path())
     }
+
+    /// `{path}/state/tokens`.
+    #[must_use]
     pub fn get_state_tokens_path(&self) -> String {
         format!("{}/tokens", self.get_state_path())
     }
 
+    /// `{path}/{runtime.path}`, the directory of the runtime data.
+    #[must_use]
     pub fn get_runtime_path(&self) -> String {
         format!("{}/{}", self.get_system_path(), self.runtime.path)
     }
 
+    /// `{path}/streams`, the parent directory of all stream data.
+    #[must_use]
     pub fn get_streams_path(&self) -> String {
         format!("{}/streams", self.get_system_path())
     }
 
+    /// `{path}/streams/{stream_id}`, the data directory of one stream.
+    #[must_use]
     pub fn get_stream_path(&self, stream_id: usize) -> String {
         format!("{}/{}", self.get_streams_path(), stream_id)
     }
 
+    /// The `topics` directory inside the directory of stream `stream_id`.
+    #[must_use]
     pub fn get_topics_path(&self, stream_id: usize) -> String {
         format!("{}/topics", self.get_stream_path(stream_id))
     }
 
+    /// The data directory of topic `topic_id` of stream `stream_id`.
+    #[must_use]
     pub fn get_topic_path(&self, stream_id: usize, topic_id: usize) -> String {
         format!("{}/{}", self.get_topics_path(stream_id), topic_id)
     }
 
+    /// The `partitions` directory inside the directory of one topic.
+    #[must_use]
     pub fn get_partitions_path(&self, stream_id: usize, topic_id: usize) -> String {
         format!("{}/partitions", self.get_topic_path(stream_id, topic_id))
     }
 
+    /// The data directory of partition `partition_id` of one topic.
+    #[must_use]
     pub fn get_partition_path(
         &self,
         stream_id: usize,
@@ -405,27 +469,31 @@ impl ServerConfig {
 
 impl SystemPaths for ServerConfig {
     fn get_system_path(&self) -> String {
-        ServerConfig::get_system_path(self)
+        Self::get_system_path(self)
     }
 
     fn get_state_path(&self) -> String {
-        ServerConfig::get_state_path(self)
+        Self::get_state_path(self)
     }
 
     fn get_state_messages_file_path(&self) -> String {
-        ServerConfig::get_state_messages_file_path(self)
+        Self::get_state_messages_file_path(self)
     }
 
     fn get_streams_path(&self) -> String {
-        ServerConfig::get_streams_path(self)
+        Self::get_streams_path(self)
     }
 
     fn get_runtime_path(&self) -> String {
-        ServerConfig::get_runtime_path(self)
+        Self::get_runtime_path(self)
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "serial_test runs the tests that change the environment alone, so no other thread reads the environment meanwhile"
+)]
 mod tests {
     use super::super::geo::GeoPeerConfig;
     use super::super::tiered_storage::{GcsAuth, S3UrlStyle, TieredStorageBackend};
@@ -600,6 +668,18 @@ mod tests {
             .expect("config with the env override deserializes");
 
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_replica_link_env_override_when_loading_should_preserve_explicit_count() {
+        let config =
+            load_with_env_vars(&[("IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER", "1")])
+                .unwrap();
+        assert_eq!(
+            config.cluster.coordinator.replica_connections_per_peer,
+            Some(1)
+        );
     }
 
     /// The shipped file, like every file written before tiered storage, has
@@ -811,7 +891,7 @@ mod tests {
             .extract()
             .expect("embedded TOML deserializes");
 
-        assert!(cfg.geo.origin.is_empty());
+        assert_eq!(cfg.geo.origin, "");
         assert!(cfg.geo.peers.is_empty());
         assert_eq!(cfg.geo.tombstone_grace.get_duration().as_secs(), 24 * 3600);
         assert_eq!(
@@ -929,6 +1009,104 @@ mod tests {
         listed.validate().expect("a listed selection validates");
         assert!(without_keep_copy.validate().is_err());
         assert!(wildcard_stream.validate().is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_a_link_in_the_env_when_loading_should_dial_that_peer() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ADDRESSES",
+                r#"["dc-b-1.example.com:8090","dc-b-2.example.com:8090"]"#,
+            ),
+            ("IGGY_GEO_PEERS_0_LINK_USERNAME", "link"),
+            ("IGGY_GEO_PEERS_0_LINK_PASSWORD", "linkPasswordExample"),
+            ("IGGY_GEO_PEERS_0_LINK_TOKEN", "linkTokenExample"),
+            ("IGGY_GEO_PEERS_0_LINK_CONNECT_TIMEOUT", "2 s"),
+            ("IGGY_GEO_PEERS_0_LINK_REQUEST_TIMEOUT", "20 s"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_ENABLED", "true"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_CA_FILE", "/etc/iggy/dc-b-ca.pem"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_DOMAIN", "dc-b.example.com"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID",
+                "0123456789abcdef0011223344556677",
+            ),
+            ("IGGY_GEO_LINK_READ_WAIT", "2 s"),
+            ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
+            ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
+            ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
+            ("IGGY_GEO_LINK_READS_IN_FLIGHT", "8"),
+            ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
+            ("IGGY_GEO_LINK_HOLD_MAX_AGE", "3 days"),
+            ("IGGY_GEO_LINK_HOLD_MAX_SIZE", "50 GiB"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+        let secrets = ServerConfig::secret_env_names();
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert!(peer.has_link() && !peer.has_store());
+        let link = &peer.link;
+        assert_eq!(
+            link.addresses,
+            ["dc-b-1.example.com:8090", "dc-b-2.example.com:8090"]
+        );
+        assert_eq!(link.username, "link");
+        assert_eq!(link.password, "linkPasswordExample");
+        assert_eq!(link.token, "linkTokenExample");
+        assert_eq!(link.connect_timeout.get_duration(), Duration::from_secs(2));
+        assert_eq!(link.request_timeout.get_duration(), Duration::from_secs(20));
+        assert!(link.tls.enabled);
+        assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
+        assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(
+            link.accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
+        assert_eq!(
+            cfg.geo.link_read_wait.get_duration(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(cfg.geo.link_read_bytes.as_bytes_u64(), 8 << 20);
+        assert_eq!(cfg.geo.link_partition_read_bytes.as_bytes_u64(), 512 << 10);
+        assert_eq!(cfg.geo.link_partitions_per_read, 64);
+        assert_eq!(cfg.geo.link_reads_in_flight, 8);
+        assert_eq!(
+            cfg.geo.link_position_interval.get_duration(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            cfg.geo.link_hold_max_age.get_duration(),
+            Duration::from_hours(3 * 24)
+        );
+        assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
+        for secret in [
+            "IGGY_GEO_PEERS_0_LINK_PASSWORD",
+            "IGGY_GEO_PEERS_0_LINK_TOKEN",
+        ] {
+            assert!(secrets.contains(&secret), "{secret} is a secret");
+        }
+        assert!(!secrets.contains(&"IGGY_GEO_PEERS_0_LINK_USERNAME"));
+        cfg.validate()
+            .expect("a peer with only a link validates, with no tiered storage tuning to check");
     }
 
     #[test]

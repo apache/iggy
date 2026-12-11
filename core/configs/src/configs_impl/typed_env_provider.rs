@@ -30,9 +30,9 @@ const SECRET_MASK: &str = "******";
 
 /// Controls how env var names are resolved during deserialization.
 enum EnvNameResolution<'a> {
-    /// Use mapping.env_name directly (for configs with compile-time prefix)
+    /// Use `mapping.env_name` directly (for configs with compile-time prefix)
     Direct,
-    /// Prepend runtime prefix to mapping.env_name (for plugin configs)
+    /// Prepend runtime prefix to `mapping.env_name` (for plugin configs)
     PrependPrefix(&'a str),
 }
 
@@ -40,7 +40,7 @@ enum EnvNameResolution<'a> {
 enum WarningContext<'a> {
     /// Main config: filter runtime env vars and delegated prefixes.
     MainConfig,
-    /// Connector config: filter PLUGIN_CONFIG_ prefix
+    /// Connector config: filter `PLUGIN_CONFIG_` prefix
     ConnectorConfig(&'a str),
 }
 
@@ -78,10 +78,11 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     /// # Arguments
     /// * `prefix` - Environment variable prefix to validate against (e.g., "IGGY_")
     /// * `secret_keys` - Environment variable names that should be masked in logs
+    #[must_use]
     pub fn new(prefix: &str, secret_keys: &[&str]) -> Self {
         Self {
             prefix: prefix.to_string(),
-            secret_keys: secret_keys.iter().map(|s| s.to_string()).collect(),
+            secret_keys: secret_keys.iter().map(ToString::to_string).collect(),
             check_unknown_env_vars: true,
             _phantom: PhantomData,
         }
@@ -101,11 +102,13 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     ///     &[]
     /// );
     /// ```
+    #[must_use]
     pub fn with_runtime_prefix(prefix: &str, secret_keys: &[&str]) -> Self {
         Self::new(prefix, secret_keys)
     }
 
     /// Create a provider with default prefix "IGGY_" and no secret keys.
+    #[must_use]
     pub fn with_default_prefix() -> Self {
         Self::new("IGGY_", &[])
     }
@@ -129,20 +132,25 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     ///
     /// For a loader that checks every name itself: a second check with its
     /// own list would flag names that loader accepts.
-    pub fn without_unknown_env_var_check(mut self) -> Self {
+    #[must_use]
+    pub const fn without_unknown_env_var_check(mut self) -> Self {
         self.check_unknown_env_vars = false;
         self
     }
 
-    /// Deserialize with runtime prefix prepended to each mapping's env_name.
+    /// Deserialize with runtime prefix prepended to each mapping's `env_name`.
     ///
     /// Unlike `deserialize()`, this method prepends `self.prefix` to each mapping's
-    /// env_name, allowing for dynamic prefix construction at runtime.
+    /// `env_name`, allowing for dynamic prefix construction at runtime.
+    ///
+    /// # Errors
+    /// None today: a value that does not parse as a number, bool or array is
+    /// kept as a string. The `Result` is part of the public signature.
     pub fn deserialize_with_runtime_prefix(&self) -> Result<ProfileMap, ConfigurationError> {
         if self.check_unknown_env_vars {
-            self.warn_unknown_env_vars_inner(WarningContext::ConnectorConfig(&self.prefix));
+            self.warn_unknown_env_vars_inner(&WarningContext::ConnectorConfig(&self.prefix));
         }
-        self.deserialize_inner(EnvNameResolution::PrependPrefix(&self.prefix))
+        Ok(self.deserialize_inner(&EnvNameResolution::PrependPrefix(&self.prefix)))
     }
 
     /// Deserialize environment variables into a configuration profile map.
@@ -151,21 +159,22 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     /// 1. Validates that all env vars with the prefix are known (warns on unknown),
     ///    unless [`Self::without_unknown_env_var_check`] turned that off
     /// 2. Iterates over compile-time generated mappings and applies set values
+    ///
+    /// # Errors
+    /// None today: a value that does not parse as a number, bool or array is
+    /// kept as a string. The `Result` is part of the public signature.
     pub fn deserialize(&self) -> Result<ProfileMap, ConfigurationError> {
         if self.check_unknown_env_vars {
-            self.warn_unknown_env_vars_inner(WarningContext::MainConfig);
+            self.warn_unknown_env_vars_inner(&WarningContext::MainConfig);
         }
-        self.deserialize_inner(EnvNameResolution::Direct)
+        Ok(self.deserialize_inner(&EnvNameResolution::Direct))
     }
 
-    fn deserialize_inner(
-        &self,
-        resolution: EnvNameResolution,
-    ) -> Result<ProfileMap, ConfigurationError> {
+    fn deserialize_inner(&self, resolution: &EnvNameResolution) -> ProfileMap {
         let mut root_dict = Dict::new();
 
         for mapping in T::env_mappings() {
-            let env_name = match &resolution {
+            let env_name = match resolution {
                 EnvNameResolution::Direct => mapping.env_name.to_string(),
                 EnvNameResolution::PrependPrefix(prefix) => {
                     format!("{}{}", prefix, mapping.env_name)
@@ -178,7 +187,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
             };
 
             let is_secret = mapping.is_secret
-                || match &resolution {
+                || match resolution {
                     EnvNameResolution::Direct => self.secret_keys.contains(&env_name),
                     EnvNameResolution::PrependPrefix(_) => {
                         self.secret_keys.iter().any(|s| env_name.ends_with(s))
@@ -204,12 +213,15 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
             Self::convert_numeric_dicts_to_arrays(FigmentValue::Dict(Tag::Default, root_dict));
         let root_dict = match root_dict {
             FigmentValue::Dict(_, dict) => dict,
-            _ => Dict::new(),
+            FigmentValue::String(..)
+            | FigmentValue::Char(..)
+            | FigmentValue::Bool(..)
+            | FigmentValue::Num(..)
+            | FigmentValue::Empty(..)
+            | FigmentValue::Array(..) => Dict::new(),
         };
 
-        let mut data = ProfileMap::new();
-        data.insert(Profile::default(), root_dict);
-        Ok(data)
+        ProfileMap::from([(Profile::default(), root_dict)])
     }
 
     /// Recursively convert dicts with all numeric string keys to arrays.
@@ -234,7 +246,11 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                     .collect();
                 FigmentValue::Array(tag, processed)
             }
-            other => other,
+            other @ (FigmentValue::String(..)
+            | FigmentValue::Char(..)
+            | FigmentValue::Bool(..)
+            | FigmentValue::Num(..)
+            | FigmentValue::Empty(..)) => other,
         }
     }
 
@@ -253,7 +269,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
 
         indexed.sort_by_key(|(i, _)| *i);
 
-        let max_index = indexed.last().map(|(i, _)| *i).unwrap_or(0);
+        let max_index = indexed.last().map_or(0, |(i, _)| *i);
         let mut array = vec![FigmentValue::Dict(Tag::Default, Dict::new()); max_index + 1];
 
         for (i, v) in indexed {
@@ -263,8 +279,8 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
         FigmentValue::Array(Tag::Default, array)
     }
 
-    fn warn_unknown_env_vars_inner(&self, context: WarningContext) {
-        let known_vars: HashSet<String> = match &context {
+    fn warn_unknown_env_vars_inner(&self, context: &WarningContext) {
+        let known_vars: HashSet<String> = match context {
             WarningContext::MainConfig => T::env_mappings()
                 .iter()
                 .map(|m| m.env_name.to_string())
@@ -274,7 +290,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                 .map(|m| format!("{}{}", prefix, m.env_name))
                 .collect(),
         };
-        let known_refs: HashSet<&str> = known_vars.iter().map(|s| s.as_str()).collect();
+        let known_refs: HashSet<&str> = known_vars.iter().map(String::as_str).collect();
 
         for (key, _) in env::vars() {
             if !key.starts_with(&self.prefix) {
@@ -285,7 +301,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                 continue;
             }
 
-            let should_skip = match &context {
+            let should_skip = match context {
                 WarningContext::MainConfig => {
                     is_runtime_env_var(&key)
                         || DELEGATED_ENV_VAR_PREFIXES
@@ -293,7 +309,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                             .any(|p| key.starts_with(p))
                 }
                 WarningContext::ConnectorConfig(prefix) => {
-                    let plugin_config_prefix = format!("{}{PLUGIN_CONFIG_ENV_SEGMENT}", prefix);
+                    let plugin_config_prefix = format!("{prefix}{PLUGIN_CONFIG_ENV_SEGMENT}");
                     if key.starts_with(&plugin_config_prefix) {
                         true
                     } else if key == format!("{prefix}KEY") || key == format!("{prefix}VERSION") {
@@ -317,16 +333,14 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                 format!(" Similar: {}", suggestions.join(", "))
             };
 
-            let debug_msg = match &context {
+            let debug_msg = match context {
                 WarningContext::MainConfig => format!(
-                    "Unknown IGGY_ env var: '{}'.{}. Add advertised process variables to \
+                    "Unknown IGGY_ env var: '{key}'.{suggestion_hint}. Add advertised process variables to \
                      MCP_RUNTIME_ENV_VARS or CONNECTORS_RUNTIME_ENV_VARS, add a dedicated scan-only \
-                     list for internal variables, or add #[derive(ConfigEnv)] to the config struct.",
-                    key, suggestion_hint
+                     list for internal variables, or add #[derive(ConfigEnv)] to the config struct."
                 ),
                 WarningContext::ConnectorConfig(_) => format!(
-                    "Unknown connector env var: '{}'.{} Check field name or add #[config_env(skip)].",
-                    key, suggestion_hint
+                    "Unknown connector env var: '{key}'.{suggestion_hint} Check field name or add #[config_env(skip)]."
                 ),
             };
             debug_assert!(false, "{}", debug_msg);
@@ -349,6 +363,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
 
     /// Find similar variable names using Levenshtein edit distance.
     /// Returns up to 3 suggestions sorted by similarity.
+    #[must_use]
     pub fn find_similar_vars(
         unknown: &str,
         known: &std::collections::HashSet<&str>,
@@ -396,7 +411,7 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
             curr_row[0] = i + 1;
 
             for (j, b_char) in b_chars.iter().enumerate() {
-                let cost = if a_char == b_char { 0 } else { 1 };
+                let cost = usize::from(a_char != b_char);
                 curr_row[j + 1] = (prev_row[j + 1] + 1)
                     .min(curr_row[j] + 1)
                     .min(prev_row[j] + cost);
@@ -419,15 +434,16 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
         }
 
         if segments.len() == 1 {
-            dict.insert(segments[0].to_string(), value);
+            // The last env var for a path wins.
+            let _: Option<FigmentValue> = dict.insert(segments[0].to_string(), value);
             return;
         }
 
-        let key = segments[0].to_string();
-        dict.entry(key.clone())
+        let entry = dict
+            .entry(segments[0].to_string())
             .or_insert_with(|| FigmentValue::Dict(Tag::Default, Dict::new()));
 
-        if let Some(FigmentValue::Dict(_, inner_dict)) = dict.get_mut(&key) {
+        if let FigmentValue::Dict(_, inner_dict) = entry {
             Self::insert_at_path_segments(inner_dict, &segments[1..], value);
         }
     }
@@ -445,6 +461,14 @@ impl<T: ConfigEnvMappings + Send + Sync> Provider for TypedEnvProvider<T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "serial_test runs the tests that change the environment alone, so no other thread reads the environment meanwhile"
+)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::ConfigEnv;
@@ -454,9 +478,11 @@ mod tests {
     #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigEnv)]
     #[config_env(prefix = "TEST_", name = "test-config")]
     struct TestConfig {
+        #[config_env(skip = false, secret = true)]
         enabled: bool,
         name: String,
         count: u32,
+        #[config_env(leaf = false)]
         nested: NestedConfig,
     }
 
@@ -533,7 +559,7 @@ mod tests {
 
         let suggestions =
             TypedEnvProvider::<TestConfig>::find_similar_vars("COMPLETELY_DIFFERENT_VAR", &known);
-        assert!(suggestions.is_empty());
+        assert_eq!(suggestions, Vec::<String>::new());
     }
 
     #[test]
@@ -575,6 +601,7 @@ mod tests {
             .find(|m| m.env_name == "TEST_ENABLED")
             .unwrap();
         assert_eq!(enabled.config_path, "enabled");
+        assert!(enabled.is_secret);
 
         let nested_value = mappings
             .iter()
@@ -688,7 +715,7 @@ mod tests {
 
         for prefix in ["IGGY_CONNECTORS_", "IGGY_MCP_"] {
             TypedEnvProvider::<TestConfig>::new(prefix, &[])
-                .warn_unknown_env_vars_inner(WarningContext::MainConfig);
+                .warn_unknown_env_vars_inner(&WarningContext::MainConfig);
         }
 
         for name in runtime_env_vars {
@@ -711,7 +738,7 @@ mod tests {
         }
 
         TypedEnvProvider::<TestConfig>::new(prefix, &[])
-            .warn_unknown_env_vars_inner(WarningContext::ConnectorConfig(prefix));
+            .warn_unknown_env_vars_inner(&WarningContext::ConnectorConfig(prefix));
 
         for name in &retired {
             // SAFETY: paired with the set above.

@@ -30,8 +30,8 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 const STORAGE_IDENTITY_FILE: &str = "storage.identity";
-const READER: &str = "membership-reader";
-const READER_PASSWORD: &str = "membership-reader-password";
+pub(super) const READER: &str = "membership-reader";
+pub(super) const READER_PASSWORD: &str = "membership-reader-password";
 const FORWARDED_HEADER: &str = "iggy-forwarded";
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const APPLY_POLL: Duration = Duration::from_millis(50);
@@ -237,7 +237,8 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
 #[iggy_harness(
     cluster_nodes = 3,
     server(
-        sharding.cpu_allocation = "0..1",
+        sharding.cpu_allocation = "2",
+        cluster.coordinator.replica_connections_per_peer = "2",
         cluster.auth.enabled = true,
         cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
     )
@@ -554,7 +555,7 @@ async fn await_learner_revision(harness: &TestHarness, node: usize, revision: u6
     }
 }
 
-fn admission(expected_revision: u64, ip: &str) -> AdmitClusterNode {
+pub(super) fn admission(expected_revision: u64, ip: &str) -> AdmitClusterNode {
     AdmitClusterNode {
         request_id: ClusterRequestId::generate().expect("request id"),
         expected_revision,
@@ -581,7 +582,7 @@ fn admission(expected_revision: u64, ip: &str) -> AdmitClusterNode {
 }
 
 /// The reader on `node`, once the node applied the user.
-async fn binary_reader(harness: &TestHarness, node: usize) -> TcpClient {
+pub(super) async fn binary_reader(harness: &TestHarness, node: usize) -> TcpClient {
     let client = connect_without_login(harness.node(node).tcp_addr().expect("tcp address")).await;
     let deadline = Instant::now() + APPLY_TIMEOUT;
     while client.login_user(READER, READER_PASSWORD).await.is_err() {
@@ -595,7 +596,7 @@ async fn binary_reader(harness: &TestHarness, node: usize) -> TcpClient {
 }
 
 /// The reader's HTTP session on `node`, once the node applied the user.
-async fn http_reader(harness: &TestHarness, node: usize) -> HttpClient {
+pub(super) async fn http_reader(harness: &TestHarness, node: usize) -> HttpClient {
     let root = HttpClient::login_root_no_redirect(node_url(harness, node)).await;
     let deadline = Instant::now() + APPLY_TIMEOUT;
     loop {
@@ -622,7 +623,7 @@ async fn http_reader(harness: &TestHarness, node: usize) -> HttpClient {
     }
 }
 
-fn assert_unauthorized(result: Result<(), IggyError>, label: &str) {
+pub(super) fn assert_unauthorized(result: Result<(), IggyError>, label: &str) {
     let error = result.expect_err(label);
     assert_eq!(
         error.as_code(),
@@ -640,7 +641,12 @@ fn assert_not_found(result: Result<(), IggyError>) {
     );
 }
 
-async fn assert_status(response: Response, expected: StatusCode, label: &str, path: &str) {
+pub(super) async fn assert_status(
+    response: Response,
+    expected: StatusCode,
+    label: &str,
+    path: &str,
+) {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     assert_eq!(status, expected, "{label} {path}: {body}");

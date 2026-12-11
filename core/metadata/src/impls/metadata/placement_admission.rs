@@ -20,6 +20,7 @@ use super::{
     pending_headers, resolve_acting_user_id, validate_partitions_limit,
 };
 use crate::impls::placement::PlacementCounts;
+use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
 use crate::stm::user::CreatePersonalAccessTokenRequest;
@@ -27,12 +28,14 @@ use consensus::{
     Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
     verify_prepare_integrity,
 };
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
 use iggy_binary_protocol::{
     Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
 };
-use iggy_common::{IggyError, TopicCreateOptions};
+use iggy_common::{GeoTopicAdmission, IggyError};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -83,7 +86,7 @@ where
             self.consensus
                 .as_ref()
                 .filter(|_| cluster_ready)
-                .map(VsrConsensus::view),
+                .map(|consensus| (consensus.view(), self.mux_stm.streams().cluster_revision())),
         );
     }
 
@@ -91,9 +94,21 @@ where
     /// every member is ready, and it was reached in the current metadata view.
     #[must_use]
     pub fn tiered_storage_cluster_ready(&self) -> bool {
-        self.consensus
-            .as_ref()
-            .is_some_and(|consensus| self.tiered_storage_ready_view.get() == Some(consensus.view()))
+        self.consensus.as_ref().is_some_and(|consensus| {
+            self.tiered_storage_ready_view.get()
+                == Some((consensus.view(), self.mux_stm.streams().cluster_revision()))
+        })
+    }
+
+    /// What this node knows of its cluster for the create of a geo topic:
+    /// whether every member can tier topics in the current metadata view,
+    /// and whether the cluster has an origin.
+    #[must_use]
+    pub fn geo_topic_admission(&self) -> GeoTopicAdmission {
+        GeoTopicAdmission {
+            cluster_ready: self.tiered_storage_cluster_ready(),
+            has_origin: self.geo_origin_configured.get(),
+        }
     }
 
     /// Suggest one count-balancing move only after normal failover has settled.
@@ -130,7 +145,6 @@ where
 
     /// Reconstruct at most one missing reservation per metadata tick. Admission
     /// stays synchronous and refuses creates until every canonical summary exists.
-    #[allow(clippy::future_not_send)]
     pub async fn refresh_placement(&self) {
         let (Some(consensus), Some(journal)) = (self.consensus.as_ref(), self.journal.as_ref())
         else {
@@ -189,6 +203,11 @@ where
     /// committed state, and an op in flight can create the target, grant the
     /// permission or free the name before the create applies, so while any op
     /// is in flight such a create is refused as transient instead.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two creates of `Operation` add partitions, and every other operation \
+                  of the protocol passes"
+    )]
     pub(super) fn admit_partitions(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -323,6 +342,41 @@ where
         Ok(())
     }
 
+    /// What the placement coordinator plans with: the nodes of `available`,
+    /// the rack of every node, the partitions each leads at its observed
+    /// view and the node the metadata view names primary. `None` without a
+    /// consensus.
+    #[must_use]
+    pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
+        let consensus = self.consensus.as_ref()?;
+        let streams = self.mux_stm.streams();
+        let counts = self
+            .placement
+            .borrow_mut()
+            .committed_counts(streams, consensus.replica_count());
+        let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
+        for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
+            *slot = u32::try_from(*count).unwrap_or(u32::MAX);
+        }
+        let racks = streams.read(|inner| {
+            self.placement.borrow().racks_with(
+                inner.cluster.bound_nodes().filter_map(|admission| {
+                    Some((admission.slot.get(), admission.rack.as_deref()?))
+                }),
+            )
+        });
+        Some(PlacementContext {
+            available,
+            racks,
+            primaries,
+            metadata_primary: Some(consensus.primary_node(consensus.view())),
+        })
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`pending_placement_headers` refuses a shard without consensus before this unwrap"
+    )]
     pub(super) fn placement_counts(&self) -> Result<PlacementCounts, IggyError> {
         let headers = self.pending_placement_headers()?;
         let consensus = self.consensus.as_ref().unwrap();
@@ -333,6 +387,36 @@ where
             placement.add_reservation(&header, &mut counts)?;
         }
         Ok(counts)
+    }
+
+    /// The assignments of `partitions_count` new partitions: a consensus
+    /// group of its own for each, and members for `replication_factor`, or
+    /// every node without one. Partition ids count from 0, and apply places
+    /// them after the partitions the topic holds.
+    pub(super) fn assign_partitions(
+        &self,
+        view: u32,
+        partitions_count: u32,
+        replication_factor: Option<u8>,
+    ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
+        let mut counts = self.placement_counts()?;
+        self.allocator
+            .allocate_many(partitions_count as usize)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, consensus_group_id)| {
+                let (members, initial_view) =
+                    self.placement
+                        .borrow()
+                        .select(&mut counts, view, replication_factor)?;
+                Ok(CreatedPartitionAssignment {
+                    partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
+                    consensus_group_id,
+                    initial_view,
+                    members,
+                })
+            })
+            .collect()
     }
 
     /// The committed topic's replication factor. `None` for a topic created
@@ -349,7 +433,7 @@ where
             let stream = inner.resolve_stream_id(stream_id)?;
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
-            Some(TopicCreateOptions::from_resource_options(&topic.options).replication_factor)
+            Some(topic.effective_replication_factor(inner.cluster.static_roster_size()))
         });
         let Some(factor) = committed else {
             let creating_topic = self

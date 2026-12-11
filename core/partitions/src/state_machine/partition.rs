@@ -27,13 +27,15 @@ use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
 use server_common::Message;
 use tracing::{debug, error};
 
+#[cfg(any(test, feature = "simulator"))]
+use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
-    RegistrationError, StateMachineError, StateMachineSnapshot, StateMachines,
-    state_machine_pipeline_slots,
+    RegistrationError, StateMachineError, StateMachineSnapshot, state_machine_pipeline_slots,
 };
 use crate::IggyPartition;
 use crate::geo_positions::GeoPositions;
+use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::tiered_floor::TieredFloor;
@@ -74,9 +76,12 @@ where
         self.register_state_machine(Box::new(TieredFloor::default()))?;
         self.register_state_machine(Box::new(LongTermLog::default()))?;
         self.register_state_machine(Box::new(PeerManifests::default()))?;
-        self.register_state_machine(Box::new(GeoPositions::default()))
+        self.register_state_machine(Box::new(GeoPositions::default()))?;
+        self.register_state_machine(Box::new(Handover::default()))
     }
 
+    /// Every registered machine, for a check of the registry itself.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn state_machines(&self) -> &StateMachines {
         &self.state_machines

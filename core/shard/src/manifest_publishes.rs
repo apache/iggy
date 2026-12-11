@@ -149,7 +149,7 @@ where
         if partition.created_revision() != created_revision {
             return;
         }
-        let Some((id, manifest, scope)) = partition.begin_manifest_publish(now) else {
+        let Some((id, mut manifest, base, scope)) = partition.begin_manifest_publish(now) else {
             if partition.manifest_store_held(now) {
                 self.manifests_held
                     .borrow_mut()
@@ -157,6 +157,9 @@ where
             }
             return;
         };
+        // The cluster lifetime that the store check found, as fresh objects
+        // name it: views compare only within one.
+        manifest.writer.cluster_uid = self.fresh_cluster_uid();
         let undelivered = Rc::clone(&self.undelivered_manifest_publishes);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -165,7 +168,7 @@ where
                 namespace,
                 created_revision,
                 id,
-                outcome: publisher.publish(manifest, scope).await,
+                outcome: publisher.publish(manifest, base, scope).await,
             });
             let frame = ShardFrame::lifecycle(LifecycleFrame::ManifestPublishFinished(finished));
             // The partition starts no other publish until it sees this

@@ -55,6 +55,10 @@ use partitions::CheckpointTrigger;
 use server_common::sharding::IggyNamespace;
 
 mod durability;
+mod link_holds;
+pub use link_holds::LinkHoldLabel;
+mod link_pulls;
+pub use link_pulls::{LinkedPartitionLabel, LinkedPartitionStateLabel};
 mod long_term;
 mod object_store;
 mod partition_state;
@@ -90,6 +94,14 @@ pub struct ConsumerOffsetKindLabel {
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct GeoPeerLabel {
     pub origin: String,
+}
+
+/// Label of the `geo_link_state` gauge: the origin name of the peer and one
+/// of the states of its link.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoLinkStateLabel {
+    pub origin: String,
+    pub state: &'static str,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
@@ -264,13 +276,16 @@ pub mod frame_drop_reason {
     pub const SENDER_UNBOUND: &str = "sender_unbound";
     /// The frame was queued before its group installed its configuration.
     pub const STALE_CONFIGURATION: &str = "stale_configuration";
+    /// The frame names another configuration epoch of its group than the one
+    /// installed here.
+    pub const EPOCH_MISMATCH: &str = "epoch_mismatch";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 13;
+const REASON_COUNT: usize = 14;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -299,6 +314,7 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::SUBMIT_TIMEOUT,
     frame_drop_reason::SENDER_UNBOUND,
     frame_drop_reason::STALE_CONFIGURATION,
+    frame_drop_reason::EPOCH_MISMATCH,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -539,6 +555,7 @@ impl DeferredPollMetrics {
 /// resolved at scrape time via the per-shard registry, not as a label.
 #[derive(Clone)]
 pub struct ShardMetrics {
+    pub placement: Arc<crate::coordinator::ShardPlacement>,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -550,6 +567,11 @@ pub struct ShardMetrics {
     partition_io_timeouts: Counter,
 
     pub(crate) deferred_polls: DeferredPollMetrics,
+    /// What the link pulls into each linked shadow partition led here.
+    link_pulls: link_pulls::LinkPullMetrics,
+    /// What the positions of the peers keep of the `geo_link` partitions
+    /// led here.
+    link_holds: link_holds::LinkHoldMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -757,6 +779,17 @@ pub struct ShardMetrics {
     /// peer's store did not answer the last listing of its topic objects. Set
     /// by the metadata primary.
     geo_shadow_topics_stale: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer and state, 1 for the state that the link to the peer is
+    /// in and 0 for every other. Node-wide like the object store gauges: the
+    /// last finding of any shard that uses the link.
+    geo_link_state: Family<GeoLinkStateLabel, Gauge>,
+    /// Per geo peer, the checks in which the cluster that the link reached
+    /// named another origin or another `cluster_uid` than the peer's.
+    geo_link_identity_mismatches_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the shadow topics of its `geo_link` topics that nothing
+    /// pulls, because the peer has no link settings. Set by the metadata
+    /// primary.
+    geo_shadow_topics_unlinked: Family<GeoPeerLabel, Gauge>,
     /// Per geo peer and request, the manifest listings and reads this shard
     /// sent to the peer's store.
     geo_peer_manifest_requests_total: Family<GeoPeerRequestLabel, Counter>,
@@ -833,9 +866,13 @@ impl ShardMetrics {
     /// virtue of being constructed once per shard; the shard id does not
     /// appear in the label set (see [`FrameDropLabel`] doc).
     #[must_use]
-    // One line per metric, and nothing else.
-    #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        Self::with_placement(Arc::default())
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn with_placement(placement: Arc<crate::coordinator::ShardPlacement>) -> Self {
         let partitions_awaiting_load = Gauge::default();
         partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
@@ -872,6 +909,7 @@ impl ShardMetrics {
                 .clone()
         });
         Self {
+            placement,
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),
@@ -882,6 +920,8 @@ impl ShardMetrics {
             partition_io_fenced: Counter::default(),
             partition_io_timeouts: Counter::default(),
             deferred_polls: DeferredPollMetrics::default(),
+            link_pulls: link_pulls::LinkPullMetrics::default(),
+            link_holds: link_holds::LinkHoldMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
@@ -1037,6 +1077,9 @@ impl ShardMetrics {
             geo_peer_unreachable: Family::default(),
             geo_peer_retired: Family::default(),
             geo_shadow_topics_stale: Family::default(),
+            geo_link_state: Family::default(),
+            geo_link_identity_mismatches_total: Family::default(),
+            geo_shadow_topics_unlinked: Family::default(),
             geo_peer_manifest_requests_total: Family::default(),
             geo_peer_manifest_failures_total: Family::default(),
             geo_peer_manifests_refused_total: Family::default(),

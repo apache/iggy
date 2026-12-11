@@ -21,6 +21,19 @@
 //! `bus.send_to_client_instance`, the client reads the Reply off the same
 //! bidi.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::bounded;
@@ -52,7 +65,6 @@ fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     (cert_der, key_der)
 }
 
-#[allow(clippy::future_not_send)]
 async fn client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
     let builder = ClientBuilder::new_with_empty_roots()
         .with_custom_certificate(server_cert)

@@ -35,9 +35,12 @@ use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode,
     WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
+    WireStreamPermissions,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-use iggy_common::{EncryptorKind, ServerKeyContext, UserStatus, variadic};
+use iggy_common::{
+    EncryptorKind, GeoMode, ServerKeyContext, TopicCreateOptions, TopicType, UserStatus, variadic,
+};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
@@ -763,6 +766,110 @@ pub fn recreate_consumer_group(shard: &TestShard) {
         .to_bytes(),
     );
     assert_eq!(created.code, 0);
+}
+
+/// The link group of the peer `dc-b` on the topics of
+/// [`create_link_group_topics`].
+pub const LINK_GROUP: &str = "__link_dc-b";
+/// The `geo_link` topic of [`create_link_group_topics`].
+pub const LINKED_TOPIC: u32 = 0;
+/// The normal topic of [`create_link_group_topics`].
+pub const PLAIN_TOPIC: u32 = 1;
+/// The user of [`create_link_group_topics`] that reads the stream.
+pub const STREAM_READER: u32 = 1;
+/// The user of [`create_link_group_topics`] that reads the stream and
+/// manages its topics.
+pub const TOPIC_MANAGER: u32 = 2;
+
+/// Creates stream 0 with the `geo_link` topic [`LINKED_TOPIC`] and the normal
+/// topic [`PLAIN_TOPIC`]. Each topic takes the group [`LINK_GROUP`] as group
+/// 0, and the `geo_link` one also the group `readers` as group 1. Creates the
+/// users [`STREAM_READER`] and [`TOPIC_MANAGER`].
+pub fn create_link_group_topics(mux_stm: &TestMux) {
+    mux_stm.users().ensure_root_user("iggy", "hash");
+    let mut op = 0;
+    let mut commit = |operation: Operation, body: Bytes| {
+        op += 1;
+        let reply = apply_metadata_op(mux_stm, op, operation, &body);
+        assert_eq!(reply.code, 0, "{operation:?}");
+    };
+    commit(
+        Operation::CreateStream,
+        CreateStreamRequest {
+            name: WireName::new("stream").unwrap(),
+            options: WireOptions::empty(),
+        }
+        .to_bytes(),
+    );
+    let geo_link = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..TopicCreateOptions::default()
+    };
+    for (topic_id, name, options) in [
+        (LINKED_TOPIC, "linked", geo_link.to_wire().unwrap()),
+        (PLAIN_TOPIC, "plain", WireOptions::empty()),
+    ] {
+        commit(
+            Operation::CreateTopicWithAssignments,
+            CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    partitions_count: 1,
+                    name: WireName::new(name).unwrap(),
+                    options,
+                },
+                derived_options: WireOptions::empty(),
+                partitions: vec![CreatedPartitionAssignment {
+                    partition_id: 0,
+                    consensus_group_id: FIRST_PARTITION_GROUP + u64::from(topic_id),
+                    initial_view: 0,
+                    members: Vec::new(),
+                }],
+            }
+            .to_bytes(),
+        );
+    }
+    for (topic_id, name) in [
+        (LINKED_TOPIC, LINK_GROUP),
+        (LINKED_TOPIC, "readers"),
+        (PLAIN_TOPIC, LINK_GROUP),
+    ] {
+        commit(
+            Operation::CreateConsumerGroup,
+            CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(topic_id),
+                name: WireName::new(name).unwrap(),
+            }
+            .to_bytes(),
+        );
+    }
+    let read_stream = WireStreamPermissions {
+        stream_id: 0,
+        manage_stream: false,
+        read_stream: true,
+        manage_topics: false,
+        read_topics: false,
+        poll_messages: false,
+        send_messages: false,
+        topics: Vec::new(),
+    };
+    for (name, manage_topics) in [("reader", false), ("manager", true)] {
+        let mut create = create_reader_request();
+        create.username = WireName::new(name).unwrap();
+        create.permissions = Some(WirePermissions {
+            global: WireGlobalPermissions {
+                poll_messages: false,
+                ..create.permissions.unwrap().global
+            },
+            streams: vec![WireStreamPermissions {
+                manage_topics,
+                ..read_stream.clone()
+            }],
+        });
+        commit(Operation::CreateUser, create.to_bytes());
+    }
 }
 
 /// A `CreateUser` request for a user that may read server state and poll

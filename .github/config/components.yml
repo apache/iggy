@@ -22,6 +22,7 @@ components:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "clippy.toml"
       - ".cargo/**"
 
   # Dependency policy applies across the workspace, including optional features.

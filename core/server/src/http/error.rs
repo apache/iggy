@@ -72,7 +72,8 @@ impl IntoResponse for CustomError {
                     | IggyError::ConsumerGroupMemberNotFound(_, _, _)
                     | IggyError::ConsumerOffsetNotFound(_)
                     | IggyError::ResourceNotFound(_)
-                    | IggyError::ClusterOperationNotFound => StatusCode::NOT_FOUND,
+                    | IggyError::ClusterOperationNotFound
+                    | IggyError::ClusterNodeUnknown => StatusCode::NOT_FOUND,
                     IggyError::Unauthenticated
                     | IggyError::AccessTokenMissing
                     | IggyError::InvalidAccessToken
@@ -84,7 +85,25 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterOperationActive
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
-                    | IggyError::ClusterAdmissionRefused => StatusCode::CONFLICT,
+                    | IggyError::ClusterAdmissionRefused
+                    | IggyError::ClusterMoveTargetUnchanged
+                    | IggyError::ClusterNodeStorageUnknown
+                    | IggyError::ClusterConfigurationEpochExhausted
+                    | IggyError::ClusterStaticDiskConflict
+                    | IggyError::ClusterTransitionMismatch
+                    | IggyError::ClusterTransitionOutOfOrder
+                    | IggyError::ClusterPlacementStale
+                    | IggyError::ClusterPlacementRefused
+                    | IggyError::ClusterSpareInUse
+                    | IggyError::ClusterOperationFinished
+                    | IggyError::ClusterNotMetadataVoter
+                    | IggyError::ClusterNotBoundLearner
+                    | IggyError::ClusterMetadataGroupTooSmall
+                    | IggyError::ClusterMoveTargetNotMetadataVoter
+                    | IggyError::ClusterNodeHoldsCopies
+                    | IggyError::ClusterStoreClaimHeld
+                    | IggyError::ClusterStoreObjectsHeld
+                    | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -747,6 +766,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: nodes
                 .into_iter()
                 .map(|node| ResolvedClusterNode::try_from(node).expect("valid roster node"))
@@ -754,8 +774,8 @@ mod tests {
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),
             bound_ports: std::sync::Arc::default(),
-            metadata_view: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-                crate::cluster_meta::METADATA_VIEW_UNKNOWN,
+            metadata_primary: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::cluster_meta::METADATA_PRIMARY_UNKNOWN,
             )),
         }
     }
@@ -1047,6 +1067,45 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (IggyError::ClusterAdmissionRefused, StatusCode::CONFLICT),
+            (IggyError::ClusterMoveTargetUnchanged, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMovePrimaryNotInTarget,
+                StatusCode::BAD_REQUEST,
+            ),
+            (IggyError::ClusterNodeStorageUnknown, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterConfigurationEpochExhausted,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterStaticDiskConflict, StatusCode::CONFLICT),
+            (IggyError::ClusterTransitionMismatch, StatusCode::CONFLICT),
+            (IggyError::ClusterTransitionOutOfOrder, StatusCode::CONFLICT),
+            (IggyError::ClusterPlacementStale, StatusCode::CONFLICT),
+            (IggyError::ClusterNodeUnknown, StatusCode::NOT_FOUND),
+            (IggyError::ClusterPlacementRefused, StatusCode::CONFLICT),
+            (IggyError::ClusterSpareInUse, StatusCode::CONFLICT),
+            (IggyError::ClusterOperationFinished, StatusCode::CONFLICT),
+            (IggyError::ClusterNotMetadataVoter, StatusCode::CONFLICT),
+            (IggyError::ClusterNotBoundLearner, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMetadataGroupTooSmall,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterMetadataPrimaryNotInTarget,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                IggyError::ClusterMoveTargetNotMetadataVoter,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterNodeHoldsCopies, StatusCode::CONFLICT),
+            (IggyError::ClusterStoreClaimHeld, StatusCode::CONFLICT),
+            (IggyError::ClusterStoreObjectsHeld, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterVoterCertificateUnpinned,
+                StatusCode::CONFLICT,
+            ),
         ] {
             let response = WriteError::Rejected(error.clone()).into_response();
             assert_eq!(response.status(), status, "{error:?}");

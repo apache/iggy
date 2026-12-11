@@ -113,13 +113,18 @@ pub trait ObjectStore {
     /// [`ObjectMeta::crc32c`] tells apart. A put that failed with
     /// [`ObjectStoreError::NotSent`] never reached the store.
     ///
+    /// Returns the etag of the stored object as the store's answer names it,
+    /// in the form that [`PutMode::IfMatch`] takes, so a writer that replaces
+    /// the object again needs no read in between. See [`PutOutcome::etag`].
+    ///
     /// # Errors
     /// [`ObjectStoreError::InvalidKey`] for a key that [`validate_key`]
     /// refuses, [`ObjectStoreError::InvalidRequest`] for metadata that
     /// [`validate_metadata`] refuses, [`ObjectStoreError::Unsupported`] for a
     /// mode that the provider cannot honor,
     /// [`ObjectStoreError::PreconditionFailed`] when `IfAbsent` finds an
-    /// object, [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
+    /// object, or `IfMatch` finds none or one of another etag,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
     /// [`ObjectStoreError::Body`] when the body fails or yields a length other
     /// than the one it declared, and any error the store returns.
     fn put(
@@ -127,7 +132,7 @@ pub trait ObjectStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> impl Future<Output = Result<(), ObjectStoreError>>;
+    ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>>;
 
     /// Reads `range` of the object under `key`, with the etag and the size of
     /// the object that the bytes come from, so a reader needs no separate
@@ -223,7 +228,7 @@ pub trait ObjectStore {
         options: &PutOptions,
         layout: &KeyLayout,
     ) -> impl Future<Output = Result<PartsUpload, ObjectStoreError>> {
-        let _ = (key, options, layout);
+        let _: (&str, &PutOptions, &KeyLayout) = (key, options, layout);
         std::future::ready(Err(parts_unsupported()))
     }
 
@@ -245,7 +250,7 @@ pub trait ObjectStore {
         body: PutBody,
         crc32c: u32,
     ) -> impl Future<Output = Result<StoredPart, ObjectStoreError>> {
-        let _ = (upload, number, body, crc32c);
+        let _: (&PartsUpload, u32, PutBody, u32) = (upload, number, body, crc32c);
         std::future::ready(Err(parts_unsupported()))
     }
 
@@ -271,7 +276,7 @@ pub trait ObjectStore {
         options: &PutOptions,
         len: u64,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
-        let _ = (upload, parts, options, len);
+        let _: (&PartsUpload, &[StoredPart], &PutOptions, u64) = (upload, parts, options, len);
         std::future::ready(Err(parts_unsupported()))
     }
 
@@ -285,7 +290,7 @@ pub trait ObjectStore {
         &self,
         upload: &PartsUpload,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
-        let _ = upload;
+        let _: &PartsUpload = upload;
         std::future::ready(Ok(()))
     }
 
@@ -299,7 +304,7 @@ pub trait ObjectStore {
         upload: &PartsUpload,
         parts: u32,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
-        let _ = (upload, parts);
+        let _: (&PartsUpload, u32) = (upload, parts);
         std::future::ready(Err(parts_unsupported()))
     }
 
@@ -324,7 +329,8 @@ pub trait ObjectStore {
         after: Option<&str>,
         request_timeout: Duration,
     ) -> impl Future<Output = Result<SweptUploads, ObjectStoreError>> {
-        let _ = (layout, older_than, after, request_timeout);
+        let _: (&KeyLayout, Duration, Option<&str>, Duration) =
+            (layout, older_than, after, request_timeout);
         std::future::ready(Ok(SweptUploads::default()))
     }
 
@@ -350,7 +356,7 @@ pub trait ObjectStore {
         to: &str,
         size: u64,
     ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
-        let _ = (source, from, to, size);
+        let _: (&CopySource, &str, &str, u64) = (source, from, to, size);
         std::future::ready(Err(copies_unsupported()))
     }
 
@@ -408,6 +414,7 @@ pub struct StoredPart {
     /// What the store answered for the part: its etag on S3, the generation
     /// of its temporary object on GCS.
     pub tag: String,
+    /// CRC32C of the part's bytes, as [`ObjectStore::put_part`] was given it.
     pub crc32c: u32,
 }
 
@@ -482,11 +489,13 @@ impl PutBody {
         }
     }
 
+    /// The declared length, which the put holds the pieces to.
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
     }
 
+    /// Whether the declared length is zero.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
@@ -651,11 +660,21 @@ pub enum PutMode {
     /// Create the object only when no object exists under the key when the
     /// put commits. Of the puts that race on one key, at most one succeeds.
     IfAbsent,
+    /// Replace the object only when the one under the key when the put
+    /// commits has this etag, as [`ObjectRange::etag`] or
+    /// [`ObjectMeta::etag`] reported it. Of the puts that race on one etag,
+    /// at most one succeeds.
+    IfMatch(String),
 }
 
+/// How a put stores its object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutOptions {
+    /// When the put may commit: always, only on a free key, or only over an
+    /// object of one etag.
     pub mode: PutMode,
+    /// The user metadata that the object carries, which [`validate_metadata`]
+    /// must accept.
     pub metadata: UserMetadata,
     /// CRC32C of the whole body, which the put compares with the bytes, see
     /// [`ObjectStore::put`]. A provider never holds a whole body in memory or
@@ -684,9 +703,32 @@ pub enum PutParts {
     Allowed,
 }
 
+/// What a put that [`ObjectStore::put`] stored returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOutcome {
+    /// The etag of the object this put stored, as [`ObjectRange::etag`] and
+    /// [`ObjectMeta::etag`] report it, so [`PutMode::IfMatch`] takes it.
+    /// `None` when the store's answer names none, as an S3-compatible store
+    /// may leave out `ETag`. A caller that needs it then reads the object,
+    /// and never heads it after the put: another writer's object can be
+    /// there by then.
+    pub etag: Option<String>,
+}
+
+impl PutOutcome {
+    /// The outcome of a put whose answer named `etag`.
+    #[must_use]
+    pub fn with_etag(etag: impl Into<String>) -> Self {
+        Self {
+            etag: Some(etag.into()),
+        }
+    }
+}
+
 /// What [`ObjectStore::head`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
+    /// The bytes of the object.
     pub size: u64,
     /// Changes when the object is replaced with other bytes. Compare it,
     /// never parse it.
@@ -695,6 +737,7 @@ pub struct ObjectMeta {
     /// second or finer. Housekeeping compares it with its grace period, so it
     /// is never a time that a writer chose.
     pub last_modified: SystemTime,
+    /// The user metadata that the put stored with the object.
     pub metadata: UserMetadata,
     /// CRC32C that the store computed over the bytes it holds, never one that
     /// a writer declared, as a hash in `metadata` is. A caller that finds an
@@ -750,6 +793,8 @@ impl<'a> ListRequest<'a> {
         }
     }
 
+    /// The same request, for a page of at most `max_keys` objects, clamped
+    /// as [`Self::page_len`] says.
     #[must_use]
     pub const fn with_max_keys(self, max_keys: usize) -> Self {
         Self { max_keys, ..self }
@@ -763,17 +808,22 @@ impl<'a> ListRequest<'a> {
     }
 }
 
+/// One page of a listing, see [`ObjectStore::list`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListPage {
+    /// The objects of the page, in the byte order of their keys.
     pub objects: Vec<ListedObject>,
     /// Opaque continuation that resumes the listing strictly after the last
     /// key of this page, `None` on the last page.
     pub next: Option<String>,
 }
 
+/// One object of a [`ListPage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedObject {
+    /// The whole key of the object, prefix included.
     pub key: String,
+    /// The bytes of the object.
     pub size: u64,
     /// The same value [`ObjectStore::head`] reports.
     pub etag: String,
@@ -799,9 +849,12 @@ impl DeleteOutcome {
     }
 }
 
+/// A key of a batch delete that was not deleted.
 #[derive(Debug)]
 pub struct DeleteFailure {
+    /// The key, as the batch named it.
     pub key: String,
+    /// Why the key was not deleted.
     pub error: ObjectStoreError,
 }
 

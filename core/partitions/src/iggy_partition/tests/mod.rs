@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use super::*;
 use crate::PollingArgs;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
@@ -205,6 +213,25 @@ pub fn test_partition_with_replicas(replica_count: u8) -> IggyPartition<IggyMess
     test_partition_with_pipeline(replica_count, LocalPipeline::new())
 }
 
+/// On a cloneable bus, as entering a configuration needs one.
+pub fn test_partition_on_shared_bus(replica_count: u8) -> IggyPartition<Rc<IggyMessageBus>> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        replica_count,
+        namespace.inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    )
+}
+
 pub fn test_partition_with_pipeline(
     replica_count: u8,
     pipeline: LocalPipeline,
@@ -295,6 +322,10 @@ struct RecordingSuperblock {
     fail_writes: std::cell::Cell<bool>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the double keeps its payloads in memory and answers at once"
+)]
 impl journal::superblock::SuperblockStore for RecordingSuperblock {
     async fn write(&self, payload: &[u8]) -> std::io::Result<()> {
         self.attempts.set(self.attempts.get() + 1);
@@ -576,7 +607,10 @@ fn emptied_marker_op(root: &std::path::Path) -> Option<u64> {
             offset,
             checksummed: true,
         } => Some(offset),
-        other => panic!("invalid emptied marker: {other:?}"),
+        other
+        @ (OffsetRecord::Value { .. } | OffsetRecord::Torn | OffsetRecord::Corrupt { .. }) => {
+            panic!("invalid emptied marker: {other:?}")
+        }
     }
 }
 
@@ -666,7 +700,15 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
             }
             crate::PartitionIoStep::Progress => {}
             crate::PartitionIoStep::Pending => return,
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
     panic!("partition I/O did not settle in {STEPS_MAX} steps");
@@ -713,6 +755,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
     const TEST_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
     crate::PreparedPrimaryTransfer {
         created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
@@ -760,7 +803,7 @@ async fn commit_on_heartbeat(
     commit: u64,
 ) {
     let group = partition.namespace().inner();
-    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0);
+    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0, 0);
     assert!(matches!(
         partition.consensus().handle_commit(&heartbeat),
         consensus::CommitOutcome::Advanced
@@ -1230,6 +1273,10 @@ pub(super) struct RecordingBus {
     sent_to_replicas: Rc<RefCell<Vec<(u8, Frozen<MESSAGE_ALIGN>)>>>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the bus records sends in memory and never waits"
+)]
 impl MessageBus for RecordingBus {
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -1868,7 +1915,12 @@ async fn finish_install_io<SB: SuperblockStore>(
                 }
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     panic!("install did not finish in {STEPS_MAX} steps");
@@ -2128,6 +2180,12 @@ mod fresh_proofs;
 mod geo_positions;
 mod history;
 mod journal_budget;
+mod link_hold;
+mod link_recovery;
+mod linked_append;
+mod linked_gap_files;
+mod linked_gap_tiered;
+mod linked_shadow;
 mod long_term_delete;
 mod long_term_merge;
 mod long_term_retention;

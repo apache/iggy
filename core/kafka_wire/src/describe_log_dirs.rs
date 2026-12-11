@@ -133,7 +133,7 @@ fn compact_len<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
 }
 
 fn skip<B: ByteBuf>(buf: &mut B, len: u32) -> anyhow::Result<()> {
-    buf.try_get_bytes(usize::try_from(len)?)?;
+    let _: Bytes = buf.try_get_bytes(usize::try_from(len)?)?;
     Ok(())
 }
 
@@ -148,6 +148,11 @@ fn ensure_no_tagged_fields(fields: &BTreeMap<i32, Bytes>) -> Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code edits fixtures in place and stops at the first broken assumption"
+)]
 mod tests {
     use kafka_protocol::messages::TopicName;
     use kafka_protocol::messages::describe_log_dirs_response::{

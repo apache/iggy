@@ -24,7 +24,7 @@ use crate::stm::consumer_group::{
     CompleteConsumerGroupRevocationRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
 };
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::shadow::{ShadowStream, ShadowTopicRequest};
+use crate::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
 use crate::stm::stream::Streams;
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -33,11 +33,12 @@ use crate::stm::user::{
 use consensus::{CLIENTS_TABLE_MAX, ClientTable, EXPIRED_SESSION_REQUEST_ID};
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireConsumerGroupCreatedBody, WireConsumerGroupDeletedBody, WireMemberJoinedBody,
-    WireMemberLeftReason, WireMetadataChangeStatus, WireMetadataCurrentItem,
-    WireMetadataCurrentPageToken, WirePartitionHandedOverBody, WirePartitionsChangedBody,
-    WirePermissionsUpdatedReason, WireSessionBody, WireSessionClosedBody, WireSessionClosedReason,
-    WireStreamDeletedBody, WireTokenBody, WireTokenDeletedBody, WireTokenDeletedReason,
-    WireTopicDeletedBody, WireUserIdentityBody, WireUserPermissionsBody,
+    WireMemberLeftReason, WireMetadataChangeGroup, WireMetadataChangeStatus,
+    WireMetadataCurrentItem, WireMetadataCurrentPageToken, WirePartitionHandedOverBody,
+    WirePartitionsChangedBody, WirePermissionsUpdatedReason, WireSessionBody,
+    WireSessionClosedBody, WireSessionClosedReason, WireStreamDeletedBody, WireStreamKey,
+    WireTokenBody, WireTokenDeletedBody, WireTokenDeletedReason, WireTopicDeletedBody,
+    WireTopicKey, WireUserIdentityBody, WireUserPermissionsBody,
 };
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::permissions::{
@@ -67,9 +68,9 @@ use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode, WireId
 use iggy_binary_protocol::{WireName, WireOptions};
 use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
-    HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey, OptionStorage,
-    OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext, StreamEncryptionKey,
-    StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
+    GeoMode, HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey,
+    OptionStorage, OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext,
+    StreamEncryptionKey, StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -390,6 +391,30 @@ fn decoded_item(item: &WireMetadataItem) -> WireMetadataCurrentItem {
 
 fn actors(changes: &[AppliedChange]) -> Vec<Option<u32>> {
     changes.iter().map(|change| change.actor_user_id).collect()
+}
+
+#[test]
+fn given_lost_kept_and_gained_partitions_when_listing_handovers_should_name_only_the_moved_ones() {
+    let topic = WireTopicKey {
+        stream: WireStreamKey {
+            stream_id: 0,
+            stream_created_op: 1,
+        },
+        topic_id: 0,
+        topic_created_op: 2,
+    };
+    let handover = |partition_id, member_id| WirePartitionHandedOverBody {
+        topic,
+        group_id: 4,
+        partition_id,
+        member_id,
+    };
+
+    assert_eq!(
+        installed_partition_changes(topic, 4, 9, &[5, 1, 2], &[3, 2]),
+        [handover(1, None), handover(3, Some(9)), handover(5, None)],
+        "partition 2 stays with member 9, 1 and 5 leave it and 3 joins it"
+    );
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

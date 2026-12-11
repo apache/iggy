@@ -37,7 +37,7 @@ pub async fn when_send_raw_command_to_replica(world: &mut GlobalContext, code: u
 }
 
 #[then("the raw command should succeed with an empty response")]
-pub async fn then_raw_command_succeeds_with_empty_response(world: &mut GlobalContext) {
+pub fn then_raw_command_succeeds_with_empty_response(world: &mut GlobalContext) {
     let response = world
         .last_raw_result
         .as_ref()
@@ -48,7 +48,7 @@ pub async fn then_raw_command_succeeds_with_empty_response(world: &mut GlobalCon
 }
 
 #[then("the raw command should succeed with a non-empty response")]
-pub async fn then_raw_command_succeeds_with_non_empty_response(world: &mut GlobalContext) {
+pub fn then_raw_command_succeeds_with_non_empty_response(world: &mut GlobalContext) {
     let response = world
         .last_raw_result
         .as_ref()
@@ -59,7 +59,7 @@ pub async fn then_raw_command_succeeds_with_non_empty_response(world: &mut Globa
 }
 
 #[then("the raw command should fail with an invalid command error")]
-pub async fn then_raw_command_fails_with_invalid_command_error(world: &mut GlobalContext) {
+pub fn then_raw_command_fails_with_invalid_command_error(world: &mut GlobalContext) {
     let error = world
         .last_raw_result
         .as_ref()
@@ -70,7 +70,7 @@ pub async fn then_raw_command_fails_with_invalid_command_error(world: &mut Globa
 }
 
 #[then("the raw command should fail with an invalid identifier error")]
-pub async fn then_raw_command_fails_with_invalid_identifier_error(world: &mut GlobalContext) {
+pub fn then_raw_command_fails_with_invalid_identifier_error(world: &mut GlobalContext) {
     let error = world
         .last_raw_result
         .as_ref()

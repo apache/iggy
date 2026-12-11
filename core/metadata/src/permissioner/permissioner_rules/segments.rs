@@ -18,8 +18,12 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
+    /// Checks that `user_id` may delete segments of the topic. It takes the
+    /// gate of [`Self::update_topic`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the topic.
     pub fn delete_segments(
         &self,
         user_id: u32,

@@ -19,9 +19,10 @@ are an Iggy username and password. The gateway forwards them to a login and keep
 no mapping table of its own. An Iggy account is created for each Kafka principal, and the Iggy server stays
 the only place a credential is defined or verified.
 
-**Identity: one Iggy user per Kafka principal.** Not one shared account for everyone. Credentials are
-verified on every connection, against Iggy, and that verification is deliberately not cached. See
-[Verification is per connection](#verification-is-per-connection-and-cannot-be-cached).
+**Identity: one Iggy user per Kafka principal.** Not one shared account for everyone. The first
+connection of a user verifies its credentials against Iggy. A later connection with the same credentials
+reuses that verification while Iggy's change log shows no change of the user. See
+[Verification and the credential cache](#verification-and-the-credential-cache).
 
 **Authorization is meant to stay in Iggy.** The gateway will not implement its own ACL model. The intent is
 to carry the authenticated Iggy identity onto the data plane and let the server's existing permission checks
@@ -80,36 +81,112 @@ client and every stream the bridge account can reach.
 
 That is a larger security surface than the one it removes.
 
-## Verification is per connection, and cannot be cached
+## Verification and the credential cache
 
-A Kafka principal is the SASL `authcid`. Every SASL exchange verifies the presented credentials by
-logging into Iggy with them, and that verification happens on every connection.
+A Kafka principal is the SASL `authcid`. The gateway verifies the presented credentials by logging into
+Iggy with them. The gateway reaches Iggy over the binary TCP transport only, so there is no way to check a
+password without a full session. One verification costs one Argon2 verify on an Iggy shard thread, one
+replicated `Register` and one replicated `Logout`.
 
-The gateway reaches Iggy over the binary TCP transport only. Nothing uses the HTTP API, so there is no way
-to check a password without establishing a full session. First contact for a connection therefore costs one
-Argon2 verify, run inline on the shard thread, and one replicated `Register`.
+With a verification on every connection, the login rate follows the connection rate. A Kafka client opens
+several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
+franz-go clients filled the metadata prepare queue of Iggy: 32 operations in flight and 64 waiting. Iggy then
+refused the logins with `metadata prepare queue is full`, the clients timed out, reconnected and logged in
+again. The SDK also sends a login that Iggy refused for such a transient reason again. It waits a random
+time below a ceiling that starts at 50 ms and doubles up to 1 s, and each attempt costs another Argon2
+verify.
 
-An earlier revision of this document proposed caching the authenticated client per principal and attaching
-later connections to it. That is wrong, and implementing it surfaced why. A cache keyed on the username
-alone lets a second connection present *any* password for a principal already seen, which is an
-authentication bypass rather than an optimisation. Keying it on the credential instead means holding
-something password-equivalent in gateway memory for every principal seen. Neither is acceptable, so
-verification stays on the connection path.
+So `CachedAuthenticator` (`src/auth/credential_cache.rs`) sits in front of the Iggy login. The first
+connection of a user logs in to Iggy. A later connection with the same username and password gets the
+principal of that login, while all of these hold:
 
-Two consequences worth naming rather than discovering:
+- The bridge follows Iggy's metadata change log: a read that reached the end of the log started less than
+  2 s ago. The bridge reads the log every 250 ms. A password change, a revoke, a rename or a permission
+  change of the user then shows on the `PermissionBoard` within 2 s. The replication lag of the node that
+  the bridge reads adds to that.
+- The bridge found no gap in the log since the login, and did not stop reading the log. A gap is a part of
+  the log that the bridge cannot read, for example once Iggy no longer holds the changes after the bridge's
+  position. A gap can hide a password change, so no login from before it answers another. Nor does a login
+  that started before the bridge read the current state after the gap.
+- The board shows no change of the user since the login.
+- The login is younger than `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`, 300 s by default. `0` turns the
+  cache off.
 
-- **Login rate tracks connection rate.** A client that reconnects frequently drives an Argon2 verify per
-  reconnect, on a shard runtime with no blocking pool, where it competes with ordinary produce and fetch
-  traffic on that shard. Measured on debug builds, a single login takes about 10 ms and 32 concurrent
-  logins take about 75 ms each, with throughput flattening near 410 per second. The shape is the point,
-  latency climbing while throughput plateaus, not the absolute numbers. `MANUAL_TESTING.md` has the table.
+The cache checks these conditions again after the Argon2 verify, since the board can change while the
+verify runs. Otherwise the connection logs in to Iggy. While the board follows the log, connections of one
+user that find no login wait for one Iggy login instead of starting one each. The connection whose login
+Iggy accepted gets its answer at once. The others wait until the cache keeps the hash of that login, and
+then reuse the login. Without the log, each connection logs in to Iggy at once, as without the cache, and
+the cache keeps no new login.
+
+A connection that the cache admitted closes at its next request while the bridge does not follow the log,
+with the cause `reauthentication_required`. That is the case once the last read that reached the end of the
+log started 2 s ago. For example, the node that the bridge reads answers behind the bridge's position, or
+the reads time out. A password change can then wait unread in the log. The connection also closes once the
+bridge finds a gap or stops reading the log. It does not wait for the read of the current state, which can
+fail or never come.
+
+The client then signs in again. Until the bridge follows the log again, each of these sign-ins goes to Iggy
+and waits at the gate below. After a gap, the cache answers no login from before the gap, so the first
+sign-in of each user goes to Iggy. A connection whose password Iggy checked stays open. A gap is rare. By
+default, Iggy keeps the last 65,536 changes of users and resources (`[metadata] change_log_resource_capacity`),
+and sessions do not count against them.
+
+The cache holds at most 4096 users. It drops each login that is older than the lifetime, and each user
+without a login that no connection uses: at the first SASL login after each lifetime, with or without the
+log, and at a login that finds the cache full. A login in progress keeps its user in the cache, but not the
+old hash of that user. So the hash of a deleted user goes at the first login after two lifetimes at the
+latest. A login that read the hash before that keeps it until the login ends.
+
+An earlier revision of this document rejected two caches, and this one is neither:
+
+- A cache keyed on the username alone lets a second connection present any password for a principal
+  already seen. Here, the presented password must match the hash of the login that the cache keeps. A
+  different password goes to Iggy, which decides.
+- A cache keyed on something password-equivalent puts every password at risk in a memory dump. Here, the
+  cache keeps an Argon2id hash with a random salt and Iggy's parameters, the same thing that Iggy keeps on
+  disk. Nothing in it logs in to Iggy, and guessing a password from it costs what guessing one from Iggy's
+  own state costs.
+
+A reused login costs one Argon2 verify on the gateway, in Tokio's blocking pool, and nothing on Iggy. While
+the board follows the log, a login that fails also costs one Argon2 verify on the gateway: against the
+login that the cache keeps, or else against a fixed decoy hash. So the time of a refusal does not tell
+whether the cache holds the user. Iggy runs the same decoy verify for a username that it does not know. At
+most `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` Argon2 jobs of the cache run at once, the hashes of new
+logins and the decoy verifies included. A job keeps its place until it ends, also after its check timed
+out. The cache does not hash a login that can answer nothing, for example one whose Iggy login took longer
+than the lifetime. A connection that the cache answers follows the change log from the revision before the
+first login. So a change of the user during that login still reaches it.
+
+The Iggy sign-ins of a gateway also wait at one gate: the credential check, the clients of the bridge and
+the Produce sessions. The gate counts dials. A dial signs in to the first node that answers. On each
+gateway, at most 4 dials run at once. Each dial keeps its place for 50 ms at least, also after its caller
+stops waiting. So at most 80 dials start in a second. The bridge's clients sign in at their first call. At
+the start of the traffic, those calls come together. Iggy can see more sign-ins than the gate starts:
+
+- One dial can try several nodes, one after the other, until one answers.
+- The SDK sends a sign-in again inside its dial when Iggy refused it for a transient reason, such as a full
+  prepare queue. Before each attempt, it waits a random time between zero and a ceiling. The ceiling starts
+  at 50 ms and doubles with each attempt, up to 1 s. So an attempt can follow the one before at once. Each
+  attempt costs another Argon2 verify on Iggy. A refusal of the credentials ends the dial.
+- The SDK signs a client in again by itself once Iggy ended its session, for example after the gateway
+  lost every node for longer than the session timeout, 36 s by default. The gateway does not see that
+  sign-in.
+- The reach probe of `/ready` dials every known node at once while it has no client, so that a node that
+  does not answer delays no other.
+
+`IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` bounds the credential checks that run at once. A check that
+the cache answers costs one Argon2 verify on the gateway, with about 19 MiB of memory. A check that goes
+to Iggy also waits at the gate, so a value above 4 adds no Iggy dials.
+
+One consequence remains:
+
 - **Nothing holds the verified session.** The connection that proved a credential signs out at once.
   Produce and Fetch act as the bridge's Iggy user for every client. A data client per principal needs
   pooling, a separate question from how credentials are verified. Pooling is gateway-side code over the
   public SDK and needs no SDK change.
 
-If either consequence starts to hurt, the lever is below, and it is a smaller change than a credential
-cache because it moves cost off the server without weakening what the gateway checks.
+If the login cost still hurts, the lever is below.
 
 ### Personal access tokens, if login cost becomes a problem
 
@@ -277,8 +354,8 @@ first frame:
    the name unchecked.
 
 With `requested`, a client that presents no certificate is Kafka's `ANONYMOUS` principal, which holds no
-permissions: `DescribeAcls` describes it as holding nothing, and `DeleteTopics`, `AlterConfigs`,
-`DeleteGroups`, `OffsetDelete` and the auto topic creation a `Metadata` request asks for, which need a global
+permissions: `DescribeAcls` describes it as holding nothing, and `CreateTopics`, `DeleteTopics`,
+`CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs`, `DeleteGroups`, `OffsetDelete` and the auto topic creation a `Metadata` request asks for, which need a global
 `manage_topics` or `manage_streams`, are refused. Everything else is served as the bridge's user. With
 `required`, rustls fails the handshake instead.
 
@@ -288,9 +365,9 @@ without `manage_topics` cannot. Only a gateway whose listeners all name nobody l
 ungated.
 
 The principal a certificate yields is the same `AuthenticatedPrincipal` a SASL login yields, with its
-permissions read at admission, so everything written about the SASL identity above holds: it is a snapshot,
-it is not cached across connections, and nothing acts as it on the data plane yet
-([#4518](https://github.com/apache/iggy/issues/4518)).
+permissions read at admission. It is a snapshot. Unlike a SASL login, it is read again for each
+connection, because the credential cache answers SASL logins only. Nothing acts as it on the data plane
+yet ([#4518](https://github.com/apache/iggy/issues/4518)).
 
 The snapshot follows Iggy's metadata change log when the bridge's Iggy user can read it, which needs root
 or the global `manage_servers` permission. A connection then takes each permission change of its user

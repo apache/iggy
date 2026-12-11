@@ -78,9 +78,10 @@ final class FakeVSRServer: @unchecked Sendable {
     let state = FakeServerState()
     private let group = MultiThreadedEventLoopGroup.singleton
     private var channel: Channel?
+    private(set) var host = "127.0.0.1"
     private(set) var port = 0
 
-    var address: String { "127.0.0.1:\(port)" }
+    var address: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
 
     /// The requests so far, those of one connection in the order it carried
     /// them.
@@ -106,8 +107,13 @@ final class FakeVSRServer: @unchecked Sendable {
         try await startOn(port: 0)
     }
 
-    /// Binds a specific port, for a server that comes back after a stop.
-    func startOn(port: Int) async throws {
+    /// Binds a specific port, for a server that comes back after a stop, or
+    /// for one that shares the port of a server on the other loopback.
+    /// `host` is a literal address. It is bound without a name lookup, which
+    /// fails for ::1 on a host that has no other IPv6 address.
+    func startOn(host: String = "127.0.0.1", port: Int) async throws {
+        let socketAddress = try SocketAddress(ipAddress: host, port: port)
+        self.host = host
         let state = state
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
@@ -117,7 +123,7 @@ final class FakeVSRServer: @unchecked Sendable {
                     try channel.pipeline.syncOperations.addHandler(FakeServerHandler(state: state, channel: channel))
                 }
             }
-        let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+        let channel = try await bootstrap.bind(to: socketAddress).get()
         self.channel = channel
         self.port = channel.localAddress!.port!
         await state.setAddress(address)
@@ -164,6 +170,17 @@ final class FakeVSRServer: @unchecked Sendable {
             let leader = index == leaderIndex
             writeNode(address, replicaID: UInt8(index), leader: leader, status: leader ? leaderStatus : .healthy, into: &writer)
         }
+        return writer.bytes
+    }
+
+    /// The body of a `GetClusterIdentity` reply. The uid is on the wire in
+    /// both cases, zero behind a cleared marker.
+    static func identityBody(name: String = "fake-cluster", geoOrigin: String = "", clusterUID: ClusterUID? = nil) -> [UInt8] {
+        var writer = ByteWriter()
+        try! writer.writeLongString(name)
+        try! writer.writeLongString(geoOrigin)
+        writer.write(UInt8(clusterUID == nil ? 0 : 1))
+        writer.write(clusterUID?.value ?? .zero)
         return writer.bytes
     }
 
@@ -417,8 +434,9 @@ final class FakeVSRServer: @unchecked Sendable {
 
     /// Answers every request successfully with an empty body, a bound
     /// session for a register and a bind, a single-node roster for the
-    /// metadata read, routes to this server under ``routeContext``, an empty
-    /// poll, deferred or not, and an empty fetch.
+    /// metadata read, an identity without origin or uid for the identity
+    /// read, routes to this server under ``routeContext``, an empty poll,
+    /// deferred or not, and an empty fetch.
     /// A cancellation gets no answer, as from the server.
     static func defaultReply(_ request: Request, address: String) -> Reply {
         if request.operation == .register {
@@ -427,6 +445,8 @@ final class FakeVSRServer: @unchecked Sendable {
         switch request.code.flatMap(CommandCode.init(rawValue:)) {
         case .getClusterMetadata:
             return .ok(rosterBody([address]))
+        case .getClusterIdentity:
+            return .ok(identityBody())
         case .bindSession:
             return .ok(registerBody(session: request.session))
         case .getPartitionRoute:

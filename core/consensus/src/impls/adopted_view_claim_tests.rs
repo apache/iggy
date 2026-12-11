@@ -22,11 +22,22 @@
 //! A backup that already applied an op must refuse a `StartView` naming a
 //! different prepare there: adopting it would hide the loss.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::test_bus::{NoopBus, make_start_view};
-use crate::view_change_quorum::{DvcSuffix, StoredDvc, dvc_quorum_array_empty, dvc_record};
-use crate::{HistoryRecovery, LocalPipeline, MergeOutcome, ViewChangeReason, merge_dvc_quorum};
-use iggy_binary_protocol::{StartViewChangeHeader, StartViewHeader};
+use crate::view_change_quorum::{
+    DvcSuffix, StoredDvc, dvc_iter, dvc_quorum_array_empty, dvc_record,
+};
+use crate::vsr_timeout::TimeoutKind;
+use crate::{
+    HistoryRecovery, LocalPipeline, MergeOutcome, RepairEvidence, ViewChangeReason,
+    merge_dvc_quorum,
+};
+use iggy_binary_protocol::{DoViewChangeHeader, StartViewChangeHeader, StartViewHeader};
 use server_common::sharding::METADATA_GROUP;
 
 /// The view the cluster committed `HEAD` in.
@@ -104,7 +115,19 @@ fn backup_in(
     head: u64,
     commit: u64,
 ) -> VsrConsensus<NoopBus> {
-    let mut consensus = VsrConsensus::new(1, BACKUP, 3, group, NoopBus, LocalPipeline::new());
+    backup_with(LocalPipeline::new(), group, log_view, view, head, commit)
+}
+
+/// [`backup_in`] with `pipeline`.
+fn backup_with(
+    pipeline: LocalPipeline,
+    group: u64,
+    log_view: u32,
+    view: u32,
+    head: u64,
+    commit: u64,
+) -> VsrConsensus<NoopBus> {
+    let mut consensus = VsrConsensus::new(1, BACKUP, 3, group, NoopBus, pipeline);
     consensus.restore_view(ViewRestore {
         durable_view: Some((view, log_view)),
         view_fallback: None,
@@ -195,7 +218,11 @@ fn merged_head(consensus: &VsrConsensus<NoopBus>, senders: [StoredDvc; 2]) -> u6
     }
     match merge_dvc_quorum(&quorum, consensus.merge_quorums()) {
         MergeOutcome::Ready(merged) => merged.op_head,
-        outcome => panic!("the quorum holds every body it needs, got {outcome:?}"),
+        outcome @ (MergeOutcome::AwaitingQuorum
+        | MergeOutcome::AwaitingRepair { .. }
+        | MergeOutcome::Deadlocked { .. }) => {
+            panic!("the quorum holds every body it needs, got {outcome:?}")
+        }
     }
 }
 
@@ -698,6 +725,129 @@ fn given_a_proven_merge_when_the_elect_is_superseded_should_unprove_only_an_unce
     }
 }
 
+/// A node configured shallower than its peers cannot rebuild a merged log
+/// with more ops in flight than its pipeline holds, so it refuses the view.
+#[test]
+fn given_a_merged_log_when_its_in_flight_ops_fill_the_pipeline_should_lead_only_up_to_the_depth() {
+    const IN_FLIGHT: u64 = 2;
+    // The primary prepared the head before op `HEAD - 1` committed, so no
+    // header stamps a commit above `HEAD - IN_FLIGHT`.
+    let mut history = history();
+    let head = &mut history[usize::try_from(HEAD).unwrap()];
+    head.commit = HEAD - IN_FLIGHT;
+    head.checksum = head.identity_checksum();
+    for (depth, leads) in [(2, true), (1, false)] {
+        let elect = backup_with(
+            LocalPipeline::with_capacities(depth, 1),
+            METADATA_GROUP,
+            OLD_VIEW,
+            OLD_VIEW,
+            HEAD,
+            HEAD - IN_FLIGHT,
+        );
+        elect.set_local_dvc_suffix(held(&history, HEAD - IN_FLIGHT, HEAD));
+        elect.enter_view_change(
+            PlaneKind::Metadata,
+            MERGED_VIEW,
+            ViewChangeReason::ReceivedStartViewChange,
+        );
+        let peer = StoredDvc {
+            commit: HEAD - IN_FLIGHT,
+            suffix: held(&history, HEAD - IN_FLIGHT, HEAD),
+            ..old_primary(&history)
+        };
+        for dvc in [dvc_of(&elect), peer] {
+            assert!(elect.record_dvc(dvc));
+        }
+
+        assert!(
+            elect
+                .complete_view_change_as_primary(PlaneKind::Metadata)
+                .is_empty()
+        );
+
+        assert_eq!(
+            elect
+                .pending_view_log()
+                .map(|merged| merged.op_head - merged.commit_max),
+            leads.then_some(IN_FLIGHT),
+            "depth {depth}"
+        );
+        assert_eq!(elect.is_primary_elect(), leads, "depth {depth}");
+    }
+}
+
+/// Once the merge decided the view's log, a later `DoViewChange` is only
+/// recorded: the vote lands, and the decided log stays parked, even when the
+/// late vote knows a higher commit point.
+#[test]
+fn given_a_decided_merge_when_a_late_do_view_change_arrives_should_keep_the_parked_log() {
+    const HEADER_LEN: usize = size_of::<DoViewChangeHeader>();
+    let history = history();
+    let elect = proven_merge_elect(&history);
+    let parked = elect.pending_view_log();
+    let recorded_commit = |replica: &VsrConsensus<NoopBus>| {
+        dvc_iter(&replica.dvc_quorum())
+            .find(|dvc| dvc.replica == ADOPTED_VIEW_PRIMARY)
+            .map(|dvc| dvc.commit)
+    };
+    assert_ne!(recorded_commit(&elect), Some(HEAD));
+    let suffix = held(&history, HEAD - 1, HEAD);
+    let mut late = Message::<DoViewChangeHeader>::new(HEADER_LEN + suffix.encoded_len())
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.command = Command::DoViewChange;
+            header.cluster = 1;
+            header.size = u32::try_from(HEADER_LEN + suffix.encoded_len()).unwrap();
+            header.replica = ADOPTED_VIEW_PRIMARY;
+            header.view = MERGED_VIEW;
+            header.log_view = ADOPTED_VIEW;
+            header.op = HEAD;
+            header.commit = HEAD;
+            header.group = METADATA_GROUP;
+            header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.nack_bitset = suffix.nack_bitset();
+            header.present_bitset = suffix.present_bitset();
+        });
+    suffix.encode_into(&mut late.as_mut_slice()[HEADER_LEN..]);
+
+    let actions = elect.handle_do_view_change(
+        PlaneKind::Metadata,
+        late.header(),
+        &late.as_slice()[HEADER_LEN..],
+    );
+
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(
+        recorded_commit(&elect),
+        Some(HEAD),
+        "the late vote is recorded"
+    );
+    assert!(elect.is_primary_elect());
+    assert_eq!(elect.pending_view_log(), parked);
+}
+
+/// Prepare retransmission runs exactly while ops are in flight: a view started
+/// from a log this replica already applied arms none.
+#[test]
+fn given_a_starting_view_when_its_merged_log_is_applied_should_arm_no_retransmission() {
+    for (applied, retransmits) in [(HEAD - 1, true), (HEAD, false)] {
+        let elect = proven_merge_elect(&history());
+        elect.advance_commit_max(applied);
+        while elect.commit_min() < applied {
+            elect.advance_commit_min(elect.commit_min() + 1);
+        }
+
+        let _: Vec<VsrAction> = elect.start_pending_view(PlaneKind::Metadata);
+
+        assert_eq!(elect.status(), Status::Normal, "applied {applied}");
+        assert_eq!(
+            elect.timeouts.borrow().is_ticking(TimeoutKind::Prepare),
+            retransmits,
+            "applied {applied}"
+        );
+    }
+}
+
 #[test]
 fn given_a_merged_view_when_it_starts_or_is_superseded_should_free_the_dvc_table() {
     for group in [PARTITION_GROUP, METADATA_GROUP] {
@@ -768,7 +918,18 @@ fn given_an_uncertified_partition_merge_when_a_start_view_change_supersedes_it_s
             suffix,
             ..
         } => Some((*log_view, suffix.headers().to_vec())),
-        _ => None,
+        VsrAction::SendStartViewChange { .. }
+        | VsrAction::SendDoViewChange { .. }
+        | VsrAction::SendRequestStartView { .. }
+        | VsrAction::SendStartView { .. }
+        | VsrAction::SendPrepareOk { .. }
+        | VsrAction::RetransmitPrepares { .. }
+        | VsrAction::RetryLocalWrite { .. }
+        | VsrAction::RebuildPipeline { .. }
+        | VsrAction::CommitJournal
+        | VsrAction::SendCommit { .. }
+        | VsrAction::SendCommitReply { .. }
+        | VsrAction::SendRecoveryChallenge { .. } => None,
     });
     assert_eq!(
         vote,
@@ -887,4 +1048,238 @@ fn given_a_contradicting_start_view_when_redelivered_should_report_it_once_per_v
         2,
         "a contradiction in a newer view is reported"
     );
+}
+/// Adopting a newer view's `StartView` acks the uncommitted ops it names,
+/// `commit + 1..=op`, to the new primary, and acks nothing when the view has
+/// nothing uncommitted.
+#[test]
+fn given_an_adopted_start_view_when_it_holds_uncommitted_ops_should_ack_exactly_those() {
+    let history = history();
+    for (commit, acked) in [(HEAD - 2, Some((HEAD - 1, HEAD))), (HEAD, None)] {
+        let backup = backup_at(OLD_VIEW, OLD_VIEW, HEAD - 3, HEAD - 3);
+        let suffix: Vec<PrepareHeader> = (commit..=HEAD).rev().map(|op| at(&history, op)).collect();
+
+        let actions = backup.handle_start_view(
+            PlaneKind::Metadata,
+            make_start_view(ADOPTED_VIEW, HEAD, commit, ADOPTED_VIEW_PRIMARY, 0).header(),
+            bytemuck::cast_slice(&suffix),
+        );
+
+        assert_eq!(backup.view(), ADOPTED_VIEW);
+        let sent: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                VsrAction::SendPrepareOk {
+                    view,
+                    from_op,
+                    to_op,
+                    target,
+                    ..
+                } => Some((*view, *from_op, *to_op, *target)),
+                VsrAction::SendStartViewChange { .. }
+                | VsrAction::SendDoViewChange { .. }
+                | VsrAction::SendRequestStartView { .. }
+                | VsrAction::SendStartView { .. }
+                | VsrAction::RetransmitPrepares { .. }
+                | VsrAction::RetryLocalWrite { .. }
+                | VsrAction::RebuildPipeline { .. }
+                | VsrAction::CommitJournal
+                | VsrAction::SendCommit { .. }
+                | VsrAction::SendCommitReply { .. }
+                | VsrAction::SendRecoveryChallenge { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            acked
+                .map(|(from_op, to_op)| (ADOPTED_VIEW, from_op, to_op, ADOPTED_VIEW_PRIMARY))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "commit {commit}"
+        );
+    }
+}
+
+/// A late `StartView` of the view a normal backup already holds only moves its
+/// commit point: re-adopting it would cut the head back to the announced one.
+#[test]
+fn given_a_late_start_view_of_the_held_view_when_handled_should_keep_the_head_and_move_only_the_commit()
+ {
+    const ANNOUNCED: u64 = HEAD - 2;
+    for (commit, applies) in [(HEAD - 3, false), (HEAD - 2, true)] {
+        let backup = backup_at(OLD_VIEW, OLD_VIEW, HEAD, HEAD - 3);
+        let start_view = make_start_view(
+            OLD_VIEW,
+            ANNOUNCED,
+            commit,
+            backup.primary_index(OLD_VIEW),
+            0,
+        );
+
+        let actions = backup.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+
+        assert_eq!(
+            matches!(actions[..], [VsrAction::CommitJournal]),
+            applies,
+            "commit {commit}: {actions:?}"
+        );
+        assert_eq!(actions.is_empty(), !applies, "commit {commit}: {actions:?}");
+        assert_eq!(backup.sequencer().current_sequence(), HEAD);
+        assert_eq!(backup.commit_max(), commit);
+        assert!(!backup.view_log_unproven());
+    }
+}
+
+/// Each newer view's first contradiction is counted once, and the metric
+/// takes only what it has not taken yet.
+#[test]
+fn given_counted_contradictions_when_taken_should_hand_over_each_only_once() {
+    let history = history();
+    let mut forged = at(&history, HEAD);
+    forged.timestamp += 1;
+    forged.checksum = forged.identity_checksum();
+    let (backup, _) = offer_applied_backup(&history, forged);
+    let offer = |view: u32| {
+        backup.handle_start_view_guarded(
+            PlaneKind::Metadata,
+            make_start_view(view, HEAD, HEAD, backup.primary_index(view), 0).header(),
+            bytemuck::bytes_of(&forged),
+            |op| (op <= HEAD).then(|| at(&history, op)),
+        )
+    };
+    let next_view = |after: u32| {
+        (after + 1..=after + u32::from(backup.replica_count()))
+            .find(|view| backup.primary_index(*view) != BACKUP)
+            .expect("primaryship rotates through every replica")
+    };
+    let second = next_view(ADOPTED_VIEW);
+    assert!(offer(second).is_none());
+
+    assert_eq!(backup.take_applied_log_contradictions(), 2);
+    assert_eq!(backup.take_applied_log_contradictions(), 0);
+    assert!(offer(next_view(second)).is_none());
+    assert_eq!(backup.take_applied_log_contradictions(), 1);
+    assert_eq!(backup.applied_log_contradictions(), 3);
+}
+
+/// The accepted `StartView` vouches for the prepares it names and for no
+/// other prepare at those ops.
+#[test]
+fn given_an_adopted_start_view_when_asked_should_vouch_only_for_the_named_prepares() {
+    let history = history();
+    let mut forged = at(&history, HEAD);
+    forged.timestamp += 1;
+    forged.checksum = forged.identity_checksum();
+
+    assert!(
+        !backup_at(OLD_VIEW, OLD_VIEW, HEAD, HEAD).adopted_view_vouches_for(&at(&history, HEAD))
+    );
+    let adopted = adopt_unrepaired(&history);
+    assert!(adopted.adopted_view_vouches_for(&at(&history, HEAD)));
+    assert!(!adopted.adopted_view_vouches_for(&forged));
+}
+
+/// The proof walks the ops above the commit point up to the head the
+/// parked log announces, and nothing past it or below the commit point.
+#[test]
+fn given_an_unproven_adopted_log_when_asked_should_cover_only_the_ops_the_proof_walks() {
+    let history = history();
+    let backup = adopt_unrepaired(&history);
+    let commit_min = backup.commit_min();
+
+    for (op, covered) in [
+        (commit_min, false),
+        (commit_min + 1, true),
+        (HEAD, true),
+        (HEAD + 1, false),
+    ] {
+        assert_eq!(backup.view_log_proof_covers(op), covered, "op {op}");
+    }
+}
+
+/// A repair proven against the view fills the head the `StartView` announced
+/// without a header, and nothing at another op.
+#[test]
+fn given_a_start_view_without_headers_when_a_proven_repair_arrives_should_record_only_its_head() {
+    let history = history();
+    let backup = backup_at(OLD_VIEW, OLD_VIEW, 23, 22);
+    backup.handle_start_view(
+        PlaneKind::Metadata,
+        make_start_view(ADOPTED_VIEW, HEAD, HEAD - 1, ADOPTED_VIEW_PRIMARY, 0).header(),
+        &[],
+    );
+    let parked = || backup.with_pending_view_log(|pending| pending.headers.clone());
+    assert_eq!(parked(), Some(Vec::new()));
+
+    backup.note_repaired_view_header(at(&history, HEAD - 1), RepairEvidence::Proven);
+    assert_eq!(
+        parked(),
+        Some(Vec::new()),
+        "op {} is not the head",
+        HEAD - 1
+    );
+    backup.note_repaired_view_header(at(&history, HEAD), RepairEvidence::Proven);
+    assert_eq!(parked(), Some(vec![at(&history, HEAD)]));
+}
+
+/// A partition persists the last view it proved while a later one is
+/// unproven. Fencing a gap keeps that claim, and once the proof settles,
+/// resuming the adopted view finds nothing left to prove.
+#[test]
+fn given_an_unproven_partition_log_when_a_gap_is_fenced_and_the_proof_settles_should_claim_the_proven_view()
+ {
+    let backup = adopt_unrepaired(&history_in(PARTITION_GROUP));
+    backup.fence_view_log(HEAD, 0);
+    assert_eq!(backup.vsr_state(0, 0).log_view, OLD_VIEW);
+
+    backup.settle_view_log_proof();
+    backup.resume_adopted_view();
+    assert!(!backup.view_log_unproven());
+    assert_eq!(backup.vsr_state(0, 0).log_view, ADOPTED_VIEW);
+}
+
+/// A WAL certified in the view the record adopted is the adopted log, so the
+/// certificate binds the recovered head, not the record's older binding.
+#[test]
+fn given_a_certificate_of_the_adopted_view_when_restoring_should_bind_the_recovered_head() {
+    const RECORDED_HEAD: u64 = HEAD - 3;
+    let history = history();
+    let durable = adopt_unrepaired(&history)
+        .vsr_state(0, 0)
+        .with_history_certificate(Some(HistoryCertificate::new(
+            ADOPTED_VIEW,
+            RECORDED_HEAD,
+            at(&history, RECORDED_HEAD).checksum,
+        )));
+    let restarted = backup_at(ADOPTED_VIEW, ADOPTED_VIEW, HEAD, HEAD - 1);
+
+    restarted.restore_history(
+        HistoryRecovery::Certified {
+            view: ADOPTED_VIEW,
+            truncate_from: None,
+        },
+        (HEAD, at(&history, HEAD).checksum),
+        Some(&durable),
+    );
+
+    assert_eq!(
+        restarted.history_certificate(),
+        Some(HistoryCertificate::new(
+            ADOPTED_VIEW,
+            HEAD,
+            at(&history, HEAD).checksum
+        ))
+    );
+}
+
+/// Metadata claims the view its certificate proves, a partition the view
+/// its proven log names.
+#[test]
+fn given_a_proven_log_when_claiming_should_name_the_view_each_plane_proves() {
+    let partition = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, HEAD, HEAD);
+    assert_eq!(partition.log_view_claim(), OLD_VIEW);
+
+    let metadata = backup_at(OLD_VIEW, OLD_VIEW, HEAD, HEAD);
+    metadata.set_log_view(ADOPTED_VIEW);
+    assert_eq!(metadata.log_view_claim(), OLD_VIEW);
 }

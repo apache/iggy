@@ -42,6 +42,7 @@ members = [
     "core/metadata",
     "core/object_store",
     "core/partitions",
+    "core/peer_link",
     "core/sdk",
     "core/server",
     "core/server_common",
@@ -60,21 +61,48 @@ resolver = "3"
 [workspace.package]
 rust-version = "1.95"
 
+# The strict lint set. A crate takes it with `[lints] workspace = true`.
+# Cargo cannot merge it with entries of a crate, so a crate that does not
+# meet the set yet keeps its own `[lints]` table until it does.
+#
+# The groups have priority -1 so that a single lint can set another level.
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+mutex_atomic = "deny"
+panic = "deny"
+rc_buffer = "deny"
+shadow_unrelated = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+
 [workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
 warnings = "deny"
 
 [workspace.dependencies]
 actix-cors = "0.7.2"
 actix-files = "0.7.3"
-# Keep http2 disabled to avoid h2 0.3.27 (RUSTSEC-2026-0258).
+# The benchmark dashboard does not use Actix cookies. Keep HTTP/2 disabled
+# to avoid h2 0.3.27 (RUSTSEC-2026-0258).
 actix-web = { version = "4.18.1", default-features = false, features = [
-    "macros",
-    "ws",
-    "unicode",
     "compat",
     "compress-brotli",
     "compress-gzip",
     "compress-zstd",
+    "macros",
+    "unicode",
+    "ws",
 ] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 aes-gcm-siv = { version = "0.12.1", features = ["zeroize"] }
@@ -174,14 +202,15 @@ humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
 hyper = "1.12.0"
 hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iggy = { path = "core/sdk", version = "0.12.1-edge.3" }
-iggy-cli = { path = "core/cli", version = "0.15.1-edge.3" }
+iggy = { path = "core/sdk", version = "0.12.1-edge.5" }
+iggy-cli = { path = "core/cli", version = "0.15.1-edge.4" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
-iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.3" }
-iggy_common = { path = "core/common", version = "0.12.1-edge.3" }
+iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.5" }
+iggy_common = { path = "core/common", version = "0.12.1-edge.5" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
 indexmap = "2.14.2"
+io-uring = "0.7.15"
 ipnet = "2.12.2"
 journal = { path = "core/journal" }
 js-sys = "0.3"
@@ -227,6 +256,7 @@ papaya = "0.2.5"
 partitions = { path = "core/partitions" }
 passterm = "2.1.0"
 paste = "1.0"
+peer_link = { path = "core/peer_link" }
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.17"
 predicates = "3.1.4"
@@ -251,6 +281,7 @@ rmcp = "3.10.0"
 rmp = "0.8.15"
 rmp-serde = "1.3.1"
 rolling-file = "0.2.0"
+roxmltree = "0.20.0"
 rust-embed = "8.13.0"
 rustls = { version = "0.23.46", features = ["ring"] }
 rustls-pemfile = "2.2.0"

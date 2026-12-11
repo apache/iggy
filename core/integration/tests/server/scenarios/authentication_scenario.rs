@@ -32,10 +32,12 @@ use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
 use iggy_binary_protocol::dispatch::COMMAND_TABLE;
+use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
     GetPartitionRouteRequest, PollMessagesRequest,
 };
+use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
@@ -187,6 +189,7 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
             GET_CLIENTS_CODE => client.get_clients().await.map(|_| ()),
 
             GET_CLUSTER_METADATA_CODE => client.get_cluster_metadata().await.map(|_| ()),
+            GET_CLUSTER_IDENTITY_CODE => client.get_cluster_identity().await.map(|_| ()),
             RETIRE_GEO_ORIGIN_CODE => client.retire_geo_origin("dc-a").await,
             GET_CLUSTER_MEMBERS_CODE => client
                 .get_cluster_members_page(&PageQuery::default())
@@ -311,9 +314,27 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
                 .get_partitions_page(&ctx.stream_id, &ctx.topic_id, &PageQuery::default())
                 .await
                 .map(|_| ()),
+            // A recovering peer cluster sends it over a geo link, so no SDK
+            // method does.
+            GET_SHADOW_PARTITION_CODE => client
+                .send_binary_request(
+                    code,
+                    GetShadowPartitionRequest {
+                        origin: "dc-a".to_owned(),
+                        stream_id: 1,
+                        topic_id: 1,
+                        created_revision: 1,
+                        origin_cluster_uid: 1,
+                        successor_cluster_uid: 2,
+                        partition_id: 0,
+                    }
+                    .to_bytes(),
+                )
+                .await
+                .map(|_| ()),
 
             // Messages
-            GET_PARTITION_ROUTE_CODE => client
+            GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => client
                 .send_binary_request(
                     code,
                     GetPartitionRouteRequest {
@@ -389,6 +410,23 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
                     .map(|_| ())
             }
             // Consumer Offsets
+            // A peer cluster sends it over a geo link, so no SDK method does.
+            GET_GEO_POSITIONS_CODE => client
+                .send_binary_request(
+                    code,
+                    GetGeoPositionsRequest {
+                        origin: "dc-a".to_owned(),
+                        stream_id: 1,
+                        topic_id: 1,
+                        created_revision: 1,
+                        origin_cluster_uid: 1,
+                        known_marker: 0,
+                        from_partition_id: 0,
+                    }
+                    .to_bytes(),
+                )
+                .await
+                .map(|_| ()),
             GET_CONSUMER_OFFSET_CODE => client
                 .get_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0))
                 .await

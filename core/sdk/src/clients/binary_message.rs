@@ -168,11 +168,13 @@ impl IggyClient {
         {
             for message in &mut *messages {
                 message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
-                message.header.payload_length = message.payload.len() as u32;
+                message.header.payload_length = u32::try_from(message.payload.len())
+                    .map_err(|_| IggyError::TooBigMessagePayload)?;
 
                 if let Some(ref user_headers) = message.user_headers {
                     let encrypted_headers = encryptor.encrypt(user_headers)?;
-                    message.header.user_headers_length = encrypted_headers.len() as u32;
+                    message.header.user_headers_length = u32::try_from(encrypted_headers.len())
+                        .map_err(|_| IggyError::TooBigUserHeaders)?;
                     message.user_headers = Some(Bytes::from(encrypted_headers));
                 }
             }
@@ -192,7 +194,7 @@ mod tests {
     use iggy_binary_protocol::codes::POLL_MESSAGES_DEFERRED_CODE;
     use iggy_binary_protocol::requests::messages::DeferredPollMessagesRequest;
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, PollMessagesResponseHeader,
+        PartitionEpochRouteResponse, PollMessagesResponseHeader,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode};
     use iggy_common::{Aes256GcmEncryptor, EncryptorKind, IggyDuration, PartitionContext};
@@ -207,8 +209,9 @@ mod tests {
     /// A cluster of one replica that routes the partition.
     fn routed_cluster() -> Arc<FakeCluster> {
         let cluster = FakeCluster::new(1);
-        *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             incarnation: 7,
+            configuration_epoch: 0,
             metadata_op: 11,
             view: 0,
             partitions_count: 1,

@@ -110,12 +110,12 @@ fn build_zip(run_dir: &Path, zip_path: &Path, fingerprint: &str) -> io::Result<(
             Err(e) => return Err(e),
         };
         zip.start_file(relative_path(run_dir, &entry)?.to_string_lossy(), options)?;
-        io::copy(&mut file, &mut zip)?;
+        let _: u64 = io::copy(&mut file, &mut zip)?;
     }
 
-    let temp_file = zip.finish()?;
-    temp_file.as_file().sync_all()?;
-    temp_file.persist(zip_path)?;
+    let zip_file = zip.finish()?;
+    zip_file.as_file().sync_all()?;
+    let _: File = zip_file.persist(zip_path)?;
     Ok(())
 }
 
@@ -142,6 +142,10 @@ fn relative_path<'a>(run_dir: &Path, entry: &'a DirEntry) -> io::Result<&'a Path
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use std::io::Read;

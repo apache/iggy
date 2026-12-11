@@ -19,9 +19,8 @@
 //! object store holds of them.
 
 use super::*;
-use crate::partition_reconciler::{
-    CHAIN_STORE_READS, ChainWait, RetirementTarget, copy_lost_here, start_chain_read, yield_now,
-};
+use crate::partition_reconciler::prior_life::{CHAIN_STORE_READS, ChainWait, start_chain_read};
+use crate::partition_reconciler::{RetirementTarget, copy_lost_here, yield_now};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -234,7 +233,7 @@ async fn given_a_wait_for_another_incarnation_or_trim_when_reconciling_should_dr
     ];
     for stale in stales {
         let tmp = TempDir::new().expect("tempdir for system path");
-        let (shard, ctx, ns, created_revision) = prior_life(&tmp).await;
+        let (shard, ctx, ns, created_revision) = Box::pin(prior_life(&tmp)).await;
         ctx.await_chain_rebuilds([(ns, stale(ns, created_revision))]);
 
         reconcile_pass(&ctx).await;
@@ -248,7 +247,7 @@ async fn given_a_wait_for_another_incarnation_or_trim_when_reconciling_should_dr
 async fn given_a_wait_that_boot_handed_over_when_reconciling_should_read_the_store_with_its_request()
  {
     let tmp = TempDir::new().expect("tempdir for system path");
-    let (shard, ctx, ns, created_revision) = prior_life(&tmp).await;
+    let (shard, ctx, ns, created_revision) = Box::pin(prior_life(&tmp)).await;
     let reader = Rc::new(HeldReader::default());
     shard.set_store_view_reader(Some(Rc::clone(&reader) as Rc<dyn StoreViewReader>));
     let handed_over = request(ns, created_revision, 0);

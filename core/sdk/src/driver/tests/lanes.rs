@@ -27,7 +27,7 @@ async fn given_first_polls_and_positions_when_sent_should_stamp_owner_0_or_the_p
     };
 
     f.driver
-        .poll(&f.poll(false, WirePollingStrategy::first()), None)
+        .poll(&poll_request(false, WirePollingStrategy::first()), None)
         .await
         .unwrap();
     f.call(STORE_CONSUMER_OFFSET_CODE, f.partition(Some(polled)))
@@ -178,7 +178,7 @@ async fn given_uncertain_poll_progress_when_a_reply_is_lost_should_end_without_r
                     code,
                     [failure, Answer::Body(Vec::new())],
                 );
-                let request = f.poll(auto_commit, strategy.clone());
+                let request = poll_request(auto_commit, strategy.clone());
                 let options =
                     (code == POLL_MESSAGES_DEFERRED_CODE).then(DeferredPollOptions::default);
                 let result = f.driver.poll_with_options(&request, None, options).await;
@@ -232,13 +232,13 @@ async fn given_a_progress_poll_when_cancelled_should_release_the_barrier_without
             POLL_MESSAGES_DEFERRED_CODE,
             [Answer::Silence],
         );
-        let request = f.poll(false, WirePollingStrategy::next());
+        let request = poll_request(false, WirePollingStrategy::next());
         let poll = f
             .driver
             .poll_with_options(&request, None, Some(DeferredPollOptions::default()));
         let offset = f.call(code, f.partition(None));
         tokio::pin!(offset);
-        let expired = timeout(CALLER_TIMEOUT, async {
+        let expired = timeout(CALLER_TIMEOUT, Box::pin(async {
             tokio::pin!(poll);
             tokio::select! {
                 _ = &mut poll => panic!("the unanswered poll returned"),
@@ -254,7 +254,7 @@ async fn given_a_progress_poll_when_cancelled_should_release_the_barrier_without
                 _ = &mut poll => panic!("the unanswered poll returned"),
                 _ = &mut offset => panic!("the offset request bypassed the progress barrier"),
             }
-        })
+        }))
         .await;
         assert!(expired.is_err());
         assert_eq!(
@@ -421,17 +421,20 @@ async fn given_a_retained_offset_mutation_when_progress_enters_should_return_its
                 IggyError::LaneBlocked(op),
             ),
         ] {
-            let polled = f.driver.poll(&f.poll(auto_commit, strategy), None).await;
+            let polled = f
+                .driver
+                .poll(&poll_request(auto_commit, strategy), None)
+                .await;
             assert_eq!(polled, Err(blocked));
         }
         assert_eq!(f.cluster.count(POLL_MESSAGES_CODE), 0);
         f.driver
-            .poll(&f.poll(false, WirePollingStrategy::first()), None)
+            .poll(&poll_request(false, WirePollingStrategy::first()), None)
             .await
             .unwrap();
         f.driver.abandon(op).unwrap();
         f.driver
-            .poll(&f.poll(false, WirePollingStrategy::next()), None)
+            .poll(&poll_request(false, WirePollingStrategy::next()), None)
             .await
             .unwrap();
         assert_eq!(f.cluster.count(POLL_MESSAGES_CODE), 2);
@@ -449,7 +452,7 @@ async fn given_a_tiered_read_failure_when_polling_should_return_it_without_a_res
 
     let polled = f
         .driver
-        .poll(&f.poll(false, WirePollingStrategy::next()), None)
+        .poll(&poll_request(false, WirePollingStrategy::next()), None)
         .await;
 
     assert_eq!(polled, Err(IggyError::TieredReadFailed));
@@ -462,7 +465,7 @@ async fn given_a_retained_send_when_progress_poll_enters_should_keep_progress_in
     let op = fixture.uncertain_send().await;
     fixture
         .driver
-        .poll(&fixture.poll(false, WirePollingStrategy::next()), None)
+        .poll(&poll_request(false, WirePollingStrategy::next()), None)
         .await
         .unwrap();
     assert_eq!(fixture.cluster.count(POLL_MESSAGES_CODE), 1);
@@ -558,8 +561,11 @@ async fn given_a_caller_that_gave_up_after_a_refusal_when_entering_the_lane_shou
     f.script_sends([Answer::Refuse(IggyError::TransientNotAccepted)]);
     // The lookup after the refusal never ends, so the caller gives up
     // there.
-    f.cluster
-        .script(&endpoint(2), GET_PARTITION_ROUTE_CODE, [Answer::Silence]);
+    f.cluster.script(
+        &endpoint(2),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [Answer::Silence],
+    );
 
     let gave_up = timeout(CALLER_TIMEOUT, f.send_messages()).await;
     f.send_messages().await.unwrap();
@@ -577,7 +583,7 @@ async fn given_replicas_that_refuse_every_lookup_when_the_deadline_passes_should
         for replica in 0..REPLICAS {
             f.cluster.script(
                 &endpoint(replica),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 repeat_n(Answer::Refuse(refusal.clone()), ENDLESS),
             );
         }
@@ -593,7 +599,7 @@ async fn given_replicas_that_refuse_every_lookup_when_the_deadline_passes_should
         let elapsed = started.elapsed();
         assert!(elapsed <= OPERATION_TIMEOUT, "{refusal}: {elapsed:?}");
         assert!(
-            elapsed >= OPERATION_TIMEOUT - RETRY_BACKOFF_MAX,
+            elapsed >= OPERATION_TIMEOUT.checked_sub(RETRY_BACKOFF_MAX).unwrap(),
             "{refusal}: {elapsed:?}"
         );
         assert!(f.sends().is_empty(), "{refusal}");

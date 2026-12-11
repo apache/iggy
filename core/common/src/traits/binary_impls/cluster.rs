@@ -18,24 +18,29 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
-    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector, IggyError,
-    PageQuery,
+    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterIdentity,
+    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
-    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
-    MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
+    GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CLUSTER_OPERATION_CODE, MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::requests::cluster::{
     GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
 };
-use iggy_binary_protocol::requests::system::{GetClusterMetadataRequest, RetireGeoOriginRequest};
+use iggy_binary_protocol::requests::system::{
+    GetClusterIdentityRequest, GetClusterMetadataRequest, RetireGeoOriginRequest,
+};
 use iggy_binary_protocol::responses::cluster::{
     ClusterMembersResponse, ClusterOperationResponse, ManageClusterResponse,
 };
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
 
 #[async_trait::async_trait]
@@ -51,14 +56,27 @@ impl<B: BinaryClient> ClusterClient for B {
         cluster_metadata_from_wire(wire_resp)
     }
 
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let response = self
+            .send_raw_with_response(
+                GET_CLUSTER_IDENTITY_CODE,
+                GetClusterIdentityRequest.to_bytes(),
+            )
+            .await?;
+        let identity = super::decode_response::<ClusterIdentityResponse>(&response)?;
+        Ok(ClusterIdentity::from(identity))
+    }
+
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let origin = WireName::new(origin).map_err(|_| IggyError::InvalidFormat)?;
-        self.send_raw_with_response(
-            RETIRE_GEO_ORIGIN_CODE,
-            RetireGeoOriginRequest { origin }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                RETIRE_GEO_ORIGIN_CODE,
+                RetireGeoOriginRequest { origin }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -89,9 +107,10 @@ impl<B: BinaryClient> ClusterClient for B {
         let response = self
             .send_raw_with_response(GET_CLUSTER_OPERATION_CODE, request.to_bytes())
             .await?;
-        ClusterOperation::try_from(super::decode_response::<ClusterOperationResponse>(
-            &response,
-        )?)
+        let version = self.sdk_version_info()?.protocol_version;
+        let status = ClusterOperationResponse::decode_for_protocol(&response, version)
+            .map_err(|_| IggyError::InvalidFormat)?;
+        ClusterOperation::try_from(status)
     }
 
     async fn admit_cluster_node(
@@ -109,6 +128,62 @@ impl<B: BinaryClient> ClusterClient for B {
     ) -> Result<ClusterMutation, IggyError> {
         fail_if_not_authenticated(self).await?;
         manage_cluster(self, &ManageClusterRequest::from(cancellation)).await
+    }
+
+    async fn move_cluster_partition(
+        &self,
+        movement: &MoveClusterPartition,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(movement)).await
+    }
+
+    async fn evacuate_cluster_node(
+        &self,
+        evacuation: &EvacuateClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(evacuation)).await
+    }
+
+    async fn redistribute_cluster_nodes(
+        &self,
+        redistribution: &RedistributeClusterNodes,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(redistribution)).await
+    }
+
+    async fn replace_cluster_node(
+        &self,
+        replacement: &ReplaceClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(replacement)).await
+    }
+
+    async fn maintain_cluster_node(
+        &self,
+        maintenance: &MaintainClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(maintenance)).await
+    }
+
+    async fn promote_metadata_voters(
+        &self,
+        request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn remove_metadata_voter(
+        &self,
+        request: &RemoveMetadataVoter,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
     }
 }
 

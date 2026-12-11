@@ -28,13 +28,18 @@ use crate::producer_state::ProducerTable;
 use crate::remote_segments::IndexFetches;
 use crate::segment::{RetainedSegment, Segment};
 use crate::state_machine::StateMachines;
-use crate::state_transfer::{PartitionTransferSession, PendingTransferRearm, TransferPlanSlot};
+
+use crate::state_transfer::{
+    PartitionTransferSession, PendingTransferRearm, ServedRepairTail, TransferPeer,
+    TransferPlanSlot,
+};
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairSession};
 use crate::view_fence::ViewFence;
 use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingConsumer};
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
 use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::Placement;
 
 use iggy_binary_protocol::requests::partitions::{
@@ -90,6 +95,7 @@ mod persistence_state;
 mod poll_plans;
 mod polls;
 mod settings;
+mod whole_tail;
 
 const PREPARE_GAP_LOG_INTERVAL_MICROS: u64 = 1_000_000;
 
@@ -107,7 +113,20 @@ pub struct OffsetSpace {
 }
 
 // This struct aliases in terms of the code contained the `LocalPartition from `core/server/src/streaming/partitions/local_partition.rs`.
-#[allow(clippy::struct_excessive_bools)]
+/// The replica of one partition on its shard.
+///
+/// It holds the partition's consensus group, its log, its consumer offsets
+/// and the state that its commits apply. [`crate::IggyPartitions`] holds the
+/// partitions of one shard, and the shard's pump task drives them.
+#[cfg_attr(
+    any(test, feature = "fault-injection"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "the bools are unrelated flags of separate subsystems (materialization, WAL \
+                  recovery fence, transfer store wait and, with the fault injection gate, the \
+                  injected commit failure), not one state"
+    )
+)]
 pub struct IggyPartition<B = IggyMessageBus, SB = PingPongSuperblock>
 where
     B: MessageBus,
@@ -130,12 +149,15 @@ where
     /// committed batch in op order. The primary checks a producer's batch
     /// against it and the uncommitted prepares before the batch gets offsets.
     producers: ProducerTable,
+    /// The partition's segments, with the in-memory journal of its prepares.
     pub log: SegmentedLog<PartitionJournal<PartitionJournalMemStorage>>,
     /// Highest durably persisted offset.
     pub offset: Arc<AtomicU64>,
     /// Highest offset assigned to prepares that may still only live in the in-memory journal.
     pub dirty_offset: AtomicU64,
+    /// The stored offsets of single consumers, by consumer id.
     pub consumer_offsets: RefCell<ConsumerOffsets>,
+    /// The stored offsets of consumer groups, by group id.
     pub consumer_group_offsets: RefCell<ConsumerGroupOffsets>,
     /// Highest offset this partition has served (polled) to each consumer group.
     /// The cooperative-rebalance reconciler completes a pending revocation once
@@ -170,6 +192,9 @@ where
     /// The other cluster's log that this partition serves in place of its
     /// own, `None` for a partition that holds its own messages.
     pub(crate) peer_log: Option<Box<crate::peer_log::PeerLog>>,
+    /// Whether a link feeds this partition's log with the batches of another
+    /// cluster, see [`Self::set_linked`].
+    pub(crate) linked: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
@@ -180,6 +205,10 @@ where
     /// How much of the partition stays on local disk, as the segment cleaner
     /// last resolved it from the topic. `None` until it has.
     local_envelope: Option<LocalEnvelope>,
+    /// The local copies this partition removed of segments its long-term
+    /// log still holds, oldest first. `None` until they are counted after a
+    /// boot or an install, and on a partition without the long-term log.
+    evicted_copies: Option<Box<EvictedCopies>>,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
     segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
@@ -213,7 +242,7 @@ where
     pub(crate) long_term_deletes: Box<crate::long_term_delete::LongTermDeletes>,
     /// What this replica publishes of the partition's manifest while it is
     /// the primary.
-    pub(crate) manifest_publishes: crate::manifest_publish::ManifestPublishes,
+    pub(crate) manifest_publishes: Option<Box<crate::manifest_publish::ManifestPublishes>>,
     /// The rewrite of this partition's placed batches into long-term
     /// segments, while this replica is the primary. Behind a pointer, as the
     /// merges are.
@@ -233,6 +262,9 @@ where
     /// The proof rows of the placed batches it committed, `None` until it
     /// commits one.
     pub(crate) fresh_proofs: Option<Box<crate::fresh_proofs::FreshProofs>>,
+    /// The highest whole batch this replica journaled, which a placed send
+    /// waits behind until the long-term log holds it.
+    pub(crate) whole_end: Cell<whole_tail::WholeEnd>,
     /// Number of the last manifest publish this partition started. It
     /// outlives the view, so the late result of an earlier view's publish is
     /// never taken for the one in flight.
@@ -246,16 +278,20 @@ where
     pub(crate) segment_verify_jobs: u64,
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
+    /// The partition's counters, which also move the topic, stream and node
+    /// totals. [`crate::IggyPartitions::insert`] publishes the offset counter
+    /// here.
     pub stats: Arc<PartitionStats>,
     /// Widest batch committed here, the floor for a disk poll's first read.
     /// See [`Self::widest_committed_batch`].
     widest_batch_bytes: Cell<u64>,
     /// See [`PollVisibility::committed_bytes`].
     pub(crate) committed_bytes: u64,
+    /// The creation time that the server sets when it builds the partition.
+    /// The construction sets the time of the build.
     pub created_at: IggyTimestamp,
-    pub revision_id: u64,
     pub(crate) offset_space: OffsetSpace,
-    pub write_lock: Arc<TokioMutex<()>>,
+    pub(crate) write_lock: Arc<TokioMutex<()>>,
     /// The offset directory of each kind, by [`ConsumerKind::index`], once
     /// storage is configured.
     pub(crate) consumer_offset_dirs: [Option<String>; ConsumerKind::COUNT],
@@ -351,6 +387,14 @@ where
     pub(crate) io_active: Rc<crate::io::PartitionIoQuiescence>,
     pub(crate) transition: Option<PendingPartitionTransition>,
     deferred_views: Vec<server_common::MessageBag>,
+    /// Monotonic deadline of the drain before this source's cut.
+    pub(crate) handover_drain: Option<std::time::Instant>,
+    /// Per staged learner node, the op through which the primary served it.
+    #[expect(
+        clippy::box_collection,
+        reason = "an idle partition stores only the pointer"
+    )]
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
@@ -375,7 +419,7 @@ where
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
-    pub(crate) served_repair_tails: RefCell<HashMap<u8, crate::state_transfer::ServedRepairTail>>,
+    pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
@@ -605,6 +649,8 @@ where
 /// Acceptance does not imply that its automatic offset commit is durable.
 #[derive(Debug)]
 pub struct PollCompletion {
+    /// The partition context that served the read, which the poll reply
+    /// carries in its body.
     pub context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
     /// Selected message bytes that the owner has authorized for the reply.
     pub fragments: PollFragments,
@@ -813,6 +859,11 @@ enum PartitionLifecycle {
 }
 
 impl PartitionLifecycle {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the three partition fence `Operation`s named here have a fence body, and \
+                  every other operation of the protocol is refused as `InvalidCommand`"
+    )]
     fn decode(operation: Operation, body: &[u8]) -> Result<Self, IggyError> {
         match operation {
             Operation::InstallConsumerGroupOwner => {
@@ -1049,7 +1100,12 @@ impl SuperblockIntent {
 enum MaterializationPhase {
     Inspect,
     Save(MaterializationChunk),
-    Rotate(u64),
+    /// Plant a segment at `start_offset`, and say whether its first batch
+    /// continues the log above a gap.
+    Rotate {
+        start_offset: u64,
+        after_gap: bool,
+    },
     Saving(MaterializationChunk),
     Rotating,
 }
@@ -1063,6 +1119,9 @@ struct MaterializationChunk {
     allocation_charge: usize,
     index: Option<crate::iggy_index::IggyIndex>,
     info: JournalInfo,
+    /// Whether the chunk's batches are placed. A chunk holds one shape, as
+    /// the segment it extends does.
+    placed: bool,
 }
 
 enum MaterializationStep {
@@ -1187,6 +1246,11 @@ enum DeferredViewPhase {
     StateTransferTarget,
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the five view-change frames of `MessageBag` named here wait for a pending \
+              history write, and every other frame has no view order"
+)]
 fn deferred_view_order(
     message: &server_common::MessageBag,
 ) -> Option<(u32, DeferredViewPhase, u8)> {
@@ -1285,7 +1349,7 @@ fn upsert_offset_max<K: Ord>(
     let mut map = map.borrow_mut();
     match map.entry(key) {
         btree_map::Entry::Occupied(existing) => {
-            existing.get().offset.fetch_max(offset, Ordering::Relaxed);
+            let _: u64 = existing.get().offset.fetch_max(offset, Ordering::Relaxed);
         }
         btree_map::Entry::Vacant(slot) => {
             let created = slot.insert(create_on_miss());
@@ -1312,6 +1376,14 @@ fn prepare_body_length(message: &Message<PrepareHeader>) -> u64 {
     u64::from(message.header().size).saturating_sub(std::mem::size_of::<PrepareHeader>() as u64)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "every journal entry passed a checked `PrepareHeader` decode on its way in: \
+              `PartitionJournal::append_sync` decodes it, `restore_checkpoint_prepare` gets a \
+              recovered or transferred prepare that was typed as `Message<PrepareHeader>` first, \
+              and the evicted ring and the repair tail keep only such entries; a `Frozen` view is \
+              read-only, so the slice is in bounds and the decode repeats one that passed"
+)]
 pub fn peek_operation(entry: &Frozen<4096>) -> Operation {
     bytemuck::checked::try_from_bytes::<PrepareHeader>(
         &entry[..std::mem::size_of::<PrepareHeader>()],
@@ -1322,6 +1394,14 @@ pub fn peek_operation(entry: &Frozen<4096>) -> Operation {
 
 /// The consensus op of a journal entry, same cheap header cast as
 /// [`peek_operation`].
+#[expect(
+    clippy::expect_used,
+    reason = "every journal entry passed a checked `PrepareHeader` decode on its way in: \
+              `PartitionJournal::append_sync` decodes it, `restore_checkpoint_prepare` gets a \
+              recovered or transferred prepare that was typed as `Message<PrepareHeader>` first, \
+              and the evicted ring and the repair tail keep only such entries; a `Frozen` view is \
+              read-only, so the slice is in bounds and the decode repeats one that passed"
+)]
 fn peek_op(entry: &Frozen<4096>) -> u64 {
     bytemuck::checked::try_from_bytes::<PrepareHeader>(
         &entry[..std::mem::size_of::<PrepareHeader>()],
@@ -1356,6 +1436,8 @@ pub fn materialization_batch_meta(
         base_timestamp: batch.header.base_timestamp,
         total_size: batch.body_length,
         message_count,
+        starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
+        placed: batch.placement.is_some(),
     }))
 }
 
@@ -1449,7 +1531,11 @@ fn send_messages_reply_body(
     )
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the packed namespace masks the stream and partition ids to 20 bits and the topic \
+              id to 12 (compile-asserted in `iggy_binary_protocol::namespace`)"
+)]
 fn send_confirmation_body(namespace: u64, base_offset: u64) -> bytes::Bytes {
     let namespace = IggyNamespace::from_raw(namespace);
     SendMessagesResponse {
@@ -1606,15 +1692,19 @@ enum RunningObjectDelete {
 /// comparison.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SegmentRemoval {
+    /// Sealed segments that the call removed.
     pub segments: u64,
+    /// Messages in the removed segments.
     pub messages: u64,
+    /// The pass stopped on its budget with segments left to remove.
     pub budget_spent: bool,
 }
 
 /// What one [`IggyPartition::evict_segments`] call did.
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SegmentEviction {
-    pub segments: u64,
+    pub(crate) segments: u64,
     /// Segments the pass would evict are still waiting for the next call.
     pub budget_spent: bool,
 }
@@ -1629,6 +1719,22 @@ pub struct LocalEnvelope {
     /// segments still local fit in this many bytes.
     pub size: Option<u64>,
 }
+
+/// A local copy of a segment that local retention removed while the
+/// long-term log holds its messages. A poll still reads those messages from
+/// the long-term segments, so they stay in the partition's message and byte
+/// counts until a trim of the long-term log passes them.
+#[derive(Debug, Clone, Copy)]
+struct EvictedCopy {
+    end_offset: u64,
+    messages: u64,
+    bytes: u64,
+}
+
+/// The evicted copies of a partition, behind one pointer in the partition,
+/// which only a partition with the long-term log fills.
+#[derive(Debug, Default)]
+struct EvictedCopies(VecDeque<EvictedCopy>);
 
 /// Counter shortfalls from removing one segment, reported with its offset range.
 #[derive(Debug, Default, Clone, Copy)]
@@ -1811,9 +1917,11 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
 }
 
 mod checkpoint_policy;
+mod link_hold;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
+pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};

@@ -22,10 +22,9 @@ use super::constants::{
 };
 use crate::args::permissions::topic::TopicPermissionsArg;
 use iggy::prelude::StreamPermissions;
-use std::collections::BTreeMap;
 use std::str::FromStr;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum StreamPermission {
     ManageStream,
     ReadStream,
@@ -35,28 +34,28 @@ pub(super) enum StreamPermission {
     SendMessages,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StreamPermissionError(String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamPermissionError(String);
 
 impl FromStr for StreamPermission {
     type Err = StreamPermissionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            MANAGE_STREAM_SHORT | MANAGE_STREAM_LONG => Ok(StreamPermission::ManageStream),
-            READ_STREAM_SHORT | READ_STREAM_LONG => Ok(StreamPermission::ReadStream),
-            MANAGE_TOPICS_SHORT | MANAGE_TOPICS_LONG => Ok(StreamPermission::ManageTopics),
-            READ_TOPICS_SHORT | READ_TOPICS_LONG => Ok(StreamPermission::ReadTopics),
-            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(StreamPermission::PollMessages),
-            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(StreamPermission::SendMessages),
+            MANAGE_STREAM_SHORT | MANAGE_STREAM_LONG => Ok(Self::ManageStream),
+            READ_STREAM_SHORT | READ_STREAM_LONG => Ok(Self::ReadStream),
+            MANAGE_TOPICS_SHORT | MANAGE_TOPICS_LONG => Ok(Self::ManageTopics),
+            READ_TOPICS_SHORT | READ_TOPICS_LONG => Ok(Self::ReadTopics),
+            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(Self::PollMessages),
+            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(Self::SendMessages),
             "" => Err(StreamPermissionError("[empty]".to_owned())),
             _ => Err(StreamPermissionError(s.to_owned())),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StreamPermissionsArg {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamPermissionsArg {
     pub(crate) stream_id: usize,
     pub(crate) permissions: StreamPermissions,
 }
@@ -82,19 +81,18 @@ impl StreamPermissionsArg {
             result.set_permission(permission);
         }
 
-        if !topic_permissions.is_empty() {
-            let mut permissions = BTreeMap::new();
-            for permission in topic_permissions {
-                permissions.insert(permission.topic_id, permission.permissions);
-            }
-
-            result.permissions.topics = Some(permissions);
+        for permission in topic_permissions {
+            let _previous = result
+                .permissions
+                .topics
+                .get_or_insert_default()
+                .insert(permission.topic_id, permission.permissions);
         }
 
         result
     }
 
-    fn set_permission(&mut self, permission: StreamPermission) {
+    const fn set_permission(&mut self, permission: StreamPermission) {
         match permission {
             StreamPermission::ManageStream => self.permissions.manage_stream = true,
             StreamPermission::ReadStream => self.permissions.read_stream = true,
@@ -112,32 +110,35 @@ impl FromStr for StreamPermissionsArg {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut p = s.split('#');
 
-        let stream_part = match p.next() {
-            Some(part) => part,
-            None => return Err("Missing stream permissions part".to_string()),
+        let Some(stream_part) = p.next() else {
+            return Err("Missing stream permissions part".to_string());
         };
 
         let mut parts = stream_part.split(':');
         let stream_id = parts
             .next()
-            .ok_or("Missing stream ID".to_string())
+            .ok_or_else(|| "Missing stream ID".to_string())
             .and_then(|id| {
                 id.parse()
                     .map_err(|error| format!("Invalid stream ID - {error}"))
             })?;
 
         let (stream_permissions, stream_errors): (Vec<StreamPermission>, Option<String>) =
-            match parts.next() {
-                Some(permissions_str) => {
+            parts.next().map_or_else(
+                || (vec![], None),
+                |permissions_str| {
                     let (values, errors): (Vec<_>, Vec<_>) = permissions_str
                         .split(',')
-                        .map(|s| s.parse::<StreamPermission>())
+                        .map(str::parse::<StreamPermission>)
                         .partition(Result::is_ok);
 
-                    let error = if !errors.is_empty() {
+                    let error = if errors.is_empty() {
+                        None
+                    } else {
                         let errors = errors
                             .into_iter()
-                            .map(|e| format!("\"{}\"", e.err().unwrap().0))
+                            .filter_map(Result::err)
+                            .map(|e| format!("\"{}\"", e.0))
                             .collect::<Vec<String>>();
 
                         Some(format!(
@@ -149,36 +150,30 @@ impl FromStr for StreamPermissionsArg {
                             errors.join(", "),
                             stream_id
                         ))
-                    } else {
-                        None
                     };
 
-                    (values.into_iter().map(|p| p.unwrap()).collect(), error)
-                }
-                None => (vec![], None),
-            };
+                    (values.into_iter().flatten().collect(), error)
+                },
+            );
 
         let (topic_permissions, topic_errors): (Vec<TopicPermissionsArg>, Option<String>) = {
             let (permissions, errors): (Vec<_>, Vec<_>) = p
-                .map(|s| s.parse::<TopicPermissionsArg>())
+                .map(str::parse::<TopicPermissionsArg>)
                 .partition(Result::is_ok);
 
-            let errors = if !errors.is_empty() {
+            let errors = if errors.is_empty() {
+                None
+            } else {
                 Some(
                     errors
                         .into_iter()
-                        .map(|e| e.err().unwrap())
+                        .filter_map(Result::err)
                         .collect::<Vec<String>>()
                         .join("; "),
                 )
-            } else {
-                None
             };
 
-            (
-                permissions.into_iter().map(|p| p.unwrap()).collect(),
-                errors,
-            )
+            (permissions.into_iter().flatten().collect(), errors)
         };
 
         match (stream_errors, topic_errors) {
@@ -188,17 +183,18 @@ impl FromStr for StreamPermissionsArg {
             (None, None) => (),
         }
 
-        Ok(StreamPermissionsArg::new(
-            stream_id,
-            stream_permissions,
-            topic_permissions,
-        ))
+        Ok(Self::new(stream_id, stream_permissions, topic_permissions))
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use iggy::prelude::TopicPermissions;
+    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -292,6 +288,11 @@ mod tests {
 
     #[test]
     fn should_deserialize_permissions() {
+        assert_stream_permissions_deserialize();
+        assert_topic_permissions_deserialize();
+    }
+
+    fn assert_stream_permissions_deserialize() {
         assert_eq!(
             StreamPermissionsArg::from_str(
                 "1:manage_stream,read_stream,manage_topics,read_topics,poll_messages,send_messages"
@@ -370,6 +371,9 @@ mod tests {
                 }
             }
         );
+    }
+
+    fn assert_topic_permissions_deserialize() {
         assert_eq!(
             StreamPermissionsArg::from_str("9#1#2").unwrap(),
             StreamPermissionsArg {

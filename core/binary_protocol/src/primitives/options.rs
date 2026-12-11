@@ -134,7 +134,10 @@ pub fn options_prefixed_size(options: &WireOptions) -> usize {
 
 /// Encode a `u32`-length-prefixed options block.
 pub fn encode_options_prefixed(options: &WireOptions, buf: &mut BytesMut) {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`validate_options` keeps a block within `MAX_OPTIONS_BYTES` (100 000) bytes"
+    )]
     buf.put_u32_le(options.encoded_size() as u32);
     options.encode(buf);
 }
@@ -195,7 +198,7 @@ impl WireOptions {
     /// # Errors
     /// Returns `WireError` if the buffer violates [`validate_options`].
     pub fn from_slice(buf: &[u8]) -> Result<Self, WireError> {
-        validate_options(buf)?;
+        let _: u32 = validate_options(buf)?;
         Ok(Self(Bytes::copy_from_slice(buf)))
     }
 
@@ -204,7 +207,7 @@ impl WireOptions {
     /// # Errors
     /// Returns `WireError` if the buffer violates [`validate_options`].
     pub fn from_bytes(buf: Bytes) -> Result<Self, WireError> {
-        validate_options(&buf)?;
+        let _: u32 = validate_options(&buf)?;
         Ok(Self(buf))
     }
 
@@ -223,6 +226,7 @@ impl WireOptions {
         Self(Bytes::new())
     }
 
+    /// Whether the block holds no entries.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -366,8 +370,8 @@ mod tests {
         ));
 
         let at_limit = [b'k'; 255];
-        let buf = encode(&[(STRING, &at_limit, STRING, b"value")]);
-        assert_eq!(validate_options(&buf).unwrap(), 1);
+        let at_limit_buf = encode(&[(STRING, &at_limit, STRING, b"value")]);
+        assert_eq!(validate_options(&at_limit_buf).unwrap(), 1);
     }
 
     #[test]
@@ -383,8 +387,8 @@ mod tests {
             Err(WireError::Validation(_))
         ));
 
-        let buf = encode(&entries[..MAX_OPTIONS as usize]);
-        assert_eq!(validate_options(&buf).unwrap(), MAX_OPTIONS);
+        let at_limit_buf = encode(&entries[..MAX_OPTIONS as usize]);
+        assert_eq!(validate_options(&at_limit_buf).unwrap(), MAX_OPTIONS);
     }
 
     #[test]
@@ -404,6 +408,40 @@ mod tests {
             validate_options(&buf),
             Err(WireError::Validation(_))
         ));
+    }
+
+    /// 192 entries of a 255-byte key and value take 520 bytes each, and one
+    /// of a 75-byte key and value takes 160: exactly 100,000 bytes.
+    #[test]
+    fn given_a_block_at_the_byte_limit_when_validating_should_accept_it_and_refuse_one_byte_more() {
+        let value = [b'v'; 255];
+        let keys: Vec<String> = (0..192).map(|i| format!("{i:0>255}")).collect();
+        let last_key = "k".repeat(75);
+        let mut entries: Vec<(u8, &[u8], u8, &[u8])> = keys
+            .iter()
+            .map(|key| (STRING, key.as_bytes(), STRING, value.as_slice()))
+            .collect();
+        entries.push((STRING, last_key.as_bytes(), STRING, &value[..75]));
+        let buf = encode(&entries);
+        assert_eq!(buf.len(), 100_000);
+        assert_eq!(validate_options(&buf), Ok(193));
+
+        entries[192].3 = &value[..76];
+        let one_byte_over = encode(&entries);
+        assert_eq!(
+            validate_options(&one_byte_over),
+            Err(WireError::Validation(
+                "options block is 100001 bytes, exceeds maximum 100000".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn given_options_when_consumed_into_bytes_should_hand_back_the_block() {
+        let buf = encode(&[(STRING, b"key", STRING, b"value")]);
+        let options = WireOptions::from_slice(&buf).unwrap();
+
+        assert_eq!(options.into_bytes(), buf.freeze());
     }
 
     #[test]

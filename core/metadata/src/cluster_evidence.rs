@@ -21,20 +21,33 @@ use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachabili
 /// reads. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterEvidence {
+    /// The cluster id of the metadata group, 0 on a node without consensus.
     pub cluster_id: u128,
     /// The node that observed.
     pub observer: u8,
+    /// The role of the observer in the metadata group, as it sees it.
     pub observer_role: WireObserverRole,
+    /// The metadata view the observation belongs to.
     pub metadata_view: u32,
+    /// The epoch of the metadata group configuration.
     pub configuration_epoch: u64,
+    /// One entry per node the observer has evidence of. Only the primary
+    /// observes its peers. Any other observer lists only itself, and a node
+    /// without consensus lists none.
     pub nodes: Vec<NodeEvidence>,
 }
 
 /// What the observer saw of one node in `metadata_view`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeEvidence {
+    /// The node this evidence is about.
     pub node: u8,
+    /// Whether the observer reaches the node: reachable only on fresh
+    /// evidence of the observed view, unknown on stale or missing evidence.
     pub reachability: WireReachability,
+    /// Whether the node reported itself ready and the observer reaches it.
+    /// Always false in the entry that an observer without peer observations
+    /// lists for itself.
     pub ready: bool,
     /// `NO_ANSWER_AGE` without an answer in the observed view.
     pub answer_age_us: u64,
@@ -45,5 +58,41 @@ impl ClusterEvidence {
     #[must_use]
     pub fn node(&self, node: u8) -> Option<&NodeEvidence> {
         self.nodes.iter().find(|evidence| evidence.node == node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_evidence_listed_out_of_node_order_when_looking_up_a_node_should_find_its_own() {
+        let seen = |node, reachability, answer_age_us| NodeEvidence {
+            node,
+            reachability,
+            ready: true,
+            answer_age_us,
+        };
+        let evidence = ClusterEvidence {
+            cluster_id: 1,
+            observer: 0,
+            observer_role: WireObserverRole::Primary,
+            metadata_view: 4,
+            configuration_epoch: 0,
+            nodes: vec![
+                seen(2, WireReachability::Unknown, 900),
+                seen(0, WireReachability::Reachable, 10),
+            ],
+        };
+
+        assert_eq!(
+            evidence.node(0),
+            Some(&seen(0, WireReachability::Reachable, 10))
+        );
+        assert_eq!(
+            evidence.node(2),
+            Some(&seen(2, WireReachability::Unknown, 900))
+        );
+        assert_eq!(evidence.node(1), None, "no evidence of node 1");
     }
 }

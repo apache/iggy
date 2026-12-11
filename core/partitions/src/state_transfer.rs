@@ -32,14 +32,16 @@
 //! cannot read its store waits for it before it requests the transfer of a
 //! tiered partition, and stays behind its group until then.
 
+pub use crate::free_space::TransferSlot;
+
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::PartitionIoQuiescence;
 use crate::journal::RepairTailLease;
 use crate::offset_storage::{discard_offset_replacement, stage_offset_replacement};
 use crate::partition_storage::{read_revision_record, write_revision_record};
-use crate::producer_state::{
-    PRODUCER_BATCHES_RETAINED, PRODUCERS_MAX, ProducerBatch, ProducerEntry,
-};
+#[cfg(test)]
+use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
+use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
 
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
@@ -49,20 +51,23 @@ use crate::state_machine::{
 use crate::types::OFFSETS_DIR;
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
-use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
+use consensus::le_cursor::Truncated;
 
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
-use iggy_binary_protocol::batch::BatchProducer;
-use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
+use iggy_binary_protocol::linked::LinkedStart;
+use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
 use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
-    TransitionPartitionHistoryRequest,
 };
 use iggy_binary_protocol::responses::messages::send_messages::CONFIRMATION_SIZE;
-use iggy_binary_protocol::{PrepareHeader, ReplyHeader, WireDecode, WireEncode};
+use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
+#[cfg(test)]
+use iggy_binary_protocol::{
+    batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
+};
 use iggy_common::ConsumerKind;
 
 use server_common::fatal::NoteDescriptorExhaustion;
@@ -79,8 +84,6 @@ use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -91,6 +94,7 @@ pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_c
 
 mod installs;
 mod offers;
+mod offsets_wire;
 mod spills;
 
 /// Current state-transfer offsets format, including the prepare-chain anchor.
@@ -161,6 +165,8 @@ const PRODUCER_ENTRY_LEN_MAX: usize =
 /// the base interval, rather than being refused outright.
 #[derive(Debug)]
 pub struct PartitionTransferSession {
+    /// The random id of the session. A frame that carries another nonce
+    /// belongs to another session and is dropped.
     pub nonce: u128,
     /// Serving primary; also the stall re-request target.
     pub peer: u8,
@@ -191,48 +197,38 @@ pub struct PartitionTransferSession {
     pub seed: Option<PrefixSeed>,
     /// Chunk payload bytes that crossed the network in this session.
     pub pulled_len: u64,
+    /// Counts the session against the shard's transfer cap until it drops.
     pub slot: TransferSlot,
 }
 
-#[derive(Debug)]
-struct NodeTransferSlot(Arc<AtomicUsize>);
-
-impl Drop for NodeTransferSlot {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Counts one live transfer session against the shard's transfer cap. The
-/// session owns it, so every path that drops a session frees the slot, a
-/// partition dropped during its transfer included.
-#[derive(Debug)]
-pub struct TransferSlot {
-    inflight: Rc<Cell<usize>>,
-    node: Option<Rc<NodeTransferSlot>>,
-}
-
-impl TransferSlot {
+impl PartitionTransferSession {
+    /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
-    pub fn new(inflight: &Rc<Cell<usize>>) -> Self {
-        Self::with_permit(inflight, None)
-    }
-
-    pub(crate) fn with_permit(
-        inflight: &Rc<Cell<usize>>,
-        available_on_node: Option<Arc<AtomicUsize>>,
-    ) -> Self {
-        inflight.set(inflight.get() + 1);
-        Self {
-            inflight: Rc::clone(inflight),
-            node: available_on_node.map(|available| Rc::new(NodeTransferSlot(available))),
+    pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
+        let mut segment = 0;
+        let mut tables = 0u64;
+        for progress in self.artifacts.iter().filter_map(TransferArtifact::pending) {
+            if progress.entry.kind == consensus::artifact_kind::SEGMENT_LOG {
+                segment = segment.max(progress.entry.len);
+            } else {
+                tables = tables.saturating_add(progress.entry.len);
+            }
         }
+        // Installing also rebuilds indexes and checkpoints beside the staged files.
+        let disk = self.missing_len().saturating_mul(2);
+        self.slot
+            .reserve(disk, segment.saturating_add(tables), buffer_limit)
     }
-}
 
-impl Drop for TransferSlot {
-    fn drop(&mut self) {
-        self.inflight.set(self.inflight.get() - 1);
+    /// The bytes of the artifacts still to pull.
+    #[must_use]
+    pub fn missing_len(&self) -> u64 {
+        self.artifacts
+            .iter()
+            .filter_map(TransferArtifact::pending)
+            .fold(0, |total, progress| {
+                total.saturating_add(progress.entry.len)
+            })
     }
 }
 
@@ -249,17 +245,28 @@ pub enum PrefixSeed {
     /// reaches `artifact`, so the receiver holds one artifact buffer at a
     /// time.
     Planned {
+        /// The manifest index of the artifact.
         artifact: u32,
+        /// The path of the local `.log` that holds the prefix.
         log_path: String,
+        /// The byte length of the prefix.
         len: u64,
     },
     /// A detached task reads, hashes and walks the prefix.
     Reading {
+        /// The manifest index of the artifact.
         artifact: u32,
+        /// The read, which lands the prefix bytes with their hash and walk
+        /// state.
         read: LocalWork<PrefixRead>,
     },
     /// The prefix bytes sit in the artifact buffer.
-    Seeded { artifact: u32, prefix: SeededPrefix },
+    Seeded {
+        /// The manifest index of the artifact.
+        artifact: u32,
+        /// The hash and walk state after the prefix bytes.
+        prefix: SeededPrefix,
+    },
 }
 
 /// Work that a detached task runs for a transfer session.
@@ -269,7 +276,9 @@ pub enum PrefixSeed {
 /// asks the task to stop.
 #[derive(Debug)]
 pub struct LocalWork<T> {
+    /// The result of the task, `None` until it lands.
     pub result: Rc<RefCell<Option<T>>>,
+    /// The flag that the task checks between its steps.
     pub cancel: LocalWorkCancel,
 }
 
@@ -325,8 +334,11 @@ pub struct ReuseScanned {
 #[derive(Debug)]
 /// Owns the completed artifact while the pull waits for its staging writer.
 pub struct SegmentSpill {
+    /// The manifest index of the artifact.
     pub artifact: usize,
+    /// Whether a prefix seed supplied the leading bytes of the artifact.
     pub seeded: bool,
+    /// The staging writer, which lands the spilled segment or the error.
     pub work: LocalWork<Result<SpilledSegment, SpillError>>,
 }
 
@@ -349,11 +361,15 @@ impl fmt::Debug for SpilledSegment {
 pub struct ReusedSegments {
     /// Staged copies of an earlier attempt.
     pub adopted: usize,
+    /// The bytes of the adopted copies.
     pub adopted_len: u64,
     /// Sealed segments that this replica held.
     pub linked: usize,
+    /// The bytes of the linked segments.
     pub linked_len: u64,
+    /// How many artifacts the manifest lists.
     pub artifacts: usize,
+    /// The bytes of the artifacts that were still pending before the scan.
     pub total_len: u64,
 }
 
@@ -434,7 +450,9 @@ pub(crate) struct SpilledHasher {
 /// the meantime.
 #[derive(Debug, Clone, Copy)]
 pub struct PendingTransferRearm {
+    /// The peer that the new session pulls from.
     pub peer: u8,
+    /// The ticks left until the re-arm.
     pub after_ticks: u32,
 }
 
@@ -452,6 +470,7 @@ pub enum TransferArtifact {
 }
 
 impl TransferArtifact {
+    /// The progress of the pull, `None` for a staged artifact.
     #[must_use]
     pub const fn pending(&self) -> Option<&ArtifactProgress> {
         match self {
@@ -460,6 +479,7 @@ impl TransferArtifact {
         }
     }
 
+    /// The progress of the pull, to update, `None` for a staged artifact.
     pub const fn pending_mut(&mut self) -> Option<&mut ArtifactProgress> {
         match self {
             Self::Pending(progress) => Some(progress),
@@ -510,7 +530,9 @@ impl consensus::ChunkProgress for TransferArtifact {
 /// re-reading the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedSegmentMeta {
+    /// The offset of the first message.
     pub start_offset: u64,
+    /// The offset of the last message, inclusive.
     pub end_offset: u64,
     /// Byte length of the locally rebuilt sparse index sidecar, recorded at
     /// the walk so the install does not re-stat the renamed file.
@@ -518,8 +540,11 @@ pub struct StagedSegmentMeta {
     /// Payload byte length == the manifest entry's `len` == the final `.log`
     /// file size.
     pub size: u64,
+    /// The base timestamp of the first batch, in microseconds.
     pub start_timestamp: u64,
+    /// The base timestamp of the last batch, in microseconds.
     pub end_timestamp: u64,
+    /// The largest base timestamp of a batch, in microseconds.
     pub max_timestamp: u64,
     /// `{start_offset:020}.log.staging` in the partition directory. The
     /// `.staging` extension is invisible to boot recovery, which filters on
@@ -534,6 +559,12 @@ pub struct StagedSegmentMeta {
     /// The staged log is a hard link to a sealed segment that this replica
     /// held, so the transfer neither pulled nor rewrote its payload.
     pub linked: bool,
+    /// Where the gap before the segment starts, when its first batch is
+    /// marked to continue the log above one: the segment may start above
+    /// the end of the one before it only when that end is just below this.
+    pub gap_start: Option<u64>,
+    /// The segment holds placed batches, as its first batch says.
+    pub holds_placed: bool,
 }
 
 /// Memoized checksum state for one segment file.
@@ -614,6 +645,8 @@ impl StagedSegmentMeta {
             index_staging,
             checksum: entry.checksum,
             linked: false,
+            gap_start: stats.gap_start,
+            holds_placed: stats.holds_placed,
         }
     }
 }
@@ -666,627 +699,70 @@ pub(crate) struct ConsumerOffsetsWire {
     pub machines: Option<StateMachineSnapshot>,
 }
 
-impl ConsumerOffsetsWire {
-    /// Encode: `magic | version u8 | next_offset u64 | emptied_at u64 |
-    /// required_metadata_frontier u64 | dedup_capacity u32 |
-    /// consumer_count u32 | group_count u32 | external_group_count u32 |
-    /// dedup_count u32 | {id u32, offset u64}xN | {id u32, offset u64}xM |
-    /// {id u32, offset u64}xE | {client u128, watermark u64, latest_commit u64,
-    /// user_id u32, committed_window u128, session u64, reply_length u32,
-    /// reply bytes}xD | owner_count u32 | {installation, partition_op u64}xO |
-    /// history_present u8 | [history fence, partition_op u64] |
-    /// retirement_length u32 | retirement bytes | checksum_present u8 |
-    /// prepare_checksum u128 | prepare_length u32 | checkpoint_prepare bytes |
-    /// retirement_paid_through u64 | producer_count u32 | {producer_id u64,
-    /// epoch u16, last_timestamp u64, batch_count u8, {first_sequence u32,
-    /// last_sequence u32, base_offset u64}xB}xP | [machines_length u32 |
-    /// state machine snapshot] | XxHash3_64 trailer`.
-    /// Little-endian throughout.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let sections = self.offset_sections();
-        let reserved = self.encoded_size();
-        let mut out = Vec::with_capacity(reserved);
-        out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(CONSUMER_OFFSETS_VERSION);
-        out.extend_from_slice(&self.next_offset.to_le_bytes());
-        out.extend_from_slice(&self.emptied_at.to_le_bytes());
-        out.extend_from_slice(&self.required_metadata_frontier.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(self.dedup_capacity)
-                .expect("bounded retry capacity")
-                .to_le_bytes(),
-        );
-        for entries in sections {
-            #[allow(clippy::cast_possible_truncation)]
-            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        out.extend_from_slice(&(self.dedup.len() as u32).to_le_bytes());
-        for (id, offset) in sections.iter().copied().flatten() {
-            out.extend_from_slice(&id.to_le_bytes());
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        for entry in &self.dedup {
-            out.extend_from_slice(&entry.client.to_le_bytes());
-            out.extend_from_slice(&entry.watermark.to_le_bytes());
-            out.extend_from_slice(&entry.latest_commit.to_le_bytes());
-            out.extend_from_slice(&entry.user_id.to_le_bytes());
-            out.extend_from_slice(&entry.committed_window.to_le_bytes());
-            out.extend_from_slice(&entry.session.to_le_bytes());
-            out.extend_from_slice(
-                &u32::try_from(entry.reply.len())
-                    .expect("bounded partition receipt")
-                    .to_le_bytes(),
-            );
-            out.extend_from_slice(&entry.reply);
-        }
-        out.extend_from_slice(
-            &u32::try_from(self.owners.len())
-                .expect("bounded ownership count")
-                .to_le_bytes(),
-        );
-        let mut encoded_owner =
-            bytes::BytesMut::with_capacity(InstallConsumerGroupOwnerRequest::ENCODED_SIZE);
-        for installed in &self.owners {
-            encoded_owner.clear();
-            installed.installation.encode(&mut encoded_owner);
-            out.extend_from_slice(&encoded_owner);
-            out.extend_from_slice(&installed.partition_op.to_le_bytes());
-        }
-        out.push(u8::from(self.history_transition.is_some()));
-        if let Some(installed) = self.history_transition {
-            out.extend_from_slice(&installed.transition.to_bytes());
-            out.extend_from_slice(&installed.partition_op.to_le_bytes());
-        }
-        let retirement_bytes = self
-            .owner_retirement
-            .as_ref()
-            .map_or_default(WireEncode::to_bytes);
-        out.extend_from_slice(
-            &u32::try_from(retirement_bytes.len())
-                .expect("bounded owner retirement")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&retirement_bytes);
-        out.push(u8::from(self.prepare_checksum.is_some()));
-        out.extend_from_slice(&self.prepare_checksum.unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(self.checkpoint_prepare.len())
-                .expect("bounded checkpoint prepare")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&self.checkpoint_prepare);
-        out.extend_from_slice(&self.retirement_paid_through.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(self.producers.len())
-                .expect("bounded producer count")
-                .to_le_bytes(),
-        );
-        for (producer_id, entry) in &self.producers {
-            out.extend_from_slice(&producer_id.to_le_bytes());
-            out.extend_from_slice(&entry.epoch.to_le_bytes());
-            out.extend_from_slice(&entry.last_timestamp.to_le_bytes());
-            #[allow(clippy::cast_possible_truncation)]
-            out.push(entry.batches().len() as u8);
-            for batch in entry.batches() {
-                out.extend_from_slice(&batch.first_sequence.to_le_bytes());
-                out.extend_from_slice(&batch.last_sequence.to_le_bytes());
-                out.extend_from_slice(&batch.base_offset.to_le_bytes());
-            }
-        }
-        self.encode_machine_section(&mut out);
-        debug_assert_eq!(out.len() + size_of::<u64>(), reserved, "encode reservation");
-        let trailer = state_artifact_checksum(&out);
-        out.extend_from_slice(&trailer.to_le_bytes());
-        out
-    }
-
-    /// Decode and validate a peer's consumer-offset artifact.
-    ///
-    /// The artifact checksum already verified transit; these validations are
-    /// about the PEER's encoder (duplicate ids, count fields, trailing
-    /// bytes), which the transit checksum cannot vouch for. Offset-value
-    /// sanity is deliberately NOT here: it needs the installed end offset,
-    /// so the install clamps, mirroring boot recovery. External group values
-    /// are never clamped.
-    ///
-    /// # Errors
-    /// Any [`ConsumerOffsetsWireError`]; the input is never partially
-    /// trusted.
-    #[allow(clippy::too_many_lines)]
-    pub fn decode(bytes: &[u8]) -> Result<Self, ConsumerOffsetsWireError> {
-        let content = split_verified_trailer(bytes).map_err(|mismatch| match mismatch {
-            None => ConsumerOffsetsWireError::Truncated,
-            Some((expected, actual)) => {
-                ConsumerOffsetsWireError::ChecksumMismatch { expected, actual }
-            }
-        })?;
-        let mut cursor = LeCursor::new(content);
-        let magic = cursor.take(CONSUMER_OFFSETS_MAGIC.len())?;
-        let version = cursor.u8()?;
-        if magic != CONSUMER_OFFSETS_MAGIC {
-            return Err(ConsumerOffsetsWireError::BadMagic);
-        }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_VERSION).contains(&version) {
-            return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
-        }
-        let next_offset = cursor.u64()?;
-        let emptied_at = cursor.u64()?;
-        let required_metadata_frontier = cursor.u64()?;
-        let dedup_capacity = cursor.u32()? as usize;
-        let consumer_count = cursor.u32()?;
-        let group_count = cursor.u32()?;
-        let external_group_count = cursor.u32()?;
-        let dedup_count = cursor.u32()?;
-        if dedup_capacity > CLIENTS_TABLE_SLOT_MAX {
-            return Err(ConsumerOffsetsWireError::InvalidCapacity);
-        }
-        if dedup_count as usize > dedup_capacity {
-            return Err(ConsumerOffsetsWireError::TooManyEntries {
-                section: "dedup",
-                count: dedup_count,
-                max: u32::try_from(dedup_capacity).unwrap_or(u32::MAX),
-            });
-        }
-        let consumers = Self::decode_section(&mut cursor, "consumers", consumer_count)?;
-        let groups = Self::decode_section(&mut cursor, "groups", group_count)?;
-        let external_groups =
-            Self::decode_section(&mut cursor, "external groups", external_group_count)?;
-        let dedup = Self::decode_dedup_section(&mut cursor, dedup_count)?;
-        let owners = Self::decode_ownership_section(&mut cursor, required_metadata_frontier)?;
-        let history_transition = match cursor.u8()? {
-            0 => None,
-            1 => {
-                let transition = TransitionPartitionHistoryRequest::decode_from(
-                    cursor.take(TransitionPartitionHistoryRequest::ENCODED_SIZE)?,
-                )
-                .map_err(|_| ConsumerOffsetsWireError::InvalidOwnership)?;
-                let partition_op = cursor.u64()?;
-                if transition.metadata_op > required_metadata_frontier || partition_op == 0 {
-                    return Err(ConsumerOffsetsWireError::InvalidOwnership);
-                }
-                Some(InstalledPartitionHistory {
-                    transition,
-                    partition_op,
-                })
-            }
-            _ => return Err(ConsumerOffsetsWireError::InvalidOwnership),
-        };
-        let owner_retirement =
-            Self::decode_retirement_section(&mut cursor, required_metadata_frontier)?;
-        let present = cursor.u8()?;
-        let checksum = cursor.u128()?;
-        let prepare_checksum = match present {
-            0 if checksum == 0 => None,
-            1 => Some(checksum),
-            _ => return Err(ConsumerOffsetsWireError::InvalidPrepareChecksum),
-        };
-        let prepare_length = cursor.u32()? as usize;
-        if prepare_length > journal::partition_journal::PREPARE_BYTES_MAX {
-            return Err(ConsumerOffsetsWireError::InvalidPrepareChecksum);
-        }
-        let checkpoint_prepare = cursor.take(prepare_length)?.to_vec();
-        // Version 8 builds from before retirement debt end at the prepare.
-        let retirement_paid_through = if version > CONSUMER_OFFSETS_VERSION_MIN
-            || cursor.remaining().len() >= size_of::<u64>()
-        {
-            cursor.u64()?
-        } else {
-            0
-        };
-        let producers = if version == CONSUMER_OFFSETS_VERSION_MIN {
-            Vec::new()
-        } else {
-            Self::decode_producer_section(&mut cursor)?
-        };
-        let machines = if version == CONSUMER_OFFSETS_VERSION_MIN {
-            None
-        } else {
-            Self::decode_machine_section(&mut cursor)?
-        };
-        if !cursor.remaining().is_empty() {
-            // Distinct from `Truncated`: extra bytes past the optional machine
-            // section, the last one version 9 can carry, point at a NEWER
-            // encoder, and telling the operator the artifact is short would
-            // send them the wrong way. A section after it needs version 10,
-            // since an optional tail cannot tell what follows it.
-            return Err(ConsumerOffsetsWireError::TrailingBytes {
-                extra: cursor.remaining().len(),
-            });
-        }
-        Ok(Self {
-            dedup_capacity,
-            required_metadata_frontier,
-            prepare_checksum,
-            checkpoint_prepare,
-            next_offset,
-            emptied_at,
-            consumers,
-            groups,
-            external_groups,
-            dedup,
-            owners,
-            history_transition,
-            owner_retirement,
-            retirement_paid_through,
-            producers,
-            machines,
-        })
-    }
-
-    /// `[length u32 | snapshot bytes]`, absent without machines.
-    ///
-    /// # Panics
-    /// When the snapshot is past `u32::MAX` bytes, which the capture bound of
-    /// [`SNAPSHOT_BYTES_MAX`] rules out.
-    fn encode_machine_section(&self, out: &mut Vec<u8>) {
-        if let Some(machines) = &self.machines {
-            let length =
-                u32::try_from(machines.encoded_size()).expect("bounded state machine snapshot");
-            out.extend_from_slice(&length.to_le_bytes());
-            machines.encode_into(out);
-        }
-    }
-
-    fn decode_machine_section(
-        cursor: &mut LeCursor<'_>,
-    ) -> Result<Option<StateMachineSnapshot>, ConsumerOffsetsWireError> {
-        if cursor.remaining().is_empty() {
-            return Ok(None);
-        }
-        let length = cursor.u32()? as usize;
-        if length > SNAPSHOT_BYTES_MAX {
-            return Err(ConsumerOffsetsWireError::InvalidStateMachines(
-                SnapshotDecodeError::TooLarge { length },
-            ));
-        }
-        StateMachineSnapshot::decode(cursor.take(length)?)
-            .map(Some)
-            .map_err(ConsumerOffsetsWireError::InvalidStateMachines)
-    }
-
-    /// The producer section, ascending by producer id. Every field stays
-    /// within its maximum, and each producer has at least one batch. Only the
-    /// newest [`PRODUCER_BATCHES_RETAINED`] batches are kept, so a writer with
-    /// another window needs no new version.
-    fn decode_producer_section(
-        cursor: &mut LeCursor<'_>,
-    ) -> Result<Vec<(u64, ProducerEntry)>, ConsumerOffsetsWireError> {
-        let count = cursor.u32()?;
-        if count as usize > PRODUCERS_MAX {
-            return Err(ConsumerOffsetsWireError::TooManyEntries {
-                section: "producers",
-                count,
-                max: u32::try_from(PRODUCERS_MAX).unwrap_or(u32::MAX),
-            });
-        }
-        if count as usize * PRODUCER_ENTRY_PREFIX_LEN > cursor.remaining().len() {
-            return Err(ConsumerOffsetsWireError::Truncated);
-        }
-        let mut producers = Vec::with_capacity(count as usize);
-        let mut previous = None;
-        for _ in 0..count {
-            let producer_id = cursor.u64()?;
-            let epoch = u16::from_le_bytes(
-                cursor
-                    .take(size_of::<u16>())?
-                    .try_into()
-                    .map_err(|_| ConsumerOffsetsWireError::Truncated)?,
-            );
-            let last_timestamp = cursor.u64()?;
-            let batch_count = usize::from(cursor.u8()?);
-            if producer_id > BatchProducer::PRODUCER_ID_MAX
-                || epoch > BatchProducer::EPOCH_MAX
-                || batch_count == 0
-                || previous.is_some_and(|previous| previous >= producer_id)
-            {
-                return Err(ConsumerOffsetsWireError::InvalidProducer);
-            }
-            previous = Some(producer_id);
-            let dropped = batch_count.saturating_sub(PRODUCER_BATCHES_RETAINED);
-            let mut batches = [ProducerBatch::default(); PRODUCER_BATCHES_RETAINED];
-            for index in 0..batch_count {
-                let batch = ProducerBatch {
-                    first_sequence: cursor.u32()?,
-                    last_sequence: cursor.u32()?,
-                    base_offset: cursor.u64()?,
-                };
-                if batch.first_sequence > BatchProducer::SEQUENCE_MAX
-                    || batch.last_sequence > BatchProducer::SEQUENCE_MAX
-                {
-                    return Err(ConsumerOffsetsWireError::InvalidProducer);
-                }
-                if let Some(slot) = index.checked_sub(dropped) {
-                    batches[slot] = batch;
-                }
-            }
-            let entry =
-                ProducerEntry::restored(epoch, last_timestamp, &batches[..batch_count - dropped])
-                    .ok_or(ConsumerOffsetsWireError::InvalidProducer)?;
-            producers.push((producer_id, entry));
-        }
-        Ok(producers)
-    }
-
-    /// The offset section of each kind, in [`ConsumerKind::ALL`] order.
-    pub(crate) fn offset_sections(&self) -> [&[(u32, u64)]; ConsumerKind::COUNT] {
-        [&self.consumers, &self.groups, &self.external_groups]
-    }
-
-    fn encoded_size(&self) -> usize {
-        CONSUMER_OFFSETS_MAGIC.len()
-            + size_of::<u8>()
-            + 3 * size_of::<u64>()
-            + (ConsumerKind::COUNT + 2) * size_of::<u32>()
-            + self
-                .offset_sections()
-                .iter()
-                .map(|entries| entries.len())
-                .sum::<usize>()
-                * (size_of::<u32>() + size_of::<u64>())
-            + self.dedup.len() * DEDUP_ENTRY_LEN
-            + self
-                .dedup
-                .iter()
-                .map(|entry| entry.reply.len())
-                .sum::<usize>()
-            + size_of::<u8>()
-            + size_of::<u128>()
-            + size_of::<u32>()
-            + self.checkpoint_prepare.len()
-            + size_of::<u32>()
-            + self.owners.len() * OWNERSHIP_ENTRY_LEN
-            + size_of::<u8>()
-            + self.history_transition.map_or(0, |_| {
-                TransitionPartitionHistoryRequest::ENCODED_SIZE + size_of::<u64>()
-            })
-            + size_of::<u32>()
-            + self
-                .owner_retirement
-                .as_ref()
-                .map_or(0, WireEncode::encoded_size)
-            + size_of::<u32>()
-            + self
-                .producers
-                .iter()
-                .map(|(_, entry)| {
-                    PRODUCER_ENTRY_PREFIX_LEN + entry.batches().len() * PRODUCER_BATCH_LEN
-                })
-                .sum::<usize>()
-            + self
-                .machines
-                .as_ref()
-                .map_or(0, |machines| size_of::<u32>() + machines.encoded_size())
-            + size_of::<u64>()
-            + size_of::<u64>()
-    }
-
-    fn decode_retirement_section(
-        cursor: &mut LeCursor<'_>,
-        metadata_frontier: u64,
-    ) -> Result<Option<RetireConsumerGroupOwnersRequest>, ConsumerOffsetsWireError> {
-        let retirement_length = cursor.u32()? as usize;
-        if retirement_length == 0 {
-            Ok(None)
-        } else {
-            let catalog =
-                RetireConsumerGroupOwnersRequest::decode_from(cursor.take(retirement_length)?)
-                    .map_err(|_| ConsumerOffsetsWireError::InvalidOwnership)?;
-            if catalog.metadata_op > metadata_frontier {
-                return Err(ConsumerOffsetsWireError::InvalidOwnership);
-            }
-            Ok(Some(catalog))
-        }
-    }
-
-    fn decode_ownership_section(
-        cursor: &mut LeCursor<'_>,
-        metadata_frontier: u64,
-    ) -> Result<Vec<InstalledConsumerGroupOwner>, ConsumerOffsetsWireError> {
-        let count = cursor.u32()?;
-        if count > CONSUMER_OFFSETS_ENTRIES_MAX {
-            return Err(ConsumerOffsetsWireError::TooManyEntries {
-                section: "owners",
-                count,
-                max: CONSUMER_OFFSETS_ENTRIES_MAX,
-            });
-        }
-        if count as usize * OWNERSHIP_ENTRY_LEN > cursor.remaining().len() {
-            return Err(ConsumerOffsetsWireError::Truncated);
-        }
-        let mut owners = Vec::with_capacity(count as usize);
-        let mut previous = None;
-        for _ in 0..count {
-            let installation = InstallConsumerGroupOwnerRequest::decode_from(
-                cursor.take(InstallConsumerGroupOwnerRequest::ENCODED_SIZE)?,
-            )
-            .map_err(|_| ConsumerOffsetsWireError::InvalidOwnership)?;
-            let partition_op = cursor.u64()?;
-            if partition_op == 0
-                || installation.group_id > u64::from(u32::MAX)
-                || previous.is_some_and(|id| id >= installation.group_id)
-                || installation.metadata_op > metadata_frontier
-            {
-                return Err(ConsumerOffsetsWireError::InvalidOwnership);
-            }
-            previous = Some(installation.group_id);
-            owners.push(InstalledConsumerGroupOwner {
-                installation,
-                partition_op,
-            });
-        }
-        Ok(owners)
-    }
-
-    fn validate_owners(
-        &self,
-        incarnation: u64,
-        through_op: u64,
-    ) -> Result<(), ConsumerOffsetsWireError> {
-        if self.history_transition.is_some_and(|installed| {
-            installed.partition_op > through_op || installed.transition.incarnation != incarnation
-        }) {
-            return Err(ConsumerOffsetsWireError::InvalidOwnership);
-        }
-        // The delete fence is terminal, so every owner was installed before it.
-        if self.owners.iter().any(|installed| {
-            installed.partition_op > through_op
-                || installed.installation.incarnation != incarnation
-                || self
-                    .history_transition
-                    .is_some_and(|history| installed.partition_op >= history.partition_op)
-        }) {
-            return Err(ConsumerOffsetsWireError::InvalidOwnership);
-        }
-        if self.owner_retirement.as_ref().is_some_and(|catalog| {
-            catalog.incarnation != incarnation
-                || self.owners.iter().any(|installed| {
-                    catalog.retires(installed.installation.group_id)
-                        && !installed.installation.owner.is_unassigned()
-                })
-        }) {
-            return Err(ConsumerOffsetsWireError::InvalidOwnership);
-        }
-        Ok(())
-    }
-
-    /// Same guards as [`Self::decode_section`] at the dedup stride: peer count
-    /// against the ceiling, then against the bytes actually present, then
-    /// ascending-strict client order so the encoding stays canonical. Client
-    /// zero is the reserved id no ingress admits, so an artifact carrying it is
-    /// a peer bug and fails closed rather than being silently dropped at
-    /// install.
-    fn decode_dedup_section(
-        cursor: &mut LeCursor<'_>,
-        count: u32,
-    ) -> Result<Vec<DedupWatermark>, ConsumerOffsetsWireError> {
-        if count > CONSUMER_OFFSETS_ENTRIES_MAX {
-            return Err(ConsumerOffsetsWireError::TooManyEntries {
-                section: "dedup",
-                count,
-                max: CONSUMER_OFFSETS_ENTRIES_MAX,
-            });
-        }
-        if count as usize * DEDUP_ENTRY_LEN > cursor.remaining().len() {
-            return Err(ConsumerOffsetsWireError::Truncated);
-        }
-        let mut entries = Vec::with_capacity(count as usize);
-        let mut previous: Option<u128> = None;
-        for _ in 0..count {
-            let client = cursor.u128()?;
-            let watermark = cursor.u64()?;
-            let latest_commit = cursor.u64()?;
-            let user_id = cursor.u32()?;
-            let committed_window = cursor.u128()?;
-            let session = cursor.u64()?;
-            let reply_length = cursor.u32()? as usize;
-            if reply_length < size_of::<ReplyHeader>() || reply_length > PARTITION_RECEIPT_BYTES_MAX
-            {
-                return Err(ConsumerOffsetsWireError::InvalidReceipt);
-            }
-            let reply = cursor.take(reply_length)?.to_vec();
-            if client == 0 {
-                return Err(ConsumerOffsetsWireError::ReservedClient);
-            }
-            if previous.is_some_and(|previous| client <= previous) {
-                return Err(ConsumerOffsetsWireError::NonAscendingClient { client });
-            }
-            previous = Some(client);
-            entries.push(DedupWatermark {
-                client,
-                user_id,
-                watermark,
-                latest_commit,
-                committed_window,
-                session,
-                reply,
-            });
-        }
-        Ok(entries)
-    }
-
-    fn decode_section(
-        cursor: &mut LeCursor<'_>,
-        section: &'static str,
-        count: u32,
-    ) -> Result<Vec<(u32, u64)>, ConsumerOffsetsWireError> {
-        // Ceiling BEFORE the reservation: `count` is peer input and this is
-        // the only check between it and an eager allocation.
-        if count > CONSUMER_OFFSETS_ENTRIES_MAX {
-            return Err(ConsumerOffsetsWireError::TooManyEntries {
-                section,
-                count,
-                max: CONSUMER_OFFSETS_ENTRIES_MAX,
-            });
-        }
-        // The count is peer input and the reservation is 12 bytes per element
-        // after alignment, so it is checked against the bytes actually present
-        // before allocating: a ~30 byte artifact could otherwise ask for tens of
-        // megabytes across the offset sections. 12 is the wire stride below, and
-        // the guard is a lower bound on purpose: other sections, the dedup
-        // section and the prepare trail each one, so only "at least this many
-        // bytes present" holds for every call. Demanding that `12 * count` be
-        // all that remains would reject valid input.
-        if count as usize * (size_of::<u32>() + size_of::<u64>()) > cursor.remaining().len() {
-            return Err(ConsumerOffsetsWireError::Truncated);
-        }
-        let mut entries = Vec::with_capacity(count as usize);
-        let mut previous: Option<u32> = None;
-        for _ in 0..count {
-            let id = cursor.u32()?;
-            let offset = cursor.u64()?;
-            // Ascending-strict doubles as the duplicate reject and makes the
-            // encoding canonical: one table, one byte sequence.
-            if previous.is_some_and(|previous| id <= previous) {
-                return Err(ConsumerOffsetsWireError::NonAscendingId { section, id });
-            }
-            previous = Some(id);
-            entries.push((id, offset));
-        }
-        Ok(entries)
-    }
-}
-
 /// Failure decoding the consumer-offsets WIRE artifact (state transfer).
 /// Named for the format: the on-disk offset files are a different codec with
 /// different trust (this node's own bytes vs a peer's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsumerOffsetsWireError {
+    /// A consumer group owner, the history fence or the retirement catalog
+    /// is malformed, or the history fence differs from the one of this
+    /// replica's deleted history.
     InvalidOwnership,
+    /// The dedup capacity is above `CLIENTS_TABLE_SLOT_MAX`.
     InvalidCapacity,
+    /// The cached reply of a dedup entry is shorter than its header or longer
+    /// than `PARTITION_RECEIPT_BYTES_MAX`.
     InvalidReceipt,
+    /// The prepare section is malformed, or the checkpoint prepare fails its
+    /// checks against the offer.
     InvalidPrepareChecksum,
+    /// A replica with a WAL got an artifact without a prepare checksum, or
+    /// without a checkpoint prepare above op 0.
     MissingPrepareChecksum,
+    /// The bytes end before the encoding does.
     Truncated,
+    /// The artifact does not start with the magic bytes of the format.
     BadMagic,
+    /// The format version is outside the range that this build reads.
     UnsupportedVersion {
+        /// The version that the artifact carries.
         version: u8,
     },
     /// Bytes remained after this version's last section, the optional
     /// state-machine snapshot: a newer encoder.
     TrailingBytes {
+        /// How many bytes remained.
         extra: usize,
     },
+    /// The trailer checksum does not match the content.
     ChecksumMismatch {
+        /// The checksum that the trailer carries.
         expected: u64,
+        /// The checksum of the content.
         actual: u64,
     },
+    /// A section holds more entries than its ceiling.
     TooManyEntries {
+        /// The name of the section.
         section: &'static str,
+        /// The entry count that the artifact carries.
         count: u32,
+        /// The ceiling of the section.
         max: u32,
     },
     /// Ids in a section are not strictly ascending: a duplicate, or an
     /// out-of-order entry. Both are the same encoder bug and both break the
     /// canonical form the encoding promises.
     NonAscendingId {
+        /// The name of the section.
         section: &'static str,
+        /// The first id that does not ascend.
         id: u32,
     },
     /// Dedup clients are not strictly ascending. Same encoder bug as
     /// [`Self::NonAscendingId`], on the u128-keyed section.
     NonAscendingClient {
+        /// The first client id that does not ascend.
         client: u128,
     },
     /// A dedup entry carries client id zero, which is reserved and refused at
@@ -1397,6 +873,12 @@ pub(crate) struct SegmentWalkStats {
     pub start_timestamp: u64,
     pub end_timestamp: u64,
     pub max_timestamp: u64,
+    /// Where the gap before the segment starts, when the first batch is a
+    /// linked one marked to continue the log above a gap. The batch
+    /// checksum that the walk verified covers it.
+    pub gap_start: Option<u64>,
+    /// The segment holds placed batches.
+    pub holds_placed: bool,
 }
 
 /// Failure validating a transferred segment payload.
@@ -1408,16 +890,31 @@ pub(crate) struct SegmentWalkStats {
 pub enum SegmentWalkError {
     /// Batch header/checksum rejected at `position`.
     Batch {
+        /// The byte position of the batch in the artifact.
         position: u64,
+        /// Why the batch was rejected.
         source: iggy_common::IggyError,
     },
     /// First batch does not start at the artifact's declared base offset.
-    BaseOffsetMismatch { expected: u64, actual: u64 },
+    BaseOffsetMismatch {
+        /// The base offset that the manifest entry declares.
+        expected: u64,
+        /// The base offset of the first batch.
+        actual: u64,
+    },
     /// A batch's base offset does not continue the previous batch.
-    NonContiguous { expected: u64, actual: u64 },
+    NonContiguous {
+        /// The offset after the last message of the previous batch.
+        expected: u64,
+        /// The base offset of the batch.
+        actual: u64,
+    },
     /// A batch's offset arithmetic overflows `u64`; the operands are
     /// peer-controlled, so this is a rejection, not a clamp.
-    OffsetOverflow { position: u64 },
+    OffsetOverflow {
+        /// The byte position of the batch in the artifact.
+        position: u64,
+    },
     /// The payload holds no batches; empty segments are never offered.
     Empty,
 }
@@ -1463,9 +960,9 @@ impl std::error::Error for SegmentWalkError {}
 pub(crate) async fn walk_segment_payload(
     base_offset: u64,
     bytes: &[u8],
-    placed: bool,
+    long_term: bool,
 ) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
-    let mut walk = SegmentWalk::new(base_offset, placed);
+    let mut walk = SegmentWalk::new(base_offset, long_term);
     walk.advance(bytes).await?;
     walk.finish()
 }
@@ -1473,9 +970,12 @@ pub(crate) async fn walk_segment_payload(
 /// A walk that stops at the end of the bytes it was given and resumes there,
 /// so a seeded prefix and the suffix that completes it are each walked once.
 pub(crate) struct SegmentWalk {
-    /// Whether the payload holds placed batches: the segment of a partition
-    /// that places its batches. Each one passes its own checksum, where a
-    /// whole batch passes its batch and message checksums.
+    /// Whether the payload may hold placed batches: the segment of a
+    /// partition that keeps the long-term log. Its first batch says whether
+    /// it does.
+    long_term: bool,
+    /// Whether the payload holds placed batches. Each one passes its own
+    /// checksum, where a whole batch passes its batch and message checksums.
     placed: bool,
     base_offset: u64,
     /// Payload bytes walked so far.
@@ -1487,9 +987,10 @@ pub(crate) struct SegmentWalk {
 }
 
 impl SegmentWalk {
-    pub(crate) const fn new(base_offset: u64, placed: bool) -> Self {
+    pub(crate) const fn new(base_offset: u64, long_term: bool) -> Self {
         Self {
-            placed,
+            long_term,
+            placed: false,
             base_offset,
             position: 0,
             next_offset: base_offset,
@@ -1517,6 +1018,9 @@ impl SegmentWalk {
             if since_yield >= OFFER_HASH_CHUNK_LEN {
                 since_yield = 0;
                 yield_to_reactor().await;
+            }
+            if self.position == 0 {
+                self.placed = self.long_term && placement::is_placed(bytes);
             }
             let (header, stored_len) = if self.placed {
                 let placed = PlacedBatch::decode(&bytes[self.position..]).map_err(|_| {
@@ -1589,18 +1093,22 @@ impl SegmentWalk {
                 self.index_bytes
                     .extend_from_slice(&(self.position as u64).to_le_bytes());
             }
-            self.stats = Some(self.stats.map_or(
-                SegmentWalkStats {
+            self.stats = Some(self.stats.map_or_else(
+                || SegmentWalkStats {
                     end_offset: batch_end,
                     start_timestamp: timestamp,
                     end_timestamp: timestamp,
                     max_timestamp: timestamp,
+                    gap_start: header.linked.and_then(LinkedStart::gap_start),
+                    holds_placed: self.placed,
                 },
                 |previous| SegmentWalkStats {
                     end_offset: batch_end,
                     start_timestamp: previous.start_timestamp,
                     end_timestamp: timestamp,
                     max_timestamp: previous.max_timestamp.max(timestamp),
+                    gap_start: previous.gap_start,
+                    holds_placed: previous.holds_placed,
                 },
             ));
             self.next_offset =
@@ -1633,7 +1141,9 @@ impl SegmentWalk {
 /// one segment per requester regardless of how much the partition retains.
 #[derive(Debug, Clone)]
 pub struct SegmentArtifactSource {
+    /// The manifest entry of the segment.
     pub entry: consensus::StateArtifact,
+    /// The path of the segment's `.log`, which the serve reads at chunk time.
     pub log_path: String,
 }
 
@@ -1641,8 +1151,11 @@ pub struct SegmentArtifactSource {
 /// live on disk (loaded at chunk-serve time), the offsets table is resident.
 #[derive(Debug)]
 pub enum PartitionArtifactSource<'a> {
+    /// A segment, read from its `.log` at chunk-serve time.
     Segment(&'a SegmentArtifactSource),
+    /// The encoded segment chain.
     Chain(&'a std::rc::Rc<Vec<u8>>),
+    /// The encoded consumer offsets artifact.
     Offsets(&'a std::rc::Rc<Vec<u8>>),
 }
 
@@ -1700,6 +1213,7 @@ impl PartitionStateTransferOffer {
         }
     }
 
+    /// The bytes of every artifact of the offer together.
     #[must_use]
     pub fn total_len(&self) -> u64 {
         self.segments
@@ -1779,21 +1293,37 @@ pub(crate) enum TransferPlanSlot {
 /// unreadable segment is a local fault on THIS node.
 #[derive(Debug)]
 pub enum PartitionTransferUnavailable {
+    /// This replica is not the settled primary of the group, or, without an
+    /// I/O dispatcher, not a caught-up one.
     NotCaughtUpPrimary,
+    /// The repair tail that the requester needs after the offer is no longer
+    /// retained.
     RepairTailExpired,
     /// In-memory / simulated partition: nothing on disk to serve.
     NoPartitionDir,
+    /// This replica runs a repair of its own.
     RepairInProgress,
+    /// A replica with a WAL has no prepare checksum for the offer's op, or no
+    /// checkpoint prepare above op 0.
     MissingPrepareChecksum {
+        /// The op of the offer.
         op: u64,
     },
+    /// A kind of consumer offsets holds more entries than one artifact
+    /// carries.
     ConsumerOffsetsTooLarge {
+        /// The kind of consumer.
         kind: ConsumerKind,
+        /// How many entries the kind holds.
         count: usize,
+        /// The ceiling of one artifact.
         max: usize,
     },
+    /// A durable offset has no entry in the live offset map.
     ConsumerOffsetStateInconsistent {
+        /// The kind of consumer.
         kind: ConsumerKind,
+        /// The id of the consumer.
         consumer_id: u32,
     },
     /// Primary-by-index of a group that has committed nothing: an empty group
@@ -1804,7 +1334,9 @@ pub enum PartitionTransferUnavailable {
     NothingCommitted,
     /// More retained segments than the manifest can carry entries for.
     ManifestTooLarge {
+        /// How many entries the offer needs.
         entries: usize,
+        /// The ceiling of a manifest.
         max: usize,
     },
     /// The segment chain changed while the offer's checksum passes ran, so the
@@ -1824,13 +1356,19 @@ pub enum PartitionTransferUnavailable {
         /// separates a converging multi-round build from a stalled one.
         remaining: u64,
     },
+    /// The plan of the offer waits for a flush of the committed messages, or
+    /// for a new pin after its repair tail went. The next request asks again.
     FlushPending,
     /// The store has not answered yet whether it holds the stored segments
     /// that this replica still keeps on its disk.
     StoreCheckPending,
+    /// The flush of the committed messages failed.
     FlushFailed(iggy_common::IggyError),
+    /// A segment of the offer has no `.log` to read, or its read failed.
     SegmentUnreadable {
+        /// The offset of the segment's first message.
         start_offset: u64,
+        /// The I/O error.
         source: std::io::Error,
     },
     /// The machines' snapshot is past the size a receiver accepts.
@@ -1951,15 +1489,21 @@ pub struct PartitionInstallOutcome {
 /// alter live files.
 #[derive(Debug)]
 pub enum PartitionInstallError {
+    /// The partition shuts down.
     ShuttingDown,
+    /// The partition has no directory to install into.
     NoPartitionDir,
+    /// The partition has no offset directory for a kind of consumer.
     NoOffsetDir {
+        /// The kind of consumer.
         kind: ConsumerKind,
     },
     /// `commit_op` fell below this replica's commit frontier; installing
     /// would rewind `commit_min` (the anti-rewind assert, as a refusal).
     StaleTransfer {
+        /// The op of the offer.
         commit_op: u64,
+        /// The commit frontier of this replica.
         commit_min: u64,
     },
     /// The install wipes the journal and resets the WAL, which hold an op above
@@ -1967,13 +1511,16 @@ pub enum PartitionInstallError {
     /// `held_max`, its accepted WAL head, the known commit without a WAL, or
     /// the commit point the WAL names when boot skipped its replay.
     OfferErasesHeldOps {
+        /// The op of the offer.
         commit_op: u64,
+        /// The highest op that this replica protects.
         held_max: u64,
     },
     /// The incoming frontier could not be made durable before the swap, so the
     /// install refuses rather than enter a window whose only durable witness
     /// would be the segments the failure path quarantines away.
     FrontierNotDurable {
+        /// The offset frontier of the offer.
         frontier: u64,
     },
     /// The offer's offset frontier is below this replica's own offset
@@ -1982,7 +1529,9 @@ pub enum PartitionInstallError {
     /// persist different bytes (and a different `batch_checksum`) here than
     /// on the rest of the group.
     OfferRewindsDurableData {
+        /// The next offset that the offer holds.
         offer_next_offset: u64,
+        /// The next offset of this replica.
         local_next_offset: u64,
     },
     /// The offer holds no segment, no message offset and no consumer offset,
@@ -1993,39 +1542,52 @@ pub enum PartitionInstallError {
     /// An offer whose table a committed delete emptied after this replica's
     /// last applied op is installed instead.
     OfferErasesDurableOffsets {
+        /// How many consumer offsets this replica holds.
         local_offsets: usize,
     },
     /// Consumer-offset staging failed before the segment swap, or finalizing a
     /// staged offset failed during it.
     OffsetPersistence {
+        /// The offset file.
         path: String,
+        /// The write error.
         source: iggy_common::IggyError,
     },
+    /// The consumer offsets artifact does not decode or does not match the
+    /// offer.
     Offsets(ConsumerOffsetsWireError),
     /// The offer's state machines are not this replica's: its snapshot is at
     /// another op, or names a machine this replica does not register.
     StateMachines(StateMachineError),
+    /// The dedup table of the artifact does not rebuild into a client table
+    /// at the offer's op.
     RetryProtection(consensus::ClientTableWireError),
     /// Duplicate base offset in the staged set.
     DuplicateSegment {
+        /// The duplicated base offset.
         start_offset: u64,
     },
     /// A hole between consecutive staged segments, or between the chain's
     /// remote segments and the first staged one.
     SegmentSetHole {
+        /// The last offset before the hole.
         previous_end: u64,
+        /// The first offset after the hole.
         next_start: u64,
     },
     /// The transferred chain does not decode, or ends in a torn record.
     ChainUnreadable,
     /// The transferred chain names another partition or incarnation.
     ForeignChain {
+        /// The partition incarnation that the chain names.
         recorded: ObjectPrefix,
     },
     /// The transferred segments start above the chain's trim point, which
     /// boot would refuse.
     ChainFrontAboveTrimPoint {
+        /// The base offset of the first transferred segment.
         first_start: u64,
+        /// The trim point of the chain.
         trim_point: u64,
     },
     /// A writer sync or backup preparation failure returns before the swap;
@@ -2036,13 +1598,17 @@ pub enum PartitionInstallError {
     /// converged to an empty, honestly-lagging state before this returns,
     /// so the live process stays serviceable and the normal triggers re-transfer.
     SwapIo {
+        /// The file or directory of the failed operation.
         path: String,
+        /// The I/O error.
         source: std::io::Error,
     },
     /// Re-opening an installed segment failed; disk holds the full new
     /// state, a restart boot-recovers it.
     SegmentOpen {
+        /// The segment's `.log`.
         path: String,
+        /// The open error.
         source: iggy_common::IggyError,
     },
     /// The post-failure convergence itself failed: the partition holds no
@@ -2051,6 +1617,7 @@ pub enum PartitionInstallError {
     /// reconciler to rebuild from disk) instead of leaving a live handle
     /// whose first use kills the whole shard.
     ConvergeFailed {
+        /// The error of the convergence.
         source: iggy_common::IggyError,
         /// The offer's frontier, carried because the LIVE counter is not it on
         /// this path: a mutate failure can leave the counter at its pre-install
@@ -2396,19 +1963,20 @@ pub async fn quarantine_offsets(partition_dir: &str, fenced: &str) -> std::io::R
 /// partition.
 pub(crate) async fn sweep_staging_except(partition_dir: &str, keep: HashSet<PathBuf>) {
     let partition_dir = partition_dir.to_owned();
-    let _ = run_blocking("iggy-staging-sweep", move || {
+    let _: Option<()> = run_blocking("iggy-staging-sweep", move || {
         for entry in std::fs::read_dir(partition_dir)? {
             let path = entry?.path();
             let is_staging = path
                 .to_str()
                 .is_some_and(|path| path.ends_with(STAGING_SUFFIX));
             if is_staging && !keep.contains(&path) {
-                let _ = std::fs::remove_file(path);
+                let _: Option<()> = std::fs::remove_file(path).ok();
             }
         }
         Ok(())
     })
-    .await;
+    .await
+    .ok();
 }
 
 fn final_paths(partition_dir: &str, start_offset: u64) -> (String, String) {
@@ -2465,6 +2033,7 @@ pub struct PlannedOffsetWrite {
 }
 
 pub(crate) struct PendingInstall {
+    transfer_slot: Option<TransferSlot>,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
@@ -2606,7 +2175,9 @@ pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
 /// which holds none, by its node id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TransferPeer {
+    /// A voter, by its member index.
     Member(u8),
+    /// A learner, by its node id.
     Learner(u8),
 }
 
@@ -2631,17 +2202,23 @@ pub(crate) struct ServedRepairTail {
 /// Failure validating or staging one transferred segment artifact.
 #[derive(Debug)]
 pub enum SpillError {
+    /// The partition has no directory to stage in.
     NoPartitionDir,
+    /// The staging writer stopped before it finished, because its session
+    /// asked it to stop or ended.
     Cancelled,
     /// The received bytes are not what the manifest promised.
     ManifestChecksum {
+        /// The frontier of the manifest entry: the segment's base offset.
         frontier: u64,
     },
     /// The payload failed its format validation walk.
     Walk(SegmentWalkError),
     /// Writing or syncing a staging file failed.
     StagingIo {
+        /// The staging file.
         path: PathBuf,
+        /// The I/O error.
         source: std::io::Error,
     },
 }
@@ -2730,10 +2307,18 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
     // (not resized) when the tail chunk is shorter: compio reads into a
     // Vec's CAPACITY, and a shrunken length over the old 1 MiB capacity made
     // `read_exact_at` demand a full megabyte at EOF.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before the \
+                  `min`; the server builds for 64-bit targets only"
+    )]
     let mut buf = vec![0u8; OFFER_HASH_CHUNK_LEN.min((to - from) as usize)];
     while position < to {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before \
+                      the `min`; the server builds for 64-bit targets only"
+        )]
         let want = OFFER_HASH_CHUNK_LEN.min((to - position) as usize);
         if buf.len() != want {
             buf = vec![0u8; want];
@@ -2772,7 +2357,11 @@ pub async fn load_verified_segment_artifact(
     entry: &consensus::StateArtifact,
 ) -> Result<Vec<u8>, SegmentLoadError> {
     let mut hasher = StateArtifactHasher::new();
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the only caller, the transfer serve in `shard`, loads a whole artifact only \
+                  when `entry.len` is at most `chunk_len_max`, a `usize`"
+    )]
     let mut bytes = Vec::with_capacity(entry.len as usize);
     hash_segment_range(log_path, 0, entry.len, &mut hasher, Some(&mut bytes))
         .await
@@ -2860,7 +2449,7 @@ impl<T, W: Fn()> Drop for Landing<T, W> {
             self.io.interrupt();
         }
         self.io.settle_local_work();
-        self.result.borrow_mut().get_or_insert_with(self.stopped);
+        let _: &mut T = self.result.borrow_mut().get_or_insert_with(self.stopped);
         (self.wake)();
     }
 }
@@ -2878,7 +2467,7 @@ const fn segment_spill_stopped() -> Result<SpilledSegment, SpillError> {
 }
 
 struct SegmentSpillJob {
-    /// Whether the segment holds placed batches.
+    /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
     entry: consensus::StateArtifact,
@@ -2977,7 +2566,7 @@ impl SegmentSpillJob {
 /// A reuse scan that a detached task runs. It holds no partition state, so
 /// the pump runs while it does.
 struct ReuseScanJob {
-    /// Whether the segments hold placed batches.
+    /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
     namespace_raw: u64,
@@ -3183,6 +2772,11 @@ pub enum SegmentLoadError {
 }
 
 impl SegmentLoadError {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`std::io::ErrorKind` is non-exhaustive, and every kind but `PermissionDenied` \
+                  is stale on purpose"
+    )]
     fn classify(source: std::io::Error) -> Self {
         // `raw_os_error`, not just `kind()`: std maps EIO to
         // `ErrorKind::Uncategorized`, so a dying disk is invisible to a
@@ -3378,7 +2972,7 @@ async fn link_durably(live: &Path, staged: &Path) -> std::io::Result<()> {
     .await;
     if linked.is_err() {
         // A later sweep of the staging names removes a name that this cannot.
-        let _ = compio::fs::remove_file(&scratch).await;
+        let _: Option<()> = compio::fs::remove_file(&scratch).await.ok();
     }
     linked
 }

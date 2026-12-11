@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
+use web_sys::HtmlElement;
+use web_sys::wasm_bindgen::JsCast;
 
 use crate::Route;
 use crate::api::{ApiClient, ApiError};
@@ -79,20 +82,34 @@ pub fn Loading() -> Element {
 /// except while `busy`: closing drops the form's request, and the page would
 /// not reload to show what the server did with it. The page that renders it
 /// makes its own content inert, and the layout does the same for the sidebar.
+/// Closing returns focus to the element that had it when the dialog opened.
+/// A dialog without a field to focus sets `focus_on_open`, so Escape reaches
+/// it and Tab starts inside it.
 #[component]
 pub fn Modal(
     title: String,
     on_close: EventHandler<()>,
     children: Element,
     #[props(default)] busy: bool,
+    #[props(default)] wide: bool,
+    #[props(default)] focus_on_open: bool,
 ) -> Element {
     let OpenModals(mut open_modals) = use_context();
+    let opener = use_hook(focused_element);
     // Counted after mount, because a write during render warns in Dioxus.
-    use_effect(move || *open_modals.write() += 1);
+    let _: Effect = use_effect(move || *open_modals.write() += 1);
     use_drop(move || {
         // The layout can drop the count first when it unmounts.
         if let Ok(mut open) = open_modals.try_write() {
             *open = open.saturating_sub(1);
+        }
+        // Deferred until the page has applied this render, because the
+        // opener is still inert while the dialog is being removed.
+        if let Some(opener) = opener {
+            let _: Task = spawn_forever(async move {
+                // Focus only saves the user a step, so a failure is ignored.
+                let _: Option<()> = opener.focus().ok();
+            });
         }
     });
     let close = move || {
@@ -113,10 +130,15 @@ pub fn Modal(
             // Focusable, so a click inside keeps focus in the dialog and the
             // backdrop still hears Escape.
             div {
-                class: "modal",
+                class: if wide { "modal wide" } else { "modal" },
                 role: "dialog",
                 aria_modal: "true",
                 tabindex: "-1",
+                onmounted: move |event| async move {
+                    if focus_on_open {
+                        focus_on_mount(event).await;
+                    }
+                },
                 onclick: move |event| event.stop_propagation(),
                 h2 { "{title}" }
                 {children}
@@ -233,7 +255,7 @@ pub fn ErrorView(error: ApiError) -> Element {
 
     // Reactive on the prop, because a mounted view can change from another
     // error to a 401 without remounting.
-    use_effect(use_reactive!(|unauthorized| {
+    let _: Effect = use_effect(use_reactive!(|unauthorized| {
         if unauthorized {
             end_session(session);
         }
@@ -248,7 +270,16 @@ pub fn ErrorView(error: ApiError) -> Element {
 /// attribute only once per page, so a dialog opened later needs this.
 pub async fn focus_on_mount(event: MountedEvent) {
     // Focus only saves the user a click, so a failure to focus is ignored.
-    let _ = event.set_focus(true).await;
+    let _: Option<()> = event.set_focus(true).await.ok();
+}
+
+/// The element that has focus now, if it can take focus again later.
+fn focused_element() -> Option<HtmlElement> {
+    web_sys::window()?
+        .document()?
+        .active_element()?
+        .dyn_into::<HtmlElement>()
+        .ok()
 }
 
 /// Drops a session the server no longer accepts. The dashboard layout then

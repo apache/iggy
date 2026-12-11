@@ -23,6 +23,7 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, JoinConsumerGroupRequest,
     LeaveConsumerGroupRequest,
@@ -456,6 +457,18 @@ impl SimClient {
         partitions_count: u32,
     ) -> Message<RoutedRequestHeader> {
         self.create_topic_with_factor(stream, name, partitions_count, None)
+    }
+
+    /// Moves the copies of a partition to the nodes `movement` names.
+    #[must_use]
+    pub fn move_partition(
+        &self,
+        movement: &iggy_common::MoveClusterPartition,
+    ) -> Message<RoutedRequestHeader> {
+        self.build_request(
+            Operation::ManageCluster,
+            &ManageClusterRequest::from(movement).to_bytes(),
+        )
     }
 
     /// [`Self::create_topic`] with an explicit replication factor; `None`
@@ -1243,7 +1256,11 @@ impl SimClient {
             .expect("request buffer must contain a valid request message")
     }
 
-    fn build_request(&self, operation: Operation, payload: &[u8]) -> Message<RoutedRequestHeader> {
+    pub(crate) fn build_request(
+        &self,
+        operation: Operation,
+        payload: &[u8],
+    ) -> Message<RoutedRequestHeader> {
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
         let total_size = header_size + payload.len();
 

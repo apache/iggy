@@ -32,6 +32,43 @@ const FILLED: PartitionContext = PartitionContext {
     ..NO_INCARNATION
 };
 
+#[tokio::test]
+async fn given_a_server_accepting_only_the_base_version_when_connecting_should_bind_and_route_ordinary_sends()
+ {
+    let cluster = FakeCluster::new(2);
+    let version = iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
+    cluster.protocol_version.store(version, Ordering::Release);
+    let links = connected(&cluster, 2).await;
+    assert_eq!(
+        cluster.received(LOGIN_REGISTER_CODE)[0].body[..4],
+        version.to_le_bytes()
+    );
+    for bind in cluster.received(BIND_SESSION_CODE) {
+        assert_eq!(bind.body[..4], version.to_le_bytes());
+    }
+    let fixture = Fixture {
+        driver: OperationDriver::new(links),
+        cluster,
+        stream_id: Identifier::numeric(1).unwrap(),
+        topic_id: Identifier::numeric(2).unwrap(),
+    };
+    let route = iggy_binary_protocol::responses::messages::PartitionRouteResponse {
+        incarnation: ROUTE.incarnation,
+        metadata_op: ROUTE.metadata_op,
+        view: ROUTE.view,
+        partitions_count: ROUTE.partitions_count,
+        primary_replica: ROUTE.primary_replica,
+    };
+    fixture.cluster.script(
+        &endpoint(0),
+        iggy_binary_protocol::codes::GET_PARTITION_ROUTE_CODE,
+        [Answer::Body(route.to_bytes().to_vec())],
+    );
+    fixture.send_messages().await.unwrap();
+    assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
+    assert_eq!(fixture.cluster.count(SEND_MESSAGES_CODE), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_more_partitions_on_one_endpoint_than_a_fetch_holds_when_grouping_should_split_them()
 {
@@ -44,36 +81,38 @@ async fn given_more_partitions_on_one_endpoint_than_a_fetch_holds_when_grouping_
         .await
         .unwrap();
 
-    let (first, rest) = partitions.split_at(MAX_PARTITIONS_PER_REQUEST as usize);
-    assert_eq!(groups, [first, rest]);
+    let halves: [&[u32]; 2] = partitions
+        .split_at(MAX_PARTITIONS_PER_REQUEST as usize)
+        .into();
+    assert_eq!(groups, halves);
 }
 
 #[tokio::test(start_paused = true)]
 async fn given_partitions_without_routes_when_grouping_should_look_up_a_bounded_number_at_once() {
-    const PARTITIONS: u32 = 3 * MAX_ROUTE_LOOKUPS_IN_FLIGHT as u32;
+    let partitions_count = 3 * u32::try_from(MAX_ROUTE_LOOKUPS_IN_FLIGHT).unwrap();
     let f = Fixture::new().await;
     // Descending, so a group in the order that lookups finish differs.
-    let partitions: Vec<u32> = (0..PARTITIONS).rev().collect();
-    f.cluster.hold(GET_PARTITION_ROUTE_CODE);
+    let partitions: Vec<u32> = (0..partitions_count).rev().collect();
+    f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
     let (groups, ()) = tokio::join!(
         f.driver
             .readiness_groups(&f.stream_id, &f.topic_id, &partitions),
         async {
             eventually("the lookups fill the bound", || {
-                f.cluster.count(GET_PARTITION_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
+                f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
             })
             .await;
             sleep(CALLER_TIMEOUT).await;
             assert_eq!(
-                f.cluster.count(GET_PARTITION_ROUTE_CODE),
+                f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
                 MAX_ROUTE_LOOKUPS_IN_FLIGHT,
                 "a full bound starts no lookup"
             );
             for _ in 0..MAX_ROUTE_LOOKUPS_IN_FLIGHT {
-                f.cluster.release_latest(GET_PARTITION_ROUTE_CODE);
+                f.cluster.release_latest(GET_PARTITION_EPOCH_ROUTE_CODE);
             }
-            f.cluster.release(GET_PARTITION_ROUTE_CODE);
+            f.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
         }
     );
 
@@ -83,7 +122,7 @@ async fn given_partitions_without_routes_when_grouping_should_look_up_a_bounded_
         "a group keeps the order of the partitions"
     );
     assert_eq!(
-        f.cluster.count(GET_PARTITION_ROUTE_CODE),
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
         partitions.len(),
         "one lookup per partition"
     );
@@ -96,11 +135,11 @@ async fn given_a_consumer_limit_when_fetch_groups_share_capacity_should_bound_re
     let fixture = Fixture::new().await;
     let capacity = Arc::new(Semaphore::new(1));
     let options = DeferredPollOptions::default();
-    let first = fetch([STAYED], false, WirePollingStrategy::offset(0));
-    let second = fetch([PARTITION_ID], false, WirePollingStrategy::offset(0));
+    let first = fetch([STAYED], false, &WirePollingStrategy::offset(0));
+    let second = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0));
     fixture.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [route_body(ROUTE), route_body(MOVED)],
     );
     fixture
@@ -125,7 +164,7 @@ async fn given_a_consumer_limit_when_fetch_groups_share_capacity_should_bound_re
         DEFERRED_CONSUMER_CAPACITY
             .scope(Arc::clone(&capacity), fixture.driver.fetch_messages(&short)),
     );
-    let mut other_poll = fixture.poll(false, WirePollingStrategy::first());
+    let mut other_poll = poll_request(false, WirePollingStrategy::first());
     other_poll.consumer = WireConsumer::consumer(WireIdentifier::numeric(2));
     tokio::select! {
         biased;
@@ -178,7 +217,7 @@ async fn given_a_fetch_timeout_equal_to_the_margin_when_called_should_fail_befor
         let request = FetchMessagesRequest {
             wait_us: 0,
             request_timeout_us: MIN_DEFERRED_POLL_REPLY_MARGIN_US,
-            ..fetch([PARTITION_ID], false, WirePollingStrategy::offset(0))
+            ..fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0))
         };
 
         let result = if raw {
@@ -191,7 +230,7 @@ async fn given_a_fetch_timeout_equal_to_the_margin_when_called_should_fail_befor
         };
 
         assert_eq!(result, Err(IggyError::InvalidCommand));
-        assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+        assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
         assert_eq!(fixture.cluster.count(FETCH_MESSAGES_CODE), 0);
     }
 }
@@ -204,35 +243,35 @@ async fn given_a_zero_wait_fetch_when_routing_spends_budget_should_send_only_wit
     const REPLY_MARGIN: Duration = Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US);
     for delay in [
         ROUTE_DELAY,
-        REQUEST_TIMEOUT - REPLY_MARGIN,
-        REQUEST_TIMEOUT - ROUTE_DELAY,
+        REQUEST_TIMEOUT.checked_sub(REPLY_MARGIN).unwrap(),
+        REQUEST_TIMEOUT.checked_sub(ROUTE_DELAY).unwrap(),
     ] {
         let fixture = Fixture::new().await;
         let request = FetchMessagesRequest {
             wait_us: 0,
-            request_timeout_us: REQUEST_TIMEOUT.as_micros() as u64,
-            ..fetch([PARTITION_ID], false, WirePollingStrategy::offset(0))
+            request_timeout_us: micros(REQUEST_TIMEOUT),
+            ..fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0))
         };
-        fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+        fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
         let started = Instant::now();
         let (result, ()) = tokio::join!(fixture.driver.fetch_messages(&request), async {
             eventually("fetch route is held", || {
-                fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 1
+                fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 1
             })
             .await;
             sleep_until(started + delay).await;
-            fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
         });
 
         let sent = fixture.cluster.received(FETCH_MESSAGES_CODE);
-        if delay <= REQUEST_TIMEOUT - REPLY_MARGIN {
+        if delay <= REQUEST_TIMEOUT.checked_sub(REPLY_MARGIN).unwrap() {
             result.unwrap();
             assert_eq!(sent.len(), 1);
             let sent = FetchMessagesRequest::decode_from(&sent[0].body).unwrap();
             assert_eq!(sent.wait_us, 0);
             assert!(sent.request_timeout_us >= MIN_DEFERRED_POLL_REPLY_MARGIN_US);
-            assert!(sent.request_timeout_us <= (REQUEST_TIMEOUT - delay).as_micros() as u64);
+            assert!(sent.request_timeout_us <= micros(REQUEST_TIMEOUT.checked_sub(delay).unwrap()));
         } else {
             assert_eq!(result, Err(IggyError::TransientNotAccepted));
             assert!(sent.is_empty());
@@ -245,16 +284,16 @@ async fn given_a_capacity_refused_deferred_request_when_only_the_reply_margin_re
  {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
     const REPLY_MARGIN: Duration = Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US);
-    let refusal_delay = REQUEST_TIMEOUT - REPLY_MARGIN / 2;
+    let refusal_delay = REQUEST_TIMEOUT.checked_sub(REPLY_MARGIN / 2).unwrap();
     for code in [FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE] {
         for auto_commit in [false, true] {
             let fixture = Fixture::new().await;
             let request = FetchMessagesRequest {
                 wait_us: 0,
-                request_timeout_us: REQUEST_TIMEOUT.as_micros() as u64,
-                ..fetch([PARTITION_ID], auto_commit, WirePollingStrategy::offset(0))
+                request_timeout_us: micros(REQUEST_TIMEOUT),
+                ..fetch([PARTITION_ID], auto_commit, &WirePollingStrategy::offset(0))
             };
-            let poll = fixture.poll(auto_commit, WirePollingStrategy::offset(0));
+            let poll = poll_request(auto_commit, WirePollingStrategy::offset(0));
             let options = DeferredPollOptions {
                 max_wait: Duration::ZERO.into(),
                 request_timeout: REQUEST_TIMEOUT.into(),
@@ -314,7 +353,7 @@ async fn given_a_refused_committing_fetch_when_cancelled_during_its_pause_should
         FETCH_MESSAGES_CODE,
         repeat_n(Answer::Refuse(IggyError::TransientNotAccepted), ENDLESS),
     );
-    let request = fetch([PARTITION_ID], true, WirePollingStrategy::offset(0));
+    let request = fetch([PARTITION_ID], true, &WirePollingStrategy::offset(0));
     let (cancel, cancelled) = watch::channel(false);
     let fetched = CANCEL_COMMITTING.scope(cancelled, f.driver.fetch_sections(&request));
     tokio::pin!(fetched);
@@ -346,10 +385,10 @@ async fn given_a_deferred_poll_refused_as_not_primary_when_only_the_reply_margin
  {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
     const REPLY_MARGIN: Duration = Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US);
-    let refusal_delay = REQUEST_TIMEOUT - REPLY_MARGIN / 2;
+    let refusal_delay = REQUEST_TIMEOUT.checked_sub(REPLY_MARGIN / 2).unwrap();
     for auto_commit in [false, true] {
         let fixture = Fixture::new().await;
-        let poll = fixture.poll(auto_commit, WirePollingStrategy::offset(0));
+        let poll = poll_request(auto_commit, WirePollingStrategy::offset(0));
         let options = DeferredPollOptions {
             max_wait: Duration::ZERO.into(),
             request_timeout: REQUEST_TIMEOUT.into(),
@@ -400,11 +439,11 @@ async fn given_a_fetch_of_1_or_1000_targets_when_sent_should_reach_their_primary
             f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
                 .await
                 .unwrap();
-            *f.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+            *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                 metadata_op: COMMIT,
                 ..ROUTE
             });
-            let mut request = fetch(0..targets, false, WirePollingStrategy::offset(0));
+            let mut request = fetch(0..targets, false, &WirePollingStrategy::offset(0));
             // The fence of the caller stays, also one of an older route.
             request.targets[0].incarnation = RECREATED.incarnation;
             request.targets[0].owner_generation = OWNER_GENERATION;
@@ -452,13 +491,11 @@ async fn given_a_fetch_of_1_or_1000_targets_when_sent_should_reach_their_primary
     }
 }
 
-#[tokio::test]
-async fn given_a_deferred_poll_below_the_largest_record_when_bounding_its_reply_should_fit_that_record()
- {
-    let f = Fixture::new().await;
+#[test]
+fn given_a_deferred_poll_below_the_largest_record_when_bounding_its_reply_should_fit_that_record() {
     let options = DeferredPollOptions::default();
     let body = DeferredPollMessagesRequest {
-        poll: f.poll(false, WirePollingStrategy::next()),
+        poll: poll_request(false, WirePollingStrategy::next()),
         wait_us: options.max_wait.as_micros(),
         min_count: options.min_count,
         max_bytes: options.max_bytes,
@@ -488,7 +525,7 @@ async fn given_a_deferred_poll_below_the_largest_record_when_bounding_its_reply_
 fn given_a_link_reply_limit_when_fitting_a_fetch_of_1_or_1000_targets_should_bound_its_whole_reply()
 {
     for targets in [1, MAX_PARTITIONS_PER_REQUEST] {
-        let mut request = fetch(0..targets, false, WirePollingStrategy::offset(0));
+        let mut request = fetch(0..targets, false, &WirePollingStrategy::offset(0));
         let unbounded = request.clone();
         fit_fetch_reply(&mut request, usize::MAX).unwrap();
         assert_eq!(
@@ -530,7 +567,11 @@ async fn given_a_live_old_fetch_when_reconnected_should_block_stores_until_expli
                 body: 0_u32.to_le_bytes().to_vec(),
             }],
         );
-        let request = fetch([STAYED, PARTITION_ID], true, WirePollingStrategy::offset(0));
+        let request = fetch(
+            [STAYED, PARTITION_ID],
+            true,
+            &WirePollingStrategy::offset(0),
+        );
         let result = if raw {
             f.driver
                 .send_raw(
@@ -548,44 +589,7 @@ async fn given_a_live_old_fetch_when_reconnected_should_block_stores_until_expli
         );
         assert!(!completed.load(Ordering::SeqCst));
         f.cluster.drop_connections(&endpoint(PRIMARY));
-        for partition_id in [STAYED, PARTITION_ID] {
-            for context in [None, Some(PartitionContext::default())] {
-                let target = RequestTarget::Partition(PartitionTarget {
-                    stream_id: &f.stream_id,
-                    topic_id: &f.topic_id,
-                    partition_id,
-                    context,
-                });
-                f.call(GET_CONSUMER_OFFSET_CODE, target).await.unwrap();
-                for code in [STORE_CONSUMER_OFFSET_CODE, DELETE_CONSUMER_OFFSET_CODE] {
-                    assert!(matches!(f.call(code, target).await,
-                        Err(IggyError::PartitionLaneBlocked(partition, operation))
-                        if partition == partition_id && operation == operation_id));
-                }
-            }
-        }
-        for options in [None, Some(DeferredPollOptions::default())] {
-            assert!(matches!(
-                f.driver.poll_with_options(
-                    &f.poll(true, WirePollingStrategy::next()),
-                    Some(PartitionContext::default()),
-                    options,
-                ).await,
-                Err(IggyError::PartitionLaneBlocked(partition, operation))
-                if partition == PARTITION_ID && operation == operation_id));
-        }
-        let alias = Identifier::from_str("same-stream-alias").unwrap();
-        let alias_target = RequestTarget::Partition(PartitionTarget {
-            stream_id: &alias,
-            topic_id: &f.topic_id,
-            partition_id: PARTITION_ID,
-            context: Some(PartitionContext::default()),
-        });
-        assert!(
-            matches!(f.call(STORE_CONSUMER_OFFSET_CODE, alias_target).await,
-        Err(IggyError::PartitionLaneBlocked(partition, operation))
-        if partition == PARTITION_ID && operation == operation_id)
-        );
+        assert_lanes_blocked_by(&f, operation_id).await;
         let sent = &f.cluster.received(FETCH_MESSAGES_CODE)[0].body;
         let wire = FetchMessagesRequest::decode_from(sent).unwrap();
         assert!(
@@ -629,6 +633,49 @@ async fn given_a_live_old_fetch_when_reconnected_should_block_stores_until_expli
     }
 }
 
+/// Checks that each store, delete and committing poll of the fetched partitions waits in the
+/// lane of the old fetch `operation_id`, also under another name of the stream.
+async fn assert_lanes_blocked_by(f: &Fixture, operation_id: u64) {
+    for partition_id in [STAYED, PARTITION_ID] {
+        for context in [None, Some(PartitionContext::default())] {
+            let target = RequestTarget::Partition(PartitionTarget {
+                stream_id: &f.stream_id,
+                topic_id: &f.topic_id,
+                partition_id,
+                context,
+            });
+            f.call(GET_CONSUMER_OFFSET_CODE, target).await.unwrap();
+            for code in [STORE_CONSUMER_OFFSET_CODE, DELETE_CONSUMER_OFFSET_CODE] {
+                assert!(matches!(f.call(code, target).await,
+                    Err(IggyError::PartitionLaneBlocked(partition, operation))
+                    if partition == partition_id && operation == operation_id));
+            }
+        }
+    }
+    for options in [None, Some(DeferredPollOptions::default())] {
+        assert!(matches!(
+            f.driver.poll_with_options(
+                &poll_request(true, WirePollingStrategy::next()),
+                Some(PartitionContext::default()),
+                options,
+            ).await,
+            Err(IggyError::PartitionLaneBlocked(partition, operation))
+            if partition == PARTITION_ID && operation == operation_id));
+    }
+    let alias = Identifier::from_str("same-stream-alias").unwrap();
+    let alias_target = RequestTarget::Partition(PartitionTarget {
+        stream_id: &alias,
+        topic_id: &f.topic_id,
+        partition_id: PARTITION_ID,
+        context: Some(PartitionContext::default()),
+    });
+    assert!(
+        matches!(f.call(STORE_CONSUMER_OFFSET_CODE, alias_target).await,
+    Err(IggyError::PartitionLaneBlocked(partition, operation))
+    if partition == PARTITION_ID && operation == operation_id)
+    );
+}
+
 /// A zero store names the history of the stale route, which the server refuses. The next
 /// store looks the route up again and waits in the lane of the new history.
 #[tokio::test(start_paused = true)]
@@ -658,7 +705,11 @@ async fn given_a_stale_alias_route_when_a_zero_context_store_is_refused_should_b
         .script(&endpoint(PRIMARY), FETCH_MESSAGES_CODE, [Answer::Silence]);
     let fetched = f
         .driver
-        .fetch_messages(&fetch([PARTITION_ID], true, WirePollingStrategy::offset(0)))
+        .fetch_messages(&fetch(
+            [PARTITION_ID],
+            true,
+            &WirePollingStrategy::offset(0),
+        ))
         .await;
     let operation_id = f.cluster.received(FETCH_MESSAGES_CODE)[0].header.request;
     assert!(matches!(fetched,
@@ -732,7 +783,7 @@ async fn given_a_context_without_an_incarnation_when_sent_should_name_the_route_
                 code,
                 [Answer::Refuse(IggyError::TransientNotAccepted)],
             );
-            let poll = f.poll(auto_commit, WirePollingStrategy::offset(0));
+            let poll = poll_request(auto_commit, WirePollingStrategy::offset(0));
             let answered = match code {
                 GET_CONSUMER_OFFSET_CODE => f.call(code, f.partition(Some(context))).await,
                 POLL_MESSAGES_CODE => f.driver.poll(&poll, Some(context)).await,
@@ -779,14 +830,14 @@ async fn given_a_filled_context_when_the_route_changes_should_keep_the_first_inc
 async fn given_a_route_without_an_incarnation_when_looked_up_should_retry_until_one_names_a_history()
  {
     let f = Fixture::new().await;
-    let unready = PartitionRouteResponse {
+    let unready = PartitionEpochRouteResponse {
         incarnation: 0,
         ..ROUTE
     };
     for replica in 0..REPLICAS {
         f.cluster.script(
             &endpoint(replica),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(unready)],
         );
     }
@@ -798,13 +849,16 @@ async fn given_a_route_without_an_incarnation_when_looked_up_should_retry_until_
         )
         .await;
 
-    let stores = f.cluster.received(STORE_CONSUMER_OFFSET_CODE);
+    let store_requests = f.cluster.received(STORE_CONSUMER_OFFSET_CODE);
     assert_eq!(
-        stores.iter().map(stamped_context).collect::<Vec<_>>(),
+        store_requests
+            .iter()
+            .map(stamped_context)
+            .collect::<Vec<_>>(),
         [FILLED]
     );
     assert_eq!(
-        f.cluster.count(GET_PARTITION_ROUTE_CODE),
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
         usize::from(REPLICAS) + 1,
         "each replica answered without an incarnation once"
     );
@@ -837,7 +891,11 @@ async fn given_a_fetch_reply_after_session_reset_when_classified_should_preserve
                     body,
                 }],
             );
-            let request = fetch([STAYED, PARTITION_ID], true, WirePollingStrategy::offset(0));
+            let request = fetch(
+                [STAYED, PARTITION_ID],
+                true,
+                &WirePollingStrategy::offset(0),
+            );
             let (result, ()) = tokio::join!(f.driver.fetch_sections(&request), async {
                 eventually("the fetch reached the old session", || {
                     f.cluster.count(FETCH_MESSAGES_CODE) == 1
@@ -908,7 +966,7 @@ async fn given_partial_uncertain_fetch_sections_when_decoded_should_preserve_hea
             .fetch_sections(&fetch(
                 [STAYED, PARTITION_ID],
                 true,
-                WirePollingStrategy::offset(0),
+                &WirePollingStrategy::offset(0),
             ))
             .await
             .unwrap();
@@ -945,7 +1003,7 @@ async fn given_a_fetch_with_one_next_target_when_it_waits_should_hold_only_the_l
     let mut request = fetch(
         [STAYED, PARTITION_ID],
         false,
-        WirePollingStrategy::offset(0),
+        &WirePollingStrategy::offset(0),
     );
     request.targets[0].strategy = WirePollingStrategy::next();
     let mut parked = Box::pin(f.driver.fetch_messages(&request));
@@ -999,7 +1057,7 @@ async fn given_definitive_section_refusals_of_a_committing_fetch_when_decoded_sh
             .fetch_sections(&fetch(
                 [STAYED, PARTITION_ID],
                 true,
-                WirePollingStrategy::offset(0),
+                &WirePollingStrategy::offset(0),
             ))
             .await
             .unwrap();
@@ -1030,7 +1088,7 @@ async fn given_a_malformed_committing_fetch_table_when_returned_should_retain_al
             .fetch_messages(&fetch(
                 [STAYED, PARTITION_ID],
                 true,
-                WirePollingStrategy::offset(0),
+                &WirePollingStrategy::offset(0),
             ))
             .await;
         let operation_id = f.cluster.received(FETCH_MESSAGES_CODE)[0].header.request;
@@ -1091,7 +1149,7 @@ async fn given_fetch_refusals_when_classified_should_keep_only_unknown_progress_
             .fetch_messages(&fetch(
                 [STAYED, PARTITION_ID],
                 true,
-                WirePollingStrategy::offset(0),
+                &WirePollingStrategy::offset(0),
             ))
             .await;
         let operation_id = f.cluster.received(FETCH_MESSAGES_CODE)[0].header.request;
@@ -1157,7 +1215,11 @@ async fn given_proved_fetch_sections_when_records_fail_to_decode_should_leave_re
     );
     let sections = f
         .driver
-        .fetch_sections(&fetch([PARTITION_ID], true, WirePollingStrategy::offset(0)))
+        .fetch_sections(&fetch(
+            [PARTITION_ID],
+            true,
+            &WirePollingStrategy::offset(0),
+        ))
         .await
         .unwrap();
     assert!(sections[0].decode().is_err());
@@ -1173,7 +1235,11 @@ async fn given_proved_fetch_sections_when_records_fail_to_decode_should_leave_re
         );
         let sections = f
             .driver
-            .fetch_sections(&fetch([PARTITION_ID], true, WirePollingStrategy::offset(0)))
+            .fetch_sections(&fetch(
+                [PARTITION_ID],
+                true,
+                &WirePollingStrategy::offset(0),
+            ))
             .await
             .unwrap();
         assert_eq!(sections[0].status.as_ref().unwrap_err().as_code(), status);
@@ -1205,11 +1271,7 @@ async fn given_a_lost_fetch_reply_when_retrying_should_resend_only_a_fetch_that_
 
             let result = f
                 .driver
-                .fetch_messages(&fetch(
-                    [STAYED, PARTITION_ID],
-                    auto_commit,
-                    strategy.clone(),
-                ))
+                .fetch_messages(&fetch([STAYED, PARTITION_ID], auto_commit, &strategy))
                 .await;
 
             let fetches = f.cluster.received(FETCH_MESSAGES_CODE);
@@ -1265,7 +1327,7 @@ async fn given_a_fetch_in_flight_when_offsets_of_its_targets_change_should_hold_
         let f = Fixture::new().await;
         f.cluster
             .script(&endpoint(PRIMARY), FETCH_MESSAGES_CODE, [Answer::Silence]);
-        let request = fetch([STAYED, PARTITION_ID], auto_commit, strategy);
+        let request = fetch([STAYED, PARTITION_ID], auto_commit, &strategy);
         let mut fetched = Box::pin(f.driver.fetch_messages(&request));
         tokio::select! {
             result = &mut fetched => panic!("the unanswered fetch returned: {result:?}"),
@@ -1286,12 +1348,12 @@ async fn given_a_fetch_in_flight_when_offsets_of_its_targets_change_should_hold_
                 }),
             )
         };
-        let mut stores = Box::pin(futures::future::join_all([
+        let mut pending_stores = Box::pin(futures::future::join_all([
             store(STAYED),
             store(PARTITION_ID),
         ]));
 
-        let stored = timeout(CALLER_TIMEOUT, &mut stores).await;
+        let stored = timeout(CALLER_TIMEOUT, &mut pending_stores).await;
 
         if progress {
             assert!(
@@ -1300,7 +1362,7 @@ async fn given_a_fetch_in_flight_when_offsets_of_its_targets_change_should_hold_
             );
             assert_eq!(f.cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
             drop(fetched);
-            for stored in stores.await {
+            for stored in pending_stores.await {
                 if auto_commit {
                     assert!(matches!(stored, Err(IggyError::PartitionLaneBlocked(..))));
                 } else {
@@ -1343,7 +1405,7 @@ async fn given_a_retained_offset_mutation_of_a_target_when_a_progress_fetch_ente
     ] {
         let fetched = f
             .driver
-            .fetch_messages(&fetch([STAYED, PARTITION_ID], auto_commit, strategy))
+            .fetch_messages(&fetch([STAYED, PARTITION_ID], auto_commit, &strategy))
             .await;
         assert!(
             matches!(
@@ -1360,7 +1422,7 @@ async fn given_a_retained_offset_mutation_of_a_target_when_a_progress_fetch_ente
         .fetch_messages(&fetch(
             [STAYED, PARTITION_ID],
             false,
-            WirePollingStrategy::offset(0),
+            &WirePollingStrategy::offset(0),
         ))
         .await
         .expect("a fetch that moves no consumer takes no lane");
@@ -1369,7 +1431,7 @@ async fn given_a_retained_offset_mutation_of_a_target_when_a_progress_fetch_ente
         .fetch_messages(&fetch(
             [STAYED, PARTITION_ID],
             true,
-            WirePollingStrategy::offset(0),
+            &WirePollingStrategy::offset(0),
         ))
         .await
         .unwrap();
@@ -1394,14 +1456,16 @@ async fn given_89_for_a_fetch_or_one_of_its_sections_when_settled_should_mark_th
     for refusal in stale_route_refusals {
         let whole_request = refusal.is_none();
         let f = Fixture::new().await;
-        let answer = match &refusal {
-            None => Answer::Refuse(IggyError::NotPrimary),
-            Some(refusal) => fetched_body(&[
-                (STAYED, STATUS_OK),
-                (PARTITION_ID, IggyError::NotPrimary.as_code()),
-                (REFUSED, refusal.as_code()),
-            ]),
-        };
+        let answer = refusal.as_ref().map_or_else(
+            || Answer::Refuse(IggyError::NotPrimary),
+            |refusal| {
+                fetched_body(&[
+                    (STAYED, STATUS_OK),
+                    (PARTITION_ID, IggyError::NotPrimary.as_code()),
+                    (REFUSED, refusal.as_code()),
+                ])
+            },
+        );
         f.cluster
             .script(&endpoint(PRIMARY), FETCH_MESSAGES_CODE, [answer]);
 
@@ -1410,7 +1474,7 @@ async fn given_89_for_a_fetch_or_one_of_its_sections_when_settled_should_mark_th
             .fetch_messages(&fetch(
                 [STAYED, PARTITION_ID, REFUSED],
                 false,
-                WirePollingStrategy::offset(0),
+                &WirePollingStrategy::offset(0),
             ))
             .await;
 

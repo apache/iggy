@@ -60,10 +60,11 @@ pub fn start_stamp() -> FileStamp {
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&since_epoch.as_nanos().to_le_bytes());
-    hasher.update(&std::process::id().to_le_bytes());
-    FileStamp::from(hasher.finalize())
+    let hash = blake3::Hasher::new()
+        .update(&since_epoch.as_nanos().to_le_bytes())
+        .update(&std::process::id().to_le_bytes())
+        .finalize();
+    FileStamp::from(hash)
 }
 
 /// The first 16 hexadecimal digits of a BLAKE3 hash, for the names of the cached files. The stamp of
@@ -77,9 +78,10 @@ impl FileStamp {
     }
 
     pub fn of_file(path: &Path) -> io::Result<Self> {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(File::open(path)?)?;
-        Ok(Self::from(hasher.finalize()))
+        let hash = blake3::Hasher::new()
+            .update_reader(File::open(path)?)?
+            .finalize();
+        Ok(Self::from(hash))
     }
 }
 
@@ -143,16 +145,16 @@ impl EmbedCache {
             _temp_dir: None,
         };
         remove_files(&cache.dir, &cache.evict());
-        let index = cache.index();
+        let locked = cache.index();
         info!(
             "Embed cache: {} files, {} of {} bytes in {}, build stamp {}",
-            index.files.len(),
-            index.total_bytes,
+            locked.files.len(),
+            locked.total_bytes,
             cache.max_bytes,
             cache.dir.display(),
             cache.build
         );
-        drop(index);
+        drop(locked);
         Ok(cache)
     }
 
@@ -203,7 +205,8 @@ impl EmbedCache {
             return turn;
         }
         let turn = Arc::new(AsyncMutex::new(()));
-        turns.insert(name.to_owned(), Arc::downgrade(&turn));
+        // A turn of `name` that is still here is dead, so replacing it leaves no request behind.
+        let _: Option<Weak<AsyncMutex<()>>> = turns.insert(name.to_owned(), Arc::downgrade(&turn));
         turn
     }
 
@@ -436,7 +439,7 @@ fn store_file(dir: &Path, name: &str, file: &[u8]) -> io::Result<()> {
     let mut temp_file = NamedTempFile::new_in(dir)?;
     temp_file.write_all(file)?;
     temp_file.as_file().sync_all()?;
-    temp_file.persist(dir.join(name))?;
+    let _: File = temp_file.persist(dir.join(name))?;
     Ok(())
 }
 
@@ -487,7 +490,13 @@ impl EmbedCache {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+pub mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -522,7 +531,7 @@ pub(crate) mod tests {
         stamped_name(TEST_BUILD, name)
     }
 
-    pub(crate) fn names_in(dir: &Path) -> Vec<String> {
+    pub fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .expect("the cache directory is readable")
             .map(|entry| {

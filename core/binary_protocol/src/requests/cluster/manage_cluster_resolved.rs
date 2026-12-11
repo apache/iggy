@@ -31,6 +31,7 @@ use bytes::{BufMut, BytesMut};
 pub struct ManageClusterResolvedRequest {
     /// Bit `n` for node `n` of the static roster.
     pub static_roster: u32,
+    /// The client request as it was sent.
     pub request: ManageClusterRequest,
 }
 

@@ -32,6 +32,10 @@ pub struct WebSocketClient {
 }
 
 impl Default for WebSocketClient {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the default config takes the tungstenite buffer sizes, whose write limit is above the write buffer"
+    )]
     fn default() -> Self {
         Self::create(Arc::new(WebSocketClientConfig::default())).unwrap()
     }

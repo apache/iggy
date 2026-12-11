@@ -41,7 +41,7 @@ async fn given_a_full_client_when_a_consumer_poll_expires_should_release_its_con
         POLL_MESSAGES_DEFERRED_CODE,
         [Answer::Silence],
     );
-    let poll = fixture.poll(false, WirePollingStrategy::first());
+    let poll = poll_request(false, WirePollingStrategy::first());
     let options = DeferredPollOptions::default();
     let mut parked = Box::pin(fixture.driver.poll_with_options(&poll, None, Some(options)));
     tokio::select! {
@@ -91,12 +91,12 @@ async fn given_no_session_when_a_raw_deferred_call_needs_a_route_should_end_with
         Arc::new(SessionOwner::new(AutoLogin::Disabled)),
     ));
     f.driver.links.connect().await.unwrap();
-    assert!(f.driver.links.ready_replicas().is_empty());
+    assert_eq!(f.driver.links.ready_replicas(), Vec::<u8>::new());
     for (code, payload) in [
-        (POLL_MESSAGES_DEFERRED_CODE, f.deferred_poll()),
+        (POLL_MESSAGES_DEFERRED_CODE, deferred_poll_body()),
         (
             FETCH_MESSAGES_CODE,
-            fetch([PARTITION_ID], false, WirePollingStrategy::next()).to_bytes(),
+            fetch([PARTITION_ID], false, &WirePollingStrategy::next()).to_bytes(),
         ),
     ] {
         let result = timeout(RECOVERY_TIMEOUT, f.driver.send_raw(code, payload, None))
@@ -104,7 +104,7 @@ async fn given_no_session_when_a_raw_deferred_call_needs_a_route_should_end_with
             .expect("the call must not wait for its deadline");
         assert_eq!(result, Err(IggyError::Unauthenticated), "{code}");
     }
-    assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,7 +134,7 @@ async fn given_a_bound_session_without_credentials_when_its_replicas_bind_again_
     .await;
     let mut poll = Box::pin(f.driver.send_raw(
         POLL_MESSAGES_DEFERRED_CODE,
-        f.deferred_poll(),
+        deferred_poll_body(),
         None,
     ));
 
@@ -178,7 +178,7 @@ async fn given_one_deadline_when_lane_wait_lookups_and_attempts_run_should_never
     assert_eq!(second.unwrap_err(), IggyError::TransientNotAccepted);
     assert!(elapsed <= OPERATION_TIMEOUT, "{elapsed:?}");
     assert!(
-        elapsed >= OPERATION_TIMEOUT - RETRY_BACKOFF_MAX,
+        elapsed >= OPERATION_TIMEOUT.checked_sub(RETRY_BACKOFF_MAX).unwrap(),
         "{elapsed:?}"
     );
     let sends = f.sends();
@@ -599,7 +599,7 @@ async fn given_a_detached_replica_when_polling_should_rebind_and_continue_the_sa
 
         fixture
             .driver
-            .poll(&fixture.poll(auto_commit, strategy), None)
+            .poll(&poll_request(auto_commit, strategy), None)
             .await
             .unwrap();
 
@@ -620,13 +620,13 @@ async fn given_a_detached_replica_when_looking_up_a_route_should_try_another_rea
     let binds = fixture.cluster.count(BIND_SESSION_CODE);
     fixture.cluster.script(
         &endpoint(0),
-        GET_PARTITION_ROUTE_CODE,
+        GET_PARTITION_EPOCH_ROUTE_CODE,
         [Answer::Refuse(IggyError::Unauthenticated)],
     );
 
     fixture
         .driver
-        .poll(&fixture.poll(false, WirePollingStrategy::first()), None)
+        .poll(&poll_request(false, WirePollingStrategy::first()), None)
         .await
         .unwrap();
 
@@ -635,7 +635,7 @@ async fn given_a_detached_replica_when_looking_up_a_route_should_try_another_rea
     })
     .await;
     assert_eq!(fixture.cluster.count(POLL_MESSAGES_CODE), 1);
-    assert!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE) > 1);
+    assert!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > 1);
     assert_eq!(fixture.driver.session.fence(), fence);
     assert_eq!(fixture.cluster.count(LOGIN_REGISTER_CODE), 1);
 }
@@ -689,9 +689,12 @@ async fn given_a_deleted_user_when_a_read_reauthenticates_should_fail_before_the
             };
             let read = driver.send(GET_STREAMS_CODE, Bytes::new(), RequestTarget::Metadata);
 
-            let (result, ()) = timeout(RECOVERY_TIMEOUT, async { tokio::join!(read, release) })
-                .await
-                .expect("a rejected sign-in must end the read before its deadline");
+            let (result, ()) = timeout(
+                RECOVERY_TIMEOUT,
+                Box::pin(async { tokio::join!(read, release) }),
+            )
+            .await
+            .expect("a rejected sign-in must end the read before its deadline");
 
             assert_eq!(
                 result,
@@ -743,22 +746,25 @@ async fn given_a_raw_call_waiting_for_the_first_sign_in_when_the_server_rejects_
     let driver = OperationDriver::new(links(&cluster, &endpoint(0), policy()));
     let registering = || cluster.count(LOGIN_REGISTER_CODE) == 1;
 
-    let (connect, read, ()) = timeout(RECOVERY_TIMEOUT, async {
-        tokio::join!(
-            driver.links.connect(),
-            async {
-                eventually("the sign-in reaches the server", registering).await;
-                driver
-                    .send(GET_STREAMS_CODE, Bytes::new(), RequestTarget::Metadata)
-                    .await
-            },
-            async {
-                eventually("the sign-in reaches the server", registering).await;
-                sleep(CALLER_TIMEOUT).await;
-                cluster.held_registers.lock().unwrap().clear();
-            }
-        )
-    })
+    let (connect, read, ()) = timeout(
+        RECOVERY_TIMEOUT,
+        Box::pin(async {
+            tokio::join!(
+                driver.links.connect(),
+                async {
+                    eventually("the sign-in reaches the server", registering).await;
+                    driver
+                        .send(GET_STREAMS_CODE, Bytes::new(), RequestTarget::Metadata)
+                        .await
+                },
+                async {
+                    eventually("the sign-in reaches the server", registering).await;
+                    sleep(CALLER_TIMEOUT).await;
+                    cluster.held_registers.lock().unwrap().clear();
+                }
+            )
+        }),
+    )
     .await
     .expect("a rejected sign-in must end the waiting read before its deadline");
 
@@ -831,7 +837,7 @@ async fn given_a_first_attempt_when_a_reply_rejects_it_with_stale_client_should_
         (
             SEND_MESSAGES_CODE,
             0,
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             refused.clone(),
         ),
         (GET_STREAMS_CODE, 0, GET_STREAMS_CODE, refused),

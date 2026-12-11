@@ -16,10 +16,16 @@
 // under the License.
 
 mod delete_consumer_offset;
+/// `GetGeoPositions`, code 125: the consumer positions of one log of a `geo_link` topic.
+pub mod geo_positions;
+/// `GetConsumerOffset`, code 120. An empty reply means that no offset is stored.
 pub mod get_consumer_offset;
 mod store_consumer_offset;
 
 pub use super::EmptyResponse;
 pub use delete_consumer_offset::DeleteConsumerOffsetResponse;
+pub use geo_positions::{
+    GeoHolder, GeoPartitionPositions, GeoPositionEntry, GeoPositionValue, GeoPositionsResponse,
+};
 pub use get_consumer_offset::ConsumerOffsetResponse;
 pub use store_consumer_offset::StoreConsumerOffsetResponse;

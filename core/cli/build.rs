@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Build script: defines the `secret_service_keyring` and `keyring_supported`
+//! cfg aliases that select the keyring backend of the login session.
+
 #![recursion_limit = "256"]
 
 fn main() {

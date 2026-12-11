@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod client;
+mod client_info;
 mod config;
 mod consumer;
 mod durability;
@@ -43,6 +44,7 @@ mod user_headers;
 use client::{
     ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
 };
+use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
     TcpReconnectionConfig, WebSocketConfig, WebSocketFramingConfig, WebSocketReconnectionConfig,
@@ -86,7 +88,9 @@ use snapshot::{SnapshotCompression, SystemSnapshotType};
 use stats::{CacheMetrics, CacheMetricsKey, Stats};
 use stream::{Stream, StreamDetails};
 use topic::{IggyExpiry, MaxTopicSize, Partition, Topic, TopicDetails};
-use user::{IdentityInfo, TokenInfo, UserInfo, UserInfoDetails, UserStatus};
+use user::{
+    IdentityInfo, PersonalAccessTokenInfo, TokenInfo, UserInfo, UserInfoDetails, UserStatus,
+};
 use user_headers::{HeaderKey, HeaderValue, UserHeaders};
 
 /// Python client for Apache Iggy, the persistent message streaming platform.
@@ -162,6 +166,7 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<UserStatus>()?;
     m.add_class::<UserInfo>()?;
     m.add_class::<UserInfoDetails>()?;
+    m.add_class::<PersonalAccessTokenInfo>()?;
     m.add_class::<UserHeaders>()?;
     m.add_class::<HeaderKey>()?;
     m.add_class::<HeaderValue>()?;
@@ -214,5 +219,8 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MetadataSessionClosed>()?;
     m.add_class::<MetadataUnknownChange>()?;
     m.add_class::<MetadataUnknownItem>()?;
+    m.add_class::<ClientInfo>()?;
+    m.add_class::<ClientInfoDetails>()?;
+    m.add_class::<ConsumerGroupInfo>()?;
     Ok(())
 }

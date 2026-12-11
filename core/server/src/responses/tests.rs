@@ -34,6 +34,7 @@ use iggy_common::{
 };
 use metadata::permissioner::Permissioner;
 use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot, RestoreSnapshotInPlace};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::Partition;
 use metadata::stm::{StateHandler, StateMachine as _};
 use std::str::FromStr;
@@ -145,8 +146,8 @@ fn given_one_unreadable_stream_and_topic_when_listing_should_serve_the_rest() {
     }
     let mut hidden = Stream::new(Arc::from("hidden"), created_at);
     hidden.options = unreadable();
-    let readable_slot = streams.items.insert(Arc::new(readable));
-    let hidden_slot = streams.items.insert(Arc::new(hidden));
+    let readable_slot = streams.items.insert(Arc::new(readable), WITHOUT_OP);
+    let hidden_slot = streams.items.insert(Arc::new(hidden), WITHOUT_OP);
 
     let names = |names: Vec<&WireName>| -> Vec<String> {
         names.iter().map(|name| name.as_str().to_owned()).collect()
@@ -282,6 +283,7 @@ fn partition_response_lists_members_and_the_reported_ones_in_sync() {
     let report = |in_sync_nodes| PartitionStatusEntry {
         namespace: IggyNamespace::new(0, 0, 0).inner(),
         created_revision: 0,
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -593,7 +595,7 @@ fn topic_with_partitions(count: usize) -> StreamsInner {
         .map(|id| Partition::new(id, id as u64, created_at, 0, 0))
         .collect();
     stream.topics.insert(topic);
-    streams.items.insert(Arc::new(stream));
+    streams.items.insert(Arc::new(stream), WITHOUT_OP);
     streams
 }
 

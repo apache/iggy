@@ -312,6 +312,8 @@ where
             || !consensus.is_normal()
             || consensus.is_transferring()
             || self.refuses_prepares()
+            || self.handover_drain.is_some()
+            || self.open_cut().is_some()
         {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -440,6 +442,11 @@ where
             .ok_or(IggyError::TransientNotAccepted)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`prepare_head` and `prepare_tail` read the front and the back of the same \
+                  `prepare_queue`, borrowed for the whole closure, so a head means a tail"
+    )]
     pub(super) fn consumer_offset_is_blocked(
         &self,
         kind: ConsumerKind,

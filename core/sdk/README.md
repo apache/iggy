@@ -47,13 +47,16 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 Run from your application crate. Use a release compatible with your server; for
 unreleased changes, build the SDK and server from the same source checkout.
 
-This checkout requires matching servers and SDKs with fresh storage. Older data
+This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
 Mixed versions and rolling upgrades are unsupported. Binary clients share one
-logical session across replica links using BindSession (15) and discover
-partition primaries with GetPartitionRoute (105). The minimum binary protocol
-version is 0.12.3. Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients
+logical session across replica links using BindSession (15). The SDK signs in
+with protocol 0.12.3. When the server advertises 0.12.4, the SDK binds the
+session with 0.12.4 and bit 30 set and discovers partition primaries with
+GetPartitionEpochRoute (110). Against a 0.12.3 server it uses
+GetPartitionRoute (105). The binary protocol version is 0.12.4 and the minimum
+is 0.12.3. Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients
 use server-side forwarding.
 
 ```bash

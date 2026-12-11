@@ -16,8 +16,11 @@
 // under the License.
 
 use super::{
-    IggyMetadata, IggySnapshot, InstallOutcome, StateTransferOffer, StateTransferUnavailable,
-    StreamsFrontend, metadata_wal_head, split_trailer, verify_state_transfer_manifest,
+    IggyMetadata, IggySnapshot, InstallOutcome, OFFER_BYTES_PAST_LIMIT, OFFER_FIXED_ARTIFACTS,
+    OFFER_SEGMENTS_MAX, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator,
+    StateTransferOffer, StateTransferUnavailable, StreamsFrontend, WrittenFile,
+    is_passing_read_error, metadata_wal_head, refuse_bytes_past_receiver_limit, split_trailer,
+    verified_artifact, verify_state_transfer_manifest,
 };
 use crate::stm::StateMachine;
 use crate::stm::snapshot::{
@@ -37,7 +40,10 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
-use tracing::warn;
+use super::segments::{fold_segment_payloads, listed_segment_payload_in_steps};
+use crate::stm::segment::{SegmentCounts, StreamSegmentRef};
+use std::path::Path;
+use tracing::{error, warn};
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
 where
@@ -64,6 +70,27 @@ where
     /// trailer of its own -- shipping the sealed file grows `snapshot.bin` by
     /// one trailer per transfer generation and leaves it byte-shape-different
     /// from a locally checkpointed one.
+    ///
+    /// A snapshot that lists segment files is served with the payload of each
+    /// file, in list order, verified and stripped the same way. The list is
+    /// the recorded one while `snapshot.bin` is the root of the last recorded
+    /// checkpoint. A root write that fails after its rename leaves a newer
+    /// root on disk with the record stale. That root is served with the list
+    /// that it holds, never with the recorded one. Its files are on disk: no
+    /// segment file that it can list is removed while the root on disk is
+    /// unknown. A listed file that is absent or is not the listed file
+    /// refuses the offer, until the next checkpoint writes every stream to
+    /// new files. A read that fails with a passing error refuses only the
+    /// offer that made it, see `is_passing_read_error`. A list longer than a
+    /// state manifest holds refuses the offer before any listed file is read.
+    ///
+    /// A list with a file past what a receiver takes refuses the offer before
+    /// any listed file is read too. So does a list whose files sum past that
+    /// limit together with the root, and an offer whose artifacts sum past it
+    /// once it is built. The limits are
+    /// [`consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX`] and
+    /// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`]. Such a
+    /// refusal leaves the list as it is: the next checkpoint builds on it.
     ///
     /// The snapshot may be stale, which costs nothing: the receiver
     /// journal-repairs `(snapshot_seq, commit_max]` afterwards through the
@@ -97,7 +124,6 @@ where
     ///
     /// # Errors
     /// [`StateTransferUnavailable`] naming why this replica cannot serve.
-    #[allow(clippy::future_not_send)]
     pub async fn state_transfer_offer(
         &self,
     ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
@@ -125,66 +151,225 @@ where
         let path = coordinator.snapshot_path();
         let generation = self.snapshot_generation.get();
         let read = coordinator.io.read(&path).await;
-        // Every await is behind this point, so nothing below can see a replacement.
+        // A move of the generation is checked after every await and ahead of
+        // what the await returned: a file that a checkpoint removed must read
+        // as a replacement, not as damage.
         if self.snapshot_generation.get() != generation {
             return Err(StateTransferUnavailable::SnapshotReplaced);
         }
-        let sealed = read.map_err(|source| {
+        let mut root = read.map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 StateTransferUnavailable::NoSnapshot
             } else {
                 StateTransferUnavailable::SnapshotUnreadable(source.into())
             }
         })?;
+        let (payload, checksum) =
+            split_trailer(&root).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
+        let segments = self.offer_segments(coordinator, consensus.replica(), payload, checksum)?;
+        // The op still comes from the file, and only its leading fields are
+        // read. A full decode stalls shard 0 for as long as the catalog is
+        // large, and only a writer bug produces a payload with a valid trailer
+        // that does not decode. Each receiver decodes the whole snapshot at the
+        // start of `install_state_transfer`, before it moves any state, and
+        // refuses it there.
+        let snapshot_seq =
+            peek_sequence_number(payload).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
+        let payload_len = payload.len();
+        root.truncate(payload_len);
+        let snapshot_artifact = (
+            verified_artifact(
+                consensus::artifact_kind::METADATA_SNAPSHOT,
+                snapshot_seq,
+                &root,
+                checksum,
+            ),
+            Rc::new(root),
+        );
+        let segment_artifacts = self
+            .offer_segment_artifacts(
+                coordinator,
+                consensus.replica(),
+                &path,
+                &segments,
+                generation,
+            )
+            .await?;
+        // Every await is behind this point, so the frontiers below are one read.
         if !is_caught_up_primary_except_barrier(consensus) {
             return Err(StateTransferUnavailable::NotCaughtUpPrimary);
         }
-        // Verifies the trailer and hands back the payload alone.
-        let (payload, _) =
-            split_trailer(&sealed).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
-        // Still read from the file rather than off `last_checkpoint()`: the writer
-        // renames before the parent-dir fsync, so a DirSync failure leaves the new
-        // file live with that cell stale, and the offer would then under-advertise
-        // the frontier it is actually shipping.
-        //
-        // Only the leading fields are read. A full decode stalls shard 0 for as
-        // long as the catalog is large, and only a writer bug produces a payload
-        // with a valid trailer that does not decode. Each receiver decodes the
-        // whole snapshot at the start of `install_state_transfer`, before it moves
-        // any state, and refuses it there.
-        let snapshot_seq =
-            peek_sequence_number(payload).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
 
         let commit_op = consensus.commit_min();
         let table = self.client_table.borrow().encode();
-        let offer = Rc::new(StateTransferOffer {
+        let table_artifact = (
+            consensus::StateArtifact::for_bytes(
+                consensus::artifact_kind::CLIENT_TABLE,
+                commit_op,
+                &table,
+            ),
+            Rc::new(table),
+        );
+        let fixed_artifacts: [_; OFFER_FIXED_ARTIFACTS] = [snapshot_artifact, table_artifact];
+        let new_offer = Rc::new(StateTransferOffer {
             commit_op,
             snapshot_seq,
-            artifacts: vec![
-                (
-                    consensus::StateArtifact::for_bytes(
-                        consensus::artifact_kind::METADATA_SNAPSHOT,
-                        snapshot_seq,
-                        payload,
-                    ),
-                    Rc::new(payload.to_vec()),
-                ),
-                (
-                    consensus::StateArtifact::for_bytes(
-                        consensus::artifact_kind::CLIENT_TABLE,
-                        commit_op,
-                        &table,
-                    ),
-                    Rc::new(table),
-                ),
-            ],
+            artifacts: fixed_artifacts
+                .into_iter()
+                .chain(segment_artifacts)
+                .collect(),
         });
-        *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
+        // The root and the listed files passed this limit ahead of the reads
+        // of the files. A receiver counts the client table too, and only here
+        // is its length known.
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            new_offer.total_len(),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
+        *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&new_offer));
         let mut served = self.served_offers.borrow_mut();
         served.retain(|offer| offer.strong_count() > 0);
-        served.push(Rc::downgrade(&offer));
+        served.push(Rc::downgrade(&new_offer));
         drop(served);
-        Ok(offer)
+        Ok(new_offer)
+    }
+
+    /// The segment files that a state transfer offer ships with the root
+    /// whose payload is `payload`, for [`Self::state_transfer_offer`]. Refuses
+    /// a list that a state manifest or a receiver cannot take, ahead of every
+    /// read of a listed file.
+    fn offer_segments(
+        &self,
+        coordinator: &SnapshotCoordinator<M>,
+        replica_id: u8,
+        payload: &[u8],
+        checksum: u128,
+    ) -> Result<Vec<StreamSegmentRef>, StateTransferUnavailable> {
+        // The recorded list is the list of this file only when the file is the
+        // recorded root. The writer renames before it persists the directory,
+        // so a failure of that last step leaves a newer root on disk with the
+        // record stale. That root goes out with the list that it holds. Its
+        // files are on disk: while the root on disk is unknown, no segment
+        // file that it can list is removed. Only this state pays for a full
+        // decode of the root. It is rare, and a refusal would last until the
+        // next root write, which a quiet group never makes.
+        //
+        // A write in flight sets the flag too, and its root is not yet the
+        // state of this replica. So that root stays refused while a holder of
+        // `checkpoint_lock` runs.
+        let segments = if checksum == coordinator.last_checkpoint().1 {
+            coordinator.checkpoint_segments.borrow().clone()
+        } else if coordinator.root_on_disk_unknown.get() && !self.checkpoint_running() {
+            MetadataSnapshot::decode_root(payload)
+                .map_err(StateTransferUnavailable::SnapshotUnreadable)?
+                .streams
+                .map_or_default(|streams| streams.segments)
+        } else {
+            return Err(StateTransferUnavailable::SnapshotReplaced);
+        };
+        // The manifest encoder panics past its entry limit.
+        if segments.len() > OFFER_SEGMENTS_MAX {
+            return Err(StateTransferUnavailable::SnapshotUnreadable(
+                SnapshotError::InvalidState(
+                    "a root lists more segment files than a state transfer can ship",
+                ),
+            ));
+        }
+        // Ahead of every read of a listed file: a list past a receiver limit
+        // would be read and cached whole for an offer that no replica takes.
+        // The root is read by now, so it counts toward the total.
+        let (largest_listed, listed_bytes) = segments
+            .iter()
+            .map(|segment| segment.len.saturating_sub(SNAPSHOT_TRAILER_LEN as u64))
+            .fold((0u64, 0u64), |(largest, total), payload_len| {
+                (largest.max(payload_len), total.saturating_add(payload_len))
+            });
+        refuse_bytes_past_receiver_limit(
+            replica_id,
+            largest_listed,
+            consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX,
+            "a root lists a segment file larger than a state transfer receiver takes",
+        )?;
+        refuse_bytes_past_receiver_limit(
+            replica_id,
+            listed_bytes.saturating_add(payload.len() as u64),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
+        Ok(segments)
+    }
+
+    /// Read each file of `segments`, the list of the root at `root_path`, and
+    /// return the manifest entry and the payload of each, in list order. Each
+    /// file is hashed in steps, see [`listed_segment_payload_in_steps`], so a
+    /// stall follows from the step and not from the size of the file.
+    ///
+    /// # Errors
+    /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
+    /// generation is not `generation`, which is checked after every await.
+    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that does
+    /// not read or is not the listed file. An error line names that file, and
+    /// `coordinator` records it, so the root of the next checkpoint lists
+    /// none of the old files. A read that failed with a passing error is not
+    /// recorded, see [`is_passing_read_error`].
+    async fn offer_segment_artifacts(
+        &self,
+        coordinator: &SnapshotCoordinator<M>,
+        replica_id: u8,
+        root_path: &Path,
+        segments: &[StreamSegmentRef],
+        generation: u64,
+    ) -> Result<Vec<(consensus::StateArtifact, Rc<Vec<u8>>)>, StateTransferUnavailable> {
+        let io = coordinator.io;
+        let mut artifacts = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let path = root_path.with_file_name(segment.file_name());
+            let read = io.read(&path).await;
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+            let unreadable = |error: SnapshotError| {
+                if !is_passing_read_error(&error) {
+                    coordinator.listed_segment_unreadable.set(true);
+                }
+                error!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id,
+                    path = %path.display(),
+                    %error,
+                    "a listed segment file is unreadable, so the state transfer offer was refused"
+                );
+                StateTransferUnavailable::SnapshotUnreadable(error)
+            };
+            let mut file = read.map_err(|source| unreadable(source.into()))?;
+            let hashed = listed_segment_payload_in_steps(&file, segment, io, SNAPSHOT_CHUNK_BYTES)
+                .await
+                .map(<[u8]>::len);
+            // The hash yields. A file of a list that was replaced in a yield
+            // must read as a replacement, not as damage.
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+            let payload_len = hashed.map_err(unreadable)?;
+            file.truncate(payload_len);
+            artifacts.push((
+                verified_artifact(
+                    consensus::artifact_kind::METADATA_STREAM_SEGMENT,
+                    segment.id,
+                    &file,
+                    segment.checksum,
+                ),
+                Rc::new(file),
+            ));
+            io.yield_between_chunks().await;
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+        }
+        Ok(artifacts)
     }
 
     /// Refuse every later state transfer offer as
@@ -253,24 +438,39 @@ where
     /// reconciler, whose next tick finds that the restore broke its change
     /// feed and checks every partition against the committed STM.
     ///
+    /// `segment_payloads` are the payloads of the segment files that the
+    /// snapshot lists, in list order. They are empty for a snapshot that holds
+    /// its streams inline. The install writes each to a new local file and
+    /// then a root that lists those files. It never writes to a file that the
+    /// local root lists. It removes a file only when no root that can be on
+    /// disk lists it.
+    ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
     ///
     /// # Errors
-    /// [`SnapshotError`] when the snapshot bytes do not decode, the tail does
-    /// not fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
+    /// [`SnapshotError`] when the snapshot bytes do not decode, the segment
+    /// payloads are not the ones that the snapshot lists, the tail does not
+    /// fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
     /// fails, or the in-place restore is rejected. An `Err` leaves the state
     /// machine, client table and frontiers as they were. The snapshot file, the
     /// superblock record and the WAL suffix above the incoming floor can already
-    /// have moved, each in an order a restart recovers from.
+    /// have moved, each in an order a restart recovers from. A failed install
+    /// removes no segment file that a root lists or can list. It removes the
+    /// files that it wrote, unless the root on disk can be one that lists them.
     ///
     /// # Panics
     /// If called on a shard without consensus (state transfer is a shard-0
     /// concern).
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    #[expect(
+        clippy::expect_used,
+        reason = "state transfer runs only on shard 0, and shard 0 always owns the metadata \
+                  consensus"
+    )]
     pub async fn install_state_transfer(
         &self,
         snapshot_bytes: &[u8],
+        segment_payloads: Vec<Vec<u8>>,
         client_table: ClientTable,
         table_frontier: u64,
         commit_op: u64,
@@ -283,20 +483,10 @@ where
             .as_ref()
             .expect("install_state_transfer: consensus only exists on shard 0");
 
-        // Refuses a format version this build does not read, ahead of every frontier
-        // move below: the bytes come from a peer, so its build picked the shape.
-        let snapshot = IggySnapshot::decode(snapshot_bytes)?;
+        let mut snapshot = self
+            .decode_transferred_snapshot(snapshot_bytes, &segment_payloads)
+            .await?;
         let snapshot_seq = snapshot.sequence_number();
-
-        // The one place a snapshot crosses builds, so the only place the release
-        // stamp answers a question the local logs cannot.
-        tracing::info!(
-            target: "metadata::impls::metadata",
-            snapshot_seq,
-            format_version = snapshot.snapshot().version,
-            writer_release = %ProtocolVersion(snapshot.snapshot().writer_release),
-            "decoded a transferred metadata snapshot"
-        );
 
         // The descriptor gate checked the frontier that the manifest declares
         // for the snapshot, not the op of the decoded snapshot. Refuse rather
@@ -316,7 +506,7 @@ where
         // a cached offer can also lag the local table's committed protection.
         // Preliminary read, only to decide whether the gates are needed; the
         // binding decision is re-derived under them below.
-        let snapshot_ahead = snapshot_seq > consensus.commit_min();
+        let needs_install_gates = snapshot_seq > consensus.commit_min();
 
         // Serialize the whole install against a concurrent checkpoint and every
         // other WAL writer, in the documented lock order (`journal_gate`,
@@ -340,7 +530,7 @@ where
         // this path can rest on.
         //
         // `write_superblock` takes no lock of its own.
-        let _install_gates = if snapshot_ahead {
+        let _install_gates = if needs_install_gates {
             let journal_writes = self.journal_gate.acquire().await;
             let checkpoint = self.checkpoint_lock.acquire().await;
             let superblock = if self.superblock.is_some() {
@@ -380,58 +570,14 @@ where
         let mut pairing_durable = true;
         if snapshot_ahead {
             if let Some(coordinator) = &self.coordinator {
-                // The transferred snapshot REPLACES the one the superblock's
-                // `(checkpoint_op, checksum)` pairing describes, so the pairing has
-                // to move with it. Left stale it does not refuse boot -- the
-                // `checkpoint_op < snapshot_op` arm of `verify_checkpoint_pairing`
-                // reads it as a lagging local checkpoint and accepts -- which is
-                // worse than a refusal: the recorded checksum belongs to a snapshot
-                // that no longer exists, so a torn or corrupt transferred snapshot
-                // stops being detectable until some later local checkpoint happens
-                // to rewrite the pairing.
-                //
-                // Write the received bytes verbatim rather than re-encoding the
-                // decoded snapshot: the checksum below is taken over exactly the
-                // bytes that reach the file, so the pairing provably describes it.
-                // A failed earlier install can leave the durable checkpoint ahead
-                // of the STM. Replacing it with an older snapshot would make a
-                // crash before the next superblock write refuse recovery.
-                let checkpoint_op = coordinator.last_checkpoint().0;
-                if snapshot_seq < checkpoint_op {
-                    return Err(SnapshotError::InvalidState(
-                        "state transfer snapshot is older than the durable checkpoint",
-                    ));
-                }
-                // Nor may another snapshot of the durable checkpoint's op replace
-                // it: a superblock write may pair it on disk, also a write that
-                // reported an error, and another primary stamps its own
-                // `created_at`, so another checksum. The replicated state of one op
-                // is the same on every replica, so the file and its pairing stay,
-                // and the restore below still reads the received bytes.
-                // The change log is node-local, so the two snapshots can differ
-                // in its depth. A restart then loads the kept one, and a reader
-                // below its floor rebuilds from current state.
-                if snapshot_seq == checkpoint_op {
-                    tracing::info!(
-                        target: "metadata::impls::metadata",
-                        checkpoint_op,
-                        "state transfer kept the durable snapshot of its op"
-                    );
-                } else {
-                    let written = coordinator.write_snapshot(snapshot_bytes.to_vec()).await;
-                    // Also on an error, which can come after the rename.
-                    self.clear_state_transfer_offer_cache();
-                    let checksum = written?;
-                    coordinator.seed_last_checkpoint(snapshot_seq, checksum);
-                    tracing::info!(
-                        target: "metadata::impls::metadata",
-                        checkpoint_op = snapshot_seq,
-                        "state transfer recorded its checkpoint pairing"
-                    );
-                }
-                if self.superblock.is_none() {
-                    coordinator.superblock_checkpoint_op.set(snapshot_seq);
-                }
+                self.record_transferred_checkpoint(
+                    coordinator,
+                    &mut snapshot,
+                    snapshot_bytes,
+                    segment_payloads,
+                    snapshot_seq,
+                )
+                .await?;
             } else {
                 tracing::warn!(
                     target: "metadata::impls::metadata",
@@ -441,155 +587,21 @@ where
                 );
             }
 
-            let (truncate_from, remove_boundary) =
-                self.journal
-                    .as_ref()
-                    .map_or((snapshot_seq + 1, false), |journal| {
-                        let journal = journal.handle();
-                        let head = journal.last_op().unwrap_or(snapshot_seq).max(snapshot_seq);
-                        let pending = consensus
-                            .pending_view_log()
-                            .or_else(|| consensus.adopted_view_log());
-                        let log_proven = consensus.is_normal()
-                            && consensus.log_view() == consensus.view()
-                            && !consensus.view_log_unproven()
-                            && consensus.history_certified();
-                        let is_vouched = |header: &PrepareHeader| {
-                            header.checksum != CHECKSUM_UNSEALED
-                                && header.op <= consensus.sequencer().current_sequence()
-                                && (log_proven
-                                    || pending.as_ref().is_some_and(|pending| {
-                                        pending
-                                            .headers
-                                            .iter()
-                                            .chain(pending.committed_elsewhere.iter())
-                                            .any(|named| {
-                                                named.op == header.op
-                                                    && named.checksum == header.checksum
-                                            })
-                                    }))
-                        };
-                        let remove_boundary = usize::try_from(snapshot_seq)
-                            .ok()
-                            .and_then(|slot| journal.header(slot))
-                            .is_some_and(|header| !is_vouched(&header));
-                        let truncate_from = (snapshot_seq + 1..=head)
-                            .find(|op| {
-                                usize::try_from(*op)
-                                    .ok()
-                                    .and_then(|slot| journal.header(slot))
-                                    .is_none_or(|header| !is_vouched(&header))
-                            })
-                            .unwrap_or_else(|| head.saturating_add(1));
-                        if remove_boundary && truncate_from == snapshot_seq + 1 {
-                            (snapshot_seq, false)
-                        } else {
-                            (truncate_from, remove_boundary)
-                        }
-                    });
+            let (truncate_from, remove_boundary) = self.wal_truncation(consensus, snapshot_seq);
 
-            // The truncate below can remove the entry the history certificate is
-            // bound to, so the binding moves to the highest entry it keeps and
-            // reaches the superblock first, in one record with the pairing above.
-            // Bound to an entry rather than to the snapshot alone: without a
-            // coordinator the record pairs no checkpoint, and only the entry's
-            // checksum proves the binding after a restart.
-            if let Some(journal) = &self.journal {
-                let (mut op, mut checksum) = metadata_wal_head(journal.handle(), truncate_from);
-                if remove_boundary && op == snapshot_seq {
-                    (op, checksum) = metadata_wal_head(journal.handle(), snapshot_seq);
-                }
-                consensus.lower_history_certificate(truncate_from, op, checksum);
-                if remove_boundary
-                    && consensus
-                        .history_certificate()
-                        .is_some_and(|certificate| certificate.op == snapshot_seq)
-                {
-                    let (op, checksum) = metadata_wal_head(journal.handle(), snapshot_seq);
-                    consensus.lower_history_certificate(snapshot_seq, op, checksum);
-                }
-            }
-            if let Some(superblock) = self.superblock.as_ref() {
-                // Already under `_install_gates`, acquired above; re-acquiring here
-                // would deadlock on the same non-reentrant gate.
-                pairing_durable = self.write_superblock(consensus, superblock.as_ref()).await;
-                // A failed write is only DEGRADED while the durable binding survives
-                // the truncate: the snapshot on disk is the one the recorded pairing
-                // names or a newer one, and `verify_checkpoint_pairing` accepts both.
-                if !pairing_durable {
-                    if consensus.history_certificate_needs_persist() {
-                        return Err(SnapshotError::HistoryBindingNotDurable { snapshot_seq });
-                    }
-                    tracing::error!(
-                        target: "metadata::impls::metadata",
-                        snapshot_seq,
-                        commit_op,
-                        "state transfer superblock write failed; the transferred \
-                         checkpoint is not durable yet"
-                    );
-                }
-            }
-            if let Some(journal) = &self.journal {
-                // An acknowledged entry may be committed above the offered checkpoint.
-                // Keep the prefix whose identities the installed view proves, or a
-                // later DoViewChange could falsely nack it. The commit walk matches
-                // by op, so the first unvouched entry and everything above still go
-                // before the snapshot advances its floor. Appends are excluded while
-                // transferring, and the lowered binding is already durable above.
-                let removed = journal
-                    .handle()
-                    .truncate_from(truncate_from)
-                    .await
-                    .map_err(SnapshotError::Io)?;
-                if removed > 0 {
-                    // The DVC snapshot's head and commit point do not move when
-                    // entries are removed under them; left stale it would advertise
-                    // headers this replica can no longer serve.
-                    consensus.note_journal_mutation();
-                }
-                // The checkpoint replaces an unvouched boundary, but a separately
-                // vouched suffix may contain the last copy of a committed entry.
-                let boundary_removed = if remove_boundary {
-                    let removed = journal
-                        .handle()
-                        .remove_range(snapshot_seq..=snapshot_seq)
-                        .await
-                        .map_err(SnapshotError::Io)?;
-                    if removed > 0 {
-                        consensus.note_journal_mutation();
-                    }
-                    removed
-                } else {
-                    0
-                };
-                let removed = removed + boundary_removed;
-                if removed > 0 {
-                    tracing::warn!(
-                        target: "metadata::impls::metadata",
-                        snapshot_seq,
-                        truncate_from,
-                        removed,
-                        "state transfer dropped {removed} unvouched journal entries"
-                    );
-                }
-            }
+            self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
+            pairing_durable = self
+                .persist_installed_pairing(consensus, snapshot_seq, commit_op)
+                .await?;
+            self.drop_unvouched_entries(consensus, snapshot_seq, truncate_from, remove_boundary)
+                .await?;
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
             // a valid checkpoint, but must not replace a newer in-memory state.
             local_applied = consensus.commit_min();
             snapshot_ahead = snapshot_seq > local_applied;
             if snapshot_ahead {
-                let capacities = self.change_log.capacities().map_err(|_| {
-                    SnapshotError::InvalidState("change log restore reached a read-only view")
-                })?;
-                let change_log = snapshot.snapshot().change_log.restore(capacities)?;
-                self.mux_stm
-                    .restore_snapshot_in_place(snapshot.snapshot())?;
-                // Replaced with the state machines and before the frontier
-                // jumps. The kept WAL suffix appends through the commit walk.
-                self.change_log.restore(change_log).map_err(|_| {
-                    SnapshotError::InvalidState("change log restore reached a read-only view")
-                })?;
+                self.restore_transferred_state(&snapshot)?;
             }
         } else {
             tracing::info!(
@@ -601,6 +613,367 @@ where
             );
         }
 
+        self.stage_replay_client_table(
+            snapshot_table,
+            snapshot_ahead,
+            table_frontier,
+            snapshot_seq,
+            local_applied,
+        )?;
+
+        self.install_transferred_client_table(consensus, client_table, table_frontier);
+        if snapshot_ahead {
+            self.install_snapshot_floor(consensus, snapshot_seq);
+        }
+        consensus.advance_commit_max(commit_op);
+
+        Ok(InstallOutcome {
+            installed_frontier: snapshot_seq.max(local_applied),
+            pairing_durable,
+        })
+    }
+
+    /// Decode a transferred snapshot and fold the payloads of the segment
+    /// files that it lists, for [`Self::install_state_transfer`]. Moves no
+    /// state.
+    async fn decode_transferred_snapshot(
+        &self,
+        snapshot_bytes: &[u8],
+        segment_payloads: &[Vec<u8>],
+    ) -> Result<IggySnapshot, SnapshotError> {
+        // Refuses a format version this build does not read, ahead of every frontier
+        // move below: the bytes come from a peer, so its build picked the shape.
+        let mut root = MetadataSnapshot::decode_root(snapshot_bytes)?;
+        let segments = root
+            .streams
+            .as_mut()
+            .map_or_default(|streams| std::mem::take(&mut streams.segments));
+        if segments.len() != segment_payloads.len() {
+            return Err(SnapshotError::InvalidState(
+                "a state transfer holds another count of segment payloads than its snapshot lists",
+            ));
+        }
+        let mut segment_counts = SegmentCounts::default();
+        if let Some(streams) = &mut root.streams
+            && !segments.is_empty()
+        {
+            let io = self.coordinator.as_ref().map(|coordinator| coordinator.io);
+            (streams.items, segment_counts) =
+                fold_segment_payloads(&segments, segment_payloads, io).await?;
+        }
+        root.validate()?;
+        let snapshot = IggySnapshot {
+            snapshot: root,
+            segments,
+            segment_counts,
+        };
+        let snapshot_seq = snapshot.sequence_number();
+
+        // The one place a snapshot crosses builds, so the only place the release
+        // stamp answers a question the local logs cannot.
+        tracing::info!(
+            target: "metadata::impls::metadata",
+            snapshot_seq,
+            format_version = snapshot.snapshot().version,
+            writer_release = %ProtocolVersion(snapshot.snapshot().writer_release),
+            "decoded a transferred metadata snapshot"
+        );
+        Ok(snapshot)
+    }
+
+    /// Write the transferred snapshot as the local root and record its
+    /// checkpoint pairing, for [`Self::install_state_transfer`]. A snapshot of
+    /// the op of the durable checkpoint keeps the file on disk.
+    async fn record_transferred_checkpoint(
+        &self,
+        coordinator: &SnapshotCoordinator<M>,
+        snapshot: &mut IggySnapshot,
+        snapshot_bytes: &[u8],
+        segment_payloads: Vec<Vec<u8>>,
+        snapshot_seq: u64,
+    ) -> Result<(), SnapshotError> {
+        // The transferred snapshot REPLACES the one the superblock's
+        // `(checkpoint_op, checksum)` pairing describes, so the pairing has
+        // to move with it. Left stale it does not refuse boot -- the
+        // `checkpoint_op < snapshot_op` arm of `verify_checkpoint_pairing`
+        // reads it as a lagging local checkpoint and accepts -- which is
+        // worse than a refusal: the recorded checksum belongs to a snapshot
+        // that no longer exists, so a torn or corrupt transferred snapshot
+        // stops being detectable until some later local checkpoint happens
+        // to rewrite the pairing.
+        //
+        // The checksum below is always taken over the bytes that reach the
+        // root file, so the pairing provably describes it. A snapshot that
+        // holds its streams inline is written as the received bytes, never
+        // as a re-encode of the decoded snapshot. A snapshot that lists
+        // segment files is encoded again, because its root must list the
+        // local files. The checksum is then that of the new bytes.
+        // A failed earlier install can leave the durable checkpoint ahead
+        // of the STM. Replacing it with an older snapshot would make a
+        // crash before the next superblock write refuse recovery.
+        let checkpoint_op = coordinator.last_checkpoint().0;
+        if snapshot_seq < checkpoint_op {
+            return Err(SnapshotError::InvalidState(
+                "state transfer snapshot is older than the durable checkpoint",
+            ));
+        }
+        // Nor may another snapshot of the durable checkpoint's op replace
+        // it: a superblock write may pair it on disk, also a write that
+        // reported an error, and another primary stamps its own
+        // `created_at`, so another checksum. The replicated state of one op
+        // is the same on every replica, so the file and its pairing stay,
+        // and the restore below still reads the received bytes.
+        // The change log is node-local, so the two snapshots can differ
+        // in its depth. A restart then loads the kept one, and a reader
+        // below its floor rebuilds from current state.
+        if snapshot_seq == checkpoint_op {
+            tracing::info!(
+                target: "metadata::impls::metadata",
+                checkpoint_op,
+                "state transfer kept the durable snapshot of its op"
+            );
+        } else {
+            let written = if snapshot.segments.is_empty() {
+                coordinator
+                    .write_root(
+                        snapshot_seq,
+                        snapshot.snapshot().version,
+                        snapshot_bytes.to_vec(),
+                        Vec::new(),
+                        SegmentCounts::default(),
+                    )
+                    .await
+            } else {
+                coordinator
+                    .write_segmented_snapshot(snapshot, segment_payloads)
+                    .await
+            };
+            // The recorded root lists only files that this install
+            // wrote, so no file that a reader met is listed.
+            if written.is_ok() {
+                coordinator.listed_segment_unreadable.set(false);
+            }
+            // Also on an error, which can come after the rename.
+            self.clear_state_transfer_offer_cache();
+            // Also on an error. The files that this install wrote then
+            // go at once, unless the root on disk can list them.
+            coordinator.remove_leftover_segments().await;
+            let _: WrittenFile = written?;
+            tracing::info!(
+                target: "metadata::impls::metadata",
+                checkpoint_op = snapshot_seq,
+                "state transfer recorded its checkpoint pairing"
+            );
+        }
+        if self.superblock.is_none() {
+            coordinator.superblock_checkpoint_op.set(snapshot_seq);
+        }
+        Ok(())
+    }
+
+    /// The WAL range that an install of the snapshot at `snapshot_seq` drops,
+    /// for [`Self::install_state_transfer`]: the first op above the snapshot
+    /// that the installed view does not vouch for, and whether the entry at
+    /// the snapshot op itself goes.
+    fn wal_truncation(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64) -> (u64, bool) {
+        self.journal
+            .as_ref()
+            .map_or((snapshot_seq + 1, false), |journal| {
+                let journal = journal.handle();
+                let head = journal.last_op().unwrap_or(snapshot_seq).max(snapshot_seq);
+                let pending = consensus
+                    .pending_view_log()
+                    .or_else(|| consensus.adopted_view_log());
+                let log_proven = consensus.is_normal()
+                    && consensus.log_view() == consensus.view()
+                    && !consensus.view_log_unproven()
+                    && consensus.history_certified();
+                let is_vouched = |header: &PrepareHeader| {
+                    header.checksum != CHECKSUM_UNSEALED
+                        && header.op <= consensus.sequencer().current_sequence()
+                        && (log_proven
+                            || pending.as_ref().is_some_and(|pending| {
+                                pending
+                                    .headers
+                                    .iter()
+                                    .chain(pending.committed_elsewhere.iter())
+                                    .any(|named| {
+                                        named.op == header.op && named.checksum == header.checksum
+                                    })
+                            }))
+                };
+                let remove_boundary = usize::try_from(snapshot_seq)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some_and(|header| !is_vouched(&header));
+                let truncate_from = (snapshot_seq + 1..=head)
+                    .find(|op| {
+                        usize::try_from(*op)
+                            .ok()
+                            .and_then(|slot| journal.header(slot))
+                            .is_none_or(|header| !is_vouched(&header))
+                    })
+                    .unwrap_or_else(|| head.saturating_add(1));
+                if remove_boundary && truncate_from == snapshot_seq + 1 {
+                    (snapshot_seq, false)
+                } else {
+                    (truncate_from, remove_boundary)
+                }
+            })
+    }
+
+    /// Move the binding of the history certificate to the highest WAL entry
+    /// that the install keeps, for [`Self::install_state_transfer`].
+    fn lower_history_binding(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        remove_boundary: bool,
+    ) {
+        // The truncate below can remove the entry the history certificate is
+        // bound to, so the binding moves to the highest entry it keeps and
+        // reaches the superblock first, in one record with the pairing above.
+        // Bound to an entry rather than to the snapshot alone: without a
+        // coordinator the record pairs no checkpoint, and only the entry's
+        // checksum proves the binding after a restart.
+        if let Some(journal) = &self.journal {
+            let (mut bound_op, mut bound_checksum) =
+                metadata_wal_head(journal.handle(), truncate_from);
+            if remove_boundary && bound_op == snapshot_seq {
+                (bound_op, bound_checksum) = metadata_wal_head(journal.handle(), snapshot_seq);
+            }
+            consensus.lower_history_certificate(truncate_from, bound_op, bound_checksum);
+            if remove_boundary
+                && consensus
+                    .history_certificate()
+                    .is_some_and(|certificate| certificate.op == snapshot_seq)
+            {
+                let (op, checksum) = metadata_wal_head(journal.handle(), snapshot_seq);
+                consensus.lower_history_certificate(snapshot_seq, op, checksum);
+            }
+        }
+    }
+
+    /// Write the superblock record of an install, for
+    /// [`Self::install_state_transfer`]. Returns whether the pairing reached
+    /// the superblock, `true` without one.
+    async fn persist_installed_pairing(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        commit_op: u64,
+    ) -> Result<bool, SnapshotError> {
+        let mut pairing_durable = true;
+        if let Some(superblock) = self.superblock.as_ref() {
+            // Already under `_install_gates`, acquired above; re-acquiring here
+            // would deadlock on the same non-reentrant gate.
+            pairing_durable = self.write_superblock(consensus, superblock.as_ref()).await;
+            // A failed write is only DEGRADED while the durable binding survives
+            // the truncate: the snapshot on disk is the one the recorded pairing
+            // names or a newer one, and `verify_checkpoint_pairing` accepts both.
+            if !pairing_durable {
+                if consensus.history_certificate_needs_persist() {
+                    return Err(SnapshotError::HistoryBindingNotDurable { snapshot_seq });
+                }
+                tracing::error!(
+                    target: "metadata::impls::metadata",
+                    snapshot_seq,
+                    commit_op,
+                    "state transfer superblock write failed; the transferred \
+                     checkpoint is not durable yet"
+                );
+            }
+        }
+        Ok(pairing_durable)
+    }
+
+    /// Drop the WAL entries that the installed view does not vouch for, for
+    /// [`Self::install_state_transfer`].
+    async fn drop_unvouched_entries(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        remove_boundary: bool,
+    ) -> Result<(), SnapshotError> {
+        if let Some(journal) = &self.journal {
+            // An acknowledged entry may be committed above the offered checkpoint.
+            // Keep the prefix whose identities the installed view proves, or a
+            // later DoViewChange could falsely nack it. The commit walk matches
+            // by op, so the first unvouched entry and everything above still go
+            // before the snapshot advances its floor. Appends are excluded while
+            // transferring, and the lowered binding is already durable above.
+            let truncated = journal
+                .handle()
+                .truncate_from(truncate_from)
+                .await
+                .map_err(SnapshotError::Io)?;
+            if truncated > 0 {
+                // The DVC snapshot's head and commit point do not move when
+                // entries are removed under them; left stale it would advertise
+                // headers this replica can no longer serve.
+                consensus.note_journal_mutation();
+            }
+            // The checkpoint replaces an unvouched boundary, but a separately
+            // vouched suffix may contain the last copy of a committed entry.
+            let boundary_removed = if remove_boundary {
+                let removed = journal
+                    .handle()
+                    .remove_range(snapshot_seq..=snapshot_seq)
+                    .await
+                    .map_err(SnapshotError::Io)?;
+                if removed > 0 {
+                    consensus.note_journal_mutation();
+                }
+                removed
+            } else {
+                0
+            };
+            let removed = truncated + boundary_removed;
+            if removed > 0 {
+                tracing::warn!(
+                    target: "metadata::impls::metadata",
+                    snapshot_seq,
+                    truncate_from,
+                    removed,
+                    "state transfer dropped {removed} unvouched journal entries"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore the state machines and the change log from a transferred
+    /// snapshot, for [`Self::install_state_transfer`].
+    fn restore_transferred_state(&self, snapshot: &IggySnapshot) -> Result<(), SnapshotError>
+    where
+        M: RestoreSnapshotInPlace<MetadataSnapshot>,
+    {
+        let capacities = self.change_log.capacities().map_err(|_| {
+            SnapshotError::InvalidState("change log restore reached a read-only view")
+        })?;
+        let change_log = snapshot.snapshot().change_log.restore(capacities)?;
+        self.mux_stm
+            .restore_snapshot_in_place(snapshot.snapshot())?;
+        // Replaced with the state machines and before the frontier
+        // jumps. The kept WAL suffix appends through the commit walk.
+        self.change_log.restore(change_log).map_err(|_| {
+            SnapshotError::InvalidState("change log restore reached a read-only view")
+        })?;
+        Ok(())
+    }
+
+    /// Stage the client table that the commit walk replays the WAL suffix
+    /// into, for [`Self::install_state_transfer`].
+    fn stage_replay_client_table(
+        &self,
+        snapshot_table: Option<ClientTable>,
+        snapshot_ahead: bool,
+        table_frontier: u64,
+        snapshot_seq: u64,
+        local_applied: u64,
+    ) -> Result<(), SnapshotError> {
         let protection_frontier = table_frontier.max(self.client_table_frontier.get());
         let replay_table = if snapshot_ahead && protection_frontier > snapshot_seq {
             snapshot_table
@@ -621,7 +994,17 @@ where
         if snapshot_ahead || replay_table.is_some() {
             *self.replay_client_table.borrow_mut() = replay_table.map(RefCell::new);
         }
+        Ok(())
+    }
 
+    /// Take the transferred client table unless the local one is ahead of
+    /// it, for [`Self::install_state_transfer`].
+    fn install_transferred_client_table(
+        &self,
+        consensus: &VsrConsensus<B>,
+        client_table: ClientTable,
+        table_frontier: u64,
+    ) {
         // Commits can advance while the install awaits. A prior transfer may
         // also have installed a table ahead of the local state machine.
         let local_table_frontier = consensus.commit_min().max(self.client_table_frontier.get());
@@ -645,35 +1028,32 @@ where
                 "transferred client table below the local table frontier; keeping the local client table"
             );
         }
-        if snapshot_ahead {
-            self.applied_frontier
-                .record_recovery_revision(self.mux_stm.streams().read(|inner| inner.revision));
-            // Entries at or below the installed floor are superseded by the
-            // snapshot; without this the journal's wrap-eviction assert trips
-            // on pre-transfer residents the next time slots recycle.
-            if let Some(journal) = &self.journal {
-                let handle = journal.handle();
-                if snapshot_seq > handle.snapshot_op() {
-                    handle.set_snapshot_op(snapshot_seq);
-                }
-            }
+    }
 
-            // The snapshot IS ops `..=snapshot_seq` applied: jump the applied
-            // frontier (this is the op-jump the tail repair resumes from) and
-            // let the announced commit point pull the walk target forward.
-            // The walk matches WAL entries by op number alone, so every retained
-            // entry above the floor must be vouched for by the installed view.
-            consensus.set_commit_floor(snapshot_seq);
-            if snapshot_seq > consensus.sequencer().current_sequence() {
-                consensus.sequencer().set_sequence(snapshot_seq);
+    /// Move the WAL floor, the commit floor and the applied frontier to the
+    /// installed snapshot, for [`Self::install_state_transfer`].
+    fn install_snapshot_floor(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64) {
+        self.applied_frontier
+            .record_recovery_revision(self.mux_stm.streams().read(|inner| inner.revision));
+        // Entries at or below the installed floor are superseded by the
+        // snapshot; without this the journal's wrap-eviction assert trips
+        // on pre-transfer residents the next time slots recycle.
+        if let Some(journal) = &self.journal {
+            let handle = journal.handle();
+            if snapshot_seq > handle.snapshot_op() {
+                handle.set_snapshot_op(snapshot_seq);
             }
-            self.advance_applied_frontier(snapshot_seq);
         }
-        consensus.advance_commit_max(commit_op);
 
-        Ok(InstallOutcome {
-            installed_frontier: snapshot_seq.max(local_applied),
-            pairing_durable,
-        })
+        // The snapshot IS ops `..=snapshot_seq` applied: jump the applied
+        // frontier (this is the op-jump the tail repair resumes from) and
+        // let the announced commit point pull the walk target forward.
+        // The walk matches WAL entries by op number alone, so every retained
+        // entry above the floor must be vouched for by the installed view.
+        consensus.set_commit_floor(snapshot_seq);
+        if snapshot_seq > consensus.sequencer().current_sequence() {
+            consensus.sequencer().set_sequence(snapshot_seq);
+        }
+        self.advance_applied_frontier(snapshot_seq);
     }
 }

@@ -23,6 +23,16 @@
 //! partitions on file storage (`build_partition_fresh`), and these tests do
 //! not count the heap of that storage.
 
+#![expect(
+    clippy::future_not_send,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, and compio runs each test on one \
+              thread, where the partitions it drives hold `Cell`, `RefCell` and `Rc` state"
+)]
+
 use consensus::{LocalPipeline, PipelineEntry, PlaneKind, Sequencer, TimeoutManager, VsrConsensus};
 use iggy_binary_protocol::{Command, Operation, PrepareOkHeader, RoutedRequestHeader};
 use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize, PartitionStats};
@@ -46,14 +56,15 @@ const WRITTEN_PARTITIONS: usize = 16;
 const REPLICAS: u8 = 3;
 /// `[partition] prepare_queue_depth` as shipped.
 const PREPARE_QUEUE_DEPTH: usize = 32;
-/// Measured at 10564 B: the 6016 B `IggyPartition` box, its slot and index
-/// entry in the shard, and 4252 B of heap. 208 B of it is the membership and
+/// Measured at 10676 B: the 6128 B `IggyPartition` box, its slot and index
+/// entry in the shard, and the heap. 208 B of it is the membership and
 /// recovery state of `VsrConsensus`: 112 B of fields and a 96 B incarnation
-/// registry for three voters. The 76 B of headroom catches the 3 KB view-change
-/// table held inline, or all 1.2 KB of the boxed session state. Const asserts
-/// next to `IggyPartition` and `VsrConsensus` pin each boxed field to the size
-/// of one pointer.
-const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 400;
+/// registry for three voters, and 32 B is what the next manifest put is
+/// conditional on and the view that deposed the primary. The 44 B of headroom
+/// catches the 3 KB view-change table held inline, or all 1.2 KB of the boxed
+/// session state. Const asserts next to `IggyPartition` and `VsrConsensus` pin
+/// each boxed field to the size of one pointer.
+const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 480;
 /// A partition in its own `Box` takes a whole mimalloc size class: 6,144 B is
 /// one, and one byte more falls into the 7,168 B class.
 const BOXED_PARTITION_BYTES_MAX: usize = 6 * 1024;
@@ -210,7 +221,6 @@ fn append(
 /// Commits every pipelined prepare without a remote replica. The primary
 /// acknowledges its own writes, then the commit point moves to the head, as
 /// the acknowledgments of a quorum move it.
-#[allow(clippy::future_not_send)]
 async fn commit_pipelined(partition: &mut ReplicatedPartition, config: &PartitionsConfig) {
     let mut acknowledgments = Vec::new();
     partition
@@ -265,6 +275,11 @@ fn count(total: &'static LocalKey<Cell<usize>>, bytes: usize) {
 
 // SAFETY: every call forwards to `System` with the caller's arguments. The
 // default `realloc` goes through `alloc` and `dealloc`, so it is counted too.
+#[expect(
+    unsafe_code,
+    reason = "the counting allocator forwards every call to `System` with the caller's \
+              arguments, and its counters are thread-local `Cell`s that never allocate"
+)]
 unsafe impl GlobalAlloc for LiveBytes {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(&ALLOCATED, layout.size());

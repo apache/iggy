@@ -19,8 +19,12 @@ use crate::SnapshotCompression;
 use crate::SystemSnapshotType;
 use serde::{Deserialize, Serialize};
 
+/// The HTTP body of a request for a system snapshot, an archive of
+/// diagnostic data.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GetSnapshot {
+    /// The compression of the archive.
     pub compression: SnapshotCompression,
+    /// The kinds of data that the archive holds.
     pub snapshot_types: Vec<SystemSnapshotType>,
 }

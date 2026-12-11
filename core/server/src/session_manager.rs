@@ -26,12 +26,14 @@
 //! transport connection and the consensus-level `(client_id, session)` pair.
 
 use crate::cluster_meta::ClusterRoster;
+use crate::fetch_chains::{ChainTicket, FetchChains};
 use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
 use futures::future::{AbortHandle, AbortRegistration};
 use iggy_binary_protocol::ConsumerSession;
 use iggy_common::IggyError;
 use message_bus::installer::conn_info::ClientTransportKind;
+use server_common::sharding::IggyNamespace;
 use shard::config::DeferredPollConfig;
 use shard::{CommitGate, ConnectedClientInfo};
 use std::cell::RefCell;
@@ -65,6 +67,7 @@ pub struct ConnectionContext {
     /// A connection this map does not know reads as `0` -- it was promised
     /// nothing, so its reads wait for nothing.
     pub metadata_watermark: u64,
+    pub protocol_version: u32,
 }
 
 /// A binding is local to a connection; several connections can share a session.
@@ -103,6 +106,8 @@ pub struct Connection {
     pub last_heartbeat: Instant,
     /// Recorded at login; `None` until the connection authenticates.
     pub sdk: Option<ClientSdkInfo>,
+    /// Packed version and capability bits from the last login or bind.
+    pub protocol_version: u32,
     /// Highest metadata op this connection has been told committed.
     ///
     /// Seeded from the bound session (the register's own commit op, which
@@ -121,6 +126,7 @@ pub struct Connection {
     frontier_wait_expired_at: Option<u64>,
     consumer_session: Option<(u128, SessionAttachment)>,
     deferred_requests: AHashMap<u64, DeferredRequestEntry>,
+    fetch_chains: FetchChains,
 }
 
 /// Bridges transport connections to consensus sessions.
@@ -184,10 +190,12 @@ impl SessionManager {
                 state: ConnectionState::Connected,
                 last_heartbeat: now,
                 sdk: None,
+                protocol_version: 0,
                 metadata_watermark: 0,
                 frontier_wait_expired_at: None,
                 consumer_session: None,
                 deferred_requests: AHashMap::new(),
+                fetch_chains: FetchChains::default(),
             });
     }
 
@@ -238,6 +246,7 @@ impl SessionManager {
             user_id,
             address: Some(conn.address),
             metadata_watermark: conn.metadata_watermark,
+            protocol_version: conn.protocol_version,
         })
     }
 
@@ -277,6 +286,13 @@ impl SessionManager {
     pub fn record_sdk_info(&mut self, connection_id: u128, info: ClientSdkInfo) {
         if let Some(conn) = self.connections.get_mut(&connection_id) {
             conn.sdk = Some(info);
+        }
+    }
+
+    /// Record the protocol this connection presented at login or bind.
+    pub fn record_protocol_version(&mut self, connection_id: u128, protocol_version: u32) {
+        if let Some(conn) = self.connections.get_mut(&connection_id) {
+            conn.protocol_version = protocol_version;
         }
     }
 
@@ -379,6 +395,27 @@ impl SessionManager {
     /// parked waits and the reads that other shards send for the session, so
     /// it can still refuse a reserved read.
     #[must_use]
+    /// Put the chained targets of a fetch on `connection_id` at the end of
+    /// their chains, each as `(namespace, partition_id, offset, after)`.
+    /// A connection that is gone keeps no chain, and each target reads from
+    /// its own offset.
+    pub(crate) fn link_fetch_chains(
+        &mut self,
+        connection_id: u128,
+        targets: impl Iterator<Item = (IggyNamespace, u32, u64, bool)>,
+    ) -> Vec<ChainTicket> {
+        let mut unlinked = FetchChains::default();
+        let chains = self
+            .connections
+            .get_mut(&connection_id)
+            .map_or(&mut unlinked, |connection| &mut connection.fetch_chains);
+        targets
+            .map(|(namespace, partition_id, offset, after)| {
+                ChainTicket::new(partition_id, offset, chains.link(namespace, after))
+            })
+            .collect()
+    }
+
     pub fn reserve_fetch_read(
         sessions: &Rc<RefCell<Self>>,
         (client_id, owner): (u128, u16),
@@ -737,7 +774,9 @@ mod tests {
     use super::*;
     use crate::reply_frame::build_empty_reply;
     use consensus::ClientTable;
-    use iggy_binary_protocol::{Command, Operation, RoutedRequestHeader};
+    use iggy_binary_protocol::{
+        Command, IGGY_PROTOCOL_VERSION, Operation, ROUTES_BY_EPOCH, RoutedRequestHeader,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     const CLIENT: u128 = 7;
@@ -1025,6 +1064,37 @@ mod tests {
             Err(IggyError::Unauthenticated)
         ));
         assert_eq!(sessions.get_session(1), None);
+    }
+
+    #[test]
+    fn given_a_login_or_bind_version_when_touched_should_report_whether_it_routes_by_epoch() {
+        let mut sessions = SessionManager::new();
+        sessions.ensure_connection(
+            1,
+            addr(5000),
+            ClientTransportKind::Tcp,
+            std::time::Instant::now(),
+        );
+        let routes_by_epoch = |sessions: &mut SessionManager| {
+            iggy_binary_protocol::routes_by_epoch(
+                sessions
+                    .touch_connection(1, false, Instant::now(), 0)
+                    .unwrap()
+                    .protocol_version,
+            )
+        };
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a new connection routes by view"
+        );
+
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+        assert!(routes_by_epoch(&mut sessions));
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION);
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a later login without the bit routes by view again"
+        );
     }
 
     #[test]

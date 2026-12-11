@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - `topic_id` - unique topic ID (numeric or name).
 /// - `partition_id` - unique partition ID (numeric or name).
 /// - `segments_count` - number of segments in the partition to delete.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct DeleteSegments {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]
@@ -43,7 +43,7 @@ pub struct DeleteSegments {
 
 impl Default for DeleteSegments {
     fn default() -> Self {
-        DeleteSegments {
+        Self {
             segments_count: 1,
             stream_id: Identifier::default(),
             topic_id: Identifier::default(),

@@ -19,6 +19,18 @@
 //! TCP. Voters 0 and 1 form the roster. Nodes above it are directory peers
 //! that a voter links to from committed directory facts.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::Receiver;
@@ -101,11 +113,15 @@ async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_s
 async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_should_be_refused_by_the_dialer()
  {
     install_default_crypto_provider();
-    let [voter_key, learner_key] = [(); 2].map(|()| self_signed_for_loopback());
-    let roots = trusted_roots([&voter_key, &learner_key]);
+    let [voter_key, learner_key, former_key] = [(); 3].map(|()| self_signed_for_loopback());
+    let roots = trusted_roots([&voter_key, &learner_key, &former_key]);
     let mut pins = vec![None; usize::from(VOTER) + 1];
     pins[usize::from(VOTER)] = Some(fingerprint(&voter_key));
-    for (acceptor_key, accepted) in [(&learner_key, true), (&voter_key, false)] {
+    for (acceptor_key, accepted) in [
+        (&learner_key, true),
+        (&voter_key, false),
+        (&former_key, false),
+    ] {
         let voter = spawn_node(
             VOTER,
             Some(cluster_auth()),
@@ -119,7 +135,12 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
             Some(mutual_tls(&roots, acceptor_key, Vec::new())),
         )
         .await;
-        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        voter.bus.set_directory_peers(vec![DirectoryPeer {
+            slot: LEARNER,
+            endpoint: learner.addr,
+            storage_incarnation: StorageIncarnation::from(INCARNATION),
+            certificate: Some(fingerprint(&learner_key)),
+        }]);
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
         } else {
@@ -129,6 +150,19 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
         }
         shutdown([voter, learner]).await;
     }
+}
+
+/// The first learner slot sits right past the roster. Both ends bind its
+/// incarnation into the link, as for any higher slot, or the MACs differ.
+#[compio::test]
+async fn given_learner_at_the_first_slot_past_the_roster_when_a_voter_dials_should_link() {
+    let voter = spawn_node(VOTER, Some(cluster_auth()), None).await;
+    let learner = spawn_learner(ROSTER, INCARNATION, Some(cluster_auth()), None).await;
+    set_peer(&voter, ROSTER, &learner, INCARNATION);
+    wait_until(|| linked(&voter, ROSTER) && linked(&learner, VOTER)).await;
+    send(&voter, ROSTER, Command::Commit).await;
+    assert_eq!(receive(&learner).await, (VOTER, Command::Commit));
+    shutdown([voter, learner]).await;
 }
 
 #[compio::test]
@@ -289,7 +323,6 @@ struct Node {
 }
 
 /// A node of the roster `0..ROSTER` cluster with its listener and connector running.
-#[allow(clippy::future_not_send)]
 async fn spawn_node(
     self_id: u8,
     auth: Option<ReplicaAuth>,
@@ -322,7 +355,6 @@ async fn spawn_node(
 }
 
 /// A node outside the roster whose disk has `incarnation`.
-#[allow(clippy::future_not_send)]
 async fn spawn_learner(
     slot: u8,
     incarnation: u128,
@@ -387,6 +419,7 @@ fn mutual_tls(
 /// Make `peer`, at its own address, the only directory peer of `node`.
 fn set_peer(node: &Node, slot: u8, peer: &Node, incarnation: u128) {
     node.bus.set_directory_peers(vec![DirectoryPeer {
+        certificate: None,
         slot,
         endpoint: peer.addr,
         storage_incarnation: StorageIncarnation::from(incarnation),
@@ -397,7 +430,6 @@ fn linked(node: &Node, peer: u8) -> bool {
     node.bus.owner_table().is_up(peer)
 }
 
-#[allow(clippy::future_not_send)]
 async fn send(node: &Node, peer: u8, command: Command) {
     node.bus
         .send_to_replica(
@@ -408,7 +440,6 @@ async fn send(node: &Node, peer: u8, command: Command) {
         .expect("queue the frame");
 }
 
-#[allow(clippy::future_not_send)]
 async fn receive(node: &Node) -> (u8, Command) {
     compio::time::timeout(LINK_TIMEOUT, node.frames.recv())
         .await
@@ -416,7 +447,6 @@ async fn receive(node: &Node) -> (u8, Command) {
         .expect("frame channel open")
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + LINK_TIMEOUT;
     while !condition() {
@@ -428,7 +458,6 @@ async fn wait_until(condition: impl Fn() -> bool) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn shutdown<const N: usize>(nodes: [Node; N]) {
     for node in nodes {
         node.bus.shutdown(Duration::from_secs(2)).await;

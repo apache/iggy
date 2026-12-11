@@ -63,6 +63,11 @@ pub fn message_expiry_input(options: &ResourceOptions) -> String {
 }
 
 /// Renders the `max_topic_size` option (bytes, `u64::MAX` means unlimited).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the size shows with two decimals of its binary unit, far coarser \
+              than the rounding of a u64 above 2^53 to f64"
+)]
 pub fn max_topic_size(options: &ResourceOptions) -> String {
     match option_u64(options, "max_topic_size") {
         None | Some(u64::MAX) => "unlimited".to_owned(),
@@ -156,11 +161,11 @@ pub fn thread_count(count: u32) -> String {
 }
 
 /// Shows the payload as text when it is UTF-8 and as hex otherwise.
-pub fn payload(base64_payload: &str) -> String {
-    match STANDARD.decode(base64_payload) {
-        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|error| hex(error.as_bytes())),
-        Err(_) => base64_payload.to_owned(),
-    }
+fn payload(base64_payload: &str) -> String {
+    STANDARD.decode(base64_payload).map_or_else(
+        |_| base64_payload.to_owned(),
+        |bytes| String::from_utf8(bytes).unwrap_or_else(|error| hex(error.as_bytes())),
+    )
 }
 
 /// Up to `max_chars` characters of the payload, decoding only as much of it
@@ -182,9 +187,9 @@ pub fn payload_preview(base64_payload: &str, max_chars: usize) -> String {
         // The cut can split the last character, which is still text.
         Err(error) if error.utf8_error().error_len().is_none() => {
             let valid = error.utf8_error().valid_up_to();
-            let mut bytes = error.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).unwrap_or_default()
+            let mut decoded = error.into_bytes();
+            decoded.truncate(valid);
+            String::from_utf8(decoded).unwrap_or_default()
         }
         Err(error) => hex(error.as_bytes()),
     };
@@ -195,8 +200,13 @@ pub fn payload_preview(base64_payload: &str, max_chars: usize) -> String {
     }
 }
 
-/// Message IDs are 128-bit and usually UUIDs, so they read best in that form.
+/// Message IDs are 128-bit. One past the 64-bit range is usually a UUID and
+/// reads best in that form. A smaller one is usually a producer's own number,
+/// shown in decimal as the API returns it.
 pub fn message_id(id: u128) -> String {
+    if !is_uuid_like(id) {
+        return id.to_string();
+    }
     let hex = format!("{id:032x}");
     format!(
         "{}-{}-{}-{}-{}",
@@ -208,14 +218,19 @@ pub fn message_id(id: u128) -> String {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Whether [`message_id`] shows `id` as a UUID rather than in decimal.
+pub fn is_uuid_like(id: u128) -> bool {
+    id > u128::from(u64::MAX)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 3);
     for (index, byte) in bytes.iter().enumerate() {
         if index > 0 {
             text.push(' ');
         }
         // Writing into a String cannot fail.
-        let _ = write!(text, "{byte:02x}");
+        let _: Option<()> = write!(text, "{byte:02x}").ok();
     }
     text
 }
@@ -255,8 +270,10 @@ fn format_micros(micros: u64, pattern: &str) -> String {
     i64::try_from(micros)
         .ok()
         .and_then(DateTime::from_timestamp_micros)
-        .map(|date| date.format(pattern).to_string())
-        .unwrap_or_else(|| micros.to_string())
+        .map_or_else(
+            || micros.to_string(),
+            |date| date.format(pattern).to_string(),
+        )
 }
 
 /// Units in microseconds, with the suffixes the server's duration parser
@@ -346,9 +363,11 @@ mod tests {
                 7 * 86_400 * MICROS_PER_SECOND,
                 90_061_000_001,
             ] {
-                let text = message_expiry_input(&expiry_options(micros));
-                let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
-                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
+                let prefilled = message_expiry_input(&expiry_options(micros));
+                let parsed = prefilled
+                    .parse::<IggyExpiry>()
+                    .expect("the server parses it");
+                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{prefilled}");
             }
         }
 
@@ -435,12 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn given_message_id_should_render_uuid_form() {
+    fn given_message_id_should_render_decimal_or_uuid_form() {
         assert_eq!(
             message_id(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
             "01234567-89ab-cdef-0123-456789abcdef"
         );
-        assert_eq!(message_id(1), "00000000-0000-0000-0000-000000000001");
+        assert_eq!(message_id(42), "42");
+        assert_eq!(message_id(u128::from(u64::MAX)), "18446744073709551615");
+        assert_eq!(
+            message_id(u128::from(u64::MAX) + 1),
+            "00000000-0000-0001-0000-000000000000"
+        );
     }
 
     #[test]
@@ -450,8 +474,8 @@ mod tests {
         assert_eq!(preview, "zażółć gęś…");
 
         let binary: Vec<u8> = (0xf8..=0xff).cycle().take(4096).collect();
-        let preview = payload_preview(&STANDARD.encode(&binary), 11);
-        assert_eq!(preview, "f8 f9 fa fb…");
+        let binary_preview = payload_preview(&STANDARD.encode(&binary), 11);
+        assert_eq!(binary_preview, "f8 f9 fa fb…");
     }
 
     #[test]

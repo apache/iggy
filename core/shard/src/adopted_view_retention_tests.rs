@@ -408,9 +408,13 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
     restarted.set_state_transfer_stage(StateTransferStage::Fetching);
     restarted.set_state_transfer_stage(StateTransferStage::Installing);
     runtime
-        .block_on(Box::pin(
-            metadata.install_state_transfer(&encoded, table, CHECKPOINT, CHECKPOINT),
-        ))
+        .block_on(Box::pin(metadata.install_state_transfer(
+            &encoded,
+            Vec::new(),
+            table,
+            CHECKPOINT,
+            CHECKPOINT,
+        )))
         .unwrap();
     restarted.set_state_transfer_stage(StateTransferStage::Idle);
 
@@ -526,6 +530,7 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
                 0,
                 iggy_binary_protocol::HeartbeatState::Busy,
                 old_primary.replica(),
+                0,
             ));
             next_primary.advance_commit_min(COMMITTED);
             let replacement = original.clone();

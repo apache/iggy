@@ -16,10 +16,11 @@
 // under the License.
 
 use crate::configs::{McpTransport, TelemetryConfig, TelemetryTransport};
+use crate::error::McpRuntimeError;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::{KeyValue, global};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::{ExporterBuildError, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::logs::log_processor_with_async_runtime;
@@ -60,7 +61,7 @@ pub fn init_logging(
     telemetry_config: &TelemetryConfig,
     transport: McpTransport,
     version: &'static str,
-) -> Option<Telemetry> {
+) -> Result<Option<Telemetry>, McpRuntimeError> {
     // STDIO transport needs stderr output with no ANSI codes
     // HTTP transport can use normal stdout with ANSI
     // rmcp logs whole requests and replies at DEBUG, too verbose for a default
@@ -73,7 +74,7 @@ pub fn init_logging(
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
     if telemetry_config.enabled {
-        let telemetry = init_telemetry(telemetry_config, version);
+        let telemetry = init_telemetry(telemetry_config, version)?;
 
         let service_name = telemetry_config.service_name.clone();
         let tracer = telemetry.tracer_provider.tracer(service_name);
@@ -108,7 +109,7 @@ pub fn init_logging(
             "Logging initialized with telemetry enabled, service name: {}",
             telemetry_config.service_name
         );
-        return Some(telemetry);
+        return Ok(Some(telemetry));
     } else if use_stderr {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
@@ -121,10 +122,13 @@ pub fn init_logging(
             .with(env_filter)
             .init();
     }
-    None
+    Ok(None)
 }
 
-fn init_telemetry(telemetry_config: &TelemetryConfig, version: &'static str) -> Telemetry {
+fn init_telemetry(
+    telemetry_config: &TelemetryConfig,
+    version: &'static str,
+) -> Result<Telemetry, McpRuntimeError> {
     let service_name = telemetry_config.service_name.clone();
     let resource = Resource::builder()
         .with_service_name(service_name)
@@ -134,28 +138,29 @@ fn init_telemetry(telemetry_config: &TelemetryConfig, version: &'static str) -> 
         ))
         .build();
 
-    let logger_provider = init_logs_exporter(telemetry_config, resource.clone());
-    let tracer_provider = init_traces_exporter(telemetry_config, resource);
+    let logger_provider = init_logs_exporter(telemetry_config, resource.clone())
+        .map_err(McpRuntimeError::LogExporter)?;
+    let tracer_provider =
+        init_traces_exporter(telemetry_config, resource).map_err(McpRuntimeError::TraceExporter)?;
 
-    Telemetry {
+    Ok(Telemetry {
         logger_provider,
         tracer_provider,
-    }
+    })
 }
 
 fn init_logs_exporter(
     telemetry_config: &TelemetryConfig,
     resource: Resource,
-) -> opentelemetry_sdk::logs::SdkLoggerProvider {
-    match telemetry_config.logs.transport {
+) -> Result<opentelemetry_sdk::logs::SdkLoggerProvider, ExporterBuildError> {
+    Ok(match telemetry_config.logs.transport {
         TelemetryTransport::Grpc => opentelemetry_sdk::logs::SdkLoggerProvider::builder()
             .with_resource(resource)
             .with_batch_exporter(
                 opentelemetry_otlp::LogExporter::builder()
                     .with_tonic()
                     .with_endpoint(telemetry_config.logs.endpoint.clone())
-                    .build()
-                    .expect("Failed to initialize gRPC logger."),
+                    .build()?,
             )
             .build(),
         TelemetryTransport::Http => {
@@ -163,8 +168,7 @@ fn init_logs_exporter(
                 .with_http()
                 .with_endpoint(telemetry_config.logs.endpoint.clone())
                 .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-                .build()
-                .expect("Failed to initialize HTTP logger.");
+                .build()?;
             opentelemetry_sdk::logs::SdkLoggerProvider::builder()
                 .with_resource(resource)
                 .with_log_processor(
@@ -176,22 +180,21 @@ fn init_logs_exporter(
                 )
                 .build()
         }
-    }
+    })
 }
 
 fn init_traces_exporter(
     telemetry_config: &TelemetryConfig,
     resource: Resource,
-) -> opentelemetry_sdk::trace::SdkTracerProvider {
-    match telemetry_config.traces.transport {
+) -> Result<opentelemetry_sdk::trace::SdkTracerProvider, ExporterBuildError> {
+    Ok(match telemetry_config.traces.transport {
         TelemetryTransport::Grpc => opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_resource(resource)
             .with_batch_exporter(
                 opentelemetry_otlp::SpanExporter::builder()
                     .with_tonic()
                     .with_endpoint(telemetry_config.traces.endpoint.clone())
-                    .build()
-                    .expect("Failed to initialize gRPC tracer."),
+                    .build()?,
             )
             .build(),
         TelemetryTransport::Http => {
@@ -199,8 +202,7 @@ fn init_traces_exporter(
                 .with_http()
                 .with_endpoint(telemetry_config.traces.endpoint.clone())
                 .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-                .build()
-                .expect("Failed to initialize HTTP tracer.");
+                .build()?;
             opentelemetry_sdk::trace::SdkTracerProvider::builder()
                 .with_resource(resource)
                 .with_span_processor(
@@ -212,7 +214,7 @@ fn init_traces_exporter(
                 )
                 .build()
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -258,7 +260,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, collector)
                 .with_graceful_shutdown(async {
-                    let _ = stopped.await;
+                    let _: Option<()> = stopped.await.ok();
                 })
                 .await
                 .expect("serve telemetry collector");
@@ -275,7 +277,8 @@ mod tests {
             },
             ..TelemetryConfig::default()
         };
-        let telemetry = init_telemetry(&config, env!("CARGO_PKG_VERSION"));
+        let telemetry =
+            init_telemetry(&config, env!("CARGO_PKG_VERSION")).expect("build telemetry exporters");
         let logger = telemetry.logger_provider.logger(TEST_SCOPE);
         let mut record = logger.create_log_record();
         record.set_body(LOG_BODY.into());
@@ -288,14 +291,14 @@ mod tests {
         stop.send(()).expect("stop telemetry collector");
         server.await.expect("collector task should complete");
 
-        let requests: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        let exported: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
         assert_eq!(
-            requests.len(),
+            exported.len(),
             SIGNAL_COUNT,
             "both signals must be exported"
         );
         for (path, marker) in [("/v1/logs", LOG_BODY), ("/v1/traces", TRACE_NAME)] {
-            let (_, headers, body) = requests
+            let (_, headers, body) = exported
                 .iter()
                 .find(|(uri, _, _)| uri.path() == path)
                 .expect("signal must reach its configured endpoint");

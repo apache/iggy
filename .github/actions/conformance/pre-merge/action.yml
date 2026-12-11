@@ -28,10 +28,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # The servers run on the host, not in Docker, so they need libhwloc.
-    - name: Download runtime binaries
-      uses: ./.github/actions/utils/download-runtime
-
     # Each SDK sets up its own toolchain, since the script builds its agent.
     - name: Setup Go
       if: inputs.task == 'conformance-go'
@@ -59,8 +55,6 @@ runs:
           echo "PHP=$(command -v php8.5)"
           echo "PHP_CONFIG=$(command -v php-config8.5)"
           echo "LIBCLANG_PATH=${llvm_dir}/lib"
-          # The Rust cache holds the dependencies in the target directory of the workspace.
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target"
         } >> "$GITHUB_ENV"
 
     # The Python, C++ and PHP SDKs wrap the Rust SDK, so their builds need Rust.
@@ -70,16 +64,18 @@ runs:
       with:
         free-disk-space: "false"
 
-    # The C++ bridge builds into the target directory that the Rust cache
-    # restores, so its dependencies come from the cache.
-    - name: Point the C++ bridge at the Rust cache
-      if: inputs.task == 'conformance-cpp'
+    # The C++ bridge and the PHP extension build into the target directory
+    # that the Rust cache restores, so their dependencies come from the cache.
+    # Set before Setup Rust, CARGO_TARGET_DIR changes the cache key, and no
+    # saved cache has that key.
+    - name: Point the C++ bridge and the PHP extension at the Rust cache
+      if: inputs.task == 'conformance-cpp' || inputs.task == 'conformance-php'
       shell: bash
       run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
 
     - name: Setup uv
       if: inputs.task == 'conformance-python'
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
     - name: Setup .NET
       if: inputs.task == 'conformance-csharp'
@@ -105,6 +101,12 @@ runs:
       with:
         # The script installs the dependencies of the SDK and of the agent.
         install-dependencies: "false"
+
+    # The servers run on the host, not in Docker, so they need libhwloc. The
+    # binaries come after Setup Rust, because a partial hit of the Rust cache
+    # deletes the files in target/debug.
+    - name: Download runtime binaries
+      uses: ./.github/actions/utils/download-runtime
 
     - name: Run the conformance corpus
       shell: bash

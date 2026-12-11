@@ -91,6 +91,7 @@ humantime = { workspace = true }
 iggy-cli = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }
+peer_link = { workspace = true }
 predicates = { workspace = true }
 ring = { workspace = true }
 secrecy = { workspace = true }
@@ -106,5 +107,5 @@ zip = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]
 zbus-secret-service-keyring-store = { workspace = true }
 
-[lints]
-workspace = true
+[lints.rust]
+warnings = "deny"

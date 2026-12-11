@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(dead_code)]
-
 use crate::iggy_partition::ReliefFlush;
 use crate::poll_plan::{PollPlan, PollReadResult};
 use crate::repair_memory::{Relief, RepairRingShed, RingCharge, RingTicket};
@@ -24,6 +22,7 @@ use crate::state_transfer::TransferSlot;
 use crate::stream_keyring::{StreamKeyIdentity, StreamKeyring};
 use crate::types::PartitionsConfig;
 use crate::{IggyPartition, Partition, PollingArgs, PollingConsumer};
+use crate::{LinkedAppendError, LinkedGap};
 use crate::{PollCompletion, PollReplication};
 use ahash::AHashMap;
 use consensus::{
@@ -48,7 +47,8 @@ use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::sync::atomic::AtomicUsize;
 use std::task::Waker;
 use tracing::{error, info, warn};
 
@@ -188,6 +188,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
@@ -227,8 +228,11 @@ pub struct Sleeper<'a, B, SB>
 where
     B: MessageBus,
 {
+    /// The namespace of the partition in the slot.
     pub namespace: IggyNamespace,
+    /// The partition, borrowed without a wake.
     pub partition: &'a IggyPartition<B, SB>,
+    /// What the shard last reported of it, as the slot holds it.
     pub sent_report: SentReport,
     /// The tick at which the shard tick next visits it.
     pub wake_at: u64,
@@ -286,11 +290,15 @@ pub const RELIEF_WAIT_TICKS: u64 = 2 * consensus::TimeoutManager::VIEW_CHANGE_ST
 /// partition, and [`IggyPartitions::gauge_sums`] is the total.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GaugeShare {
+    /// Bytes of the partition's WAL on disk, 0 without a WAL writer.
     pub wal_disk_bytes: u64,
+    /// Bytes that the partition's WAL retains, 0 without a WAL writer.
     pub wal_retained_bytes: u64,
     /// The retained bytes above the checkpoints, which a boot loads again.
     pub wal_reload_bytes: u64,
+    /// Entries that the partition's repair ring pins.
     pub repair_ring_entries: usize,
+    /// Bytes that the partition's repair ring pins.
     pub repair_ring_bytes: u64,
     /// Stored segments that a verify pass found with an object missing.
     pub stored_segments_missing: usize,
@@ -328,6 +336,8 @@ impl GaugeShare {
 pub struct SentReport {
     /// The view of the last placement report, and of the last status.
     pub view: u32,
+    /// The configuration epoch of `view`.
+    pub configuration_epoch: u64,
     /// The in-sync nodes of the last status, 0 after a retraction.
     pub in_sync_nodes: u32,
     /// A hash of the counters of the last status. The counters themselves
@@ -348,6 +358,12 @@ impl<B, SB> Slot<B, SB>
 where
     B: MessageBus,
 {
+    #[expect(
+        unsafe_code,
+        reason = "a shared borrow of the boxed partition: no `&mut` from `IggyPartitions::get_mut` \
+                  to that partition may be live while it is; the `slots` field doc and the docs \
+                  of the `&mut` accessors leave that to the callers on the pump task"
+    )]
     fn partition(&self) -> &IggyPartition<B, SB> {
         // SAFETY: a shared borrow, sound while no `&mut` from
         // `IggyPartitions::get_mut` to this partition is live: the same pump
@@ -376,6 +392,7 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// An empty collection for shard `shard_id`, with no slot reserved.
     #[must_use]
     pub fn new(shard_id: ShardId, config: PartitionsConfig) -> Self {
         Self::with_capacity(shard_id, config, 0)
@@ -415,6 +432,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            transfer_space: None,
             transfer_slots: None,
             tick_clock: TickClock::default(),
             loopback_ready: Rc::default(),
@@ -432,28 +450,37 @@ where
         self
     }
 
+    /// Makes every transfer slot of this shard also take one of `slots`, the
+    /// free transfer slots that the shards of the node share.
     #[must_use]
     pub fn with_transfer_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
         self.transfer_slots = Some(slots);
         self
     }
 
+    /// Charges the receiving-side transfer sessions of this shard to the
+    /// node's free-space `reserve`: each session then also counts against the
+    /// node's session cap and reserves its staging bytes before it pulls.
+    /// `None` charges nothing to the node.
     #[must_use]
-    pub fn try_transfer_slot(&self, shard_limit: usize) -> Option<TransferSlot> {
-        if self.transfers_inflight() >= shard_limit {
-            return None;
-        }
-        if let Some(slots) = &self.transfer_slots {
-            slots
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                    free.checked_sub(1)
-                })
-                .ok()?;
-        }
-        Some(TransferSlot::with_permit(
+    pub fn with_transfer_space(mut self, reserve: Option<Arc<crate::FreeSpaceReserve>>) -> Self {
+        self.transfer_space = reserve;
+        self
+    }
+
+    /// A slot for one receiving-side transfer session: `None` while `cap`
+    /// sessions are alive on this shard, while the node has no free slot
+    /// left, when [`Self::with_transfer_slots`] set the node's count, or while
+    /// `cap` sessions are alive on the node, when [`Self::with_transfer_space`]
+    /// set the node's reserve. The slot gives its counts back when it drops.
+    #[must_use]
+    pub fn try_transfer_slot(&self, cap: usize) -> Option<TransferSlot> {
+        TransferSlot::try_acquire(
             &self.transfers_inflight,
-            self.transfer_slots.clone(),
-        ))
+            self.transfer_space.as_ref(),
+            self.transfer_slots.as_ref(),
+            cap,
+        )
     }
 
     /// Charges the repair ring of every partition inserted from now on to
@@ -501,6 +528,8 @@ where
         self.transfers_inflight.get()
     }
 
+    /// A transfer slot on this shard's count, with no limit and no node
+    /// slot. Only tests in other crates call it.
     #[must_use]
     pub fn transfer_slot(&self) -> TransferSlot {
         TransferSlot::new(&self.transfers_inflight)
@@ -559,11 +588,14 @@ where
         requested
     }
 
+    /// Partitions that wait in the checkpoint queue.
     #[must_use]
     pub fn checkpoint_queue_len(&self) -> usize {
         self.checkpoint_queue.borrow().len()
     }
 
+    /// Partitions whose checkpoint the queue requested and that has not
+    /// ended yet, as the last [`Self::request_queued_checkpoints`] counted.
     #[must_use]
     pub fn queued_checkpoints_in_flight(&self) -> usize {
         self.checkpoints_in_flight.borrow().len()
@@ -615,7 +647,7 @@ where
             {
                 break;
             }
-            self.reload_order.borrow_mut().pop_front();
+            let _: Option<(IggyNamespace, u64)> = self.reload_order.borrow_mut().pop_front();
             let Some(slot) = holder else {
                 continue;
             };
@@ -659,11 +691,11 @@ where
         if slot.reload_stamp.replace(held) == held {
             return;
         }
-        let Some(tick) = stamp else {
+        let Some(first_op_tick) = stamp else {
             return;
         };
         let mut order = self.reload_order.borrow_mut();
-        order.push_back((slot.namespace, tick));
+        order.push_back((slot.namespace, first_op_tick));
         let partitions = self.namespace_to_local.borrow().len();
         if order.len() > RELOAD_ORDER_ENTRIES_PER_PARTITION_MAX * partitions {
             order.retain(|(namespace, tick)| {
@@ -1029,6 +1061,9 @@ where
         self.keyring.borrow_mut().retain(streams, is_live);
     }
 
+    /// Gives `notifier` to every partition here and to every one inserted
+    /// later. Their WAL writers call it after they publish progress, and
+    /// after a failure fences the WAL.
     pub fn set_persistence_notifier(&self, notifier: crate::PersistenceNotifier) {
         for namespace in self.namespaces() {
             if let Some(partition) = self.get_by_ns(namespace) {
@@ -1038,6 +1073,10 @@ where
         *self.persistence_notifier.borrow_mut() = Some(notifier);
     }
 
+    /// Gives `notifier` to every partition here and to every one inserted
+    /// later, with `bytes_max`, the largest allocation charge that one of
+    /// their I/O jobs may take. A partition calls the notifier to wake the
+    /// shard's dispatch of its I/O.
     pub fn set_io_notifier(&self, notifier: crate::PartitionIoNotifier, bytes_max: usize) {
         for partition in self.partitions() {
             partition.set_io_notifier(Rc::clone(&notifier), bytes_max);
@@ -1123,7 +1162,6 @@ where
     /// was here before the shard got its store takes the store now.
     ///
     /// Pump only, as [`Self::get_mut_by_ns`].
-    #[allow(clippy::mut_from_ref)]
     pub fn get_mut_with_remote(
         &self,
         namespace: &IggyNamespace,
@@ -1166,7 +1204,6 @@ where
 
     /// Access the physical owner through the tombstone gate for I/O settlement,
     /// shutdown, fault scans, and ticks. Admission must use the live lookup.
-    #[allow(clippy::mut_from_ref)]
     pub fn get_io_owner(&self, namespace: &IggyNamespace) -> Option<&mut IggyPartition<B, SB>> {
         self.get_mut(self.local_idx(namespace)?)
     }
@@ -1179,16 +1216,22 @@ where
         Some(teardown)
     }
 
+    /// Takes the partitions whose loopback queue of self-addressed messages
+    /// became non-empty since the last call, each with its incarnation. A
+    /// tombstoned or removed partition leaves the set.
     #[must_use]
     pub fn take_ready_loopbacks(&self) -> BTreeMap<IggyNamespace, crate::PartitionIncarnation> {
         std::mem::take(&mut *self.loopback_ready.partitions.borrow_mut())
     }
 
+    /// Whether [`Self::take_ready_loopbacks`] would return a partition.
     #[must_use]
     pub fn has_ready_loopbacks(&self) -> bool {
         !self.loopback_ready.partitions.borrow().is_empty()
     }
 
+    /// Sets the waker that a queued loopback message wakes, unless the one
+    /// set already wakes the same task.
     pub fn register_loopback_waker(&self, waker: &Waker) {
         let mut registered = self.loopback_ready.waker.borrow_mut();
         if registered
@@ -1219,15 +1262,23 @@ where
                 if io.is_retiring() {
                     return;
                 }
-                ready.partitions.borrow_mut().insert(namespace, incarnation);
+                let _: Option<crate::PartitionIncarnation> =
+                    ready.partitions.borrow_mut().insert(namespace, incarnation);
                 ready.wake();
             })));
     }
 
+    /// The settings that every partition on this shard shares.
     pub const fn config(&self) -> &PartitionsConfig {
         &self.config
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "a shared borrow of the slot array: no `&mut` to the array from `insert` or \
+                  `remove` may be live while it is; the `slots` field doc and the docs of those \
+                  two leave that to the callers on the pump task, outside any walk over the slots"
+    )]
     fn slots(&self) -> &Vec<Option<Slot<B, SB>>> {
         // SAFETY: see the `slots` field doc. No `&mut` to the array is live
         // while a walk or lookup reads it. The returned `&` is sound only
@@ -1252,15 +1303,12 @@ where
             .map(|slot| (&slot.namespace, slot.partition()))
     }
 
-    pub const fn shard_id(&self) -> ShardId {
-        self.shard_id
-    }
-
     /// Live partitions, not slots.
     pub fn len(&self) -> usize {
         self.namespace_to_local.borrow().len()
     }
 
+    /// Whether no partition is live here, slots aside.
     pub fn is_empty(&self) -> bool {
         self.namespace_to_local.borrow().is_empty()
     }
@@ -1278,7 +1326,21 @@ where
     }
 
     /// Get mutable partition by local index. Wakes it.
-    #[allow(clippy::mut_from_ref)]
+    #[expect(
+        unsafe_code,
+        reason = "a `&mut` to one boxed partition through its own `UnsafeCell`: no other \
+                  reference to that partition may be live while it is; the `slots` field doc and \
+                  the docs of the `&mut` accessors `get_mut_by_ns`, `get_io_owner` and \
+                  `get_mut_with_remote` leave that to the callers on the pump task"
+    )]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "each partition sits in its own `UnsafeCell`, so `get_mut_by_ns`, \
+                  `get_io_owner` and `get_mut_with_remote` give out this `&mut` from `&self`: no \
+                  other reference to that partition may be live while it is, and the `slots` \
+                  field doc and the docs of those accessors leave that to the callers on the \
+                  pump task"
+    )]
     fn get_mut(&self, local_idx: LocalIdx) -> Option<&mut IggyPartition<B, SB>> {
         let slot = self.slots().get(*local_idx)?.as_ref()?;
         self.wake(local_idx);
@@ -1314,6 +1376,16 @@ where
     /// from [`Self::get_mut_by_ns`] survives it. New external call sites MUST
     /// route through `ReconcileOp::InsertOwned` instead.
     #[doc(hidden)]
+    #[expect(
+        unsafe_code,
+        reason = "a `&mut` to the slot array: no other reference to the array, and no walk over \
+                  the slots, may be live while it is; the `slots` field doc and the doc of \
+                  `insert` leave that to the callers on the pump task. `insert` runs from the \
+                  reconcile apply on the pump task, from boot recovery on the collection that \
+                  `build_shard_for_thread` builds, and from `IggyShard::init_partition`, which \
+                  the simulator's workload calls. The partitions are boxed, so a push that moves \
+                  the array moves no partition"
+    )]
     pub fn insert(
         &self,
         namespace: IggyNamespace,
@@ -1351,9 +1423,10 @@ where
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
         partition.set_fence_published_flag(Rc::clone(&self.fence_published));
         if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
-            self.unsettled_history.borrow_mut().insert(namespace);
+            let _: bool = self.unsettled_history.borrow_mut().insert(namespace);
         }
-        self.teardown
+        let _: Option<crate::PartitionTeardown> = self
+            .teardown
             .borrow_mut()
             .insert(namespace, partition.teardown_handle());
         let slot = Some(Slot {
@@ -1375,22 +1448,28 @@ where
             self.wake_at.borrow_mut().push(Cell::new(WAKE_NOW));
             LocalIdx::new(slots.len() - 1)
         };
-        self.namespace_to_local
+        let _: Option<LocalIdx> = self
+            .namespace_to_local
             .borrow_mut()
             .insert(namespace, local_idx);
         local_idx
     }
 
+    /// Counts `namespace` as a partition that this shard waits to load,
+    /// unless it is here already or tombstoned. [`Self::insert`],
+    /// [`Self::tombstone`] and [`Self::fence`] end the wait.
     pub fn await_load(&self, namespace: IggyNamespace) {
         if !self.contains(&namespace) && !self.is_tombstoned(&namespace) {
-            self.awaiting_load.borrow_mut().insert(namespace);
+            let _: bool = self.awaiting_load.borrow_mut().insert(namespace);
         }
     }
 
+    /// Ends the wait for `namespace` that [`Self::await_load`] started.
     pub fn stop_awaiting_load(&self, namespace: &IggyNamespace) {
-        self.awaiting_load.borrow_mut().remove(namespace);
+        let _: bool = self.awaiting_load.borrow_mut().remove(namespace);
     }
 
+    /// Partitions that this shard waits to load, see [`Self::await_load`].
     #[must_use]
     pub fn awaiting_load_count(&self) -> usize {
         self.awaiting_load.borrow().len()
@@ -1405,7 +1484,7 @@ where
 
     /// Stop watching `namespace`: its copy settled its history or is gone.
     pub fn settle_history(&self, namespace: &IggyNamespace) {
-        self.unsettled_history.borrow_mut().remove(namespace);
+        let _: bool = self.unsettled_history.borrow_mut().remove(namespace);
     }
 
     /// Takes the namespaces whose consumer group offsets need a sweep. A
@@ -1417,8 +1496,11 @@ where
         self.consumer_group_offsets_dirty.take()
     }
 
+    /// Records `namespace` for the next sweep of consumer group offsets, see
+    /// [`Self::take_consumer_group_offsets_dirty`].
     pub fn mark_consumer_group_offsets_dirty(&self, namespace: IggyNamespace) {
-        self.consumer_group_offsets_dirty
+        let _: bool = self
+            .consumer_group_offsets_dirty
             .borrow_mut()
             .insert(namespace);
     }
@@ -1495,7 +1577,6 @@ where
 
     /// Get mutable partition by namespace directly. Tombstone-gated like
     /// [`Self::get_by_ns`].
-    #[allow(clippy::mut_from_ref)]
     pub fn get_mut_by_ns(&self, namespace: &IggyNamespace) -> Option<&mut IggyPartition<B, SB>> {
         if self.is_tombstoned(namespace) {
             return None;
@@ -1525,6 +1606,21 @@ where
     /// [`Self::with_partition`]; the `&mut` path above is uncounted (it is
     /// pump-only, so it cannot alias this same-task mutation).
     #[doc(hidden)]
+    #[expect(
+        unsafe_code,
+        reason = "a `&mut` to the slot array: no other reference to the array or to the removed \
+                  partition, and no walk over the slots, may be live while it is; the `slots` \
+                  field doc and the doc of `remove` leave that to the callers on the pump task. \
+                  `remove` runs from the reconcile apply on the pump task, from `insert` over a \
+                  live namespace, and from the simulator's `reconcile_transitions`. The slot \
+                  leaves the array before the partition is touched"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "`namespace_to_local` maps a namespace only to the slot that `insert` filled for \
+                  it, and only `remove` empties a slot, after it took the mapping out; a broken \
+                  map must stop the replica before a slot goes on the free list twice"
+    )]
     pub fn remove(&self, namespace: &IggyNamespace) -> Option<IggyPartition<B, SB>> {
         #[cfg(debug_assertions)]
         debug_assert_eq!(
@@ -1548,10 +1644,11 @@ where
         );
         self.free_slots.borrow_mut().push(local_idx);
         let partition = UnsafeCell::into_inner(*slot.partition);
-        self.teardown.borrow_mut().remove(namespace);
+        let _: Option<crate::PartitionTeardown> = self.teardown.borrow_mut().remove(namespace);
         partition.invalidate_workerless_offset_files();
         partition.consensus().set_loopback_notifier(None);
-        self.loopback_ready
+        let _: Option<crate::PartitionIncarnation> = self
+            .loopback_ready
             .partitions
             .borrow_mut()
             .remove(namespace);
@@ -1560,14 +1657,6 @@ where
         }
         partition.forget_reads();
         Some(partition)
-    }
-
-    /// Remove multiple partitions at once.
-    ///
-    /// Same pump-only safety discipline as [`Self::remove`].
-    #[doc(hidden)]
-    pub fn remove_many(&self, namespaces: &[IggyNamespace]) -> Vec<IggyPartition<B, SB>> {
-        namespaces.iter().filter_map(|ns| self.remove(ns)).collect()
     }
 
     /// Iterate over all namespaces owned by this shard, in slot order. That
@@ -1626,9 +1715,9 @@ where
     /// order, tombstoned ones too: every slot that is awake or whose wake
     /// tick came.
     pub fn due_namespaces(&self, now: u64, due: &mut Vec<IggyNamespace>) {
-        let wake_at = self.wake_at.borrow();
+        let wake_ticks = self.wake_at.borrow();
         let slots = self.slots();
-        for (index, wake_at) in wake_at.iter().enumerate() {
+        for (index, wake_at) in wake_ticks.iter().enumerate() {
             if wake_at.get() <= now
                 && let Some(slot) = &slots[index]
             {
@@ -1723,6 +1812,9 @@ where
         self.gauge_sums.get()
     }
 
+    /// Whether `namespace` carries a tombstone: a teardown from
+    /// [`Self::tombstone`] or a fence from [`Self::fence`]. The live lookups
+    /// return `None` for it.
     pub fn is_tombstoned(&self, namespace: &IggyNamespace) -> bool {
         self.tombstoned.borrow().contains_key(namespace)
     }
@@ -1742,11 +1834,13 @@ where
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
         }
-        self.loopback_ready
+        let _: Option<crate::PartitionIncarnation> = self
+            .loopback_ready
             .partitions
             .borrow_mut()
             .remove(&namespace);
-        self.tombstoned
+        let _: &mut Option<PartitionFence> = self
+            .tombstoned
             .borrow_mut()
             .entry(namespace)
             .or_insert(None);
@@ -1794,6 +1888,8 @@ where
         self.fence(namespace, created_revision);
     }
 
+    /// The created revision of the fence on `namespace`, `None` for a
+    /// namespace without a tombstone or with a temporary one.
     #[must_use]
     pub fn failed_revision(&self, namespace: &IggyNamespace) -> Option<u64> {
         self.tombstoned
@@ -1804,6 +1900,9 @@ where
             .map(|fence| fence.revision)
     }
 
+    /// Raises the view recorded on the fence of incarnation `revision` of
+    /// `namespace` to `view`, and keeps the highest view recorded. Does
+    /// nothing unless the namespace holds a fence of that revision.
     pub fn set_refused_view(&self, namespace: IggyNamespace, revision: u64, view: u32) {
         if let Some(Some(fence)) = self.tombstoned.borrow_mut().get_mut(&namespace)
             && fence.revision == revision
@@ -1812,6 +1911,9 @@ where
         }
     }
 
+    /// The highest view that [`Self::set_refused_view`] recorded on the
+    /// fence of incarnation `revision` of `namespace`, `None` without such a
+    /// fence or view.
     #[must_use]
     pub fn refused_view(&self, namespace: &IggyNamespace, revision: u64) -> Option<u32> {
         let fence = (*self.tombstoned.borrow().get(namespace)?)?;
@@ -1823,7 +1925,7 @@ where
     /// Clear a namespace tombstone. Pump-side hook called from
     /// `ReconcileOp::ConfirmRemove` after the partition is dropped.
     pub fn untombstone(&self, namespace: &IggyNamespace) {
-        self.tombstoned.borrow_mut().remove(namespace);
+        let _: Option<Option<PartitionFence>> = self.tombstoned.borrow_mut().remove(namespace);
         self.wake_namespace(*namespace);
     }
 
@@ -1901,6 +2003,12 @@ where
     /// # Panics
     /// Panics if the namespace is missing or tombstoned. Its availability cannot
     /// change between acceptance and this call in the same synchronous owner turn.
+    #[expect(
+        clippy::expect_used,
+        reason = "the one caller outside tests, `accept_poll_result` in `shard`, calls this only \
+                  after `complete_poll` found the namespace through `get_mut_by_ns`, with no \
+                  `.await` in between, so no other task on the shard ran to remove or tombstone it"
+    )]
     pub async fn replicate_poll_completion(
         &self,
         namespace: &IggyNamespace,
@@ -2026,10 +2134,10 @@ where
     /// `PartitionSubmit` arrived with; `None` keeps the bus-reply path.
     pub async fn on_request_with_reply(
         &self,
-        message: <VsrConsensus<B> as Consensus>::Message<RoutedRequestHeader>,
+        request: <VsrConsensus<B> as Consensus>::Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
-        let namespace = IggyNamespace::from_raw(message.header().group);
+        let namespace = IggyNamespace::from_raw(request.header().group);
         // Every exit below that drops the request answers its waiter first: a
         // submit's reply cannot be routed by `header.client` (the VSR id), so
         // an unanswered channel costs the client a full read-timeout for an
@@ -2043,7 +2151,7 @@ where
             );
             Self::answer_waiter(
                 reply.take(),
-                message.header(),
+                request.header(),
                 IggyError::TransientNotAccepted.as_code(),
             );
             return;
@@ -2053,12 +2161,12 @@ where
                 target: "iggy.partitions.diag",
                 plane = "partitions",
                 namespace_raw = namespace.inner(),
-                operation = ?message.header().operation,
+                operation = ?request.header().operation,
                 "partition not initialized for namespace"
             );
             Self::answer_waiter(
                 reply.take(),
-                message.header(),
+                request.header(),
                 IggyError::TransientNotAccepted.as_code(),
             );
             return;
@@ -2071,7 +2179,7 @@ where
         // identical bytes -- and the poll reply is the single decrypt point.
         // The partition's own encryptor: each stream has its own key, pinned
         // to the partition when it was built.
-        let message = if message.header().operation == Operation::SendMessages
+        let message = if request.header().operation == Operation::SendMessages
             && let Some(encryptor) = partition.encryptor()
         {
             // Compute the batch checksum: this canonical output is validated by
@@ -2080,8 +2188,8 @@ where
             // re-enters `convert` as the canonical-vs-legacy discriminator.
             // The header outlives the message consumed by the conversion, so a
             // failure can still be answered with the frame's own identity.
-            let header = *message.header();
-            let canonical = convert_request_message(namespace, message, ChecksumMode::Compute)
+            let header = *request.header();
+            let canonical = convert_request_message(namespace, request, ChecksumMode::Compute)
                 .and_then(|message| encrypt_batch_request(message, encryptor));
             match canonical {
                 Ok(message) => message,
@@ -2097,7 +2205,7 @@ where
                 }
             }
         } else {
-            message
+            request
         };
         partition.on_request(message, reply).await;
     }
@@ -2134,12 +2242,63 @@ where
         partition.on_placed_request(message, reply).await;
     }
 
+    /// [`Self::on_request_with_reply`] for a batch of another cluster, see
+    /// [`IggyPartition::on_linked_request`]. Only the shard's own link calls
+    /// it. A partition that is not here answers `reply` as not accepted.
+    ///
+    /// # Errors
+    /// As [`IggyPartition::on_linked_request`].
+    pub async fn on_linked_request_with_reply(
+        &self,
+        message: <VsrConsensus<B> as Consensus>::Message<RoutedRequestHeader>,
+        gap: LinkedGap,
+        reply: Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) -> Result<(), LinkedAppendError> {
+        let namespace = IggyNamespace::from_raw(message.header().group);
+        let partition = (!self.is_tombstoned(&namespace))
+            .then(|| self.get_mut_with_remote(&namespace))
+            .flatten();
+        let Some(partition) = partition else {
+            warn!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = namespace.inner(),
+                "dropping a linked request: its partition is gone"
+            );
+            Self::answer_waiter(
+                reply,
+                message.header(),
+                IggyError::TransientNotAccepted.as_code(),
+            );
+            return Ok(());
+        };
+        partition.on_linked_request(message, gap, reply).await
+    }
+
+    /// The offset the next linked batch of the partition of `namespace` must
+    /// start at, see [`IggyPartition::linked_next_offset`]. `None` when the
+    /// partition is not here or would not propose a linked batch now.
+    #[must_use]
+    pub fn linked_next_offset(&self, namespace: &IggyNamespace) -> Option<u64> {
+        self.get_by_ns(namespace)
+            .filter(|partition| partition.takes_linked_batches())
+            .map(IggyPartition::linked_next_offset)
+    }
+
     /// Whether the partition of `namespace` is here and places its batches,
     /// so a client's send goes to the object store before it is committed.
     #[must_use]
     pub fn places_batches(&self, namespace: &IggyNamespace) -> bool {
         self.get_by_ns(namespace)
             .is_some_and(IggyPartition::places_batches)
+    }
+
+    /// Whether the partition of `namespace` is here and keeps the long-term
+    /// log, whatever shape its next send has.
+    #[must_use]
+    pub fn keeps_long_term_log(&self, namespace: &IggyNamespace) -> bool {
+        self.get_by_ns(namespace)
+            .is_some_and(IggyPartition::keeps_long_term_log)
     }
 
     /// Deny a request that never reached its partition on the submit channel
@@ -2151,7 +2310,10 @@ where
         status: u32,
     ) {
         if let Some(waiter) = waiter {
-            let _ = waiter.send(build_deny_reply_from_request_header(header, status));
+            // A waiter that stopped waiting has no use for the denial.
+            let _: Option<()> = waiter
+                .send(build_deny_reply_from_request_header(header, status))
+                .ok();
         }
     }
 }
@@ -2192,7 +2354,6 @@ where
         partition.on_replicate(message).await;
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn on_ack(&self, message: <VsrConsensus<B> as Consensus>::Message<PrepareOkHeader>) {
         let group = IggyNamespace::from_raw(message.header().group);
         if self.is_tombstoned(&group) {

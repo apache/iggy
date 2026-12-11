@@ -64,10 +64,12 @@ async fn tls_stack() -> Option<TlsStack> {
             .expect("the default mapping is valid"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         produce_sessions: ProduceSessionLimits::default(),
         tls: IggyTls::default(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     })
     .await

@@ -37,6 +37,11 @@ fn given_creates_and_deletes_when_counting_resources_should_match_a_walk() {
     create_counted_group(&mut inner, 0, 0, "billing");
     create_counted_group(&mut inner, 0, 0, "audit");
     create_counted_group(&mut inner, 1, 0, "readers");
+    let streams = Streams::from(inner.clone());
+    assert_eq!(
+        (streams.consumer_group_count(), streams.partition_count()),
+        (3, 6)
+    );
     commit_counted(
         &mut inner,
         &CreatePartitionsWithAssignmentsRequest {
@@ -550,6 +555,65 @@ fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refus
     }
 }
 
+/// A restore sizes the stream slab by its highest key, so neither restore
+/// path may take a key that no stream can hold.
+#[test]
+fn given_a_stream_key_at_the_stream_limit_when_restoring_a_snapshot_should_refuse() {
+    const PAST_THE_LIMIT: &str = "a stream key is past the stream limit";
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let streams: Streams = inner.into();
+    let keyed = |key: usize| {
+        let mut section = streams.to_snapshot();
+        section.items[0].0 = key;
+        section
+    };
+    let decoded = |key: usize| {
+        let mut snapshot = MetadataSnapshot::new(1);
+        snapshot.streams = Some(keyed(key));
+        MetadataSnapshot::decode(&snapshot.encode().unwrap())
+    };
+
+    assert!(decoded(MAX_STREAMS - 1).is_ok());
+    assert!(matches!(
+        decoded(MAX_STREAMS),
+        Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+    ));
+    assert!(matches!(
+        Streams::from_snapshot(keyed(MAX_STREAMS)),
+        Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+    ));
+}
+
+/// A restore reads the inline streams only, so a section that still lists
+/// its files would restore as an empty catalog.
+#[test]
+fn given_a_section_that_lists_segment_files_when_restoring_a_snapshot_should_refuse() {
+    const LISTED: StreamSegmentRef = StreamSegmentRef {
+        id: 0,
+        run: 0,
+        len: 0,
+        checksum: 0,
+    };
+    let no_stream = Streams::from(StreamsInner::new()).to_snapshot();
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let one_stream = Streams::from(inner).to_snapshot();
+
+    for section in [no_stream, one_stream] {
+        assert_eq!(section.segments, []);
+        assert!(Streams::from_snapshot(section.clone()).is_ok());
+        let mut listed = section;
+        listed.segments.push(LISTED);
+        assert!(matches!(
+            Streams::from_snapshot(listed),
+            Err(SnapshotError::InvalidState(
+                "the root needs its segment files"
+            ))
+        ));
+    }
+}
+
 /// Pins the asymmetry that hid the fork: ascending deletes leave a free-list
 /// head the ascending rebuild happens to reproduce, so only the descending
 /// order diverges. Without this, a fix that accidentally broke the agreeing
@@ -571,6 +635,75 @@ fn given_ascending_deletes_when_round_tripping_a_snapshot_should_keep_vacant_key
 }
 
 #[test]
+fn given_a_moved_partition_when_reading_its_route_should_require_epoch_routes_and_read_only_reports_of_its_epoch()
+ {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let request = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 3, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: (0..3).map(ordered_assignment).collect(),
+    };
+    assert_eq!(
+        StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &mut inner
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0];
+    topic.partitions[1].configuration_epoch = 1;
+    topic.partitions[1].epoch_view = 7;
+    topic.partitions[2].transition = Some(20);
+    let streams: Streams = inner.into();
+    let [unmoved, moved, moving] = [0, 1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    let requires = |namespace| {
+        streams
+            .partition_route(namespace)
+            .expect("committed route")
+            .requires_epoch_routes
+    };
+    assert!(!requires(unmoved));
+    assert!(requires(moved));
+    assert!(
+        requires(moving),
+        "a started move needs epoch routes before its target can serve"
+    );
+    assert!(streams.requires_epoch_routes(moving));
+    assert!(!streams.requires_epoch_routes(unmoved));
+    assert!(!streams.requires_epoch_routes(IggyNamespace::new(0, 0, 9)));
+
+    let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+    let status = |configuration_epoch, view| PartitionStatusEntry {
+        namespace: moved.inner(),
+        created_revision: incarnation,
+        configuration_epoch,
+        view,
+        commit: 0,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: 0,
+    };
+    let answered = || {
+        streams
+            .partition_route_inputs(moved)
+            .map(|route| (route.configuration_epoch, route.view))
+    };
+    assert_eq!(answered(), Some((1, 7)), "the view the epoch started in");
+    streams.record_partition_statuses(&[status(0, 12)], 0, 3, Instant::now());
+    assert_eq!(
+        answered(),
+        Some((1, 7)),
+        "a view of the sealed source names no target primary"
+    );
+    streams.record_partition_statuses(&[status(1, 9)], 0, 3, Instant::now());
+    assert_eq!(answered(), Some((1, 9)));
+}
+
+#[test]
 fn given_directory_reports_when_batching_for_a_peer_should_relay_committed_ones_narrowed_and_retain_in_chunks()
  {
     let streams = Streams::default();
@@ -587,6 +720,7 @@ fn given_directory_reports_when_batching_for_a_peer_should_relay_committed_ones_
     let status = |namespace: IggyNamespace| PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,

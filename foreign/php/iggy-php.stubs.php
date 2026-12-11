@@ -204,11 +204,15 @@ namespace Iggy {
          * `topic_type` is `normal` or `geo`, and null creates a normal topic. A geo topic's messages
          * also become readable in the other datacenters through the object store. A geo topic needs
          * an object store on every node of the cluster: while one is not ready, the server refuses
-         * `geo` with `Feature is unavailable`. A geo topic refuses tiered storage and an encrypted
-         * stream, and keeps its name, its partition count and every option but the durations and the
-         * read cache settings below. `geo_mode` says how a geo topic writes its messages, `geo` or
-         * `geo_tiered`, and null resolves to `geo` there. The server refuses `geo_tiered` with
-         * `Feature is unavailable` for now, and any mode on a normal topic.
+         * `geo` with `Feature is unavailable`. A geo topic refuses an encrypted stream, and tiered
+         * storage outside the `geo_link` mode, keeps its name and every option but its mode, its
+         * local retention, the durations and the read cache settings below, and can add partitions
+         * but never delete one.
+         * `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
+         * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
+         * fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+         * topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
+         * mode on a normal topic.
          *
          * The six durations after `geo_mode` override, for a geo topic, the server settings of the
          * same name on each node: `[tiered_storage] fresh_upload_interval` (at most 10 s) and the
@@ -391,6 +395,14 @@ namespace Iggy {
          * @return \Iggy\Client
          */
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
+
+        /**
+         * Reads the name, the geo origin and the cluster uid of the cluster that the client talks
+         * to. Compare them with what you expect before you trust the cluster behind an address.
+         *
+         * @return \Iggy\ClusterIdentity
+         */
+        public function getClusterIdentity(): \Iggy\ClusterIdentity {}
 
         /**
          * Reads the nodes of the cluster with their addresses, roles and states.
@@ -836,12 +848,17 @@ namespace Iggy {
          * and the same refusal of 0 as the expiry and the size cap.
          *
          * The six durations of a geo topic take the values `createTopic()` takes, 0 included. With
-         * the read cache settings, they are the only options an update can change on a geo topic. A
-         * normal topic refuses them with `Invalid option value`, and they cannot be reset: a `reset`
-         * case or a `raw_reset` name of one is refused with `Option cannot be reset`.
+         * the mode, the local retention and the read cache settings, they are the only options an
+         * update can change on a geo topic. A normal topic refuses them with `Invalid option value`,
+         * and they cannot be reset: a `reset` case or a `raw_reset` name of one is refused with
+         * `Option cannot be reset`.
          *
          * `read_cache_size` and `read_ahead` take the values `createTopic()` takes, 0 included, and
          * an update can change them on any topic. They cannot be reset either.
+         *
+         * `geo_mode` switches a geo topic between `geo` and `geo_tiered`, and the topic stays
+         * `persisted`. The server refuses any other change of mode, and a mode on a normal topic,
+         * with `Invalid option value`. A mode cannot be reset either.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -862,9 +879,10 @@ namespace Iggy {
          * @param mixed $long_term_rewrite_max_interval_micros
          * @param mixed $read_cache_size
          * @param mixed $read_ahead
+         * @param string|null $geo_mode
          * @return void
          */
-        public function updateTopic(mixed $stream, mixed $topic, ?string $name = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, array $reset = [], ?array $raw = null, ?array $raw_reset = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): void {}
+        public function updateTopic(mixed $stream, mixed $topic, ?string $name = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, array $reset = [], ?array $raw = null, ?array $raw_reset = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null, ?string $geo_mode = null): void {}
 
         /**
          * Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
@@ -883,6 +901,37 @@ namespace Iggy {
          * @return void
          */
         public function updateUser(mixed $user_id, ?string $username = null, ?string $status = null, ?array $raw = null, ?array $raw_reset = null): void {}
+    }
+
+    /**
+     * What tells one cluster apart from every other one, as the node that the client asked
+     * reports it.
+     */
+    class ClusterIdentity {
+        /**
+         * The id of the cluster as 32 lowercase hex characters, the one value that two clusters
+         * with the same names cannot share. Null until the first metadata operation of the cluster
+         * committed.
+         *
+         * @var string|null
+         */
+        public readonly ?string $cluster_uid;
+
+        /**
+         * The `geo.origin` of the node, such as `dc-a`. Null when the node sets none.
+         *
+         * @var string|null
+         */
+        public readonly ?string $geo_origin;
+
+        /**
+         * The `cluster.name` of the node.
+         *
+         * @var string
+         */
+        public readonly string $name;
+
+        public function __construct() {}
     }
 
     /**
@@ -3453,8 +3502,8 @@ namespace Iggy {
         public readonly mixed $fresh_upload_interval_micros;
 
         /**
-         * How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-         * for a normal topic.
+         * How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+         * creation. Null for a normal topic.
          *
          * @var string|null
          */
@@ -3585,8 +3634,8 @@ namespace Iggy {
         public readonly mixed $fresh_upload_interval_micros;
 
         /**
-         * How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-         * for a normal topic.
+         * How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+         * creation. Null for a normal topic.
          *
          * @var string|null
          */

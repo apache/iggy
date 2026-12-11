@@ -32,7 +32,7 @@
 //! Each sweep first refreshes the bundle of every peer, in both roles, so
 //! a bundle that stays incomplete past `handshake_grace` tears down, and a
 //! link of an old epoch gets its close request again (see
-//! [`crate::replica::bundle`]).
+//! `crate::replica::bundle`).
 //!
 //! Because delegation returns before the handshake completes, the sweep
 //! consults the shard-0 pending-dial set
@@ -55,7 +55,6 @@ use tracing::{debug, info};
 /// Dial every link to every peer with `peer_id > self_id` once, then launch
 /// a periodic sweep in the background. The periodic task handle is tracked
 /// on the bus so graceful shutdown can await it.
-#[allow(clippy::future_not_send)]
 pub async fn start(
     bus: &Rc<IggyMessageBus>,
     self_id: u8,
@@ -82,7 +81,6 @@ pub async fn start(
     bus.track_background(handle);
 }
 
-#[allow(clippy::future_not_send)]
 async fn connect_all(
     bus: &IggyMessageBus,
     self_id: u8,
@@ -91,8 +89,19 @@ async fn connect_all(
     connect_timeout: Duration,
 ) {
     let directory = bus.peer_directory().peers();
-    let directory = directory.iter().map(|peer| (peer.slot, peer.endpoint));
-    let peers: Vec<(u8, SocketAddr)> = peers.iter().copied().chain(directory).collect();
+    let released = bus.peer_directory().released_slots();
+    let mut peers: Vec<_> = peers
+        .iter()
+        .copied()
+        .filter(|(slot, _)| released & (1 << slot) == 0)
+        .collect();
+    for peer in directory {
+        if let Some((_, address)) = peers.iter_mut().find(|(slot, _)| *slot == peer.slot) {
+            *address = peer.endpoint;
+        } else {
+            peers.push((peer.slot, peer.endpoint));
+        }
+    }
     for &(peer_id, _) in &peers {
         bus.refresh_replica_bundle(peer_id);
     }
@@ -115,10 +124,9 @@ async fn connect_all(
     // delegations never overlap. Inbound vs outbound never collide for
     // the same peer (directionality: we dial only higher ids, accept only
     // lower).
-    futures::future::join_all(dials).await;
+    let _: Vec<()> = futures::future::join_all(dials).await;
 }
 
-#[allow(clippy::future_not_send)]
 async fn periodic_reconnect(
     bus: &IggyMessageBus,
     self_id: u8,
@@ -143,7 +151,6 @@ async fn periodic_reconnect(
 /// so a peer that drops SYNs would otherwise hold the whole sweep for the
 /// kernel connect timeout (about two minutes on Linux) and starve the
 /// retries the heartbeat timeout depends on.
-#[allow(clippy::future_not_send)]
 async fn connect_one(
     bus: &IggyMessageBus,
     self_id: u8,

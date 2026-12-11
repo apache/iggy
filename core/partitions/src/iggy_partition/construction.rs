@@ -37,7 +37,8 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::requests::system::{RetireSessionsRequest, SessionIdentity};
 use iggy_binary_protocol::{Operation, RoutedRequestHeader, WireDecode};
 use iggy_common::{
-    ConsumerGroupId, ConsumerKind, IggyError, IggyTimestamp, PartitionStats, TopicRuntimeOptions,
+    ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError, IggyTimestamp, PartitionStats,
+    TopicRuntimeOptions,
 };
 use journal::local_gate::LocalGate;
 use journal::superblock::SuperblockStore;
@@ -55,7 +56,13 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    #[allow(clippy::too_many_lines)]
+    /// An empty partition of the consensus group of `consensus`, with no
+    /// segments and no persistence. On a single replica its journal keeps no
+    /// repair retention.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `IggyPartition`"
+    )]
     pub fn new(stats: Arc<PartitionStats>, consensus: VsrConsensus<B>) -> Self {
         let observed_view = consensus.view();
         let single_replica = consensus.replica_count() == 1;
@@ -87,6 +94,7 @@ where
             read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_copy: None,
             peer_log: None,
+            linked: false,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
             local_envelope: None,
@@ -99,13 +107,15 @@ where
             object_deletes: ObjectDeletes::default(),
             long_term_deletes: Box::default(),
             object_delete_jobs: 0,
-            manifest_publishes: crate::manifest_publish::ManifestPublishes::default(),
+            manifest_publishes: None,
             long_term_rewrites: Box::default(),
             topic_object_check: Box::default(),
             long_term_merges: Box::default(),
             long_term_rewrite_jobs: 0,
             long_term_backlog: Box::default(),
+            evicted_copies: None,
             fresh_proofs: None,
+            whole_end: Cell::default(),
             manifest_publish_jobs: 0,
             segment_verifies: None,
             segment_verify_jobs: 0,
@@ -114,7 +124,6 @@ where
             widest_batch_bytes: Cell::new(0),
             committed_bytes: 0,
             created_at: IggyTimestamp::now(),
-            revision_id: 0,
             offset_space: OffsetSpace::default(),
             write_lock: Arc::new(TokioMutex::new(())),
             consumer_offset_dirs: Default::default(),
@@ -160,6 +169,8 @@ where
             io_active,
             transition: None,
             deferred_views: Vec::new(),
+            handover_drain: None,
+            staged_learners: RefCell::new(None),
             poll_history,
             incarnation: crate::PartitionIncarnation::default(),
             workerless_offset_files: Rc::default(),
@@ -330,6 +341,11 @@ where
         self.retirement_debt.get() > self.retirement_paid_through
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`prepare_head` and `prepare_tail` of `LocalPipeline` are the front and the back \
+                  of the same `prepare_queue`, so a queue with a head has a tail"
+    )]
     pub(super) fn pending_session_retirement(&self, client_id: u128, session: u64) -> bool {
         let matches_identity = |body: &[u8]| {
             RetireSessionsRequest::decode_from(body).is_ok_and(|request| {
@@ -405,6 +421,9 @@ where
                 })
     }
 
+    /// The owner of consumer group `group_id` that this incarnation
+    /// installed, `None` when it has none or the installed one belongs to an
+    /// earlier incarnation.
     #[must_use]
     pub fn consumer_group_owner(&self, group_id: u64) -> Option<ConsumerGroupOwner> {
         self.consumer_group_owners
@@ -413,6 +432,8 @@ where
             .map(|installed| installed.installation.owner)
     }
 
+    /// Whether the installed retirement catalog retires consumer group
+    /// `group_id`.
     #[must_use]
     pub fn consumer_group_retired(&self, group_id: u64) -> bool {
         self.owner_retirement
@@ -506,6 +527,9 @@ where
             })
     }
 
+    /// The partition op at which `transition` was installed, once this
+    /// incarnation committed through it with no fatal commit, no missing
+    /// materialization and no state transfer running. `None` otherwise.
     pub fn installed_history_transition(
         &self,
         transition: &TransitionPartitionHistoryRequest,
@@ -588,16 +612,18 @@ where
         self.required_metadata_frontier = self
             .required_metadata_frontier
             .max(installation.metadata_op);
-        self.consumer_group_owners.insert(
+        let _: Option<InstalledConsumerGroupOwner> = self.consumer_group_owners.insert(
             installation.group_id,
             InstalledConsumerGroupOwner {
                 installation,
                 partition_op,
             },
         );
-        self.consumer_group_polls
+        let _: Option<Arc<AtomicBool>> = self
+            .consumer_group_polls
             .insert(installation.group_id, Arc::new(AtomicBool::new(true)));
-        self.last_polled_offsets
+        let _: Option<ConsumerOffset> = self
+            .last_polled_offsets
             .borrow_mut()
             .remove(&ConsumerGroupId(group_id as usize));
         self.mark_consumer_group_offsets_dirty();
@@ -711,10 +737,11 @@ where
             !prune
         });
         for group_id in removed {
-            self.consumer_group_polls.remove(&group_id);
+            let _: Option<Arc<AtomicBool>> = self.consumer_group_polls.remove(&group_id);
             // Last-polled keys come from u32 group ids only.
             if let Ok(id) = u32::try_from(group_id) {
-                self.last_polled_offsets
+                let _: Option<ConsumerOffset> = self
+                    .last_polled_offsets
                     .borrow_mut()
                     .remove(&ConsumerGroupId(id as usize));
             }

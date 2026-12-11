@@ -45,6 +45,8 @@ use worker::{lasting_refusal, permanent_refusal, probe_options};
 
 #[cfg(test)]
 mod cluster_tests;
+#[cfg(feature = "reader-diagnostics")]
+mod diagnostics;
 #[cfg(test)]
 pub(crate) mod fixtures;
 pub(crate) mod membership;
@@ -109,6 +111,8 @@ pub struct PartitionReader {
     receiver: mpsc::UnboundedReceiver<Reply>,
     /// The batches of the received replies, one partition each, in arrival order.
     queue: VecDeque<Entry>,
+    #[cfg(feature = "reader-diagnostics")]
+    split_size: diagnostics::BatchSize,
     task: Option<JoinHandle<()>>,
     /// With `CommitAfter::Processing`: the last batch that `next()` returned, which counts once
     /// the application asks for the next one or closes the reader.
@@ -133,6 +137,9 @@ struct Committer {
 pub struct ReadError {
     /// The partition of the error. `None` for an error of the whole reader.
     pub partition_id: Option<u32>,
+    /// The cause, for example a refusal of the server, a failed connection or a message that does
+    /// not decode. For a [`lost`](Self::lost) range, `FetchProgressUncertain` with the operation
+    /// of the lost read.
     pub error: IggyError,
     /// For a message that does not decode: the continuation after it. The reader reads the
     /// message again until a [`seek`](PartitionReader::seek) to this continuation skips it. The
@@ -157,6 +164,8 @@ pub struct ReadError {
 
 /// The fixed configuration of a reader.
 pub(crate) struct Config {
+    #[cfg(feature = "reader-diagnostics")]
+    pub(super) queue_probe: Arc<diagnostics::QueueProbe>,
     pub(super) client: IggyRwLock<ClientWrapper>,
     pub(super) stream: Arc<Identifier>,
     pub(super) topic: Arc<Identifier>,
@@ -201,6 +210,8 @@ struct FetchCapacity {
 /// One item of the channel from the fetch loop: the batches of one reply, each of one
 /// partition, in reply order, or an error.
 struct Reply {
+    #[cfg(feature = "reader-diagnostics")]
+    ticket: Option<diagnostics::Ticket>,
     epoch: u64,
     assignment: Option<AssignmentVersion>,
     result: Result<Vec<PolledMessages>, Refusal>,
@@ -216,6 +227,8 @@ struct Refusal {
 }
 
 struct Entry {
+    #[cfg(feature = "reader-diagnostics")]
+    queued_at: Option<Instant>,
     epoch: u64,
     assignment: Option<AssignmentVersion>,
     result: Result<PolledMessages, Refusal>,
@@ -253,6 +266,8 @@ impl PartitionReader {
             shared,
             receiver,
             queue: VecDeque::new(),
+            #[cfg(feature = "reader-diagnostics")]
+            split_size: diagnostics::BatchSize::default(),
             task: Some(task),
             uncounted: None,
             committer,
@@ -261,9 +276,17 @@ impl PartitionReader {
 
     /// The next batch of one partition. Never empty, and it has no time limit. Cancel safe: a
     /// dropped call leaves its batch in the reader.
-    // The design fixes this public signature. An error is rare next to the batches, so its
-    // size does not matter.
-    #[allow(clippy::result_large_err)]
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] for a failed read, a message that does not decode, or messages that a lost
+    /// read committed and that the reader could not read again. The reader stays usable after
+    /// it. See [`PartitionReader`] for the errors that stop a partition until a
+    /// [`seek`](Self::seek).
+    #[expect(
+        clippy::result_large_err,
+        reason = "the design fixes this public signature, and an error is rare next to the batches"
+    )]
     pub async fn next(&mut self) -> Result<PolledMessages, ReadError> {
         self.count_uncounted();
         let (batch, hold) = poll_fn(|cx| self.poll_held(cx)).await?;
@@ -289,6 +312,8 @@ impl PartitionReader {
     ) -> Poll<Result<(PolledMessages, Hold), ReadError>> {
         loop {
             if let Some(entry) = self.queue.pop_front() {
+                #[cfg(feature = "reader-diagnostics")]
+                self.split_size.remove_entry(&entry);
                 if let Some(ready) = self.hand_over(entry) {
                     return Poll::Ready(ready);
                 }
@@ -418,7 +443,7 @@ impl PartitionReader {
     async fn move_to(&self, partition: u32, start: PollingStrategy) -> Result<(), IggyError> {
         let progress = Arc::clone(&self.shared.progress);
         if !self.config.on_read() {
-            progress.seek(partition, start);
+            let _: u64 = progress.seek(partition, start);
             self.shared.progress.wake.notify_one();
             return Ok(());
         }
@@ -435,12 +460,12 @@ impl PartitionReader {
             return Err(IggyError::PartitionLaneBlocked(partition, operation));
         }
         if !writes {
-            progress.seek(partition, start);
+            let _: u64 = progress.seek(partition, start);
             return Ok(());
         }
         let start = self.timestamp_as_offset(partition, start).await?;
         if start.kind != PollingKind::Offset {
-            progress.seek(partition, start);
+            let _: u64 = progress.seek(partition, start);
             return Ok(());
         }
         // A seek to offset 0 deletes the stored offset, and a seek above 0 stores the offset
@@ -461,7 +486,7 @@ impl PartitionReader {
             return hold
                 .finish(async move {
                     progress.delete_stored(partition, stored, context).await?;
-                    progress.seek(partition, start);
+                    let _: u64 = progress.seek(partition, start);
                     Ok(())
                 })
                 .await;
@@ -488,9 +513,14 @@ impl PartitionReader {
         let progress = &self.shared.progress;
         let on_read = self.config.on_read();
         self.queue.retain(|entry| {
-            entry
+            let keep = entry
                 .generation()
-                .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read))
+                .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read));
+            #[cfg(feature = "reader-diagnostics")]
+            if !keep {
+                self.split_size.remove_entry(entry);
+            }
+            keep
         });
     }
 
@@ -542,6 +572,7 @@ impl PartitionReader {
     /// The partitions that the reader reads: those of a standalone consumer, or the current
     /// assignment of a group member. A group reader holds no partition until the first refresh
     /// of its assignment after `build()`.
+    #[must_use]
     pub fn partitions(&self) -> Vec<u32> {
         self.shared.partitions()
     }
@@ -582,7 +613,7 @@ impl PartitionReader {
         self.shared.progress.wake.notify_one();
         if let Some(task) = self.task.take() {
             // A worker that failed already ended, which is all that the close waits for.
-            let _ = task.await;
+            let _: Option<()> = task.await.ok();
         }
         // A seek that moved after its caller dropped it replaced batches that its call did not
         // drop.
@@ -594,15 +625,16 @@ impl PartitionReader {
             .collect();
         // The worker lifts the block of an abandoned operation only at its next turn.
         self.shared.progress.unblock_abandoned().await;
-        let mut result = Ok(());
-        if self.config.on_read() {
+        let mut result = if self.config.on_read() {
             let owned = self.shared.owned_partitions();
-            result = in_close(
+            in_close(
                 budget,
                 self.shared.progress.rewind(undelivered, owned.as_deref()),
             )
-            .await;
-        }
+            .await
+        } else {
+            Ok(())
+        };
         self.count_uncounted();
         if let Some(committer) = self.committer.take() {
             committer.stop().await;
@@ -678,28 +710,43 @@ impl PartitionReader {
         {
             self.shared.progress.record_commit(checkpoint);
         }
+        #[cfg(feature = "reader-diagnostics")]
+        if let Some(queued_at) = entry.queued_at {
+            self.trace_handoff(&batch, queued_at);
+        }
         Some(Ok((batch, hold)))
     }
 
     fn split(&mut self, reply: Reply) {
+        #[cfg(feature = "reader-diagnostics")]
+        let queued_at = reply.ticket.as_ref().map(|ticket| ticket.queued_at);
         let Reply {
             epoch,
             assignment,
             result,
             capacity,
+            ..
         } = reply;
         match result {
             Err(error) => self.queue.push_back(Entry {
+                #[cfg(feature = "reader-diagnostics")]
+                queued_at,
                 epoch,
                 assignment,
                 result: Err(error),
                 capacity,
             }),
-            Ok(batches) => self.queue.extend(batches.into_iter().map(|batch| Entry {
-                epoch,
-                assignment,
-                result: Ok(batch),
-                capacity: Arc::clone(&capacity),
+            Ok(batches) => self.queue.extend(batches.into_iter().map(|batch| {
+                #[cfg(feature = "reader-diagnostics")]
+                self.split_size.add_batch(&batch);
+                Entry {
+                    #[cfg(feature = "reader-diagnostics")]
+                    queued_at,
+                    epoch,
+                    assignment,
+                    result: Ok(batch),
+                    capacity: Arc::clone(&capacity),
+                }
             })),
         }
     }
@@ -746,7 +793,7 @@ impl Committer {
                     () = next_tick(&mut ticks) => {}
                 }
                 // The flush logs each failure, and the next one stores the position again.
-                let _ = progress.flush_counted().await;
+                let _: Option<()> = progress.flush_counted().await.ok();
             }
         });
         Self { stop, task }
@@ -756,7 +803,7 @@ impl Committer {
     async fn stop(mut self) {
         self.stop.notify_one();
         // A task that panicked stored what it could, and the final flush stores the rest.
-        let _ = (&mut self.task).await;
+        let _: Option<()> = (&mut self.task).await.ok();
     }
 }
 
@@ -770,7 +817,8 @@ impl Drop for Committer {
 
 impl ReadError {
     /// An error of `partition_id`, or of the whole reader for `None`, with no other field set.
-    pub fn new(partition_id: Option<u32>, error: IggyError) -> Self {
+    #[must_use]
+    pub const fn new(partition_id: Option<u32>, error: IggyError) -> Self {
         Self {
             partition_id,
             error,
@@ -784,7 +832,7 @@ impl ReadError {
     /// Whether the reader stopped the partition of this error after refusals in a row that a
     /// quick retry does not change, or after one refusal that no retry changes. Only a
     /// [`seek`](PartitionReader::seek) reads it again.
-    pub fn is_lasting_refusal(&self) -> bool {
+    pub const fn is_lasting_refusal(&self) -> bool {
         self.partition_id.is_some()
             && self.skip.is_none()
             && (lasting_refusal(&self.error) || permanent_refusal(&self.error))
@@ -825,7 +873,7 @@ impl Config {
         self.options.commit == CommitPolicy::OnRead
     }
 
-    pub(crate) fn auto(&self) -> Option<AutoCommit> {
+    pub(crate) const fn auto(&self) -> Option<AutoCommit> {
         match self.options.commit {
             CommitPolicy::Auto(auto) => Some(auto),
             CommitPolicy::Manual | CommitPolicy::OnRead => None,
@@ -924,7 +972,7 @@ pub(super) fn first_as_offset(start: PollingStrategy) -> PollingStrategy {
 async fn next_tick(ticks: &mut Option<Interval>) {
     match ticks {
         Some(ticks) => {
-            ticks.tick().await;
+            let _: Instant = ticks.tick().await;
         }
         None => pending().await,
     }

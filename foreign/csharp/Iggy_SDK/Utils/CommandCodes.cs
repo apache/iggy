@@ -28,6 +28,7 @@ internal static class CommandCodes
     internal const int UPDATE_RESOURCE_CODE = 16;
     internal const int GET_METADATA_CHANGES_CODE = 17;
     internal const int RETIRE_GEO_ORIGIN_CODE = 18;
+    internal const int GET_CLUSTER_IDENTITY_CODE = 19;
     internal const int GET_ME_CODE = 20;
     internal const int GET_CLIENT_CODE = 21;
     internal const int GET_CLIENTS_CODE = 22;
@@ -53,10 +54,12 @@ internal static class CommandCodes
     internal const int POLL_MESSAGES_DEFERRED_CODE = 106;
     internal const int CANCEL_DEFERRED_REQUEST_CODE = 108;
     internal const int FETCH_MESSAGES_CODE = 109;
+    internal const int GET_PARTITION_EPOCH_ROUTE_CODE = 110;
     internal const int GET_CONSUMER_OFFSET_CODE = 120;
     internal const int STORE_CONSUMER_OFFSET_CODE = 121;
     internal const int DELETE_CONSUMER_OFFSET_CODE = 122;
     // 123 and 124 are retired and must never be reused.
+    internal const int GET_GEO_POSITIONS_CODE = 125;
     internal const int GET_STREAM_CODE = 200;
     internal const int GET_STREAMS_CODE = 201;
     internal const int CREATE_STREAM_CODE = 202;
@@ -70,6 +73,7 @@ internal static class CommandCodes
     internal const int CREATE_PARTITIONS_CODE = 402;
     internal const int DELETE_PARTITIONS_CODE = 403;
     internal const int GET_PARTITIONS_CODE = 404;
+    internal const int GET_SHADOW_PARTITION_CODE = 405;
     internal const int DELETE_SEGMENTS_CODE = 503;
     internal const int GET_CONSUMER_GROUP_CODE = 600;
     internal const int GET_CONSUMER_GROUPS_CODE = 601;

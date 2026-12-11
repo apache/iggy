@@ -83,7 +83,9 @@ pub enum GcsAuth {
 /// A token that a source handed out, and when it expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedToken {
+    /// The access token that authorizes the requests of the node.
     pub token: AccessToken,
+    /// When the token stops working, by the node's clock.
     pub expires_at: SystemTime,
 }
 
@@ -108,7 +110,7 @@ struct TokenAnswer {
 
 impl AccessToken {
     #[must_use]
-    pub const fn new(value: String) -> Self {
+    pub(crate) const fn new(value: String) -> Self {
         Self(value)
     }
 
@@ -278,7 +280,10 @@ mod tests {
     }
 
     /// Reads every path as a key file of the account named after it.
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "TokenSource::select takes a reader that can fail"
+    )]
     fn key_file(path: &Path) -> io::Result<String> {
         Ok(service_account::tests::key_file_json(
             &path.display().to_string(),

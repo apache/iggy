@@ -26,7 +26,6 @@ use iggy_binary_protocol::{
 /// assert on it (see `register_stores_user_id` for the accessor check).
 const TEST_USER_ID: u32 = 7;
 
-#[allow(clippy::cast_possible_truncation)]
 fn make_register_reply(client: u128, commit: u64) -> Message<ReplyHeader> {
     let header_size = std::mem::size_of::<ReplyHeader>();
     let mut msg = Message::<ReplyHeader>::new(header_size);
@@ -53,10 +52,17 @@ fn make_reply_for(client: u128, request: u64, commit: u64) -> Message<ReplyHeade
 
 /// A reply heavy enough that two of them exhaust
 /// [`REPLY_RING_RETENTION_BYTES`], so only the floor keeps it cached.
-#[allow(clippy::cast_possible_truncation)]
 fn make_big_reply(client: u128, request: u64, commit: u64) -> Message<ReplyHeader> {
+    make_sized_reply(
+        client,
+        request,
+        commit,
+        size_of::<ReplyHeader>() + REPLY_RING_RETENTION_BYTES,
+    )
+}
+
+fn make_sized_reply(client: u128, request: u64, commit: u64, size: usize) -> Message<ReplyHeader> {
     let header_size = std::mem::size_of::<ReplyHeader>();
-    let size = header_size + REPLY_RING_RETENTION_BYTES;
     let mut msg = Message::<ReplyHeader>::new(size);
     let header = bytemuck::checked::try_from_bytes_mut::<ReplyHeader>(
         &mut msg.as_mut_slice()[..header_size],
@@ -66,7 +72,7 @@ fn make_big_reply(client: u128, request: u64, commit: u64) -> Message<ReplyHeade
         client,
         request,
         commit,
-        size: size as u32,
+        size: u32::try_from(size).unwrap(),
         command: Command::Reply,
         operation: Operation::SendMessages,
         ..ReplyHeader::default()
@@ -74,7 +80,6 @@ fn make_big_reply(client: u128, request: u64, commit: u64) -> Message<ReplyHeade
     msg
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn make_reply_with_checksum(
     client: u128,
     request: u64,
@@ -142,7 +147,12 @@ fn to_from_snapshot_round_trips_epochs_and_watermarks() {
     // holds across a restart, and the original bytes still answer it.
     match restored.check_request(1, 10, 5, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 5),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(matches!(
         restored.check_request(1, 10, 5, Operation::StoreConsumerOffset),
@@ -296,10 +306,17 @@ fn recovered_registry_refuses_inconsistent_session_protection() {
         "end marker",
         "regressing end marker",
         "foreign receipt",
+        "zero client",
     ] {
         let mut snapshot = valid.clone();
         let entry = &mut snapshot.slots[0].1;
         match corruption {
+            "zero client" => {
+                entry.client_id = RESERVED_CLIENT_ID;
+                entry.reply = make_reply_with_checksum(RESERVED_CLIENT_ID, 5, 30, 0xbeef)
+                    .as_slice()
+                    .to_vec();
+            }
             "zero epoch" => entry.epoch = 0,
             "future epoch" => entry.epoch = 31,
             "watermark" => entry.watermark = 6,
@@ -660,7 +677,12 @@ fn check_request_future_epoch_is_client_bug() {
             assert_eq!(current, epoch);
             assert_eq!(received, epoch + 1);
         }
-        other => panic!("expected EpochAhead, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }) => panic!("expected EpochAhead, got {other:?}"),
     }
 }
 
@@ -717,7 +739,14 @@ fn check_request_dedups_a_metadata_request_that_arrives_after_a_gap() {
                 "the original reply, not a re-run"
             );
         }
-        other => panic!("expected the gapped request to dedup, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected the gapped request to dedup, got {other:?}")
+        }
     }
 }
 
@@ -727,7 +756,12 @@ fn check_request_duplicate_at_watermark() {
     table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 11));
     match table.check_request(1, epoch, 1, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 1),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -743,7 +777,14 @@ fn check_request_below_watermark_hits_ring() {
             assert_eq!(cached.header().request, 1, "original reply, not latest");
             assert_eq!(cached.header().commit, 11, "original commit op");
         }
-        other => panic!("expected Duplicate from ring, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected Duplicate from ring, got {other:?}")
+        }
     }
 }
 
@@ -763,12 +804,22 @@ fn check_request_below_watermark_past_retention_is_already_applied() {
             assert_eq!(request, 1);
             assert_eq!(watermark, requests);
         }
-        other => panic!("expected AlreadyApplied, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected AlreadyApplied, got {other:?}"),
     }
     // The newest still answers with its own bytes.
     match table.check_request(1, epoch, requests, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, requests),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -792,7 +843,14 @@ fn a_late_retry_replays_while_the_retention_budget_holds_it() {
                 "the original reply, not a re-run"
             );
         }
-        other => panic!("expected the original reply to replay, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected the original reply to replay, got {other:?}")
+        }
     }
 }
 
@@ -839,7 +897,12 @@ fn duplicate_survives_view_change_reset() {
                 "ORIGINAL commit op (no re-exec)"
             );
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -849,7 +912,12 @@ fn check_request_rejects_another_operation_at_watermark() {
     table.commit_reply(1, TEST_USER_ID, make_reply_with_checksum(1, 1, 11, 0xAA));
     match table.check_request(1, epoch, 1, Operation::StoreConsumerOffset) {
         RequestStatus::OperationMismatch { request } => assert_eq!(request, 1),
-        other => panic!("expected OperationMismatch, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected OperationMismatch, got {other:?}"),
     }
     assert!(matches!(
         table.check_request(1, epoch, 1, Operation::SendMessages),
@@ -936,12 +1004,33 @@ fn commit_updates_preserves_epoch() {
 fn commit_reply_same_request_replaces_in_place() {
     let (mut table, epoch) = table_with_client();
     table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 11));
-    table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 11));
+    assert_eq!(
+        table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 11)),
+        CommitReply::Cached,
+        "a replay at the latest commit op is not a regression"
+    );
     assert_eq!(table.get_watermark(1), Some(1));
     match table.check_request(1, epoch, 1, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => assert_eq!(cached.header().request, 1),
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
+    let retained: Vec<u64> = table.slots[0]
+        .as_ref()
+        .expect("registered client")
+        .ring
+        .iter()
+        .map(|reply| reply.header().request)
+        .collect();
+    assert_eq!(retained, [REGISTER_REQUEST_ID, 1]);
+    assert!(
+        ClientTable::decode(&table.encode()).is_ok(),
+        "the replayed table must stay transferable"
+    );
 }
 
 // Eviction tests
@@ -1070,6 +1159,94 @@ fn given_partition_slice_when_client_is_reserved_zero_should_record_nothing() {
             .is_err()
     );
     assert_eq!(clients_of(&table), [] as [u128; 0]);
+}
+
+/// Each rejected watermark breaks one rule, and every other rule holds.
+#[test]
+fn given_one_broken_watermark_rule_when_installing_should_reject_it_and_keep_the_table() {
+    type Edit = fn(&mut DedupWatermark);
+    const WATERMARK: u64 = COMMITTED_WINDOW_BITS;
+    fn edit_reply(entry: &mut DedupWatermark, edit: fn(&mut ReplyHeader)) {
+        let reply =
+            Message::<ReplyHeader>::try_from(Owned::<MESSAGE_ALIGN>::copy_from_slice(&entry.reply))
+                .unwrap();
+        entry.reply = reply
+            .transmute_header(|old, header: &mut ReplyHeader| {
+                *header = old;
+                edit(header);
+            })
+            .as_slice()
+            .to_vec();
+    }
+    // The receipt is the oldest request that the window still covers.
+    let valid = DedupWatermark {
+        watermark: WATERMARK,
+        committed_window: 1 | 1 << (COMMITTED_WINDOW_BITS - 1),
+        ..receipt_watermark(7, 1, 100)
+    };
+    let mut table = slice(1);
+    table.install_watermarks(1, [valid.clone()]).unwrap();
+    assert_eq!(table.watermarks_sorted(), std::slice::from_ref(&valid));
+
+    let invalid_watermarks: [(&str, Edit); 3] = [
+        ("client 0", |entry| entry.client = 0),
+        ("session 0", |entry| entry.session = 0),
+        ("watermark not committed", |entry| {
+            entry.committed_window = 1 << (COMMITTED_WINDOW_BITS - 1);
+        }),
+    ];
+    let invalid_replies: [(&str, Edit); 8] = [
+        ("reply of another client", |entry| {
+            edit_reply(entry, |header| header.client = 8);
+        }),
+        ("reply above the watermark", |entry| {
+            edit_reply(entry, |header| header.request = WATERMARK + 1);
+        }),
+        ("reply below the window", |entry| {
+            edit_reply(entry, |header| header.request = 0);
+        }),
+        ("reply not committed in the window", |entry| {
+            entry.committed_window = 1;
+        }),
+        ("reply of another commit", |entry| {
+            edit_reply(entry, |header| header.commit = 101);
+        }),
+        ("reply at commit 0", |entry| {
+            entry.latest_commit = 0;
+            edit_reply(entry, |header| header.commit = 0);
+        }),
+        ("reply size differs from its bytes", |entry| {
+            entry.reply.push(0);
+        }),
+        ("reply of a non-receipt operation", |entry| {
+            edit_reply(entry, |header| header.operation = Operation::Register);
+        }),
+    ];
+    let mut install = |edit: Edit| {
+        let mut entry = valid.clone();
+        edit(&mut entry);
+        table.install_watermarks(1, [entry])
+    };
+    for (rule, edit) in invalid_watermarks {
+        assert!(
+            matches!(
+                install(edit),
+                Err(ClientTableWireError::InvalidWatermark { .. })
+            ),
+            "{rule}"
+        );
+    }
+    for (rule, edit) in invalid_replies {
+        assert!(
+            matches!(install(edit), Err(ClientTableWireError::InvalidReply)),
+            "{rule}"
+        );
+    }
+    assert!(matches!(
+        table.install_watermarks(1, [valid.clone(), valid.clone()]),
+        Err(ClientTableWireError::TooManyEntries { count: 2, max: 1 })
+    ));
+    assert_eq!(table.watermarks_sorted(), [valid]);
 }
 
 #[cfg(debug_assertions)]
@@ -1508,7 +1685,7 @@ fn partition_pressure_and_transfer_preserve_the_exact_receipt() {
         Message::<ReplyHeader>::try_from(Owned::copy_from_slice(&other.reply)).unwrap();
     assert!(matches!(
         table.commit_partition_reply(TEST_USER_ID, other.session, other_reply),
-        Err(ClientTableWireError::TooManyEntries { .. })
+        Err(ClientTableWireError::TooManyEntries { count: 2, max: 1 })
     ));
     let mut restored = slice(20);
     restored
@@ -1564,7 +1741,7 @@ fn set_capacity_resizes_empty_table() {
         .unwrap();
     assert!(matches!(
         table.commit_register(300, TEST_USER_ID, [0x5a; 32], make_register_reply(300, 30)),
-        Err(ClientTableWireError::TooManyEntries { max: 2, .. })
+        Err(ClientTableWireError::TooManyEntries { count: 3, max: 2 })
     ));
     assert_eq!(table.count(), 2);
     assert_eq!(table.get_epoch(100), Some(10));
@@ -1628,6 +1805,14 @@ fn commit_reply_watermark_regression_is_skipped() {
             stored: 5,
             received: 3
         }
+    );
+    assert_eq!(
+        table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 6, 14)),
+        CommitReply::SkippedRegression {
+            stored: 15,
+            received: 14
+        },
+        "an older commit op regresses even under a newer request"
     );
     // Watermark holds at the newer request, cache keeps the newer reply.
     assert_eq!(table.get_watermark(1), Some(5));
@@ -1700,7 +1885,12 @@ fn encode_decode_roundtrip_preserves_dedup_state() {
             assert_eq!(cached.header().request, 2, "latest reply survives");
             assert_eq!(cached.header().commit, 12, "original bytes survive");
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(matches!(
         decoded.check_request(1, 10, 1, Operation::StoreConsumerOffset),
@@ -1742,13 +1932,25 @@ fn state_transfer_cuts_retention_back_to_the_floor() {
             assert_eq!(request, oldest_transferred - 1);
             assert_eq!(watermark, requests, "the fence survives the transfer");
         }
-        other => panic!("expected AlreadyApplied past the transferred floor, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::Duplicate(_)
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => {
+            panic!("expected AlreadyApplied past the transferred floor, got {other:?}")
+        }
     }
     match decoded.check_request(1, epoch, oldest_transferred, Operation::SendMessages) {
         RequestStatus::Duplicate(cached) => {
             assert_eq!(cached.header().request, oldest_transferred);
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
 }
 
@@ -1846,11 +2048,8 @@ fn decode_rejects_a_count_past_the_slot_ceiling() {
     let content = &encoded[..encoded.len() - size_of::<u64>()];
     let mut oversized = content.to_vec();
     let count_at = CLIENT_TABLE_MAGIC.len();
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        oversized[count_at..count_at + size_of::<u32>()]
-            .copy_from_slice(&(CLIENTS_TABLE_SLOT_MAX as u32 + 1).to_le_bytes());
-    }
+    oversized[count_at..count_at + size_of::<u32>()]
+        .copy_from_slice(&(CLIENTS_TABLE_SLOT_MAX as u32 + 1).to_le_bytes());
 
     assert!(matches!(
         ClientTable::decode(&reseal(oversized)),
@@ -1877,13 +2076,579 @@ fn decode_rejects_a_ring_longer_than_capacity() {
     // ring_len is the last fixed field of the entry.
     let ring_len_at = CLIENT_TABLE_MAGIC.len() + 2 * size_of::<u32>() + ENCODED_ENTRY_FIXED_LEN - 1;
     assert_eq!(oversized[ring_len_at], 1, "entry's ring holds one reply");
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        oversized[ring_len_at] = REPLY_RING_CAPACITY as u8 + 1;
-    }
+    oversized[ring_len_at] = REPLY_RING_CAPACITY as u8 + 1;
 
     assert!(matches!(
         ClientTable::decode(&reseal(oversized)),
         Err(ClientTableWireError::RingTooLong { .. })
     ));
+}
+
+/// Each refused receipt breaks one rule, and every other rule holds.
+#[test]
+fn given_one_broken_receipt_rule_when_committing_a_partition_reply_should_refuse_it() {
+    const CLIENT: u128 = 7;
+    const SESSION: u64 = 42;
+    const COMMIT: u64 = 100;
+    let receipt = |client, commit, operation| {
+        make_reply_for(client, 1, commit).transmute_header(|old, header| {
+            *header = old;
+            header.operation = operation;
+        })
+    };
+    let valid = || receipt(CLIENT, COMMIT, Operation::StoreConsumerOffset);
+    for (rule, session, reply) in [
+        (
+            "client 0",
+            SESSION,
+            receipt(RESERVED_CLIENT_ID, COMMIT, Operation::StoreConsumerOffset),
+        ),
+        ("session 0", 0, valid()),
+        (
+            "commit 0",
+            SESSION,
+            receipt(CLIENT, 0, Operation::StoreConsumerOffset),
+        ),
+        (
+            "not a partition receipt",
+            SESSION,
+            receipt(CLIENT, COMMIT, Operation::CreateStream),
+        ),
+    ] {
+        let mut table = slice(1);
+        assert!(
+            matches!(
+                table.commit_partition_reply(TEST_USER_ID, session, reply),
+                Err(ClientTableWireError::InvalidReply)
+            ),
+            "{rule}"
+        );
+        assert_eq!(table.count(), 0, "{rule}");
+    }
+    let mut table = slice(1);
+    table
+        .commit_partition_reply(TEST_USER_ID, SESSION, valid())
+        .unwrap();
+    assert_eq!(table.count(), 1);
+}
+
+#[test]
+fn given_ids_at_the_edge_of_the_committed_window_when_they_commit_should_mark_only_the_one_inside()
+{
+    const CLIENT: u128 = 7;
+    const SESSION: u64 = 42;
+    const WATERMARK: u64 = 200;
+    const INSIDE: u64 = WATERMARK - (COMMITTED_WINDOW_BITS - 1);
+    const OUTSIDE: u64 = WATERMARK - COMMITTED_WINDOW_BITS;
+    let check = |table: &ClientTable, request| {
+        table.check_partition_request(
+            CLIENT,
+            TEST_USER_ID,
+            SESSION,
+            request,
+            Operation::SendMessages,
+        )
+    };
+    let mut table = slice(1);
+    for (request, commit) in [(WATERMARK, 300), (INSIDE, 301)] {
+        table
+            .commit_partition_reply(
+                TEST_USER_ID,
+                SESSION,
+                make_reply_for(CLIENT, request, commit),
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        check(&table, INSIDE),
+        RequestStatus::AlreadyApplied {
+            request: INSIDE,
+            watermark: WATERMARK
+        }
+    ));
+    assert!(matches!(check(&table, INSIDE + 1), RequestStatus::New));
+
+    let before = table.watermarks_sorted();
+    table
+        .commit_partition_reply(TEST_USER_ID, SESSION, make_reply_for(CLIENT, OUTSIDE, 302))
+        .unwrap();
+    assert_eq!(
+        table.watermarks_sorted(),
+        before,
+        "an id below the window has no commit mark to set"
+    );
+}
+
+/// A request commits once: a second commit of the same id, at the
+/// watermark or below it, records nothing.
+#[test]
+fn given_a_committed_request_when_it_commits_again_should_keep_the_first_commit() {
+    const CLIENT: u128 = 7;
+    let mut table = slice(1);
+    table.commit_request(CLIENT, SLICE_USER, 3, 90).unwrap();
+    table.commit_request(CLIENT, SLICE_USER, 5, 100).unwrap();
+    let first = table.watermarks_sorted();
+    for (request, commit) in [(5, 120), (3, 110)] {
+        table
+            .commit_request(CLIENT, SLICE_USER, request, commit)
+            .unwrap();
+        assert_eq!(
+            table.watermarks_sorted(),
+            first,
+            "request {request} committed again at op {commit}"
+        );
+    }
+}
+
+#[test]
+fn given_partition_slice_when_checking_a_request_should_not_fence_on_the_session() {
+    let mut table = slice(1);
+    table.commit_request(7, SLICE_USER, 5, 100).unwrap();
+    for session in [1, 99] {
+        assert!(
+            matches!(
+                table.check_request(7, session, 6, Operation::SendMessages),
+                RequestStatus::New
+            ),
+            "session {session}"
+        );
+    }
+}
+
+/// Each refused registration breaks one rule, and every other rule holds.
+/// A zero commit has no row: every token id is at or after it, so it
+/// always breaks the token rule too.
+#[test]
+fn given_one_broken_registration_rule_when_registering_should_refuse_it() {
+    const CLIENT: u128 = 7;
+    const COMMIT: u64 = 10;
+    const TOKEN: u64 = COMMIT - 1;
+    let register = |client, token_id, reply| {
+        let mut table = ClientTable::new(1);
+        let registration = RegisterRequest {
+            credential: CredentialProof::token(1, token_id),
+            bind_verifier: [0x5a; BIND_SECRET_BYTES],
+        };
+        let outcome = table.commit_registration(client, TEST_USER_ID, &registration, reply);
+        (outcome, table.count())
+    };
+    let edited = |edit: fn(&mut ReplyHeader)| {
+        make_register_reply(CLIENT, COMMIT).transmute_header(|old, header| {
+            *header = old;
+            edit(header);
+        })
+    };
+    for (rule, (outcome, count)) in [
+        (
+            "client 0",
+            register(
+                RESERVED_CLIENT_ID,
+                TOKEN,
+                make_register_reply(RESERVED_CLIENT_ID, COMMIT),
+            ),
+        ),
+        (
+            "reply of another client",
+            register(CLIENT, TOKEN, make_register_reply(CLIENT + 1, COMMIT)),
+        ),
+        (
+            "token created at the registration op",
+            register(CLIENT, COMMIT, make_register_reply(CLIENT, COMMIT)),
+        ),
+        (
+            "reply to a client request",
+            register(CLIENT, TOKEN, edited(|header| header.request = 1)),
+        ),
+        (
+            "reply of another operation",
+            register(
+                CLIENT,
+                TOKEN,
+                edited(|header| header.operation = Operation::Logout),
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(outcome, Err(ClientTableWireError::InvalidReply)),
+            "{rule}"
+        );
+        assert_eq!(count, 0, "{rule}");
+    }
+    let (outcome, count) = register(CLIENT, TOKEN, make_register_reply(CLIENT, COMMIT));
+    assert!(outcome.is_ok());
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn given_an_attachment_when_its_credential_expires_or_its_session_ends_should_refuse_it() {
+    const EXPIRES_AT: u64 = 1_000;
+    let (mut table, epoch) = table_with_client();
+    let attachment = table
+        .attach_session(1, epoch, TEST_USER_ID)
+        .expect("live session")
+        .expiring_at(EXPIRES_AT);
+    assert_eq!(attachment.user_id(), TEST_USER_ID);
+    assert!(attachment.is_valid_at(EXPIRES_AT - 1));
+    assert!(
+        !attachment.is_valid_at(EXPIRES_AT),
+        "refused from the expiry on"
+    );
+    assert!(table.end_session(1, TEST_USER_ID, epoch, epoch + 1));
+    assert!(
+        !attachment.is_valid_at(EXPIRES_AT - 1),
+        "an unexpired credential does not keep an ended session"
+    );
+}
+
+/// Each refused attach breaks one rule, and every other rule holds.
+#[test]
+fn given_one_broken_attach_rule_when_attaching_should_refuse_it() {
+    let (mut table, epoch) = table_with_client();
+    for (rule, session, user_id) in [
+        ("another session", epoch + 1, TEST_USER_ID),
+        ("another user", epoch, TEST_USER_ID + 1),
+    ] {
+        assert!(
+            table.attach_session(1, session, user_id).is_none(),
+            "{rule}"
+        );
+    }
+    assert!(table.attach_session(1, epoch, TEST_USER_ID).is_some());
+    assert!(table.end_session(1, TEST_USER_ID, epoch, epoch + 1));
+    assert!(
+        table.attach_session(1, epoch, TEST_USER_ID).is_none(),
+        "ended session"
+    );
+}
+
+#[test]
+fn given_live_and_ended_sessions_when_resolving_should_answer_for_the_exact_session() {
+    let mut table = ClientTable::new(4);
+    for (client, user_id, epoch) in [(3, 11, 10), (5, 22, 20)] {
+        table
+            .commit_register(
+                client,
+                user_id,
+                [0x5a; 32],
+                make_register_reply(client, epoch),
+            )
+            .unwrap();
+    }
+    assert_eq!(table.end_user_sessions(22, 30).len(), 1);
+
+    assert_eq!(table.client_ids().collect::<Vec<_>>(), [3, 5]);
+    assert_eq!(table.user_id_for_session(3, 10), Some(11));
+    assert_eq!(
+        table.user_id_for_session(5, 20),
+        Some(22),
+        "an ended session still owns its Logout replay"
+    );
+    assert_eq!(table.user_id_for_session(3, 11), None);
+    assert_eq!(table.user_id_for_session(4, 10), None);
+    assert_eq!(table.session_epoch(3), Some(10));
+    assert_eq!(
+        table.session_epoch(5),
+        Some(20),
+        "the slot outlives its session"
+    );
+    assert_eq!(table.get_epoch(5), None);
+    assert_eq!(table.session_epoch(4), None);
+}
+
+#[test]
+fn given_sessions_opened_with_a_token_when_it_is_deleted_should_end_only_those() {
+    const TOKEN: u64 = 5;
+    const END: u64 = 40;
+    let mut table = ClientTable::new(4);
+    for (client, user_id, token_id, epoch) in [
+        (1, TEST_USER_ID, TOKEN, 10),
+        (2, TEST_USER_ID, TOKEN + 1, 20),
+        (3, TEST_USER_ID + 1, TOKEN, 30),
+        (4, TEST_USER_ID, TOKEN, 35),
+    ] {
+        let registration = RegisterRequest {
+            credential: CredentialProof::token(1, token_id),
+            bind_verifier: [0x5a; BIND_SECRET_BYTES],
+        };
+        table
+            .commit_registration(
+                client,
+                user_id,
+                &registration,
+                make_register_reply(client, epoch),
+            )
+            .unwrap();
+    }
+    let ended = |client_id, session| iggy_binary_protocol::requests::system::SessionIdentity {
+        client_id,
+        session,
+        metadata_watermark: END,
+    };
+
+    assert_eq!(
+        table.end_token_sessions(TEST_USER_ID, TOKEN, END),
+        [ended(1, 10), ended(4, 35)]
+    );
+    let mut active: Vec<_> = table.active_sessions().collect();
+    active.sort_unstable();
+    assert_eq!(active, [(2, TEST_USER_ID, 20), (3, TEST_USER_ID + 1, 30)]);
+}
+
+#[test]
+fn given_a_logout_by_another_user_or_for_an_ended_session_when_committing_should_change_nothing() {
+    let (mut table, epoch) = table_with_client();
+    let logout = |commit| {
+        make_reply_for(1, 1, commit).transmute_header(|old, header| {
+            *header = old;
+            header.operation = Operation::Logout;
+        })
+    };
+    let live = table.encode();
+    assert!(matches!(
+        table.commit_logout(1, TEST_USER_ID + 1, epoch, logout(epoch + 1)),
+        Ok(false)
+    ));
+    assert!(
+        table.encode() == live,
+        "another user cannot end the session"
+    );
+
+    assert_eq!(table.end_user_sessions(TEST_USER_ID, epoch + 2).len(), 1);
+    let ended = table.encode();
+    assert!(matches!(
+        table.commit_logout(1, TEST_USER_ID, epoch, logout(epoch + 3)),
+        Ok(false)
+    ));
+    assert!(
+        table.encode() == ended,
+        "an ended session takes no Logout receipt"
+    );
+}
+
+/// Each refused capacity breaks one rule, and every other rule holds.
+#[test]
+fn given_one_broken_capacity_rule_when_committing_should_refuse_it() {
+    let refused = |table: &mut ClientTable, capacity| {
+        matches!(
+            table.commit_capacity(capacity),
+            Err(ClientTableWireError::InvalidCapacity { capacity: refused }) if refused == capacity
+        )
+    };
+    let mut table = slice(4);
+    assert!(!table.capacity_committed());
+    assert!(refused(&mut table, 0), "zero");
+    assert!(
+        refused(&mut table, CLIENTS_TABLE_SLOT_MAX + 1),
+        "past the slot ceiling"
+    );
+    assert!(!table.capacity_committed());
+
+    let mut occupied = slice(4);
+    for client in [1, 2] {
+        occupied
+            .commit_request(client, SLICE_USER, 1, client as u64)
+            .unwrap();
+    }
+    assert!(refused(&mut occupied, 1), "below live protection");
+    occupied.commit_capacity(2).unwrap();
+
+    table.commit_capacity(CLIENTS_TABLE_SLOT_MAX).unwrap();
+    assert!(table.capacity_committed());
+    assert!(refused(&mut table, 4), "a changed committed capacity");
+    table.commit_capacity(CLIENTS_TABLE_SLOT_MAX).unwrap();
+    assert_eq!(table.capacity(), CLIENTS_TABLE_SLOT_MAX);
+}
+
+#[test]
+fn given_a_checkpoint_capacity_at_each_bound_when_restoring_should_accept_only_valid_ones() {
+    let restore = |capacity| {
+        ClientTable::from_snapshot(ClientTableSnapshot {
+            capacity,
+            slots: Vec::new(),
+        })
+    };
+    for capacity in [0, CLIENTS_TABLE_SLOT_MAX + 1] {
+        assert!(
+            matches!(
+                restore(capacity),
+                Err(ClientTableDecodeError::SlotOutOfRange {
+                    slot,
+                    max: CLIENTS_TABLE_SLOT_MAX
+                }) if slot == capacity
+            ),
+            "capacity {capacity}"
+        );
+    }
+    for capacity in [1, CLIENTS_TABLE_SLOT_MAX] {
+        assert_eq!(
+            restore(capacity)
+                .expect("a configurable capacity")
+                .capacity(),
+            capacity
+        );
+    }
+}
+
+/// Each refused ring breaks one receipt rule, and every other rule holds.
+#[test]
+fn given_one_broken_receipt_order_rule_when_decoding_should_refuse_the_table() {
+    type Edit = fn(&mut VecDeque<CachedReply>);
+    const EPOCH: u64 = 10;
+    fn edit_receipt(ring: &mut VecDeque<CachedReply>, at: usize, edit: fn(&mut ReplyHeader)) {
+        let receipt = ring[at]
+            .clone()
+            .into_message()
+            .transmute_header(|old, header| {
+                *header = old;
+                edit(header);
+            });
+        ring[at] = CachedReply::from(receipt);
+    }
+    let mut table = ClientTable::new(1);
+    table
+        .commit_register(1, TEST_USER_ID, [0x5a; 32], make_register_reply(1, EPOCH))
+        .unwrap();
+    table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 1, 20));
+    table.commit_reply(1, TEST_USER_ID, make_reply_for(1, 2, 30));
+    let valid = table.slots[0].as_ref().expect("registered").ring.clone();
+    let mut decode = |ring| {
+        table.slots[0].as_mut().expect("registered").ring = ring;
+        ClientTable::decode(&table.encode())
+    };
+
+    let broken: [(&str, Edit); 6] = [
+        ("receipt before its registration", |ring| {
+            ring.pop_front();
+            edit_receipt(ring, 0, |header| header.commit = EPOCH - 1);
+        }),
+        ("registration answered by another operation", |ring| {
+            edit_receipt(ring, 0, |header| header.operation = Operation::SendMessages);
+        }),
+        ("registration at another op", |ring| {
+            edit_receipt(ring, 0, |header| header.commit = EPOCH + 5);
+        }),
+        ("client request answered as a registration", |ring| {
+            edit_receipt(ring, 1, |header| header.operation = Operation::Register);
+        }),
+        ("repeated request", |ring| {
+            edit_receipt(ring, 1, |header| header.request = 2);
+        }),
+        ("repeated commit op", |ring| {
+            edit_receipt(ring, 1, |header| header.commit = 30);
+        }),
+    ];
+    for (rule, edit) in broken {
+        let mut ring = valid.clone();
+        edit(&mut ring);
+        assert!(
+            matches!(
+                decode(ring),
+                Err(ClientTableWireError::InvalidWatermark { client_id: 1 })
+            ),
+            "{rule}"
+        );
+    }
+    let mut aged_out = valid.clone();
+    aged_out.pop_front();
+    assert!(
+        decode(aged_out).is_ok(),
+        "the registration reply may age out"
+    );
+    assert!(decode(valid).is_ok());
+}
+
+/// A heavier reply displaces only as many older replies as its size
+/// needs, so retention stays as deep as the byte budget allows.
+#[test]
+fn given_a_full_byte_budget_when_a_heavier_reply_commits_should_drop_only_what_it_needs() {
+    // 8 KiB holds 32 header-only replies: the registration and requests 1
+    // to 31. A reply four headers long then displaces four of them.
+    const FILLING_REQUESTS: u64 = 31;
+    const DISPLACED: u64 = 4;
+    assert_eq!(REPLY_RING_RETENTION_BYTES, 32 * size_of::<ReplyHeader>());
+    let (mut table, epoch) = table_with_client();
+    for request in 1..=FILLING_REQUESTS {
+        table.commit_reply(1, TEST_USER_ID, make_reply_for(1, request, 10 + request));
+    }
+    let heavy = FILLING_REQUESTS + 1;
+    table.commit_reply(
+        1,
+        TEST_USER_ID,
+        make_sized_reply(
+            1,
+            heavy,
+            10 + heavy,
+            DISPLACED as usize * size_of::<ReplyHeader>(),
+        ),
+    );
+
+    // The registration and requests 1 to 3 made room.
+    assert!(matches!(
+        table.check_request(1, epoch, DISPLACED - 1, Operation::SendMessages),
+        RequestStatus::AlreadyApplied { .. }
+    ));
+    assert!(matches!(
+        table.check_request(1, epoch, DISPLACED, Operation::SendMessages),
+        RequestStatus::Duplicate(_)
+    ));
+}
+
+/// A data format that hands the visitor an owned buffer instead of
+/// lending a slice, as a reader-based decoder may.
+struct OwnedBytes(Vec<u8>);
+
+impl<'de> serde::Deserializer<'de> for OwnedBytes {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_byte_buf(self.0)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn given_checkpoint_reply_bytes_when_deserializing_should_keep_them_or_name_the_expected_form() {
+    let reply = make_reply_for(1, 1, 11).as_slice().to_vec();
+    assert_eq!(
+        reply_bytes::deserialize(OwnedBytes(reply.clone())).expect("owned bytes"),
+        reply
+    );
+    let error = reply_bytes::deserialize(serde::de::value::StrDeserializer::<
+        serde::de::value::Error,
+    >::new("reply"))
+    .expect_err("a string is not reply bytes");
+    assert!(
+        error.to_string().ends_with("expected reply bytes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn given_a_refused_table_when_reporting_should_name_the_cause() {
+    let mut table = ClientTable::new(2);
+    table
+        .commit_register(1, TEST_USER_ID, [0x5a; 32], make_register_reply(1, 10))
+        .unwrap();
+    let mut snapshot = table.to_snapshot();
+    snapshot.slots[0].0 = 1;
+    snapshot.slots[0].1.reply = vec![0xff; 8];
+
+    let checkpoint = ClientTable::from_snapshot(snapshot).expect_err("invalid reply bytes");
+    let source = std::error::Error::source(&checkpoint).expect("the reply decode failure");
+    assert_eq!(
+        checkpoint.to_string(),
+        format!("client-table checkpoint slot 1 holds invalid reply bytes: {source}")
+    );
+    assert_eq!(
+        ClientTableWireError::InvalidWatermark { client_id: 7 }.to_string(),
+        "invalid committed watermark for client 7"
+    );
 }

@@ -110,58 +110,123 @@ const SNAPPY_MAGIC: &[u8; 16] = b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01
 /// Why a record or a batch could not cross.
 #[derive(Debug, Error)]
 pub enum RecordCodecError {
+    /// Iggy refused the message: a payload or a header block over its limits, or stored user
+    /// headers that do not decode.
     #[error("Iggy rejected the message: {0}")]
     Iggy(#[from] IggyError),
+    /// A record timestamp, in milliseconds, that is negative other than `-1`, or too large to
+    /// count in microseconds.
     #[error("record timestamp {0} ms does not fit Iggy's microsecond field")]
     TimestampOutOfRange(i64),
+    /// A stored message declares this many bytes of user headers, and Iggy cannot parse them.
     #[error("{0} bytes of stored user headers did not parse")]
     UserHeadersUnreadable(u32),
+    /// A stored `kafka.v` names a mapping version this build does not read. `0` when it is empty.
     #[error("stored mapping version {0} is not {MAPPING_VERSION}")]
     MappingVersion(u8),
+    /// A stored `kafka.value` marker that is neither `null` nor `empty`.
     #[error("value marker {0:?} is neither null nor empty")]
     ValueMarker(Bytes),
+    /// Two stored header keys of different kinds hold the same Kafka header name, on a message
+    /// whose `kafka.v` says that this gateway wrote it.
     #[error("two stored header keys both name {0}")]
     HeaderNameCollision(String),
+    /// A stored `kafka.ts` that is not an `i64` of `-1`, or of zero and above.
     #[error("timestamp header {0:?} is not a Kafka timestamp")]
     TimestampHeader(Bytes),
+    /// The envelope of a record would be over Iggy's payload limit.
     #[error("envelope for this record is {size} bytes, over Iggy's {MAX_PAYLOAD_SIZE} byte limit")]
-    EnvelopeTooLarge { size: usize },
+    EnvelopeTooLarge {
+        /// The envelope size, in bytes.
+        size: usize,
+    },
+    /// A stored envelope ends before a field it declares.
     #[error("envelope is truncated: needed {needed} bytes, {remaining} remain")]
-    EnvelopeTruncated { needed: usize, remaining: usize },
+    EnvelopeTruncated {
+        /// Bytes the field needs. For the header count, nine bytes for each declared header.
+        needed: usize,
+        /// Bytes left in the envelope.
+        remaining: usize,
+    },
+    /// A stored envelope has bytes after its last header, so the payload is not an envelope.
     #[error("envelope has {0} bytes left after its last header")]
     EnvelopeTrailingBytes(usize),
+    /// A stored `kafka.envelope` names a format version this build does not read. `0` when it is
+    /// empty.
     #[error("envelope format version {0} is not {ENVELOPE_VERSION}")]
     EnvelopeVersion(u8),
+    /// A header name in a stored envelope is not UTF-8.
     #[error("envelope header name is not UTF-8")]
     EnvelopeHeaderName,
+    /// `kafka_protocol` cannot decode or encode the record batch. Holds its message.
     #[error("record batch is malformed: {0}")]
     Batch(String),
+    /// A Produce partition holds this many record batches. Kafka allows one from Produce v3.
     #[error("{0} record batches in one partition, Kafka allows 1")]
     SeveralBatches(usize),
+    /// Bytes follow the record batch, for example a second batch with a magic byte other than 2.
     #[error("{0} bytes follow the record batch")]
     BatchTrailingBytes(usize),
+    /// The batch declares more records than its bytes can hold.
     #[error("batch declares {count} records, and {limit} bytes can hold fewer")]
-    RecordCountTooLarge { count: i32, limit: usize },
+    RecordCountTooLarge {
+        /// The record count in the batch header.
+        count: i32,
+        /// The bytes the records can take: the blob, plus the partition cap when compressed.
+        limit: usize,
+    },
+    /// The batch holds a record count other than the one it declares.
     #[error("batch declares {declared} records and holds {walked}")]
-    RecordCountMismatch { declared: usize, walked: usize },
+    RecordCountMismatch {
+        /// The records the decoder took. It stops at the declared count.
+        declared: usize,
+        /// The records the scan of the decompressed bytes walked.
+        walked: usize,
+    },
+    /// A record declares a negative header count, or more headers than its bytes can hold.
     #[error("record declares {count} headers, and {limit} bytes can hold fewer")]
-    HeaderCountTooLarge { count: i32, limit: usize },
+    HeaderCountTooLarge {
+        /// The header count the record declares.
+        count: i32,
+        /// The bytes of the record after its header count.
+        limit: usize,
+    },
+    /// The record bytes end inside a record or inside one of its varints.
     #[error("record batch ends inside a record")]
     RecordTruncated,
+    /// A record or a header name declares a negative length, or a field one below `-1`.
     #[error("record field declares {0} bytes")]
     RecordFieldLength(i32),
+    /// A transactional batch. A stored message cannot carry the flag.
     #[error("transactional batches are not supported")]
     TransactionalBatch,
+    /// A control batch. A stored message cannot carry the flag.
     #[error("control batches are not supported")]
     ControlBatch,
+    /// A partition decompresses past its byte cap.
     #[error("partition decompresses to at least {size} bytes, over its {limit} byte cap")]
-    BudgetExceeded { size: usize, limit: usize },
+    BudgetExceeded {
+        /// The decompressed bytes of the partition so far.
+        size: usize,
+        /// The byte cap of one partition.
+        limit: usize,
+    },
+    /// A partition needs more record slots than its cap.
     #[error("partition needs {count} record slots, over its {limit} slot cap")]
-    RecordBudgetExceeded { count: usize, limit: usize },
+    RecordBudgetExceeded {
+        /// The record slots of the partition so far.
+        count: usize,
+        /// The record slot cap of one partition.
+        limit: usize,
+    },
+    /// The allowance of the request ran out. This partition and every later one stay undecoded.
     #[error("the request budget ran out, retry")]
     RequestBudgetSpent,
+    /// A zstd batch in a Produce request older than v7.
     #[error("zstd batch in a request older than Produce v7")]
     ZstdTooEarly,
+    /// A record repeats a header name. `kafka_protocol` keeps only the last value, so the record
+    /// would lose the others.
     #[error("record repeats header name {0}")]
     RepeatedHeaderName(String),
 }
@@ -187,18 +252,20 @@ pub fn to_iggy(record: &Record, window: TimestampWindow) -> Result<IggyMessage> 
     }
     let (payload, marker) = split_value(record.value.as_ref());
     let mut headers = gateway_headers(stamp.header);
+    // Every key inserted here is distinct, so no insert replaces a value.
     if let Some(marker) = marker {
-        headers.insert(header_key(VALUE_MARKER_HEADER), header_value(marker));
+        let _: Option<HeaderValue> =
+            headers.insert(header_key(VALUE_MARKER_HEADER), header_value(marker));
     }
     if let Some(key) = record.key.as_ref() {
-        headers.insert(header_key(KEY_HEADER), header_value(key));
+        let _: Option<HeaderValue> = headers.insert(header_key(KEY_HEADER), header_value(key));
     }
     for (name, value) in &record.headers {
         // `needs_envelope` rejected the shapes that cannot be built here, so both are infallible.
         let Some(value) = value.as_ref() else {
             continue;
         };
-        headers.insert(
+        let _: Option<HeaderValue> = headers.insert(
             header_key(&format!("{HEADER_PREFIX}{}", name.as_str())),
             header_value(value),
         );
@@ -423,9 +490,11 @@ fn split_value(value: Option<&Bytes>) -> (Bytes, Option<&'static [u8]>) {
 /// when `timestamp` holds one.
 fn gateway_headers(timestamp: Option<i64>) -> BTreeMap<HeaderKey, HeaderValue> {
     let mut headers = BTreeMap::new();
-    headers.insert(header_key(VERSION_HEADER), header_value(&[MAPPING_VERSION]));
+    let _: Option<HeaderValue> =
+        headers.insert(header_key(VERSION_HEADER), header_value(&[MAPPING_VERSION]));
     if let Some(millis) = timestamp {
-        headers.insert(header_key(TIMESTAMP_HEADER), HeaderValue::from(millis));
+        let _: Option<HeaderValue> =
+            headers.insert(header_key(TIMESTAMP_HEADER), HeaderValue::from(millis));
     }
     headers
 }
@@ -459,7 +528,7 @@ fn envelope_message(record: &Record, stamp: Stamp) -> Result<IggyMessage> {
     }
 
     let mut headers = gateway_headers(stamp.header);
-    headers.insert(
+    let _: Option<HeaderValue> = headers.insert(
         header_key(ENVELOPE_HEADER),
         header_value(&[ENVELOPE_VERSION]),
     );
@@ -545,8 +614,9 @@ fn decode_envelope(version: &[u8], payload: &Bytes) -> Result<RecordFields> {
         let name =
             String::from_utf8(name.to_vec()).map_err(|_| RecordCodecError::EnvelopeHeaderName)?;
         let present = take(&mut buf, 1)?[0] != 0;
-        let value = take_field(&mut buf)?;
-        headers.insert(StrBytes::from_string(name), present.then_some(value));
+        let header_bytes = take_field(&mut buf)?;
+        let _: Option<Option<Bytes>> =
+            headers.insert(StrBytes::from_string(name), present.then_some(header_bytes));
     }
 
     // Every byte of an envelope is accounted for above, so a leftover means this payload is not
@@ -620,7 +690,7 @@ fn foreign_fields(
         let Some(name) = header_name(name) else {
             continue;
         };
-        headers.insert(
+        let _: Option<Option<Bytes>> = headers.insert(
             StrBytes::from_string(name.to_string()),
             Some(stored_value.value()),
         );
@@ -722,11 +792,14 @@ fn header_value(value: &[u8]) -> HeaderValue {
 /// A record slot costs a `Record` and an `IggyMessage` in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allowance {
+    /// Decompressed bytes.
     pub bytes: usize,
+    /// Record slots.
     pub records: usize,
 }
 
 impl Allowance {
+    /// This allowance with both limits multiplied by `factor`, saturating at `usize::MAX`.
     #[must_use]
     pub const fn times(self, factor: usize) -> Self {
         Self {
@@ -761,6 +834,7 @@ pub struct DecompressionBudget {
 }
 
 impl DecompressionBudget {
+    /// A budget that gives each partition `partition` and all partitions together `request`.
     #[must_use]
     pub const fn new(partition: Allowance, request: Allowance) -> Self {
         Self {
@@ -881,7 +955,9 @@ impl Write for BudgetedWriter<'_> {
 /// Whether a partition may hold zstd. Produce allows it from v7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zstd {
+    /// Produce v7 and later.
     Allowed,
+    /// Produce before v7. A zstd batch fails with [`RecordCodecError::ZstdTooEarly`].
     Refused,
 }
 
@@ -902,8 +978,11 @@ pub fn producer_id(blob: &[u8]) -> Option<i64> {
 /// The idempotent producer of a record batch, as its header names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProducerFields {
+    /// The producer id. Never `-1`, the value of a batch with no producer.
     pub producer_id: i64,
+    /// The epoch of the producer id. A newer epoch fences the batches of an older one.
     pub producer_epoch: i16,
+    /// The sequence number of the first record of the batch.
     pub base_sequence: i32,
 }
 
@@ -1116,7 +1195,7 @@ fn decompress(
         Compression::Gzip => {
             let mut decoder = flate2::write::GzDecoder::new(&mut writer);
             decoder.write_all(&body)?;
-            decoder.finish()?;
+            let _: &mut BudgetedWriter<'_> = decoder.finish()?;
             writer.into_output()
         }
         Compression::Zstd => {
@@ -1125,7 +1204,7 @@ fn decompress(
         }
         Compression::Lz4 => {
             let mut decoder = lz4::Decoder::new(body.as_ref())?;
-            io::copy(&mut decoder, &mut writer)?;
+            let _: u64 = io::copy(&mut decoder, &mut writer)?;
             decoder.finish().1?;
             writer.into_output()
         }
@@ -1176,7 +1255,7 @@ fn take_record<'a>(blob: &mut &'a [u8]) -> Result<(usize, &'a [u8])> {
     let size = usize::try_from(size).map_err(|_| RecordCodecError::RecordFieldLength(size))?;
     let mut record = take_bytes(blob, size)?;
 
-    take_bytes(&mut record, 1)?; // attributes
+    let _: &[u8] = take_bytes(&mut record, 1)?; // attributes
     skip_varint(&mut record, MAX_VARLONG_BYTES)?; // timestamp delta
     skip_varint(&mut record, MAX_VARINT_BYTES)?; // offset delta
     skip_field(&mut record)?; // key
@@ -1253,7 +1332,7 @@ fn skip_field(buf: &mut &[u8]) -> Result<()> {
         return Err(RecordCodecError::RecordFieldLength(len));
     }
     if len > 0 {
-        take_bytes(buf, usize::try_from(len).unwrap_or_default())?;
+        let _: &[u8] = take_bytes(buf, usize::try_from(len).unwrap_or_default())?;
     }
     Ok(())
 }
@@ -1265,12 +1344,13 @@ fn skip_field(buf: &mut &[u8]) -> Result<()> {
 /// block laid out to write into and cannot be fed a bounded sink.
 fn inflate_snappy(body: &Bytes, writer: &mut BudgetedWriter<'_>) -> anyhow::Result<()> {
     let mut decoder = snap::raw::Decoder::new();
-    let mut inflate = |block: &[u8], writer: &mut BudgetedWriter<'_>| -> anyhow::Result<()> {
+    let mut inflate = |block: &[u8], sink: &mut BudgetedWriter<'_>| -> anyhow::Result<()> {
         let declared = snap::raw::decompress_len(block)?;
-        writer.budget.charge(declared)?;
-        let start = writer.out.len();
-        writer.out.resize(start.saturating_add(declared), 0);
-        decoder.decompress(block, &mut writer.out[start..])?;
+        sink.budget.charge(declared)?;
+        let start = sink.out.len();
+        sink.out.resize(start.saturating_add(declared), 0);
+        // `snap` fails unless it writes exactly the `declared` bytes, so the count adds nothing.
+        let _: usize = decoder.decompress(block, &mut sink.out[start..])?;
         Ok(())
     };
 
@@ -1292,6 +1372,11 @@ fn inflate_snappy(body: &Bytes, writer: &mut BudgetedWriter<'_>) -> anyhow::Resu
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code edits fixtures in place and stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_common::HeaderKind;

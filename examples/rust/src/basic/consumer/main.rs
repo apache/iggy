@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls the messages that `basic-producer` sends and logs each payload.
+//! `--help` lists the flags.
+
 use iggy::prelude::*;
 use iggy_examples::shared::args::Args;
 use iggy_examples::shared::system;
@@ -30,7 +33,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("basic-consumer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "Basic consumer has started, selected transport: {}",
@@ -41,9 +44,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = IggyClient::new(client);
     client.connect().await?;
     if args.transport == TransportProtocol::Http.as_str() {
-        client.login_user(&args.username, &args.password).await?;
+        let _: IdentityInfo = client.login_user(&args.username, &args.password).await?;
     }
-    system::init_by_consumer(&args, &client).await;
+    system::init_by_consumer(&args, &client).await?;
     system::consume_messages(&args, &client, &handle_message).await
 }
 

@@ -365,15 +365,15 @@ async fn given_only_backed_off_add_when_reconciling_should_skip_until_retry_is_d
             .sum::<u32>()
     };
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "the stream key does not open here");
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 1, "a backed-off build must wait for its retry");
 
     for record in ctx.failure_state.borrow_mut().values_mut() {
         record.next_retry_at = Instant::now();
     }
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(attempts(), 2, "a due retry must build again");
 }
 
@@ -538,15 +538,16 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             created_revision: snapshot_epoch,
             delete_watermark: 0,
         };
-        let convergence = reconcile_target(
+        let dates = StorageDates::read(&ctx.config.get_system_path())
+            .await
+            .unwrap();
+        let convergence = Box::pin(reconcile_target(
             &ctx,
-            StorageDates::read(&ctx.config.get_system_path())
-                .await
-                .unwrap(),
+            dates,
             ns,
             target,
             &mut PassCounters::default(),
-        )
+        ))
         .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
@@ -619,7 +620,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let stats = fetch_partition_build_inputs(&ctx, ns)
         .expect("materialised namespace has stats")
@@ -633,7 +634,7 @@ async fn confirm_remove_rolls_back_what_the_metadata_delete_could_not_reach() {
     stats.increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert_eq!(
@@ -661,7 +662,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
     let inputs = fetch_partition_build_inputs(&ctx, ns).expect("materialised namespace has stats");
     let (stats, partition) = (inputs.stats, inputs.metadata);
@@ -681,7 +682,7 @@ async fn teardown_evicts_a_registry_entry_the_metadata_delete_never_named() {
         .increment_size_bytes(100);
     assert_eq!(stream_size(&ctx), 100);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     ctx.shard.apply_reconcile_ops();
 
     assert!(
@@ -721,7 +722,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         ctx.shard.has_staged_insert_owned(ns),
         "the first pass must leave an unapplied InsertOwned to guard against"
@@ -729,7 +730,7 @@ async fn second_pass_does_not_rebuild_a_namespace_already_staged() {
 
     // Second pass while that op is still queued: `partitions.contains(ns)`
     // is false, so only the staged-op guard can stop the rebuild.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
 
     ctx.shard.apply_reconcile_ops();
     assert_eq!(
@@ -866,38 +867,14 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
     );
 }
 
-/// Multi-shard scenario: only the partition whose hash maps to
-/// `self.shard_id` is materialised; every other namespace gets a
-/// `shards_table` row pointing at the owning shard but no
-/// `IggyPartition` instance.
 #[compio::test]
 async fn reconcile_only_materialises_namespaces_owned_by_self() {
     let tmp = TempDir::new().expect("tempdir for system path");
     let config = test_config(&tmp);
     let total_shards: u16 = 4;
     let placement = PartitionShards::new(total_shards, false);
-
-    // Pick a partition count where the murmur3 distribution lands
-    // entries on at least two distinct shards out of four, then
-    // run the test against the most-loaded shard. This makes the
-    // assertion "self_owned > 0 && routed_only > 0" structural
-    // rather than dependent on a fixed shard_id matching the
-    // arbitrary hash output.
     let partition_count: u32 = 16;
-    let mut counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
-    for partition_id in 0..partition_count {
-        let ns = IggyNamespace::new(0, 0, partition_id as usize);
-        *counts.entry(placement.shard_for(&ns)).or_insert(0) += 1;
-    }
-    let (shard_id, _) = counts
-        .iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(s, c)| (*s, *c))
-        .expect("hash distribution must populate at least one shard");
-    assert!(
-        counts.len() >= 2,
-        "test partition count must yield a multi-shard distribution; got {counts:?}"
-    );
+    let shard_id = 1;
 
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-shard-aware");
@@ -943,14 +920,8 @@ async fn reconcile_only_materialises_namespaces_owned_by_self() {
         owned,
         "IggyPartitions size must match the count of self-owned namespaces"
     );
-    assert!(
-        owned > 0,
-        "test must run on a shard that owns ≥ 1 partition"
-    );
-    assert!(
-        routed_only > 0,
-        "test must run with ≥ 1 partition owned by another shard"
-    );
+    assert_eq!(owned, 4);
+    assert_eq!(routed_only, 12);
 }
 
 /// `CreatePartitions` on an existing topic adds new namespaces; the
@@ -1109,4 +1080,79 @@ async fn reconcile_removes_partitions_on_delete_stream() {
         shard.shards_table().namespaces().is_empty(),
         "shards_table must be empty after DeleteStream"
     );
+}
+
+/// A switch between `geo` and `geo_tiered` is a topic update, so the
+/// reconciler is what tells each live partition how to write its next sends.
+#[compio::test]
+async fn given_a_live_geo_partition_when_its_topic_switches_mode_should_write_the_new_way() {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let geo_options = ResourceOptions::from_iter(
+        [
+            (OptionKey::TopicType, "geo"),
+            (OptionKey::GeoMode, "geo"),
+            (OptionKey::Durability, "persisted"),
+            (OptionKey::ConsumerOffsetDurability, "persisted"),
+        ]
+        .map(|(key, value)| {
+            (
+                HeaderKey::from(key),
+                OptionValue::explicit(HeaderValue::try_from(value).expect("a short text value")),
+            )
+        }),
+    );
+    let request = CreateTopicWithAssignmentsRequest {
+        request: CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("topic-a").expect("test topic name fits WireName"),
+            options: resource_options_to_wire(&geo_options, OptionsProvenance::All)
+                .expect("options fit the wire"),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: vec![assignment(0, 1)],
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &request,
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let partitions = shard.plane.partitions();
+    let places = || partitions.with_partition(&ns, IggyPartition::places_batches);
+    assert_eq!(places(), Some(true), "a geo partition places its batches");
+
+    for (op, mode, placed) in [(3, "geo_tiered", false), (4, "geo", true)] {
+        let switch = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(
+                &ResourceOptions::from([(
+                    HeaderKey::from(OptionKey::GeoMode),
+                    OptionValue::explicit(HeaderValue::try_from(mode).expect("a mode name")),
+                )]),
+                OptionsProvenance::All,
+            )
+            .expect("options fit the wire"),
+            derived_options: WireOptions::empty(),
+        };
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(build_prepare(op, Operation::UpdateTopicResolved, &switch))
+            .expect("UpdateTopic apply succeeds");
+        assert_eq!(applied.code, 0, "{mode}");
+        reconcile_pass(&ctx).await;
+        assert_eq!(places(), Some(placed), "{mode}");
+    }
 }

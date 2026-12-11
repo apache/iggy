@@ -87,6 +87,63 @@ async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse
     }
 }
 
+/// A caller checks the cluster behind an address against this answer, so it
+/// must name the configured origin and the id of the change log, and say that
+/// the id is unknown while no operation has set it.
+#[compio::test]
+async fn given_a_bound_session_when_reading_the_cluster_identity_should_name_origin_and_uid() {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    host.sessions()
+        .borrow_mut()
+        .set_cluster_roster(Rc::new(ClusterRoster {
+            geo_origin: "dc-a".to_owned(),
+            ..ClusterRoster::disabled()
+        }));
+    let identity = |frame: &[u8]| {
+        assert_eq!(reply_status(frame), 0);
+        ClusterIdentityResponse::decode_from(&frame[size_of::<ReplyHeader>()..]).unwrap()
+    };
+
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 1).into_generic(),
+    );
+    await_replies(&bus, 1).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[0].1),
+        ClusterIdentityResponse {
+            name: "single-node".to_owned(),
+            geo_origin: "dc-a".to_owned(),
+            cluster_uid: None,
+            predecessors: Vec::new(),
+        }
+    );
+
+    shard
+        .plane
+        .metadata()
+        .change_log()
+        .append(
+            &PrepareHeader {
+                op: 1,
+                checksum: 0x5eed,
+                ..PrepareHeader::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 2).into_generic(),
+    );
+    await_replies(&bus, 2).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[1].1).cluster_uid,
+        Some(0x5eed)
+    );
+}
+
 #[compio::test]
 async fn given_root_session_when_reading_metadata_changes_should_answer_pages_and_refuse_bad_bodies()
  {
@@ -264,6 +321,146 @@ async fn given_a_partition_read_waiting_on_a_shard_when_the_topic_is_recreated_s
     }) {
         assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Topic).await;
     }
+}
+
+/// `GetPartitionRoute` carries no epoch, so it refuses a partition whose
+/// voter set moved, and so does every read of a connection that did not
+/// declare `ROUTES_BY_EPOCH`. `GetPartitionEpochRoute` names the epoch of
+/// the view it reports. A partition that never moved serves every client.
+#[compio::test]
+#[allow(clippy::too_many_lines)]
+async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_epoch_routes() {
+    const TARGET_VIEW: u32 = 3;
+    let bus = SpyBus::default();
+    let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
+    let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    let shard = Rc::new(shard);
+    let metadata = shard.plane.metadata();
+    metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+    let streams = metadata.mux_stm.streams();
+    let [moved, unmoved] = [0, 1].map(|id| IggyNamespace::new(0, 0, id));
+    streams.seed_namespace_on(unmoved, unmoved.inner(), 0, Durability::Persisted, &[0, 1]);
+    streams.seed_partition_move(moved, 0b111, &[0, 2], 10);
+    for namespace in [moved, unmoved] {
+        shard
+            .shards_table()
+            .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
+    }
+    let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+    let sessions = bind_reader_session(&shard).await;
+    let server_config = Arc::new(ServerConfig::default());
+    let queues = ClientRequestQueues::default();
+    let drain = Rc::new(ClientDrain::new(&server_config));
+    let request = Cell::new(0);
+    let read = |code: u32, body: Bytes| {
+        request.set(request.get() + 1);
+        let mut message = wire_request(
+            Operation::NonReplicated,
+            READER_CLIENT,
+            READER_SESSION,
+            request.get(),
+            &body,
+        );
+        let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+            &mut message.as_mut_slice()[..size_of::<RequestHeader>()],
+        );
+        header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+        header.partition_incarnation = incarnation;
+        handle_client_request(
+            &shard,
+            &sessions,
+            &server_config,
+            &queues,
+            &drain,
+            ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+            message.into_generic(),
+            None,
+        )
+    };
+    let route = |partition_id| {
+        GetPartitionRouteRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id,
+        }
+        .to_bytes()
+    };
+    let poll = |partition_id| {
+        PollMessagesRequest {
+            consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: Some(partition_id),
+            strategy: WirePollingStrategy::offset(0),
+            count: 1,
+            auto_commit: false,
+        }
+        .to_bytes()
+    };
+
+    read(GET_PARTITION_ROUTE_CODE, route(0)).await;
+    read(POLL_MESSAGES_CODE, poll(0)).await;
+    await_replies(&bus, 2).await;
+    assert_eq!(
+        bus.client_replies
+            .borrow()
+            .iter()
+            .map(|(_, frame)| reply_status(frame))
+            .collect::<Vec<_>>(),
+        [IggyError::EpochRoutesRequired.as_code(); 2],
+        "the legacy route and a poll of a connection routing by view"
+    );
+    assert!(shard_inbox.try_recv().is_err(), "no shard saw either read");
+
+    let mut epoch_route = Box::pin(read(GET_PARTITION_EPOCH_ROUTE_CODE, route(0)));
+    assert!(futures::poll!(epoch_route.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+        read: PartitionRead::Primary,
+        reply,
+        ..
+    })) = shard_inbox.try_recv()
+    else {
+        panic!("the epoch route asks the owner for its primary");
+    };
+    reply
+        .try_send(PartitionReadReply::Primary {
+            configuration_epoch: 1,
+            view: TARGET_VIEW,
+            primary: 0,
+        })
+        .unwrap();
+    epoch_route.await;
+    await_replies(&bus, 3).await;
+    let (_, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+    assert_eq!(reply_status(&frame), 0);
+    let answered = PartitionEpochRouteResponse::decode_from(&frame[size_of::<ReplyHeader>()..])
+        .expect("an epoch route");
+    assert_eq!(
+        (
+            answered.incarnation,
+            answered.configuration_epoch,
+            answered.view
+        ),
+        (incarnation, 1, TARGET_VIEW)
+    );
+
+    let mut static_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(1)));
+    assert!(futures::poll!(static_poll.as_mut()).is_pending());
+    assert!(
+        shard_inbox.try_recv().is_ok(),
+        "a partition that never moved serves a connection routing by view"
+    );
+    drop(static_poll);
+    sessions
+        .borrow_mut()
+        .record_protocol_version(READER_TRANSPORT, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+    let mut epoch_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(0)));
+    assert!(futures::poll!(epoch_poll.as_mut()).is_pending());
+    assert!(
+        shard_inbox.try_recv().is_ok(),
+        "a connection routing by epoch reads the moved partition"
+    );
 }
 
 #[compio::test]
@@ -751,6 +948,7 @@ fn answer_shard_read(code: u32, frame: LifecycleFrame) {
             ..
         } => reply
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })

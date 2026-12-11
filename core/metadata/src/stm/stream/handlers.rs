@@ -20,7 +20,6 @@ use super::{
     admits_slab_key, assignment_members, members_for_topic,
 };
 use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
-use crate::stm::StateHandler;
 use crate::stm::id_slab::IdSlab;
 use crate::stm::lifecycle::LifecycleAction;
 use crate::stm::result::{
@@ -30,12 +29,15 @@ use crate::stm::result::{
 };
 use crate::stm::shadow::ShadowTopic;
 use crate::stm::stream::StreamsInner;
+use crate::stm::{ApplyContext, StateHandler};
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
+use consensus::ReplicaSet;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMetadataChange, WireStreamBody, WireStreamDeletedBody, WireStreamKey, WireTopicDeletedBody,
 };
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
@@ -54,18 +56,23 @@ use iggy_common::wire_conversions::{
     resource_options_from_wire, resource_options_to_wire, resource_options_to_wire_split,
 };
 use iggy_common::{
-    HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance,
-    OptionsScope, PartitionResizePolicy, ResourceOptions, TopicCreateOptions, TopicType, WrapSet,
-    public_options, store_fixed_durability, stream_wrap_set, validate_read_cache,
+    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue,
+    OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions, TopicStats, TopicType,
+    WrapSet, fix_options_by_mode, public_options, stream_wrap_set, validate_geo_mode_switch,
+    validate_read_cache,
 };
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 impl StateHandler for CreateStreamRequest {
     type State = StreamsInner;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a stream id at or above `MAX_STREAMS`, which fits `u32`"
+    )]
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
         if state.refuses_stream_name(self.name.as_str()) {
             return ApplyReply::err(CreateStreamResult::InvalidStreamName);
@@ -97,7 +104,7 @@ impl StateHandler for CreateStreamRequest {
         // keeps the create-time KEK fingerprints, which a later rewrap outdates.
         let reply_options = public_reply_options(OptionsScope::Stream, &options);
         let stream_stats = state.stats_registry.stream(id);
-        let stream = Stream {
+        let new_stream = Stream {
             id,
             name: name_arc.clone(),
             created_at: timestamp,
@@ -109,10 +116,13 @@ impl StateHandler for CreateStreamRequest {
             topic_index: AHashMap::default(),
             topics_by_creation: BTreeSet::new(),
         };
-        let inserted = state.items.insert(Arc::new(stream));
+        let inserted = state
+            .items
+            .insert(Arc::new(new_stream), state.apply_context.metadata_op);
         debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
-        state.index.insert(name_arc, id);
-        state.created_index.insert((timestamp.as_micros(), id));
+        // Validation found the name free, and the stream id is new.
+        let _: Option<usize> = state.index.insert(name_arc, id);
+        let _: bool = state.created_index.insert((timestamp.as_micros(), id));
         let changes = state
             .items
             .get(id)
@@ -168,7 +178,7 @@ impl StateHandler for UpdateStreamResolvedRequest {
         if state.lifecycle_blocks(stream_id, None) {
             return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
         }
-        let Some(stream) = state.items.get(stream_id) else {
+        let Some(current_stream) = state.items.get(stream_id) else {
             return ApplyReply::err(UpdateStreamResult::StreamNotFound);
         };
         // Every check runs before any mutation, so a refused patch leaves the
@@ -181,7 +191,7 @@ impl StateHandler for UpdateStreamResolvedRequest {
             return ApplyReply::err(UpdateStreamResult::NameAlreadyExists);
         }
         let options = match patched_options(
-            &stream.options,
+            &current_stream.options,
             &self.explicit_options,
             &self.derived_options,
         ) {
@@ -195,18 +205,25 @@ impl StateHandler for UpdateStreamResolvedRequest {
         };
         // An equal patch stores nothing new, so it must not copy a stream
         // that a checkpoint capture shares.
-        if options == stream.options && new_name.as_ref().is_none_or(|name| *name == stream.name) {
+        if options == current_stream.options
+            && new_name
+                .as_ref()
+                .is_none_or(|name| *name == current_stream.name)
+        {
             return ApplyReply::ok(Bytes::new());
         }
-        let before = stream_body(stream);
+        let before = stream_body(current_stream);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateStreamResult::StreamNotFound);
         };
         if let Some(name) = new_name {
-            state.index.remove(&stream.name);
+            let _: Option<usize> = state.index.remove(&stream.name);
             stream.name = name.clone();
-            state.index.insert(name, stream_id);
+            let _: Option<usize> = state.index.insert(name, stream_id);
         }
         stream.options = options;
         // A patch of options that the body leaves out changes nothing public.
@@ -258,9 +275,11 @@ impl StateHandler for DeleteStreamRequest {
         // reused slab id starts with fresh stats. Before the removal: the
         // committed tree is what names the entries.
         state.stats_registry.remove_stream(stream_id, stream);
-        let removed = state.items.remove(stream_id);
-        state.index.remove(&name);
-        state
+        let removed = state
+            .items
+            .remove(stream_id, state.apply_context.metadata_op);
+        let _: Option<usize> = state.index.remove(&name);
+        let _: bool = state
             .created_index
             .remove(&(removed.created_at.as_micros(), stream_id));
         state.revision = state.revision.wrapping_add(1);
@@ -346,7 +365,6 @@ impl FixedTopic {
 
 /// Create the topic that `request` describes in the stream `stream_id`: at
 /// the lowest free topic id, or where `fixed` says.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub fn create_topic(
     state: &mut StreamsInner,
     stream_id: usize,
@@ -360,96 +378,20 @@ pub fn create_topic(
     let name_arc: Arc<str> = Arc::from(request.request.name.as_str());
     // Validate under a short immutable borrow that ends before the
     // revision bump below takes `&mut state`.
-    let topic_id = {
-        let Some(stream) = state.items.get(stream_id) else {
-            return ApplyReply::err(CreateTopicResult::StreamNotFound);
-        };
-        if stream.topic_index.contains_key(&name_arc)
-            || fixed.is_some_and(|fixed| stream.topics.contains(fixed.topic_id()))
-        {
-            return ApplyReply::err(CreateTopicResult::NameAlreadyExists);
-        }
-        // Revisions only rise, and the reconcilers read the partition changes
-        // after the revision they last saw.
-        if let Some(FixedTopic::Restored {
-            created_revision, ..
-        }) = fixed
-            && created_revision <= state.revision
-        {
-            return ApplyReply::err(ShadowTopicResult::InvalidTopicId);
-        }
-        // Topic slabs are per stream, so this caps topics WITHIN one stream.
-        let topic_id = fixed.map_or_else(|| stream.topics.vacant_key(), FixedTopic::topic_id);
-        if !admits_slab_key(topic_id, MAX_TOPICS) {
-            return ApplyReply::err(CreateTopicResult::TooManyTopics);
-        }
-        // Checked before any mutation, so a rejected batch leaves no
-        // half-built topic.
-        if let Some(fault) = absolute_partition_ids_fault(&request.partitions) {
-            return ApplyReply::err(fault);
-        }
-        topic_id
+    let topic_id = match created_topic_id(state, stream_id, fixed, request, &name_arc) {
+        ControlFlow::Continue(topic_id) => topic_id,
+        ControlFlow::Break(reply) => return reply,
     };
 
-    // Both blocks were validated and resolved at admission, so apply reads
-    // them leniently: a key this build does not know is skipped, not
-    // refused. Refusing would make the verdict depend on the build, and a
-    // replica that predates a key would then be missing a topic its peers
-    // committed. Decoded before the revision bump and the stats-registry
-    // insert below, so a block this build cannot read at all leaves no
-    // orphaned registry entry and wakes no reconciler.
-    let explicit = TopicCreateOptions::parse_committed(&request.request.options);
-    let derived = TopicCreateOptions::parse_committed(&request.derived_options);
-    let (Ok(explicit_map), Ok(derived_map)) = (
-        resource_options_from_wire(&request.request.options, true),
-        resource_options_from_wire(&request.derived_options, false),
-    ) else {
-        return ApplyReply::err(CreateTopicResult::InvalidOptionValue);
+    // Decoded before the revision bump and the stats-registry insert below,
+    // so a block this build cannot read at all leaves no orphaned registry
+    // entry and wakes no reconciler.
+    let mut options = match committed_topic_options(state, stream_id, request) {
+        ControlFlow::Continue(options) => options,
+        ControlFlow::Break(reply) => return reply,
     };
-    let mut resolved = explicit.resolved_over(&derived);
-    // The durability fields have no unset state, so a block without the key
-    // parses as replicated. The derived block holds what admission chose for
-    // the topic, which the overwrite below must keep.
-    if !explicit_map.contains_key(&HeaderKey::from(OptionKey::Durability)) {
-        resolved.durability = derived.durability;
-    }
-    if !explicit_map.contains_key(&HeaderKey::from(OptionKey::ConsumerOffsetDurability)) {
-        resolved.consumer_offset_durability = derived.consumer_offset_durability;
-    }
-    let Ok(resolved_map) = resolved.to_option_map() else {
-        return ApplyReply::err(CreateTopicResult::InvalidOptionValue);
-    };
-    // A geo topic's primary uploads a send before its partition encrypts
-    // it, so the topic would store an encrypted stream's messages in the
-    // clear. A stream gets its key at creation only, so a topic create is
-    // the one place to refuse the pair, and only here does the stream's
-    // committed state decide it.
-    if resolved.is_geo()
-        && state
-            .items
-            .get(stream_id)
-            .is_some_and(|stream| !matches!(stream_wrap_set(&stream.options), Ok(None)))
-    {
-        return ApplyReply::err(CreateTopicResult::FeatureUnavailable);
-    }
 
-    // Explicit wins on collision. `partitions_count` cannot appear here at
-    // all: it is a fixed field of the command, not an option key.
-    let mut options = derived_map;
-    options.extend(explicit_map);
-    // A client may send the literal server-default sentinel (0) for a typed
-    // key. The typed fields normalize it to absent and resolve the node
-    // default, so the map has to report the resolved value too: otherwise
-    // the merge above drops the derived entry and one `GetTopic` response
-    // carries the resolved value in the fixed field and 0 in the options
-    // block. Provenance is left alone - the client did name the key.
-    for (key, resolved_value) in resolved_map {
-        if let Some(option) = options.get_mut(&key) {
-            option.value = resolved_value.value;
-        }
-    }
-
-    let Ok(members) = assignment_members(&request.partitions) else {
+    let Ok(partition_members) = assignment_members(&request.partitions) else {
         return ApplyReply::err(CreateTopicResult::InvalidReplicationFactor);
     };
 
@@ -463,29 +405,24 @@ pub fn create_topic(
     };
     state.revision = new_revision;
     state.namespace_revision = state.revision;
+    if let Some(retired_cluster_uid) = fixed.and_then(FixedTopic::recovered_from) {
+        let _: bool = state.predecessors.insert(retired_cluster_uid);
+    }
 
-    // Share one `Arc<TopicStats>` across both left-right buffers via the
-    // registry, parented to the stream's shared `Arc<StreamStats>`. The id
-    // the insert uses is deterministic across buffers. Fetched under an
-    // immutable borrow that ends before the `&mut stream` below, so the
-    // registry access (a sibling field) does not alias.
-    let parent_stats = {
-        let Some(stream) = state.items.get(stream_id) else {
-            return ApplyReply::err(CreateTopicResult::StreamNotFound);
-        };
-        stream.stats.clone()
+    let Some(topic_stats) = new_topic_stats(state, stream_id, topic_id) else {
+        return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
-    let topic_stats = state
-        .stats_registry
-        .topic(stream_id, topic_id, parent_stats);
 
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
 
     let shadow = fixed.and_then(FixedTopic::shadow);
-    let resolved = store_fixed_durability(&mut options, shadow.map(|shadow| shadow.geo_mode));
-    let topic = Topic {
+    let resolved = fix_options_by_mode(&mut options, shadow.map(|shadow| shadow.geo_mode));
+    let new_topic = Topic {
         id: topic_id,
         name: name_arc.clone(),
         created_at: timestamp,
@@ -505,16 +442,16 @@ pub fn create_topic(
 
     let inserted = if fixed.is_some() {
         // Validation found the key free.
-        stream.topics.insert_at(topic_id, topic);
+        let _: bool = stream.topics.insert_at(topic_id, new_topic);
         topic_id
     } else {
-        stream.topics.insert(topic)
+        stream.topics.insert(new_topic)
     };
     debug_assert_eq!(inserted, topic_id, "vacant_key must match the insert slot");
     state.catalog_counts.topics += 1;
     if let Some(topic) = stream.topics.get_mut(inserted) {
         let skips_object_deletes = topic.skips_object_deletes();
-        for (partition, members) in request.partitions.iter().zip(members) {
+        for (partition, members) in request.partitions.iter().zip(partition_members) {
             let partition = Partition {
                 id: partition.partition_id as usize,
                 consensus_group_id: partition.consensus_group_id,
@@ -525,6 +462,10 @@ pub fn create_topic(
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
+                configuration_epoch: 0,
+                incarnations: Vec::new(),
+                epoch_view: 0,
+                transition: None,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -541,11 +482,145 @@ pub fn create_topic(
         topic.debug_assert_partition_ids_ascend();
     }
 
-    stream.topic_index.insert(name_arc, topic_id);
-    stream
+    // Validation found the name free, and the topic id is new.
+    let _: Option<usize> = stream.topic_index.insert(name_arc, topic_id);
+    let _: bool = stream
         .topics_by_creation
         .insert((timestamp.as_micros(), topic_id));
 
+    topic_created_reply(stream, topic_id, request, &state.apply_context)
+}
+
+/// The stats of the new topic `topic_id`, for [`create_topic`]: one `Arc`
+/// that both left-right buffers share through the registry, parented to the
+/// shared stats of the stream. The id that the insert uses is deterministic
+/// across buffers. `None` when the stream does not exist. The immutable
+/// borrow ends before the caller takes the stream mutably, so the registry
+/// access (a sibling field) does not alias.
+fn new_topic_stats(
+    state: &StreamsInner,
+    stream_id: usize,
+    topic_id: usize,
+) -> Option<Arc<TopicStats>> {
+    let parent_stats = state.items.get(stream_id)?.stats.clone();
+    Some(
+        state
+            .stats_registry
+            .topic(stream_id, topic_id, parent_stats),
+    )
+}
+
+/// The id the topic of a create gets in the stream `stream_id`, after the
+/// checks that refuse the create before any mutation.
+fn created_topic_id(
+    state: &StreamsInner,
+    stream_id: usize,
+    fixed: Option<FixedTopic>,
+    request: &CreateTopicWithAssignmentsRequest,
+    name_arc: &Arc<str>,
+) -> ControlFlow<ApplyReply, usize> {
+    let Some(stream) = state.items.get(stream_id) else {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::StreamNotFound));
+    };
+    if stream.topic_index.contains_key(name_arc)
+        || fixed.is_some_and(|fixed| stream.topics.contains(fixed.topic_id()))
+    {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::NameAlreadyExists));
+    }
+    // Revisions only rise, and the reconcilers read the partition changes
+    // after the revision they last saw.
+    if let Some(FixedTopic::Restored {
+        created_revision, ..
+    }) = fixed
+        && created_revision <= state.revision
+    {
+        return ControlFlow::Break(ApplyReply::err(ShadowTopicResult::InvalidTopicId));
+    }
+    // Topic slabs are per stream, so this caps topics WITHIN one stream.
+    let topic_id = fixed.map_or_else(|| stream.topics.vacant_key(), FixedTopic::topic_id);
+    if !admits_slab_key(topic_id, MAX_TOPICS) {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::TooManyTopics));
+    }
+    // Checked before any mutation, so a rejected batch leaves no
+    // half-built topic.
+    if let Some(fault) = absolute_partition_ids_fault(&request.partitions) {
+        return ControlFlow::Break(ApplyReply::err(fault));
+    }
+    ControlFlow::Continue(topic_id)
+}
+
+/// The options a created topic stores: the derived block, the explicit block
+/// over it, and every typed key at its resolved value.
+fn committed_topic_options(
+    state: &StreamsInner,
+    stream_id: usize,
+    request: &CreateTopicWithAssignmentsRequest,
+) -> ControlFlow<ApplyReply, ResourceOptions> {
+    // Both blocks were validated and resolved at admission, so apply reads
+    // them leniently: a key this build does not know is skipped, not
+    // refused. Refusing would make the verdict depend on the build, and a
+    // replica that predates a key would then be missing a topic its peers
+    // committed.
+    let explicit = TopicCreateOptions::parse_committed(&request.request.options);
+    let derived = TopicCreateOptions::parse_committed(&request.derived_options);
+    let (Ok(explicit_map), Ok(derived_map)) = (
+        resource_options_from_wire(&request.request.options, true),
+        resource_options_from_wire(&request.derived_options, false),
+    ) else {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::InvalidOptionValue));
+    };
+    let mut resolved = explicit.resolved_over(&derived);
+    // The durability fields have no unset state, so a block without the key
+    // parses as replicated. The derived block holds what admission chose for
+    // the topic, which the overwrite below must keep.
+    if !explicit_map.contains_key(&HeaderKey::from(OptionKey::Durability)) {
+        resolved.durability = derived.durability;
+    }
+    if !explicit_map.contains_key(&HeaderKey::from(OptionKey::ConsumerOffsetDurability)) {
+        resolved.consumer_offset_durability = derived.consumer_offset_durability;
+    }
+    let Ok(resolved_map) = resolved.to_option_map() else {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::InvalidOptionValue));
+    };
+    // A geo topic's primary uploads a send before its partition encrypts
+    // it, so the topic would store an encrypted stream's messages in the
+    // clear. A stream gets its key at creation only, so a topic create is
+    // the one place to refuse the pair, and only here does the stream's
+    // committed state decide it.
+    if resolved.is_geo()
+        && state
+            .items
+            .get(stream_id)
+            .is_some_and(|stream| !matches!(stream_wrap_set(&stream.options), Ok(None)))
+    {
+        return ControlFlow::Break(ApplyReply::err(CreateTopicResult::FeatureUnavailable));
+    }
+
+    // Explicit wins on collision. `partitions_count` cannot appear here at
+    // all: it is a fixed field of the command, not an option key.
+    let mut options = derived_map;
+    options.extend(explicit_map);
+    // A client may send the literal server-default sentinel (0) for a typed
+    // key. The typed fields normalize it to absent and resolve the node
+    // default, so the map has to report the resolved value too: otherwise
+    // the merge above drops the derived entry and one `GetTopic` response
+    // carries the resolved value in the fixed field and 0 in the options
+    // block. Provenance is left alone - the client did name the key.
+    for (key, resolved_value) in resolved_map {
+        if let Some(option) = options.get_mut(&key) {
+            option.value = resolved_value.value;
+        }
+    }
+    ControlFlow::Continue(options)
+}
+
+/// The reply of a topic create, with the change record of the topic it added.
+fn topic_created_reply(
+    stream: &Stream,
+    topic_id: usize,
+    request: &CreateTopicWithAssignmentsRequest,
+    apply_context: &ApplyContext,
+) -> ApplyReply {
     let Some(topic) = stream.topics.get(topic_id) else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
@@ -553,7 +628,7 @@ pub fn create_topic(
         .map(|body| {
             AppliedChange::new(
                 &WireMetadataChange::TopicCreated(body),
-                change_actor(&state.apply_context),
+                change_actor(apply_context),
             )
         })
         .into_iter()
@@ -564,7 +639,7 @@ pub fn create_topic(
             &request.request.name,
             topic_id,
             topic,
-            state.apply_context.metadata_op,
+            apply_context.metadata_op,
         ))
     }
 }
@@ -652,7 +727,6 @@ fn encode_create_topic_reply(
 
 impl StateHandler for UpdateTopicResolvedRequest {
     type State = StreamsInner;
-    #[allow(clippy::too_many_lines)]
     fn apply(&self, state: &mut StreamsInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
@@ -666,26 +740,14 @@ impl StateHandler for UpdateTopicResolvedRequest {
         if state.lifecycle_blocks(stream_id, Some(topic_id)) {
             return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
         }
-        let Some(stream) = state.items.get(stream_id) else {
+        let Some(current_stream) = state.items.get(stream_id) else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
         };
-        let Some(topic) = stream.topics.get(topic_id) else {
+        let Some(current_topic) = current_stream.topics.get(topic_id) else {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
-        // A geo topic keeps the name and the options it was created with, all
-        // but its durations and its read cache settings, and only a geo topic
-        // has durations. The edge refuses such a patch by key when it can read
-        // the topic, and this refuses one that reached the primary without
-        // that read.
-        if topic.resolved.topic_type == TopicType::Geo {
-            if self.name.is_some()
-                || !self.derived_options.is_empty()
-                || !sets_only_geo_updatable(&self.explicit_options)
-            {
-                return ApplyReply::err(UpdateTopicResult::OptionNotUpdatable);
-            }
-        } else if sets_a_geo_duration(&self.explicit_options) {
-            return ApplyReply::err(UpdateTopicResult::InvalidOptionValue);
+        if let Some(fault) = geo_patch_fault(self, current_topic) {
+            return ApplyReply::err(fault);
         }
         // Every check runs before any mutation, so a refused patch leaves the
         // topic exactly as it was: no half-applied rename or option change.
@@ -694,13 +756,13 @@ impl StateHandler for UpdateTopicResolvedRequest {
         // build applying it.
         let new_name: Option<Arc<str>> = self.name.as_ref().map(|name| Arc::from(name.as_str()));
         if let Some(name) = &new_name
-            && let Some(&existing_id) = stream.topic_index.get(name)
+            && let Some(&existing_id) = current_stream.topic_index.get(name)
             && existing_id != topic_id
         {
             return ApplyReply::err(UpdateTopicResult::NameAlreadyExists);
         }
         let options = match patched_options(
-            &topic.options,
+            &current_topic.options,
             &self.explicit_options,
             &self.derived_options,
         ) {
@@ -712,46 +774,38 @@ impl StateHandler for UpdateTopicResolvedRequest {
                 return ApplyReply::err(UpdateTopicResult::OptionsBlockTooLarge);
             }
         };
-        // The edge floor ran on a view a delete and recreate can outrun, and
-        // `segment_size` is create-only, so the committed topic's value decides.
-        let segment_size = topic.resolved.runtime.effective_segment_size();
-        if let Some(max_topic_size) =
-            TopicCreateOptions::parse_committed(&self.explicit_options).max_topic_size
-            && !matches!(max_topic_size, MaxTopicSize::ServerDefault)
-            && max_topic_size.as_bytes_u64() < segment_size.as_bytes_u64()
-        {
-            return ApplyReply::err(UpdateTopicResult::InvalidTopicSize);
-        }
-        // Two patches admitted on the same stored pair can each meet the rule
-        // and break it together, so the pair this commit leaves decides.
-        if validate_read_cache(&options).is_err() {
-            return ApplyReply::err(UpdateTopicResult::InvalidOptionValue);
+        if let Some(fault) = patched_limits_fault(self, current_topic, &options) {
+            return ApplyReply::err(fault);
         }
         // An equal patch stores nothing new, so it must not copy a stream
         // that a checkpoint capture shares.
-        if options == topic.options && new_name.as_ref().is_none_or(|name| *name == topic.name) {
+        if options == current_topic.options
+            && new_name
+                .as_ref()
+                .is_none_or(|name| *name == current_topic.name)
+        {
             return ApplyReply::ok(Bytes::new());
         }
-        let before = topic_body(stream, topic);
+        let before = topic_body(current_stream, current_topic);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
         };
-        let Some(topic) = stream.topics.get_mut(topic_id) else {
+        let Some(patched_topic) = stream.topics.get_mut(topic_id) else {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
         if let Some(name) = new_name {
-            stream.topic_index.remove(&topic.name);
-            topic.name = name.clone();
-            stream.topic_index.insert(name, topic_id);
+            let _: Option<usize> = stream.topic_index.remove(&patched_topic.name);
+            patched_topic.name = name.clone();
+            let _: Option<usize> = stream.topic_index.insert(name, topic_id);
         }
-        let was_tiered = topic.resolved.tiered_storage;
-        topic.set_options(options);
-        // Only a build that knows the option admits its enable, and only once
-        // every member of the cluster runs one, so every replica that applies
-        // this takes the same branch and bumps the same revision.
-        let newly_tiered =
-            !was_tiered && topic.resolved.tiered_storage && !topic.partitions.is_empty();
+        let was_tiered = patched_topic.resolved.tiered_storage;
+        let mode_before = patched_topic.resolved.geo_mode;
+        patched_topic.set_options(options);
+        let partition_changes = updated_partition_changes(patched_topic, was_tiered, mode_before);
         // A patch of options that the body leaves out changes nothing public.
         let after = stream
             .topics
@@ -767,19 +821,87 @@ impl StateHandler for UpdateTopicResolvedRequest {
             })
             .into_iter()
             .collect();
-        if newly_tiered {
+        for kind in partition_changes.into_iter().flatten() {
             state.revision = state.revision.wrapping_add(1);
-            state.record_topic_partition_changes(
-                stream_id,
-                topic_id,
-                PartitionChangeKind::TieringEnabled,
-            );
+            state.record_topic_partition_changes(stream_id, topic_id, kind);
         }
         ApplyReply {
             changes,
             ..ApplyReply::ok(Bytes::new())
         }
     }
+}
+
+/// Why the kind of `topic` refuses the patch. A geo topic keeps the name and
+/// the options it was created with, all but the ones `is_geo_updatable` names,
+/// and only a geo topic has durations. A reset of one of those reaches here as
+/// its catalog default in the derived block. The edge refuses such a patch by
+/// key when it can read the topic, and this refuses one that reached the
+/// primary without that read.
+fn geo_patch_fault(
+    request: &UpdateTopicResolvedRequest,
+    topic: &Topic,
+) -> Option<UpdateTopicResult> {
+    if topic.resolved.topic_type == TopicType::Geo {
+        if request.name.is_some()
+            || !sets_only_geo_updatable(&request.explicit_options)
+            || !sets_only_geo_updatable(&request.derived_options)
+        {
+            return Some(UpdateTopicResult::OptionNotUpdatable);
+        }
+    } else if sets_a_geo_duration(&request.explicit_options) {
+        return Some(UpdateTopicResult::InvalidOptionValue);
+    }
+    None
+}
+
+/// The partition changes that an update leaves on `topic`, whose tiering and
+/// mode before it were `was_tiered` and `mode_before`, in the order that
+/// every replica records them. A topic without partitions has none.
+fn updated_partition_changes(
+    topic: &Topic,
+    was_tiered: bool,
+    mode_before: Option<GeoMode>,
+) -> [Option<PartitionChangeKind>; 2] {
+    let has_partitions = !topic.partitions.is_empty();
+    [
+        // Only a build that knows the option admits its enable, and only once
+        // every member of the cluster runs one, so every replica that applies
+        // this takes the same branch and bumps the same revision.
+        (!was_tiered && topic.resolved.tiered_storage && has_partitions)
+            .then_some(PartitionChangeKind::TieringEnabled),
+        // Each replica of a partition takes the mode from the reconciler of
+        // its node, which this change wakes for the partition.
+        (topic.resolved.geo_mode != mode_before && has_partitions)
+            .then_some(PartitionChangeKind::GeoModeSwitched),
+    ]
+}
+
+/// Why the size limit or the read cache settings that the patch leaves on
+/// `topic` are refused.
+fn patched_limits_fault(
+    request: &UpdateTopicResolvedRequest,
+    topic: &Topic,
+    options: &ResourceOptions,
+) -> Option<UpdateTopicResult> {
+    // The edge floor ran on a view a delete and recreate can outrun, and
+    // `segment_size` is create-only, so the committed topic's value decides.
+    let segment_size = topic.resolved.runtime.effective_segment_size();
+    if let Some(max_topic_size) =
+        TopicCreateOptions::parse_committed(&request.explicit_options).max_topic_size
+        && !matches!(max_topic_size, MaxTopicSize::ServerDefault)
+        && max_topic_size.as_bytes_u64() < segment_size.as_bytes_u64()
+    {
+        return Some(UpdateTopicResult::InvalidTopicSize);
+    }
+    // Two patches admitted on the same stored pair can each meet the rule
+    // and break it together, so the pair this commit leaves decides.
+    if validate_read_cache(options).is_err()
+        || validate_geo_mode_switch(&topic.options, options).is_err()
+    {
+        return Some(UpdateTopicResult::InvalidOptionValue);
+    }
+    None
 }
 
 impl StateHandler for RewrapStreamKeysRequest {
@@ -795,13 +917,13 @@ impl StateHandler for RewrapStreamKeysRequest {
         let mut before: BTreeMap<usize, Option<WireStreamBody>> = BTreeMap::new();
         for entry in &self.entries {
             let stream_id = entry.stream_id as usize;
-            let Some(stream) = state.items.get(stream_id) else {
+            let Some(current_stream) = state.items.get(stream_id) else {
                 continue;
             };
-            if stream.created_op != entry.created_op {
+            if current_stream.created_op != entry.created_op {
                 continue;
             }
-            let Ok(Some(stored)) = stream_wrap_set(&stream.options) else {
+            let Ok(Some(stored)) = stream_wrap_set(&current_stream.options) else {
                 continue;
             };
             let Ok(set) = WrapSet::try_from(entry.wrap_set.as_ref()) else {
@@ -816,13 +938,16 @@ impl StateHandler for RewrapStreamKeysRequest {
             let Ok(value) = HeaderValue::try_from(set.as_ref()) else {
                 continue;
             };
-            before
+            let _: &mut Option<WireStreamBody> = before
                 .entry(stream_id)
-                .or_insert_with(|| stream_body(stream));
-            let Some(stream) = state.items.make_mut(stream_id) else {
+                .or_insert_with(|| stream_body(current_stream));
+            let Some(stream) = state
+                .items
+                .make_mut(stream_id, state.apply_context.metadata_op)
+            else {
                 continue;
             };
-            stream.options.insert(
+            let _: Option<OptionValue> = stream.options.insert(
                 HeaderKey::from(OptionKey::EncryptionKeyWrapped),
                 OptionValue::explicit(value),
             );
@@ -855,13 +980,16 @@ pub enum PatchError {
     TooLarge,
 }
 
-/// Whether every key that `explicit` sets names one that an update can change
+/// Whether every key that `block` sets names one that an update can change
 /// on a geo topic. The names alone decide, so every build gives the same
-/// verdict for them.
-fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .all(|entry| names_a(entry.key, OptionKey::is_geo_updatable))
+/// verdict for them. The primary adds the `critical_keys` marker to a patch
+/// that sets or resets `geo_mode`, a critical key, so the marker passes too.
+fn sets_only_geo_updatable(block: &WireOptions) -> bool {
+    block.into_iter().all(|entry| {
+        names_a(entry.key, |key| {
+            key == OptionKey::CriticalKeys || key.is_geo_updatable()
+        })
+    })
 }
 
 /// Whether a key that `explicit` sets names a duration of a geo topic.
@@ -900,10 +1028,12 @@ pub fn patched_options(
     options.extend(derived);
     if let Some(added) = explicit.remove(&marker_key) {
         let merged = merged_critical_marker(current.get(&marker_key), &added)?;
-        options.insert(marker_key, OptionValue::explicit(merged));
+        let _: Option<OptionValue> = options.insert(marker_key, OptionValue::explicit(merged));
     }
     options.extend(explicit);
-    resource_options_to_wire(&options, OptionsProvenance::All).map_err(|_| PatchError::TooLarge)?;
+    // Only the size check matters here. The map is the stored form.
+    let _: WireOptions = resource_options_to_wire(&options, OptionsProvenance::All)
+        .map_err(|_| PatchError::TooLarge)?;
     Ok(options)
 }
 
@@ -942,7 +1072,10 @@ impl StateHandler for DeleteTopicRequest {
             return reply;
         }
         let (requested_op, actor) = state.deletion_origin();
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(DeleteTopicResult::StreamNotFound);
         };
 
@@ -966,8 +1099,8 @@ impl StateHandler for DeleteTopicRequest {
             .map(|partition| partition.id)
             .collect();
         let removed = stream.topics.remove(topic_id);
-        stream.topic_index.remove(&name);
-        stream
+        let _: Option<usize> = stream.topic_index.remove(&name);
+        let _: bool = stream
             .topics_by_creation
             .remove(&(removed.created_at.as_micros(), topic_id));
         // Roll the topic and its partitions out of the stream total and evict
@@ -1002,7 +1135,6 @@ impl StateHandler for DeleteTopicRequest {
 
 impl StateHandler for CreatePartitionsWithAssignmentsRequest {
     type State = StreamsInner;
-    #[allow(clippy::too_many_lines)]
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
         let Some(stream_id) = state.resolve_stream_id(&self.request.stream_id) else {
             return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
@@ -1016,136 +1148,199 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
         if state.lifecycle_blocks(stream_id, Some(topic_id)) {
             return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
         }
-
-        // Resolve absolute partition ids under a borrow that ends before
-        // the revision bump. Validate every id transition before mutating
-        // topic.partitions; mid-batch overflow + retry would otherwise
-        // re-base over a partial set and mint duplicate ids.
-        let (resolved, members) = {
-            let Some(stream) = state.items.get(stream_id) else {
-                return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
-            };
-            let Some(topic) = stream.topics.get(topic_id) else {
-                return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
-            };
-            if topic.resolved.partition_resize_policy == PartitionResizePolicy::Fixed {
-                return ApplyReply::err(CreatePartitionsResult::PartitionResizeDisabled);
-            }
-            // Not `TransientNotAccepted`: a committed refusal is cached against
-            // the request id, so a retry would replay it instead of admitting.
-            let Some(members) = members_for_topic(topic, &self.partitions) else {
-                return ApplyReply::err(CreatePartitionsResult::InvalidReplicationFactor);
-            };
-
-            let base_partition_id = topic
-                .partitions
-                .iter()
-                .map(|partition| partition.id)
-                .max()
-                .and_then(|partition_id| partition_id.checked_add(1))
-                .unwrap_or(0);
-            let Ok(base_partition_id) = u32::try_from(base_partition_id) else {
-                return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-            };
-
-            let mut resolved: Vec<usize> = Vec::with_capacity(self.partitions.len());
-            for partition in &self.partitions {
-                let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id)
-                else {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                };
-                let Ok(resolved_id_usize) = usize::try_from(resolved_id_u32) else {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                };
-                // The `u32` guards above only catch overflow.
-                // `MAX_PARTITIONS_PER_REQUEST` bounds one call, not the running
-                // total, so without this a topic accumulates past the packed
-                // field across calls and its ids alias. Against `MAX_PARTITIONS`,
-                // never `PARTITION_MASK`, which is the looser bound.
-                if resolved_id_usize >= MAX_PARTITIONS {
-                    return ApplyReply::err(CreatePartitionsResult::PartitionIdSpaceExhausted);
-                }
-                // Two offsets resolving to one id alias onto a single namespace,
-                // and ids that do not ascend hide a partition from the lookups
-                // that search `topic.partitions` by id. Existing partitions sit
-                // below every new id: `base` is one past the max.
-                if resolved
-                    .last()
-                    .is_some_and(|last| resolved_id_usize <= *last)
-                {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                }
-                resolved.push(resolved_id_usize);
-            }
-            (resolved, members)
-        };
-
-        let new_revision = state.revision.wrapping_add(1);
-        state.revision = new_revision;
-        state.namespace_revision = state.revision;
-
-        let Some(stream) = state.items.make_mut(stream_id) else {
-            return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
-        };
-        let Some(topic) = stream.topics.get_mut(topic_id) else {
+        let Some(topic) = state
+            .items
+            .get(stream_id)
+            .and_then(|stream| stream.topics.get(topic_id))
+        else {
             return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
         };
-        let skips_object_deletes = topic.skips_object_deletes();
-        for ((resolved_id_usize, partition), members) in resolved
-            .into_iter()
-            .zip(self.partitions.iter())
-            .zip(members)
-        {
-            let partition = Partition {
-                id: resolved_id_usize,
-                consensus_group_id: partition.consensus_group_id,
-                created_at: timestamp,
-                created_revision: new_revision,
-                created_view: partition.initial_view,
-                deleted_up_to_offset: 0,
-                members,
-                retirement_debt_op: 0,
-                created_op: state.apply_context.metadata_op,
-            };
-            state.placement_index.insert(&partition);
-            state.recent_partition_changes.push(
-                new_revision,
-                PartitionChange {
-                    namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
-                    created_revision: new_revision,
-                    kind: PartitionChangeKind::Created,
-                    skips_object_deletes,
-                },
-            );
-            topic.partitions.push(partition);
+        if !topic.resolved.partition_resize_policy.allows_growth() {
+            return ApplyReply::err(CreatePartitionsResult::PartitionResizeDisabled);
         }
-        topic.debug_assert_partition_ids_ascend();
-        // Added partitions are unassigned until the groups rebalance.
-        topic.rebalance_consumer_groups(state.apply_context.metadata_op, timestamp);
-        state.recompute_consumer_group_metadata();
-        let changes = if self.partitions.is_empty() {
-            Vec::new()
-        } else {
-            state
-                .partitions_changed(stream_id, topic_id, Vec::new(), None)
-                .map(|body| {
-                    AppliedChange::new(
-                        &WireMetadataChange::PartitionsChanged(body),
-                        change_actor(&state.apply_context),
-                    )
-                })
-                .into_iter()
-                .collect()
+        add_partitions(state, stream_id, topic_id, &self.partitions, timestamp)
+    }
+}
+
+/// Append `partitions` to the topic after its highest partition id, and
+/// rebalance its consumer groups onto them. The caller checked that the
+/// topic may grow.
+pub fn add_partitions(
+    state: &mut StreamsInner,
+    stream_id: usize,
+    topic_id: usize,
+    partitions: &[CreatedPartitionAssignment],
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    // Resolve absolute partition ids under a borrow that ends before
+    // the revision bump.
+    let (resolved, partition_members, incarnation) =
+        match resolved_partitions(state, stream_id, topic_id, partitions) {
+            ControlFlow::Continue(resolved) => resolved,
+            ControlFlow::Break(reply) => return reply,
         };
 
-        // Matches legacy CreatePartitions wire contract: empty-ok body on
-        // success. SDK discards the reply payload (resolved ids are derivable
-        // from the request's base + count).
-        ApplyReply {
-            changes,
-            ..ApplyReply::ok(Bytes::new())
-        }
+    let new_revision = state.revision.wrapping_add(1);
+    state.revision = new_revision;
+    state.namespace_revision = state.revision;
+    let created_revision = incarnation.unwrap_or(new_revision);
+
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
+        return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
+    };
+    let Some(topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
+    };
+    let skips_object_deletes = topic.skips_object_deletes();
+    for ((resolved_id_usize, partition), members) in resolved
+        .into_iter()
+        .zip(partitions.iter())
+        .zip(partition_members)
+    {
+        let partition = Partition {
+            id: resolved_id_usize,
+            consensus_group_id: partition.consensus_group_id,
+            created_at: timestamp,
+            created_revision,
+            created_view: partition.initial_view,
+            deleted_up_to_offset: 0,
+            members,
+            retirement_debt_op: 0,
+            created_op: state.apply_context.metadata_op,
+            configuration_epoch: 0,
+            incarnations: Vec::new(),
+            epoch_view: 0,
+            transition: None,
+        };
+        state.placement_index.insert(&partition);
+        state.recent_partition_changes.push(
+            new_revision,
+            PartitionChange {
+                namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
+                created_revision,
+                kind: PartitionChangeKind::Created,
+                skips_object_deletes,
+            },
+        );
+        topic.partitions.push(partition);
     }
+    topic.debug_assert_partition_ids_ascend();
+    // Added partitions are unassigned until the groups rebalance.
+    topic.rebalance_consumer_groups(state.apply_context.metadata_op, timestamp);
+    state.recompute_consumer_group_metadata();
+    let changes = if partitions.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .partitions_changed(stream_id, topic_id, Vec::new(), None)
+            .map(|body| {
+                AppliedChange::new(
+                    &WireMetadataChange::PartitionsChanged(body),
+                    change_actor(&state.apply_context),
+                )
+            })
+            .into_iter()
+            .collect()
+    };
+
+    // Matches legacy CreatePartitions wire contract: empty-ok body on
+    // success. SDK discards the reply payload (resolved ids are derivable
+    // from the request's base + count).
+    ApplyReply {
+        changes,
+        ..ApplyReply::ok(Bytes::new())
+    }
+}
+
+/// The absolute ids of a batch of added partitions, their member lists and
+/// the incarnation they join, as [`resolved_partitions`] returns them.
+type ResolvedPartitions = (Vec<usize>, Vec<Option<ReplicaSet>>, Option<u64>);
+
+/// The absolute ids of `partitions` in the topic, one past its highest id and
+/// up, with their member lists and the incarnation that a topic without
+/// partition deletes keeps for them. Validates every id transition before
+/// mutating `topic.partitions`: a mid-batch overflow and a retry would
+/// otherwise re-base over a partial set and mint duplicate ids.
+fn resolved_partitions(
+    state: &StreamsInner,
+    stream_id: usize,
+    topic_id: usize,
+    partitions: &[CreatedPartitionAssignment],
+) -> ControlFlow<ApplyReply, ResolvedPartitions> {
+    let Some(stream) = state.items.get(stream_id) else {
+        return ControlFlow::Break(ApplyReply::err(CreatePartitionsResult::StreamNotFound));
+    };
+    let Some(topic) = stream.topics.get(topic_id) else {
+        return ControlFlow::Break(ApplyReply::err(CreatePartitionsResult::TopicNotFound));
+    };
+    // Not `TransientNotAccepted`: a committed refusal is cached against
+    // the request id, so a retry would replay it instead of admitting.
+    let Some(members) = members_for_topic(
+        topic.effective_replication_factor(state.cluster.static_roster_size()),
+        partitions,
+    ) else {
+        return ControlFlow::Break(ApplyReply::err(
+            CreatePartitionsResult::InvalidReplicationFactor,
+        ));
+    };
+
+    let base_partition_id = topic
+        .partitions
+        .iter()
+        .map(|partition| partition.id)
+        .max()
+        .and_then(|partition_id| partition_id.checked_add(1))
+        .unwrap_or(0);
+    let Ok(base_partition_id) = u32::try_from(base_partition_id) else {
+        return ControlFlow::Break(ApplyReply::err(
+            CreatePartitionsResult::InvalidPartitionsCount,
+        ));
+    };
+
+    let mut resolved: Vec<usize> = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id) else {
+            return ControlFlow::Break(ApplyReply::err(
+                CreatePartitionsResult::InvalidPartitionsCount,
+            ));
+        };
+        let Ok(resolved_id_usize) = usize::try_from(resolved_id_u32) else {
+            return ControlFlow::Break(ApplyReply::err(
+                CreatePartitionsResult::InvalidPartitionsCount,
+            ));
+        };
+        // The `u32` guards above only catch overflow.
+        // `MAX_PARTITIONS_PER_REQUEST` bounds one call, not the running
+        // total, so without this a topic accumulates past the packed
+        // field across calls and its ids alias. Against `MAX_PARTITIONS`,
+        // never `PARTITION_MASK`, which is the looser bound.
+        if resolved_id_usize >= MAX_PARTITIONS {
+            return ControlFlow::Break(ApplyReply::err(
+                CreatePartitionsResult::PartitionIdSpaceExhausted,
+            ));
+        }
+        // Two offsets resolving to one id alias onto a single namespace,
+        // and ids that do not ascend hide a partition from the lookups
+        // that search `topic.partitions` by id. Existing partitions sit
+        // below every new id: `base` is one past the max.
+        if resolved
+            .last()
+            .is_some_and(|last| resolved_id_usize <= *last)
+        {
+            return ControlFlow::Break(ApplyReply::err(
+                CreatePartitionsResult::InvalidPartitionsCount,
+            ));
+        }
+        resolved.push(resolved_id_usize);
+    }
+    let incarnation = topic
+        .shares_one_incarnation()
+        .then(|| topic.partitions.first().map(|first| first.created_revision))
+        .flatten();
+    ControlFlow::Continue((resolved, members, incarnation))
 }
 
 impl StateHandler for DeletePartitionsRequest {
@@ -1161,18 +1356,22 @@ impl StateHandler for DeletePartitionsRequest {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
         };
 
-        let Some(stream) = state.items.get(stream_id) else {
+        let Some(current_stream) = state.items.get(stream_id) else {
             return ApplyReply::err(DeletePartitionsResult::StreamNotFound);
         };
-        let Some(topic) = stream.topics.get(topic_id) else {
+        let Some(current_topic) = current_stream.topics.get(topic_id) else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
         };
 
         let count_to_delete = self.partitions_count as usize;
-        if topic.resolved.partition_resize_policy == PartitionResizePolicy::Fixed {
+        if !current_topic
+            .resolved
+            .partition_resize_policy
+            .allows_shrink()
+        {
             return ApplyReply::err(DeletePartitionsResult::PartitionResizeDisabled);
         }
-        if count_to_delete > topic.partitions.len() {
+        if count_to_delete > current_topic.partitions.len() {
             return ApplyReply::err(DeletePartitionsResult::InvalidPartitionsCount);
         }
         if let Some(reply) = state.begin_lifecycle(
@@ -1186,7 +1385,7 @@ impl StateHandler for DeletePartitionsRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);

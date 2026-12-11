@@ -42,7 +42,6 @@ fn backup_prepare_ok(
 
 /// A two-replica primary whose WAL refused its own prepare for op 1, which
 /// is journaled and pipelined with no WAL entry and no armed self-ack.
-#[allow(clippy::future_not_send)]
 async fn primary_with_refused_offset_prepare(
     directory: &Path,
 ) -> (IggyPartition<RecordingBus>, SentFrames, PrepareHeader) {
@@ -103,6 +102,7 @@ fn answer_partition_heartbeat(
             *view,
             *timestamp_monotonic,
             1,
+            0,
         );
         partition.consensus().handle_commit_reply(&reply);
     }
@@ -351,7 +351,16 @@ async fn given_a_wal_that_refused_the_primary_prepare_when_the_prepare_timeout_f
                         "a send to self is a no-op, so it cannot be the remedy: {targets:?}"
                     );
                 }
-                _ => {}
+                consensus::VsrAction::SendStartViewChange { .. }
+                | consensus::VsrAction::SendDoViewChange { .. }
+                | consensus::VsrAction::SendRequestStartView { .. }
+                | consensus::VsrAction::SendStartView { .. }
+                | consensus::VsrAction::SendPrepareOk { .. }
+                | consensus::VsrAction::RebuildPipeline { .. }
+                | consensus::VsrAction::CommitJournal
+                | consensus::VsrAction::SendCommit { .. }
+                | consensus::VsrAction::SendCommitReply { .. }
+                | consensus::VsrAction::SendRecoveryChallenge { .. } => {}
             }
         }
     }

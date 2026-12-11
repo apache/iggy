@@ -33,13 +33,14 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
-pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-REVISION-CHECKSUMS-1\n";
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-METADATA-SEGMENTS-1\n";
 
 // Visibility rule: `pub` = named external consumer. main.rs consumes
 // `VERSION`, `boot` (including `boot::systemd`) and `server_error`; the
 // simulator consumes `shell`, `boot::ServerHost`, the reconciler exports
 // (`LifecycleReports`, `reconcile_partition_lifecycles`,
-// `reconcile_pending_revocations`), the geo passes (`GeoPasses`,
+// `reconcile_pending_revocations`), the move rules (`GroupPlacement`,
+// `ResolvedGroup`, `SourceCopyDuty`, `copy_duty`, `incoming_copy`), the geo passes (`GeoPasses`,
 // `NodePlace`, `peer_log_of`) and the store wiring (`serve_tiered_storage`,
 // `serve_peers`, `ServedPeer`, `TierHandlers`, `own_cluster_uid`). Everything
 // else is internal to the crate.
@@ -56,6 +57,7 @@ pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
+pub(crate) mod fetch_chains;
 pub(crate) mod namespace;
 pub(crate) mod pat;
 pub(crate) mod reply_frame;
@@ -73,12 +75,16 @@ pub(crate) mod wire;
 pub(crate) mod http;
 
 // background: per-shard maintenance loops.
+pub(crate) mod geo_links;
 pub(crate) mod geo_passes;
 pub use geo_passes::GeoPasses;
 pub(crate) mod geo_peers;
 pub use geo_peers::{ServedPeer, serve_peers};
 pub(crate) mod geo_topics;
 pub(crate) mod incarnation_deletes;
+pub(crate) mod link_positions;
+pub(crate) mod link_shadow;
+pub(crate) mod link_topics;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;
@@ -87,8 +93,9 @@ pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
 pub use partition_reconciler::{
-    GroupOffsetCleanup, LifecycleReports, reconcile_consumer_group_offsets,
-    reconcile_partition_lifecycles, reconcile_pending_revocations,
+    GroupOffsetCleanup, LifecycleReports, SourceCopyDuty, copy_duty, incoming_copy,
+    left_behind_copy, reconcile_consumer_group_offsets, reconcile_partition_lifecycles,
+    reconcile_pending_revocations,
 };
 pub(crate) mod credential_refresh;
 pub(crate) mod gcs_credentials;
@@ -97,6 +104,7 @@ pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
 pub use shadow_topics::peer_log_of;
+pub mod metadata_bootstrap;
 pub mod retired_nodes;
 pub(crate) mod snapshot;
 pub mod storage_identity;
@@ -112,6 +120,7 @@ pub(crate) mod cluster_meta;
 pub(crate) mod external_auth;
 pub mod join;
 pub(crate) mod partition_helpers;
+pub use partition_helpers::{GroupPlacement, ResolvedGroup};
 pub mod server_error;
 pub(crate) mod sysinfo_probe;
 

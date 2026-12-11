@@ -23,9 +23,8 @@ use crate::stm::StateMachine;
 use consensus::{
     Canceled, CommitLogEvent, Consensus, EvictionContext, Pipeline, Plane, PlaneKind,
     RESERVED_CLIENT_ID, ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus,
-    apply_preflight_consensus_plane, build_eviction_message, build_reply_message_with,
-    build_result_rejection_reply, emit_sim_event, is_caught_up_primary, peek_committable_head,
-    register_preflight, request_preflight, send_eviction_to_client,
+    build_eviction_message, build_reply_message_with, build_result_rejection_reply, emit_sim_event,
+    is_caught_up_primary, peek_committable_head, request_preflight, send_eviction_to_client,
 };
 use iggy_binary_protocol::{
     Command, GenericHeader, Operation, PrepareHeader, PrepareOkHeader, ReplyHeader,
@@ -76,7 +75,10 @@ where
     /// # Panics
     /// On a shard without consensus (only shard 0 owns the metadata
     /// consensus group); callers must route here only on shard 0.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 runs this path, and shard 0 always owns the metadata consensus"
+    )]
     pub async fn submit_request_in_process(
         &self,
         message: Message<RoutedRequestHeader>,
@@ -146,7 +148,7 @@ where
         // path promotes it as slots free up and the await below resolves
         // with the committed reply. A full request queue refuses this attempt
         // before admission, without settling the outcome of earlier copies.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(message);
             if consensus.push_queued_request(entry).is_err() {
                 return Ok(build_result_rejection_reply(
@@ -220,7 +222,11 @@ where
     ///
     /// Subscribes before dispatch so the receiver is registered before any
     /// self-loopback ack fires (compio is single-threaded; explicit anyway).
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the loopback queue of a primary holds only `PrepareOk`, and every other \
+                  `Command` of the protocol is dropped with a warning"
+    )]
     pub(super) async fn dispatch_prepare_and_await(
         &self,
         consensus: &VsrConsensus<B>,
@@ -282,7 +288,11 @@ where
     /// of scope here. Driven each consensus tick;
     /// `on_ack` dedups a redundant self-ack via `has_ack`, so re-running is
     /// idempotent and stops once the op commits and leaves the pending range.
-    #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`Journal::header` takes the op as a usize, which holds every op on the \
+                  64-bit targets the server builds for"
+    )]
     pub async fn repair_primary_self_acks(&self) {
         let Some(consensus) = self.consensus.as_ref() else {
             return;
@@ -343,7 +353,15 @@ where
     /// Returns whether any message was processed, so callers can loop until
     /// the queue is empty (an `on_ack` can promote buffered requests whose
     /// self-acks land back on the queue).
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only `repair_primary_self_acks` calls this, after it found the consensus"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the loopback queue of a primary holds only `PrepareOk`, and every other \
+                  `Command` of the protocol is dropped with a warning"
+    )]
     async fn apply_self_ack_loopback(&self, loopback: &mut Vec<Message<GenericHeader>>) -> bool {
         let consensus = self.consensus.as_ref().unwrap();
         consensus.drain_loopback_into(loopback);
@@ -377,8 +395,20 @@ where
     /// shard tick via [`Self::resume_stranded_commits`]. Safe under
     /// concurrent drivers: ownership of each op is arbitrated by the head
     /// revalidation inside the loop.
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only the primary on shard 0 commits, and it always owns the consensus and the \
+                  journal"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "a committed prepare missing from the journal is divergence, and the replica \
+                  must stop before `commit_min` falls behind `commit_max` for good"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "the head was found again after the await, so the pipeline holds it"
+    )]
     pub(super) async fn commit_committable_prefix(&self) {
         let consensus = self.consensus.as_ref().unwrap();
         let journal = self.journal.as_ref().unwrap();
@@ -483,7 +513,7 @@ where
             };
             let had_in_process_subscriber = entry.has_reply_sender();
             if let Some(sender) = entry.take_reply_sender() {
-                let _ = sender.send(reply.clone());
+                let _: Option<()> = sender.send(reply.clone()).ok();
             }
 
             // Skip wire send when an in-process subscriber consumed the
@@ -556,7 +586,6 @@ where
     /// (`register_preflight` drops the entry otherwise), and the gate can
     /// only be closed here while stranded commits exist — which the commit
     /// loop applies, reopening the gate, before promotion runs.
-    #[allow(clippy::future_not_send)]
     pub async fn resume_stranded_commits(&self) {
         let Some(consensus) = self.consensus.as_ref() else {
             return;
@@ -581,7 +610,10 @@ where
     /// client's watermark between push and drain (`Duplicate` /
     /// `AlreadyApplied` / `AlreadyRegistered`). Skipping produces a duplicate
     /// prepare and panics.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only the primary on shard 0 promotes requests, and it always owns the consensus"
+    )]
     pub(super) async fn drain_request_queue_into_prepares(&self) {
         let consensus = self.consensus.as_ref().unwrap();
         // Promote while prepare slots exist. Requests are queued for two
@@ -595,63 +627,22 @@ where
             // and the tick promotes the rest once the trim ended. A request
             // that passes its preflight reaches the gate acquire in
             // `on_replicate` without an await after this test.
-            if consensus.pipeline_is_full() || self.checkpoint_trim_pending() {
+            if consensus.pipeline_is_full()
+                || self.checkpoint_trim_pending()
+                || self.metadata_cut_seal(consensus).is_some()
+            {
                 break;
             }
             let req = consensus.pop_queued_request();
             let Some(mut req) = req else { break };
 
             let client_id = req.message.header().client;
-            let session = req.message.header().session;
-            let request = req.message.header().request;
-            let request_checksum = req.message.header().request_checksum;
             let operation = req.message.header().operation;
-            let user_id = req.message.header().user_id;
             // If preflight or projection rejects below, dropping `req` (and
             // the sender taken from it) wakes an in-process awaiter with
             // `Canceled`; its submit path re-checks the client table.
             let reply_sender = req.take_reply_sender();
-            let dispatch = if operation == Operation::Register {
-                {
-                    let outcome = register_preflight(
-                        consensus,
-                        &self.client_table,
-                        client_id,
-                        user_id,
-                        req.message.body(),
-                        request_checksum,
-                        |credential| {
-                            self.accepts_registration_proof(
-                                user_id,
-                                credential,
-                                consensus.clock_realtime_micros(),
-                            )
-                        },
-                    );
-                    apply_preflight_consensus_plane(
-                        consensus,
-                        self.fence_lifecycle_preflight(outcome, &req.message),
-                        client_id,
-                    )
-                    .await
-                }
-            } else {
-                let outcome = request_preflight(
-                    consensus,
-                    &self.client_table,
-                    client_id,
-                    session,
-                    request,
-                    operation,
-                );
-                apply_preflight_consensus_plane(
-                    consensus,
-                    self.fence_lifecycle_preflight(outcome, &req.message),
-                    client_id,
-                )
-                .await
-            };
-            if !dispatch {
+            if !self.preflight_request(consensus, &req.message).await {
                 continue;
             }
 
@@ -665,7 +656,8 @@ where
                         refusal.as_code(),
                     );
                     if let Some(sender) = reply_sender {
-                        let _ = sender.send(reply);
+                        // A dropped awaiter re-checks the client table on its own.
+                        let _: Option<()> = sender.send(reply).ok();
                     } else if let Err(error) = consensus
                         .message_bus()
                         .send_to_client(client_id, freeze_client_reply(reply.into_generic()))

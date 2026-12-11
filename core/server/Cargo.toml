@@ -17,7 +17,7 @@
 
 [package]
 name = "server"
-version = "0.10.1-edge.3"
+version = "0.10.1-edge.4"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -76,6 +76,7 @@ mimalloc = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 nix = { workspace = true }
 partitions = { workspace = true }
+peer_link = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }

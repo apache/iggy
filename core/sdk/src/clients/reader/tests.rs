@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::iter::{once, repeat_n};
@@ -41,6 +48,8 @@ use iggy_common::{
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
+#[cfg(feature = "reader-diagnostics")]
+use super::diagnostics::BatchSize;
 use super::{
     CLOSE_BUDGET, Committer, FetchCapacity, ORDERING, PartitionReader, ReadError, Refusal, Reply,
     fixtures::CONSUMER_ID, fixtures::CONTEXT, fixtures::GROUP_ID, fixtures::PRIMARY,
@@ -97,9 +106,13 @@ const BATCH: RangeInclusive<u64> = DELIVERED_OFFSET + 1..=DELIVERED_OFFSET + 3;
 const START_OFFSET: u64 = 0;
 const SEEK_OFFSET: u64 = 50;
 /// Longer than any test, so only an event or the close stores.
-const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+const NEVER: Duration = Duration::from_hours(24);
 /// Far more transient refusals of a read than the driver retries within one operation
 /// timeout: it waits up to `RETRY_BACKOFF_MAX` before each retry, half of that on average.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the operation timeout is 30 times the longest backoff"
+)]
 const REFUSED_READS: usize =
     10 * (OPERATION_TIMEOUT.as_secs() / RETRY_BACKOFF_MAX.as_secs()) as usize;
 
@@ -1084,7 +1097,7 @@ async fn given_a_queued_batch_of_an_earlier_assignment_when_closing_should_not_r
     let closed = fed.reader.close().await;
 
     assert_eq!(closed, Ok(()));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
 }
 
 /// A read whose reply was lost can have stored past the last delivered message, so the close
@@ -1108,7 +1121,7 @@ async fn given_a_lost_read_before_a_leave_when_closing_after_the_return_should_n
     let closed = fed.reader.close().await;
 
     assert_eq!(closed, Ok(()));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
 }
 
 /// The skip of a message that does not decode continues in the history of the read, which a
@@ -1819,6 +1832,60 @@ async fn given_on_read_when_a_seek_follows_an_undelivered_batch_should_drop_it()
     );
 }
 
+#[cfg(feature = "reader-diagnostics")]
+#[tokio::test(start_paused = true)]
+async fn given_completed_replies_when_a_read_is_cancelled_or_seek_replaces_them_should_release_queue_counts()
+ {
+    let mut fed = FedReader::new(standalone([PARTITION, OTHER_PARTITION]));
+    let probe = Arc::clone(&fed.reader.config.queue_probe);
+    let enqueue = |fed: &FedReader| {
+        let batches = [PARTITION, OTHER_PARTITION].map(|partition| {
+            let batch = fed.batch(partition, BATCH, CONTEXT);
+            let stamp = batch.stamp().unwrap();
+            let mut batch = PolledMessages::with_records(
+                batch.context(),
+                batch.partition_id,
+                batch.current_offset,
+                batch.count,
+                batch.messages,
+                bytes::Bytes::from_static(&[0; 20]),
+            );
+            batch.set_stamp(stamp);
+            batch
+        });
+        let reply = fed.reader.config.track_reply(fed.reply(Ok(batches.into())));
+        fed.sender.send(reply).unwrap();
+    };
+    let waiting = |fed: &FedReader| probe.waiting(fed.reader.split_size);
+
+    assert!(timeout(CANCEL_AFTER, fed.reader.next()).await.is_err());
+    enqueue(&fed);
+    assert_eq!(waiting(&fed), (1, 2 * BATCH.count(), 40));
+    assert_eq!(fed.reader.next().await.unwrap().partition_id, PARTITION);
+    assert_eq!(waiting(&fed), (0, BATCH.count(), 20));
+
+    enqueue(&fed);
+    assert_eq!(waiting(&fed), (1, 3 * BATCH.count(), 60));
+    fed.progress()
+        .seek(PARTITION, PollingStrategy::offset(SEEK_OFFSET));
+    fed.reader.drop_replaced();
+    assert_eq!(waiting(&fed), (0, 2 * BATCH.count(), 40));
+    assert_eq!(
+        fed.reader.next().await.unwrap().partition_id,
+        OTHER_PARTITION
+    );
+    fed.progress()
+        .seek(OTHER_PARTITION, PollingStrategy::offset(SEEK_OFFSET));
+    assert!(timeout(CANCEL_AFTER, fed.reader.next()).await.is_err());
+    assert_eq!(waiting(&fed), (0, 0, 0));
+
+    enqueue(&fed);
+    assert_eq!(fed.reader.next().await.unwrap().partition_id, PARTITION);
+    enqueue(&fed);
+    drop(fed);
+    assert_eq!(probe.waiting(BatchSize::default()), (0, 0, 0));
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_cancelled_read_when_a_reply_arrives_should_hand_over_the_whole_batch() {
     let mut fed = FedReader::new(standalone([PARTITION]));
@@ -2088,6 +2155,8 @@ impl FedReader {
             shared,
             receiver,
             queue: VecDeque::new(),
+            #[cfg(feature = "reader-diagnostics")]
+            split_size: BatchSize::default(),
             task: None,
             uncounted: None,
             committer,
@@ -2150,6 +2219,8 @@ impl FedReader {
     /// A reply of the current epoch that holds a slot.
     fn reply(&self, result: Result<Vec<PolledMessages>, Refusal>) -> Reply {
         Reply {
+            #[cfg(feature = "reader-diagnostics")]
+            ticket: None,
             epoch: self.reader.shared.epoch.load(ORDERING),
             assignment: None,
             result,

@@ -26,10 +26,22 @@ impl ShardMetrics {
     /// counters.
     #[allow(clippy::too_many_lines)]
     pub fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "client_sockets_delegated",
+            "TCP and WebSocket sockets queued for or served by this shard, including TLS and excluding QUIC and HTTP",
+            self.placement.delegated_clients.clone(),
+        );
+        registry.register(
+            "replica_links_installed",
+            "replica links installed on this shard",
+            self.placement.installed_replica_links.clone(),
+        );
         self.register_persistence(registry);
         self.register_journal_budget(registry);
         self.register_checkpoints(registry);
         self.deferred_polls.register(registry);
+        self.link_pulls.register(registry);
+        self.link_holds.register(registry);
         registry.register(
             "partition_io_capacity",
             "configured partition file-job slots per shard",
@@ -695,6 +707,21 @@ impl ShardMetrics {
             "geo_shadow_topics_stale",
             "Shadow topics of the geo peer that serve what they hold, because its store did not answer the last listing",
             self.geo_shadow_topics_stale.clone(),
+        );
+        registry.register(
+            "geo_link_state",
+            "1 for the state that the link to the geo peer is in: not_configured, connecting, connected, unreachable, refused or wrong_cluster",
+            self.geo_link_state.clone(),
+        );
+        registry.register(
+            "geo_link_identity_mismatches",
+            "Checks in which the cluster that the link to the geo peer reached named another origin or cluster_uid",
+            self.geo_link_identity_mismatches_total.clone(),
+        );
+        registry.register(
+            "geo_shadow_topics_unlinked",
+            "Shadow topics of geo_link topics of the geo peer that nothing pulls, because the peer has no link settings",
+            self.geo_shadow_topics_unlinked.clone(),
         );
         registry.register(
             "geo_peer_manifest_requests",

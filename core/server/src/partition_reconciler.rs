@@ -195,9 +195,9 @@ use crate::geo_passes::GeoPasses;
 use crate::incarnation_deletes::IncarnationDeletes;
 use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
-    ChainRecovery, LoadedPartition, StorageDates, build_partition_fresh, clear_history_pending,
-    load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
-    refused_partition_view, storage_revision,
+    GroupPlacement, StorageDates, build_partition_fresh, clear_history_pending,
+    record_partition_retirement_fence, record_storage_revision, refused_partition_view,
+    storage_revision,
 };
 use crate::peer_copy_sweep::PeerCopySweep;
 use crate::peer_manifests::NodePlace;
@@ -205,6 +205,8 @@ use crate::retired_nodes;
 use crate::server_error::ServerError;
 use crate::shadow_topics::peer_log_of;
 use crate::shell::{ServerShard, ShellBus, ShellShard};
+
+use crate::storage_identity;
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
 use configs::server::ServerConfig;
@@ -212,27 +214,24 @@ use consensus::Consensus;
 use consensus::{MetadataHandle, PartitionsHandle, ReplicaSet, quorum_view_change};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
-use iggy_common::{
-    IggyError, IggyTimestamp, PartitionStats, StreamEncryption, TopicRuntimeOptions,
-    check_critical_options,
-};
-use iggy_object_store::{TierJobCancelled, TierScope};
-use journal::superblock::PingPongSuperblock;
+use iggy_common::{IggyError, IggyTimestamp, StreamEncryption, check_critical_options};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::IggyMessageBus;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
+
+use metadata::stm::cluster::MoveRecord;
 use metadata::stm::lifecycle::{
     CompleteLifecycleRequest, LIFECYCLE_COMPLETIONS_MAX, LifecycleCompletion, LifecycleFence,
     RETIRED_PARTITION_OP, retired_member_op,
 };
 use metadata::stm::stream::{Partition, PartitionChangeKind, StatsRegistry};
 use partitions::{
-    IggyPartition, IggyPartitions, RecoveryPlan, Segment, StoreView, StoreViewOutcome,
-    StoreViewRequest, StreamKeyIdentity, delete_partitions_from_disk, object_prefix,
-    read_created_revision,
+    IggyPartition, Segment, StoreViewRequest, StoredRecoveryPlan, StreamKeyIdentity,
+    delete_partitions_from_disk, read_created_revision,
 };
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, ShardId};
@@ -253,8 +252,12 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 
 mod consumer_groups;
+mod copy_duties;
+mod prior_life;
 use consumer_groups::{partition_maintenance_request, reconcile_group_offsets};
 pub use consumer_groups::{reconcile_consumer_group_offsets, reconcile_pending_revocations};
+pub use copy_duties::{SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy};
+use prior_life::{ChainWait, load_prior_life, recovery_plan_of, tail_page_reader};
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
@@ -268,6 +271,17 @@ const VISITS_PER_YIELD: usize = 1_024;
 /// the next pass at once, so parked frames and lifecycle reports wait for at
 /// most this many builds.
 const DISK_VISITS_PER_PASS: usize = 64;
+
+/// How long a report of a cluster operation step waits before it repeats.
+const TRANSITION_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The key of the static disk binding among the reports by operation id. No
+/// operation has id 0.
+const STATIC_DISK_REPORT: u64 = 0;
+
+/// How long a copy its move left behind, see [`left_behind_copy`], stays
+/// before it is rebuilt as a lost copy of the target.
+const STRANDED_COPY_GRACE: Duration = Duration::from_secs(30);
 
 /// Time from the end of a full round or of a repair cycle to the start of
 /// the next repair cycle.
@@ -287,11 +301,6 @@ const ESCALATE_AFTER_ATTEMPTS: u32 = 10;
 /// this long, and goes out on the next reconciler wake. An admitted fence
 /// commits on its own, so an earlier resend only meets a refusal.
 const LIFECYCLE_FENCE_RETRY_MICROS: u64 = 100_000;
-
-/// Reads of the object store for lost segment chains that one shard runs at
-/// once. Each holds a slot of the demand fetch class while it runs, so this
-/// bounds the share of that class that rebuilds take from polls.
-const CHAIN_STORE_READS: usize = 2;
 
 /// Doubles per attempt, clamped at `BACKOFF_MAX`.
 fn next_backoff(attempts: u32) -> Duration {
@@ -451,6 +460,11 @@ pub struct ReconcilerCtx {
     storage_dates: Cell<Option<StorageDates>>,
     /// Passes in a row whose storage proof could not be recorded.
     storage_proof_failures: Cell<u32>,
+    /// When this node last reported a step of a cluster operation, by
+    /// operation id. A report repeats until metadata records it.
+    transition_reports: RefCell<AHashMap<u64, Instant>>,
+    /// When each mounted copy was first seen left behind by its move.
+    stranded_copies: RefCell<AHashMap<IggyNamespace, Instant>>,
     /// When the next step of the repair is due. `None` while a full fill or
     /// a repair slice is in `pending` and its round has not ended.
     next_repair_at: Cell<Option<Instant>>,
@@ -484,34 +498,6 @@ pub struct ReconcilerCtx {
     chain_rebuilds: Rc<RefCell<AHashMap<IggyNamespace, ChainWait>>>,
     /// The number the next read of the store for a lost chain takes.
     next_chain_read: Cell<u64>,
-}
-
-/// Where the wait of a partition whose segment chain is gone stands.
-enum ChainWait {
-    /// A read of what `request` asks of the store has to start: the first
-    /// one, or another after a failure.
-    Queued(StoreViewRequest),
-    /// The read numbered `read` runs. Dropping `_scope` cancels it.
-    Reading {
-        request: StoreViewRequest,
-        read: u64,
-        _scope: TierScope,
-    },
-    /// The read finished, and the next check loads the partition with it.
-    Read {
-        request: StoreViewRequest,
-        outcome: Box<StoreViewOutcome>,
-    },
-}
-
-impl ChainWait {
-    const fn request(&self) -> &StoreViewRequest {
-        match self {
-            Self::Queued(request) | Self::Reading { request, .. } | Self::Read { request, .. } => {
-                request
-            }
-        }
-    }
 }
 
 impl ReconcilerCtx {
@@ -550,6 +536,8 @@ impl ReconcilerCtx {
             synced_revision: Cell::new(None),
             storage_dates: Cell::new(None),
             storage_proof_failures: Cell::new(0),
+            transition_reports: RefCell::new(AHashMap::new()),
+            stranded_copies: RefCell::new(AHashMap::new()),
             next_repair_at: Cell::new(Some(Instant::now() + REPAIR_INTERVAL)),
             repair_only: RefCell::new(AHashSet::new()),
             repair_cycle: Cell::new(None),
@@ -767,24 +755,6 @@ impl ReconcilerCtx {
         self.stop_waiting_for_chain(ns);
     }
 
-    /// Note that the partition `ns` waits for the store to rebuild its chain
-    /// with what `request` asks of it, and say so the first time.
-    fn wait_for_chain(&self, ns: IggyNamespace, request: StoreViewRequest) {
-        let (from, front) = (request.from, request.front);
-        if self.put_chain_wait(ns, ChainWait::Queued(request)) {
-            warn!(
-                shard = self.shard.id,
-                stream_id = ns.stream_id(),
-                topic_id = ns.topic_id(),
-                partition_id = ns.partition_id(),
-                from,
-                front,
-                "the segment chain of a tiered partition is gone; the partition waits for the \
-                 object store to account for the offsets below its local log"
-            );
-        }
-    }
-
     /// Clear the history mark of `ns`, backing off after a failure as the
     /// other reconcile errors do. Returns whether the mark is gone.
     async fn clear_history_mark(&self, ns: IggyNamespace, now: Instant) -> bool {
@@ -806,62 +776,6 @@ impl ReconcilerCtx {
         self.record_success(ns, FailureCause::HistoryMark);
         true
     }
-
-    fn stop_waiting_for_chain(&self, ns: IggyNamespace) {
-        drop(self.take_chain_wait(ns));
-    }
-
-    /// Store where the wait of `ns` stands. Returns whether it did not wait.
-    fn put_chain_wait(&self, ns: IggyNamespace, wait: ChainWait) -> bool {
-        let mut waits = self.chain_rebuilds.borrow_mut();
-        let first = waits.insert(ns, wait).is_none();
-        self.shard
-            .metrics()
-            .set_partitions_awaiting_chain_rebuild(waits.len());
-        first
-    }
-
-    /// Take the wait of `ns` out. Dropping a read under way cancels it.
-    fn take_chain_wait(&self, ns: IggyNamespace) -> Option<ChainWait> {
-        let mut waits = self.chain_rebuilds.borrow_mut();
-        let wait = waits.remove(&ns);
-        if wait.is_some() {
-            self.shard
-                .metrics()
-                .set_partitions_awaiting_chain_rebuild(waits.len());
-        }
-        wait
-    }
-
-    /// Whether the partition `ns` of incarnation `incarnation` waits for the
-    /// store to rebuild its chain, which no replica serves meanwhile.
-    fn waits_for_chain(&self, ns: IggyNamespace, incarnation: u64) -> bool {
-        self.chain_rebuilds
-            .borrow()
-            .get(&ns)
-            .is_some_and(|wait| wait.request().prefix.created_revision == incarnation)
-    }
-
-    /// Whether the next step of the wait of `ns` comes without a retry: a
-    /// read runs or finished, or one waits for another to end.
-    fn chain_read_due(&self, ns: IggyNamespace) -> bool {
-        let waits = self.chain_rebuilds.borrow();
-        match waits.get(&ns) {
-            Some(ChainWait::Reading { .. } | ChainWait::Read { .. }) => true,
-            Some(ChainWait::Queued(_)) => {
-                self.shard.store_view_reader().is_some() && chain_reads(&waits) >= CHAIN_STORE_READS
-            }
-            None => false,
-        }
-    }
-}
-
-/// The reads of the store for lost chains under way.
-fn chain_reads(waits: &AHashMap<IggyNamespace, ChainWait>) -> usize {
-    waits
-        .values()
-        .filter(|wait| matches!(wait, ChainWait::Reading { .. }))
-        .count()
 }
 
 pub type WakeTx = Sender<()>;
@@ -884,14 +798,14 @@ pub async fn run_reconciler(
         periodic_ms = periodic.as_millis(),
         "partition reconciler starting"
     );
-    let mut capped = reconcile_once(&ctx).await;
+    let mut capped = Box::pin(reconcile_once(&ctx)).await;
 
     loop {
         if capped {
             if stop_rx.recv().now_or_never().is_some() {
                 break;
             }
-            capped = reconcile_once(&ctx).await;
+            capped = Box::pin(reconcile_once(&ctx)).await;
             continue;
         }
         let sleep = ctx.shard.bus.sleep(ctx.pass_delay(periodic));
@@ -905,10 +819,10 @@ pub async fn run_reconciler(
                     break;
                 }
                 while wake_rx.try_recv().is_ok() {}
-                capped = reconcile_once(&ctx).await;
+                capped = Box::pin(reconcile_once(&ctx)).await;
             }
             () = sleep.fuse() => {
-                capped = reconcile_once(&ctx).await;
+                capped = Box::pin(reconcile_once(&ctx)).await;
             }
         }
     }
@@ -1021,10 +935,13 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         ctx.config.consumer_group.rebalancing_timeout.as_micros(),
     );
 
+    report_static_disk(ctx, dates);
+    forget_finished_reports(ctx);
+    announce_incoming_copies(ctx);
     let partition_may_be_gone = fold_changes(ctx).await;
     metrics.set_partitions_awaiting_load(partitions_awaiting_load(ctx));
     let mut counters = PassCounters::default();
-    let capped = visit_pending(ctx, dates, &mut counters).await;
+    let capped = Box::pin(visit_pending(ctx, dates, &mut counters)).await;
     reconcile_parked_frames(ctx, !capped, &mut counters);
     reconcile_group_offsets(&ctx.shard, &ctx.group_offset_cleanup, &mut counters);
     if partition_may_be_gone {
@@ -1178,18 +1095,42 @@ async fn persist_retirements(ctx: &ReconcilerCtx) {
     if changes.is_empty() {
         return;
     }
-    let retired = ctx.shard.bus.retired_nodes();
-    let next = changes.apply(retired);
+    let system_path = ctx.config.get_system_path();
+    let directory = Path::new(&system_path);
+    let retired = match retired_nodes::load(directory).await {
+        Ok(retired) => retired,
+        Err(error) => {
+            ctx.shard.requeue_retirement_changes(changes);
+            error!(%error, "Cannot read the retired voters of this node.");
+            return;
+        }
+    };
+    let occupants = ctx
+        .shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
+    let next = retired.apply(changes.retire, changes.restore, &occupants);
     if next == retired {
         return;
     }
-    let system_path = ctx.config.get_system_path();
-    match retired_nodes::record(Path::new(&system_path), next).await {
+    match retired_nodes::record(directory, &next).await {
         Ok(()) => {
-            ctx.shard.bus.set_retired_nodes(next);
+            // The cluster may have moved a slot to another disk during the write.
+            let occupants = ctx
+                .shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
+            let enforced = next.enforced(&occupants);
+            ctx.shard.bus.set_retired_nodes(enforced);
             let node = ctx.self_replica_id;
             let nodes: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
-                .filter(|slot| next & (1 << slot) != 0)
+                .filter(|slot| enforced & (1 << slot) != 0)
                 .collect();
             info!(
                 replica = node,
@@ -1214,7 +1155,14 @@ async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<Option<StorageDa
     if let Some(dates) = ctx.storage_dates.get() {
         return Ok(Some(dates));
     }
-    let dates = StorageDates::read(&ctx.config.get_system_path()).await?;
+    let mut dates = StorageDates::read(&ctx.config.get_system_path()).await?;
+    dates.incarnation = storage_identity::load(
+        Path::new(&ctx.config.get_system_path()),
+        ctx.cluster_id,
+        ctx.self_replica_id,
+    )
+    .await?
+    .map(|identity| identity.storage_incarnation);
     ctx.storage_dates.set(Some(dates));
     Ok(Some(dates))
 }
@@ -1606,7 +1554,7 @@ async fn visit_pending(
             })
         });
         let actions = counters.actions();
-        if reconcile_namespace(ctx, dates, ns, counters).await == Convergence::Converged {
+        if Box::pin(reconcile_namespace(ctx, dates, ns, counters)).await == Convergence::Converged {
             ctx.pending.borrow_mut().remove(&ns);
         }
         if counters.actions() > actions {
@@ -1636,9 +1584,124 @@ async fn reconcile_namespace(
         ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
-        Some(target) => reconcile_target(ctx, dates, ns, target, counters).await,
-        None => reconcile_ghost(ctx, ns, counters).await,
+        Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters)).await,
+        None => match source_copy_duty(ctx, ns) {
+            SourceCopyDuty::Hold => Convergence::Pending,
+            SourceCopyDuty::Release(record) => {
+                if reconcile_ghost(ctx, ns, counters).await == Convergence::Converged {
+                    report_release(ctx, dates, &record);
+                }
+                Convergence::Pending
+            }
+            SourceCopyDuty::None => reconcile_ghost(ctx, ns, counters).await,
+        },
     }
+}
+
+fn source_copy_duty(ctx: &ReconcilerCtx, ns: IggyNamespace) -> SourceCopyDuty {
+    ctx.shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .partition_move(ns)
+        .map_or(SourceCopyDuty::None, |record| {
+            copy_duty(record, ctx.self_replica_id)
+        })
+}
+
+/// Reports that this node dropped its copy of the moved partition.
+fn report_release(ctx: &ReconcilerCtx, dates: StorageDates, record: &MoveRecord) {
+    let Some(incarnation) = dates.incarnation else {
+        return;
+    };
+    if !transition_report_due(ctx, record.operation_id) {
+        return;
+    }
+    info!(
+        shard = ctx.shard.id,
+        operation_id = record.operation_id,
+        ns_raw = record.namespace,
+        "Node {} released its copy of partition {} for move {}.",
+        ctx.self_replica_id,
+        record.namespace,
+        record.operation_id
+    );
+    ctx.shard
+        .forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+            ReportClusterTransitionRequest::Released {
+                operation_id: record.operation_id,
+                node: ctx.self_replica_id,
+                incarnation: incarnation.into(),
+            },
+        ));
+}
+
+/// Binds the disk of a static roster node in metadata, once, so a move can
+/// name it. Shard 0 reports for the node.
+fn report_static_disk(ctx: &ReconcilerCtx, dates: StorageDates) {
+    if ctx.shard.id != 0 || ctx.self_replica_id >= ctx.replica_count || ctx.replica_count < 2 {
+        return;
+    }
+    let Some(incarnation) = dates.incarnation else {
+        return;
+    };
+    let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    if streams.static_binding(ctx.self_replica_id).is_some()
+        || !transition_report_due(ctx, STATIC_DISK_REPORT)
+    {
+        return;
+    }
+    ctx.shard
+        .forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+            ReportClusterTransitionRequest::BindStaticDisk {
+                slot: ctx.self_replica_id,
+                incarnation: incarnation.into(),
+            },
+        ));
+}
+
+/// Puts the partitions that a move brings to this node in the work set. A
+/// move stages its incoming copies before it changes any committed
+/// assignment, so no partition change announces them.
+fn announce_incoming_copies(ctx: &ReconcilerCtx) {
+    let moves = ctx.shard.plane.metadata().mux_stm.streams().active_moves();
+    ctx.add_announced(
+        moves
+            .iter()
+            .filter(|record| incoming_copy(record, ctx.self_replica_id))
+            .map(|record| IggyNamespace::from_raw(record.namespace)),
+    );
+}
+
+/// Drops the report times of operations no longer in progress.
+fn forget_finished_reports(ctx: &ReconcilerCtx) {
+    if ctx.transition_reports.borrow().len() <= 1 {
+        return;
+    }
+    let active = ctx.shard.plane.metadata().mux_stm.streams().active_moves();
+    ctx.transition_reports
+        .borrow_mut()
+        .retain(|operation_id, _| {
+            *operation_id == STATIC_DISK_REPORT
+                || active
+                    .iter()
+                    .any(|record| record.operation_id == *operation_id)
+        });
+}
+
+/// Whether a report for operation `operation_id` may go out now, recording
+/// it when it may.
+fn transition_report_due(ctx: &ReconcilerCtx, operation_id: u64) -> bool {
+    let now = Instant::now();
+    let mut reports = ctx.transition_reports.borrow_mut();
+    let due = reports
+        .get(&operation_id)
+        .is_none_or(|sent| now.saturating_duration_since(*sent) >= TRANSITION_REPORT_INTERVAL);
+    if due {
+        reports.insert(operation_id, now);
+    }
+    due
 }
 
 /// Lets the shard's other tasks run before the reconciler goes on.
@@ -1782,7 +1845,11 @@ async fn reconcile_target(
             counters.rows_rewritten += 1;
             return Convergence::Pending;
         }
+        if let Some(convergence) = reconcile_left_behind(ctx, ns, counters).await {
+            return convergence;
+        }
         enable_committed_tiering(ctx, ns, epoch);
+        apply_committed_geo_mode(ctx, ns);
         return trim_to_watermark(ctx, ns, target.delete_watermark, counters);
     }
 
@@ -1873,9 +1940,29 @@ async fn reconcile_target(
         encryption,
         peer_log,
         recovered_from,
+        transition,
     }) = fetch_partition_build_inputs(ctx, ns)
     else {
         return Convergence::Pending;
+    };
+    let placement = match GroupPlacement::committed(
+        &partition_metadata,
+        transition.as_ref(),
+        ctx.replica_count,
+    ) {
+        Ok(placement) => placement,
+        Err(source) => {
+            ctx.record_failure(ns, FailureCause::Add, now);
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            error!(
+                shard = shard_id,
+                ns_raw = ns.inner(),
+                error = %source,
+                "Partition {} has a committed configuration no group can run.",
+                ns.inner()
+            );
+            return Convergence::Pending;
+        }
     };
     let topic_runtime = match topic_runtime {
         Ok(topic_runtime) => topic_runtime,
@@ -1994,6 +2081,7 @@ async fn reconcile_target(
             ns,
             &partition_stats,
             &partition_metadata,
+            &placement,
             topic_runtime,
             partitions,
         ))
@@ -2013,7 +2101,7 @@ async fn reconcile_target(
             topic_runtime,
             ctx.cluster_id,
             ctx.self_replica_id,
-            partition_metadata.replica_set(ctx.replica_count),
+            placement,
             created_view,
             Rc::clone(&ctx.shard.bus),
         )
@@ -2026,10 +2114,21 @@ async fn reconcile_target(
         Ok(Some(mut partition)) => {
             partition.set_encryptor(encryptor);
             partition.start_at_create_op(partition_metadata.created_op);
-            if let Some(plan) = &plan
-                && let Err(error) =
+            let installed = match &plan {
+                None => Ok(()),
+                Some(StoredRecoveryPlan::Placed(plan)) => {
                     Box::pin(partition.install_recovery_plan(partitions.config(), plan)).await
-            {
+                }
+                Some(StoredRecoveryPlan::Linked(plan)) => {
+                    Box::pin(partition.install_link_recovery_plan(
+                        partitions.config(),
+                        plan,
+                        tail_page_reader(ctx, plan),
+                    ))
+                    .await
+                }
+            };
+            if let Err(error) = installed {
                 error!(
                     shard = shard_id,
                     stream_id = ns.stream_id(),
@@ -2111,225 +2210,6 @@ async fn reconcile_target(
             );
             Convergence::Pending
         }
-    }
-}
-
-/// Load the partition `ns` from the directory a prior life left on disk.
-///
-/// A tiered partition whose segment chain is gone fails the load while
-/// something below its local log may have left the disk. It then waits for
-/// what the store holds of it, read in a task of its own once this node
-/// passes its store identity check, and loads again with it. The wait ends
-/// with the load that rebuilt the chain or refused the partition, and is
-/// dropped when committed metadata names another incarnation or trim than
-/// the one it reads for, which the next load reconsiders from local state.
-///
-/// # Errors
-/// [`ServerError::PartitionChainMissing`] while the partition waits for the
-/// store, and any error of the load.
-async fn load_prior_life(
-    ctx: &ReconcilerCtx,
-    dates: StorageDates,
-    ns: IggyNamespace,
-    partition_stats: &Arc<PartitionStats>,
-    partition_metadata: &Partition,
-    topic_runtime: TopicRuntimeOptions,
-    partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
-) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-    let load = PriorLife {
-        dates,
-        ctx,
-        ns,
-        partition_stats,
-        partition_metadata,
-        topic_runtime,
-        partitions,
-    };
-    let missing = |request: StoreViewRequest| ServerError::PartitionChainMissing {
-        stream_id: ns.stream_id(),
-        topic_id: ns.topic_id(),
-        partition_id: ns.partition_id(),
-        request: Box::new(request),
-    };
-    let wait = ctx.take_chain_wait(ns).filter(|wait| {
-        wait.request().is_for(
-            partition_metadata.created_revision,
-            partition_metadata.deleted_up_to_offset,
-        )
-    });
-    let request = match wait {
-        None => match load.load(None).await {
-            Err(ServerError::PartitionChainMissing { request, .. }) => {
-                ctx.wait_for_chain(ns, (*request).clone());
-                *request
-            }
-            loaded => return count_chain_recovery(ctx, loaded),
-        },
-        Some(ChainWait::Queued(request)) => request,
-        Some(reading @ ChainWait::Reading { .. }) => {
-            let request = reading.request().clone();
-            ctx.put_chain_wait(ns, reading);
-            return Err(missing(request));
-        }
-        Some(ChainWait::Read { request, outcome }) => {
-            let view = match *outcome {
-                Ok(Ok(view)) => view,
-                Ok(Err(error)) => {
-                    warn!(
-                        shard = ctx.shard.id,
-                        ns_raw = ns.inner(),
-                        %error,
-                        "the object store did not answer the read that rebuilds a lost segment \
-                         chain; it is read again"
-                    );
-                    ctx.put_chain_wait(ns, ChainWait::Queued(request.clone()));
-                    return Err(missing(request));
-                }
-                Err(TierJobCancelled) => {
-                    ctx.put_chain_wait(ns, ChainWait::Queued(request.clone()));
-                    return Err(missing(request));
-                }
-            };
-            let loaded = load.load(Some(&view)).await;
-            if let Err(ServerError::PartitionChainMissing { request, .. }) = &loaded {
-                ctx.put_chain_wait(ns, ChainWait::Queued((**request).clone()));
-                return loaded.map(|(partition, _)| partition);
-            }
-            return count_chain_recovery(ctx, loaded);
-        }
-    };
-    start_chain_read(ctx, ns, request.clone());
-    Err(missing(request))
-}
-
-/// Start the read of what `request` asks of the store for the partition
-/// `ns`, in a task that wakes the reconciler when it ends. The read waits
-/// queued while the node does not pass its store identity check yet, or
-/// while [`CHAIN_STORE_READS`] others run.
-fn start_chain_read(ctx: &ReconcilerCtx, ns: IggyNamespace, request: StoreViewRequest) {
-    let Some(reader) = ctx.shard.store_view_reader() else {
-        debug!(
-            shard = ctx.shard.id,
-            ns_raw = ns.inner(),
-            "the node does not pass its store identity check yet; the rebuild of the segment \
-             chain waits"
-        );
-        ctx.put_chain_wait(ns, ChainWait::Queued(request));
-        return;
-    };
-    if chain_reads(&ctx.chain_rebuilds.borrow()) >= CHAIN_STORE_READS {
-        ctx.put_chain_wait(ns, ChainWait::Queued(request));
-        return;
-    }
-    let read = ctx.next_chain_read.get();
-    ctx.next_chain_read.set(read.wrapping_add(1));
-    let scope = TierScope::new();
-    let outcome = reader.read(request.clone(), scope.token());
-    ctx.put_chain_wait(
-        ns,
-        ChainWait::Reading {
-            request,
-            read,
-            _scope: scope,
-        },
-    );
-    let waits = Rc::clone(&ctx.chain_rebuilds);
-    let shard = Rc::clone(&ctx.shard);
-    ctx.shard.bus.clone().spawn(async move {
-        let outcome = outcome.await;
-        let finished = {
-            let mut waits = waits.borrow_mut();
-            let running = waits.get_mut(&ns).filter(
-                |wait| matches!(wait, ChainWait::Reading { read: running, .. } if *running == read),
-            );
-            // `None` when the wait was dropped or replaced, and its scope with it.
-            running
-                .map(|wait| {
-                    let request = wait.request().clone();
-                    *wait = ChainWait::Read {
-                        request,
-                        outcome: Box::new(outcome),
-                    };
-                })
-                .is_some()
-        };
-        if finished {
-            shard.dispatch_metadata_commit_tick();
-        }
-    });
-}
-
-/// What [`load_prior_life`] loads a partition with.
-struct PriorLife<'a> {
-    dates: StorageDates,
-    ctx: &'a ReconcilerCtx,
-    ns: IggyNamespace,
-    partition_stats: &'a Arc<PartitionStats>,
-    partition_metadata: &'a Partition,
-    topic_runtime: TopicRuntimeOptions,
-    partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
-}
-
-impl PriorLife<'_> {
-    async fn load(&self, store_view: Option<&StoreView>) -> Result<LoadedPartition, ServerError> {
-        let ctx = self.ctx;
-        Box::pin(load_partition_or_fence(
-            ctx.config.as_ref(),
-            self.dates,
-            self.ns,
-            Arc::clone(self.partition_stats),
-            self.partition_metadata,
-            self.topic_runtime,
-            ctx.cluster_id,
-            ctx.self_replica_id,
-            self.partition_metadata.replica_set(ctx.replica_count),
-            Rc::clone(&ctx.shard.bus),
-            self.partitions,
-            store_view,
-        ))
-        .await
-    }
-}
-
-/// Count what a load did about a lost segment chain.
-fn count_chain_recovery(
-    ctx: &ReconcilerCtx,
-    loaded: Result<LoadedPartition, ServerError>,
-) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-    let (partition, chain) = loaded?;
-    match chain {
-        ChainRecovery::Kept => {}
-        ChainRecovery::Rebuilt => ctx.shard.metrics().record_chain_rebuild(),
-        ChainRecovery::Refused => ctx.shard.metrics().record_chain_rebuild_refusal(),
-    }
-    Ok(partition)
-}
-
-/// What the recovery of `retired_cluster_uid` took of the partition `ns` of
-/// revision `created_revision`, `None` when it took nothing of the
-/// partition. `Err` with the reason while the plan cannot be read, as before
-/// the node passes its store identity check.
-async fn recovery_plan_of(
-    ctx: &ReconcilerCtx,
-    ns: IggyNamespace,
-    created_revision: u64,
-    retired_cluster_uid: u128,
-) -> Result<Option<RecoveryPlan>, String> {
-    let Some(objects) = ctx.shard.topic_objects() else {
-        return Err("the node does not pass its store identity check yet".to_owned());
-    };
-    let scope = TierScope::new();
-    match objects
-        .read_recovery_plan(
-            retired_cluster_uid,
-            object_prefix(ns, created_revision),
-            scope.token(),
-        )
-        .await
-    {
-        Ok(Ok(plan)) => Ok(plan),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(TierJobCancelled) => Err("the read of the plan was cancelled".to_owned()),
     }
 }
 
@@ -2584,21 +2464,78 @@ struct CommittedTarget {
 /// The committed partition `ns` names when this node stores it. A partition
 /// this node does not store gets neither a build nor a routing row here.
 fn committed_target(ctx: &ReconcilerCtx, ns: IggyNamespace) -> Option<CommittedTarget> {
-    ctx.shard
+    let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    let incoming = streams
+        .partition_move(ns)
+        .is_some_and(|record| incoming_copy(&record, ctx.self_replica_id));
+    streams
+        .with_committed_partition(ns, |partition| {
+            (incoming
+                || partition
+                    .replica_set(ctx.replica_count)
+                    .member(ctx.self_replica_id)
+                    .is_some())
+            .then_some(CommittedTarget {
+                created_revision: partition.created_revision,
+                delete_watermark: partition.deleted_up_to_offset,
+            })
+        })
+        .flatten()
+}
+
+/// Keeps a mounted learner copy pending while its move stages it. A copy its
+/// move left behind is torn down after a grace, so it rebuilds as a lost copy
+/// of the target. `None` for any other voter copy.
+async fn reconcile_left_behind(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    counters: &mut PassCounters,
+) -> Option<Convergence> {
+    let (learner, epoch, node) = ctx
+        .shard
         .plane
-        .metadata()
-        .mux_stm
-        .streams()
+        .partitions()
+        .with_partition(&ns, |partition| {
+            let consensus = partition.consensus();
+            (
+                consensus.is_learner(),
+                consensus.configuration_epoch(),
+                consensus.node_id(),
+            )
+        })?;
+    let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    let committed_voter_epoch = streams
         .with_committed_partition(ns, |partition| {
             partition
                 .replica_set(ctx.replica_count)
-                .member(ctx.self_replica_id)
-                .map(|_| CommittedTarget {
-                    created_revision: partition.created_revision,
-                    delete_watermark: partition.deleted_up_to_offset,
-                })
+                .member(node)
+                .map(|_| partition.configuration_epoch)
         })
-        .flatten()
+        .flatten();
+    let left_behind = left_behind_copy(
+        streams.partition_move(ns).as_ref(),
+        learner,
+        epoch,
+        committed_voter_epoch,
+    );
+    if !left_behind {
+        ctx.stranded_copies.borrow_mut().remove(&ns);
+        return learner.then_some(Convergence::Pending);
+    }
+    let now = Instant::now();
+    let since = *ctx.stranded_copies.borrow_mut().entry(ns).or_insert(now);
+    if now.saturating_duration_since(since) < STRANDED_COPY_GRACE {
+        return Some(Convergence::Pending);
+    }
+    warn!(
+        shard = ctx.shard.id,
+        ns_raw = ns.inner(),
+        "The copy of partition {} was left behind by its move and is rebuilt as a copy of the target.",
+        ns.inner()
+    );
+    ctx.stranded_copies.borrow_mut().remove(&ns);
+    tear_down_owned_partition(ctx, ns, counters).await;
+    Some(Convergence::Pending)
 }
 
 /// Roll a torn-down partition out of its parent topic and stream by dropping
@@ -2640,6 +2577,8 @@ struct PartitionBuildInputs {
     /// The cluster that lost every disk, for a partition of a geo topic that
     /// a recovery restored from its store.
     recovered_from: Option<u128>,
+    /// The move of the partition in progress, read with it.
+    transition: Option<MoveRecord>,
 }
 
 /// Everything one namespace's build needs out of committed metadata: the shared
@@ -2678,9 +2617,9 @@ fn fetch_partition_build_inputs(
                 &partition,
                 topic.stats.clone(),
             ),
-            runtime: check_critical_options(&topic.options)
-                .map(|()| iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)),
-            metadata: partition,
+            // The resolved view, not the stored options alone: only the
+            // shadow record says that a shadow topic is a linked one.
+            runtime: check_critical_options(&topic.options).map(|()| topic.resolved.runtime),
             stream_key: StreamKeyIdentity {
                 stream_id: stream.id,
                 created_op: stream.created_op,
@@ -2688,6 +2627,10 @@ fn fetch_partition_build_inputs(
             encryption: StreamEncryption::from(&stream.options),
             peer_log: peer_log_of(stream, topic, ns),
             recovered_from: topic.recovered_from,
+            transition: partition
+                .transition
+                .and_then(|operation_id| inner.cluster.move_record(operation_id).cloned()),
+            metadata: partition,
         })
     })
 }
@@ -2717,6 +2660,52 @@ fn enable_committed_tiering(ctx: &ReconcilerCtx, ns: IggyNamespace, created_revi
         && !partition.is_tiered()
     {
         partition.enable_tiering(partitions::object_prefix(ns, created_revision));
+    }
+}
+
+/// Make a live owned partition of a geo topic write its next sends the way
+/// the topic's committed mode does: placed in the `geo` mode, whole in the
+/// `geo_tiered` mode. The batches it already holds keep their shape, and the
+/// partition reads and rewrites both, so the switch has no other step. Every
+/// pass can ask: a partition that writes the committed way is left alone,
+/// and one built after the commit took the mode when it was built.
+fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
+    let committed = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
+        inner
+            .items
+            .get(ns.stream_id())
+            .and_then(|stream| stream.topics.get(ns.topic_id()))
+            .filter(|topic| topic.resolved.runtime.geo_topic)
+            .filter(|topic| !topic.resolved.runtime.geo_link_origin)
+            .map(|topic| {
+                (
+                    topic.resolved.runtime.places_batches,
+                    topic.resolved.geo_mode.unwrap_or_default(),
+                )
+            })
+    });
+    let Some((places_batches, geo_mode)) = committed else {
+        return;
+    };
+    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
+        && partition.peer_log().is_none()
+        && partition.places_batches() != places_batches
+    {
+        partition.set_places_batches(places_batches);
+        let created_revision = partition.created_revision();
+        info!(
+            stream_id = ns.stream_id(),
+            topic_id = ns.topic_id(),
+            partition_id = ns.partition_id(),
+            ns_raw = ns.inner(),
+            %geo_mode,
+            "geo topic partition writes its next sends in its new mode"
+        );
+        // A primary that now writes whole batches takes them at once, so
+        // the manifest that says it may hold them is not left to the next
+        // tick, which a recovery after a loss of every disk reads.
+        ctx.shard
+            .request_publish_manifest(ns, created_revision, IggyTimestamp::now());
     }
 }
 
@@ -2999,7 +2988,9 @@ async fn fence_retired_member(
                 &partition,
                 ctx.cluster_id,
                 ctx.self_replica_id,
-                members,
+                ctx.storage_dates.get().and_then(|dates| dates.incarnation),
+                GroupPlacement::committed(&partition, None, ctx.replica_count)
+                    .unwrap_or_else(|_| members.into()),
             )
             .await?
         {

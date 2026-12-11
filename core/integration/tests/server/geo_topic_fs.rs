@@ -125,7 +125,7 @@ async fn given_a_geo_topic_when_producing_should_store_the_sends_and_read_them_b
     assert_eq!(resolved.geo_mode, Some(GeoMode::Geo));
     assert_eq!(
         resolved.partition_resize_policy,
-        PartitionResizePolicy::Fixed
+        PartitionResizePolicy::GrowOnly
     );
     let mode = details
         .options
@@ -153,10 +153,10 @@ async fn given_a_geo_topic_when_producing_should_store_the_sends_and_read_them_b
     assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
-/// A geo topic in the `geo` mode has no durability choice, for its messages
-/// or its consumer offsets: whatever a create names, or with neither key at
-/// all, every transport reports both `persisted` as derived. A normal topic
-/// keeps the durabilities it names.
+/// A geo topic has no durability choice in any mode, for its messages or its
+/// consumer offsets: whatever a create names, or with neither key at all,
+/// every transport reports both `persisted` as derived. A normal topic keeps
+/// the durabilities it names.
 #[tokio::test]
 async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_report_persisted() {
     let store = tempfile::tempdir().expect("a directory for the object store");
@@ -189,6 +189,18 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     )
     .await
     .expect("create a geo topic that names replicated over HTTP");
+    http.create_topic(
+        &stream,
+        "geo-tiered-replicated",
+        &TopicCreateOptions {
+            geo_mode: Some(GeoMode::GeoTiered),
+            durability: Durability::Replicated,
+            consumer_offset_durability: Durability::Replicated,
+            ..geo.clone()
+        },
+    )
+    .await
+    .expect("create a geo_tiered topic that names replicated over HTTP");
     let create = CreateTopicRequest {
         stream_id: identifier_to_wire(&stream).expect("wire stream identifier"),
         partitions_count: 1,
@@ -219,6 +231,7 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     for (name, expected, explicit) in [
         ("sdk-defaults", Durability::Persisted, false),
         ("http-replicated", Durability::Persisted, false),
+        ("geo-tiered-replicated", Durability::Persisted, false),
         ("no-key", Durability::Persisted, false),
         ("normal", Durability::Replicated, true),
     ] {
@@ -348,7 +361,7 @@ async fn given_a_geo_topic_when_the_server_restarts_should_read_the_sends_and_ta
 }
 
 #[tokio::test]
-async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_options() {
+async fn given_a_geo_topic_when_changing_it_should_take_new_partitions_and_keep_the_rest() {
     let store = tempfile::tempdir().expect("a directory for the object store");
     let mut harness = server_with_fs_store(store.path());
     harness.start().await.expect("the server boots");
@@ -363,14 +376,10 @@ async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_optio
         .await
         .expect("create the geo topic");
 
-    let resize = client
+    client
         .create_partitions(&stream, &topic, 1)
         .await
-        .expect_err("a geo topic refuses new partitions");
-    assert_eq!(
-        resize.as_code(),
-        IggyError::PartitionResizeDisabled.as_code()
-    );
+        .expect("a geo topic takes new partitions");
     let shrink = client
         .delete_partitions(&stream, &topic, 1)
         .await
@@ -406,13 +415,13 @@ async fn given_a_geo_topic_when_changing_it_should_keep_its_partitions_and_optio
         .await
         .expect("get topic")
         .expect("the topic keeps its name");
-    assert_eq!(details.partitions_count, 1);
+    assert_eq!(details.partitions_count, 2);
 
-    // The cluster can hold geo topics now, and still refuses the mode
-    // clients cannot pick yet.
+    // The cluster can hold geo topics now, in every mode it has no other
+    // condition for.
     assert_eq!(
         create_geo_topic(&client, &stream, "geo-tiered", Some(GeoMode::GeoTiered)).await,
-        Err(IggyError::FeatureUnavailable)
+        Ok(())
     );
 }
 
@@ -1017,6 +1026,7 @@ fn proven_blob<'a>(
         producer: batch.producer.and_then(|producer| {
             BatchProducer::new(producer.producer_id, producer.epoch, producer.base_sequence)
         }),
+        linked: None,
     };
     let placement = Placement {
         object_id: proof.object_id.get(),

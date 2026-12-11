@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy pat create`.
 pub mod create_personal_access_token;
+/// `iggy pat delete`.
 pub mod delete_personal_access_tokens;
+/// `iggy pat list`.
 pub mod get_personal_access_tokens;

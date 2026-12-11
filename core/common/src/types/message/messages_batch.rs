@@ -24,7 +24,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use std::ops::{Deref, Index};
 
 /// An immutable messages container that holds a buffer of messages
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IggyMessagesBatch {
     /// The number of messages in the batch
     count: u32,
@@ -37,7 +37,7 @@ pub struct IggyMessagesBatch {
 
 impl IggyMessagesBatch {
     /// Create a batch from indexes buffer and messages buffer
-    pub fn new(indexes: IggyIndexes, messages: Bytes, count: u32) -> Self {
+    pub const fn new(indexes: IggyIndexes, messages: Bytes, count: u32) -> Self {
         Self {
             count,
             indexes,
@@ -46,11 +46,16 @@ impl IggyMessagesBatch {
     }
 
     /// Creates a empty messages batch
+    #[must_use]
     pub fn empty() -> Self {
         Self::new(IggyIndexes::empty(), BytesMut::new().freeze(), 0)
     }
 
     /// Create iterator over messages
+    #[expect(
+        clippy::iter_without_into_iter,
+        reason = "the batch derefs to [u8], so `into_iter()` on it yields bytes today, and an IntoIterator impl changes that"
+    )]
     pub fn iter(&self) -> IggyMessageViewIterator<'_> {
         IggyMessageViewIterator::new_with_boundaries(
             &self.messages,
@@ -61,17 +66,21 @@ impl IggyMessagesBatch {
     }
 
     /// Get the number of messages
-    pub fn count(&self) -> u32 {
+    pub const fn count(&self) -> u32 {
         self.count
     }
 
     /// Check if the batch is empty
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.count() == 0
     }
 
     /// Get the total size of all messages in bytes
-    pub fn size(&self) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "index positions are u32, so a batch buffer stays below 4 GiB"
+    )]
+    pub const fn size(&self) -> u32 {
         self.messages.len() as u32
     }
 
@@ -91,7 +100,7 @@ impl IggyMessagesBatch {
     }
 
     /// Get a reference to the indexes
-    pub fn indexes(&self) -> &IggyIndexes {
+    pub const fn indexes(&self) -> &IggyIndexes {
         &self.indexes
     }
 
@@ -158,6 +167,10 @@ impl Index<usize> for IggyMessagesBatch {
             index
         );
 
+        #[expect(
+            clippy::expect_used,
+            reason = "Index has no error path, and index entries that do not fit the buffer make a broken batch"
+        )]
         let (start, end) = self
             .get_message_boundaries(index)
             .expect("Invalid message boundaries");
@@ -167,6 +180,10 @@ impl Index<usize> for IggyMessagesBatch {
 }
 
 impl Validatable<IggyError> for IggyMessagesBatch {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the u32 casts only fill the error value, the size check itself compares usize values"
+    )]
     fn validate(&self) -> Result<(), IggyError> {
         if self.is_empty() {
             return Err(IggyError::InvalidMessagesCount);
@@ -175,7 +192,7 @@ impl Validatable<IggyError> for IggyMessagesBatch {
         let indexes_count = self.indexes.count();
         let indexes_size = self.indexes.size();
 
-        if !indexes_size.is_multiple_of(INDEX_SIZE as u32) {
+        if !(indexes_size as usize).is_multiple_of(INDEX_SIZE) {
             tracing::error!(
                 "Indexes size {} is not a multiple of index size {}",
                 indexes_size,
@@ -200,7 +217,7 @@ impl Validatable<IggyError> for IggyMessagesBatch {
             if let Some(index_view) = self.indexes.get(i) {
                 if index_view.offset() != 0 {
                     tracing::error!("Non-zero offset {} at index: {}", index_view.offset(), i);
-                    return Err(IggyError::NonZeroOffset(index_view.offset() as u64, i));
+                    return Err(IggyError::NonZeroOffset(u64::from(index_view.offset()), i));
                 }
                 if index_view.timestamp() != 0 {
                     tracing::error!(
@@ -216,7 +233,7 @@ impl Validatable<IggyError> for IggyMessagesBatch {
             }
 
             if let Some(message) = self.get(i as usize) {
-                if message.payload().len() as u32 > MAX_PAYLOAD_SIZE {
+                if message.payload().len() > MAX_PAYLOAD_SIZE as usize {
                     tracing::error!(
                         "Message payload size {} exceeds maximum payload size {}",
                         message.payload().len(),
@@ -271,7 +288,7 @@ impl Deref for IggyMessagesBatch {
     }
 }
 
-/// Converts a slice of IggyMessage objects into an IggyMessagesBatch.
+/// Converts a slice of `IggyMessage` objects into an `IggyMessagesBatch`.
 ///
 /// This trait implementation enables idiomatic conversion from message slices:
 /// `let batch = IggyMessagesBatch::from(messages_slice);`
@@ -296,9 +313,13 @@ impl From<&[IggyMessage]> for IggyMessagesBatch {
             return Self::empty();
         }
 
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the SDK HTTP client checks that the batch fits u32, and validators.rs in core/configs caps http.max_request_size at 256 MiB, so the message count also fits"
+        )]
         let messages_count = messages.len() as u32;
         let mut total_size = 0;
-        for msg in messages.iter() {
+        for msg in messages {
             total_size += msg.get_size_bytes().as_bytes_usize();
         }
 
@@ -306,7 +327,7 @@ impl From<&[IggyMessage]> for IggyMessagesBatch {
         let mut indexes_buffer = BytesMut::with_capacity(messages_count as usize * INDEX_SIZE);
         let mut current_position = 0;
 
-        for message in messages.iter() {
+        for message in messages {
             message.write_to_buffer(&mut messages_buffer);
 
             let msg_size = message.get_size_bytes().as_bytes_u32();
@@ -327,7 +348,7 @@ impl From<&[IggyMessage]> for IggyMessagesBatch {
     }
 }
 
-/// Converts a reference to `Vec<IggyMessage>` into an IggyMessagesBatch.
+/// Converts a reference to `Vec<IggyMessage>` into an `IggyMessagesBatch`.
 ///
 /// This implementation delegates to the slice implementation via `as_slice()`.
 /// It's provided for convenience so it's possible to use `&messages` without
@@ -338,7 +359,7 @@ impl From<&Vec<IggyMessage>> for IggyMessagesBatch {
     }
 }
 
-/// Converts a `Vec<IggyMessage>` into an IggyMessagesBatch.
+/// Converts a `Vec<IggyMessage>` into an `IggyMessagesBatch`.
 impl From<Vec<IggyMessage>> for IggyMessagesBatch {
     fn from(messages: Vec<IggyMessage>) -> Self {
         Self::from(messages.as_slice())

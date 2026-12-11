@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// [`ClientResponse`], the client entry of `GetMe`, `GetClient` and `GetClients`.
 pub mod client_response;
+/// `GetClient`, code 21: one client with its consumer groups.
 pub mod get_client;
+/// `GetClients`, code 22: all clients.
 pub mod get_clients;
 
 pub use client_response::{ClientResponse, ConsumerGroupInfoResponse};

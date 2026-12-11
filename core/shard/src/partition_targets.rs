@@ -22,10 +22,6 @@ use super::{IggyShard, read_settings_of, router};
 #[cfg(feature = "simulator")]
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
-use consensus::LocalPipeline;
-#[cfg(feature = "simulator")]
-use consensus::ReplicaSet;
-#[cfg(feature = "simulator")]
 use consensus::Sequencer;
 use consensus::{MetadataHandle, PartitionsHandle, Plane, VsrConsensus};
 use iggy_binary_protocol::{Command, PrepareHeader, PrepareOkHeader, RoutedRequestHeader};
@@ -208,9 +204,7 @@ where
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| {
-                    iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)
-                })
+                .map_or_default(|topic| topic.resolved.runtime)
         })
     }
 
@@ -312,36 +306,38 @@ where
         T: ShardsTable,
         M: metadata::impls::metadata::StreamsFrontend,
     {
-        let PartitionMaterialisation {
-            epoch,
-            created_view,
-            first_initialization,
-            consumer_offsets_max,
-            members,
-            created_op,
-        } = materialisation;
         let partitions = self.plane.partitions();
         if partitions.contains(&namespace) {
             return;
         }
-
-        let members =
-            members.unwrap_or_else(|| ReplicaSet::all(self.partition_consensus.replica_count));
-        let mut consensus = VsrConsensus::with_members(
-            self.partition_consensus.cluster_id,
-            self.partition_consensus.self_replica_id,
-            members,
-            namespace.inner(),
-            self.partition_consensus.bus.clone(),
-            LocalPipeline::new(),
-            self.partition_consensus.clock.clone(),
-        );
+        let PartitionMaterialisation {
+            epoch,
+            first_initialization,
+            consumer_offsets_max,
+            created_op,
+            ..
+        } = materialisation;
+        let Ok((mut consensus, created_view, joins_history)) =
+            materialisation.consensus(&self.partition_consensus, namespace)
+        else {
+            tracing::warn!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                "The resolved configuration of partition {} does not hold this node.",
+                namespace.inner()
+            );
+            return;
+        };
+        let members = consensus.members();
         let durable_view = recovered_state.map(|state| (state.view, state.log_view));
         // The harness's incarnation-qualified store is its initialization ledger.
         // Recovered metadata can precede the group's first materialization;
         // missing retained history alone cannot distinguish that from data loss.
-        consensus.set_recovery_election_allowed(first_initialization || retained.is_some());
-        let restarted = (retained.is_some() || !first_initialization) && members.len() > 1;
+        consensus.set_recovery_election_allowed(
+            (first_initialization || retained.is_some()) && !joins_history,
+        );
+        let restarted =
+            (retained.is_some() || !first_initialization || joins_history) && members.len() > 1;
         let consensus::FreshGroupStart {
             join,
             view_fallback,
@@ -355,14 +351,19 @@ where
             view_fallback,
             seed_view,
         });
-        // A rebuilt replica cannot know the group's `(op, commit)`: the
-        // partition journal is in-memory and segments carry no op numbers. So
-        // in a cluster it joins quorum-invisible and asks the view's primary
-        // rather than resuming as a primary its peers may have replaced. Plain
-        // `init` would set `Status::Normal` and arm the commit broadcast on
-        // whichever replica is primary-by-index, the split-brain
-        // `init_as_backup` exists to prevent.
-        consensus.join(join);
+        if consensus.is_learner() {
+            // A learner pulls the history it stages, as `restored_learner` does.
+            consensus.begin_state_transfer_await();
+        } else {
+            // A rebuilt replica cannot know the group's `(op, commit)`: the
+            // partition journal is in-memory and segments carry no op numbers.
+            // So in a cluster it joins quorum-invisible and asks the view's
+            // primary rather than resuming as a primary its peers may have
+            // replaced. Plain `init` would set `Status::Normal` and arm the
+            // commit broadcast on whichever replica is primary-by-index, the
+            // split-brain `init_as_backup` exists to prevent.
+            consensus.join(join);
+        }
 
         let stats = Arc::new(PartitionStats::default());
         let mut partition = IggyPartition::with_in_memory_storage(

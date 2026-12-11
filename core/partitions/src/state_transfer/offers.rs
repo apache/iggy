@@ -26,6 +26,7 @@ use crate::IggyPartition;
 use crate::journal::RepairTailLease;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
+use crate::state_transfer::TransferPeer;
 use crate::types::PartitionsConfig;
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
@@ -51,7 +52,7 @@ where
 
     /// Pin before building the manifest: flushing and hashing can span several
     /// rounds while writes keep evicting the suffix the receiver will need.
-    pub fn retain_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    pub fn retain_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         let Some(memory) = &self.proof_walk_memory else {
             return true;
         };
@@ -66,7 +67,7 @@ where
             .unwrap_or_else(|| self.consensus().commit_min().saturating_add(1));
         // The replacement must pin before the previous lease drops.
         let lease = journal.retain_repair_from(from_op, memory.sibling());
-        tails.insert(
+        let _: Option<ServedRepairTail> = tails.insert(
             peer,
             ServedRepairTail {
                 nonce,
@@ -79,7 +80,7 @@ where
 
     /// A descriptor is usable only while its complete post-snapshot suffix is
     /// still retained. An exhausted or expired lease needs a new nonce.
-    pub fn transfer_tail_available(&self, peer: u8, nonce: u128, commit_op: u64) -> bool {
+    pub fn transfer_tail_available(&self, peer: TransferPeer, nonce: u128, commit_op: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -106,7 +107,11 @@ where
         true
     }
 
-    pub fn touch_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    /// Records activity at `tick` on the repair tail that `nonce` holds for
+    /// `peer`, and returns whether its lease is still valid. `false` for
+    /// another nonce. `true` without a proof walk memory reservation, under
+    /// which no tail is leased.
+    pub fn touch_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -118,9 +123,21 @@ where
         tail.lease.as_ref().is_some_and(RepairTailLease::is_valid)
     }
 
+    /// Ends the lease that `nonce` holds for `peer`, and removes its entry.
+    /// [`Self::retain_transfer_tail`] refuses a repeat of the nonce while an
+    /// entry without a lease stays, and the requester then tries this donor
+    /// again in place of its fallback. After a removal, a repeat pins a new
+    /// lease as a first request does.
+    pub fn release_transfer_tail(&self, peer: TransferPeer, nonce: u128) {
+        let mut tails = self.served_repair_tails.borrow_mut();
+        if tails.get(&peer).is_some_and(|tail| tail.nonce == nonce) {
+            let _: Option<ServedRepairTail> = tails.remove(&peer);
+        }
+    }
+
     /// Pull repair can precede a view-fenced progress reply. Its requests keep
     /// the suffix alive without claiming that any prefix has been proven.
-    pub fn renew_transfer_tail_for_repair(&self, peer: u8, tick: u64) {
+    pub fn renew_transfer_tail_for_repair(&self, peer: TransferPeer, tick: u64) {
         if let Some(tail) = self.served_repair_tails.borrow_mut().get_mut(&peer) {
             tail.last_active_tick = tick;
         }
@@ -130,7 +147,7 @@ where
     /// Busy replies renew the lease while the receiver validates and installs.
     pub fn advance_transfer_tail(
         &self,
-        peer: u8,
+        peer: TransferPeer,
         progress: consensus::ReplicationProgress,
         tick: u64,
     ) {
@@ -153,6 +170,9 @@ where
             .any(|tail| tail.lease.is_some())
     }
 
+    /// Ends the lease of every served repair tail that is idle for
+    /// `idle_ticks_max` ticks or more at `tick`. The entry stays, so
+    /// [`Self::retain_transfer_tail`] refuses a repeat of its nonce.
     pub fn expire_transfer_tails(&self, tick: u64, idle_ticks_max: u64) {
         for tail in self.served_repair_tails.borrow_mut().values_mut() {
             if tick.saturating_sub(tail.last_active_tick) >= idle_ticks_max {
@@ -217,7 +237,7 @@ where
             .is_err_and(PartitionTransferUnavailable::resumable)
         {
             self.drop_transfer_plan();
-            self.stored_front_check.borrow_mut().take();
+            let _: Option<StoredFrontCheck> = self.stored_front_check.borrow_mut().take();
         }
         offer
     }
@@ -236,11 +256,97 @@ where
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn build_state_transfer_offer(
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<Rc<PartitionStateTransferOffer>, PartitionTransferUnavailable> {
+        self.check_serves_offer()?;
+        if let Some(cached) = self.transfer_offer_cache.borrow().as_ref()
+            && cached.commit_op == self.consensus().commit_min()
+        {
+            // Returns BEFORE the chain re-validation below, deliberately:
+            // re-validating on every hit is the walk the cache exists to skip.
+            // Retention GC on an idle partition therefore costs one wasted
+            // round -- the chunk serve fails `Stale` and the eviction path
+            // re-enumerates -- which is the cheaper side of the trade.
+            return Ok(Rc::clone(cached));
+        }
+        if !self.check_stored_front() {
+            return Err(PartitionTransferUnavailable::StoreCheckPending);
+        }
+        let Some(plan) = self.request_transfer_plan(config).await? else {
+            return Err(PartitionTransferUnavailable::FlushPending);
+        };
+        let planned = plan.segments.as_slice();
+        // One manifest entry per planned segment plus the chain and the
+        // offsets table. The manifest encoder ASSERTS its entry ceiling and
+        // that assert survives release builds, so a partition retaining more
+        // segments than the ceiling would panic this shard the moment a peer
+        // asked it to serve. A small configured `segment_size` makes a chain
+        // that long ordinary, so refuse the request instead of tripping the
+        // assert.
+        let manifest_entries = planned.len() + usize::from(plan.chain.is_some()) + 1;
+        let manifest_entries_max = consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize;
+        if manifest_entries > manifest_entries_max {
+            return Err(PartitionTransferUnavailable::ManifestTooLarge {
+                entries: manifest_entries,
+                max: manifest_entries_max,
+            });
+        }
+
+        let segments = self.hash_planned_segments(planned).await?;
+
+        self.check_planned_segments_live(planned).await?;
+
+        // A completed hash can outlive the repair tail its snapshot needs. A
+        // tail that only segments still hold counts as gone, because repair
+        // from disk is slow. Re-pin while keeping the memos, so only newly
+        // appended bytes are hashed.
+        if self.consensus().commit_min() > plan.commit_op
+            && self
+                .log
+                .journal()
+                .inner
+                .memory_retained_from()
+                .is_none_or(|retained_from| retained_from > plan.commit_op.saturating_add(1))
+        {
+            self.drop_transfer_plan();
+            *self.transfer_plan.borrow_mut() = Some(TransferPlanSlot::Wanted);
+            self.notify_io();
+            return Err(PartitionTransferUnavailable::FlushPending);
+        }
+
+        // An empty chain at frontier 0 is real state: `complete_repair` lets a
+        // replica with no committed message jump its commit floor only past
+        // ops proven to hold none, so this primary holds every message the
+        // group committed. A receiver that holds data refuses an offer that
+        // would erase it.
+        let offsets_bytes = Rc::new(plan.offsets.encode());
+        let offsets_entry = consensus::StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            plan.commit_op,
+            &offsets_bytes,
+        );
+        let chain = plan.chain.as_ref().map(|chain| {
+            let bytes = Rc::new(chain.encode());
+            let entry = consensus::StateArtifact::for_bytes(
+                artifact_kind::SEGMENT_CHAIN,
+                plan.commit_op,
+                &bytes,
+            );
+            (entry, bytes)
+        });
+        let offer = Rc::new(PartitionStateTransferOffer {
+            commit_op: plan.commit_op,
+            segments,
+            chain,
+            offsets: (offsets_entry, offsets_bytes),
+        });
+        *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
+        Ok(offer)
+    }
+
+    fn check_serves_offer(&self) -> Result<(), PartitionTransferUnavailable> {
         if !self.serves_state_transfer() {
             return Err(PartitionTransferUnavailable::NotCaughtUpPrimary);
         }
@@ -304,62 +410,36 @@ where
         {
             return Err(PartitionTransferUnavailable::NothingCommitted);
         }
-        if let Some(cached) = self.transfer_offer_cache.borrow().as_ref()
-            && cached.commit_op == self.consensus().commit_min()
-        {
-            // Returns BEFORE the chain re-validation below, deliberately:
-            // re-validating on every hit is the walk the cache exists to skip.
-            // Retention GC on an idle partition therefore costs one wasted
-            // round -- the chunk serve fails `Stale` and the eviction path
-            // re-enumerates -- which is the cheaper side of the trade.
-            return Ok(Rc::clone(cached));
-        }
-        if !self.check_stored_front() {
-            return Err(PartitionTransferUnavailable::StoreCheckPending);
-        }
-        let Some(plan) = self.request_transfer_plan(config).await? else {
-            return Err(PartitionTransferUnavailable::FlushPending);
-        };
-        let planned = plan.segments.as_slice();
-        // One manifest entry per planned segment plus the chain and the
-        // offsets table. The manifest encoder ASSERTS its entry ceiling and
-        // that assert survives release builds, so a partition retaining more
-        // segments than the ceiling would panic this shard the moment a peer
-        // asked it to serve. A small configured `segment_size` makes a chain
-        // that long ordinary, so refuse the request instead of tripping the
-        // assert.
-        let manifest_entries = planned.len() + usize::from(plan.chain.is_some()) + 1;
-        let manifest_entries_max = consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize;
-        if manifest_entries > manifest_entries_max {
-            return Err(PartitionTransferUnavailable::ManifestTooLarge {
-                entries: manifest_entries,
-                max: manifest_entries_max,
-            });
-        }
+        Ok(())
+    }
 
-        // The checksum pass is the expensive part and it runs inside ONE frame
-        // body: the router's tick arm is not polled while another arm's body
-        // awaits, and the yields inside `hash_segment_range` move the reactor,
-        // not this shard's consensus ticks. A cold pass over multi-GiB
-        // retention therefore silences every group on this core for its whole
-        // duration, past `commit_busy_heartbeat_timeout`, on the node that by construction
-        // is the primary of those groups.
-        //
-        // Bounded per round instead. The memo carries partial progress, so a
-        // refusal here is not lost work: the requester re-asks on its flat
-        // transient interval and each round advances the pass by the budget
-        // until the offer completes.
+    /// The checksum pass is the expensive part and it runs inside ONE frame
+    /// body: the router's tick arm is not polled while another arm's body
+    /// awaits, and the yields inside `hash_segment_range` move the reactor,
+    /// not this shard's consensus ticks. A cold pass over multi-GiB
+    /// retention therefore silences every group on this core for its whole
+    /// duration, past `commit_busy_heartbeat_timeout`, on the node that by construction
+    /// is the primary of those groups.
+    ///
+    /// Bounded per round instead. The memo carries partial progress, so a
+    /// refusal here is not lost work: the requester re-asks on its flat
+    /// transient interval and each round advances the pass by the budget
+    /// until the offer completes.
+    async fn hash_planned_segments(
+        &self,
+        planned: &[PlannedSegment],
+    ) -> Result<Vec<SegmentArtifactSource>, PartitionTransferUnavailable> {
         let mut budget = OFFER_HASH_BUDGET_PER_ROUND_BYTES;
         let mut segments = Vec::with_capacity(planned.len());
-        for segment in planned {
-            let checksum = if let Some(checksum) = segment.checksum.get() {
+        for planned_segment in planned {
+            let checksum = if let Some(checksum) = planned_segment.checksum.get() {
                 checksum
             } else {
                 let Some(checksum) = self
                     .segment_checksum(
-                        segment.start_offset,
-                        segment.len,
-                        &segment.log_path,
+                        planned_segment.start_offset,
+                        planned_segment.len,
+                        &planned_segment.log_path,
                         &mut budget,
                     )
                     .await?
@@ -378,93 +458,51 @@ where
                         remaining: total.saturating_sub(hashed),
                     });
                 };
-                segment.checksum.set(Some(checksum));
+                planned_segment.checksum.set(Some(checksum));
                 checksum
             };
             segments.push(SegmentArtifactSource {
                 entry: consensus::StateArtifact {
                     kind: artifact_kind::SEGMENT_LOG,
-                    frontier: segment.start_offset,
-                    len: segment.len,
+                    frontier: planned_segment.start_offset,
+                    len: planned_segment.len,
                     checksum,
                 },
-                log_path: segment.log_path.clone(),
+                log_path: planned_segment.log_path.clone(),
             });
         }
+        Ok(segments)
+    }
 
-        // Re-validate the chain under the lock: the plan outlives the rounds
-        // that hash it, so GC could have unlinked a sealed segment or a
-        // replaced file could stand at a planned path. Every stamp would then
-        // describe bytes the offer no longer addresses, so refuse and let the
-        // requester ask again against the chain that exists now.
-        {
-            let write_lock = self.write_lock.clone();
-            let _guard = write_lock.lock().await;
-            let live: std::collections::HashMap<u64, u64> = self
-                .log
-                .segments()
-                .iter()
-                .filter(|segment| segment.location != SegmentLocation::Remote)
-                .map(|segment| (segment.start_offset, segment.size.as_bytes_u64()))
-                .collect();
-            // Append-only within a segment instance, so a live size BELOW the
-            // planned one means the file was replaced rather than extended,
-            // and a planned segment gone remote lost the file it names.
-            let changed = planned.iter().any(|segment| {
-                live.get(&segment.start_offset)
-                    .is_none_or(|live_size| *live_size < segment.len)
-            });
-            if changed {
-                return Err(PartitionTransferUnavailable::SegmentSetChanged);
-            }
-        }
-
-        // A completed hash can outlive the repair tail its snapshot needs. A
-        // tail that only segments still hold counts as gone, because repair
-        // from disk is slow. Re-pin while keeping the memos, so only newly
-        // appended bytes are hashed.
-        if self.consensus().commit_min() > plan.commit_op
-            && self
-                .log
-                .journal()
-                .inner
-                .memory_retained_from()
-                .is_none_or(|retained_from| retained_from > plan.commit_op.saturating_add(1))
-        {
-            self.drop_transfer_plan();
-            *self.transfer_plan.borrow_mut() = Some(TransferPlanSlot::Wanted);
-            self.notify_io();
-            return Err(PartitionTransferUnavailable::FlushPending);
-        }
-
-        // An empty chain at frontier 0 is real state: `complete_repair` lets a
-        // replica with no committed message jump its commit floor only past
-        // ops proven to hold none, so this primary holds every message the
-        // group committed. A receiver that holds data refuses an offer that
-        // would erase it.
-        let offsets_bytes = Rc::new(plan.offsets.encode());
-        let offsets_entry = consensus::StateArtifact::for_bytes(
-            artifact_kind::CONSUMER_OFFSETS,
-            plan.commit_op,
-            &offsets_bytes,
-        );
-        let chain = plan.chain.as_ref().map(|chain| {
-            let bytes = Rc::new(chain.encode());
-            let entry = consensus::StateArtifact::for_bytes(
-                artifact_kind::SEGMENT_CHAIN,
-                plan.commit_op,
-                &bytes,
-            );
-            (entry, bytes)
+    /// Re-validate the chain under the lock: the plan outlives the rounds
+    /// that hash it, so GC could have unlinked a sealed segment or a
+    /// replaced file could stand at a planned path. Every stamp would then
+    /// describe bytes the offer no longer addresses, so refuse and let the
+    /// requester ask again against the chain that exists now.
+    async fn check_planned_segments_live(
+        &self,
+        planned: &[PlannedSegment],
+    ) -> Result<(), PartitionTransferUnavailable> {
+        let write_lock = self.write_lock.clone();
+        let _guard = write_lock.lock().await;
+        let live: std::collections::HashMap<u64, u64> = self
+            .log
+            .segments()
+            .iter()
+            .filter(|segment| segment.location != SegmentLocation::Remote)
+            .map(|segment| (segment.start_offset, segment.size.as_bytes_u64()))
+            .collect();
+        // Append-only within a segment instance, so a live size BELOW the
+        // planned one means the file was replaced rather than extended,
+        // and a planned segment gone remote lost the file it names.
+        let changed = planned.iter().any(|segment| {
+            live.get(&segment.start_offset)
+                .is_none_or(|live_size| *live_size < segment.len)
         });
-        let offer = Rc::new(PartitionStateTransferOffer {
-            commit_op: plan.commit_op,
-            segments,
-            chain,
-            offsets: (offsets_entry, offsets_bytes),
-        });
-        *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
-        Ok(offer)
+        if changed {
+            return Err(PartitionTransferUnavailable::SegmentSetChanged);
+        }
+        Ok(())
     }
 
     /// The caller guarantees that the segments hold every applied op and none
@@ -612,7 +650,7 @@ where
         if self.consensus().replica_count() == 1 {
             return None;
         }
-        self.partition_dir.as_ref()?;
+        let _: &String = self.partition_dir.as_ref()?;
         let start_offset = self.log.active_segment().start_offset;
         let mut memos = self.segment_checksum_cache.borrow_mut();
         match (chunk_start, memos.remove(&start_offset)) {
@@ -625,7 +663,7 @@ where
             (_, Some(memo @ SegmentChecksumMemo::Hashing { hashed_len, .. }))
                 if hashed_len < chunk_start =>
             {
-                memos.insert(start_offset, memo);
+                let _: Option<SegmentChecksumMemo> = memos.insert(start_offset, memo);
                 None
             }
             _ => None,
@@ -701,7 +739,7 @@ where
                 source,
             })?;
         let checksum = (target == size).then(|| hasher.finish());
-        self.segment_checksum_cache.borrow_mut().insert(
+        let _: Option<SegmentChecksumMemo> = self.segment_checksum_cache.borrow_mut().insert(
             start_offset,
             SegmentChecksumMemo::Hashing {
                 hashed_len: target,
@@ -740,9 +778,10 @@ where
     /// progress with it: they name segments that retention may be about to
     /// unlink, and the store's answer ages.
     pub fn clear_state_transfer_offer_cache(&self) {
-        self.transfer_offer_cache.borrow_mut().take();
+        let _: Option<Rc<PartitionStateTransferOffer>> =
+            self.transfer_offer_cache.borrow_mut().take();
         self.drop_transfer_plan();
-        self.stored_front_check.borrow_mut().take();
+        let _: Option<StoredFrontCheck> = self.stored_front_check.borrow_mut().take();
     }
 
     fn validate_consumer_offset_transfer_counts(&self) -> Result<(), PartitionTransferUnavailable> {
@@ -816,7 +855,10 @@ where
             .repair_entry(commit_op)
             .map_or_else(Vec::new, |prepare| prepare.as_slice().to_vec());
         if self.persistence.is_some()
-            && (prepare_checksum.is_none() || (commit_op > 0 && checkpoint_prepare.is_empty()))
+            && (prepare_checksum.is_none()
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && checkpoint_prepare.is_empty()))
         {
             return Err(PartitionTransferUnavailable::MissingPrepareChecksum { op: commit_op });
         }
