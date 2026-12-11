@@ -36,7 +36,9 @@ use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::AuthenticatedPrincipal;
-use iggy_gateway_kafka::bridge::{IggyBridge, TopicMapping, TopicOverride};
+use iggy_gateway_kafka::bridge::{
+    IggyBridge, IggyBridgeConfig, TopicDefaults, TopicMapping, TopicOverride,
+};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
@@ -462,12 +464,7 @@ const AUTO_CREATE_WAIT: Duration = Duration::from_secs(10);
 const NO_CREATE_WAIT: Duration = Duration::from_millis(500);
 
 fn auto_creating(state: GatewayState) -> GatewayState {
-    state
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: AUTO_CREATED_PARTITIONS,
-        })
-        .expect("a valid partition count")
+    state.with_auto_topic_creation(AutoTopicCreationConfig { enabled: true })
 }
 
 async fn send_as(
@@ -520,8 +517,16 @@ fn principal_reading(manage_topics: bool, permissions_known: bool) -> Authentica
 async fn given_auto_creation_when_a_lookup_allows_it_should_create_the_missing_topic() {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
-    let (state, _seed) = connected_state(&server).await;
-    let state = auto_creating(state);
+    let bridge = IggyBridge::connect(IggyBridgeConfig {
+        topic_defaults: TopicDefaults {
+            partitions: Some(AUTO_CREATED_PARTITIONS),
+            ..TopicDefaults::default()
+        },
+        ..server.test_config()
+    })
+    .await
+    .expect("bridge should connect to a ready server");
+    let state = auto_creating(gateway_on(bridge));
 
     let first = send_as(&state, None, &["orders"], true).await;
     assert_eq!(

@@ -308,7 +308,7 @@ An admin client sends the describe of a broker to that broker, so each gateway a
 | `log.segment.bytes` | `1073741824` | 5 |
 | `message.max.bytes` | The largest batch that Produce takes | 5 |
 | `min.insync.replicas` | The majority of `default.replication.factor`. `1` before the first read | 4 after the first read, else 5 |
-| `num.partitions` | `1`, the count that `CreateTopics` gives for `-1`. Auto topic creation uses `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | 5 |
+| `num.partitions` | `IGGY_KAFKA_TOPIC_PARTITIONS`, `1` by default. Auto topic creation and a `CreateTopics` that sends `-1` both create this many partitions | 4 when set, else 5 |
 | `unclean.leader.election.enable` | `false` | 5 |
 
 Every entry is read only, because the gateway changes no broker configuration. At startup, the

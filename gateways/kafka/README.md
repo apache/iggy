@@ -84,6 +84,12 @@ the time. A gateway without the log keeps them, as 0.2.0 did.
 `IGGY_KAFKA_TOPIC_RETENTION_MS` is new. While it is unset, a topic that the gateway creates keeps
 its records forever, as in 0.2.0, and the gateway warns at startup.
 
+`IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` now sets more than the partitions of an auto-created
+topic. It is the former name of the new `IGGY_KAFKA_TOPIC_PARTITIONS`, Kafka's `num.partitions`.
+In 0.2.0, a `CreateTopics` with `num_partitions=-1` created 1 partition whatever the variable
+held. Now it creates that many, so a deployment that sets the variable to 6 gets 6 partitions
+where it got 1.
+
 ## Run
 
 ```bash
@@ -130,7 +136,8 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` | `4` | Credential checks the gateway runs at once, across all connections. The credential cache also runs at most this many Argon2 jobs at once, about 19 MiB each. A job keeps its place until it ends. A check that goes to Iggy costs a password hash on an Iggy shard, and it waits at the sign-in gate, which runs 4 Iggy dials at once. A check that times out frees its slot while its hash keeps running inside Iggy |
 | `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` | `300` | Seconds a SASL login that succeeded answers later logins of the same username and password, with no new Iggy login. A password change, a revoke, a rename or a permission change of the user ends it within 2 s. The replication lag of the Iggy node that the bridge reads adds to that. A gap in Iggy's metadata change log ends it too, as does the end of the bridge's reads of that log. The connections that the cache admitted then close at their next request, so that their clients sign in again. When no read of the bridge reached the end of that log in the last 2 s, they also close at their next request. The cache works only while the bridge reads that log, which needs `manage_servers` on the bridge's user. Without the log, every connection logs in to Iggy. The cache keeps an Argon2id hash of the password, never the password. `0` turns the cache off. Refused without a SASL listener or the bridge. See [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#verification-and-the-credential-cache) |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
-| `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
+| `IGGY_KAFKA_TOPIC_PARTITIONS` | `1` | Kafka's `num.partitions`: the partitions of each topic created without a count, by auto-creation or by a `CreateTopics` that sends `-1`. At most 1000. The broker `DescribeConfigs` reports it as `num.partitions`, so a client can read the count before the topic exists. Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Give every gateway the same value |
+| `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | unset | The former name of `IGGY_KAFKA_TOPIC_PARTITIONS`. It still sets the same count, with auto-creation on or off. The gateway refuses to start when the two names hold different counts |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
 
 ## Metrics and health
@@ -1006,7 +1013,7 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 
 - A `Metadata` request that names a missing topic and allows auto-creation (always below v4, the
   request's `allow_auto_topic_creation` from v4) starts creating it with
-  `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` partitions and answers `UNKNOWN_TOPIC_OR_PARTITION`
+  `IGGY_KAFKA_TOPIC_PARTITIONS` partitions and answers `UNKNOWN_TOPIC_OR_PARTITION`
   (3), as Kafka does. The client finds the topic on its next refresh.
 - A `Metadata` request for all topics never creates anything, and neither does Produce or Fetch.
 - An invalid topic name is answered `INVALID_TOPIC_EXCEPTION` (17). Kafka's internal topics,
@@ -1043,8 +1050,10 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 - Shutdown cancels the creations still running before the bridge signs out, and drops their
   client if any was running, so the sign-out does not wait behind it. An embedder that builds its
   own `GatewayState` calls `shutdown_auto_topic_creation` before closing the bridge.
-- `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` applies to auto-creation only. A `CreateTopics` with
-  `num_partitions=-1` still creates 1 partition.
+- `IGGY_KAFKA_TOPIC_PARTITIONS` is Kafka's `num.partitions`, so it is not only the count of an
+  auto-created topic. A `CreateTopics` with `num_partitions=-1` creates as many partitions, with
+  auto-creation on or off, and the broker `DescribeConfigs` reports the count as `num.partitions`.
+  A client that reads it there knows how many partitions a missing topic gets.
 
 As in Kafka, a producer or consumer still running recreates a topic right after `DeleteTopics`
 removes it, on its next `Metadata` refresh. A Java consumer with `allow.auto.create.topics=true`
