@@ -88,6 +88,7 @@ public abstract class StreamClientBaseTest extends IntegrationTest {
 
         // then
         assertThat(streams).isEmpty();
+        assertThat(streamsClient.getStream(streamDetails.id())).isEmpty();
     }
 
     @Test
