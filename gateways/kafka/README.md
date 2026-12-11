@@ -849,19 +849,21 @@ Limits:
   soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
   partitions with the same Iggy primary. A record wakes only the Fetches that wait on its
-  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (32) of these record waits, on 1
-  more Iggy client. The waits that the Fetches of one connection start take at most 8 places, a
-  quarter of that limit, so a consumer of many topics leaves room for the others. A group stays
-  until no Fetch waits on its partitions for 2 s.
+  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (128) of these record waits, on
+  Iggy clients of 32 waits each. The waits that the Fetches of one connection start take at most
+  32 places, a quarter of that limit, so a consumer of many topics leaves room for the others. A
+  group stays until no Fetch waits on its partitions for 2 s. A topic of one partition needs one
+  wait, so with consumers of more topics than that limit, the topics past it wait for probe
+  rounds, up to about 100 ms.
 - A record wait reads the records that end it, up to 1,000 records and 1 MiB, and hands them to
   the Fetches that it wakes from an offset among them. Those Fetches serve them with no poll of
   their own. A wait names only the partitions where a Fetch waits for a new record, not the ones
   where the Fetches have records to read.
 - Record waits count against Iggy's quota of deferred polls, which the long polls of native
-  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for the record-wait client,
-  and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
-  `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every waiting Fetch
-  keeps to its probe rounds.
+  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for each record-wait
+  client, which holds 32, and `sharding.deferred_poll_max_pending` (1024) for each shard. If native
+  long polls get `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every
+  waiting Fetch keeps to its probe rounds.
 - A topic without a record wait, or whose wait fails, sees such a write at a probe round. A round
   probes up to 100 topics of the Fetch, one after another. The next round starts one probe
   interval, 100 ms, after the last one ended, and a probe that started up to 100 ms before it
@@ -883,7 +885,7 @@ Limits:
 | `IGGY_KAFKA_TOPIC_MAP_PATH` | unset | Path to a topic-mapping TOML file (see below); omit to use only the default rule |
 | `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` | `64MiB` | Iggy's `message_bus.max_message_size`. Set both together. Larger partitions answer 10 |
 | `IGGY_KAFKA_FETCH_SLOTS` | `4` | Fetch requests that read from Iggy at once, each on an Iggy client of its own. From `1` to `256`, since each client takes an Iggy session |
-| `IGGY_KAFKA_RECORD_WAITS` | `32` | Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy client. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `64`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. They count against Iggy's quota of deferred polls, which native long polls share |
+| `IGGY_KAFKA_RECORD_WAITS` | `128` | Waits in Iggy for the next record of the topics that Fetches wait on, on Iggy clients of 32 waits each. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `1024`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. A topic of one partition needs one wait. They count against Iggy's quota of deferred polls, which native long polls share |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | `256` | Producers that get an Iggy client of their own. The rest share one. `0`: all share one |
 | `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS` | `600` | An unused Produce client closes after this long |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
@@ -1088,7 +1090,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot, and a `ListOffsets` request with lookups
   by time borrows one of those slots. The re-checks of stalled partitions run on the same clients,
   at most 32 at once on each, with no slot. Topic probes use 1
-  more. Record waits use 1 more, opened at the first one. With auto topic creation on, creations
+  more. Record waits use 1 more for each 32 waits in use, each opened at its first wait. With
+  auto topic creation on, creations
   use 1 more, opened at the first one.
   Offset calls use 8 more: a commit client and a read client per offset slot. Reading Iggy's
   metadata change log uses 1 more, opened at startup. It reads the log every 250 ms. The listing of

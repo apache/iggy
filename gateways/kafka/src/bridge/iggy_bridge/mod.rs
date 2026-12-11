@@ -79,7 +79,7 @@ use reach::ReachProbe;
 use record_waits::RecordWaits;
 #[cfg(test)]
 pub(crate) use record_waits::test_pages;
-pub(crate) use record_waits::{Arrivals, WaitPage};
+pub(crate) use record_waits::{Arrivals, WaitPage, WaitPlace};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,

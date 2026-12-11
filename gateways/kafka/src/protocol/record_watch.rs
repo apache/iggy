@@ -44,7 +44,7 @@ use futures::{FutureExt, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep_until};
 
-use crate::bridge::iggy_bridge::Arrivals;
+use crate::bridge::iggy_bridge::{Arrivals, WaitPlace};
 use crate::bridge::{BridgeError, IggyBridge};
 use crate::protocol::probe_board::{Cover, Floor, ProbeBoard, TopicWatch};
 
@@ -68,8 +68,9 @@ const MAX_GROUP: usize = 1000;
 
 /// What a record watch needs of Iggy: the bridge, or a fake in the tests.
 pub trait RecordSource: Send + Sync + 'static {
-    /// A free place of the waits that the gateway holds in Iggy at once, if any.
-    fn place(&self) -> Option<OwnedSemaphorePermit>;
+    /// A free place of the waits that the gateway holds in Iggy at once, if any, on one of the
+    /// record-wait clients.
+    fn place(&self) -> Option<WaitPlace>;
 
     /// The partitions of `topic` in the groups that one wait can name.
     fn groups(
@@ -78,12 +79,14 @@ pub trait RecordSource: Send + Sync + 'static {
         partitions: &[u32],
     ) -> impl Future<Output = Result<Vec<Vec<u32>>, BridgeError>> + Send;
 
-    /// Waits up to `wait` for a record of `topic` at or past the start offsets.
+    /// Waits up to `wait`, on record-wait client `client`, for a record of `topic` at or past the
+    /// start offsets.
     fn wait(
         &self,
         topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        client: usize,
     ) -> impl Future<Output = Result<Arrivals, BridgeError>> + Send;
 
     /// Ends when the watches must stop.
@@ -91,7 +94,7 @@ pub trait RecordSource: Send + Sync + 'static {
 }
 
 impl RecordSource for Arc<IggyBridge> {
-    fn place(&self) -> Option<OwnedSemaphorePermit> {
+    fn place(&self) -> Option<WaitPlace> {
         self.record_wait_place()
     }
 
@@ -104,8 +107,9 @@ impl RecordSource for Arc<IggyBridge> {
         topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        client: usize,
     ) -> Result<Arrivals, BridgeError> {
-        self.wait_for_records(topic, starts, wait).await
+        self.wait_for_records(topic, starts, wait, client).await
     }
 
     async fn closed(&self) {
@@ -131,10 +135,10 @@ pub fn start<S: RecordSource + Clone>(
     })
 }
 
-/// A place of the record waits, and the share of it that the connection that started the watch
-/// gave up.
+/// A place of the record waits, on one of their clients, and the share of it that the connection
+/// that started the watch gave up.
 struct Place {
-    _global: OwnedSemaphorePermit,
+    wait: WaitPlace,
     _share: OwnedSemaphorePermit,
 }
 
@@ -143,11 +147,16 @@ impl Place {
     /// so a connection with none takes no place from the others.
     fn take<S: RecordSource>(source: &S, shares: &Arc<Semaphore>) -> Option<Self> {
         let share = Arc::clone(shares).try_acquire_owned().ok()?;
-        let global = source.place()?;
+        let wait = source.place()?;
         Some(Self {
-            _global: global,
+            wait,
             _share: share,
         })
+    }
+
+    /// The record-wait client of the waits of this place.
+    const fn client(&self) -> usize {
+        self.wait.client()
     }
 }
 
@@ -624,8 +633,9 @@ impl Group {
         });
         *arm.last_id += 1;
         let id = *arm.last_id;
+        let client = self.place.as_ref().map_or(0, Place::client);
         let (abort, registration) = AbortHandle::new_pair();
-        let wait = wait_for(arm.source, arm.topic, starts.clone(), self.id, id);
+        let wait = wait_for(arm.source, arm.topic, (starts.clone(), client), self.id, id);
         let wait = Abortable::new(wait, registration);
         arm.tasks.push(Box::pin(
             wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
@@ -658,15 +668,16 @@ impl Drop for Waiting {
     }
 }
 
+/// The wait `wait` of group `group`, from `starts` on record-wait client `client`.
 async fn wait_for<S: RecordSource>(
     source: &S,
     topic: &str,
-    starts: Vec<(u32, u64)>,
+    (starts, client): (Vec<(u32, u64)>, usize),
     group: u64,
     wait: u64,
 ) -> Event {
     let asked = Instant::now();
-    let answer = source.wait(topic, &starts, RECORD_WAIT).await;
+    let answer = source.wait(topic, &starts, RECORD_WAIT, client).await;
     Event::Waited {
         group,
         wait,

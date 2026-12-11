@@ -119,8 +119,9 @@ impl Fake {
 }
 
 impl RecordSource for Arc<Fake> {
-    fn place(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.places).try_acquire_owned().ok()
+    fn place(&self) -> Option<WaitPlace> {
+        let permit = Arc::clone(&self.places).try_acquire_owned().ok()?;
+        Some(WaitPlace::detached(0, permit))
     }
 
     async fn groups(&self, _topic: &str, partitions: &[u32]) -> Result<Vec<Vec<u32>>, BridgeError> {
@@ -146,6 +147,7 @@ impl RecordSource for Arc<Fake> {
         _topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        _client: usize,
     ) -> Result<Arrivals, BridgeError> {
         self.waits
             .lock()

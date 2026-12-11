@@ -24,6 +24,9 @@
 //!
 //! A wait reads the records that end it, up to [`WAIT_COUNT`] and [`WAIT_MAX_BYTES`], and the
 //! Fetches that it wakes serve them with no poll of their own. See [`WaitPage`].
+//!
+//! The waits spread over Iggy clients of [`WAITS_PER_CLIENT`] waits each, so that their count can
+//! pass Iggy's quota of waits for one session. A client connects at its first wait.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,27 +57,45 @@ pub const WAIT_COUNT: u32 = 1000;
 /// than one that reads a single record.
 pub const WAIT_MAX_BYTES: u32 = DEFAULT_POLL_MAX_BYTES;
 
+/// Most record waits on one Iggy client. Iggy holds 64 waits of one session by default
+/// (`sharding.deferred_poll_max_pending_per_session`), and the SDK sends 64 at most at once, so
+/// half of that leaves room for a wait whose cancel Iggy has not seen yet.
+pub const WAITS_PER_CLIENT: usize = 32;
+
 /// The starts of each record wait in flight, by a number of its own.
 type WaitsInFlight = HashMap<u64, Vec<(u32, u64)>>;
 
-/// The Iggy client of the record waits, and their places.
+/// The Iggy clients of the record waits, and their places.
 pub(super) struct RecordWaits {
-    /// Its own client, so a wait never takes a place of the Fetch reads or the probes.
-    client: LazyClient,
+    /// Clients of their own, so a wait never takes a place of the Fetch reads or the probes. Each
+    /// holds at most [`WAITS_PER_CLIENT`] waits, and connects at its first one.
+    clients: Vec<WaitClient>,
     places: Arc<Semaphore>,
     /// How many places there are. 0 turns record waits off.
     limit: usize,
-    /// Cancelled when the bridge closes, so that no wait opens the client again.
+    /// Cancelled when the bridge closes, so that no wait opens a client again.
     closed: CancellationToken,
     in_flight: Mutex<WaitsInFlight>,
     next_wait: AtomicU64,
 }
 
+/// One client of the record waits, and the room left for waits on it.
+struct WaitClient {
+    client: LazyClient,
+    room: Arc<Semaphore>,
+}
+
 impl RecordWaits {
-    /// Record waits with `limit` places.
+    /// Record waits with `limit` places, on as many clients as they need.
     pub(super) fn new(limit: usize) -> Self {
+        let clients = (0..limit.div_ceil(WAITS_PER_CLIENT))
+            .map(|_| WaitClient {
+                client: LazyClient::default(),
+                room: Arc::new(Semaphore::new(WAITS_PER_CLIENT)),
+            })
+            .collect();
         Self {
-            client: LazyClient::default(),
+            clients,
             places: Arc::new(Semaphore::new(limit)),
             limit,
             closed: CancellationToken::new(),
@@ -83,10 +104,28 @@ impl RecordWaits {
         }
     }
 
-    /// Stops the waits, then signs the client out and shuts it down, if it connected.
+    /// Stops the waits, then signs each client out and shuts it down, if it connected.
     pub(super) async fn close(&self) -> Result<(), BridgeError> {
         self.closed.cancel();
-        self.client.close().await
+        LazyClient::close_all(self.clients.iter().map(|wait_client| &wait_client.client)).await
+    }
+
+    /// A free place, on the first client with room, so the waits use as few clients as they can.
+    fn place(&self) -> Option<WaitPlace> {
+        let global = Arc::clone(&self.places).try_acquire_owned().ok()?;
+        let (client, room) =
+            self.clients
+                .iter()
+                .enumerate()
+                .find_map(|(client, wait_client)| {
+                    let room = Arc::clone(&wait_client.room).try_acquire_owned().ok()?;
+                    Some((client, room))
+                })?;
+        Some(WaitPlace {
+            client,
+            _global: global,
+            _room: room,
+        })
     }
 
     /// Lists a wait from `starts` as in flight until the guard drops.
@@ -115,6 +154,36 @@ impl Drop for InFlight<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
+    }
+}
+
+/// A place for the waits of one group, on one of the record-wait clients. Dropping it frees the
+/// place and the room on its client.
+#[derive(Debug)]
+pub struct WaitPlace {
+    client: usize,
+    _global: OwnedSemaphorePermit,
+    _room: OwnedSemaphorePermit,
+}
+
+impl WaitPlace {
+    /// The index of the client that the waits of this place go through.
+    #[must_use]
+    pub const fn client(&self) -> usize {
+        self.client
+    }
+
+    /// A place on client `client` that holds `permit`, for a fake record source.
+    #[cfg(test)]
+    pub(crate) fn detached(client: usize, permit: OwnedSemaphorePermit) -> Self {
+        let room = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a free room");
+        Self {
+            client,
+            _global: permit,
+            _room: room,
+        }
     }
 }
 
@@ -286,11 +355,10 @@ impl From<FetchedSection> for Section {
 }
 
 impl IggyBridge {
-    /// A place for one record wait, if one is free. Dropping it frees the place.
-    pub(crate) fn record_wait_place(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.record_waits.places)
-            .try_acquire_owned()
-            .ok()
+    /// A place for the waits of one group, if one is free, on the first record-wait client with
+    /// room. Dropping it frees the place.
+    pub(crate) fn record_wait_place(&self) -> Option<WaitPlace> {
+        self.record_waits.place()
     }
 
     /// The places of record waits taken now, and how many there are.
@@ -339,12 +407,14 @@ impl IggyBridge {
     }
 
     /// The partitions of `kafka_topic` in groups that one wait can name each: the partitions with
-    /// the same Iggy primary, at most 1000 to a group.
+    /// the same Iggy primary, at most 1000 to a group. Looks the routes up on the first record-wait
+    /// client.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::topic_target`]. [`BridgeError::Iggy`] if a route lookup fails, or
     /// with `FeatureUnavailable` over HTTP. [`BridgeError::Timeout`] past `REQUEST_TIMEOUT`.
+    /// [`BridgeError::InvalidConfig`] with record waits off.
     pub(crate) async fn record_wait_groups(
         &self,
         kafka_topic: &str,
@@ -361,27 +431,39 @@ impl IggyBridge {
                 .map_err(BridgeError::Iggy)
         };
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        self.record_waits
-            .client
+        self.record_wait_client(0)?
             .until(&self.config, deadline, groups)
             .await
     }
 
-    /// Waits up to `wait` until a partition of `starts` holds a record at its start offset or
-    /// past it. Iggy serves the partitions in the order of `starts`, and reads at most
-    /// [`WAIT_COUNT`] records and [`WAIT_MAX_BYTES`] bytes, which [`Arrivals::pages`] keeps.
+    /// Record-wait client `client`.
+    fn record_wait_client(&self, client: usize) -> Result<&LazyClient, BridgeError> {
+        self.record_waits
+            .clients
+            .get(client)
+            .map(|wait_client| &wait_client.client)
+            .ok_or_else(|| BridgeError::InvalidConfig(format!("no record-wait client {client}")))
+    }
+
+    /// Waits up to `wait`, on record-wait client `client`, until a partition of `starts` holds a
+    /// record at its start offset or past it. Iggy serves the partitions in the order of `starts`,
+    /// and reads at most [`WAIT_COUNT`] records and [`WAIT_MAX_BYTES`] bytes, which
+    /// [`Arrivals::pages`] keeps. The client is the one of the place of the wait's group.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::topic_target`]. [`BridgeError::Iggy`] if Iggy refuses the wait, as
     /// with `DeferredPollCapacityExceeded` when it holds too many waits, or with
     /// `FeatureUnavailable` over HTTP. [`BridgeError::Timeout`] if no answer comes in time.
+    /// [`BridgeError::InvalidConfig`] for a client that the bridge does not have.
     pub(crate) async fn wait_for_records(
         &self,
         kafka_topic: &str,
         starts: &[(u32, u64)],
         wait: Duration,
+        client: usize,
     ) -> Result<Arrivals, BridgeError> {
+        let wait_client = self.record_wait_client(client)?;
         let target = self.topic_target(kafka_topic)?;
         let targets: Vec<(u32, PollingStrategy)> = starts
             .iter()
@@ -415,11 +497,7 @@ impl IggyBridge {
         // The SDK ends the fetch by its request timeout. Past that, the client is stuck.
         let deadline = Instant::now() + request_timeout + Duration::from_secs(1);
         let _in_flight = self.record_waits.sent(starts);
-        let sections = self
-            .record_waits
-            .client
-            .until(&self.config, deadline, fetch)
-            .await?;
+        let sections = wait_client.until(&self.config, deadline, fetch).await?;
         Ok(Arrivals::sort(
             starts,
             sections.into_iter().map(Section::from),
@@ -690,6 +768,38 @@ mod tests {
         assert!(Arc::clone(&waits.places).try_acquire_owned().is_err());
         drop(held);
         assert_eq!(waits.places.available_permits(), 4);
+    }
+
+    #[test]
+    fn given_more_places_than_one_client_holds_should_fill_each_client_before_the_next() {
+        let waits = RecordWaits::new(70);
+        assert_eq!(waits.clients.len(), 3);
+        let mut held: Vec<WaitPlace> = (0..70)
+            .map(|_| waits.place().expect("a free place"))
+            .collect();
+        let on = |held: &[WaitPlace], client| {
+            held.iter().filter(|place| place.client() == client).count()
+        };
+        assert_eq!((on(&held, 0), on(&held, 1), on(&held, 2)), (32, 32, 6));
+        assert!(waits.place().is_none(), "every place is taken");
+
+        let first = held
+            .iter()
+            .position(|place| place.client() == 0)
+            .expect("a place on client 0");
+        drop(held.swap_remove(first));
+        let again = waits.place().expect("the freed place");
+        assert_eq!(again.client(), 0, "the first client with room");
+        // The other places stay taken until here, so the freed one is the only one free.
+        drop(held);
+    }
+
+    #[test]
+    fn given_no_places_should_open_no_client() {
+        assert!(RecordWaits::new(0).clients.is_empty());
+        assert!(RecordWaits::new(0).place().is_none());
+        assert_eq!(RecordWaits::new(32).clients.len(), 1);
+        assert_eq!(RecordWaits::new(33).clients.len(), 2);
     }
 
     #[test]
