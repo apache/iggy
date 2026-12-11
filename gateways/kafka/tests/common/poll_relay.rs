@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::codes::{POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE};
+use iggy_binary_protocol::codes::{
+    GET_TOPIC_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+};
 use iggy_binary_protocol::consensus::{HEADER_SIZE, Operation, RequestHeader};
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, PollMessagesRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,12 +49,21 @@ const CHUNK: usize = 64 * 1024;
 /// While [`Self::stall`] holds, it keeps each poll of the stalled partitions, and while
 /// [`Self::stall_sends`] holds, each send of messages. It sends the kept ones on when their stall
 /// ends. Iggy then answers them late, on the connections they came in on. While [`Self::pace`]
-/// holds a rate, it passes replies back at that many bytes a second.
+/// holds a rate, it passes replies back at that many bytes a second. It counts the polls and the
+/// topic reads that pass, see [`Self::polls`] and [`Self::topic_reads`].
 pub struct PollRelay {
     address: String,
     stall: watch::Sender<Stalls>,
     pace: watch::Sender<Option<u64>>,
     connections: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
+}
+
+/// What the relay counts.
+#[derive(Default)]
+struct Counts {
+    polls: AtomicUsize,
+    topic_reads: AtomicUsize,
 }
 
 impl PollRelay {
@@ -65,16 +76,20 @@ impl PollRelay {
         let (pace, paces) = watch::channel(None);
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = Arc::clone(&connections);
+        let counts = Arc::new(Counts::default());
+        let counted = Arc::clone(&counts);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
                 let outbound = TcpStream::connect(&upstream).await.expect("upstream");
                 let (stalls, paces) = (stalls.clone(), paces.clone());
+                let counted = Arc::clone(&counted);
                 tokio::spawn(async move {
                     let (requests, mut replies) = inbound.into_split();
                     let (mut responses, mut writes) = outbound.into_split();
+                    let stalls = (stalled, stalls);
                     tokio::select! {
-                        () = pass_requests(requests, &mut writes, stalled, stalls) => {}
+                        () = pass_requests(requests, &mut writes, stalls, &counted) => {}
                         () = pass_replies(&mut responses, &mut replies, paces) => {}
                     }
                 });
@@ -85,6 +100,7 @@ impl PollRelay {
             stall,
             pace,
             connections,
+            counts,
         }
     }
 
@@ -114,6 +130,17 @@ impl PollRelay {
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
+
+    /// Polls of messages that came through the relay so far, held back or not. A record wait is a
+    /// fetch, not a poll.
+    pub fn polls(&self) -> usize {
+        self.counts.polls.load(Ordering::SeqCst)
+    }
+
+    /// Reads of a topic, as a probe of the gateway makes, that came through the relay so far.
+    pub fn topic_reads(&self) -> usize {
+        self.counts.topic_reads.load(Ordering::SeqCst)
+    }
 }
 
 /// What the relay holds back.
@@ -132,13 +159,14 @@ impl Stalls {
     }
 }
 
-/// Passes request frames on until a side closes. Keeps each frame that `stalls` holds, and sends
-/// the kept ones on, in order, once it no longer does.
+/// Passes request frames on until a side closes. Keeps each frame that `stalls` holds for the
+/// `stalled` partitions, and sends the kept ones on, in order, once it no longer does. Counts each
+/// poll and each topic read in `counts`.
 async fn pass_requests(
     requests: OwnedReadHalf,
     writes: &mut OwnedWriteHalf,
-    stalled: &[u32],
-    mut stalls: watch::Receiver<Stalls>,
+    (stalled, mut stalls): (&[u32], watch::Receiver<Stalls>),
+    counts: &Counts,
 ) {
     // Frames come through a channel, so the end of a stall never wakes the relay mid-frame.
     let (frames, mut incoming) = mpsc::channel(64);
@@ -148,6 +176,12 @@ async fn pass_requests(
         let frames = tokio::select! {
             frame = incoming.recv() => {
                 let Some(frame) = frame else { break };
+                if polled_partition(&frame).is_some() {
+                    counts.polls.fetch_add(1, Ordering::SeqCst);
+                }
+                if request_code(&frame) == Some(GET_TOPIC_CODE) {
+                    counts.topic_reads.fetch_add(1, Ordering::SeqCst);
+                }
                 if stalls.borrow().hold(&frame, stalled) {
                     kept.push(frame);
                     continue;
@@ -226,15 +260,23 @@ fn is_send(frame: &[u8]) -> bool {
         .is_some_and(|&operation| operation == Operation::SendMessages as u8)
 }
 
-/// The partition that a request frame polls, if it is a poll. The SDK sends a poll with options,
-/// as the bridge's are, as a deferred poll.
-fn polled_partition(frame: &[u8]) -> Option<u32> {
-    let (header, body) = frame.split_at_checked(HEADER_SIZE)?;
+/// The command code of a request frame that changes nothing, as a read.
+fn request_code(frame: &[u8]) -> Option<u32> {
+    let header = frame.get(..HEADER_SIZE)?;
     if header[offset_of!(RequestHeader, operation)] != Operation::NonReplicated as u8 {
         return None;
     }
     let code_at = offset_of!(RequestHeader, reserved);
-    match u32::from_le_bytes(header[code_at..code_at + 4].try_into().ok()?) {
+    Some(u32::from_le_bytes(
+        header[code_at..code_at + 4].try_into().ok()?,
+    ))
+}
+
+/// The partition that a request frame polls, if it is a poll. The SDK sends a poll with options,
+/// as the bridge's are, as a deferred poll.
+fn polled_partition(frame: &[u8]) -> Option<u32> {
+    let body = frame.get(HEADER_SIZE..)?;
+    match request_code(frame)? {
         POLL_MESSAGES_CODE => PollMessagesRequest::decode(body).ok()?.0.partition_id,
         POLL_MESSAGES_DEFERRED_CODE => {
             DeferredPollMessagesRequest::decode(body)
