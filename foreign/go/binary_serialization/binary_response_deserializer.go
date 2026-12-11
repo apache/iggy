@@ -571,8 +571,9 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	// ones are ignored rather than trusted.
 	if topic.TopicType == iggcon.TopicTypeGeo {
 		mode := iggcon.GeoModeGeo
-		if topicStringOption(topic, iggcon.TopicOptionGeoMode) == string(iggcon.GeoModeGeoTiered) {
-			mode = iggcon.GeoModeGeoTiered
+		switch stored := iggcon.GeoMode(topicStringOption(topic, iggcon.TopicOptionGeoMode)); stored {
+		case iggcon.GeoModeGeoTiered, iggcon.GeoModeGeoLink:
+			mode = stored
 		}
 		topic.GeoMode = &mode
 		topic.FreshUploadInterval = topicDurationOption(topic, iggcon.TopicOptionFreshUploadInterval)

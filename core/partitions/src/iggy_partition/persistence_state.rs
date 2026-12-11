@@ -364,11 +364,12 @@ where
                 segment.max_size.as_bytes_u64(),
                 self.effective_segment_max_age(),
             );
-            if self.places_batches() {
-                persistence.enable_placed_segment_storage(initial, max_size, max_age);
-            } else {
-                persistence.enable_segment_storage(initial, max_size, max_age);
-            }
+            persistence.enable_segment_storage_of(
+                initial,
+                max_size,
+                max_age,
+                self.segment_bodies(),
+            );
             if persistence.start() {
                 self.consensus
                     .message_bus()
@@ -423,6 +424,7 @@ where
         if persistence.holds_commands() {
             self.log.journal().inner.retain_commands_from(checkpoint);
         }
+        self.forget_whole_end();
         if head > 0 {
             if self.consensus.replica_count() == 1 {
                 commit = head;

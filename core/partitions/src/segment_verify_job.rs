@@ -177,7 +177,7 @@ where
     /// settled primary of a tiered partition whose segments are its own, one
     /// that neither places its batches nor follows another cluster's log.
     pub(crate) fn verifies_segments(&self) -> bool {
-        self.deletes_objects() && !self.places_batches() && self.peer_log.is_none()
+        self.deletes_objects() && !self.keeps_long_term_log() && self.peer_log.is_none()
     }
 
     /// How many stored segments the passes of this view found with an object

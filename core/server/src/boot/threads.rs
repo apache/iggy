@@ -21,6 +21,7 @@ use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
 use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::shard_main;
 use crate::boot::topology::RosterCells;
+use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
 use crate::join::JoinRecord;
 use crate::server_error::{ServerError, ShardJoinFailure, ShardJoinFailureKind};
@@ -773,6 +774,7 @@ pub(in crate::boot) fn run_shard_thread(
     tiered_store: SharedStore,
     geo_peer_statuses: Vec<SharedPeerStatus>,
     geo_peer_auth: PeerAuth,
+    geo_links: NodeLinks,
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     // Armed for the whole thread body: a post-spawn error `?` or a panic
@@ -829,6 +831,7 @@ pub(in crate::boot) fn run_shard_thread(
             tiered_store,
             geo_peer_statuses,
             geo_peer_auth,
+            geo_links,
             primary_handoff,
         ))
         .await

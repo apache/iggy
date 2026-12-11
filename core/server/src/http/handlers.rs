@@ -108,14 +108,15 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector, ClusterRequestId,
-    Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE,
-    Identifier, IdentityInfo, IggyError, MetadataChanges, MetadataChangesQuery, NamedPageQuery,
-    OptionSpec, OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning,
-    PersonalAccessTokenInfo, PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
-    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
-    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
+    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterIdentity,
+    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
+    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
+    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
+    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
+    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
+    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
+    descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
@@ -154,10 +155,10 @@ use crate::http::forward::{
 };
 use crate::http::metrics::{LongTermLagSample, TopicUsageSample, gauge_value};
 use crate::http::reads::{
-    authorize_data_plane, authorize_read, await_metadata_floor, await_recovery_barrier,
-    check_partition_freshness, check_partition_incarnation, gate_local_read, read_local,
-    read_whole_list, resolve_gate_stream, resolve_gate_topic, resolve_gate_topic_ids,
-    resolve_gate_user, topic_durability,
+    authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
+    await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
+    gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
+    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -897,6 +898,18 @@ pub(in crate::http) async fn get_cluster_metadata(
     identity: Identity,
 ) -> Json<ClusterMetadata> {
     Json(state.build_cluster_metadata(identity.client_ip))
+}
+
+/// `GET /cluster/identity`: what tells this cluster apart from every other
+/// one, as the binary `GetClusterIdentity` read reports it.
+///
+/// Auth-only like [`get_cluster_metadata`]: it answers from the roster and
+/// the id of the metadata change log, which never changes once it is set.
+pub(in crate::http) async fn get_cluster_identity(
+    State(state): State<HttpState>,
+    _identity: Identity,
+) -> Json<ClusterIdentity> {
+    Json(state.build_cluster_identity())
 }
 
 /// `GET /clients`: list every connected client across all shards as the same
@@ -1907,18 +1920,18 @@ pub(in crate::http) async fn store_consumer_offset(
     let stream_id =
         Identifier::from_str_value(&stream_id).map_err(PartitionWriteError::Rejected)?;
     let topic_id = Identifier::from_str_value(&topic_id).map_err(PartitionWriteError::Rejected)?;
+    let wire = store_offset_wire_request(&stream_id, &topic_id, &command)
+        .map_err(PartitionWriteError::Rejected)?;
     // RBAC: authorize the offset write on (stream, topic) handler-side.
-    authorize_data_plane(
+    authorize_offset_write(
         &state,
         credential.user_id,
-        &stream_id,
-        &topic_id,
+        (&stream_id, &topic_id),
+        &wire.consumer,
         Permissioner::store_consumer_offset,
     )
     .map_err(PartitionWriteError::Rejected)?;
-    let body = store_offset_wire_request(&stream_id, &topic_id, &command)
-        .map_err(PartitionWriteError::Rejected)?
-        .to_bytes();
+    let body = wire.to_bytes();
     let (namespace, context) = capture_partition_write(
         &state,
         HTTP_UNREGISTERED_CLIENT_ID,
@@ -1974,22 +1987,22 @@ pub(in crate::http) async fn delete_consumer_offset(
     let stream_id =
         Identifier::from_str_value(&stream_id).map_err(PartitionWriteError::Rejected)?;
     let topic_id = Identifier::from_str_value(&topic_id).map_err(PartitionWriteError::Rejected)?;
-    // RBAC: authorize the offset delete on (stream, topic) handler-side.
-    authorize_data_plane(
-        &state,
-        credential.user_id,
-        &stream_id,
-        &topic_id,
-        Permissioner::delete_consumer_offset,
-    )
-    .map_err(PartitionWriteError::Rejected)?;
     let consumer = Consumer {
         kind: query.consumer_kind,
         id: Identifier::from_str_value(&consumer_id).map_err(PartitionWriteError::Rejected)?,
     };
-    let body = delete_offset_wire_request(&stream_id, &topic_id, &consumer, query.partition_id)
-        .map_err(PartitionWriteError::Rejected)?
-        .to_bytes();
+    let wire = delete_offset_wire_request(&stream_id, &topic_id, &consumer, query.partition_id)
+        .map_err(PartitionWriteError::Rejected)?;
+    // RBAC: authorize the offset delete on (stream, topic) handler-side.
+    authorize_offset_write(
+        &state,
+        credential.user_id,
+        (&stream_id, &topic_id),
+        &wire.consumer,
+        Permissioner::delete_consumer_offset,
+    )
+    .map_err(PartitionWriteError::Rejected)?;
+    let body = wire.to_bytes();
     let (namespace, context) = capture_partition_write(
         &state,
         HTTP_UNREGISTERED_CLIENT_ID,

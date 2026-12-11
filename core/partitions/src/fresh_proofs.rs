@@ -47,7 +47,8 @@ use crate::IggyPartition;
 use crate::placed_read::{PlacedReadPlan, WalkedProofs};
 
 /// The committed placed batches of a partition whose proof may not be in a
-/// stored object yet, ascending and contiguous.
+/// stored object yet, ascending. A whole batch between two placed ones
+/// leaves a gap in the rows, see [`Self::pass`].
 #[derive(Debug, Default)]
 pub struct FreshProofs {
     rows: VecDeque<FreshProofRow>,
@@ -84,6 +85,18 @@ impl FreshProofs {
         self.prune(long_term_floor);
     }
 
+    /// Note that the whole batch from `base_offset` to before `end_offset`
+    /// committed. It needs no row, and the next placed row follows it. One
+    /// that does not follow the last batch taken starts over, as
+    /// [`Self::commit`] does, so a walk in flight meets it where it ends.
+    pub fn pass(&mut self, base_offset: u64, end_offset: u64) {
+        if self.next_offset != Some(base_offset) {
+            self.rows.clear();
+            self.complete_from = base_offset;
+        }
+        self.next_offset = Some(end_offset);
+    }
+
     /// Drop the rows no reader needs a proof for: those below the highest
     /// claim and those that `long_term_floor` covers.
     pub fn prune(&mut self, long_term_floor: Option<u64>) {
@@ -102,6 +115,18 @@ impl FreshProofs {
     pub fn rows_from(&self, offset: u64) -> impl Iterator<Item = &FreshProofRow> {
         let first = self.rows.partition_point(|row| row.base_offset < offset);
         self.rows.range(first..)
+    }
+
+    /// [`Self::rows_from`] up to the first gap, which a whole batch left.
+    /// One object carries the rows of a partition without a gap, so the
+    /// rows past it go in the next one.
+    pub fn run_from(&self, offset: u64) -> impl Iterator<Item = &FreshProofRow> {
+        let mut next = None;
+        self.rows_from(offset).take_while(move |row| {
+            let follows = next.is_none_or(|next| next == row.base_offset);
+            next = Some(end_of(row));
+            follows
+        })
     }
 
     /// Where a writer that knows nothing of the stored proofs starts: the
@@ -241,14 +266,21 @@ where
     SB: SuperblockStore,
 {
     /// Whether this replica committed placed batches above its floors whose
-    /// proof rows it does not hold, and no walk for them is in flight.
+    /// proof rows it does not hold, and no walk for them is in flight. With
+    /// no placed batch above the long-term floor there is nothing to prove.
     #[must_use]
     pub fn needs_proof_walk(&self) -> bool {
-        if !self.places_batches() || !self.holds_committed_messages() {
+        if !self.keeps_long_term_log() || !self.holds_committed_messages() {
+            return false;
+        }
+        let long_term_floor = self.long_term_floor();
+        if self
+            .newest_placed_offset()
+            .is_none_or(|newest| newest < long_term_end(long_term_floor))
+        {
             return false;
         }
         let committed_end = self.offset.load(Ordering::Acquire).saturating_add(1);
-        let long_term_floor = self.long_term_floor();
         self.fresh_proofs.as_deref().map_or_else(
             || committed_end > long_term_end(long_term_floor),
             |proofs| proofs.walking.is_none() && !proofs.covers(committed_end, long_term_floor),
@@ -388,6 +420,27 @@ mod tests {
         assert_eq!(proofs.next_offset(), Some(11));
     }
 
+    /// A placed batch at 0, a whole one at 1 and a placed one at 2: the
+    /// rows of 0 and 2 go in separate objects, as the encoder takes no gap.
+    #[test]
+    fn given_a_whole_batch_between_two_placed_ones_when_taking_a_run_should_stop_at_the_gap() {
+        let mut proofs = FreshProofs::default();
+        proofs.commit(row(0, 1), 0, None);
+        proofs.pass(1, 2);
+        proofs.commit(row(2, 1), 0, None);
+
+        assert_eq!(offsets(&proofs), [0, 2]);
+        let run = |offset| {
+            proofs
+                .run_from(offset)
+                .map(|row| row.base_offset)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), [0]);
+        assert_eq!(run(1), [2]);
+        assert_eq!(run(3), Vec::<u64>::new());
+    }
+
     #[test]
     fn given_rows_from_an_offset_when_reading_should_start_at_that_row_or_at_the_first_held() {
         let proofs = committed([0, 2, 0]);
@@ -513,5 +566,35 @@ mod tests {
         proofs.unwant();
         assert!(proofs.take_wanted(2), "asked again after leading stopped");
         assert!(!FreshProofs::default().take_wanted(3), "no rows held");
+    }
+
+    #[test]
+    fn given_a_whole_batch_between_placed_ones_when_committing_should_keep_the_rows_as_one_run() {
+        let mut proofs = FreshProofs::default();
+        proofs.commit(row(0, 2), 0, None);
+        proofs.pass(2, 4);
+        proofs.commit(row(4, 1), 0, None);
+
+        assert_eq!(offsets(&proofs), [0, 4]);
+        assert_eq!(proofs.next_offset(), Some(5));
+        assert!(proofs.covers(5, None));
+        proofs.pass(5, 6);
+        assert!(proofs.covers(6, None));
+    }
+
+    /// Whole batches that commit while a walk reads 0 to 6 start a run the
+    /// walk's rows join, so the rows cover the committed end once it ends.
+    #[test]
+    fn given_whole_batches_committed_during_a_walk_when_it_ends_should_cover_them() {
+        let mut proofs = FreshProofs::default();
+        proofs.pass(6, 8);
+        proofs.pass(8, 10);
+        assert!(!proofs.covers(10, None));
+
+        proofs.fill(walked(0..3, 0), None);
+
+        assert_eq!(offsets(&proofs), [0, 2, 4]);
+        assert_eq!(proofs.next_offset(), Some(10));
+        assert!(proofs.covers(10, None));
     }
 }

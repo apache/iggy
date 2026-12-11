@@ -38,6 +38,7 @@ use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use partitions::LocalEnvelope;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -59,6 +60,36 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
     ) {
+        self.stage_retain_long_term(
+            namespace,
+            created_revision,
+            now,
+            (message_expiry, max_bytes),
+            None,
+        );
+    }
+
+    /// [`Self::request_retain_long_term`] for a topic that keeps `local` of
+    /// the segments at or below the long-term floor.
+    pub fn request_retain_long_term_within(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        now: IggyTimestamp,
+        retention: (IggyExpiry, Option<u64>),
+        local: LocalEnvelope,
+    ) {
+        self.stage_retain_long_term(namespace, created_revision, now, retention, Some(local));
+    }
+
+    fn stage_retain_long_term(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        now: IggyTimestamp,
+        (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
+        local: Option<LocalEnvelope>,
+    ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
@@ -68,12 +99,14 @@ where
             now,
             message_expiry,
             max_bytes,
+            local,
         }));
     }
 
     /// Run a retention pass over `namespace` on the pump, when its partition
     /// is the incarnation `created_revision`: remove the local segments the
-    /// long-term log trimmed, and on the primary send the trim the policy
+    /// long-term log trimmed and those below the floor that left `local`,
+    /// and on the primary send the trim the policy
     /// asks for now and the expiry of registrations that are due at `now`.
     /// Both go out on every pass until they commit, since only then does the
     /// log change.
@@ -83,8 +116,8 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        message_expiry: IggyExpiry,
-        max_bytes: Option<u64>,
+        (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
+        local: Option<LocalEnvelope>,
     ) where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -102,7 +135,15 @@ where
             else {
                 return;
             };
-            let removal = partition.remove_trimmed_segments().await;
+            let mut removal = partition.remove_trimmed_segments().await;
+            if let Some(local) = local
+                && !removal.budget_spent
+            {
+                let local_removal = partition.remove_local_segments(now, local).await;
+                removal.segments += local_removal.segments;
+                removal.messages += local_removal.messages;
+                removal.budget_spent = local_removal.budget_spent;
+            }
             if removal.segments > 0 {
                 // The offers this shard serves name files that are gone.
                 self.drop_partition_transfer_state(namespace, partition);
@@ -111,7 +152,7 @@ where
                     namespace_raw = namespace.inner(),
                     segments = removal.segments,
                     messages = removal.messages,
-                    "removed the segments below the long-term trim point"
+                    "removed the local segments below the long-term trim point or floor"
                 );
             }
             if removal.budget_spent {

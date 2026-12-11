@@ -370,7 +370,7 @@ fn completed_prefix_validation_remains_available_during_a_pending_append() {
                     },
                     (4 * OWNED_BATCH_BYTES) as u64,
                     None,
-                    false,
+                    journal::partition_journal::SegmentBodies::Whole,
                 )),
             );
             assert!(

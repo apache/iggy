@@ -188,6 +188,7 @@ mod ffi {
     enum GeoMode {
         Geo = 0,
         GeoTiered = 1,
+        GeoLink = 2,
     }
 
     /// The durations of a geo topic in microseconds, each overriding the
@@ -648,6 +649,25 @@ mod ffi {
         nodes: Vec<ClusterNode>,
     }
 
+    /// What tells one cluster apart from every other one, as the node of the
+    /// connection reports it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClusterIdentity {
+        /// `cluster.name` of the answering node.
+        name: String,
+        /// False when the node sets no `geo.origin`, and `geo_origin` is then
+        /// empty.
+        has_geo_origin: bool,
+        geo_origin: String,
+        /// False until the first metadata operation of the cluster committed,
+        /// and both halves are then zero.
+        has_cluster_uid: bool,
+        /// Low and high 64 bits of the cluster uid. Its text form is the high
+        /// half then the low half, each as 16 lowercase hex characters.
+        cluster_uid_lo: u64,
+        cluster_uid_hi: u64,
+    }
+
     /// The transport of a client and the address of the metadata primary that
     /// it knows.
     struct ConnectionInfo {
@@ -840,6 +860,9 @@ mod ffi {
         local_retention_age_value: u64,
         has_local_retention_size: bool,
         local_retention_size: String,
+        /// Set-only: a mode cannot be reset.
+        has_geo_mode: bool,
+        geo_mode: String,
         /// Set-only: none of the durations can be reset.
         geo_durations: GeoTopicDurations,
         /// Set-only, as the durations are.
@@ -1655,6 +1678,12 @@ mod ffi {
             self: &Client,
             error_info: &mut ErrorInfo,
         ) -> Result<ClusterMetadata>;
+        /// Reads the name, the geo origin and the cluster uid of the cluster
+        /// behind the connection. Any signed-in user may read them.
+        fn get_cluster_identity(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClusterIdentity>;
         /// Retires the geo origin of a datacenter that never returns. Needs
         /// root or the global manage_servers permission.
         fn retire_geo_origin(self: &Client, origin: &str, error_info: &mut ErrorInfo)

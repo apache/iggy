@@ -280,7 +280,7 @@ mod tests {
     use futures::executor::block_on;
     use iggy_object_store::{
         DeleteFailure, DeleteOutcome, ListPage, LongTermKey, MAX_KEYS_PER_REQUEST, MemoryStore,
-        ObjectMeta, ObjectRange, PutBody, PutOptions, SegmentKey, StoreIdentity,
+        ObjectMeta, ObjectRange, PutBody, PutOptions, PutOutcome, SegmentKey, StoreIdentity,
     };
 
     use super::*;
@@ -318,7 +318,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.inner.put(key, body, options).await
         }
 

@@ -26,7 +26,7 @@ use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
-    PutOptions,
+    PutOptions, PutOutcome,
 };
 
 /// One call that reached a [`RecordingStore`].
@@ -144,25 +144,12 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Put {
             key: key.to_owned(),
             mode: options.mode.clone(),
         });
         self.inner.put(key, body, options).await
-    }
-
-    async fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<Option<String>, ObjectStoreError> {
-        self.calls.push(StoreCall::Put {
-            key: key.to_owned(),
-            mode: options.mode.clone(),
-        });
-        self.inner.put_with_etag(key, body, options).await
     }
 
     async fn get_range(

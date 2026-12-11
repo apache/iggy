@@ -306,7 +306,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
-                            self.places_batches(),
+                            self.segment_bodies(),
                         )),
                     );
                     self.start_persistence();
@@ -1075,6 +1075,7 @@ where
         *self.segment_checksum_cache.borrow_mut() = memos;
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
+        self.forget_whole_end();
     }
 
     /// Keep the transferred chain, and count every installed segment, the
@@ -1107,6 +1108,7 @@ where
             );
         }
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(
             u32::try_from(self.log.segments().len()).expect("manifest segment count fits u32"),
         );
@@ -1146,6 +1148,7 @@ where
         self.set_repair(None);
         self.forget_recovered_commit();
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     fn recover_install_tail(&self, install: &PendingInstall, checkpoint: u64) {
@@ -1189,10 +1192,12 @@ where
             && install.offsets_wire.next_offset > 0)
             .then_some(install.offsets_wire.next_offset);
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(1);
         self.stats.set_current_offset(end);
         self.set_repair(None);
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1355,7 +1360,14 @@ where
                     start_offset: pair[1].start_offset,
                 });
             }
-            if pair[1].start_offset != pair[0].end_offset + 1 {
+            // A segment whose first batch is marked to continue the log above
+            // a gap starts above the end of the one before it, and that end is
+            // just below where the mark says the gap starts. The mark is in the
+            // bytes the walk verified, so the donor cannot lose a segment
+            // between two others, or cut the tail of one, and still pass.
+            let after_gap = pair[1].gap_start == Some(pair[0].end_offset + 1)
+                && pair[1].start_offset > pair[0].end_offset + 1;
+            if pair[1].start_offset != pair[0].end_offset + 1 && !after_gap {
                 return Err(PartitionInstallError::SegmentSetHole {
                     previous_end: pair[0].end_offset,
                     next_start: pair[1].start_offset,
@@ -1368,8 +1380,9 @@ where
             .next_offset
             .max(installed_end.map_or(0, |end| end + 1));
         let first_local = staged.first().map_or(next_offset, |meta| meta.start_offset);
+        let first_local_gap_start = staged.first().and_then(|meta| meta.gap_start);
         let chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, first_local))
+            .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_gap_start))
             .transpose()?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
@@ -1412,11 +1425,16 @@ where
 
     /// Decode the chain an offer carries and check that it describes this
     /// partition, with its remote segments running up to `first_local`, the
-    /// first offset the install holds locally.
+    /// first offset the install holds locally. A segment follows the one
+    /// before it at once, or above a gap when it says that it starts after
+    /// one: a remote segment in its record, the first local one in
+    /// `first_local_gap_start`, which must start the gap where the remote
+    /// segments end.
     fn check_transferred_chain(
         &self,
         bytes: &[u8],
         first_local: u64,
+        first_local_gap_start: Option<u64>,
     ) -> Result<TransferredChain, PartitionInstallError> {
         let chain = decode_chain(bytes)
             .ok()
@@ -1448,7 +1466,8 @@ where
             });
         }
         for segment in &remote {
-            if segment.start_offset != next_start {
+            let after_gap = segment.starts_after_gap && segment.start_offset > next_start;
+            if segment.start_offset != next_start && !after_gap {
                 return Err(PartitionInstallError::SegmentSetHole {
                     previous_end: next_start.saturating_sub(1),
                     next_start: segment.start_offset,
@@ -1456,7 +1475,8 @@ where
             }
             next_start = segment.end_offset.saturating_add(1);
         }
-        if remote.last().is_some() && next_start != first_local {
+        let local_after_gap = first_local_gap_start == Some(next_start) && first_local > next_start;
+        if remote.last().is_some() && next_start != first_local && !local_after_gap {
             return Err(PartitionInstallError::SegmentSetHole {
                 previous_end: next_start.saturating_sub(1),
                 next_start: first_local,

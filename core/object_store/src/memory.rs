@@ -27,8 +27,8 @@ use futures::StreamExt;
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, ObjectMeta, ObjectRange,
-    ObjectStore, PutBody, PutMode, PutOptions, UserMetadata, validate_delete, validate_key,
-    validate_metadata, validate_prefix, validate_range,
+    ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, UserMetadata, validate_delete,
+    validate_key, validate_metadata, validate_prefix, validate_range,
 };
 
 /// The most bytes that [`read_body`] reserves up front for a body of several
@@ -99,23 +99,13 @@ impl ObjectStore for MemoryStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
-        self.put_with_etag(key, body, options).await.map(drop)
-    }
-
-    async fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<Option<String>, ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
         let mut objects = self.objects.borrow_mut();
-        objects.insert(key, bytes, crc32c, options, SystemTime::now())?;
-        Ok(objects.etag(key))
+        objects.insert(key, bytes, crc32c, options, SystemTime::now())
     }
 
     async fn get_range(
@@ -219,7 +209,8 @@ impl Objects {
     }
 
     /// Commits a put whose body arrived whole, as modified at
-    /// `last_modified`, and decides [`PutMode::IfAbsent`] now.
+    /// `last_modified`, and decides [`PutMode::IfAbsent`] now. Returns the
+    /// etag of the object it stored.
     ///
     /// # Errors
     /// [`ObjectStoreError::PreconditionFailed`] for a [`PutMode::IfAbsent`]
@@ -232,7 +223,7 @@ impl Objects {
         crc32c: u32,
         options: &PutOptions,
         last_modified: SystemTime,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         // No wildcard: a new mode must decide here, and never falls back to
         // an overwrite.
         let current = self.objects.get(key);
@@ -247,21 +238,18 @@ impl Objects {
             });
         }
         self.puts += 1;
+        let etag = format!("{:016x}", self.puts);
         let _: Option<StoredObject> = self.objects.insert(
             key.to_owned(),
             StoredObject {
                 bytes,
                 metadata: options.metadata.clone(),
-                etag: format!("{:016x}", self.puts),
+                etag: etag.clone(),
                 last_modified,
                 crc32c,
             },
         );
-        Ok(())
-    }
-
-    pub(crate) fn etag(&self, key: &str) -> Option<String> {
-        self.objects.get(key).map(|object| object.etag.clone())
+        Ok(PutOutcome::with_etag(etag))
     }
 
     /// # Errors
@@ -377,7 +365,7 @@ mod tests {
         let store = MemoryStore::new();
         let before = SystemTime::now();
         let put = |bytes: &'static [u8]| {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 "a/b",
                 PutBody::from_bytes(Bytes::from_static(bytes)),
                 &PutOptions::default(),
@@ -410,14 +398,14 @@ mod tests {
                 },
             ))
         };
-        let refused = |result: Result<(), ObjectStoreError>| {
+        let refused = |result: Result<PutOutcome, ObjectStoreError>| {
             matches!(result, Err(ObjectStoreError::PreconditionFailed { .. }))
         };
 
         assert!(refused(put(b"none", PutMode::IfMatch("0".to_owned()))));
-        put(b"first", PutMode::Overwrite).unwrap();
-        let first = block_on(store.head("a/b")).unwrap().etag;
-        put(b"second", PutMode::IfMatch(first.clone())).unwrap();
+        let first = put(b"first", PutMode::Overwrite).unwrap().etag.unwrap();
+        assert_eq!(block_on(store.head("a/b")).unwrap().etag, first);
+        let _: crate::PutOutcome = put(b"second", PutMode::IfMatch(first.clone())).unwrap();
 
         assert!(refused(put(b"stale", PutMode::IfMatch(first))));
         let stored = block_on(store.get_range("a/b", 0..u64::MAX)).unwrap();
@@ -428,7 +416,7 @@ mod tests {
     fn given_foreign_continuation_when_listing_should_stay_inside_prefix() {
         let store = MemoryStore::new();
         for key in ["a/1", "b/1", "b/2"] {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 key,
                 PutBody::from_bytes(Bytes::from_static(b"x")),
                 &PutOptions::default(),

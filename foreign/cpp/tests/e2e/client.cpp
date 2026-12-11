@@ -3048,6 +3048,50 @@ TEST_F(LowLevelE2E_Client, GetClusterMetadataIsStableAcrossBackToBackCalls) {
     EXPECT_EQ(first_node.endpoints.websocket, second_node.endpoints.websocket);
 }
 
+TEST_F(LowLevelE2E_Client, GetClusterIdentityBeforeLoginThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description",
+                   "Rejects get_cluster_identity before connect, after connect but before login, and after disconnect, "
+                   "and serves it once authenticated.");
+    iggy::ffi::Client *client = GetLoggedOutClient();
+
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+    ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
+    ASSERT_NO_THROW(client->get_cluster_identity(error_info));
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, GetClusterIdentityReturnsNameAndStableClusterUid) {
+    RecordProperty("description",
+                   "Returns the cluster name that cluster metadata reports, no geo origin and the same cluster uid on "
+                   "back-to-back calls from the default test server.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::ClusterMetadata metadata{};
+    iggy::ffi::ClusterIdentity first_identity{};
+    iggy::ffi::ClusterIdentity second_identity{};
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW({
+        metadata        = client->get_cluster_metadata(error_info);
+        first_identity  = client->get_cluster_identity(error_info);
+        second_identity = client->get_cluster_identity(error_info);
+    });
+
+    EXPECT_EQ(static_cast<std::string>(first_identity.name), static_cast<std::string>(metadata.name));
+    // The default test server sets no `[geo] origin`.
+    EXPECT_FALSE(first_identity.has_geo_origin);
+    EXPECT_TRUE(static_cast<std::string>(first_identity.geo_origin).empty());
+    // The login of this client already committed a metadata operation.
+    ASSERT_TRUE(first_identity.has_cluster_uid);
+    EXPECT_TRUE(first_identity.cluster_uid_lo != 0 || first_identity.cluster_uid_hi != 0);
+    ASSERT_TRUE(second_identity.has_cluster_uid);
+    EXPECT_EQ(first_identity.cluster_uid_lo, second_identity.cluster_uid_lo);
+    EXPECT_EQ(first_identity.cluster_uid_hi, second_identity.cluster_uid_hi);
+}
+
 TEST_F(LowLevelE2E_Client, PingSucceedsForNewConnection) {
     RecordProperty("description", "Successfully pings the server from a fresh unauthenticated client session.");
     iggy::ffi::Client *client = GetLoggedOutClient();

@@ -179,8 +179,8 @@ pub struct GatewayConfig {
     ///
     /// Client certificate user lookups get the same number of slots again, separate from these.
     pub max_concurrent_authentications: usize,
-    /// Whether a `Metadata` lookup of a missing topic creates it, and with how many partitions
-    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_*`). Off by default.
+    /// Whether a `Metadata` lookup of a missing topic creates it
+    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`). Off by default.
     pub auto_topic_creation: AutoTopicCreationConfig,
     /// This gateway's node id among `brokers` (`IGGY_KAFKA_NODE_ID`). Metadata names it as the
     /// leader of every partition.
@@ -702,7 +702,7 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
-        .with_auto_topic_creation(self.config.auto_topic_creation)?;
+        .with_auto_topic_creation(self.config.auto_topic_creation);
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
         }
@@ -986,6 +986,12 @@ impl CensusSource for ServingView {
             let (used, capacity) = bridge.fetch_slot_use();
             pools.push(PoolCensus {
                 pool: Pool::Fetch,
+                used,
+                capacity,
+            });
+            let (used, capacity) = bridge.record_wait_use();
+            pools.push(PoolCensus {
+                pool: Pool::RecordWait,
                 used,
                 capacity,
             });

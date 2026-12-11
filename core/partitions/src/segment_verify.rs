@@ -200,6 +200,7 @@ impl From<&SegmentRecord> for SegmentMetadata {
             max_timestamp: record.max_timestamp,
             size: record.size,
             hash: record.hash,
+            starts_after_gap: record.starts_after_gap,
         }
     }
 }
