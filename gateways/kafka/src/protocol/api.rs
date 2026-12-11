@@ -468,18 +468,10 @@ impl GatewayState {
 
     /// Turns on Kafka's `auto.create.topics.enable` behaviour for `Metadata` when `config` says
     /// so.
-    ///
-    /// # Errors
-    ///
-    /// [`KafkaProtocolError::InvalidConfig`](crate::error::KafkaProtocolError::InvalidConfig)
-    /// when creation is on and `config.partitions` is 0 or over Iggy's per-topic cap.
-    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Result<Self> {
-        self.auto_topic_creation = if config.enabled {
-            Some(AutoTopicCreator::new(config.partitions)?)
-        } else {
-            None
-        };
-        Ok(self)
+    #[must_use]
+    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Self {
+        self.auto_topic_creation = config.enabled.then(AutoTopicCreator::default);
+        self
     }
 
     /// Cancels the auto topic creations still running and waits up to `deadline` for them to
