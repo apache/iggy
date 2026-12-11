@@ -84,12 +84,12 @@ final class Partition {
     // Under Manual and Auto, the membership was lost, and another member can own the partition. It reads and hands
     // over nothing until a sync grants it again.
     boolean ungranted;
-    // After a lost membership, the next delivery starts the delivered, committed and counted positions again. Until
-    // then a checkpoint delivered before the loss still commits.
-    boolean restartsDelivery;
+    // The generation of the last recorded delivery. The first delivery of a later one starts the delivered, committed
+    // and counted positions again. Until then a checkpoint delivered before a lost membership still commits.
+    long deliveredGeneration;
     Checkpoint counted;
     Checkpoint stored;
-    // The last offset delivered when the membership was lost. No owner can store up to it after the partition left.
+    // The last offset delivered before the membership was lost. No owner can store up to it after the partition left.
     BigInteger deliveredAtLoss;
     long sinceStore;
 
@@ -116,13 +116,19 @@ final class Partition {
         fromRead = false;
         stopped = null;
         received = null;
-        restartsDelivery = true;
     }
 
-    /** The first delivery of a generation, or the first after a lost membership, starts the delivered positions. */
-    void startDelivery(BigInteger first) {
-        if (restartsDelivery) {
-            restartsDelivery = false;
+    /**
+     * Records a delivery from {@code first} to {@code last} that {@code readGeneration} of the partition read. The first
+     * delivery of a generation starts the positions again, and one of an earlier generation than the last changes
+     * nothing.
+     */
+    void deliver(BigInteger first, Checkpoint last, long readGeneration) {
+        if (readGeneration < deliveredGeneration) {
+            return;
+        }
+        if (readGeneration > deliveredGeneration) {
+            deliveredGeneration = readGeneration;
             firstDelivered = null;
             committed = null;
             counted = null;
@@ -132,6 +138,11 @@ final class Partition {
         }
         if (firstDelivered == null) {
             firstDelivered = first;
+        }
+        delivered = last;
+        if (readGeneration < generation) {
+            // The membership was lost before this record.
+            deliveredAtLoss = last.offset();
         }
     }
 }

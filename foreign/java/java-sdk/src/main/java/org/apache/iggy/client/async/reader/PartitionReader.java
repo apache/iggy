@@ -267,13 +267,12 @@ public final class PartitionReader implements AutoCloseable {
         return waitForBatch(Function.identity(), false);
     }
 
-    /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
-    CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
+    /** Records a message that {@code generation} read and a consumer handed over, unless an earlier assignment read it. */
+    CompletableFuture<Void> deliverMessage(Checkpoint checkpoint, long generation) {
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
-                partition.startDelivery(checkpoint.offset());
-                partition.delivered = checkpoint;
+                partition.deliver(checkpoint.offset(), checkpoint, generation);
             }
             return null;
         });
@@ -1741,8 +1740,7 @@ public final class PartitionReader implements AutoCloseable {
 
     private void delivered(Partition partition, PolledMessages batch) {
         Checkpoint last = batch.checkpoint().orElseThrow();
-        partition.startDelivery(batch.messages().get(0).header().offset());
-        partition.delivered = last;
+        partition.deliver(batch.messages().get(0).header().offset(), last, partition.generation);
         CommitAfter after = autoCommit.map(AutoCommit::after).orElse(CommitAfter.MARKED);
         if (after == CommitAfter.DELIVERY) {
             count(partition, last, batch.messages().size(), true);

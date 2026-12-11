@@ -205,11 +205,7 @@ class IggyConsumerRevocationTest {
     @Test
     void shouldStoreACommitBelowTheFirstDeliveryOfTheLostMembership() throws Exception {
         FakeTransport transport = new FakeTransport(true);
-        IggyConsumer consumer = IggyConsumer.build(PartitionReader.builder(transport)
-                        .start(PollingStrategy.offset(BigInteger.TEN))
-                        .options(MANUAL)
-                        .retryInterval(RETRY_INTERVAL))
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        IggyConsumer consumer = member(transport, PollingStrategy.offset(BigInteger.TEN), MANUAL);
         try {
             assignment(transport, 1L);
             transport.nextRead().answer(section(1, 10));
@@ -225,6 +221,40 @@ class IggyConsumerRevocationTest {
             consumer.commit(rejoined.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(transport.stores).containsExactly(new FakeTransport.Store(1, 0));
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** A delivery can wait behind the loss in the reader. It must not start the positions of the new membership. */
+    @Test
+    void shouldStoreACommitBelowADeliveryQueuedBehindTheMembershipLoss() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, PollingStrategy.offset(BigInteger.TEN), MANUAL);
+        try {
+            deliverBehindMembershipLoss(transport, consumer);
+
+            CompletableFuture<ReceivedMessage> next = consumer.next();
+            nextReadOf(transport, 1L).answer(section(1, 0));
+            ReceivedMessage rejoined = next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            consumer.commit(rejoined.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.stores).containsExactly(new FakeTransport.Store(1, 0));
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldStoreACommitOfADeliveryQueuedBehindTheMembershipLoss() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = member(transport, PollingStrategy.offset(BigInteger.TEN), MANUAL);
+        try {
+            ReceivedMessage queued = deliverBehindMembershipLoss(transport, consumer);
+
+            consumer.commit(queued.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.stores).containsExactly(new FakeTransport.Store(1, 11));
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
@@ -299,8 +329,15 @@ class IggyConsumerRevocationTest {
     }
 
     private static IggyConsumer member(FakeTransport transport, PollOptions options) throws Exception {
-        return IggyConsumer.build(
-                        PartitionReader.builder(transport).options(options).retryInterval(RETRY_INTERVAL))
+        return member(transport, PollingStrategy.next(), options);
+    }
+
+    private static IggyConsumer member(FakeTransport transport, PollingStrategy start, PollOptions options)
+            throws Exception {
+        return IggyConsumer.build(PartitionReader.builder(transport)
+                        .start(start)
+                        .options(options)
+                        .retryInterval(RETRY_INTERVAL))
                 .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
@@ -320,6 +357,28 @@ class IggyConsumerRevocationTest {
                 transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(replacement).as("the reader syncs again after its join").isNotNull();
         return replacement;
+    }
+
+    /**
+     * Takes offset 11 so that the reader records its delivery only after it lost the membership, then grants the
+     * partition again. The callback runs on the reader loop, which queues the loss before the delivery.
+     */
+    private static ReceivedMessage deliverBehindMembershipLoss(FakeTransport transport, IggyConsumer consumer)
+            throws Exception {
+        assignment(transport, 1L);
+        FakeTransport.Read read = transport.nextRead();
+        CompletableFuture<Optional<ConsumerGroupAssignment>> sync =
+                transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(sync).as("the reader reads its assignment").isNotNull();
+        CompletableFuture<ReceivedMessage> queued = consumer.next().thenCompose(first -> {
+            sync.complete(Optional.empty());
+            return consumer.next();
+        });
+        read.answer(section(1, 10, 11));
+        assertMessage(queued, 1, 11);
+        nextReadOf(transport, 1L).answer(section(1, 12));
+        assignment(transport, 1L);
+        return queued.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     private static void assertPolled(IggyConsumer consumer, long partition, long offset) {

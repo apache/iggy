@@ -399,7 +399,7 @@ public final class IggyConsumer {
                 batch.messages().get(at),
                 checkpoint,
                 at == batch.messages().size() - 1);
-        reader.deliverMessage(checkpoint);
+        reader.deliverMessage(checkpoint, next.generation);
         if (after == CommitAfter.DELIVERY) {
             reader.countDelivered(checkpoint, 1, message.endsBatch());
         }
