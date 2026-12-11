@@ -92,7 +92,17 @@ warnings = "deny"
 [workspace.dependencies]
 actix-cors = "0.7.2"
 actix-files = "0.7.3"
-actix-web = "4.18.1"
+# The benchmark dashboard does not use Actix's cookie support.
+actix-web = { version = "4.18.1", default-features = false, features = [
+    "compat",
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "http2",
+    "macros",
+    "unicode",
+    "ws",
+] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 aes-gcm-siv = { version = "0.12.1", features = ["zeroize"] }
 ahash = { version = "0.8.12", features = ["serde"] }
