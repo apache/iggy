@@ -146,7 +146,7 @@ IGGY_ROOT_USERNAME=iggy
 IGGY_ROOT_PASSWORD=iggy
 ```
 
-Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. The repository ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), a real two-node cluster used by the BDD suites.
+Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. Release `server-0.10.0` ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), the real two-node cluster that the BDD suites of that release used.
 
 ### Clients outside the Docker network
 

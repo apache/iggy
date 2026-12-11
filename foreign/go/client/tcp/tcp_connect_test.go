@@ -244,6 +244,27 @@ func singleNodeHandler(t *testing.T, address func() string) func(int, int, reque
 	}
 }
 
+// listenLeaderAndFollower starts a leader and a follower. The follower
+// completes the sign-in (the server forwards the register to the primary) and
+// only then reports the leader elsewhere.
+func listenLeaderAndFollower(t *testing.T) (leader, follower *testListener) {
+	t.Helper()
+	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
+	follower = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.code() == uint32(command.BindSessionCode):
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 512)
+		default:
+			return replyFrame(vsr.OperationNonReplicated, nil)
+		}
+	})
+	return leader, follower
+}
+
 func TestConnect_SignsInAndThenSettlesLeadership(t *testing.T) {
 	var server *testListener
 	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
@@ -298,23 +319,7 @@ func TestConnect_SendsNothingWithoutAutoLogin(t *testing.T) {
 }
 
 func TestConnect_RedirectsToTheLeaderAfterSigningIn(t *testing.T) {
-	var leader *testListener
-	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
-
-	// The follower completes the sign-in (the server forwards the register to
-	// the primary) and only then reports the leader elsewhere.
-	follower := listenVSR(t, nil, func(_, _ int, read request) []byte {
-		switch {
-		case read.code() == uint32(command.BindSessionCode):
-			return bindReplyFrame(7, read.sessionID())
-		case read.code() == uint32(command.GetClusterMetadataCode):
-			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
-		case read.operation() == vsr.OperationRegister:
-			return registerReplyFrame(7, 512)
-		default:
-			return replyFrame(vsr.OperationNonReplicated, nil)
-		}
-	})
+	leader, follower := listenLeaderAndFollower(t)
 
 	client := newDialingClient(t, follower.address(),
 		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
@@ -336,20 +341,7 @@ func TestConnect_RedirectsToTheLeaderAfterSigningIn(t *testing.T) {
 }
 
 func TestLoginUser_ReportsTheLeaderOnReturnAndClosesCleanly(t *testing.T) {
-	var leader *testListener
-	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
-	follower := listenVSR(t, nil, func(_, _ int, read request) []byte {
-		switch {
-		case read.code() == uint32(command.BindSessionCode):
-			return bindReplyFrame(7, read.sessionID())
-		case read.code() == uint32(command.GetClusterMetadataCode):
-			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
-		case read.operation() == vsr.OperationRegister:
-			return registerReplyFrame(7, 512)
-		default:
-			return replyFrame(vsr.OperationNonReplicated, nil)
-		}
-	})
+	leader, follower := listenLeaderAndFollower(t)
 
 	client := newDialingClient(t, follower.address())
 	require.NoError(t, client.Connect(context.Background()))

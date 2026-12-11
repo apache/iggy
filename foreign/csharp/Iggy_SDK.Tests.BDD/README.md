@@ -8,6 +8,8 @@ the bdd test suite has no defaults and fails when any of these is missing:
 
 - `IGGY_TCP_ADDRESS="host:port"` - server address
 - `IGGY_ROOT_USERNAME` / `IGGY_ROOT_PASSWORD` - root credentials
+- `IGGY_TCP_ADDRESS_NO_QUORUM` - a node that cannot reach quorum, session contract scenarios only.
+  [/bdd/docker-compose.no-quorum.yml](../../../bdd/docker-compose.no-quorum.yml) shows how to start one
 
 ## Run (recommended)
 

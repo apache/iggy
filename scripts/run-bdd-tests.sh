@@ -18,18 +18,6 @@
 
 set -Eeuo pipefail
 
-COVERAGE=0
-ARGS=()
-for arg in "$@"; do
-  case "$arg" in
-    --coverage) COVERAGE=1 ;;
-    *) ARGS+=("$arg") ;;
-  esac
-done
-
-SDK="${ARGS[0]:-all}"
-FEATURE="${ARGS[1]:-all}"
-
 log(){ printf "%b\n" "$*"; }
 
 usage(){
@@ -46,6 +34,28 @@ usage(){
   log "  $0 rust basic_messaging         # run only basic_messaging for Rust"
   log "  $0 --coverage go basic_messaging"
 }
+
+COVERAGE=0
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    --coverage) COVERAGE=1 ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+
+SDK="${ARGS[0]:-all}"
+FEATURE="${ARGS[1]:-all}"
+
+# Checked before the cleanup trap, which removes the volumes of every BDD run.
+case "$SDK" in
+  rust|python|php|go|go-race|node|csharp|java|cpp|swift|all|clean) ;;
+  *)
+    log "❌ Unknown SDK: ${SDK}"
+    usage
+    exit 2 ;;
+esac
 
 case "$FEATURE" in
   basic_messaging|raw_command|session_contract|stream_options|metadata_changes|deferred_polling|all) ;;
@@ -66,11 +76,7 @@ ALL_COMPOSE_FILES=(
   -f docker-compose.coverage.yml
 )
 
-COMPOSE_FILES=(-f docker-compose.yml)
-case "$FEATURE" in
-  basic_messaging|raw_command|session_contract|stream_options|metadata_changes|deferred_polling|all)
-    COMPOSE_FILES+=(-f docker-compose.server.yml) ;;
-esac
+COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.server.yml)
 case "$FEATURE" in
   session_contract|all)
     COMPOSE_FILES+=(-f docker-compose.no-quorum.yml) ;;
@@ -94,28 +100,8 @@ if [ "$COVERAGE" = "1" ]; then
   log "📊 Coverage collection enabled → reports will be in ./reports/"
 fi
 
-unsupported(){
-  local feature="$1" svc="$2"
-  if [ "$SDK" = "all" ]; then
-    log "⚠️ skipping ${svc%-bdd} (does not support ${feature})"
-    return 0
-  else
-    log "❌ ${SDK} does not support feature '${feature}'"
-    return 1
-  fi
-}
-
 run_suite(){
   local svc="$1" emoji="$2" label="$3"
-  if [ "$FEATURE" = "deferred_polling" ]; then
-    case "$svc" in
-      rust-bdd|python-bdd|php-bdd|cpp-bdd|swift-bdd|go-bdd|node-bdd|csharp-bdd|java-bdd) ;;
-      *)
-        unsupported "$FEATURE" "$svc" || return 1
-        return 0 ;;
-    esac
-  fi
-
   log "${emoji} ${label}..."
   local code=0
   docker compose "${COMPOSE_FILES[@]}" \
@@ -159,10 +145,6 @@ case "$SDK" in
   clean)
     cleanup
     exit 0 ;;
-  *)
-    log "❌ Unknown SDK: ${SDK}"
-    usage
-    exit 2 ;;
 esac
 
 log "✅ BDD tests completed for: sdk=${SDK}  feature=${FEATURE}"

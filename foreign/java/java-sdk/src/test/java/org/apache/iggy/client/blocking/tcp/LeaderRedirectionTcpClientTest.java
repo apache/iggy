@@ -20,29 +20,49 @@
 package org.apache.iggy.client.blocking.tcp;
 
 import org.apache.iggy.client.BaseIntegrationTest;
+import org.apache.iggy.cluster.ClusterNode;
+import org.apache.iggy.cluster.ClusterNodeRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+
+import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Runs only in the two-node cluster lane of CI, which names the TCP port of the follower. There the
- * server of {@link #serverTcpPort()} leads the cluster.
+ * Runs only in the two-node cluster lane of CI, which sets {@code EXTERNAL_CLUSTER}. Either node can
+ * lead when the test starts, so the test reads the roles from the cluster metadata first.
  */
-@EnabledIfEnvironmentVariable(named = "EXTERNAL_FOLLOWER_TCP_PORT", matches = "\\d+")
+@EnabledIfEnvironmentVariable(named = "EXTERNAL_CLUSTER", matches = "true")
 class LeaderRedirectionTcpClientTest extends BaseIntegrationTest {
 
     @Test
     void givenClientOfFollowerWhenSigningInShouldReportLeaderOnReturnAndCloseCleanly() {
-        var followerPort = Integer.parseInt(System.getenv("EXTERNAL_FOLLOWER_TCP_PORT"));
-        var client =
-                IggyTcpClient.builder().host(serverHost()).port(followerPort).build();
-        client.connect();
+        List<ClusterNode> nodes;
+        try (var observer =
+                IggyTcpClient.builder().host(serverHost()).port(serverTcpPort()).build()) {
+            observer.connect();
+            observer.users().login("iggy", "iggy");
+            nodes = observer.system().getClusterMetadata().nodes();
+        }
+        var leaderPort = tcpPort(nodes, ClusterNodeRole.Leader);
+        var followerPort = tcpPort(nodes, ClusterNodeRole.Follower);
 
-        client.users().login("iggy", "iggy");
+        try (var client =
+                IggyTcpClient.builder().host(serverHost()).port(followerPort).build()) {
+            client.connect();
+            client.users().login("iggy", "iggy");
 
-        assertThat(client.getConnectionInfo().port()).isEqualTo(serverTcpPort());
-        client.system().ping();
-        client.close();
+            assertThat(client.getConnectionInfo().port()).isEqualTo(leaderPort);
+            var stream = client.streams().createStream("leader-redirection-" + UUID.randomUUID());
+            client.streams().deleteStream(stream.id());
+        }
+    }
+
+    private static int tcpPort(List<ClusterNode> nodes, ClusterNodeRole role) {
+        var matching = nodes.stream().filter(node -> node.role() == role).toList();
+        assertThat(matching).hasSize(1);
+        return matching.get(0).endpoints().tcp();
     }
 }
