@@ -18,7 +18,7 @@
 use derive_more::Display;
 
 /// The state of the client.
-#[derive(Debug, Copy, Clone, PartialEq, Display)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Display)]
 pub enum ClientState {
     /// The client is shutdown.
     #[display("shutdown")]

@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The handover machine, which moves a partition group from one
+//! configuration of replicas to another.
+//!
+//! The source primary drains the writes it accepted and commits a
+//! [`GroupCut`], the last command of the source configuration. The target
+//! replicas enter the target configuration from the cut, and the first
+//! target primary commits a [`GroupConfirm`], the first command of the
+//! target configuration.
+
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -41,8 +50,10 @@ mod tests;
 /// The handover machine's id in snapshots, stable within a storage format.
 pub const HANDOVER_MACHINE: MachineId = MachineId(5);
 
+/// The command kind of a [`GroupCut`], stable within a storage format.
 pub const CUT_GROUP: CommandKind = CommandKind(10);
 
+/// The command kind of a [`GroupConfirm`], stable within a storage format.
 pub const CONFIRM_GROUP: CommandKind = CommandKind(11);
 
 /// How long the source primary waits for accepted work to settle before it
@@ -62,6 +73,8 @@ pub const CONFIRM_PAYLOAD_SIZE: usize = 2 * size_of::<u64>();
 pub struct GroupCut {
     /// The metadata op that authorized the transition, its identity.
     pub authorized_op: u64,
+    /// The epoch of the source configuration, which the cut ends. The group
+    /// refuses a cut whose source epoch is not the epoch it runs.
     pub source_epoch: ConfigurationEpoch,
     /// The target voters in member order, each bound to its disk.
     pub target: GroupConfiguration,
@@ -70,6 +83,9 @@ pub struct GroupCut {
 }
 
 impl GroupCut {
+    /// The command payload: `authorized_op`, the source and target epochs,
+    /// `designated` and the member count, then the node id and the storage
+    /// incarnation of each target member, little-endian.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let members = self.target.members();
@@ -87,6 +103,8 @@ impl GroupCut {
         payload
     }
 
+    /// The confirmation that the first primary of the target commits for
+    /// this cut.
     #[must_use]
     pub const fn confirm(&self) -> GroupConfirm {
         GroupConfirm {
@@ -95,8 +113,10 @@ impl GroupCut {
         }
     }
 
+    /// The node id of the target's first primary.
+    #[cfg(test)]
     #[must_use]
-    pub fn designated_node(&self) -> u8 {
+    pub(crate) fn designated_node(&self) -> u8 {
         self.target.members().nodes()[usize::from(self.designated)]
     }
 }
@@ -109,7 +129,7 @@ impl TryFrom<&[u8]> for GroupCut {
             kind: CUT_GROUP,
             length: payload.len(),
         };
-        let (fixed, members) = payload.split_at_checked(CUT_FIXED_SIZE).ok_or(malformed)?;
+        let (fixed, member_bytes) = payload.split_at_checked(CUT_FIXED_SIZE).ok_or(malformed)?;
         let read = |at: usize| u64::from_le_bytes(fixed[at..at + 8].try_into().unwrap_or([0; 8]));
         let authorized_op = read(0);
         let source_epoch = ConfigurationEpoch::from(read(8));
@@ -119,12 +139,12 @@ impl TryFrom<&[u8]> for GroupCut {
         if count == 0
             || count > REPLICAS_MAX
             || usize::from(designated) >= count
-            || members.len() != count * CUT_MEMBER_SIZE
+            || member_bytes.len() != count * CUT_MEMBER_SIZE
             || target_epoch <= source_epoch
         {
             return Err(malformed);
         }
-        let (nodes, incarnations): (Vec<u8>, Vec<StorageIncarnation>) = members
+        let (nodes, incarnations): (Vec<u8>, Vec<StorageIncarnation>) = member_bytes
             .as_chunks::<CUT_MEMBER_SIZE>()
             .0
             .iter()
@@ -153,11 +173,17 @@ impl TryFrom<&[u8]> for GroupCut {
 /// quorum proves enough targets entered with the source history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupConfirm {
+    /// The metadata op that authorized the transition, the same as in the
+    /// cut it confirms.
     pub authorized_op: u64,
+    /// The epoch of the target configuration, which the group runs once the
+    /// confirmation applies.
     pub target_epoch: ConfigurationEpoch,
 }
 
 impl GroupConfirm {
+    /// The command payload: `authorized_op` and `target_epoch`,
+    /// little-endian.
     #[must_use]
     pub fn encode(&self) -> [u8; CONFIRM_PAYLOAD_SIZE] {
         let mut payload = [0; CONFIRM_PAYLOAD_SIZE];
@@ -189,8 +215,8 @@ impl TryFrom<&[u8]> for GroupConfirm {
 /// A handover command payload that does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandoverDecodeError {
-    pub kind: CommandKind,
-    pub length: usize,
+    kind: CommandKind,
+    length: usize,
 }
 
 impl fmt::Display for HandoverDecodeError {
@@ -212,9 +238,12 @@ pub enum HandoverEntryError {
     NoOpenCut,
     /// This replica already left the source configuration.
     NotInSource {
+        /// The configuration epoch this replica runs.
         installed: ConfigurationEpoch,
+        /// The epoch of the source configuration, which the cut ends.
         source: ConfigurationEpoch,
     },
+    /// Consensus refused to enter the target configuration.
     Consensus(EntryError),
 }
 
@@ -242,7 +271,9 @@ impl std::error::Error for HandoverEntryError {}
 /// A cut the group committed, with the op it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedCut {
+    /// The op of the group's log that holds the cut.
     pub op: u64,
+    /// The cut as its command carried it.
     pub cut: GroupCut,
 }
 
@@ -268,11 +299,14 @@ impl Handover {
         self.cut.filter(|_| !self.confirmed)
     }
 
+    /// The latest committed cut, confirmed or not. `None` before the first
+    /// cut of the group.
     #[must_use]
     pub const fn last_cut(&self) -> Option<AppliedCut> {
         self.cut
     }
 
+    /// The latest committed cut, once a target confirmed it.
     #[must_use]
     pub fn confirmed_cut(&self) -> Option<AppliedCut> {
         self.cut.filter(|_| self.confirmed)
@@ -433,7 +467,7 @@ where
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Option<&'static str> {
-        self.handover()?;
+        let _: &Handover = self.handover()?;
         let command = (message.header().operation == Operation::StateMachineCommand)
             .then(|| MachineCommand::decode(message.body()).ok())
             .flatten();
@@ -472,6 +506,9 @@ where
         self.handover_drain = None;
     }
 
+    /// When the drain that [`Self::begin_handover_drain`] began gives up, on
+    /// the bus's monotonic clock: the cut is refused from then on. `None`
+    /// while no drain runs.
     #[must_use]
     pub const fn handover_drain_deadline(&self) -> Option<Instant> {
         self.handover_drain
@@ -511,6 +548,9 @@ where
         }
     }
 
+    /// The confirmed cut, for this copy to report to metadata as its witness.
+    /// `None` until the group confirms its cut, and while
+    /// [`Self::history_is_busy`] or [`Self::read_history_is_changing`].
     #[must_use]
     pub fn witnessed_cut(&self) -> Option<AppliedCut> {
         if self.history_is_busy() || self.read_history_is_changing() {

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - `stream_id` - unique stream ID (numeric or name).
 /// - `topic_id` - unique topic ID (numeric or name).
 /// - `partitions_count` - number of partitions in the topic to create, max value is 1000.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct CreatePartitions {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]
@@ -40,7 +40,7 @@ pub struct CreatePartitions {
 
 impl Default for CreatePartitions {
     fn default() -> Self {
-        CreatePartitions {
+        Self {
             stream_id: Identifier::default(),
             topic_id: Identifier::default(),
             partitions_count: 1,

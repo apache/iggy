@@ -127,10 +127,10 @@ pub async fn delete_orphan<S: ObjectStore>(
     }
     let OrphanProgress {
         deleting,
-        after,
+        after: resume_after,
         mut check,
     } = progress;
-    let listed = list_orphan(store, layout, prefix, guard, after, &mut check).await?;
+    let listed = list_orphan(store, layout, prefix, guard, resume_after, &mut check).await?;
     let manifest_key = layout.manifest_key(prefix);
     if listed.next.is_none()
         && let Some(modified) = listed_at(store, &manifest_key).await?
@@ -271,6 +271,11 @@ async fn listed_at<S: ObjectStore>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
@@ -436,7 +441,11 @@ mod tests {
         for _ in 0..64 {
             match turn(store, guard, progress) {
                 OrphanDelete::Continues(next) => progress = next,
-                ended => return ended,
+                ended @ (OrphanDelete::Refused(_)
+                | OrphanDelete::Unfinished
+                | OrphanDelete::Deleted) => {
+                    return ended;
+                }
             }
         }
         panic!("the delete of an orphan did not end");
@@ -596,7 +605,11 @@ mod tests {
             ));
             match done {
                 OrphanDelete::Continues(next) => progress = next,
-                ended => break ended,
+                ended @ (OrphanDelete::Refused(_)
+                | OrphanDelete::Unfinished
+                | OrphanDelete::Deleted) => {
+                    break ended;
+                }
             }
         };
 
@@ -786,7 +799,9 @@ mod tests {
                     claim,
                     newest: SystemTime::now() + Duration::from_hours(2),
                 },
-                _ => open_guard(claim),
+                OrphanRefusal::IdentityChanged
+                | OrphanRefusal::LongTerm
+                | OrphanRefusal::TopicObject => open_guard(claim),
             };
 
             let deleted = delete_in_turns(&store, &guard);

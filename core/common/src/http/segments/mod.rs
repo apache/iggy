@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that deletes segments from a partition.
 pub mod delete_segments;

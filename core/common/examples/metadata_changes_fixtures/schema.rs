@@ -49,9 +49,9 @@ use iggy_common::{
     DEFAULT_METADATA_CHANGES_LIMIT, GlobalPermissions, HeaderKey, HeaderValue, IggyError,
     IggyTimestamp, MAX_METADATA_CHANGES_LIMIT, METADATA_CHANGE_CURSOR_PREFIX,
     METADATA_CURRENT_PAGE_TOKEN_PREFIX, MetadataChangeClass, MetadataChangeCursor,
-    MetadataChangeGroup, MetadataChangeKind, MetadataChangePhase, MetadataChangeRecord,
-    MetadataChangeStart, MetadataChangeStatus, MetadataChanges, MetadataChangesQuery,
-    MetadataCurrentItem, MetadataCurrentPageToken, MetadataMemberLeftReason,
+    MetadataChangeGroup, MetadataChangeGroups, MetadataChangeKind, MetadataChangePhase,
+    MetadataChangeRecord, MetadataChangeStart, MetadataChangeStatus, MetadataChanges,
+    MetadataChangesQuery, MetadataCurrentItem, MetadataCurrentPageToken, MetadataMemberLeftReason,
     MetadataPermissionsUpdatedReason, MetadataSessionClosedReason, MetadataTokenDeletedReason,
     OptionKey, OptionValue, Permissions, ResourceOptions, StreamPermissions, TopicPermissions,
 };
@@ -334,7 +334,7 @@ pub fn build() -> FixtureResult<MetadataChangesFixture> {
         page_tokens,
         requests,
         responses,
-        large_values: large_values_vector()?,
+        large_values: large_values_vector(),
         refused: refused_vectors()?,
     })
 }
@@ -496,14 +496,14 @@ fn codes<T: Copy>(
     values.map(|value| (name(value), code(value))).collect()
 }
 
-fn stream_key() -> WireStreamKey {
+const fn stream_key() -> WireStreamKey {
     WireStreamKey {
         stream_id: 3,
         stream_created_op: 4121,
     }
 }
 
-fn topic_key() -> WireTopicKey {
+const fn topic_key() -> WireTopicKey {
     WireTopicKey {
         stream: stream_key(),
         topic_id: 0,
@@ -511,7 +511,7 @@ fn topic_key() -> WireTopicKey {
     }
 }
 
-fn user_key() -> WireUserKey {
+const fn user_key() -> WireUserKey {
     WireUserKey {
         user_id: 7,
         user_created_at: 1_760_300_000_000_000,
@@ -557,7 +557,7 @@ fn topic_options() -> FixtureResult<WireChangeOptions> {
     ]))
 }
 
-fn empty_options() -> WireChangeOptions {
+const fn empty_options() -> WireChangeOptions {
     WireChangeOptions::Readable {
         explicit: WireOptions::empty(),
         derived: WireOptions::empty(),
@@ -609,8 +609,18 @@ fn wire_record(
     }
 }
 
-fn change_cases() -> FixtureResult<Vec<(&'static str, WireMetadataChange, Option<u32>)>> {
-    let token_name = || name("ci-token");
+/// Name, change and the actor user id of one record.
+type ChangeCase = (&'static str, WireMetadataChange, Option<u32>);
+
+fn change_cases() -> FixtureResult<Vec<ChangeCase>> {
+    let mut cases = stream_and_topic_change_cases()?;
+    cases.extend(consumer_group_change_cases()?);
+    cases.extend(user_change_cases()?);
+    Ok(cases)
+}
+
+/// Changes of streams, topics and partitions.
+fn stream_and_topic_change_cases() -> FixtureResult<Vec<ChangeCase>> {
     Ok(vec![
         (
             "stream_created",
@@ -694,6 +704,12 @@ fn change_cases() -> FixtureResult<Vec<(&'static str, WireMetadataChange, Option
             }),
             Some(4),
         ),
+    ])
+}
+
+/// Changes of consumer groups and their members.
+fn consumer_group_change_cases() -> FixtureResult<Vec<ChangeCase>> {
+    Ok(vec![
         (
             "consumer_group_created",
             WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
@@ -759,6 +775,13 @@ fn change_cases() -> FixtureResult<Vec<(&'static str, WireMetadataChange, Option
             }),
             None,
         ),
+    ])
+}
+
+/// Changes of users, their tokens and their sessions.
+fn user_change_cases() -> FixtureResult<Vec<ChangeCase>> {
+    let token_name = || name("ci-token");
+    Ok(vec![
         (
             "user_created_with_permissions",
             WireMetadataChange::UserCreated(WireUserBody {
@@ -1196,7 +1219,8 @@ fn request_vectors() -> FixtureResult<Vec<RequestVector>> {
         .into_iter()
         .map(|(case, input)| {
             let query = input.query()?;
-            query.validate()?;
+            // Only the verdict counts: each vector is a query that a server serves.
+            let _: MetadataChangeGroups = query.validate()?;
             let request = GetMetadataChangesRequest::from(&query);
             let http_query = query
                 .http_query_pairs()
@@ -1340,7 +1364,7 @@ fn response_vectors(
     ])
 }
 
-fn large_values_vector() -> FixtureResult<LargeValuesVector> {
+fn large_values_vector() -> LargeValuesVector {
     let client_id = u128::MAX - 1;
     let change = WireMetadataChange::SessionRegistered(WireSessionBody {
         user: WireUserKey {
@@ -1353,7 +1377,7 @@ fn large_values_vector() -> FixtureResult<LargeValuesVector> {
     let mut record = wire_record(&change, ABOVE_2_POW_53 + 2, u32::MAX, Some(u32::MAX));
     record.checksum = u128::MAX;
     record.timestamp = u64::MAX;
-    Ok(LargeValuesVector {
+    LargeValuesVector {
         record_hex: record_hex(&record),
         op: record.op.to_string(),
         ordinal: record.ordinal,
@@ -1362,10 +1386,28 @@ fn large_values_vector() -> FixtureResult<LargeValuesVector> {
         user_created_at: ABOVE_2_POW_53.to_string(),
         session: (ABOVE_2_POW_53 + 1).to_string(),
         client_id: format!("{client_id:032x}"),
-    })
+    }
 }
 
 fn refused_vectors() -> FixtureResult<RefusedVectors> {
+    let non_canonical_cursor = WireMetadataChangeCursor {
+        log_id: LOG_ID,
+        op: 0,
+        checksum: 1,
+        ordinal: 0,
+    };
+    Ok(RefusedVectors {
+        cursors: refused_cursors(&non_canonical_cursor),
+        page_tokens: refused_page_tokens()?,
+        record_bodies: refused_record_bodies()?,
+        requests: refused_requests(&non_canonical_cursor),
+        responses: refused_responses()?,
+        queries: refused_queries(),
+        http_queries: refused_http_queries(),
+    })
+}
+
+fn refused_cursors(non_canonical_cursor: &WireMetadataChangeCursor) -> Vec<RefusedText> {
     let valid_cursor = MetadataChangeCursor {
         log_id: LOG_ID,
         op: 4187,
@@ -1374,12 +1416,6 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
     }
     .to_string();
     let encoded = &valid_cursor[4..];
-    let non_canonical_cursor = WireMetadataChangeCursor {
-        log_id: LOG_ID,
-        op: 0,
-        checksum: 1,
-        ordinal: 0,
-    };
     let cursors = vec![
         ("wrong_prefix", format!("mc2_{encoded}")),
         ("missing_prefix", encoded.to_owned()),
@@ -1394,10 +1430,20 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
             "op_zero_with_checksum",
             format!(
                 "mc1_{}",
-                base64_url(&WireMetadataChangeCursor::to_bytes(&non_canonical_cursor))
+                base64_url(&WireMetadataChangeCursor::to_bytes(non_canonical_cursor))
             ),
         ),
     ];
+    cursors
+        .into_iter()
+        .map(|(case, text)| RefusedText {
+            case: case.to_owned(),
+            text,
+        })
+        .collect()
+}
+
+fn refused_page_tokens() -> FixtureResult<Vec<RefusedText>> {
     let valid_token = page_token(
         WireMetadataChangeGroup::Streams,
         0b1,
@@ -1434,6 +1480,16 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
         ("empty", "cs1_".to_owned()),
     ];
 
+    Ok(page_tokens
+        .into_iter()
+        .map(|(case, text)| RefusedText {
+            case: case.to_owned(),
+            text,
+        })
+        .collect())
+}
+
+fn refused_record_bodies() -> FixtureResult<Vec<RefusedBody>> {
     let records = change_cases()?;
     let body = |case: &str| -> FixtureResult<(WireMetadataChange, Vec<u8>)> {
         let (_, change, _) = records
@@ -1454,7 +1510,7 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
     unsorted_ids[first_id..first_id + 4].copy_from_slice(&9u32.to_le_bytes());
     let (stream_created, stream_body) = body("stream_created")?;
     let (session, session_body) = body("session_registered")?;
-    let record_bodies = vec![
+    Ok(vec![
         RefusedBody {
             case: "unknown_member_left_reason".to_owned(),
             group: member_left.group().as_u8(),
@@ -1491,8 +1547,10 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
             kind: session.kind().as_u8(),
             body_hex: hex::encode(&session_body[..session_body.len() - 1]),
         },
-    ];
+    ])
+}
 
+fn refused_requests(non_canonical_cursor: &WireMetadataChangeCursor) -> Vec<RefusedHex> {
     let earliest = GetMetadataChangesRequest::from(&MetadataChangesQuery::default())
         .to_bytes()
         .to_vec();
@@ -1503,11 +1561,11 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
     let mut unknown_start = earliest;
     unknown_start[0] = 4;
     let mut non_canonical_after = vec![WireMetadataChangeStartMode::After.as_u8()];
-    non_canonical_after.extend(WireMetadataChangeCursor::to_bytes(&non_canonical_cursor));
+    non_canonical_after.extend(WireMetadataChangeCursor::to_bytes(non_canonical_cursor));
     non_canonical_after.extend([0, 0]);
     non_canonical_after.extend(DEFAULT_METADATA_CHANGES_LIMIT.to_le_bytes());
     non_canonical_after.extend([0, 0, 0]);
-    let requests = vec![
+    vec![
         RefusedHex {
             case: "cursor_bytes_without_after".to_owned(),
             hex: hex::encode(&cursor_without_after),
@@ -1524,8 +1582,10 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
             case: "non_canonical_cursor".to_owned(),
             hex: hex::encode(&non_canonical_after),
         },
-    ];
+    ]
+}
 
+fn refused_responses() -> FixtureResult<Vec<RefusedHex>> {
     let items_in_changes_phase = GetMetadataChangesResponse {
         status: WireMetadataChangeStatus::Ok,
         phase: WireMetadataChangePhase::Changes,
@@ -1546,7 +1606,7 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
     .to_vec();
     let mut unknown_status = items_in_changes_phase.clone();
     unknown_status[0] = 4;
-    let responses = vec![
+    Ok(vec![
         RefusedHex {
             case: "items_in_changes_phase".to_owned(),
             hex: hex::encode(&items_in_changes_phase),
@@ -1555,9 +1615,11 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
             case: "unknown_status".to_owned(),
             hex: hex::encode(&unknown_status),
         },
-    ];
+    ])
+}
 
-    let queries = vec![
+fn refused_queries() -> Vec<RefusedQuery> {
+    vec![
         (
             "limit_zero",
             QueryInput {
@@ -1616,8 +1678,17 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
                 ..QueryInput::new("current")
             },
         ),
-    ];
-    let http_queries = vec![
+    ]
+    .into_iter()
+    .map(|(case, input)| RefusedQuery {
+        case: case.to_owned(),
+        input,
+    })
+    .collect()
+}
+
+fn refused_http_queries() -> Vec<RefusedHttpQuery> {
+    vec![
         ("no_start", "groups=streams"),
         ("from_and_after", "from=earliest&after=mc1_x"),
         ("unknown_from", "from=newest"),
@@ -1636,40 +1707,13 @@ fn refused_vectors() -> FixtureResult<RefusedVectors> {
             "token_without_current",
             "from=latest&current_after=cs1_AAAA",
         ),
-    ];
-    Ok(RefusedVectors {
-        cursors: cursors
-            .into_iter()
-            .map(|(case, text)| RefusedText {
-                case: case.to_owned(),
-                text,
-            })
-            .collect(),
-        page_tokens: page_tokens
-            .into_iter()
-            .map(|(case, text)| RefusedText {
-                case: case.to_owned(),
-                text,
-            })
-            .collect(),
-        record_bodies,
-        requests,
-        responses,
-        queries: queries
-            .into_iter()
-            .map(|(case, input)| RefusedQuery {
-                case: case.to_owned(),
-                input,
-            })
-            .collect(),
-        http_queries: http_queries
-            .into_iter()
-            .map(|(case, query)| RefusedHttpQuery {
-                case: case.to_owned(),
-                query: query.to_owned(),
-            })
-            .collect(),
+    ]
+    .into_iter()
+    .map(|(case, query)| RefusedHttpQuery {
+        case: case.to_owned(),
+        query: query.to_owned(),
     })
+    .collect()
 }
 
 fn item_body_for_refusal() -> FixtureResult<Bytes> {

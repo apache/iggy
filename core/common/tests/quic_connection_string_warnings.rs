@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks that the QUIC connection string parser warns at each use of a
+//! deprecated option and names its replacement.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does not assert on and reuses names for each step"
+)]
+
 // Warning capture has its own test binary so concurrent parser tests cannot
 // race tracing's process-wide callsite registration.
 

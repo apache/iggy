@@ -38,7 +38,7 @@ mod lanes;
 mod pending;
 mod producer_ids;
 
-pub(crate) use lanes::{LaneKey, LaneTicket, RetainedOperation};
+pub use lanes::{LaneKey, LaneTicket, RetainedOperation};
 
 /// The session state that every link of one client shares: the consensus
 /// session, its epoch, the lanes, the metadata watermark, the sign-in and the
@@ -49,7 +49,7 @@ pub(crate) use lanes::{LaneKey, LaneTicket, RetainedOperation};
 /// the session. The epoch is read and written under session or lanes, never
 /// the other way round. No lock is held across an await.
 #[derive(Debug)]
-pub(crate) struct SessionOwner {
+pub struct SessionOwner {
     /// The initial client id identifies this owner even after session replacement.
     operation_owner: u128,
     session: Mutex<ConsensusSession>,
@@ -74,7 +74,7 @@ pub(crate) struct SessionOwner {
 /// The fence of the current session, whether the session is bound, and the
 /// lineage of its sign-in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SessionEpoch {
+pub struct SessionEpoch {
     pub(crate) fence: u64,
     pub(crate) bound: bool,
     /// A link reset the session because the server lost it, so the client
@@ -169,6 +169,10 @@ impl SessionOwner {
     }
 
     /// The next producer id of the current session. See [`ProducerIds`].
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "a reset before the id is taken restarts the id range of the old session"
+    )]
     pub(crate) fn next_producer_id(&self) -> Result<u64, IggyError> {
         // Hold the session until the id is taken. A reset in between would
         // restart the range of the old session and hand out its ids again.
@@ -224,6 +228,10 @@ impl SessionOwner {
         self.bind_session_at(fence, session, Some(protocol))
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the session stays locked until the epoch shows the bind, so no reset comes in between"
+    )]
     fn bind_session_at(
         &self,
         fence: u64,
@@ -239,7 +247,7 @@ impl SessionOwner {
         if let Some(version) = protocol {
             self.record_protocol(version);
         }
-        self.epoch.send_if_modified(|epoch| {
+        let _: bool = self.epoch.send_if_modified(|epoch| {
             let before = *epoch;
             epoch.bound = true;
             epoch.sign_in_owed = false;
@@ -322,6 +330,10 @@ impl SessionOwner {
         disconnect();
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in is remembered and published under the lock that checked the epoch"
+    )]
     pub(crate) fn finish_sign_in(
         &self,
         lineage: u64,
@@ -372,11 +384,16 @@ impl SessionOwner {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn forget_in_operation(&self) {
         self.in_operation_lineage(|| {
             let mut sign_in = self.sign_in();
             sign_in.remembered = None;
-            self.epoch
+            let _: bool = self
+                .epoch
                 .send_if_modified(|epoch| std::mem::take(&mut epoch.sign_in_owed));
         });
     }
@@ -411,7 +428,7 @@ impl SessionOwner {
 
     /// Raises the watermark to the commit of a read whose answer the session acts on.
     pub(crate) fn observe_metadata_commit(&self, commit: u64) {
-        self.metadata_watermark.fetch_max(commit, Ordering::Release);
+        let _: u64 = self.metadata_watermark.fetch_max(commit, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -445,11 +462,16 @@ impl SessionOwner {
 
     /// Also clears an owed sign-in, so that after a logout or a disconnect the
     /// keepalive does not sign in again.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn forget(&self) {
         if let Ok(_session) = self.session() {
             let mut sign_in = self.sign_in();
             sign_in.remembered = None;
-            self.epoch
+            let _: bool = self
+                .epoch
                 .send_if_modified(|epoch| std::mem::take(&mut epoch.sign_in_owed));
         }
     }
@@ -460,6 +482,10 @@ impl SessionOwner {
     /// that comes after another sign-in replaced or bound that session leaves
     /// the newer sign-in alone. Returns true when a committed credential update
     /// superseded the rejected credentials and the same owner should retry.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sign-in and the epoch change under one lock"
+    )]
     pub(crate) fn refuse_sign_in(&self, started: SessionEpoch, rejected: &Credentials) -> bool {
         let Ok(_session) = self.session() else {
             return false;
@@ -478,9 +504,9 @@ impl SessionOwner {
         sign_in.remembered = None;
         sign_in.blocked = true;
         self.consumer_group_state.clear_session_scoped();
-        self.epoch.send_modify(|epoch| {
-            epoch.sign_in_owed = false;
-            epoch.lineage += 1;
+        self.epoch.send_modify(|current| {
+            current.sign_in_owed = false;
+            current.lineage += 1;
         });
         false
     }
@@ -521,6 +547,10 @@ impl SessionOwner {
 
     /// Applies a committed password change to the remembered sign-in and to
     /// the configured `AutoLogin`, each only if the change targets its user.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the remembered and the configured sign-in change under one lock"
+    )]
     pub(crate) fn refresh_password(&self, user: &Identifier, new_password: &str) {
         let mut sign_in = self.sign_in();
         let SignIn {
@@ -540,7 +570,8 @@ impl SessionOwner {
             }
             _ => None,
         };
-        let Some(configured) = configured_user(&self.auto_login, configured_username) else {
+        let Some(configured) = configured_user(&self.auto_login, configured_username.as_deref())
+        else {
             return;
         };
         // Only the remembered login reports a user id, so a numeric id names
@@ -557,6 +588,10 @@ impl SessionOwner {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the remembered and the configured sign-in change under one lock"
+    )]
     pub(crate) fn refresh_username(&self, user: &Identifier, new_username: &str) {
         let mut sign_in = self.sign_in();
         let SignIn {
@@ -573,7 +608,8 @@ impl SessionOwner {
             }
             _ => None,
         };
-        let Some(configured) = configured_user(&self.auto_login, configured_username) else {
+        let Some(configured) = configured_user(&self.auto_login, configured_username.as_deref())
+        else {
             return;
         };
         if renamed.as_deref() == Some(configured)
@@ -632,11 +668,11 @@ fn same_credentials(left: &Credentials, right: &Credentials) -> bool {
 
 /// The username a configured `AutoLogin` signs in as, after the renames this
 /// client committed.
-fn configured_user<'a>(auto_login: &'a AutoLogin, renamed: &'a Option<String>) -> Option<&'a str> {
+fn configured_user<'a>(auto_login: &'a AutoLogin, renamed: Option<&'a str>) -> Option<&'a str> {
     let AutoLogin::Enabled(Credentials::UsernamePassword(configured, _)) = auto_login else {
         return None;
     };
-    Some(renamed.as_deref().unwrap_or(configured))
+    Some(renamed.unwrap_or(configured))
 }
 
 fn matches_session_user(user: &Identifier, user_id: u32, username: &str) -> bool {
@@ -649,6 +685,10 @@ fn matches_session_user(user: &Identifier, user_id: u32, username: &str) -> bool
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::vsr::metadata_reply_header;

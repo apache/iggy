@@ -726,7 +726,7 @@ fn partition_budget_shares(
 }
 
 /// The `[sharding]` deferred poll limits in the units the shard compares.
-fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
+const fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
     let sharding = &config.sharding;
     DeferredPollConfig {
         max_wait_us: sharding.deferred_poll_max_wait.as_micros(),
