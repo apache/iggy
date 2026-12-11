@@ -1412,7 +1412,7 @@ pub fn validated_query(
         until: until.map(timestamp).transpose()?,
         limit: limit.unwrap_or(defaults.limit),
     };
-    let _: iggy_common::MetadataChangeGroups = query.validate().map_err(to_runtime_error)?;
+    query.validate().map(|_| ()).map_err(to_runtime_error)?;
     Ok(query)
 }
 

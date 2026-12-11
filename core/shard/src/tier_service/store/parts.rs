@@ -559,27 +559,11 @@ where
                 Err(error) => return Err(UploadEnd::Failed(error)),
             }
         }
-        Err(match completion_error {
-            ObjectStoreError::Unsupported(_) => UploadEnd::Refused,
-            ObjectStoreError::NotFound { .. }
-            | ObjectStoreError::PreconditionFailed { .. }
-            | ObjectStoreError::Throttled(_)
-            | ObjectStoreError::Unavailable(_)
-            | ObjectStoreError::Transport(_)
-            | ObjectStoreError::NotSent(_)
-            | ObjectStoreError::ChecksumMismatch { .. }
-            | ObjectStoreError::UploadConflict { .. }
-            | ObjectStoreError::Auth(_)
-            | ObjectStoreError::BucketNotFound(_)
-            | ObjectStoreError::Archived { .. }
-            | ObjectStoreError::Malformed(_)
-            | ObjectStoreError::InvalidRange { .. }
-            | ObjectStoreError::InvalidKey { .. }
-            | ObjectStoreError::InvalidRequest(_)
-            | ObjectStoreError::ReadOnly { .. }
-            | ObjectStoreError::Body(_)
-            | _ => UploadEnd::Gone(completion_error),
-        })
+        if matches!(completion_error, ObjectStoreError::Unsupported(_)) {
+            Err(UploadEnd::Refused)
+        } else {
+            Err(UploadEnd::Gone(completion_error))
+        }
     }
 }
 

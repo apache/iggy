@@ -1135,8 +1135,10 @@ impl ServerHandle {
     ///
     /// [`TestBinaryError::InvalidState`] when a dependent is configured but
     /// the server has no TCP address, and the errors of [`TestBinary::start`]
-    /// and [`IggyServerDependent::wait_ready`] of a dependent. A dependent
-    /// that is not ready is stopped, and a failed runtime also stops MCP.
+    /// and [`IggyServerDependent::wait_ready`] of a dependent. If a readiness
+    /// check fails, the harness tries to stop that dependent. It also tries to
+    /// stop MCP if the connectors runtime fails its readiness check. If the
+    /// runtime fails to start, MCP stays running.
     pub async fn start_dependents(&mut self) -> Result<(), TestBinaryError> {
         let has_dependents = self.mcp.is_some() || self.connectors_runtime.is_some();
 

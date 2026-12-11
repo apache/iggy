@@ -286,7 +286,17 @@ where
             "retiring re-dispatched partition frames the pump will not deliver"
         );
     }
+}
 
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    MJ: JournalHandle,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
     /// [`Self::on_message`] carrying the park provenance of a frame the pump is
     /// re-delivering, so a second park keeps the stamp and age the first one
     /// derived instead of deriving them again against newer committed state.
@@ -297,14 +307,7 @@ where
         &self,
         message: MessageBag,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         if let Some(message) = self.defer_gated_metadata_frame(message) {
             self.deliver_message(message, provenance).await;
         }
@@ -315,14 +318,7 @@ where
         &self,
         message: MessageBag,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         self.fence_rebalance_authority(&message);
         match message {
             // Readiness requires the authenticated link captured at replica ingress.
@@ -379,15 +375,7 @@ where
         }
     }
 
-    async fn deliver_primary_rebalance(&self, message: Message<PrimaryRebalanceHeader>)
-    where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    async fn deliver_primary_rebalance(&self, message: Message<PrimaryRebalanceHeader>) {
         let Some(statuses) = control_suffix_body_verified(&message, message.header().checksum_body)
             .and_then(|body| decode_status_entries(body).ok())
         else {
@@ -400,14 +388,7 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         // One header read for the pair; `header()` casts on every call.
         let routing = {
             let header = request.header();
@@ -449,14 +430,7 @@ where
         &self,
         prepare: Message<PrepareHeader>,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         let routing = {
             let header = prepare.header();
             (header.operation, header.group, header.op)
@@ -515,15 +489,7 @@ where
         }
     }
 
-    async fn deliver_prepare_ok(&self, prepare_ok: Message<PrepareOkHeader>)
-    where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    async fn deliver_prepare_ok(&self, prepare_ok: Message<PrepareOkHeader>) {
         let routing = {
             let header = prepare_ok.header();
             (header.operation, header.group, header.op)
@@ -534,7 +500,13 @@ where
         }
         self.on_ack(prepare_ok).await;
     }
+}
 
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
     fn on_forward_register(&self, message: &Message<ForwardRegisterHeader>) {
         let header = message.header();
         let Some(body) = control_suffix_body_verified(message, header.checksum_body) else {

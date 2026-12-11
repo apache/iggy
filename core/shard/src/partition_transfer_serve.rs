@@ -20,6 +20,7 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
+use bytes::Bytes;
 use consensus::VsrConsensus;
 
 use crate::metadata_transfer::TransferTargetReply;
@@ -667,7 +668,7 @@ where
                                 self.served_segment_cache.borrow_mut().insert(
                                     header.group,
                                     entry.checksum,
-                                    Rc::from(bytes),
+                                    Bytes::from(bytes),
                                     self.served_segment_cache_bytes_max.get(),
                                 );
                             } else {
@@ -722,7 +723,7 @@ where
         let last_artifact = offer.artifact_count().saturating_sub(1);
         let artifact = header.artifact as usize;
         // Keeps a segment payload alive past the cache borrow below.
-        let segment_payload: Rc<[u8]>;
+        let segment_payload: Bytes;
         let (artifact_bytes, start): (&[u8], usize) = match offer.artifact_at(artifact) {
             Some(
                 partitions::state_transfer::PartitionArtifactSource::Offsets(bytes)

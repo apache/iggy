@@ -18,10 +18,6 @@
 //! Rust implementation of the Apache Iggy C++ bridge.
 
 #![expect(
-    unsafe_code,
-    reason = "CXX generates the matching Rust and C++ ABI shims from these declarations"
-)]
-#![expect(
     clippy::struct_field_names,
     clippy::vec_box,
     clippy::too_many_arguments,
@@ -63,6 +59,11 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("failed to initialize the C++ client runtime")
 });
 
+#[allow(
+    unsafe_code,
+    clippy::allow_attributes,
+    reason = "CXX generates unsafe ABI shims and its bridge parser does not accept expect"
+)]
 #[cxx::bridge(namespace = "iggy::ffi")]
 mod ffi {
     /// Local to one call. Read after a bridge exception; IDs remain exact u64 values.

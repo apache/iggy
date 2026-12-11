@@ -107,6 +107,7 @@ pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
+use bytes::Bytes;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
@@ -2431,7 +2432,7 @@ struct ServedSegmentCache {
 /// One resident payload, its last-use sequence (the LRU key), and the sweep
 /// reading at that use (the age key).
 struct CachedSegmentPayload {
-    payload: Rc<[u8]>,
+    payload: Bytes,
     last_use: u64,
     last_use_sweep: u64,
 }
@@ -2511,17 +2512,17 @@ impl ServedSegmentCache {
         }
     }
 
-    fn get(&mut self, namespace: u64, checksum: u64) -> Option<Rc<[u8]>> {
+    fn get(&mut self, namespace: u64, checksum: u64) -> Option<Bytes> {
         self.use_seq += 1;
         let use_seq = self.use_seq;
         let sweeps = self.sweeps;
         let cached = self.entries.get_mut(&(namespace, checksum))?;
         cached.last_use = use_seq;
         cached.last_use_sweep = sweeps;
-        Some(Rc::clone(&cached.payload))
+        Some(cached.payload.clone())
     }
 
-    fn insert(&mut self, namespace: u64, checksum: u64, payload: Rc<[u8]>, budget: u64) {
+    fn insert(&mut self, namespace: u64, checksum: u64, payload: Bytes, budget: u64) {
         let incoming = payload.len() as u64;
         // Credited BEFORE the eviction scan: re-inserting an existing key frees
         // its own slot, and charging that only afterwards evicted neighbours to

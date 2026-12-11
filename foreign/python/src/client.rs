@@ -1025,7 +1025,10 @@ impl IggyClient {
             raw_reset: raw_reset.into_iter().flatten().collect(),
             raw: options.unwrap_or_default(),
         };
-        let _: iggy_common::OptionsPatch = update_options.to_patch().map_err(to_runtime_error)?;
+        update_options
+            .to_patch()
+            .map(|_| ())
+            .map_err(to_runtime_error)?;
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
@@ -1448,7 +1451,10 @@ impl IggyClient {
             raw_reset: raw_reset.into_iter().flatten().collect(),
             raw: options.unwrap_or_default(),
         };
-        let _: iggy_common::OptionsPatch = update_options.to_patch().map_err(to_runtime_error)?;
+        update_options
+            .to_patch()
+            .map(|_| ())
+            .map_err(to_runtime_error)?;
         let inner = self.inner.clone();
         future_into_py(py, async move {
             inner
@@ -1788,7 +1794,10 @@ impl IggyClient {
             raw_reset: raw_reset.into_iter().flatten().collect(),
             raw: options.unwrap_or_default(),
         };
-        let _: iggy_common::OptionsPatch = update_options.to_patch().map_err(to_runtime_error)?;
+        update_options
+            .to_patch()
+            .map(|_| ())
+            .map_err(to_runtime_error)?;
 
         let stream_id = Identifier::try_from(stream_id)?;
         let topic_id = Identifier::try_from(topic_id)?;

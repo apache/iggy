@@ -795,7 +795,7 @@ where
             return;
         };
         if self
-            .retry_stalled_repair(namespace, partition, stalled)
+            .retry_stalled_repair(namespace, stalled)
             .await
             .is_break()
         {
@@ -1030,7 +1030,6 @@ where
     async fn retry_stalled_repair(
         &self,
         namespace: IggyNamespace,
-        partition: &IggyPartition<B, SB>,
         stalled: Option<(StalledRepairWindow, bool)>,
     ) -> ControlFlow<()> {
         if let Some(((peer, nonce, from_op, to_op), rotate)) = stalled
@@ -1052,6 +1051,9 @@ where
                     .await;
                 return ControlFlow::Break(());
             }
+            let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
             tracing::info!(
                 target: "shard",
                 shard = self.id,

@@ -747,41 +747,20 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
 /// Per-shard OS thread entry. Pins CPU + memory, builds the compio
 /// runtime, and `block_on`s `shard_main`.
 pub(in crate::boot) fn run_shard_thread(
-    ShardThread {
-        shard_id,
-        total_shards,
-        replica_id,
-        admission,
-        senders,
-        inbox,
-        reply_inbox,
-        shutdown_flag,
-        metadata_handoff,
-        barrier,
-        owner_table,
-        partition_memory,
-        roster_cells,
-        metadata_applied_frontier,
-        shard_metrics_all,
-        peer_exit,
-        shutdown_deadline,
-        tiered_store,
-        geo_peer_statuses,
-        geo_peer_auth,
-        geo_links,
-        primary_handoff,
-    }: ShardThread,
+    thread: ShardThread,
     assignment: &ShardInfo,
     config: Arc<ServerConfig>,
 ) -> Result<(), ServerError> {
+    let shard_id = thread.shard_id;
     // Armed for the whole thread body: a post-spawn error `?` or a panic
     // unwind here must flip `shutdown_flag` so sibling watchdogs drive
     // their bus shutdown instead of parking forever on `bus.token().wait()`.
-    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&shutdown_flag));
+    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&thread.shutdown_flag));
     // Declared before the runtime so it drops after it: a peer counts
     // itself out only once no task of its runtime can read shard 0's
     // metadata any more.
-    let _peer_exit_guard = (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&peer_exit)));
+    let _peer_exit_guard =
+        (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&thread.peer_exit)));
 
     assignment
         .bind_cpu()
@@ -806,34 +785,7 @@ pub(in crate::boot) fn run_shard_thread(
         // I/O in one state machine). Heap-pin it so the top-level
         // `block_on` future stays small; one allocation per startup buys
         // the stack budget back.
-        Box::pin(shard_main(
-            ShardThread {
-                shard_id,
-                total_shards,
-                replica_id,
-                admission,
-                senders,
-                inbox,
-                reply_inbox,
-                shutdown_flag,
-                metadata_handoff,
-                barrier,
-                owner_table,
-                partition_memory,
-                roster_cells,
-                metadata_applied_frontier,
-                shard_metrics_all,
-                peer_exit,
-                shutdown_deadline,
-                tiered_store,
-                geo_peer_statuses,
-                geo_peer_auth,
-                geo_links,
-                primary_handoff,
-            },
-            &config,
-        ))
-        .await
+        Box::pin(shard_main(thread, &config)).await
     });
 
     if result.is_ok() {
