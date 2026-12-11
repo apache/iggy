@@ -844,11 +844,7 @@ mod tests {
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
         )
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: 1,
-        })
-        .expect("a valid partition count");
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
         let body = Bytes::from_static(&[
             0x00, 0x00, 0x00, 0x01, // one topic
             0x00, 0x06, b'o', b'r', b'd', b'e', b'r', b's',

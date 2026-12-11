@@ -451,6 +451,10 @@ void IggyBlockingClient::UpdateTopic(const Identifier &stream,
         ffi_options.name      = options.Name().value_or("");
         ffi_options.reset     = ToFfiResetKeys(options.ResetKeys());
         ffi_options.raw_reset = ToFfiRawResetKeys(options.RawResetKeys());
+        if (auto value = options.GeoMode()) {
+            ffi_options.has_geo_mode = true;
+            ffi_options.geo_mode     = std::string(iggy::to_string(*value));
+        }
 
         Handle()->update_topic(stream.ToFfi(), topic.ToFfi(), std::move(ffi_options), error_info);
     });

@@ -621,7 +621,7 @@ where
     /// long-term objects: the settled primary of a partition that places
     /// its batches.
     fn deletes_long_term_objects(&self) -> bool {
-        self.places_batches() && self.state_machines_current()
+        self.keeps_long_term_log() && self.state_machines_current()
     }
 
     /// The delete state of the current view. What an earlier view left is

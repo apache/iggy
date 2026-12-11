@@ -103,6 +103,10 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
     let manifest = geo_manifest(&objects, stream_id, topic_id).expect("the manifest");
     let floor = manifest.floor.expect("the manifest lists segments");
     assert_eq!(floor, PUBLISHED_SENDS - 1, "every send is published");
+    assert!(
+        !manifest.may_hold_unpublished_whole_batches,
+        "a geo topic that never ran geo_tiered holds no whole batch"
+    );
     let origin = Origin {
         namespace: IggyNamespace::new(
             usize::try_from(stream_id).unwrap(),
@@ -224,6 +228,10 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
     assert_eq!(partition["floor"], floor);
     assert_eq!(partition["proven_through"], written.proven_through);
     assert_eq!(partition["cutover_through"], written.cutover_through);
+    assert_eq!(
+        partition["unuploaded_tail_lost"], false,
+        "the manifest says the disks held no whole batch"
+    );
     let mut reasons: Vec<&str> = partition["dropped"]
         .as_array()
         .expect("dropped batches")
@@ -652,6 +660,7 @@ impl Origin {
                 batch_checksum: 0,
                 message_count: batch_row.message_count,
                 producer: None,
+                linked: None,
             },
             Placement {
                 object_id: object_id.get(),

@@ -1902,7 +1902,7 @@ fn resolve_index_position(index: &IggyIndexCache, query: MessageLookup) -> Optio
 
 /// Whether the batch that starts `chunk`, read at the entry's position, is the
 /// one `entry` was written for.
-fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
+pub fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
     BatchHeader::decode(chunk).is_ok_and(|header| {
         header.base_offset == entry.offset && header.base_timestamp == entry.timestamp
     })

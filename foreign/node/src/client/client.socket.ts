@@ -121,7 +121,7 @@ const TOPIC_DISCOVERY_RESETS = new Set<number>([
   COMMAND_CODE.CreatePartitions, COMMAND_CODE.DeletePartitions
 ]);
 const READ_COMMANDS = new Set<number>([
-  COMMAND_CODE.Ping, COMMAND_CODE.GetStats, COMMAND_CODE.GetClusterMetadata,
+  COMMAND_CODE.Ping, COMMAND_CODE.GetStats, COMMAND_CODE.GetClusterMetadata, COMMAND_CODE.GetClusterIdentity,
   COMMAND_CODE.DescribeOptions, COMMAND_CODE.GetMetadataChanges, COMMAND_CODE.GetMe,
   COMMAND_CODE.GetClient, COMMAND_CODE.GetClients, COMMAND_CODE.GetUser, COMMAND_CODE.GetUsers,
   COMMAND_CODE.GetAccessTokens, COMMAND_CODE.GetPartitionRoute, COMMAND_CODE.GetOffset,

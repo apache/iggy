@@ -19,8 +19,8 @@ use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
     MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, locking::IggyRwLockFn,
 };
@@ -29,6 +29,10 @@ use iggy_common::{
 impl ClusterClient for IggyClient {
     async fn get_cluster_metadata(&self) -> Result<ClusterMetadata, IggyError> {
         super::with_client!(self, client => client.get_cluster_metadata().await)
+    }
+
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        super::with_client!(self, client => client.get_cluster_identity().await)
     }
 
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {

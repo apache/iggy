@@ -535,6 +535,7 @@ where
 
         self.log.journal_mut().info = retained_info;
         self.log.active_segment_mut().current_position = restored_position;
+        self.forget_whole_end();
         if removed_messages {
             let next_offset = minimum_next_offset;
             self.dirty_offset
