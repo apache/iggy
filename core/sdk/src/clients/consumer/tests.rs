@@ -17,6 +17,13 @@
 
 //! Fixtures that the tests of the consumer share.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 mod commits;
 mod polling;
 

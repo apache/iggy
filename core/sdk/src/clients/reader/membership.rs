@@ -29,7 +29,7 @@ const ORDERING: Ordering = Ordering::SeqCst;
 
 /// The membership of a group reader. The reader joins in `build()`, joins again after the
 /// client loses its session, and leaves in `close()`.
-pub(crate) struct Membership {
+pub struct Membership {
     client: IggyRwLock<ClientWrapper>,
     stream: Arc<Identifier>,
     topic: Arc<Identifier>,
@@ -67,6 +67,10 @@ impl Membership {
     /// second join from the same session as a no-op. So a create or a join with an unknown
     /// outcome is abandoned at once: the next join looks the group up and joins again, which
     /// changes nothing when the lost one landed.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard spans the whole join, and the record of its result after the last use only touches atomics"
+    )]
     pub(crate) async fn join(&self) -> Result<(), IggyError> {
         if self.joined.load(ORDERING) {
             return Ok(());
@@ -125,7 +129,7 @@ impl Membership {
 
     /// The session that joined is gone, so the next refresh joins again.
     pub(crate) fn forget(&self) {
-        self.forgets.fetch_add(1, ORDERING);
+        let _: u64 = self.forgets.fetch_add(1, ORDERING);
         self.joined.store(false, ORDERING);
     }
 
@@ -157,7 +161,7 @@ impl Membership {
 async fn abandon_uncertain(client: &ClientWrapper, error: &IggyError) {
     if let IggyError::OperationUncertain(op) = error {
         // An operation that the client no longer retains is already free.
-        let _ = client.abandon_operation(*op).await;
+        let _: Option<()> = client.abandon_operation(*op).await.ok();
     }
 }
 

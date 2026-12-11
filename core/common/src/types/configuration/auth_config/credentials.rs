@@ -18,21 +18,24 @@
 use secrecy::SecretString;
 use std::fmt;
 
+/// Credentials for a login. `Debug` hides the secrets.
 #[derive(Clone)]
 pub enum Credentials {
+    /// A username and its password.
     UsernamePassword(String, SecretString),
+    /// A personal access token.
     PersonalAccessToken(SecretString),
 }
 
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Credentials::UsernamePassword(username, _) => f
+            Self::UsernamePassword(username, _) => f
                 .debug_tuple("UsernamePassword")
                 .field(username)
                 .field(&"[REDACTED]")
                 .finish(),
-            Credentials::PersonalAccessToken(_) => f
+            Self::PersonalAccessToken(_) => f
                 .debug_tuple("PersonalAccessToken")
                 .field(&"[REDACTED]")
                 .finish(),

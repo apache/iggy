@@ -62,15 +62,21 @@ where
         self.drive_validated_commit()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`pending_commit` was found at the top of this synchronous phase, and only \
+                  `publish_pending_commit`, from the async `finish_pending_commit`, and the async \
+                  `drive_quarantine_io` clear it"
+    )]
     pub(super) fn drive_validated_commit(&mut self) -> Result<CommitStep, IggyError> {
         // Selection bounds the commit run. Revalidate after yielding or I/O,
         // while CPU-only phases can share this validation in the same turn.
         loop {
-            let pending = self
+            let selected = self
                 .pending_commit
                 .as_ref()
                 .ok_or(IggyError::CannotWriteToFile)?;
-            let step = match pending.phase {
+            let step = match selected.phase {
                 CommitPhase::Start => self.start_commit_materialization(),
                 CommitPhase::Materialize => match self.drive_materialization()? {
                     MaterializationStep::Progress => Ok(CommitStep::Progress),
@@ -94,7 +100,7 @@ where
                 }
                 CommitPhase::OffsetReady(_) => Ok(CommitStep::Ready),
                 CommitPhase::SegmentDirectory => {
-                    if (pending.has_sends() || pending.materialize)
+                    if (selected.has_sends() || selected.materialize)
                         && self.consensus.replica_count() == 1
                         && self.durability().is_persisted()
                         && self.segment_names_dirty.get()
@@ -134,26 +140,32 @@ where
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`pending_commit` was found at the top of this synchronous phase, and only \
+                  `publish_pending_commit`, from the async `finish_pending_commit`, and the async \
+                  `drive_quarantine_io` clear it"
+    )]
     fn start_commit_materialization(&mut self) -> Result<CommitStep, IggyError> {
-        let pending = self
+        let selected = self
             .pending_commit
             .as_ref()
             .ok_or(IggyError::CannotWriteToFile)?;
 
         #[cfg(any(test, feature = "fault-injection"))]
-        if (pending.has_sends() || pending.materialize)
+        if (selected.has_sends() || selected.materialize)
             && std::mem::take(&mut self.injected_commit_failure)
         {
             return Err(IggyError::CannotSaveMessagesToSegment);
         }
-        let has_sends = pending.has_sends();
-        if pending.materialize {
-            let through_op = pending
+        let has_sends = selected.has_sends();
+        if selected.materialize {
+            let through_op = selected
                 .headers
                 .last()
                 .ok_or(IggyError::CannotWriteToFile)?
                 .op;
-            if !self.begin_materialization(through_op, pending.index_span_limit)? {
+            if !self.begin_materialization(through_op, selected.index_span_limit)? {
                 if has_sends {
                     return Ok(CommitStep::Pending);
                 }
@@ -176,27 +188,38 @@ where
         Ok(CommitStep::Progress)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`pending_commit` was found at the top of this synchronous phase, and only \
+                  `publish_pending_commit`, from the async `finish_pending_commit`, and the async \
+                  `drive_quarantine_io` clear it"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two consumer offset `Operation`s named here join an offset batch, and \
+                  the walk skips every other operation of the protocol"
+    )]
     fn drive_committed_offsets(&mut self) -> Result<CommitStep, IggyError> {
-        let pending = self
+        let selected = self
             .pending_commit
             .as_ref()
             .ok_or(IggyError::CannotWriteToFile)?;
-        let Some(header) = pending.headers.get(pending.next_entry).copied() else {
+        let Some(next_header) = selected.headers.get(selected.next_entry).copied() else {
             self.pending_commit
                 .as_mut()
                 .expect("selected commit exists")
                 .phase = CommitPhase::SegmentDirectory;
             return Ok(CommitStep::Progress);
         };
-        if header.operation.is_partition_lifecycle() {
-            self.apply_committed_lifecycle(header)?;
+        if next_header.operation.is_partition_lifecycle() {
+            self.apply_committed_lifecycle(next_header)?;
         }
-        let pending = self
+        let commit = self
             .pending_commit
             .as_ref()
             .expect("selected commit exists");
         if !matches!(
-            header.operation,
+            next_header.operation,
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             self.pending_commit
@@ -205,21 +228,21 @@ where
                 .next_entry += 1;
             return Ok(CommitStep::Progress);
         }
-        let plan = self.plan_committed_offset(&header, pending)?;
-        if let ConsumerOffsetAction::Ready(effect) = plan.action {
-            self.accept_committed_offset_effect(&plan, effect)?;
+        let first_plan = self.plan_committed_offset(&next_header, commit)?;
+        if let ConsumerOffsetAction::Ready(effect) = first_plan.action {
+            self.accept_committed_offset_effect(&first_plan, effect)?;
         } else {
             let mut batch = Vec::new();
             // A batch writes concurrently, so a store that retires the marker
             // runs alone to keep the removal ahead of every write.
-            if matches!(plan.action, ConsumerOffsetAction::Write { .. })
-                && plan.emptied_at.is_none()
+            if matches!(first_plan.action, ConsumerOffsetAction::Write { .. })
+                && first_plan.emptied_at.is_none()
             {
-                for (entry, header) in pending
+                for (entry, header) in commit
                     .headers
                     .iter()
                     .enumerate()
-                    .skip(pending.next_entry + 1)
+                    .skip(commit.next_entry + 1)
                 {
                     if batch.len() + 1 >= crate::state_transfer::OFFSET_PERSIST_CONCURRENCY {
                         break;
@@ -229,9 +252,9 @@ where
                         Operation::DeleteConsumerOffset => break,
                         _ => continue,
                     }
-                    let next = self.plan_committed_offset(header, pending)?;
+                    let next = self.plan_committed_offset(header, commit)?;
                     if !matches!(next.action, ConsumerOffsetAction::Write { .. })
-                        || std::iter::once(&plan)
+                        || std::iter::once(&first_plan)
                             .chain(batch.iter().map(|(_, plan)| plan))
                             .any(|earlier| {
                                 earlier.pending.kind == next.pending.kind
@@ -248,7 +271,7 @@ where
                 .as_mut()
                 .expect("selected commit exists");
             pending.offset_batch = batch;
-            pending.phase = CommitPhase::OffsetReady(plan);
+            pending.phase = CommitPhase::OffsetReady(first_plan);
         }
         Ok(CommitStep::Progress)
     }
@@ -339,6 +362,12 @@ where
         Ok(plan)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`pending_commit` was found at the top of this synchronous phase, and only \
+                  `publish_pending_commit`, from the async `finish_pending_commit`, and the async \
+                  `drive_quarantine_io` clear it"
+    )]
     pub(super) fn capture_commit_phase(
         &mut self,
         config: &PartitionsConfig,
@@ -350,8 +379,8 @@ where
             .phase;
         let (job, submitted) = match phase {
             CommitPhase::Materialize => return self.capture_materialization(config),
-            CommitPhase::OffsetReady(plan) => {
-                let first = self.capture_consumer_offset_effect(&plan)?;
+            CommitPhase::OffsetReady(first_plan) => {
+                let first = self.capture_consumer_offset_effect(&first_plan)?;
                 let batch = &self
                     .pending_commit
                     .as_ref()
@@ -375,7 +404,7 @@ where
                     }
                     crate::io::PartitionIoJob::OffsetBatch(jobs)
                 };
-                (job, CommitPhase::OffsetSubmitted(plan))
+                (job, CommitPhase::OffsetSubmitted(first_plan))
             }
             CommitPhase::SegmentDirectory => (
                 crate::io::PartitionIoJob::SegmentDirectory(
@@ -395,7 +424,12 @@ where
                 ),
                 CommitPhase::OffsetDirectoriesSubmitted,
             ),
-            _ => return Err(IggyError::CannotWriteToFile),
+            CommitPhase::Start
+            | CommitPhase::Offsets
+            | CommitPhase::OffsetSubmitted(_)
+            | CommitPhase::SegmentDirectorySubmitted
+            | CommitPhase::OffsetDirectoriesSubmitted
+            | CommitPhase::Publish => return Err(IggyError::CannotWriteToFile),
         };
         self.pending_commit
             .as_mut()
@@ -404,31 +438,37 @@ where
         Ok(Some(job))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`pending_commit` was found at the top of this synchronous phase, and only \
+                  `publish_pending_commit`, from the async `finish_pending_commit`, and the async \
+                  `drive_quarantine_io` clear it"
+    )]
     pub(super) fn accept_commit_phase(
         &mut self,
-        result: crate::io::PartitionIoResult,
+        phase_result: crate::io::PartitionIoResult,
     ) -> Result<(), IggyError> {
         let phase = self
             .pending_commit
             .as_ref()
             .ok_or(IggyError::CannotWriteToFile)?
             .phase;
-        match (phase, result) {
+        match (phase, phase_result) {
             (CommitPhase::Materialize, result) => self.accept_materialization_phase(result),
-            (CommitPhase::OffsetSubmitted(plan), result) => {
+            (CommitPhase::OffsetSubmitted(first_plan), io_result) => {
                 let pending = self
                     .pending_commit
                     .as_mut()
                     .expect("selected commit exists");
-                pending.phase = CommitPhase::OffsetReady(plan);
-                if let crate::io::PartitionIoResult::OffsetBatch(results) = result {
+                pending.phase = CommitPhase::OffsetReady(first_plan);
+                if let crate::io::PartitionIoResult::OffsetBatch(results) = io_result {
                     let batch = std::mem::take(&mut pending.offset_batch);
                     if results.len() != batch.len() + 1 {
                         return Err(IggyError::CannotWriteToFile);
                     }
                     let first_entry = pending.next_entry;
                     let mut first_error = None;
-                    for ((entry, plan), result) in std::iter::once((first_entry, plan))
+                    for ((entry, plan), result) in std::iter::once((first_entry, first_plan))
                         .chain(batch)
                         .zip(results)
                     {
@@ -443,7 +483,8 @@ where
                             )
                             .and_then(|effect| self.accept_committed_offset_effect(&plan, effect));
                         if let Err(error) = outcome {
-                            first_error.get_or_insert((entry, error));
+                            let _: &mut (usize, IggyError) =
+                                first_error.get_or_insert((entry, error));
                         }
                     }
                     if let Some((entry, error)) = first_error {
@@ -456,8 +497,8 @@ where
                         Ok(())
                     }
                 } else {
-                    let effect = self.accept_consumer_offset_effect(plan, result)?;
-                    self.accept_committed_offset_effect(&plan, effect)
+                    let effect = self.accept_consumer_offset_effect(first_plan, io_result)?;
+                    self.accept_committed_offset_effect(&first_plan, effect)
                 }
             }
             (
@@ -690,7 +731,6 @@ where
         });
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) fn publish_pending_commit(
         &mut self,
     ) -> Option<Vec<(PipelineEntry, Option<CachedReply>)>> {
@@ -737,25 +777,10 @@ where
                 self.publish_committed_batch_stats(batch_stats);
             }
             if let Some(offset) = self.pending_consumer_offset_commits.remove(&header.op) {
-                offset_keys.insert((offset.kind, offset.consumer_id));
+                let _: bool = offset_keys.insert((offset.kind, offset.consumer_id));
             }
             if let Some((_, retirement)) = retirements.next_if(|(op, _)| *op == header.op) {
-                for identity in retirement.identities {
-                    self.dedup
-                        .forget_session(identity.client_id, identity.session);
-                    self.required_metadata_frontier = self
-                        .required_metadata_frontier
-                        .max(identity.metadata_watermark);
-                }
-                // A finalized session absent from the slice still must not
-                // start writing here, so the frontier covers the whole debt,
-                // and a walk barrier covers its whole batch.
-                self.retirement_paid_through =
-                    self.retirement_paid_through.max(retirement.paid_through);
-                self.required_metadata_frontier = self
-                    .required_metadata_frontier
-                    .max(retirement.paid_through)
-                    .max(retirement.retired_through);
+                self.apply_session_retirement(retirement);
             }
             let reply = match self.commit_receipt(
                 &entry,
@@ -791,21 +816,7 @@ where
             if header.operation.is_partition_lifecycle() {
                 self.consensus.request_eager_commit();
             }
-            let event = CommitLogEvent {
-                replica: ReplicaLogContext::from_consensus(&self.consensus, PlaneKind::Partitions),
-                op: header.op,
-                client_id: header.client,
-                request_id: header.request,
-                operation: header.operation,
-                pipeline_depth: self.consensus.pipeline_len(),
-            };
-            emit_sim_event(SimEventKind::OperationCommitted, &event);
-            emit_namespace_progress_event(
-                SimEventKind::NamespaceProgressUpdated,
-                &event.replica,
-                header.op,
-                event.pipeline_depth,
-            );
+            self.emit_commit_events(header);
             committed.push((entry, reply));
         }
         for (kind, consumer_id) in offset_keys {
@@ -825,6 +836,46 @@ where
             touched.set(None);
         }
         Some(committed)
+    }
+
+    /// Forgets the sessions that a committed retirement ended, and raises the
+    /// frontiers that keep them from writing here again.
+    fn apply_session_retirement(&mut self, retirement: RetireSessionsRequest) {
+        for identity in retirement.identities {
+            let _: bool = self
+                .dedup
+                .forget_session(identity.client_id, identity.session);
+            self.required_metadata_frontier = self
+                .required_metadata_frontier
+                .max(identity.metadata_watermark);
+        }
+        // A finalized session absent from the slice still must not
+        // start writing here, so the frontier covers the whole debt,
+        // and a walk barrier covers its whole batch.
+        self.retirement_paid_through = self.retirement_paid_through.max(retirement.paid_through);
+        self.required_metadata_frontier = self
+            .required_metadata_frontier
+            .max(retirement.paid_through)
+            .max(retirement.retired_through);
+    }
+
+    /// Emits the simulator events of the local commit of `header`.
+    fn emit_commit_events(&self, header: &PrepareHeader) {
+        let event = CommitLogEvent {
+            replica: ReplicaLogContext::from_consensus(&self.consensus, PlaneKind::Partitions),
+            op: header.op,
+            client_id: header.client,
+            request_id: header.request,
+            operation: header.operation,
+            pipeline_depth: self.consensus.pipeline_len(),
+        };
+        emit_sim_event(SimEventKind::OperationCommitted, &event);
+        emit_namespace_progress_event(
+            SimEventKind::NamespaceProgressUpdated,
+            &event.replica,
+            header.op,
+            event.pipeline_depth,
+        );
     }
 
     /// Commands leave memory only once a checkpoint covers them, so a repair
@@ -909,6 +960,11 @@ where
     ///
     /// # Errors
     /// The receipt table refused the result, which fences the partition.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only `SendMessages` of `Operation` has a reply body of its own, and \
+                  `committed_reply_body` answers every other operation"
+    )]
     fn commit_receipt(
         &mut self,
         entry: &PipelineEntry,
@@ -940,11 +996,11 @@ where
     fn validate_committed_entries(
         &mut self,
         headers: &[PrepareHeader],
-        batch_stats: &[Option<CommittedBatchStats>],
+        batch_stats_by_entry: &[Option<CommittedBatchStats>],
     ) -> Option<Vec<(u64, RetireSessionsRequest)>> {
         let namespace_raw = self.namespace().inner();
         let mut retirements = Vec::new();
-        for (header, batch_stats) in headers.iter().zip(batch_stats) {
+        for (header, batch_stats) in headers.iter().zip(batch_stats_by_entry) {
             if matches!(
                 header.operation,
                 Operation::SendMessages
@@ -1023,7 +1079,8 @@ where
             let header = entry.header;
             if is_auto_commit_client(header.client) {
                 if let Some(sender) = entry.take_reply_sender() {
-                    let _ = sender.send(reply.into_message());
+                    // A waiter that stopped waiting has no use for the reply.
+                    let _: Option<()> = sender.send(reply.into_message()).ok();
                 }
                 continue;
             }
@@ -1037,7 +1094,8 @@ where
             };
             emit_sim_event(SimEventKind::ClientReplyEmitted, &event);
             if let Some(sender) = entry.take_reply_sender() {
-                let _ = sender.send(reply.into_message());
+                // A waiter that stopped waiting has no use for the reply.
+                let _: Option<()> = sender.send(reply.into_message()).ok();
             } else if let Err(error) = self
                 .consensus
                 .message_bus()
@@ -1321,7 +1379,8 @@ where
         }
         let reply = build_deny_reply_from_request(consensus, header, status);
         if let Some(waiter) = waiter {
-            let _ = waiter.send(reply);
+            // A waiter that stopped waiting has no use for the denial.
+            let _: Option<()> = waiter.send(reply).ok();
             return;
         }
         Self::deliver_reply_or_log(consensus, header, reply.into(), None, send_fail_label).await;
@@ -1339,7 +1398,8 @@ where
         send_fail_label: &'static str,
     ) {
         if let Some(waiter) = waiter {
-            let _ = waiter.send(reply.into_message());
+            // A waiter that stopped waiting has no use for the reply.
+            let _: Option<()> = waiter.send(reply.into_message()).ok();
             return;
         }
         if let Err(send_error) = consensus
@@ -1359,6 +1419,11 @@ where
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two consumer offset `Operation`s named here restage an offset commit, \
+                  and every other operation of the protocol is refused as `InvalidCommand`"
+    )]
     pub(super) fn restage_consumer_offset_from_journal(
         &self,
         op: u64,
@@ -1412,6 +1477,11 @@ where
         Ok((kind, consumer_id, offset, ack, owner_generation))
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two consumer offset `Operation`s named here carry an offset payload, \
+                  and every other operation of the protocol is refused as `InvalidCommand`"
+    )]
     fn parse_consumer_offset_payload(
         operation: Operation,
         body: &[u8],

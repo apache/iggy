@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod tcp_client_config;
-pub(crate) mod tcp_client_config_builder;
-pub(crate) mod tcp_client_reconnection_config;
-pub(crate) mod tcp_connection_string_options;
+pub mod tcp_client_config;
+pub mod tcp_client_config_builder;
+pub mod tcp_client_reconnection_config;
+pub mod tcp_connection_string_options;

@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The replicated placement operations: evacuations, redistributions,
+//! replacements and maintenance windows, and the partition moves they start
+//! one coordinator step at a time.
+
 use crate::stm::cluster::{ClusterState, MAX_CLUSTER_OPERATIONS, MovePhase, node_mask};
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::SnapshotError;
@@ -37,67 +41,98 @@ pub const MAX_PLACEMENT_MOVES_IN_FLIGHT: usize = 4;
 /// id is the metadata op that created it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementRecord {
+    /// The metadata op that created the operation, its key in
+    /// [`ClusterState::placements`].
     pub operation_id: u64,
+    /// The request identity that created the operation.
     pub request_id: u128,
     /// The static roster the request resolved, which stores every partition
     /// without a member list.
     pub static_roster: u32,
+    /// What the operation does.
     pub kind: PlacementKind,
+    /// Where the operation stands.
     pub phase: PlacementPhase,
     /// The metadata op of the record's last change. A coordinator step names
     /// it, so a step planned against an older record never applies.
     pub revision: u64,
     /// The moves the operation started that may still run, by operation id.
     pub inflight: BTreeSet<u64>,
+    /// Moves the operation started.
     pub moves_started: u64,
+    /// Started moves that a settle step counted as completed.
     pub moves_completed: u64,
+    /// Started moves that a settle step counted as abandoned, because their
+    /// partition was deleted.
     pub moves_abandoned: u64,
+    /// The prepare timestamp of the op that created the operation, in
+    /// microseconds.
     pub created_at_us: u64,
 }
 
+/// What a placement operation does with the partition copies of its nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlacementKind {
     /// Move every copy off `node`, then retire the disk `incarnation`.
     Evacuate {
+        /// The node that leaves.
         node: u8,
+        /// The disk of `node` that the operation retires.
         incarnation: StorageIncarnation,
     },
     /// Spread copies onto `nodes`, in ascending order.
-    Redistribute { nodes: Vec<u8> },
+    Redistribute {
+        /// The nodes that receive copies.
+        nodes: Vec<u8>,
+    },
     /// Move every copy of `node` to `spare`.
     Replace {
+        /// The node that leaves.
         node: u8,
+        /// The disk of `node` that the operation retires.
         incarnation: StorageIncarnation,
+        /// The node that takes every copy of `node`.
         spare: u8,
     },
     /// Drain the primary duties of `node` until cancelled.
-    Maintain { node: u8 },
+    Maintain {
+        /// The node that gives up its primary duties.
+        node: u8,
+    },
 }
 
+/// Where a placement operation stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlacementPhase {
     /// Waits until the metadata voters hold every node of `include` and no
     /// node of `exclude`.
     AwaitingMetadataMembership {
+        /// Bit `n` for each node that must become a metadata voter.
         include: u32,
+        /// Bit `n` for each node that must leave the metadata voters.
         exclude: u32,
     },
+    /// Copies move, at most [`MAX_PLACEMENT_MOVES_IN_FLIGHT`] at a time.
     Moving,
+    /// The maintenance window is open until a cancellation closes it.
     Maintaining,
+    /// Every copy the operation moves is in place, and a leaving node no
+    /// longer votes in the metadata group.
     Completed,
+    /// A cancellation stopped the operation. The moves it started run on.
     Cancelled,
 }
 
 /// One committed partition group as a placement reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementGroup {
-    pub configuration_epoch: u64,
-    pub namespace: IggyNamespace,
-    pub partition_incarnation: u64,
+    pub(crate) configuration_epoch: u64,
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) partition_incarnation: u64,
     /// Node ids in member order, the static roster for a partition without a
     /// member list.
     pub members: Vec<u8>,
-    pub transition: Option<u64>,
+    pub(crate) transition: Option<u64>,
     /// A create or delete still holds the partition.
     pub busy: bool,
 }
@@ -117,7 +152,7 @@ pub struct GroupPosition {
 pub struct PlacementSettlement {
     /// Finished moves the record drops, each with whether it was abandoned.
     pub finished: Vec<(u64, bool)>,
-    pub phase: PlacementPhase,
+    pub(crate) phase: PlacementPhase,
 }
 
 impl PlacementRecord {
@@ -129,6 +164,8 @@ impl PlacementRecord {
 }
 
 impl PlacementPhase {
+    /// Whether an operation in this phase still changes the cluster: false
+    /// once it completed or was cancelled.
     #[must_use]
     pub const fn is_active(self) -> bool {
         !matches!(self, Self::Completed | Self::Cancelled)
@@ -167,6 +204,8 @@ impl PlacementKind {
         }
     }
 
+    /// The node that leaves and the disk the operation retires, for an
+    /// evacuation or a replacement.
     #[must_use]
     pub const fn leaving_disk(&self) -> Option<(u8, StorageIncarnation)> {
         match *self {
@@ -174,7 +213,7 @@ impl PlacementKind {
             | Self::Replace {
                 node, incarnation, ..
             } => Some((node, incarnation)),
-            _ => None,
+            Self::Redistribute { .. } | Self::Maintain { .. } => None,
         }
     }
 
@@ -224,6 +263,8 @@ impl PlacementKind {
 }
 
 impl ClusterState {
+    /// The placement operation `operation_id`, `None` when it is unknown or
+    /// was dropped from a full history.
     #[must_use]
     pub fn placement(&self, operation_id: u64) -> Option<&PlacementRecord> {
         self.placements.get(&operation_id)
@@ -244,6 +285,9 @@ impl ClusterState {
             })
     }
 
+    /// Bit `n` for each node slot that a completed evacuation or replacement
+    /// released. The static roster mask still sets such a slot, so a reader of
+    /// the live roster clears these bits, as `taken_slots` does.
     #[must_use]
     pub fn released_slots(&self) -> u32 {
         self.placements
@@ -267,7 +311,9 @@ impl ClusterState {
         self.active_placements()
             .filter_map(|record| match record.kind {
                 PlacementKind::Maintain { node } => Some(node_mask(&[node])),
-                _ => None,
+                PlacementKind::Evacuate { .. }
+                | PlacementKind::Redistribute { .. }
+                | PlacementKind::Replace { .. } => None,
             })
             .fold(0, |nodes, node| nodes | node)
     }
@@ -319,12 +365,12 @@ impl ClusterState {
             let oldest = self
                 .oldest_prunable_placement()
                 .ok_or(ManageClusterResult::HistoryFull)?;
-            self.placements.remove(&oldest);
+            let _: Option<PlacementRecord> = self.placements.remove(&oldest);
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
         let phase = kind.first_phase(self.metadata_voters(static_roster));
-        self.placements.insert(
+        let _: Option<PlacementRecord> = self.placements.insert(
             metadata_op,
             PlacementRecord {
                 operation_id: metadata_op,
@@ -370,7 +416,9 @@ impl ClusterState {
                 PlacementKind::Redistribute { nodes } => {
                     !nodes.is_empty() && nodes.windows(2).all(|pair| pair[0] < pair[1])
                 }
-                _ => true,
+                PlacementKind::Evacuate { .. }
+                | PlacementKind::Replace { .. }
+                | PlacementKind::Maintain { .. } => true,
             };
             if *operation_id != record.operation_id
                 || record.revision > self.revision
@@ -415,7 +463,7 @@ impl ClusterState {
                     return Err(ManageClusterResult::InvalidCommand);
                 }
                 for node in nodes {
-                    recorded_disk(*node)?;
+                    let _: StorageIncarnation = recorded_disk(*node)?;
                 }
                 Ok(PlacementKind::Redistribute {
                     nodes: nodes.clone(),
@@ -426,7 +474,7 @@ impl ClusterState {
                     return Err(ManageClusterResult::InvalidCommand);
                 }
                 let incarnation = recorded_disk(*node)?;
-                recorded_disk(*spare)?;
+                let _: StorageIncarnation = recorded_disk(*spare)?;
                 if partitions.stores_node(*spare, static_roster) {
                     return Err(ManageClusterResult::SpareInUse);
                 }
@@ -691,7 +739,11 @@ impl StreamsInner {
             PlacementPhase::Moving if !running && self.moved_everything(record) => {
                 record.kind.after_moving(voters)
             }
-            phase => phase,
+            phase @ (PlacementPhase::AwaitingMetadataMembership { .. }
+            | PlacementPhase::Moving
+            | PlacementPhase::Maintaining
+            | PlacementPhase::Completed
+            | PlacementPhase::Cancelled) => phase,
         };
         if finished.is_empty() && phase == record.phase {
             return None;
@@ -708,24 +760,24 @@ impl StreamsInner {
         metadata_op: u64,
         now_us: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
-        let record = self
+        let placement = self
             .cluster
             .placements
             .get(&operation_id)
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
-        if record.revision != expected_revision {
+        if placement.revision != expected_revision {
             return Err(ReportClusterTransitionResult::PlacementStale);
         }
         match step {
             WirePlacementStep::Settle => {
                 let settlement = self
-                    .placement_settlement(record)
+                    .placement_settlement(placement)
                     .ok_or(ReportClusterTransitionResult::PlacementRefused)?;
                 let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
                     return Err(ReportClusterTransitionResult::OperationNotFound);
                 };
                 for (move_id, abandoned) in settlement.finished {
-                    record.inflight.remove(&move_id);
+                    let _: bool = record.inflight.remove(&move_id);
                     if abandoned {
                         record.moves_abandoned += 1;
                     } else {
@@ -747,9 +799,9 @@ impl StreamsInner {
                 to,
                 primary,
             } => {
-                let (request_id, static_roster) = (record.request_id, record.static_roster);
+                let (request_id, static_roster) = (placement.request_id, placement.static_roster);
                 let movement = self.placement_move(
-                    record,
+                    placement,
                     IggyNamespace::from_raw(namespace),
                     partition_incarnation,
                     from,
@@ -766,7 +818,8 @@ impl StreamsInner {
                     now_us,
                 );
                 self.cluster = cluster;
-                started.map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
+                let _: u64 =
+                    started.map_err(|_| ReportClusterTransitionResult::PlacementRefused)?;
                 self.set_partition_transition(
                     IggyNamespace::from_raw(namespace),
                     partition_incarnation,
@@ -775,20 +828,20 @@ impl StreamsInner {
                 let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
                     return Err(ReportClusterTransitionResult::OperationNotFound);
                 };
-                record.inflight.insert(metadata_op);
+                let _: bool = record.inflight.insert(metadata_op);
                 record.moves_started += 1;
                 record.revision = metadata_op;
             }
             WirePlacementStep::MetadataVoters { primary } => {
-                let record = record.clone();
-                self.change_placement_voters(&record, primary, metadata_op, now_us)?;
+                let placement = placement.clone();
+                self.change_placement_voters(&placement, primary, metadata_op, now_us)?;
                 let Some(record) = self.cluster.placements.get_mut(&operation_id) else {
                     return Err(ReportClusterTransitionResult::OperationNotFound);
                 };
                 record.revision = metadata_op;
             }
             WirePlacementStep::WaiveLeavingNode { move_id, node } => {
-                if record.kind.leaving_node() != Some(node) {
+                if placement.kind.leaving_node() != Some(node) {
                     return Err(ReportClusterTransitionResult::PlacementRefused);
                 }
                 self.waive_leaving_node(move_id, node, metadata_op)
@@ -916,6 +969,12 @@ impl StreamsInner {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use crate::placement_plan::{PlacementContext, PlacementPlan, PlacementWalk, plan_slice};

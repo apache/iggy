@@ -17,5 +17,10 @@
 
 /// A trait for validating a type.
 pub trait Validatable<E> {
+    /// Checks the value before it is sent or applied.
+    ///
+    /// # Errors
+    ///
+    /// The error `E` of the first rule that the value breaks.
     fn validate(&self) -> Result<(), E>;
 }

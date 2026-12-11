@@ -154,9 +154,9 @@ fn move_by_difference(
     site: &'static UnderflowSite,
 ) {
     if rebuilt >= sampled {
-        counter.fetch_add(rebuilt - sampled, Ordering::AcqRel);
+        let _: u64 = counter.fetch_add(rebuilt - sampled, Ordering::AcqRel);
     } else {
-        clamped_sub_u64(counter, sampled - rebuilt, site);
+        let _: (u64, u64) = clamped_sub_u64(counter, sampled - rebuilt, site);
     }
 }
 
@@ -175,30 +175,33 @@ pub struct NodeStats {
 
 impl NodeStats {
     fn increment_size_bytes(&self, size_bytes: u64) {
-        self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
+        let _: u64 = self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
     }
 
     fn increment_messages_count(&self, messages_count: u64) {
-        self.messages_count
+        let _: u64 = self
+            .messages_count
             .fetch_add(messages_count, Ordering::AcqRel);
     }
 
     fn increment_segments_count(&self, segments_count: u32) {
-        self.segments_count
+        let _: u64 = self
+            .segments_count
             .fetch_add(u64::from(segments_count), Ordering::AcqRel);
     }
 
     // The root, so a clamp here has nowhere left to be forwarded.
     fn decrement_size_bytes(&self, size_bytes: u64) {
-        clamped_sub_u64(&self.size_bytes, size_bytes, &NODE_SIZE_BYTES);
+        let _: (u64, u64) = clamped_sub_u64(&self.size_bytes, size_bytes, &NODE_SIZE_BYTES);
     }
 
     fn decrement_messages_count(&self, messages_count: u64) {
-        clamped_sub_u64(&self.messages_count, messages_count, &NODE_MESSAGES_COUNT);
+        let _: (u64, u64) =
+            clamped_sub_u64(&self.messages_count, messages_count, &NODE_MESSAGES_COUNT);
     }
 
     fn decrement_segments_count(&self, segments_count: u32) {
-        clamped_sub_u64(
+        let _: (u64, u64) = clamped_sub_u64(
             &self.segments_count,
             u64::from(segments_count),
             &NODE_SEGMENTS_COUNT,
@@ -206,25 +209,34 @@ impl NodeStats {
     }
 
     fn partition_gained_segments(&self) {
-        self.partitions_with_segments.fetch_add(1, Ordering::AcqRel);
+        let _: i64 = self.partitions_with_segments.fetch_add(1, Ordering::AcqRel);
     }
 
     fn partition_lost_segments(&self) {
-        self.partitions_with_segments.fetch_sub(1, Ordering::AcqRel);
+        let _: i64 = self.partitions_with_segments.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// The bytes of every stream on the node. A relaxed read, so it can miss
+    /// a change that another counter already shows.
     pub fn size_bytes_inconsistent(&self) -> u64 {
         self.size_bytes.load(Ordering::Relaxed)
     }
 
+    /// The messages of every stream on the node, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn messages_count_inconsistent(&self) -> u64 {
         self.messages_count.load(Ordering::Relaxed)
     }
 
+    /// The segments of every stream on the node, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn segments_count_inconsistent(&self) -> u64 {
         self.segments_count.load(Ordering::Relaxed)
     }
 
+    /// The partitions on the node that hold at least one segment, a relaxed
+    /// read like [`Self::size_bytes_inconsistent`]. Zero while a race holds
+    /// the signed count below zero.
     pub fn partitions_with_segments_inconsistent(&self) -> u64 {
         u64::try_from(self.partitions_with_segments.load(Ordering::Relaxed)).unwrap_or(0)
     }
@@ -271,7 +283,7 @@ impl NodeStats {
             &NODE_SEGMENTS_COUNT,
         );
         let partitions_with_segments = i64::try_from(partitions_with_segments).unwrap_or(i64::MAX);
-        self.partitions_with_segments.fetch_add(
+        let _: i64 = self.partitions_with_segments.fetch_add(
             partitions_with_segments.saturating_sub(sampled.partitions_with_segments),
             Ordering::AcqRel,
         );
@@ -288,6 +300,8 @@ pub struct NodeStatsSample {
     partitions_with_segments: i64,
 }
 
+/// The totals of one stream's topics. Each change also moves the node
+/// totals above them.
 #[derive(Default, Debug)]
 pub struct StreamStats {
     parent: Arc<NodeStats>,
@@ -297,7 +311,8 @@ pub struct StreamStats {
 }
 
 impl StreamStats {
-    pub fn new(parent: Arc<NodeStats>) -> Self {
+    /// Zero totals for a new stream under the node totals `parent`.
+    pub const fn new(parent: Arc<NodeStats>) -> Self {
         Self {
             parent,
             size_bytes: AtomicU64::new(0),
@@ -306,35 +321,44 @@ impl StreamStats {
         }
     }
 
+    /// Add `size_bytes` here and to every level above.
     pub fn increment_size_bytes(&self, size_bytes: u64) {
-        self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
+        let _: u64 = self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
         self.parent.increment_size_bytes(size_bytes);
     }
 
+    /// Add `messages_count` here and to every level above.
     pub fn increment_messages_count(&self, messages_count: u64) {
-        self.messages_count
+        let _: u64 = self
+            .messages_count
             .fetch_add(messages_count, Ordering::AcqRel);
         self.parent.increment_messages_count(messages_count);
     }
 
+    /// Add `segments_count` here and to every level above.
     pub fn increment_segments_count(&self, segments_count: u32) {
-        self.segments_count
+        let _: u32 = self
+            .segments_count
             .fetch_add(segments_count, Ordering::AcqRel);
         self.parent.increment_segments_count(segments_count);
     }
 
+    /// Take `size_bytes` from here, clamped at zero, and take the part this
+    /// level held from every level above.
     // Forward what this level actually gave up, as `TopicStats` does.
     pub fn decrement_size_bytes(&self, size_bytes: u64) {
         let (_, taken) = clamped_sub_u64(&self.size_bytes, size_bytes, &STREAM_SIZE_BYTES);
         self.parent.decrement_size_bytes(taken);
     }
 
+    /// Take `messages_count` as [`Self::decrement_size_bytes`] takes bytes.
     pub fn decrement_messages_count(&self, messages_count: u64) {
         let (_, taken) =
             clamped_sub_u64(&self.messages_count, messages_count, &STREAM_MESSAGES_COUNT);
         self.parent.decrement_messages_count(taken);
     }
 
+    /// Take `segments_count` as [`Self::decrement_size_bytes`] takes bytes.
     pub fn decrement_segments_count(&self, segments_count: u32) {
         let (_, taken) =
             clamped_sub_u32(&self.segments_count, segments_count, &STREAM_SEGMENTS_COUNT);
@@ -349,39 +373,54 @@ impl StreamStats {
         self.parent.partition_lost_segments();
     }
 
+    /// The bytes held here. A relaxed read, so it can miss a change that
+    /// another counter already shows.
     pub fn size_bytes_inconsistent(&self) -> u64 {
         self.size_bytes.load(Ordering::Relaxed)
     }
 
+    /// The messages held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn messages_count_inconsistent(&self) -> u64 {
         self.messages_count.load(Ordering::Relaxed)
     }
 
+    /// The segments held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn segments_count_inconsistent(&self) -> u32 {
         self.segments_count.load(Ordering::Relaxed)
     }
 
+    /// Set the bytes held here to zero, and take what they were from every
+    /// level above.
     pub fn zero_out_size_bytes(&self) {
         let prev = self.size_bytes.swap(0, Ordering::AcqRel);
         self.parent.decrement_size_bytes(prev);
     }
 
+    /// Set the messages held here to zero, as [`Self::zero_out_size_bytes`]
+    /// does for bytes.
     pub fn zero_out_messages_count(&self) {
         let prev = self.messages_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_messages_count(prev);
     }
 
+    /// Set the segments held here to zero, as [`Self::zero_out_size_bytes`]
+    /// does for bytes.
     pub fn zero_out_segments_count(&self) {
         let prev = self.segments_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_segments_count(prev);
     }
 
+    /// Set every counter here to zero, and take what they were from every
+    /// level above.
     pub fn zero_out_all(&self) {
         self.zero_out_size_bytes();
         self.zero_out_messages_count();
         self.zero_out_segments_count();
     }
 
+    /// The bytes, messages and segments held here, for a snapshot.
     pub fn load_for_snapshot(&self) -> (u64, u64, u32) {
         (
             self.size_bytes.load(Ordering::Relaxed),
@@ -390,6 +429,8 @@ impl StreamStats {
         )
     }
 
+    /// Store the counters of a snapshot as they are. The levels above do
+    /// not change.
     pub fn store_from_snapshot(&self, size_bytes: u64, messages_count: u64, segments_count: u32) {
         self.size_bytes.store(size_bytes, Ordering::Relaxed);
         self.messages_count.store(messages_count, Ordering::Relaxed);
@@ -397,6 +438,8 @@ impl StreamStats {
     }
 }
 
+/// The totals of one topic's partitions. Each change also moves the stream
+/// and node totals above them.
 #[derive(Default, Debug)]
 pub struct TopicStats {
     parent: Arc<StreamStats>,
@@ -406,7 +449,8 @@ pub struct TopicStats {
 }
 
 impl TopicStats {
-    pub fn new(parent: Arc<StreamStats>) -> Self {
+    /// Zero totals for a new topic under the stream totals `parent`.
+    pub const fn new(parent: Arc<StreamStats>) -> Self {
         Self {
             parent,
             size_bytes: AtomicU64::new(0),
@@ -415,27 +459,35 @@ impl TopicStats {
         }
     }
 
+    /// The totals of the topic's stream.
     pub fn parent(&self) -> Arc<StreamStats> {
         self.parent.clone()
     }
 
+    /// Add `size_bytes` here and to every level above.
     pub fn increment_size_bytes(&self, size_bytes: u64) {
-        self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
+        let _: u64 = self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
         self.parent.increment_size_bytes(size_bytes);
     }
 
+    /// Add `messages_count` here and to every level above.
     pub fn increment_messages_count(&self, messages_count: u64) {
-        self.messages_count
+        let _: u64 = self
+            .messages_count
             .fetch_add(messages_count, Ordering::AcqRel);
         self.parent.increment_messages_count(messages_count);
     }
 
+    /// Add `segments_count` here and to every level above.
     pub fn increment_segments_count(&self, segments_count: u32) {
-        self.segments_count
+        let _: u32 = self
+            .segments_count
             .fetch_add(segments_count, Ordering::AcqRel);
         self.parent.increment_segments_count(segments_count);
     }
 
+    /// Take `size_bytes` from here, clamped at zero, and take the part this
+    /// level held from every level above.
     // Forward what this level actually gave up, not what was asked for. A
     // decrement bigger than the counter holds means the bytes were never in
     // this subtree, so the ancestors do not hold them either -- passing the
@@ -446,12 +498,14 @@ impl TopicStats {
         self.parent.decrement_size_bytes(taken);
     }
 
+    /// Take `messages_count` as [`Self::decrement_size_bytes`] takes bytes.
     pub fn decrement_messages_count(&self, messages_count: u64) {
         let (_, taken) =
             clamped_sub_u64(&self.messages_count, messages_count, &TOPIC_MESSAGES_COUNT);
         self.parent.decrement_messages_count(taken);
     }
 
+    /// Take `segments_count` as [`Self::decrement_size_bytes`] takes bytes.
     pub fn decrement_segments_count(&self, segments_count: u32) {
         let (_, taken) =
             clamped_sub_u32(&self.segments_count, segments_count, &TOPIC_SEGMENTS_COUNT);
@@ -466,39 +520,54 @@ impl TopicStats {
         self.parent.partition_lost_segments();
     }
 
+    /// The bytes held here. A relaxed read, so it can miss a change that
+    /// another counter already shows.
     pub fn size_bytes_inconsistent(&self) -> u64 {
         self.size_bytes.load(Ordering::Relaxed)
     }
 
+    /// The messages held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn messages_count_inconsistent(&self) -> u64 {
         self.messages_count.load(Ordering::Relaxed)
     }
 
+    /// The segments held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn segments_count_inconsistent(&self) -> u32 {
         self.segments_count.load(Ordering::Relaxed)
     }
 
+    /// Set the bytes held here to zero, and take what they were from every
+    /// level above.
     pub fn zero_out_size_bytes(&self) {
         let prev = self.size_bytes.swap(0, Ordering::AcqRel);
         self.parent.decrement_size_bytes(prev);
     }
 
+    /// Set the messages held here to zero, as [`Self::zero_out_size_bytes`]
+    /// does for bytes.
     pub fn zero_out_messages_count(&self) {
         let prev = self.messages_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_messages_count(prev);
     }
 
+    /// Set the segments held here to zero, as [`Self::zero_out_size_bytes`]
+    /// does for bytes.
     pub fn zero_out_segments_count(&self) {
         let prev = self.segments_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_segments_count(prev);
     }
 
+    /// Set every counter here to zero, and take what they were from every
+    /// level above.
     pub fn zero_out_all(&self) {
         self.zero_out_size_bytes();
         self.zero_out_messages_count();
         self.zero_out_segments_count();
     }
 
+    /// The bytes, messages and segments held here, for a snapshot.
     pub fn load_for_snapshot(&self) -> (u64, u64, u32) {
         (
             self.size_bytes.load(Ordering::Relaxed),
@@ -507,6 +576,8 @@ impl TopicStats {
         )
     }
 
+    /// Store the counters of a snapshot as they are. The levels above do
+    /// not change.
     pub fn store_from_snapshot(&self, size_bytes: u64, messages_count: u64, segments_count: u32) {
         self.size_bytes.store(size_bytes, Ordering::Relaxed);
         self.messages_count.store(messages_count, Ordering::Relaxed);
@@ -514,6 +585,8 @@ impl TopicStats {
     }
 }
 
+/// The counters of one partition, the leaf of the rollup. Each change also
+/// moves the topic, stream and node totals above them.
 #[derive(Default, Debug)]
 pub struct PartitionStats {
     parent: Arc<TopicStats>,
@@ -524,7 +597,9 @@ pub struct PartitionStats {
 }
 
 impl PartitionStats {
-    pub fn new(parent_stats: Arc<TopicStats>) -> Self {
+    /// Zero counters for a new partition under the topic totals
+    /// `parent_stats`.
+    pub const fn new(parent_stats: Arc<TopicStats>) -> Self {
         Self {
             parent: parent_stats,
             messages_count: AtomicU64::new(0),
@@ -534,21 +609,28 @@ impl PartitionStats {
         }
     }
 
+    /// The totals of the partition's topic.
     pub fn parent(&self) -> Arc<TopicStats> {
         self.parent.clone()
     }
 
+    /// Add `size_bytes` here and to every level above.
     pub fn increment_size_bytes(&self, size_bytes: u64) {
-        self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
+        let _: u64 = self.size_bytes.fetch_add(size_bytes, Ordering::AcqRel);
         self.parent.increment_size_bytes(size_bytes);
     }
 
+    /// Add `messages_count` here and to every level above.
     pub fn increment_messages_count(&self, messages_count: u64) {
-        self.messages_count
+        let _: u64 = self
+            .messages_count
             .fetch_add(messages_count, Ordering::AcqRel);
         self.parent.increment_messages_count(messages_count);
     }
 
+    /// Add `segments_count` here and to every level above. A partition that
+    /// gets its first segment starts to count on the node as one with
+    /// segments.
     pub fn increment_segments_count(&self, segments_count: u32) {
         let previous = self
             .segments_count
@@ -559,6 +641,9 @@ impl PartitionStats {
         }
     }
 
+    /// Take `size_bytes` from here, clamped at zero, and take the part this
+    /// partition held from every level above. Returns the part it did not
+    /// hold.
     // Forward what this level actually gave up, not what was asked for. A
     // decrement bigger than the counter holds means the bytes were never in
     // this subtree, so the ancestors do not hold them either -- passing the
@@ -574,6 +659,8 @@ impl PartitionStats {
         size_bytes - taken
     }
 
+    /// Take `messages_count` as [`Self::decrement_size_bytes`] takes bytes.
+    /// Returns the part the partition did not hold.
     pub fn decrement_messages_count(&self, messages_count: u64) -> u64 {
         let (_, taken) = clamped_sub_u64(
             &self.messages_count,
@@ -584,6 +671,9 @@ impl PartitionStats {
         messages_count - taken
     }
 
+    /// Take `segments_count` as [`Self::decrement_size_bytes`] takes bytes.
+    /// A partition left without segments stops counting on the node as one
+    /// with segments. Returns the part the partition did not hold.
     pub fn decrement_segments_count(&self, segments_count: u32) -> u32 {
         let (previous, taken) = clamped_sub_u32(
             &self.segments_count,
@@ -597,14 +687,20 @@ impl PartitionStats {
         segments_count - taken
     }
 
+    /// The bytes held here. A relaxed read, so it can miss a change that
+    /// another counter already shows.
     pub fn size_bytes_inconsistent(&self) -> u64 {
         self.size_bytes.load(Ordering::Relaxed)
     }
 
+    /// The messages held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn messages_count_inconsistent(&self) -> u64 {
         self.messages_count.load(Ordering::Relaxed)
     }
 
+    /// The segments held here, a relaxed read like
+    /// [`Self::size_bytes_inconsistent`].
     pub fn segments_count_inconsistent(&self) -> u32 {
         self.segments_count.load(Ordering::Relaxed)
     }
@@ -619,44 +715,56 @@ impl PartitionStats {
         current_offset: u64,
     ) {
         let size = self.size_bytes.load(Ordering::Relaxed);
+        // A shortfall is already counted and logged by the clamp, and no id
+        // is known here to add to it.
         if size_bytes >= size {
             self.increment_size_bytes(size_bytes - size);
         } else {
-            self.decrement_size_bytes(size - size_bytes);
+            let _: u64 = self.decrement_size_bytes(size - size_bytes);
         }
         let messages = self.messages_count.load(Ordering::Relaxed);
         if messages_count >= messages {
             self.increment_messages_count(messages_count - messages);
         } else {
-            self.decrement_messages_count(messages - messages_count);
+            let _: u64 = self.decrement_messages_count(messages - messages_count);
         }
         let segments = self.segments_count.load(Ordering::Relaxed);
         if segments_count >= segments {
             self.increment_segments_count(segments_count - segments);
         } else {
-            self.decrement_segments_count(segments - segments_count);
+            let _: u32 = self.decrement_segments_count(segments - segments_count);
         }
         self.set_current_offset(current_offset);
     }
 
+    /// The highest offset of the partition that readers can see, as the
+    /// partition last stored it.
     pub fn current_offset(&self) -> u64 {
         self.current_offset.load(Ordering::Relaxed)
     }
 
+    /// Store the highest offset of the partition that readers can see.
     pub fn set_current_offset(&self, offset: u64) {
         self.current_offset.store(offset, Ordering::Relaxed);
     }
 
+    /// Set the bytes held here to zero, and take what they were from every
+    /// level above.
     pub fn zero_out_size_bytes(&self) {
         let prev = self.size_bytes.swap(0, Ordering::AcqRel);
         self.parent.decrement_size_bytes(prev);
     }
 
+    /// Set the messages held here to zero, as [`Self::zero_out_size_bytes`]
+    /// does for bytes.
     pub fn zero_out_messages_count(&self) {
         let prev = self.messages_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_messages_count(prev);
     }
 
+    /// Set the segments of the partition to zero, as
+    /// [`Self::zero_out_size_bytes`] does for bytes. The partition stops
+    /// counting on the node as one with segments.
     pub fn zero_out_segments_count(&self) {
         let prev = self.segments_count.swap(0, Ordering::AcqRel);
         self.parent.decrement_segments_count(prev);
@@ -665,10 +773,13 @@ impl PartitionStats {
         }
     }
 
+    /// Set the current offset to zero.
     pub fn zero_out_current_offset(&self) {
         self.current_offset.store(0, Ordering::Relaxed);
     }
 
+    /// Set every counter of the partition and its current offset to zero,
+    /// and take what the counters were from every level above.
     pub fn zero_out_all(&self) {
         self.zero_out_size_bytes();
         self.zero_out_messages_count();
@@ -678,6 +789,10 @@ impl PartitionStats {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

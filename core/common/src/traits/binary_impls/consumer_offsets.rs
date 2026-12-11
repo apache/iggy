@@ -21,6 +21,7 @@ use crate::{
     BinaryClient, Checkpoint, Consumer, ConsumerOffsetClient, ConsumerOffsetInfo, Identifier,
     IggyError, PartitionContext,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::AckLevel;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -41,20 +42,21 @@ impl<B: BinaryClient> ConsumerOffsetClient for B {
         checkpoint: &Checkpoint,
     ) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
-        self.send_offset_write_with_response(
-            STORE_CONSUMER_OFFSET_CODE,
-            StoreConsumerOffsetRequest {
-                consumer: consumer_to_wire(consumer)?,
-                stream_id: identifier_to_wire(stream_id)?,
-                topic_id: identifier_to_wire(topic_id)?,
-                partition_id: Some(checkpoint.partition_id()),
-                offset: checkpoint.offset(),
-                ack: AckLevel::Quorum,
-            }
-            .to_bytes(),
-            Some(checkpoint.context()),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_offset_write_with_response(
+                STORE_CONSUMER_OFFSET_CODE,
+                StoreConsumerOffsetRequest {
+                    consumer: consumer_to_wire(consumer)?,
+                    stream_id: identifier_to_wire(stream_id)?,
+                    topic_id: identifier_to_wire(topic_id)?,
+                    partition_id: Some(checkpoint.partition_id()),
+                    offset: checkpoint.offset(),
+                    ack: AckLevel::Quorum,
+                }
+                .to_bytes(),
+                Some(checkpoint.context()),
+            )
+            .await?;
         Ok(())
     }
 
@@ -70,20 +72,21 @@ impl<B: BinaryClient> ConsumerOffsetClient for B {
         let wire_consumer = consumer_to_wire(consumer)?;
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
-        self.send_offset_write_with_response(
-            STORE_CONSUMER_OFFSET_CODE,
-            StoreConsumerOffsetRequest {
-                consumer: wire_consumer,
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-                partition_id,
-                offset,
-                ack: AckLevel::Quorum,
-            }
-            .to_bytes(),
-            None,
-        )
-        .await?;
+        let _: Bytes = self
+            .send_offset_write_with_response(
+                STORE_CONSUMER_OFFSET_CODE,
+                StoreConsumerOffsetRequest {
+                    consumer: wire_consumer,
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                    partition_id,
+                    offset,
+                    ack: AckLevel::Quorum,
+                }
+                .to_bytes(),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
@@ -155,7 +158,7 @@ async fn delete_offset<B: BinaryClient>(
     context: Option<PartitionContext>,
 ) -> Result<(), IggyError> {
     fail_if_not_authenticated(client).await?;
-    client
+    let _: Bytes = client
         .send_offset_write_with_response(
             DELETE_CONSUMER_OFFSET_CODE,
             DeleteConsumerOffsetRequest {

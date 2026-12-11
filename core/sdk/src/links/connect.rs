@@ -32,7 +32,7 @@ const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// port to a bare `::1` yields a spelling no dial can parse, so an IPv6
 /// cluster would hand out a roster of undialable entries that still count as
 /// endpoints to fail over to.
-pub(crate) fn node_address(node: &ClusterNode, port: u16) -> String {
+pub fn node_address(node: &ClusterNode, port: u16) -> String {
     if node.ip.contains(':') && !node.ip.starts_with('[') {
         format!("[{}]:{port}", node.ip)
     } else {
@@ -40,7 +40,7 @@ pub(crate) fn node_address(node: &ClusterNode, port: u16) -> String {
     }
 }
 
-pub(crate) fn transport_port(node: &ClusterNode, transport: TransportProtocol) -> u16 {
+pub const fn transport_port(node: &ClusterNode, transport: TransportProtocol) -> u16 {
     match transport {
         TransportProtocol::Tcp => node.endpoints.tcp,
         TransportProtocol::Quic => node.endpoints.quic,
@@ -55,7 +55,7 @@ pub(crate) fn transport_port(node: &ClusterNode, transport: TransportProtocol) -
 ///
 /// Cheap and non-blocking: a sweep compares spellings to skip an endpoint it
 /// already has, and a name lookup there could stall it.
-pub(crate) fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
+pub fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
     match (parse_address(addr1), parse_address(addr2)) {
         (Some(sock1), Some(sock2)) => sock1.ip() == sock2.ip() && sock1.port() == sock2.port(),
         _ => normalize_address(addr1) == normalize_address(addr2),
@@ -72,7 +72,7 @@ pub(crate) fn is_same_spelling(addr1: &str, addr2: &str) -> bool {
 /// together, within one [`RESOLVE_TIMEOUT`]. `None` when no entry or more
 /// than one matches, or when a lookup has not answered by then, and every
 /// replica then dials a link of its own.
-pub(crate) async fn replica_at(peer: SocketAddr, roster: &BTreeMap<u8, String>) -> Option<u8> {
+pub async fn replica_at(peer: SocketAddr, roster: &BTreeMap<u8, String>) -> Option<u8> {
     replica_at_with(peer, roster, resolve_all).await
 }
 
@@ -120,7 +120,7 @@ where
 }
 
 /// A dual-stack socket reports an IPv4 peer as an IPv4-mapped IPv6 address.
-pub(crate) fn is_same_socket(first: SocketAddr, second: SocketAddr) -> bool {
+pub fn is_same_socket(first: SocketAddr, second: SocketAddr) -> bool {
     first.ip().to_canonical() == second.ip().to_canonical() && first.port() == second.port()
 }
 
@@ -135,7 +135,7 @@ async fn resolve_all(addr: String) -> Option<Vec<SocketAddr>> {
     (!resolved.is_empty()).then_some(resolved)
 }
 
-/// Parse address string to SocketAddr, handling various formats
+/// Parse address string to `SocketAddr`, handling various formats
 fn parse_address(addr: &str) -> Option<SocketAddr> {
     if let Ok(socket_addr) = SocketAddr::from_str(addr) {
         return Some(socket_addr);
@@ -162,7 +162,7 @@ fn normalize_address(addr: &str) -> String {
 /// disconnect, a reply that was in flight across it, such as a sign-in, must
 /// not bring the client back up either. A sweep that owns `Connecting` moves
 /// on from it as before, and its own checks of the disconnect end it.
-pub(crate) fn accepts_state(
+pub const fn accepts_state(
     current: ClientState,
     next: ClientState,
     caller_disconnected: bool,
@@ -173,7 +173,11 @@ pub(crate) fn accepts_state(
             next,
             ClientState::Connected | ClientState::Authenticating | ClientState::Authenticated
         ),
-        _ => true,
+        ClientState::Disconnected
+        | ClientState::Connecting
+        | ClientState::Connected
+        | ClientState::Authenticating
+        | ClientState::Authenticated => true,
     }
 }
 
@@ -181,7 +185,7 @@ pub(crate) fn accepts_state(
 /// sequence. Only the owner runs connection work. Concurrent callers receive
 /// that exact result instead of treating `Connecting` as success.
 #[derive(Debug)]
-pub(crate) struct ConnectCoordinator {
+pub struct ConnectCoordinator {
     active: AtomicBool,
     abandoned: AtomicBool,
     generation: AtomicU64,
@@ -253,8 +257,7 @@ impl ConnectCoordinator {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .filter(|(completed_generation, _)| *completed_generation >= generation)
-            .map(|(_, result)| result.clone())
-            .unwrap_or(Err(IggyError::Disconnected))
+            .map_or(Err(IggyError::Disconnected), |(_, result)| result.clone())
     }
 
     fn finish(&self, result: Result<(), IggyError>, abandoned: bool) {
@@ -262,7 +265,8 @@ impl ConnectCoordinator {
             self.abandoned.store(true, Ordering::SeqCst);
         }
         let generation = self.generation.load(Ordering::SeqCst) + 1;
-        self.result
+        let _: Option<(u64, Result<(), IggyError>)> = self
+            .result
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace((generation, result));
@@ -299,6 +303,10 @@ impl Drop for ConnectOwner<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
