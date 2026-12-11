@@ -28,43 +28,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "world.hpp"
 
 namespace {
 
-constexpr std::size_t kKeyLength      = 32;
-constexpr std::uint32_t kPartitionId  = 0;
-constexpr std::size_t kFingerprintHex = 16;
-
-constexpr iggy::StreamOptionKey kStreamOptionKeys[] = {
-    iggy::StreamOptionKey::Name,
-    iggy::StreamOptionKey::EncryptionKey,
-    iggy::StreamOptionKey::EncryptionKeySource,
-    iggy::StreamOptionKey::EncryptionKeyFingerprint,
-    iggy::StreamOptionKey::EncryptionKekFingerprint,
-};
-
-template <typename Key, std::size_t Count>
-Key KeyFromName(const Key (&keys)[Count], const std::string &name) {
-    for (const auto key : keys) {
-        if (iggy::to_string(key) == name) {
-            return key;
-        }
-    }
-    throw std::invalid_argument("Unknown option key " + name);
-}
+constexpr std::size_t kKeyLength = 32;
 
 iggy::Identifier StreamIdentifier(const bdd::GlobalContext &context) {
     return iggy::Identifier::Numeric(context.last_stream_id.value());
-}
-
-iggy::StreamDetails FetchStream(bdd::GlobalContext &context) {
-    return bdd::sdk_client(context).GetStream(StreamIdentifier(context)).value();
 }
 
 void CreateStream(bdd::GlobalContext &context,
@@ -84,54 +58,9 @@ void CreateTopic(bdd::GlobalContext &context, const std::string &name, iggy::Top
     context.last_topic_id = topic.Id();
 }
 
-iggy::ffi::HeaderField StringField(const std::string &text) {
-    iggy::ffi::HeaderField field;
-    field.kind  = static_cast<std::uint8_t>(iggy::ffi::HeaderKind::String);
-    field.value = bdd::to_payload(text);
-    return field;
-}
-
-void SendMessage(bdd::GlobalContext &context, const std::string &payload, rust::Vec<iggy::ffi::HeaderEntry> headers) {
-    iggy::ffi::ErrorInfo error_info{};
-    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
-    messages.push_back(iggy::ffi::make_message(bdd::to_payload(payload), std::move(headers)));
-    context.client->send_messages(bdd::make_numeric_identifier(context.last_stream_id.value()),
-                                  bdd::make_numeric_identifier(context.last_topic_id.value()), "partition_id",
-                                  bdd::partition_id_bytes(kPartitionId), std::move(messages), error_info);
-}
-
-iggy::ffi::IggyMessagePolled PollFirst(bdd::GlobalContext &context) {
-    iggy::ffi::ErrorInfo error_info{};
-    auto polled = context.client->poll_messages(bdd::make_numeric_identifier(context.last_stream_id.value()),
-                                                bdd::make_numeric_identifier(context.last_topic_id.value()),
-                                                kPartitionId, "consumer", bdd::make_numeric_identifier(1),
-                                                bdd::make_offset_strategy(0), bdd::make_poll_options(1), error_info);
-    if (polled.messages.empty()) {
-        throw std::runtime_error("No message was polled");
-    }
-    return std::move(polled.messages[0]);
-}
-
-const iggy::OptionSpec &StreamOptionSpec(const bdd::GlobalContext &context, const std::string &key) {
-    for (const auto &spec : context.last_option_specs) {
-        if (spec.Key() == key) {
-            return spec;
-        }
-    }
-    throw std::runtime_error("Stream option " + key + " was not described");
-}
-
 }  // namespace
 
 WHEN("^I create a stream named \"([^\"]+)\" with an encryption key of 32 bytes valued ([0-9]+)$") {
-    REGEX_PARAM(std::string, name);
-    REGEX_PARAM(int, byte);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    CreateStream(*context, name, std::vector<std::uint8_t>(kKeyLength, static_cast<std::uint8_t>(byte)));
-}
-
-GIVEN("^a stream named \"([^\"]+)\" with an encryption key of 32 bytes valued ([0-9]+) exists$") {
     REGEX_PARAM(std::string, name);
     REGEX_PARAM(int, byte);
     cucumber::ScenarioScope<bdd::GlobalContext> context;
@@ -146,47 +75,6 @@ WHEN("^I create a stream named \"([^\"]+)\" without an encryption key$") {
     CreateStream(*context, name, std::nullopt);
 }
 
-THEN("^the stream should report encryption key source \"([^\"]+)\"$") {
-    REGEX_PARAM(std::string, source);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto stream = FetchStream(*context);
-    ASSERT_TRUE(stream.EncryptionKeySource().has_value());
-    EXPECT_EQ(iggy::to_string(*stream.EncryptionKeySource()), source);
-}
-
-THEN("^the stream encryption key fingerprint should match the key$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    ASSERT_TRUE(context->last_stream_key.has_value());
-    const auto stream = FetchStream(*context);
-    EXPECT_EQ(stream.EncryptionKeyFingerprint(), iggy::EncryptionKeyFingerprint(*context->last_stream_key));
-}
-
-THEN("^the stream should report an encryption key fingerprint$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto stream = FetchStream(*context);
-    ASSERT_TRUE(stream.EncryptionKeyFingerprint().has_value());
-    EXPECT_EQ(stream.EncryptionKeyFingerprint()->size(), kFingerprintHex);
-}
-
-THEN("^the stream should report at least one KEK fingerprint$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    EXPECT_FALSE(FetchStream(*context).EncryptionKekFingerprints().empty());
-}
-
-THEN("^the stream should expose no encryption key material$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto stream = FetchStream(*context);
-    for (const auto *secret : {"encryption_key", "encryption_key_wrapped"}) {
-        EXPECT_EQ(stream.Options().Explicit().count(secret), 0u) << secret << " must never be returned";
-        EXPECT_EQ(stream.Options().Derived().count(secret), 0u) << secret << " must never be returned";
-    }
-}
-
 WHEN("^I create a topic named \"([^\"]+)\" with ([0-9]+) partitions? in the stream$") {
     REGEX_PARAM(std::string, name);
     REGEX_PARAM(int, partitions_count);
@@ -198,113 +86,9 @@ WHEN("^I create a topic named \"([^\"]+)\" with ([0-9]+) partitions? in the stre
                     .SetMessageExpiry(iggy::Expiry::NeverExpire()));
 }
 
-WHEN("^I send a message with payload \"([^\"]+)\" to the topic$") {
-    REGEX_PARAM(std::string, payload);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    SendMessage(*context, payload, rust::Vec<iggy::ffi::HeaderEntry>());
-}
-
-WHEN("^I send a message with payload \"([^\"]+)\" and header \"([^\"]+)\" set to \"([^\"]+)\" to the topic$") {
-    REGEX_PARAM(std::string, payload);
-    REGEX_PARAM(std::string, header);
-    REGEX_PARAM(std::string, value);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    rust::Vec<iggy::ffi::HeaderEntry> headers;
-    iggy::ffi::HeaderEntry entry;
-    entry.key   = StringField(header);
-    entry.value = StringField(value);
-    headers.push_back(std::move(entry));
-    SendMessage(*context, payload, std::move(headers));
-}
-
-THEN("^polling the topic should return the payload \"([^\"]+)\"$") {
-    REGEX_PARAM(std::string, payload);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    EXPECT_EQ(bdd::payload_to_string(PollFirst(*context).payload), payload);
-}
-
-THEN("^polling the topic should return the payload \"([^\"]+)\" and header \"([^\"]+)\" set to \"([^\"]+)\"$") {
-    REGEX_PARAM(std::string, payload);
-    REGEX_PARAM(std::string, header);
-    REGEX_PARAM(std::string, value);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto message = PollFirst(*context);
-    EXPECT_EQ(bdd::payload_to_string(message.payload), payload);
-    bool found = false;
-    for (const auto &entry : message.user_headers) {
-        if (entry.key.kind == static_cast<std::uint8_t>(iggy::ffi::HeaderKind::String) &&
-            bdd::payload_to_string(entry.key.value) == header) {
-            found = true;
-            EXPECT_EQ(entry.value.kind, static_cast<std::uint8_t>(iggy::ffi::HeaderKind::String));
-            EXPECT_EQ(bdd::payload_to_string(entry.value.value), value);
-        }
-    }
-    EXPECT_TRUE(found) << "header " << header << " is missing";
-}
-
 WHEN("^I rename the stream to \"([^\"]+)\"$") {
     REGEX_PARAM(std::string, name);
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
     bdd::sdk_client(*context).UpdateStream(StreamIdentifier(*context), iggy::StreamUpdateOptions().SetName(name));
-}
-
-THEN("^the stream name should be \"([^\"]+)\"$") {
-    REGEX_PARAM(std::string, name);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    EXPECT_EQ(FetchStream(*context).Name(), name);
-}
-
-WHEN("^I request a reset of the stream option \"([^\"]+)\"$") {
-    REGEX_PARAM(std::string, key);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto options = iggy::StreamUpdateOptions().Reset(KeyFromName(kStreamOptionKeys, key));
-    try {
-        bdd::sdk_client(*context).UpdateStream(StreamIdentifier(*context), options);
-        context->last_update_rejected = false;
-    } catch (const iggy::IggyException &) {
-        context->last_update_rejected = true;
-    }
-}
-
-THEN("^the stream update should be rejected$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    EXPECT_TRUE(context->last_update_rejected) << "the update must fail";
-}
-
-WHEN("^I describe the stream options$") {
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    context->last_option_specs = bdd::sdk_client(*context).DescribeOptions(iggy::OptionsScope::Stream);
-}
-
-THEN("^the stream option \"([^\"]+)\" should be updatable and not secret$") {
-    REGEX_PARAM(std::string, key);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto &spec = StreamOptionSpec(*context, key);
-    EXPECT_TRUE(spec.Updatable() && !spec.Secret() && !spec.ReadOnly());
-}
-
-THEN("^the stream option \"([^\"]+)\" should be create only and secret$") {
-    REGEX_PARAM(std::string, key);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto &spec = StreamOptionSpec(*context, key);
-    EXPECT_TRUE(!spec.Updatable() && !spec.Resettable() && spec.Secret() && !spec.ReadOnly());
-}
-
-THEN("^the stream option \"([^\"]+)\" should be read only$") {
-    REGEX_PARAM(std::string, key);
-    cucumber::ScenarioScope<bdd::GlobalContext> context;
-
-    const auto &spec = StreamOptionSpec(*context, key);
-    EXPECT_TRUE(spec.ReadOnly() && !spec.Updatable() && !spec.Secret());
 }

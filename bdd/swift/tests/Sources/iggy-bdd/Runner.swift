@@ -82,7 +82,6 @@ final class World: @unchecked Sendable {
     var userID: UInt32?
     var createdStreams: [UInt32] = []
     var createdUsers: [UInt32] = []
-    var optionSpecs: [OptionSpec] = []
 
     var changeGroups: [MetadataChangeGroup] = []
     var changeCursor: MetadataChangeCursor?

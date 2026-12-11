@@ -60,8 +60,6 @@ struct GlobalContext {
     std::optional<std::uint32_t> last_topic_id;
     std::optional<std::uint32_t> last_user_id;
     std::optional<std::vector<std::uint8_t>> last_stream_key;
-    bool last_update_rejected = false;
-    std::vector<iggy::OptionSpec> last_option_specs;
     std::vector<iggy::MetadataChangeGroup> last_change_groups;
     std::optional<iggy::MetadataChangeCursor> last_change_cursor;
     std::vector<iggy::MetadataChangeRecord> last_changes;

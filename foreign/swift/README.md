@@ -636,7 +636,7 @@ The shared scenarios in `bdd/scenarios` run through `bdd/swift/tests`, a package
 small Gherkin runner. CI runs it in Docker with `scripts/run-bdd-tests.sh swift`. Against a
 local server started as above with `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY=64`, run one
 feature with `IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy
-BDD_FEATURE=stream_options swift run iggy-bdd` from `bdd/swift/tests`. The examples run with
+BDD_FEATURE=deferred_polling swift run iggy-bdd` from `bdd/swift/tests`. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing

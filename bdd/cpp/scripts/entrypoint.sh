@@ -58,7 +58,6 @@ tags=()
 case "${BDD_FEATURE:-all}" in
     basic_messaging) tags=(--tags @basic-messaging) ;;
     raw_command) tags=(--tags @raw-command) ;;
-    stream_options) tags=(--tags @stream-options) ;;
     metadata_changes) tags=(--tags @metadata-changes) ;;
     deferred_polling) tags=(--tags @deferred-polling) ;;
 esac

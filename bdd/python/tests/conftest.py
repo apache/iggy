@@ -32,7 +32,6 @@ from apache_iggy import (
     MetadataChangeGroup,
     MetadataChangeRecord,
     MetadataCurrentItem,
-    OptionSpec,
     ReceiveMessage,
     StreamOptions,
     TopicOptions,
@@ -58,8 +57,6 @@ class GlobalContext:
     last_raw_response: bytes | None = None
     last_raw_error: RuntimeError | None = None
     last_stream_key: bytes | None = None
-    last_update_error: RuntimeError | None = None
-    last_option_specs: list[OptionSpec] | None = None
     last_user_id: int | None = None
     last_change_groups: list[MetadataChangeGroup] | None = None
     last_change_cursor: MetadataChangeCursor | None = None
@@ -76,12 +73,9 @@ def pytest_configure(config: pytest.Config) -> None:
     for marker in (
         "basic-messaging: shared basic messaging scenarios",
         "raw-command: shared raw command scenarios",
-        "stream-options: shared stream option scenarios",
         "metadata-changes: shared metadata change log scenarios",
         "deferred-polling: shared deferred polling scenarios",
         "serial: scenarios that must not share the server with other runs",
-        "message-headers: scenarios that assert message headers",
-        "describe-options: scenarios that assert the option catalog",
     ):
         config.addinivalue_line("markers", marker)
 
@@ -125,7 +119,7 @@ def context():
     yield ctx
 
 
-# Steps shared by the stream options and metadata changes features. A test
+# Steps shared by the metadata changes and deferred polling features. A test
 # module that defines the same step text keeps its own definition.
 
 
@@ -161,17 +155,6 @@ def authenticated_root_user(context, root_credentials):
     converters={"byte": int},
 )
 def create_stream_with_key(context, name, byte):
-    create_keyed_stream(context, name, byte)
-
-
-@given(
-    parsers.re(
-        r'a stream named "(?P<name>[^"]+)" with an encryption key '
-        r"of 32 bytes valued (?P<byte>\d+) exists"
-    ),
-    converters={"byte": int},
-)
-def keyed_stream_exists(context, name, byte):
     create_keyed_stream(context, name, byte)
 
 

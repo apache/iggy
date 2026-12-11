@@ -23,8 +23,7 @@ require_once __DIR__ . '/TestEnvironment.php';
 use Iggy\Client as IggyClient;
 
 /**
- * The server, authentication, stream, topic and rename steps the stream options and metadata
- * changes features share.
+ * The server, authentication, stream, topic and rename steps of the metadata changes feature.
  */
 trait StreamSteps
 {
@@ -49,8 +48,7 @@ trait StreamSteps
             return true;
         }
 
-        if (preg_match('/^I create a stream named "([^"]+)" with an encryption key of 32 bytes valued (\d+)$/', $step, $matches) === 1
-            || preg_match('/^a stream named "([^"]+)" with an encryption key of 32 bytes valued (\d+) exists$/', $step, $matches) === 1) {
+        if (preg_match('/^I create a stream named "([^"]+)" with an encryption key of 32 bytes valued (\d+)$/', $step, $matches) === 1) {
             $this->keyBase64 = base64_encode(str_repeat(chr((int) $matches[2]), 32));
             $this->createStream($matches[1], $this->keyBase64);
             return true;

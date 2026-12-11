@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"testing"
@@ -302,6 +303,7 @@ func requireNoKeyMaterial(t *testing.T, source string, stream iggcon.Stream, key
 		for name, value := range options {
 			assert.False(t, bytes.Contains(value.Value, key), "%s: %s carries the key", source, name)
 			assert.NotContains(t, string(value.Value), base64.StdEncoding.EncodeToString(key), "%s: %s", source, name)
+			assert.NotContains(t, string(value.Value), hex.EncodeToString(key), "%s: %s", source, name)
 		}
 	}
 }

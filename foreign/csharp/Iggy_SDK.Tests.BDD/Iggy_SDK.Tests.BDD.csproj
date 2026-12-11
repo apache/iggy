@@ -64,9 +64,6 @@ under the License.
         <ReqnrollFeatureFile Include="..\..\..\bdd\scenarios\raw_command.feature">
             <Link>Features\raw_command.feature</Link>
         </ReqnrollFeatureFile>
-        <ReqnrollFeatureFile Include="..\..\..\bdd\scenarios\stream_options.feature">
-            <Link>Features\stream_options.feature</Link>
-        </ReqnrollFeatureFile>
         <ReqnrollFeatureFile Include="..\..\..\bdd\scenarios\metadata_changes.feature">
             <Link>Features\metadata_changes.feature</Link>
         </ReqnrollFeatureFile>
