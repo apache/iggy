@@ -24,13 +24,6 @@ import Foundation
 let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
     ("basic_messaging", BasicMessagingSteps.register),
     ("raw_command", RawCommandSteps.register),
-    (
-        "metadata_changes",
-        { registry in
-            ResourceOptionsSteps.register(into: &registry)
-            MetadataChangesSteps.register(into: &registry)
-        }
-    ),
     ("deferred_polling", DeferredPollingSteps.register),
 ]
 

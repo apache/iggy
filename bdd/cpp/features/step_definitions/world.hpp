@@ -54,16 +54,10 @@ struct GlobalContext {
     PolledData polled;
     std::vector<std::uint8_t> raw_response;
     std::string raw_error;
-    // Public client for the option and metadata change steps, see sdk_client().
+    // Public client for the deferred polling steps, see sdk_client().
     std::optional<iggy::IggyBlockingClient> sdk;
     std::optional<std::uint32_t> last_stream_id;
     std::optional<std::uint32_t> last_topic_id;
-    std::optional<std::uint32_t> last_user_id;
-    std::optional<std::vector<std::uint8_t>> last_stream_key;
-    std::vector<iggy::MetadataChangeGroup> last_change_groups;
-    std::optional<iggy::MetadataChangeCursor> last_change_cursor;
-    std::vector<iggy::MetadataChangeRecord> last_changes;
-    std::vector<iggy::MetadataCurrentItem> last_current_items;
     // Deferred polling steps. A parked poll holds its connection, so it runs on a client of
     // its own, which outlives the poll so that a cancelled poll still has a link for its
     // cancellation.
@@ -111,8 +105,7 @@ inline iggy::IggyBlockingClient connect_root_client() {
     return client;
 }
 
-// Public client for the option, metadata change and deferred polling steps, connected as root
-// on first use.
+// Public client for the deferred polling steps, connected as root on first use.
 inline iggy::IggyBlockingClient &sdk_client(GlobalContext &context) {
     if (!context.sdk) {
         context.sdk.emplace(connect_root_client());

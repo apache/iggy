@@ -78,16 +78,7 @@ final class World: @unchecked Sendable {
     var lastTopicName: String?
     var lastTopicPartitions: UInt32?
 
-    var streamKey: Data?
-    var userID: UInt32?
     var createdStreams: [UInt32] = []
-    var createdUsers: [UInt32] = []
-
-    var changeGroups: [MetadataChangeGroup] = []
-    var changeCursor: MetadataChangeCursor?
-    var followedChanges: [MetadataChangeRecord] = []
-    var currentItems: [MetadataCurrentItem] = []
-    var signedInAsAnotherUser = false
 
     var poll: Task<PolledMessages, any Error>?
     var pollStarted = ContinuousClock.now
@@ -140,9 +131,8 @@ final class World: @unchecked Sendable {
         return client
     }
 
-    /// Signs back in as root when a step switched users, deletes what the
-    /// scenario created, and shuts the client down. A failed cleanup fails
-    /// the scenario, since it would leak into the next one.
+    /// Deletes what the scenario created and shuts the client down. A failed
+    /// cleanup fails the scenario, since it would leak into the next one.
     func tearDown() async -> [any Error] {
         poll?.cancel()
         if let reader {
@@ -153,20 +143,8 @@ final class World: @unchecked Sendable {
             return []
         }
         var failures: [any Error] = []
-        if signedInAsAnotherUser {
-            do {
-                let root = try Environment.rootCredentials()
-                try await client.logout()
-                _ = try await client.login(username: root.username, password: root.password)
-            } catch {
-                failures.append(error)
-            }
-        }
         for id in createdStreams {
             do { try await client.deleteStream(Identifier(numeric: id)) } catch { failures.append(error) }
-        }
-        for id in createdUsers {
-            do { try await client.deleteUser(Identifier(numeric: id)) } catch { failures.append(error) }
         }
         await client.shutdown()
         self.client = nil

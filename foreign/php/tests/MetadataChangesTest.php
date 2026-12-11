@@ -92,6 +92,7 @@ final class MetadataChangesTest extends TestCase
 
         $streamId = $this->createStream($client, $name);
         $client->updateStream($streamId, name: $renamed);
+        $client->createTopic($streamId, unique_name('changes-topic'), 1, null, null, null, null);
         $client->deleteStream($streamId);
 
         $followed = self::follow($client, $cursor, [MetadataChangeGroup::Streams], $streamId, 3);
@@ -111,6 +112,7 @@ final class MetadataChangesTest extends TestCase
         assert_same($records[0]->op, $created->stream_created_op);
         assert_same($created->stream_created_op, $updated->stream_created_op);
         assert_same($created->stream_created_op, $deleted->stream_created_op);
+        assert_true($deleted->requested_op !== null && $deleted->requested_op < $records[2]->op, 'the request precedes the completion');
         assert_true(!$created->options_unreadable, 'a new stream has readable options');
         $positions = [];
         foreach ($records as $record) {

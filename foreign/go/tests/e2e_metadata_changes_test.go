@@ -86,11 +86,15 @@ func TestE2E_MetadataChangesGroupFilter(t *testing.T) {
 		ctx := context.Background()
 		cursor := latestChangeCursor(t, connected, iggcon.MetadataChangeGroupTopics)
 
-		stream, err := connected.CreateStream(ctx, uniqueName("changes-filter"), nil)
+		name := uniqueName("changes-filter")
+		stream, err := connected.CreateStream(ctx, name, nil)
 		require.NoError(t, err)
-		streamId := scratchStream(t, connected, stream.Id)
+		// The name is unique, so the delete cannot reach a stream of another test that reuses the id.
+		streamName, err := iggcon.NewIdentifier(name)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, connected.DeleteStream(context.Background(), streamName)) })
 		partitions := uint32(2)
-		topic, err := connected.CreateTopic(ctx, streamId, "events", &iggcon.TopicOptions{PartitionsCount: &partitions})
+		topic, err := connected.CreateTopic(ctx, streamName, "events", &iggcon.TopicOptions{PartitionsCount: &partitions})
 		require.NoError(t, err)
 
 		records, _ := followStreamRecords(t, connected, cursor, stream.Id, 1, iggcon.MetadataChangeGroupTopics)

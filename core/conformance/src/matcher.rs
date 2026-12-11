@@ -831,6 +831,29 @@ mod tests {
     }
 
     #[test]
+    fn given_an_integer_below_a_captured_bound_when_the_value_is_malformed_should_fail() {
+        let mut captures = Captures::default();
+        captures.insert("deleted_op", json!(10));
+        let below = json!({"$$not": {"$$any": [
+            {"$$not": {"$$type": "integer"}},
+            {"$$gte": {"$$ref": "deleted_op"}},
+        ]}});
+        assert!(validate_expectation(&below).is_ok());
+        assert!(matches(&below, &json!(9), &mut captures).is_ok());
+        for actual in [
+            json!(10),
+            json!(11),
+            json!(9.5),
+            json!(null),
+            json!(false),
+            json!("invalid"),
+        ] {
+            let result = matches(&below, &actual, &mut captures);
+            assert!(matches!(result, Err(MatchError::Mismatch(_))), "{actual}");
+        }
+    }
+
+    #[test]
     fn given_an_uncaptured_ref_under_not_or_any_when_matching_should_be_an_error_of_the_test() {
         for expected in [
             json!({"$$not": {"$$ref": "typo"}}),
