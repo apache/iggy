@@ -3,7 +3,9 @@ title: Kafka Gateway
 description: "Run Kafka producers, consumers and admin clients against Iggy through the Kafka gateway."
 ---
 
-The Kafka gateway 0.2.0 is a separate service named `iggy-gateway-kafka`. It accepts Kafka wire requests and uses the Rust SDK to store and read data in Iggy. Kafka clients connect to the gateway port, 9093 by default. Native Iggy clients continue to use Iggy listeners.
+The Kafka gateway is a separate service named `iggy-gateway-kafka`. It accepts Kafka wire requests and uses the Rust SDK to store and read data in Iggy. Kafka clients connect to the gateway port, 9093 by default. Native Iggy clients continue to use Iggy listeners.
+
+This guide targets the gateway on the `master` branch, which is newer than release 0.2.0.
 
 ## Enable the bridge
 
@@ -48,7 +50,9 @@ stream = "billing"
 topic = "orders_v2"
 ```
 
-Topic auto-creation is disabled by default. Enable `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` only when Metadata requests are allowed to create missing topics. `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` defaults to one and cannot exceed 1000.
+Topic auto-creation is disabled by default. Enable `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` only when Metadata requests are allowed to create missing topics.
+
+`IGGY_KAFKA_TOPIC_PARTITIONS` is Kafka's `num.partitions`. An auto-created topic gets that many partitions, and so does a CreateTopics request that leaves the count to the broker. It defaults to one and cannot exceed 1000. `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` is its former name and still sets the same count.
 
 ## Supported operations
 
@@ -101,6 +105,7 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 | `IGGY_KAFKA_IGGY_PASSWORD` | Required | Bridge password |
 | `IGGY_KAFKA_IGGY_STREAM` | `kafka` | Default stream |
 | `IGGY_KAFKA_FETCH_SLOTS` | 4 | Concurrent Iggy fetch clients |
+| `IGGY_KAFKA_RECORD_WAITS` | 32 | Waits in Iggy that wake a waiting Fetch at a write through another gateway or a native client. From 0 to 64. Zero turns them off. They count against Iggy's deferred-poll quota. Needs a gateway release newer than 0.2.0 |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | 256 | Dedicated producer clients. Zero shares one client |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `false` | Pass producer batch identity to Iggy |
 | `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve a read-only `__consumer_offsets` for Burrow and kminion. Needs a gateway release newer than 0.2.0 |

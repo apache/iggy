@@ -754,11 +754,16 @@ mod tests {
             (OptionKey::TopicType, RustTopicType::Geo.as_ref()),
             (OptionKey::GeoMode, RustGeoMode::GeoTiered.as_ref()),
         ]);
+        let geo_link = topic_options(&[
+            (OptionKey::TopicType, RustTopicType::Geo.as_ref()),
+            (OptionKey::GeoMode, RustGeoMode::GeoLink.as_ref()),
+        ]);
         let geo_without_mode =
             topic_options(&[(OptionKey::TopicType, RustTopicType::Geo.as_ref())]);
 
         for (options, topic_type, geo_mode) in [
             (geo_tiered, TopicType::Geo, Some(GeoMode::GeoTiered)),
+            (geo_link, TopicType::Geo, Some(GeoMode::GeoLink)),
             (geo_without_mode, TopicType::Geo, Some(GeoMode::Geo)),
             (ResourceOptions::new(), TopicType::Normal, None),
         ] {

@@ -40,8 +40,9 @@ use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
-use compio::io::AsyncWriteAtExt;
-use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
+use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use iggy_binary_protocol::linked::LinkedStart;
+use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::truncate_file;
@@ -859,13 +860,9 @@ pub async fn holds_neither_chain_nor_log(
     }))
 }
 
-/// [`load_persisted_segments_with_checkpoint`] for a partition that places
-/// its batches, whose segments hold placed batches: a batch header and where
-/// the messages sit in the object store.
-///
-/// Every segment is walked from its first byte, whatever its index says: a
-/// placed batch carries its own checksum, and the walk reads no message. The
-/// index of each segment is rebuilt from the walk.
+/// [`load_long_term_segments`] for a partition whose segments hold only
+/// placed batches, so no index is evidence and nothing depends on how
+/// durable one is.
 ///
 /// # Errors
 ///
@@ -877,15 +874,38 @@ pub async fn load_placed_segments(
     stats: &PartitionStats,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
-    // No index is evidence here, so nothing depends on how durable it is.
+    load_long_term_segments(config, namespace, segment_size, false, stats, checkpoint).await
+}
+
+/// [`load_persisted_segments_with_checkpoint`] for a partition that keeps the
+/// long-term log, whose segments each hold whole batches or placed ones.
+///
+/// A placed batch is a batch header and where the messages sit in the object
+/// store. The first batch header of each segment says which shape it holds.
+///
+/// A placed segment is walked from its first byte, whatever its index says:
+/// a placed batch carries its own checksum, and the walk reads no message.
+/// Its index is rebuilt from the walk. A whole segment loads as any other.
+///
+/// # Errors
+///
+/// As [`load_persisted_segments_with_checkpoint`].
+pub async fn load_long_term_segments(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    segment_size: IggyByteSize,
+    durable_segments: bool,
+    stats: &PartitionStats,
+    checkpoint: Option<journal::partition_journal::SegmentPosition>,
+) -> Result<RecoveredLog, PartitionRecoveryError> {
     load_segments(
         config,
         namespace,
         segment_size,
-        false,
+        durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::PlacedBatches,
+        SegmentFiles::EitherShape,
     )
     .await
 }
@@ -899,8 +919,8 @@ enum SegmentFiles {
     /// Messages of a partition whose evicted segments leave their `.index`
     /// and `.anchor` behind.
     TieredLogs,
-    /// Placed batches.
-    PlacedBatches,
+    /// Whole batches or placed ones, one shape per segment.
+    EitherShape,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -913,7 +933,7 @@ async fn load_segments(
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
     files: SegmentFiles,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
-    let placed = files == SegmentFiles::PlacedBatches;
+    let either_shape = files == SegmentFiles::EitherShape;
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -979,6 +999,8 @@ async fn load_segments(
                 }),
             );
         }
+        let placed = either_shape
+            && first_batch_placed(identity, &messages_path, messages_size, &mut scratch).await?;
         let bounds = if placed {
             let messages = open_messages_file(identity, &messages_path).await?;
             let mut scanner = FileScanner::new(&messages, messages_size, &mut scratch);
@@ -1076,6 +1098,25 @@ async fn load_segments(
         segment.end_offset = bounds.end_offset;
         segment.size = IggyByteSize::from(bounds.messages_size);
         segment.current_position = bounds.messages_size;
+        segment.holds_placed = placed;
+        // Only a segment that does not follow the one before it can start
+        // after a gap, so a contiguous chain reads no batch here.
+        let follows_previous = planned.last().is_some_and(|previous| {
+            previous.segment.end_offset.checked_add(1) == Some(start_offset)
+        });
+        let gap_start = if placed || follows_previous {
+            None
+        } else {
+            first_batch_gap_start(
+                identity,
+                &messages_path,
+                start_offset,
+                bounds.messages_size,
+                &mut scratch,
+            )
+            .await?
+        };
+        segment.starts_after_gap = gap_start.is_some();
 
         planned.push(PlannedSegment {
             segment,
@@ -1084,6 +1125,7 @@ async fn load_segments(
             index_size: bounds.index_size,
             rebuilt_index_staging,
             recovered_empty,
+            gap_start,
         });
     }
 
@@ -1404,6 +1446,10 @@ struct PlannedSegment {
     /// The pair holds bytes but nothing in them decodes; pass C fences the
     /// files aside and reseeds empty ones instead of truncating.
     recovered_empty: bool,
+    /// Where the gap before a local segment starts, as its first batch
+    /// records it. `None` for a tiered segment, whose chain record carries
+    /// only the mark.
+    gap_start: Option<u64>,
 }
 
 impl PlannedSegment {
@@ -1436,6 +1482,7 @@ impl PlannedSegment {
             index_size: 0,
             rebuilt_index_staging: None,
             recovered_empty: false,
+            gap_start: None,
         }
     }
 }
@@ -1536,8 +1583,15 @@ struct ScanScratch {
 ///
 /// A FORWARD gap is admitted only when the far side carries a
 /// [`SegmentAnchor`] naming exactly the near side, which is the record the boot
-/// re-anchor writes before it plants. Nothing else legitimises a gap: an
-/// overlap, a backwards pair, or a gap with no anchor is damage.
+/// re-anchor writes before it plants, or when the far side's first batch is a
+/// linked batch marked to continue the log above a gap. Nothing else
+/// legitimises a gap: an overlap, a backwards pair, or a gap with neither is
+/// damage.
+///
+/// The mark is in the batch the other cluster's offsets came with, so it is
+/// there on every replica and after a state transfer, which carries no anchor.
+/// The chain record of a segment repeats it, for a segment whose `.log` left
+/// the disk.
 ///
 /// The anchors are what a monotone offset ceiling could not be. A ceiling says
 /// only "some boot claimed up to N", and every plant base sits below the current
@@ -1627,7 +1681,17 @@ async fn ensure_contiguous_chain(
                     previous.end_offset,
                 )
             });
-        if !anchored {
+        // The first batch of a local segment records where its gap starts,
+        // under the batch checksum, so the segment before it must end just
+        // below that: a lost segment or a cut tail leaves its end lower. A
+        // tiered segment's chain record carries only the mark, which this
+        // node wrote after one of these checks passed.
+        let marked = previous.end_offset < next.start_offset
+            && next.starts_after_gap
+            && pair[1]
+                .gap_start
+                .is_none_or(|gap_start| previous.end_offset.checked_add(1) == Some(gap_start));
+        if !anchored && !marked {
             return Err(identity.refusal(PartitionRecoveryRefusal::Hole {
                 previous_start: previous.start_offset,
                 previous_end: previous.end_offset,
@@ -1640,11 +1704,104 @@ async fn ensure_contiguous_chain(
             previous_start = previous.start_offset,
             previous_end = previous.end_offset,
             next_start = next.start_offset,
+            anchored,
             "admitted a gap in the recovered segment chain: the planted segment \
-             carries the boot re-anchor's own record of it"
+             carries the boot re-anchor's own record of it, or its first batch \
+             is marked to continue the log there"
         );
     }
     Ok(())
+}
+
+/// Where the gap before the segment logged at `messages_path` starts.
+///
+/// It reads the first batch as `first_batch_gap_start` does, for a caller
+/// past recovery that holds no scanner: chain rebuild reads it for the first
+/// local segment.
+///
+/// # Errors
+/// The failure of a read of the file.
+pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Result<Option<u64>> {
+    let file = fs::File::open(messages_path).await?;
+    let size = file.metadata().await?.len();
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    let compio::BufResult(read, header) = file.read_exact_at(vec![0; COMMAND_HEADER_SIZE], 0).await;
+    read?;
+    let Some(header) = BatchHeader::decode(&header).ok().filter(|header| {
+        header.base_offset == start_offset
+            && header.total_size() as u64 <= size.min(MAX_RECOVERABLE_BATCH_BYTES)
+            && header.linked.is_some_and(LinkedStart::is_after_gap)
+    }) else {
+        return Ok(None);
+    };
+    let compio::BufResult(read, batch) = file.read_exact_at(vec![0; header.total_size()], 0).await;
+    read?;
+    Ok(decode_batch_slice(&batch)
+        .ok()
+        .and_then(|batch| batch.header.linked)
+        .and_then(LinkedStart::gap_start))
+}
+
+/// Where the gap before the segment file named for `start_offset` starts,
+/// when its first batch is a linked batch marked to continue the log above a
+/// gap, at that offset, and passes its checksum, which covers the mark.
+/// `size` is the length of the file that recovery keeps.
+/// Whether the first batch of the segment at `messages_path`, which holds
+/// `size` bytes, is placed. Both shapes open with a batch header, which
+/// carries the flag. A segment too short to hold one holds no batch.
+async fn first_batch_placed(
+    identity: PartitionIdentity<'_>,
+    messages_path: &str,
+    size: u64,
+    scratch: &mut ScanScratch,
+) -> Result<bool, PartitionRecoveryError> {
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(false);
+    }
+    let messages = open_messages_file(identity, messages_path).await?;
+    let mut scanner = FileScanner::new(&messages, size, scratch);
+    Ok(scanner
+        .slice_at(0, COMMAND_HEADER_SIZE)
+        .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?
+        .is_some_and(placement::is_placed))
+}
+
+async fn first_batch_gap_start(
+    identity: PartitionIdentity<'_>,
+    messages_path: &str,
+    start_offset: u64,
+    size: u64,
+    scratch: &mut ScanScratch,
+) -> Result<Option<u64>, PartitionRecoveryError> {
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    let messages = open_messages_file(identity, messages_path).await?;
+    let mut scanner = FileScanner::new(&messages, size, scratch);
+    let header = scanner
+        .slice_at(0, COMMAND_HEADER_SIZE)
+        .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?
+        .and_then(|bytes| BatchHeader::decode(bytes).ok())
+        .filter(|header| {
+            header.base_offset == start_offset
+                && header.batch_length <= MAX_RECOVERABLE_BATCH_BYTES
+                && header.linked.is_some_and(LinkedStart::is_after_gap)
+        });
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let batch = scanner
+        .slice_at(0, header.total_size())
+        .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?;
+    Ok(batch
+        .and_then(|batch| decode_batch_slice(batch).ok())
+        .and_then(|batch| batch.header.linked)
+        .and_then(LinkedStart::gap_start))
 }
 
 /// Unlink the partition directory's scratch leftovers: every `*.staging` spill

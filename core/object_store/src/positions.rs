@@ -407,6 +407,7 @@ impl PositionsObject {
                 &options,
             )
             .await
+            .map(drop)
     }
 
     /// The object that `bytes`, read under the key of `expected`, holds.

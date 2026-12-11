@@ -354,6 +354,7 @@ impl partitions::ManifestPublisher for RefusingPublisher {
     fn publish(
         &self,
         manifest: iggy_object_store::PartitionManifest,
+        base: partitions::ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, partitions::ManifestPublishOutcome> {
         let attempt = self.attempts.get();
@@ -363,7 +364,7 @@ impl partitions::ManifestPublisher for RefusingPublisher {
                 "503".to_owned(),
             )))))
         } else {
-            self.publisher.publish(manifest, scope)
+            self.publisher.publish(manifest, base, scope)
         }
     }
 }

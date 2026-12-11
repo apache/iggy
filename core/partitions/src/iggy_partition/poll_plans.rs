@@ -178,6 +178,7 @@ where
         let query = match args.kind {
             PollingKind::Timestamp => MessageLookup::Timestamp {
                 timestamp: args.value,
+                first_offset: self.first_retained_offset(),
                 count: args.count,
                 ceiling: commit_offset,
             },
@@ -191,6 +192,10 @@ where
                         .map_or(0, |offset| offset + 1),
                     PollingKind::Timestamp => unreachable!(),
                 };
+                // A trim of the long-term log deletes the offsets up to its
+                // trim point, and the local segment it ends in still holds
+                // them on disk until a later trim passes its end.
+                let start_offset = start_offset.max(self.first_retained_offset());
                 if start_offset > commit_offset {
                     return PollPlan {
                         commit_offset,
@@ -220,7 +225,7 @@ where
             }
         }
 
-        if self.places_batches() {
+        if self.keeps_long_term_log() && !self.polls_whole_tail(&query) {
             return PollPlan {
                 commit_offset,
                 context,
@@ -392,6 +397,72 @@ where
         self.log.journal().inner.get_sync(query)
     }
 
+    /// The first offset a poll may read: past the trim point of the
+    /// long-term log on a partition that keeps one, the first offset
+    /// otherwise.
+    fn first_retained_offset(&self) -> u64 {
+        if !self.keeps_long_term_log() {
+            return 0;
+        }
+        self.long_term_trim_point()
+            .map_or(0, |trim_point| trim_point.saturating_add(1))
+    }
+
+    /// Whether a poll of a long-term partition starts in its local segments
+    /// and above every placed batch it holds, so the disk and journal tier
+    /// read it with their cached handles. Placed batches only the placed
+    /// read puts back together.
+    ///
+    /// A timestamp poll starts above them when every placed batch is stamped
+    /// before it, and in the local segments when no long-term segment that
+    /// starts below them holds a message stamped at or after it: local
+    /// retention may have removed those segments' local copies.
+    fn polls_whole_tail(&self, query: &MessageLookup) -> bool {
+        let Some(first) = self
+            .log
+            .segments()
+            .first()
+            .filter(|first| first.location == SegmentLocation::Local)
+        else {
+            return false;
+        };
+        match *query {
+            MessageLookup::Offset { offset, .. } => {
+                first.start_offset <= offset
+                    && self
+                        .newest_placed_offset()
+                        .is_none_or(|newest| newest < offset)
+            }
+            MessageLookup::Timestamp { timestamp, .. } => {
+                let long_term = self.long_term_segments();
+                let below =
+                    long_term.partition_point(|segment| segment.start_offset < first.start_offset);
+                self.newest_placed_timestamp()
+                    .is_none_or(|newest| newest < timestamp)
+                    && long_term[..below]
+                        .iter()
+                        .all(|segment| segment.max_timestamp < timestamp)
+            }
+        }
+    }
+
+    /// The last offset of the newest placed batch this partition took, in a
+    /// segment or in its journal, or past it: neither side forgets a batch
+    /// that leaves. `None` when it never took one.
+    pub(crate) fn newest_placed_offset(&self) -> Option<u64> {
+        self.log
+            .newest_placed_offset()
+            .max(self.log.journal().inner.newest_placed_offset())
+    }
+
+    /// The broker timestamp of the newest placed batch this partition took,
+    /// kept as [`Self::newest_placed_offset`] is.
+    pub(crate) fn newest_placed_timestamp(&self) -> Option<u64> {
+        self.log
+            .newest_placed_timestamp()
+            .max(self.log.journal().inner.newest_placed_timestamp())
+    }
+
     /// What a poll of this partition reads when it places its batches: its
     /// segments that hold a batch, and the placed batches still in its
     /// journal. Taken under the partition borrow, so the read runs without.
@@ -429,6 +500,7 @@ where
                 end_offset: segment.end_offset,
                 max_timestamp: segment.max_timestamp,
                 size: segment.size.as_bytes_u64(),
+                holds_placed: segment.holds_placed,
             })
             .collect();
         crate::placed_read::PlacedReadPlan {

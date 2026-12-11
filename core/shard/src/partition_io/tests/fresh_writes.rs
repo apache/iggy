@@ -37,12 +37,14 @@ use partitions::{
     ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorObjects,
     FRESH_DELETES_PER_BATCH, FRESH_OBJECTS_PER_SWEEP, FreshDeleteOutcome, FreshListOutcome,
     FreshListRequest, FreshObjectSweeper, FreshObjectUploader, FreshUploadOutcome,
-    MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher, RemoteSegments,
+    MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome, ManifestPublisher,
+    RemoteSegments,
 };
 
 mod caps;
 mod manifests;
 mod merges;
+mod mode_switches;
 mod placing_backups;
 mod shard_sweeps;
 mod sweeps;

@@ -218,7 +218,7 @@ async fn given_an_installed_aged_segment_when_appending_should_roll_from_its_ins
             },
             AGE_SEGMENT_BYTES,
             Some(MAX_AGE),
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();
@@ -302,7 +302,7 @@ async fn given_an_aged_checkpoint_inside_a_segment_when_an_empty_transfer_instal
             },
             AGE_SEGMENT_BYTES,
             Some(MAX_AGE),
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();
