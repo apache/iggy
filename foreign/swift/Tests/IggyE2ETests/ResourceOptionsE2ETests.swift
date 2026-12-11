@@ -332,10 +332,10 @@ struct ResourceOptionsE2ETests {
 
     static func expectNoKeyMaterial(_ options: ResourceOptions, key: Data, sourceLocation: SourceLocation = #_sourceLocation) {
         #expect(neverReturnedKeys.isDisjoint(with: options.keys), sourceLocation: sourceLocation)
-        let encoded = [key.base64EncodedString(), key.map { String(format: "%02x", $0) }.joined()]
+        let spellings = [key, Data(key.base64EncodedString().utf8), Data(key.map { String(format: "%02x", $0) }.joined().utf8)]
         for (name, option) in options {
-            #expect(Data(option.value.bytes).range(of: key) == nil, "\(name)", sourceLocation: sourceLocation)
-            #expect(!encoded.contains { option.value.description.contains($0) }, "\(name)", sourceLocation: sourceLocation)
+            let bytes = Data(option.value.bytes)
+            #expect(spellings.allSatisfy { bytes.range(of: $0) == nil }, "\(name)", sourceLocation: sourceLocation)
         }
     }
 }
