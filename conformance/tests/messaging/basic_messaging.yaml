@@ -16,10 +16,13 @@
 # under the License.
 
 schema_version: "1.0"
-description: An SDK sends messages to one partition and polls them back in order.
+description: >-
+  An SDK sends messages to one partition and polls them back in order. The first test then sends
+  an empty message with the largest message id to a second partition, polls it back, and reads the
+  topics of the stream.
 
 tests:
-  - description: Create a stream and a topic, send ten messages and poll them from offset 0, then send an empty message to partition 1 and poll it.
+  - description: Create a stream and a topic, send ten messages and poll them from offset 0.
     create_entities:
       - client: {id: client0}
     operations:
@@ -90,7 +93,7 @@ tests:
           topic_id: {$$ref: topic_id}
           partitioning: {partition_id: 1}
           messages:
-            - {id: "11", payload: ""}
+            - {id: "340282366920938463463374607431768211455", payload: ""}
       - object: client0
         name: poll_messages
         arguments:
@@ -105,7 +108,7 @@ tests:
           current_offset: 0
           count: 1
           messages:
-            - {offset: 0, id: "11", payload: "", payload_hex: ""}
+            - {offset: 0, id: "340282366920938463463374607431768211455", payload: "", payload_hex: ""}
       - object: client0
         name: get_stream
         arguments: {stream_id: {$$ref: stream_id}}

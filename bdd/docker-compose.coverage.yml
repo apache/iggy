@@ -101,6 +101,7 @@ services:
       - |
         FILTER=""
         case "$$BDD_FEATURE" in
+          raw_command)        FILTER='--filter-trait Category=raw-command' ;;
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
         esac
         dotnet test $$FILTER --coverage --coverage-output-format cobertura --coverage-output csharp-bdd-coverage.cobertura.xml --results-directory /reports
