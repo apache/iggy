@@ -33,8 +33,9 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
-    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot, MetadataCapture,
+    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
+    peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -110,7 +111,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 #[cfg(any(test, feature = "simulator"))]
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 use twox_hash::XxHash3_64;
 
@@ -179,7 +180,7 @@ pub type CheckpointSpawner = Rc<dyn Fn(CheckpointJob)>;
 /// once the metadata it came from is gone.
 pub struct CheckpointJob {
     lease: OwnedLocalGateGuard,
-    capture: MetadataCapture,
+    capture: Option<MetadataCapture>,
     capture_time: Duration,
     /// Whether a requester held an offer of the snapshot that this job
     /// replaces. The job then leaves the WAL in place, see
@@ -1092,6 +1093,7 @@ impl Snapshot for IggySnapshot {
         snapshot.created_at = created_at;
 
         stm.fill_snapshot(&mut snapshot)?;
+        snapshot.stamp_activation_floor();
 
         Ok(Self {
             snapshot,
@@ -1216,6 +1218,7 @@ pub struct SnapshotCoordinator<M> {
     /// No job starts while `commit_min` is below this op, see
     /// [`CHECKPOINT_JOB_RETRY_DIVISOR`].
     job_retry_op: Cell<u64>,
+    activation_retry: Cell<Option<(Instant, Duration)>>,
     /// Timings of the durable checkpoint at this op, taken by the side that trims
     /// the WAL to it and logs its completion.
     untrimmed_timings: Cell<Option<(u64, CheckpointTimings)>>,
@@ -1259,6 +1262,7 @@ impl<M> SnapshotCoordinator<M> {
             superblock_checkpoint_op: Cell::new(0),
             failed_jobs: Cell::new(0),
             job_retry_op: Cell::new(0),
+            activation_retry: Cell::new(None),
             untrimmed_timings: Cell::new(None),
         }
     }
@@ -1354,8 +1358,11 @@ impl<M> SnapshotCoordinator<M> {
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
             && !self.listed_segment_unreadable.get()
-            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
-            .then_some(reference.0);
+            && matches!(
+                self.checkpoint_format_version.get(),
+                SNAPSHOT_FORMAT_VERSION | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+            ))
+        .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
@@ -1421,21 +1428,6 @@ impl<M> SnapshotCoordinator<M> {
             verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
         }
         written
-    }
-
-    /// Back off job starts after a job failed with `commit_min` committed.
-    /// Counted from the failure, not from the capture: the commits during a
-    /// slow write would otherwise use the backoff up.
-    fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
-        self.failed_jobs.set(self.failed_jobs.get() + 1);
-        self.hold_next_job_back(commit_min, slot_count);
-    }
-
-    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
-    /// more ops are committed above `commit_min`.
-    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
-        self.job_retry_op
-            .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
 
     /// Drain the snapshotted prefix below `last_op` to reclaim WAL space. Runs

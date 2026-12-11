@@ -59,6 +59,7 @@ mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
 mod peer_copy;
+pub mod release_activation;
 pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;

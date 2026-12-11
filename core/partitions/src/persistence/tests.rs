@@ -256,6 +256,29 @@ async fn dirty_file_count_requests_a_checkpoint_below_the_byte_threshold() {
 }
 
 #[compio::test]
+async fn given_an_older_checkpoint_when_it_finishes_should_still_request_the_activation_barrier() {
+    let directory = tempdir().unwrap();
+    let (persistence, _) = PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    persistence.append(first.into_frozen(), false).unwrap();
+    persistence.append(second.into_frozen(), false).unwrap();
+    persistence.request_checkpoint_through(2);
+    persistence.checkpoint(1);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 1);
+    assert!(persistence.needs_checkpoint());
+    persistence.checkpoint(2);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 2);
+    assert!(!persistence.needs_checkpoint());
+}
+
+#[compio::test]
 async fn run_ahead_stops_at_the_backlog_bound_and_while_a_checkpoint_is_due() {
     let directory = tempdir().unwrap();
     let wal_directory = directory.path().join("prepares-7");
