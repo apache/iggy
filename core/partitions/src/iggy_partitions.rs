@@ -2189,6 +2189,14 @@ where
             .is_some_and(IggyPartition::places_batches)
     }
 
+    /// Whether the partition of `namespace` is here and keeps the long-term
+    /// log, whatever shape its next send has.
+    #[must_use]
+    pub fn keeps_long_term_log(&self, namespace: &IggyNamespace) -> bool {
+        self.get_by_ns(namespace)
+            .is_some_and(IggyPartition::keeps_long_term_log)
+    }
+
     /// Deny a request that never reached its partition on the submit channel
     /// it arrived with, if any. The bus path has no waiter to answer and keeps
     /// its drop-and-warn behaviour.

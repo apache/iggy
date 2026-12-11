@@ -1222,6 +1222,7 @@ impl TransferFileJob {
                     segment.size = IggyByteSize::from(meta.size);
                     segment.current_position = meta.size;
                     segment.starts_after_gap = meta.gap_start.is_some();
+                    segment.holds_placed = meta.holds_placed;
                     Ok(InstalledSegment {
                         segment,
                         storage,

@@ -1584,7 +1584,7 @@ async fn reconcile_namespace(
         ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
-        Some(target) => reconcile_target(ctx, dates, ns, target, counters).await,
+        Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters)).await,
         None => match source_copy_duty(ctx, ns) {
             SourceCopyDuty::Hold => Convergence::Pending,
             SourceCopyDuty::Release(record) => {
@@ -1849,6 +1849,7 @@ async fn reconcile_target(
             return convergence;
         }
         enable_committed_tiering(ctx, ns, epoch);
+        apply_committed_geo_mode(ctx, ns);
         return trim_to_watermark(ctx, ns, target.delete_watermark, counters);
     }
 
@@ -2659,6 +2660,52 @@ fn enable_committed_tiering(ctx: &ReconcilerCtx, ns: IggyNamespace, created_revi
         && !partition.is_tiered()
     {
         partition.enable_tiering(partitions::object_prefix(ns, created_revision));
+    }
+}
+
+/// Make a live owned partition of a geo topic write its next sends the way
+/// the topic's committed mode does: placed in the `geo` mode, whole in the
+/// `geo_tiered` mode. The batches it already holds keep their shape, and the
+/// partition reads and rewrites both, so the switch has no other step. Every
+/// pass can ask: a partition that writes the committed way is left alone,
+/// and one built after the commit took the mode when it was built.
+fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
+    let committed = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
+        inner
+            .items
+            .get(ns.stream_id())
+            .and_then(|stream| stream.topics.get(ns.topic_id()))
+            .filter(|topic| topic.resolved.runtime.geo_topic)
+            .filter(|topic| !topic.resolved.runtime.geo_link_origin)
+            .map(|topic| {
+                (
+                    topic.resolved.runtime.places_batches,
+                    topic.resolved.geo_mode.unwrap_or_default(),
+                )
+            })
+    });
+    let Some((places_batches, geo_mode)) = committed else {
+        return;
+    };
+    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
+        && partition.peer_log().is_none()
+        && partition.places_batches() != places_batches
+    {
+        partition.set_places_batches(places_batches);
+        let created_revision = partition.created_revision();
+        info!(
+            stream_id = ns.stream_id(),
+            topic_id = ns.topic_id(),
+            partition_id = ns.partition_id(),
+            ns_raw = ns.inner(),
+            %geo_mode,
+            "geo topic partition writes its next sends in its new mode"
+        );
+        // A primary that now writes whole batches takes them at once, so
+        // the manifest that says it may hold them is not left to the next
+        // tick, which a recovery after a loss of every disk reads.
+        ctx.shard
+            .request_publish_manifest(ns, created_revision, IggyTimestamp::now());
     }
 }
 

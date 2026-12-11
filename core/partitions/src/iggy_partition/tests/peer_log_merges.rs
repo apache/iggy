@@ -149,6 +149,7 @@ pub(super) fn keyed(trim_point: Option<u64>, segments: &[ManifestSegment]) -> Pa
             .or(trim_point),
         trim_point,
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         segments: segments.to_vec(),
     }
 }

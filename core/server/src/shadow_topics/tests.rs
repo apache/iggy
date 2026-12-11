@@ -1434,10 +1434,11 @@ fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of
 #[test]
 fn given_the_shadow_of_a_topic_in_each_mode_when_deriving_its_runtime_options_should_run_the_durability_the_mode_fixes()
  {
-    for (geo_mode, expected) in [
-        (TopicGeoMode::Geo, iggy_common::Durability::Persisted),
-        (TopicGeoMode::GeoTiered, iggy_common::Durability::Replicated),
-        (TopicGeoMode::GeoLink, iggy_common::Durability::Persisted),
+    let expected = iggy_common::Durability::Persisted;
+    for geo_mode in [
+        TopicGeoMode::Geo,
+        TopicGeoMode::GeoTiered,
+        TopicGeoMode::GeoLink,
     ] {
         let (inner, stream_id) = adopted_from(TopicObject {
             geo_mode,
@@ -1471,4 +1472,50 @@ fn given_a_shadow_partition_when_naming_its_peer_log_should_use_the_peers_incarn
             },
         ))
     );
+}
+
+/// The peer switches its topic between `geo` and `geo_tiered`. The pass
+/// proposes the switch, after which `GetTopic` on the shadow topic reports
+/// the peer's mode, and a link mode in the object proposes nothing.
+#[test]
+fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topic_follow() {
+    let (mut inner, stream_id) = adopted();
+    let planned = |inner: &StreamsInner, peers: &BTreeMap<String, PeerView>| {
+        plan(
+            inner,
+            peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal
+    };
+
+    for (published, geo_mode) in [
+        (TopicGeoMode::GeoTiered, GeoMode::GeoTiered),
+        (TopicGeoMode::Geo, GeoMode::Geo),
+    ] {
+        let peers = view([TopicObject {
+            geo_mode: published,
+            ..object(key(), "orders", 10)
+        }]);
+        assert_eq!(
+            planned(&inner, &peers),
+            Some(ShadowTopicRequest::SetGeoMode {
+                target: target(stream_id),
+                geo_mode,
+            }),
+            "{published:?}"
+        );
+        apply_plan(&mut inner, &peers);
+        let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT];
+        assert_eq!(topic.shadow.map(|shadow| shadow.geo_mode), Some(geo_mode));
+        assert_eq!(planned(&inner, &peers), None, "applied {published:?}");
+    }
+    let linked = view([TopicObject {
+        geo_mode: TopicGeoMode::GeoLink,
+        ..object(key(), "orders", 10)
+    }]);
+    assert_eq!(planned(&inner, &linked), None);
 }

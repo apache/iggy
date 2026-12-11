@@ -505,9 +505,10 @@ impl Streams {
     }
 
     /// Whether any topic keeps data in the object store: a tiered topic keeps
-    /// its segments there, and a topic that places its batches keeps their
-    /// messages there. A node claims the object store's root for this cluster
-    /// only while no topic does.
+    /// its segments there, and a geo topic in the `geo` or the `geo_tiered`
+    /// mode keeps its long-term segments there, whichever mode it writes in
+    /// now. A node claims the object store's root for this cluster only while
+    /// no topic does.
     #[must_use]
     pub fn has_topic_with_store_data(&self) -> bool {
         self.inner.read(StreamsInner::keeps_store_data)

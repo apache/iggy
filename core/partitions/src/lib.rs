@@ -240,8 +240,9 @@ pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollRead
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments, read_gap_start,
+    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
+    read_gap_start,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};

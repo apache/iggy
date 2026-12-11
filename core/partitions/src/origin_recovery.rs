@@ -205,8 +205,8 @@ pub enum RecoveryInstallError {
         plan: ObjectPrefix,
         partition: ObjectPrefix,
     },
-    #[error("the partition does not place its batches")]
-    DoesNotPlaceBatches,
+    #[error("the partition keeps no long-term log")]
+    KeepsNoLongTermLog,
     #[error("the partition places its batches, and the plan is of a local log")]
     PlacesBatches,
     #[error("the plan of a geo_link partition cannot be installed: {0}")]
@@ -1066,8 +1066,8 @@ where
                 partition: own,
             });
         }
-        if !self.places_batches() {
-            return Err(RecoveryInstallError::DoesNotPlaceBatches);
+        if !self.keeps_long_term_log() {
+            return Err(RecoveryInstallError::KeepsNoLongTermLog);
         }
         if self.offset_space.append_live
             || self.offset_space.committed_seeded

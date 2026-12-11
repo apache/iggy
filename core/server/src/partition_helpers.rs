@@ -63,8 +63,8 @@ use partitions::{
     PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
     StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
     create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
-    hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments, read_gap_start, rebuild_front,
+    hydrate_partition_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_tiered_segments, read_gap_start, rebuild_front,
     recover_consumer_offsets,
 };
 use server_common::fatal::is_descriptor_exhaustion;
@@ -1500,10 +1500,10 @@ async fn load_partition(
 }
 
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
-/// that lists their evicted segments. A partition that places its batches
-/// keeps its long-term log instead.
+/// that lists their evicted segments. A partition that keeps the long-term
+/// log keeps that instead.
 const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
-    runtime_options.tiered_storage && !runtime_options.places_batches
+    runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
 /// What a load knows of a tiered partition that found no chain file.
@@ -1790,11 +1790,12 @@ async fn recover_partition_segments(
     let partition_id = namespace.partition_id();
     let segment_size = runtime_options.effective_segment_size();
     let persisted = runtime_options.durability.is_persisted();
-    let recovered = if runtime_options.places_batches {
-        load_placed_segments(
+    let recovered = if runtime_options.keeps_long_term_log() {
+        load_long_term_segments(
             partitions_config,
             namespace,
             segment_size,
+            persisted,
             stats,
             checkpoint,
         )

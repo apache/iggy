@@ -434,7 +434,11 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         visibility: OptionVisibility::Public,
         critical: false,
         description: || {
-            "How long a tiered topic keeps an uploaded segment on local disk, in microseconds              or a humantime string (e.g. 6h), or never. A value above a finite message_expiry              is refused, and the default yields to a shorter message_expiry. No effect              without tiered_storage"
+            "How long a tiered topic keeps an uploaded segment on local disk, and a geo topic \
+             in geo or geo_tiered a segment its long-term segments hold, in microseconds or a \
+             humantime string (e.g. 6h), or never. A value above a finite message_expiry is \
+             refused, and the default yields to a shorter message_expiry. No effect without \
+             tiered_storage on a normal topic"
                 .to_owned()
         },
     },
@@ -448,7 +452,11 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         visibility: OptionVisibility::Public,
         critical: false,
         description: || {
-            "Topic-wide cap on the uploaded segments a tiered topic keeps on local disk, split              across all partitions, in bytes or a byte-size string (e.g. 10 GiB), or              unlimited. A value above a finite max_topic_size is refused. No effect without              tiered_storage"
+            "Topic-wide cap on the uploaded segments a tiered topic keeps on local disk, and on \
+             the segments a geo topic in geo or geo_tiered keeps there once its long-term segments \
+             hold them, split across all partitions, in bytes or a byte-size string (e.g. 10 \
+             GiB), or unlimited. A value above a finite max_topic_size is refused. No effect \
+             without tiered_storage on a normal topic"
                 .to_owned()
         },
     },
@@ -477,7 +485,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         scopes: TOPIC_ONLY,
         kind: HeaderKind::String,
         storage: OptionStorage::Map,
-        mutability: OptionMutability::CreateOnly,
+        mutability: OptionMutability::Updatable,
         default: OptionDefault::None,
         visibility: OptionVisibility::Public,
         // A node that ignored it would write a geo topic's batches the other
@@ -485,12 +493,13 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: true,
         description: || {
             "How a geo topic writes its messages: geo uploads a batch to the object store \
-             before it commits, and the other datacenters read it there. geo_link replicates \
-             it first as a local log that always tiers its sealed segments, with persisted \
-             durability, and each peer cluster pulls the committed messages over the client \
-             protocol. It needs [geo] origin. geo_tiered replicates first and uploads sealed \
-             segments later. Only on a geo topic, where it defaults to geo. Not available \
-             yet: geo_tiered is refused"
+             before it commits, and the other datacenters read it there. geo_tiered \
+             replicates it first and rewrites it into the same long-term segments later. \
+             geo_link replicates it first as a local log that always tiers its sealed \
+             segments, and each peer cluster pulls the committed messages over the client \
+             protocol. It needs [geo] origin. Every mode runs persisted durability and \
+             consumer_offset_durability, whatever the create names. Only on a geo topic, \
+             where it defaults to geo. An update can switch between geo and geo_tiered"
                 .to_owned()
         },
     },
@@ -915,7 +924,7 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 ///
 /// A geo topic's values differ from the catalog's: its partition resize
 /// policy is `grow_only`, it has the `geo` mode unless `explicit` names one,
-/// its mode can fix both of [`Durability::KEYS`], which
+/// both of [`Durability::KEYS`] are [`GeoMode::DURABILITY`], which
 /// [`drop_options_fixed_by_type`] removed from `explicit`, and the `geo_link`
 /// mode turns `tiered_storage` on.
 ///
@@ -969,10 +978,10 @@ pub fn derived_defaults(
 /// and mode fix, so [`derived_defaults`] stores their fixed values as derived.
 /// Returns whether it removed any.
 ///
-/// A geo topic in the `geo` mode has no durability choice, for its messages
-/// or its consumer offsets. Every client sends both keys on a create,
-/// `replicated` unless told otherwise, so they are ignored rather than
-/// refused.
+/// A geo topic has no durability choice in any mode, for its messages or
+/// its consumer offsets, see [`GeoMode::DURABILITY`]. Every client sends
+/// both keys on a create, `replicated` unless told otherwise, so they are
+/// ignored rather than refused.
 pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
     if TopicCreateOptions::from_resource_options(explicit)
         .fixed_durability()
@@ -988,9 +997,9 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
 }
 
 /// Resolve a topic's stored options, after storing what its mode fixes as
-/// derived entries, which its partitions and every read of it take: the
-/// durability of each of [`Durability::KEYS`], if the mode fixes one, and
-/// `tiered_storage` for a mode that always tiers.
+/// derived entries, which its partitions and every read of it take:
+/// [`GeoMode::DURABILITY`] for each of [`Durability::KEYS`] on a geo topic
+/// and on a shadow topic, and `tiered_storage` for a mode that always tiers.
 ///
 /// A topic created before its mode fixed them holds another value in a
 /// snapshot or in the log, so this runs whenever a topic's options are
@@ -1008,11 +1017,11 @@ pub fn fix_options_by_mode(
 ) -> TopicResolvedOptions {
     let stored = TopicCreateOptions::from_resource_options(options);
     let mode = shadow.or_else(|| stored.resolved_geo_mode());
-    if let Some(durability) = mode.and_then(GeoMode::fixed_durability) {
+    if mode.is_some() {
         for key in Durability::KEYS {
             options.insert(
                 HeaderKey::from(key),
-                OptionValue::derived(HeaderValue::from(durability)),
+                OptionValue::derived(HeaderValue::from(GeoMode::DURABILITY)),
             );
         }
     }
@@ -1039,9 +1048,10 @@ pub fn fix_options_by_mode(
 /// 3. `ReadOnlyOption`: an internal or read-only key.
 /// 4. `OptionNotUpdatable`: a create-only key in an update's set or reset, an
 ///    enable-only key that an update resets or sets to false, or any key of an
-///    update to a geo topic other than its durations and its read cache
-///    settings, as it keeps its name and its other options. The geo rule runs
-///    only when `context` holds the topic's stored options.
+///    update to a geo topic other than the ones
+///    [`OptionKey::is_geo_updatable`] names, as it keeps its name and its
+///    other options. The geo rule runs only when `context` holds the topic's
+///    stored options.
 /// 5. `OptionNotResettable`: a reset of a column or of a key without default.
 /// 6. Value errors: a column inside a create block is `InvalidOptionValue`,
 ///    column values keep their own errors, other keys `InvalidOptionValue`,

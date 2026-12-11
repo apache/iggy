@@ -28,9 +28,9 @@ type TopicOptionKey string
 // resettable. TopicOptionTieredStorage is enable-only: an update may turn it
 // on, never off, and may not reset it. The six durations of a geo topic,
 // TopicOptionFreshUploadInterval to TopicOptionLongTermRewriteMaxInterval,
-// are updatable and never resettable, and so are TopicOptionReadCacheSize and
-// TopicOptionReadAhead. Every other key is create-only, so an update refuses
-// it by name.
+// are updatable and never resettable, and so are TopicOptionGeoMode,
+// TopicOptionReadCacheSize and TopicOptionReadAhead. Every other key is
+// create-only, so an update refuses it by name.
 // DescribeOptions enumerates the catalog one server serves, with the bounds
 // each value is checked against.
 const (
@@ -193,10 +193,15 @@ type TopicUpdate struct {
 	TombstoneGrace               *Duration
 	PositionsResumeTimeout       *Duration
 	LongTermRewriteMaxInterval   *Duration
+	// GeoMode switches a geo topic's mode. The server switches only between
+	// GeoModeGeo and GeoModeGeoTiered, and the topic stays
+	// DurabilityPersisted. It refuses any other change, and a mode on a
+	// normal topic, with InvalidOptionValue. The mode cannot be reset.
+	GeoMode *GeoMode
 	// ReadCacheSize and ReadAhead set the read cache of any topic in bytes,
 	// see TopicOptions. Zero is a value and is sent. Neither can be reset.
-	// They and the durations above are the only keys an update may change on
-	// a geo topic.
+	// They, the mode, the local retention and the durations above are the
+	// only keys an update may change on a geo topic.
 	ReadCacheSize *uint64
 	ReadAhead     *uint64
 	// Reset names keys to return to their defaults: TopicOptionMessageExpiry,
@@ -322,16 +327,16 @@ const (
 	GeoModeGeoLink GeoMode = "geo_link"
 )
 
-// GeoModeOption fixes a geo topic's mode at create. The server refuses
-// GeoModeGeoTiered with FeatureUnavailable for now. GeoModeGeoLink needs a
-// cluster that sets a geo origin. A normal topic takes no mode, so the server
-// refuses one there with InvalidOptionValue.
+// GeoModeOption sets a geo topic's mode. A topic update switches a geo topic
+// between GeoModeGeo and GeoModeGeoTiered. GeoModeGeoLink needs a cluster that
+// sets a geo origin. A normal topic takes no mode, so the server refuses one
+// there with InvalidOptionValue.
 //
 // The mode fixes tiered storage: true for GeoModeGeoLink, false for the other
 // modes. The server refuses a TieredStorage that says otherwise with
-// InvalidOptionValue. GeoModeGeoLink also fixes Durability and
-// ConsumerOffsetDurability to DurabilityPersisted and ignores what the create
-// names for them.
+// InvalidOptionValue. Every mode fixes Durability and ConsumerOffsetDurability
+// to DurabilityPersisted, and the server ignores what the create names for
+// them.
 func GeoModeOption(value GeoMode) HeaderEntry {
 	return stringOption(TopicOptionGeoMode, string(value))
 }

@@ -62,6 +62,7 @@ fn manifest(segments: Vec<ManifestSegment>) -> PartitionManifest {
         floor: segments.last().map(|segment| segment.end_offset),
         trim_point: None,
         segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
         segments,
     }
 }

@@ -342,7 +342,7 @@ async fn given_an_installed_checkpoint_body_outside_its_segment_when_writing_it_
             },
             (4 * BODY_BYTES) as u64,
             None,
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();

@@ -37,6 +37,18 @@
 //! [`IggyPartition::manifest_pass_due_at`], so a change held back by the
 //! interval is stored once the interval passed, with or without another
 //! change.
+//!
+//! The manifest of a partition that keeps the long-term log also says
+//! whether the partition may hold whole batches above its segments, which
+//! only the disks of this cluster hold. A store that sets the mark does not
+//! wait for the interval, but whole sends do not wait for that store: a
+//! `geo_tiered` partition never waits on the bucket to take a send. So the
+//! mark may reach the store after a whole batch is acknowledged, and an
+//! origin recovery also counts the topic's mode, see the server's recovery
+//! report. The mark clears only in a manifest built from a state in which
+//! the partition places its batches, holds no whole batch above its floor
+//! and has no whole send queued, so the segments that manifest lists hold
+//! every whole batch the partition acknowledged.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -280,6 +292,8 @@ pub struct ManifestPublishes {
     view: Option<u32>,
     /// What the last manifest this view stored holds.
     published: Option<ManifestProgress>,
+    /// Where the mark of unpublished whole batches stands in this view.
+    marks: ManifestMarks,
     /// When this view's first manifest was stored.
     first_published_at: Option<IggyTimestamp>,
     /// Whether a manifest was stored [`MANIFEST_REPEAT_AFTER`] or more after
@@ -295,6 +309,21 @@ pub struct ManifestPublishes {
     /// When this view last started to store the manifest. A new view
     /// stores its first one at once.
     started_at: Option<IggyTimestamp>,
+}
+
+/// Whether the manifests of a view say the partition may hold unpublished
+/// whole batches. Beside the job in flight, not in it, so the state of an
+/// idle partition does not grow.
+#[derive(Debug, Default, Clone, Copy)]
+struct ManifestMarks {
+    /// Whether the last manifest this view stored carries the mark.
+    published: bool,
+    /// Whether the manifest of the job in flight carries it.
+    running: bool,
+    /// Whether the store holds a manifest of this view that carries it, and
+    /// no publish of this view without it is in flight or may have landed
+    /// after it.
+    in_store: bool,
 }
 
 impl ManifestPublishes {
@@ -316,13 +345,16 @@ impl ManifestPublishes {
     }
 
     /// When the next pass that no commit asks for is due: the retry of a
-    /// failed publish, the store of a long-term log that `changed` since the
-    /// last stored manifest, or the repeat. A failed publish holds the other
-    /// two back until its own retry, and none is due sooner than
-    /// [`MANIFEST_STORE_INTERVAL`] after the last store started.
-    fn unasked_pass_at(&self, changed: bool) -> Option<IggyTimestamp> {
+    /// failed publish, the store of a mark the store lacks, the store of a
+    /// long-term log that `changed` since the last stored manifest, or the
+    /// repeat. A failed publish holds the others back until its own retry,
+    /// and none but the mark is due sooner than [`MANIFEST_STORE_INTERVAL`]
+    /// after the last store started.
+    fn unasked_pass_at(&self, changed: bool, sets_mark: bool) -> Option<IggyTimestamp> {
         let owed = if let Some(retry_at) = self.retry_at {
             retry_at.as_micros()
+        } else if sets_mark {
+            return Some(IggyTimestamp::from(0));
         } else if changed {
             0
         } else {
@@ -394,7 +426,7 @@ where
     /// that goes back.
     #[must_use]
     pub fn manifest(&self, now: IggyTimestamp) -> Option<PartitionManifest> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return Some(self.long_term_manifest(now));
         }
         let chain = self.segment_chain.as_ref()?;
@@ -412,6 +444,7 @@ where
             floor: listed_up_to.or(trim_point),
             trim_point,
             segments_keyed_by_both_offsets: false,
+            may_hold_unpublished_whole_batches: false,
             segments,
         })
     }
@@ -426,6 +459,7 @@ where
             floor: self.long_term_floor(),
             trim_point: self.long_term_trim_point(),
             segments_keyed_by_both_offsets: true,
+            may_hold_unpublished_whole_batches: self.may_hold_unpublished_whole_batches(),
             segments: self.long_term_segments().to_vec(),
         }
     }
@@ -439,6 +473,35 @@ where
         }
     }
 
+    /// Whether the store holds a manifest of this view that says the
+    /// partition may hold unpublished whole batches, and no publish of this
+    /// view that says otherwise is in flight or failed after it. A publish
+    /// that failed may still have stored its manifest. While not, the next
+    /// store that carries the mark skips [`MANIFEST_STORE_INTERVAL`].
+    #[must_use]
+    pub fn store_marks_unpublished_whole_batches(&self) -> bool {
+        self.manifest_publishes_in_current_view()
+            .is_some_and(|publishes| publishes.marks.in_store)
+    }
+
+    /// Whether the manifest this replica would build now carries a mark that
+    /// the store lacks: the next store sets it, without waiting for
+    /// [`MANIFEST_STORE_INTERVAL`].
+    fn manifest_sets_mark(&self) -> bool {
+        !self.store_marks_unpublished_whole_batches() && self.may_hold_unpublished_whole_batches()
+    }
+
+    /// Whether the long-term log or the mark changed since the manifest this
+    /// view last stored.
+    fn long_term_manifest_changed(&self) -> bool {
+        let marked = self.may_hold_unpublished_whole_batches();
+        self.manifest_publishes_in_current_view()
+            .is_none_or(|publishes| {
+                publishes.published != Some(self.long_term_progress())
+                    || publishes.marks.published != marked
+            })
+    }
+
     /// Whether this replica is the one that publishes the partition's
     /// manifest: the settled primary of a tiered partition, or of one that
     /// places its batches. A geo topic's partition publishes only once this
@@ -446,7 +509,7 @@ where
     /// delete of a topic deletes the manifests of the partitions its object
     /// counts, and would leave the manifest of one added after it behind.
     fn publishes_manifest(&self) -> bool {
-        (self.deletes_objects() || (self.places_batches() && self.state_machines_current()))
+        (self.deletes_objects() || (self.keeps_long_term_log() && self.state_machines_current()))
             && self.takes_messages_of_its_topic()
     }
 
@@ -465,16 +528,16 @@ where
     /// fewer segments than are committed.
     #[must_use]
     pub fn manifest_awaits_first_pass(&self) -> bool {
-        self.places_batches()
+        self.keeps_long_term_log()
             && self.publishes_manifest()
             && self.manifest_publishes_in_current_view().is_none()
     }
 
     /// When this replica, the primary of a partition that places its
     /// batches, owes a manifest pass that no commit asks for: the retry of
-    /// the publish that failed last, the store of a long-term log that
-    /// changed since the last stored manifest once
-    /// [`MANIFEST_STORE_INTERVAL`] passed, or the repeat
+    /// the publish that failed last, the store of a mark the store lacks at
+    /// once, the store of a long-term log that changed since the last stored
+    /// manifest once [`MANIFEST_STORE_INTERVAL`] passed, or the repeat
     /// [`MANIFEST_REPEAT_AFTER`] after its first one. `None` while a publish
     /// runs, before the first pass of the view, and on a replica that does
     /// not publish.
@@ -482,11 +545,11 @@ where
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
         let publishes = self.manifest_publishes_in_current_view()?;
         let owes =
-            publishes.running.is_none() && self.places_batches() && self.publishes_manifest();
+            publishes.running.is_none() && self.keeps_long_term_log() && self.publishes_manifest();
         if !owes {
             return None;
         }
-        publishes.unasked_pass_at(publishes.published != Some(self.long_term_progress()))
+        publishes.unasked_pass_at(self.long_term_manifest_changed(), self.manifest_sets_mark())
     }
 
     /// Whether this replica, the primary of a partition that places its
@@ -499,11 +562,12 @@ where
             return false;
         };
         publishes.running.is_none()
-            && self.places_batches()
+            && self.keeps_long_term_log()
             && publishes
                 .next_store_at()
                 .is_some_and(|next| now.as_micros() < next)
-            && publishes.published != Some(self.long_term_progress())
+            && self.long_term_manifest_changed()
+            && !self.manifest_sets_mark()
             && self.publishes_manifest()
     }
 
@@ -511,9 +575,12 @@ where
     /// the primary, none is in flight, and the manifest differs from the
     /// one this view last stored or is due again. A partition that places
     /// its batches also waits [`MANIFEST_STORE_INTERVAL`] from the start of
-    /// its last store. The caller runs it under the returned scope and hands
-    /// the result to [`Self::finish_manifest_publish`] with the returned
-    /// number.
+    /// its last store, unless the manifest sets a mark the store lacks. A
+    /// publish of a manifest without the mark ends what
+    /// [`Self::store_marks_unpublished_whole_batches`] says from its start,
+    /// since its put may land at any moment. The caller runs it under the
+    /// returned scope and hands the result to
+    /// [`Self::finish_manifest_publish`] with the returned number.
     ///
     /// A replica that is not the primary cancels the job it started, so a
     /// pass over a demoted replica is what stops its job.
@@ -527,7 +594,8 @@ where
         }
         let manifest = self.manifest(now)?;
         let progress = ManifestProgress::from(&manifest);
-        let paced = self.places_batches();
+        let marked = manifest.may_hold_unpublished_whole_batches;
+        let paced = self.keeps_long_term_log();
         let view = self.consensus().view();
         let publishes = self.manifest_publishes.get_or_insert_default();
         if publishes.view != Some(view) {
@@ -536,9 +604,17 @@ where
                 ..ManifestPublishes::default()
             };
         }
+        // A failed store without the mark may have replaced the last one
+        // that had it, so the mark is stored again even when the last stored
+        // manifest carries it.
+        let sets_mark = marked && !publishes.marks.in_store;
         if publishes.running.is_some()
-            || (publishes.published == Some(progress) && !publishes.repeat_due(now))
+            || (publishes.published == Some(progress)
+                && publishes.marks.published == marked
+                && !sets_mark
+                && !publishes.repeat_due(now))
             || (paced
+                && !sets_mark
                 && publishes
                     .next_store_at()
                     .is_some_and(|next| now.as_micros() < next))
@@ -550,7 +626,9 @@ where
         self.manifest_publish_jobs += 1;
         let id = self.manifest_publish_jobs;
         publishes.running = Some((id, progress, scope));
+        publishes.marks.running = marked;
         publishes.started_at = Some(now);
+        publishes.marks.in_store &= marked;
         Some((id, manifest, token))
     }
 
@@ -559,9 +637,9 @@ where
     /// changes nothing. A publish that failed is repeated by a later pass,
     /// which [`Self::manifest_pass_due_at`] says when to stage.
     ///
-    /// Returns whether the long-term log moved while the manifest was being
-    /// stored. No publish starts while one runs, so the caller stages the
-    /// next one.
+    /// Returns whether the long-term log or its mark moved while the
+    /// manifest was being stored. No publish starts while one runs, so the
+    /// caller stages the next one.
     pub fn finish_manifest_publish(
         &mut self,
         id: u64,
@@ -584,13 +662,19 @@ where
         }
         let namespace_raw = self.namespace().inner();
         let view = self.consensus().view();
-        let long_term = self.places_batches().then(|| self.long_term_progress());
+        let long_term = self.keeps_long_term_log().then(|| {
+            (
+                self.long_term_progress(),
+                self.may_hold_unpublished_whole_batches(),
+            )
+        });
         let Some(publishes) = &mut self.manifest_publishes else {
             return false;
         };
         let Some((_, progress, _scope)) = publishes.running.take() else {
             return false;
         };
+        let marked = publishes.marks.running;
         match outcome {
             Ok(Ok(())) => {
                 match publishes.first_published_at {
@@ -598,6 +682,8 @@ where
                     None => publishes.first_published_at = Some(now),
                 }
                 publishes.published = Some(progress);
+                publishes.marks.published = marked;
+                publishes.marks.in_store = marked;
                 self.long_term_deletes.manifest_stored(view, progress, now);
                 publishes.failures = 0;
                 publishes.retry_at = None;
@@ -606,9 +692,10 @@ where
                     floor = ?progress.floor,
                     trim_point = ?progress.trim_point,
                     segments = progress.segments,
+                    may_hold_unpublished_whole_batches = marked,
                     "stored the manifest of the partition"
                 );
-                long_term.is_some_and(|current| current != progress)
+                long_term.is_some_and(|current| current != (progress, marked))
             }
             Ok(Err(error)) => {
                 publishes.note_failure(now);
@@ -646,6 +733,13 @@ where
     /// first one.
     pub(crate) fn stored_manifest_progress(&self) -> Option<ManifestProgress> {
         self.manifest_publishes_in_current_view()?.published
+    }
+
+    /// The floor of the manifest this view last stored, `None` before its
+    /// first one or when it listed no segment.
+    pub(crate) fn stored_manifest_floor(&self) -> Option<u64> {
+        self.stored_manifest_progress()
+            .and_then(|progress| progress.floor)
     }
 
     /// Whether the manifest this view last stored already leaves out every

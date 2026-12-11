@@ -95,6 +95,7 @@ fn manifest(trim_point: Option<u64>, segments: &[(u64, u64)]) -> PartitionManife
         floor: segments.last().map(|segment| segment.end_offset),
         trim_point,
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         segments,
     }
 }

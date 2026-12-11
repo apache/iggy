@@ -57,7 +57,7 @@ use iggy_common::wire_conversions::{
 use iggy_common::{
     HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance,
     OptionsScope, ResourceOptions, TopicCreateOptions, TopicType, WrapSet, fix_options_by_mode,
-    public_options, stream_wrap_set, validate_read_cache,
+    public_options, stream_wrap_set, validate_geo_mode_switch, validate_read_cache,
 };
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
@@ -691,14 +691,15 @@ impl StateHandler for UpdateTopicResolvedRequest {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
         // A geo topic keeps the name and the options it was created with, all
-        // but its durations and its read cache settings, and only a geo topic
-        // has durations. The edge refuses such a patch by key when it can read
-        // the topic, and this refuses one that reached the primary without
-        // that read.
+        // but the ones `is_geo_updatable` names, and only a geo topic has
+        // durations. A reset of one of those reaches here as its catalog
+        // default in the derived block. The edge refuses such a patch by key
+        // when it can read the topic, and this refuses one that reached the
+        // primary without that read.
         if topic.resolved.topic_type == TopicType::Geo {
             if self.name.is_some()
-                || !self.derived_options.is_empty()
                 || !sets_only_geo_updatable(&self.explicit_options)
+                || !sets_only_geo_updatable(&self.derived_options)
             {
                 return ApplyReply::err(UpdateTopicResult::OptionNotUpdatable);
             }
@@ -742,7 +743,9 @@ impl StateHandler for UpdateTopicResolvedRequest {
         }
         // Two patches admitted on the same stored pair can each meet the rule
         // and break it together, so the pair this commit leaves decides.
-        if validate_read_cache(&options).is_err() {
+        if validate_read_cache(&options).is_err()
+            || validate_geo_mode_switch(&topic.options, &options).is_err()
+        {
             return ApplyReply::err(UpdateTopicResult::InvalidOptionValue);
         }
         // An equal patch stores nothing new, so it must not copy a stream
@@ -767,7 +770,9 @@ impl StateHandler for UpdateTopicResolvedRequest {
             stream.topic_index.insert(name, topic_id);
         }
         let was_tiered = topic.resolved.tiered_storage;
+        let mode_before = topic.resolved.geo_mode;
         topic.set_options(options);
+        let mode_switched = topic.resolved.geo_mode != mode_before && !topic.partitions.is_empty();
         // Only a build that knows the option admits its enable, and only once
         // every member of the cluster runs one, so every replica that applies
         // this takes the same branch and bumps the same revision.
@@ -794,6 +799,16 @@ impl StateHandler for UpdateTopicResolvedRequest {
                 stream_id,
                 topic_id,
                 PartitionChangeKind::TieringEnabled,
+            );
+        }
+        // Each replica of a partition takes the mode from the reconciler of
+        // its node, which this change wakes for the partition.
+        if mode_switched {
+            state.revision = state.revision.wrapping_add(1);
+            state.record_topic_partition_changes(
+                stream_id,
+                topic_id,
+                PartitionChangeKind::GeoModeSwitched,
             );
         }
         ApplyReply {
@@ -879,13 +894,16 @@ pub enum PatchError {
     TooLarge,
 }
 
-/// Whether every key that `explicit` sets names one that an update can change
+/// Whether every key that `block` sets names one that an update can change
 /// on a geo topic. The names alone decide, so every build gives the same
-/// verdict for them.
-fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .all(|entry| names_a(entry.key, OptionKey::is_geo_updatable))
+/// verdict for them. The primary adds the `critical_keys` marker to a patch
+/// that sets or resets `geo_mode`, a critical key, so the marker passes too.
+fn sets_only_geo_updatable(block: &WireOptions) -> bool {
+    block.into_iter().all(|entry| {
+        names_a(entry.key, |key| {
+            key == OptionKey::CriticalKeys || key.is_geo_updatable()
+        })
+    })
 }
 
 /// Whether a key that `explicit` sets names a duration of a geo topic.

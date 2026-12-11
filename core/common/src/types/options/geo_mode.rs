@@ -21,8 +21,9 @@ use strum::{AsRefStr, Display, EnumString};
 use super::Durability;
 
 /// How a geo topic writes its messages and how they reach the other
-/// datacenters. Only a geo topic has a mode, and it keeps the mode it was
-/// created with.
+/// datacenters. Only a geo topic has a mode. An update can switch a live
+/// topic between `geo` and `geo_tiered`, see [`GeoMode::may_switch_to`], and
+/// a `geo_link` topic keeps its mode.
 #[derive(
     Debug,
     Clone,
@@ -44,8 +45,10 @@ pub enum GeoMode {
     /// consensus replicates where it sits there, not its messages.
     #[default]
     Geo,
-    /// Replicate first, upload later: the tiered storage write path. Not
-    /// selectable by clients yet.
+    /// Replicate first, upload later: a send commits as a whole batch in the
+    /// partition's replicated log, and the partition's background rewrite
+    /// puts it into the long-term segments that the other datacenters read,
+    /// the same segments a `geo` topic publishes.
     GeoTiered,
     /// Replicate first, as a local log that tiers its sealed segments into
     /// this cluster's own store. Each peer cluster pulls the committed
@@ -56,32 +59,31 @@ pub enum GeoMode {
 
 impl GeoMode {
     /// The durability of the messages and of the consumer offsets of a geo
-    /// topic in this mode, whatever its create names, or `None` when the mode
-    /// leaves both to the topic. It applies to each of [`Durability::KEYS`].
+    /// topic in every mode, whatever its create names. It applies to each of
+    /// [`Durability::KEYS`].
     ///
-    /// A `geo` send already waits for its upload, but the record that places
-    /// its batch is in the local journal, and a replicated acknowledgement
-    /// does not wait for that record to reach disk. A crash of every node at
-    /// once then loses the batch in every datacenter.
+    /// A geo topic exists for the case where a whole cluster goes down, so
+    /// what it acknowledged has to outlive a crash of every node at once. A
+    /// `replicated` acknowledgement does not wait for the disk, and in each
+    /// mode such a crash can then take back an acknowledged message:
+    ///
+    /// - A `geo` send waits for its upload, but the record that places its
+    ///   batch is in the local journal. Without it the batch is lost in every
+    ///   datacenter.
+    /// - A `geo_tiered` message lives only in the local log until the rewrite
+    ///   uploads the segment that holds it.
+    /// - A `geo_link` peer reads a message as soon as it commits, and its
+    ///   shadow would then hold what its origin lost. The shadow topic runs
+    ///   the same durability for the copy it appends.
     ///
     /// A replica that acknowledges an offset store before it is on disk can
     /// restart without it, so after a crash of every node the partition
     /// trusts no replica's log and elects only once every replica is back.
     ///
-    /// A `geo_link` send waits for no upload, and a peer reads a message as
-    /// soon as it commits. With `replicated`, a crash of every node can take
-    /// back a committed message that a peer already copied, and the peer's
-    /// shadow would then hold what its origin lost. `persisted` commits a
-    /// message only once it is on disk on a quorum, so what the link hands
-    /// over survives that crash. The shadow topic runs the same durability
-    /// for the copy it appends.
-    #[must_use]
-    pub const fn fixed_durability(self) -> Option<Durability> {
-        match self {
-            Self::Geo | Self::GeoLink => Some(Durability::Persisted),
-            Self::GeoTiered => None,
-        }
-    }
+    /// With one durability for every mode, a switch between `geo` and
+    /// `geo_tiered` never meets a partition whose durability, which is fixed
+    /// when it opens, differs from what the new mode needs.
+    pub const DURABILITY: Durability = Durability::Persisted;
 
     /// Whether a topic in this mode travels over the link between clusters:
     /// its partitions keep a replicated local log that peers pull from.
@@ -103,6 +105,24 @@ impl GeoMode {
     #[must_use]
     pub const fn fixes_tiered_storage(self) -> bool {
         matches!(self, Self::GeoLink)
+    }
+
+    /// Whether an update may switch a live topic from this mode to `target`.
+    ///
+    /// `geo` and `geo_tiered` write the same long-term segments, and each
+    /// batch of a partition says itself whether it was placed, so a
+    /// partition reads and rewrites the batches of both periods in offset
+    /// order. A `geo_link` topic is read by its peers over the link, not from
+    /// those segments, so no switch leads into or out of it. Asking for the
+    /// mode a topic has is no switch, and is allowed.
+    #[must_use]
+    pub const fn may_switch_to(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::Geo, Self::Geo | Self::GeoTiered)
+                | (Self::GeoTiered, Self::Geo | Self::GeoTiered)
+                | (Self::GeoLink, Self::GeoLink)
+        )
     }
 }
 
@@ -160,16 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn given_each_mode_when_asked_for_its_durability_should_fix_persisted_for_geo_and_geo_link() {
-        assert_eq!(GeoMode::Geo.fixed_durability(), Some(Durability::Persisted));
-        assert_eq!(GeoMode::GeoTiered.fixed_durability(), None);
-        assert_eq!(
-            GeoMode::GeoLink.fixed_durability(),
-            Some(Durability::Persisted)
-        );
-    }
-
-    #[test]
     fn given_each_mode_when_asked_how_it_writes_should_place_batches_only_for_geo_and_tier_only_for_geo_link()
      {
         for (mode, places_batches, fixes_tiered_storage, is_link) in [
@@ -180,6 +190,17 @@ mod tests {
             assert_eq!(mode.places_batches(), places_batches, "{mode}");
             assert_eq!(mode.fixes_tiered_storage(), fixes_tiered_storage, "{mode}");
             assert_eq!(mode.is_link(), is_link, "{mode}");
+        }
+    }
+
+    #[test]
+    fn given_each_pair_of_modes_when_asked_for_a_switch_should_allow_only_geo_and_geo_tiered() {
+        let modes = [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink];
+        for from in modes {
+            for to in modes {
+                let allowed = from == to || (!from.is_link() && !to.is_link());
+                assert_eq!(from.may_switch_to(to), allowed, "{from} -> {to}");
+            }
         }
     }
 

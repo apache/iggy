@@ -96,6 +96,7 @@ fn manifest(segments: &[(u64, u64)], trim_point: Option<u64>) -> ManifestRead {
         floor: segments.last().map(|(_, end)| *end),
         trim_point,
         segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
         segments: segments
             .iter()
             .map(|&(start, end)| {

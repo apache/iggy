@@ -728,6 +728,7 @@ mod tests {
             trim_point: Some(floor),
             segments_keyed_by_both_offsets: true,
             segments: Vec::new(),
+            may_hold_unpublished_whole_batches: false,
         }
     }
 

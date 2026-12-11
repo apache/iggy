@@ -23,6 +23,7 @@ use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
 
 mod backlog;
+mod both_shapes;
 mod bucket_reads;
 mod long_term;
 mod placement;
@@ -32,6 +33,7 @@ mod primaries;
 mod recovery;
 mod replicas;
 mod rewrites;
+mod whole_tail_mark;
 
 /// The placed batch of a one-message batch whose blob is the `index`-th one
 /// of the object `7`, with the offsets still to be stamped.
@@ -269,6 +271,18 @@ fn placed_client_request(
     let blob = server_common::send_messages::admitted_blob(&admitted).unwrap();
     let placement = Placement::of(7, request * 4096, blob, 0);
     server_common::send_messages::place_request(&admitted, placement).unwrap()
+}
+
+/// Store the manifest a pass of `partition` builds at `now`, as a store
+/// that takes it does. Returns the manifest, `None` when the pass started no
+/// publish.
+pub(super) fn store_manifest(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    now: IggyTimestamp,
+) -> Option<iggy_object_store::PartitionManifest> {
+    let (id, manifest, _scope) = partition.begin_manifest_publish(now)?;
+    partition.finish_manifest_publish(id, &Ok(Ok(())), now);
+    Some(manifest)
 }
 
 /// A primary alone in its group, so a request commits without a backup.

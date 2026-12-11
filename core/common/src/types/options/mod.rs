@@ -492,9 +492,8 @@ pub struct GeoTopicAdmission {
 /// # Errors
 ///
 /// `FeatureUnavailable` when `explicit` asks for a geo topic while
-/// `cluster.cluster_ready` is false, and for a geo topic in the `geo_tiered`
-/// mode, which clients cannot pick yet. `InvalidConfiguration` when
-/// `explicit` asks for a `geo_link` topic in a cluster without an origin.
+/// `cluster.cluster_ready` is false. `InvalidConfiguration` when `explicit`
+/// asks for a `geo_link` topic in a cluster without an origin.
 pub fn admit_geo_topic(
     explicit: &ResourceOptions,
     cluster: GeoTopicAdmission,
@@ -503,15 +502,42 @@ pub fn admit_geo_topic(
     if !parsed.is_geo() {
         return Ok(());
     }
-    let geo_mode = parsed.geo_mode.unwrap_or_default();
-    if geo_mode == GeoMode::GeoTiered {
-        return Err(IggyError::FeatureUnavailable);
-    }
     admit_geo_link_origin(explicit, cluster.has_origin)?;
     if !cluster.cluster_ready {
         return Err(IggyError::FeatureUnavailable);
     }
     Ok(())
+}
+
+/// Refuse an update that changes the mode of a topic other than as
+/// [`GeoMode::may_switch_to`] allows, given the topic's `stored` options and
+/// the `patched` ones the update would leave. A switch leaves the durability
+/// alone: every geo mode runs [`GeoMode::DURABILITY`].
+///
+/// The rule reads the two maps alone, so the edge and the apply of the
+/// update give the same verdict.
+///
+/// # Errors
+///
+/// `InvalidOptionValue` naming `geo_mode` when `patched` names a mode on a
+/// topic that is not geo, or a mode that the stored one may not switch to.
+pub fn validate_geo_mode_switch(
+    stored: &ResourceOptions,
+    patched: &ResourceOptions,
+) -> Result<(), IggyError> {
+    let before = TopicCreateOptions::from_resource_options(stored);
+    let after = TopicCreateOptions::from_resource_options(patched);
+    let allowed = match before.resolved_geo_mode() {
+        Some(from) => from.may_switch_to(after.geo_mode.unwrap_or_default()),
+        None => after.geo_mode.is_none(),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(IggyError::InvalidOptionValue(
+            topic_option_keys::GEO_MODE.to_owned(),
+        ))
+    }
 }
 
 /// Admit a request that creates a `geo_link` topic only on a node that sets
@@ -821,6 +847,10 @@ pub struct TopicUpdateOptions {
     /// The durations to change on a geo topic. A `None` keeps the stored
     /// value. None of them can be reset.
     pub geo_durations: GeoTopicDurations,
+    /// The mode to switch a geo topic to. `None` keeps its mode. The server
+    /// switches only between [`GeoMode::Geo`] and [`GeoMode::GeoTiered`],
+    /// see [`validate_geo_mode_switch`], and a mode cannot be reset.
+    pub geo_mode: Option<GeoMode>,
     /// The read cache settings to change, on any topic. A `None` keeps the
     /// stored value. Neither can be reset.
     pub read_cache: TopicReadCache,
@@ -1052,11 +1082,18 @@ impl OptionKey {
     }
 
     /// Whether an update can change the key on a geo topic: one of its
-    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings. A geo
-    /// topic keeps its name and every other option.
+    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its mode,
+    /// which [`validate_geo_mode_switch`] rules on, or how long its local
+    /// segments stay once the long-term segments hold them. A geo topic keeps
+    /// its name and every other option.
     #[must_use]
     pub fn is_geo_updatable(self) -> bool {
-        self.is_geo_duration() || TopicReadCache::KEYS.contains(&self)
+        self.is_geo_duration()
+            || TopicReadCache::KEYS.contains(&self)
+            || matches!(
+                self,
+                Self::GeoMode | Self::LocalRetentionAge | Self::LocalRetentionSize
+            )
     }
 }
 
@@ -1281,6 +1318,12 @@ impl TopicUpdateOptions {
             );
         }
         self.geo_durations.insert_into(&mut options)?;
+        if let Some(geo_mode) = self.geo_mode {
+            options.insert(
+                HeaderKey::from(OptionKey::GeoMode),
+                OptionValue::explicit(geo_mode.encode()?),
+            );
+        }
         self.read_cache.insert_into(&mut options)?;
         Ok(options)
     }
@@ -1566,8 +1609,15 @@ pub struct TopicRuntimeOptions {
     pub tiered_storage: bool,
     /// Whether each partition of the topic places its batches: it replicates
     /// and keeps where the messages of a batch sit in the object store, not
-    /// the messages. A geo topic in the `geo` mode does.
+    /// the messages. A geo topic in the `geo` mode does. A partition reads
+    /// it for its next send only, so it may change on a live partition.
     pub places_batches: bool,
+    /// Whether each partition of the topic keeps the long-term log: it
+    /// rewrites its sealed segments into long-term segments in this
+    /// cluster's own store and publishes the manifest that peers follow. A
+    /// geo topic in the `geo` or the `geo_tiered` mode does, whichever shape
+    /// its batches have.
+    pub long_term_log: bool,
     /// Whether the topic is a geo topic of this cluster, in any mode. The
     /// metadata primary publishes its object in the cluster's own store,
     /// which is what a peer that reads the store adopts the topic from. See
@@ -1599,6 +1649,15 @@ impl TopicRuntimeOptions {
     #[must_use]
     pub const fn awaits_topic_object(self) -> bool {
         self.geo_topic && !self.geo_link_origin
+    }
+
+    /// Whether each partition keeps the long-term log. A topic that places
+    /// its batches does, whatever `long_term_log` says, since only the
+    /// long-term log holds what its placed batches name once the fresh
+    /// objects go.
+    #[must_use]
+    pub const fn keeps_long_term_log(self) -> bool {
+        self.long_term_log || self.places_batches
     }
 
     #[must_use]
@@ -1643,6 +1702,10 @@ impl From<&TopicCreateOptions> for TopicRuntimeOptions {
             places_batches: parsed
                 .resolved_geo_mode()
                 .is_some_and(GeoMode::places_batches),
+            long_term_log: matches!(
+                parsed.resolved_geo_mode(),
+                Some(GeoMode::Geo | GeoMode::GeoTiered)
+            ),
             geo_topic: parsed.is_geo(),
             geo_link_origin: parsed.resolved_geo_mode().is_some_and(GeoMode::is_link),
             geo_link_shadow: false,
@@ -1713,8 +1776,9 @@ pub struct TopicCreateOptions {
     pub topic_type: Option<TopicType>,
     /// How a geo topic writes its messages. `None` resolves to
     /// [`GeoMode::Geo`] on a geo topic, and a normal topic refuses any mode.
-    /// The server refuses [`GeoMode::GeoTiered`] for now, and takes
-    /// [`GeoMode::GeoLink`] only in a cluster that has an origin.
+    /// The server takes [`GeoMode::GeoLink`] only in a cluster that has an
+    /// origin. An update can switch a topic between [`GeoMode::Geo`] and
+    /// [`GeoMode::GeoTiered`], see [`validate_geo_mode_switch`].
     pub geo_mode: Option<GeoMode>,
     /// The durations of a geo topic that override the server settings of
     /// each node. A normal topic refuses them.
@@ -1744,12 +1808,16 @@ impl TopicCreateOptions {
         self.is_geo().then(|| self.geo_mode.unwrap_or_default())
     }
 
-    /// The durability the topic's type and mode fix for its messages and its
-    /// consumer offsets, or `None` when the topic's own options decide. See
-    /// [`GeoMode::fixed_durability`].
+    /// The durability a geo topic runs for its messages and its consumer
+    /// offsets, or `None` on a normal topic, whose own options decide. See
+    /// [`GeoMode::DURABILITY`].
     #[must_use]
-    pub fn fixed_durability(&self) -> Option<Durability> {
-        self.resolved_geo_mode().and_then(GeoMode::fixed_durability)
+    pub const fn fixed_durability(&self) -> Option<Durability> {
+        if self.is_geo() {
+            Some(GeoMode::DURABILITY)
+        } else {
+            None
+        }
     }
 
     /// Whether the topic's mode makes it tier its sealed segments, whatever

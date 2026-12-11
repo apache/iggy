@@ -208,7 +208,15 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// format 25, which records the clusters an origin recovery took over. An
 /// earlier build cannot decode the mode or kind 12, refuses the flags, stamps
 /// such a batch with offsets of its own, gives those partitions another
-/// revision, and reads no such plan and no such snapshot.
+/// revision, and reads no such plan and no such snapshot. Revision 13 also
+/// admits the `geo_tiered` mode and lets an `UpdateTopicResolved` switch a
+/// geo topic between `geo` and `geo_tiered`, so a partition of a geo topic
+/// holds segments of placed batches and segments of whole batches side by
+/// side, and a state transfer ships each segment in its own shape. The
+/// `ShadowTopic` kind 13 makes a shadow topic follow its peer's switch
+/// between the two. An earlier build refuses the switch at apply, cannot
+/// decode kind 13, and reads every transferred segment in the shape of its
+/// partition's mode.
 pub const REPLICA_WIRE_REVISION: u32 = 13;
 
 /// Oldest protocol version this build accepts at login.

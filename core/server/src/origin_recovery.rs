@@ -121,8 +121,6 @@ pub enum OriginRecoveryError {
         expected: String,
         found: String,
     },
-    #[error("the geo topic object {0:?} writes in a mode this build does not recover")]
-    GeoMode(TopicKey),
     #[error(
         "a linked peer may hold more of the geo_link partition {prefix:?} than the recovery can \
          take ({peers}). Only the shadow topics of the peers hold what it committed past the \
@@ -269,6 +267,20 @@ pub struct PartitionReport {
     /// The first offset two different proofs bind, when there is one.
     pub conflict_at: Option<u64>,
     pub dropped: Vec<DroppedReport>,
+    /// `geo` or `geo_tiered`, as the topic object last named it.
+    pub geo_mode: &'static str,
+    /// The retired cluster may have committed messages past the cutover
+    /// that never reached the store: whole batches it wrote in the
+    /// `geo_tiered` mode and had not rewritten yet. Nothing in the store
+    /// counts them, and the recovery gives the next message the offset
+    /// after the cutover. Set for every partition of a `geo_tiered` topic,
+    /// and for one whose last manifest says so: its primary stores one that
+    /// does not only once the listed segments hold every whole batch. A
+    /// primary takes whole sends before the manifest that says so is
+    /// stored, so a loss of every disk right after a switch to
+    /// `geo_tiered` that the topic object does not name yet is not
+    /// flagged.
+    pub unuploaded_tail_lost: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,7 +370,14 @@ impl OriginRecovery {
                     .await?;
             }
         }
-        let report = self.report(successor_cluster_uid, now, &scan, &recoveries, &linked);
+        let report = self.report(
+            successor_cluster_uid,
+            now,
+            &scan,
+            &topics,
+            &recoveries,
+            &linked,
+        );
         store_report(store, layout, retired, &report).await?;
         self.fence_record(
             store,
@@ -397,10 +416,6 @@ impl OriginRecovery {
                     expected: self.origin.clone(),
                     found: topic.origin,
                 });
-            }
-            match topic.geo_mode {
-                TopicGeoMode::Geo | TopicGeoMode::GeoLink => {}
-                TopicGeoMode::GeoTiered => return Err(OriginRecoveryError::GeoMode(topic.key)),
             }
             topics.push(topic);
         }
@@ -469,9 +484,16 @@ impl OriginRecovery {
         successor_cluster_uid: u128,
         now: IggyTimestamp,
         scan: &FreshScan,
+        topics: &[RetiredTopic],
         recoveries: &[PartitionRecovery],
         linked: &[LinkedRecovery],
     ) -> RecoveryReport {
+        let geo_mode_of = |prefix: ObjectPrefix| {
+            topics
+                .iter()
+                .find(|topic| topic.key.partition_prefix(prefix.partition_id) == prefix)
+                .map_or(TopicGeoMode::Geo, |topic| topic.geo_mode)
+        };
         RecoveryReport {
             retired_cluster_uid: format!("{:032x}", self.retired_cluster_uid),
             successor_cluster_uid: format!("{successor_cluster_uid:032x}"),
@@ -486,7 +508,10 @@ impl OriginRecovery {
                     reason: skip_reason(&skipped.reason),
                 })
                 .collect(),
-            partitions: recoveries.iter().map(PartitionReport::of).collect(),
+            partitions: recoveries
+                .iter()
+                .map(|recovery| PartitionReport::of(recovery, geo_mode_of(recovery.plan.prefix)))
+                .collect(),
             linked_partitions: linked.iter().map(LinkedPartitionReport::of).collect(),
         }
     }
@@ -802,7 +827,7 @@ fn describe_peers(peers: &[(String, PeerAnswer)]) -> String {
 }
 
 impl PartitionReport {
-    fn of(recovery: &PartitionRecovery) -> Self {
+    fn of(recovery: &PartitionRecovery, geo_mode: TopicGeoMode) -> Self {
         let plan = &recovery.plan;
         let last = |end: u64| end.checked_sub(1);
         Self {
@@ -827,6 +852,16 @@ impl PartitionReport {
                     reason: drop_reason(dropped.reason),
                 })
                 .collect(),
+            geo_mode: match geo_mode {
+                TopicGeoMode::Geo => "geo",
+                TopicGeoMode::GeoTiered => "geo_tiered",
+                TopicGeoMode::GeoLink => "geo_link",
+            },
+            unuploaded_tail_lost: geo_mode == TopicGeoMode::GeoTiered
+                || plan
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|manifest| manifest.may_hold_unpublished_whole_batches),
         }
     }
 }
@@ -1212,8 +1247,9 @@ fn restored_topic(
         }),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(match object.geo_mode {
+            TopicGeoMode::Geo => GeoMode::Geo,
+            TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
             TopicGeoMode::GeoLink => GeoMode::GeoLink,
-            TopicGeoMode::Geo | TopicGeoMode::GeoTiered => GeoMode::Geo,
         }),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
@@ -1251,8 +1287,21 @@ fn log_report(report: &RecoveryReport, key: &str) {
             proven_batches = partition.proven_batches,
             adopted_batches = partition.adopted_batches,
             dropped_batches = partition.dropped.len(),
+            geo_mode = partition.geo_mode,
             "recovered a geo partition of the retired cluster"
         );
+        if partition.unuploaded_tail_lost {
+            warn!(
+                stream_id = partition.stream_id,
+                topic_id = partition.topic_id,
+                partition_id = partition.partition_id,
+                cutover_through = ?partition.cutover_through,
+                "the topic is geo_tiered, or the retired cluster's last manifest of this \
+                 partition says it may have committed whole batches that only its disks held \
+                 before a switch to geo; what it committed past the cutover and had not yet \
+                 written to the store is lost, and the store does not record how much"
+            );
+        }
         if let Some(conflict_at) = partition.conflict_at {
             warn!(
                 stream_id = partition.stream_id,
@@ -1536,6 +1585,104 @@ mod tests {
         );
         assert_eq!(options.max_topic_size, Some(MaxTopicSize::Unlimited));
         assert_eq!(options.read_cache, TopicReadCache::default());
+    }
+
+    /// The topic object records no durability, so the restored create names
+    /// the default, and the mode caps it at `persisted` as for any geo topic.
+    #[test]
+    fn given_a_geo_tiered_topic_object_when_restoring_should_keep_its_mode_and_be_persisted() {
+        let mut tiered = object(3, "orders", 10);
+        tiered.geo_mode = TopicGeoMode::GeoTiered;
+
+        let create = restored_topic(3, &tiered).unwrap();
+
+        let options = TopicCreateOptions::parse_committed(&create.request.options);
+        assert_eq!(options.geo_mode, Some(GeoMode::GeoTiered));
+        assert_eq!(
+            options.fixed_durability(),
+            Some(iggy_common::Durability::Persisted)
+        );
+    }
+
+    /// Nothing in the store counts what a partition committed past its last
+    /// rewrite in the `geo_tiered` mode, so the report flags the tail of
+    /// every `geo_tiered` partition and of a `geo` one whose last manifest
+    /// says it may hold such batches. The partitions: a `geo` topic that
+    /// never ran `geo_tiered`, a `geo_tiered` one, one switched back to
+    /// `geo` after its rewrite published every whole batch, one switched
+    /// back before, a `geo` one that stored no manifest, and `geo_tiered`
+    /// ones whose manifest without the mark, or none at all, was stored
+    /// before they took a whole send.
+    #[test]
+    fn given_partitions_of_both_modes_when_reporting_should_flag_geo_tiered_ones_and_the_tail_their_manifest_marks()
+     {
+        let recovery = OriginRecovery {
+            retired_cluster_uid: RETIRED,
+            adopt_unproven: false,
+            accept_link_loss: false,
+            origin: "dc-a".to_owned(),
+        };
+        let cases = [
+            (3, TopicGeoMode::Geo, Some(false)),
+            (4, TopicGeoMode::GeoTiered, Some(true)),
+            (5, TopicGeoMode::Geo, Some(false)),
+            (6, TopicGeoMode::Geo, Some(true)),
+            (7, TopicGeoMode::Geo, None),
+            (8, TopicGeoMode::GeoTiered, Some(false)),
+            (9, TopicGeoMode::GeoTiered, None),
+        ];
+        let topics: Vec<RetiredTopic> = cases
+            .iter()
+            .map(|&(stream_id, geo_mode, _)| RetiredTopic {
+                geo_mode,
+                ..object(stream_id, "orders", 10)
+            })
+            .collect();
+        let scan = FreshScan::default();
+        let plans: Vec<PartitionRecovery> = topics
+            .iter()
+            .zip(&cases)
+            .map(|(topic, &(_, _, marked))| {
+                let prefix = topic.key.partition_prefix(0);
+                let manifest = marked.map(|marked| PartitionManifest {
+                    prefix,
+                    published_at: 1,
+                    floor: None,
+                    trim_point: None,
+                    segments_keyed_by_both_offsets: true,
+                    may_hold_unpublished_whole_batches: marked,
+                    segments: Vec::new(),
+                });
+                plan_partition(RETIRED, prefix, manifest, &scan, false)
+                    .expect("an empty partition plans")
+            })
+            .collect();
+
+        let report = recovery.report(0x0b0b, IggyTimestamp::now(), &scan, &topics, &plans, &[]);
+
+        let flags: Vec<_> = report
+            .partitions
+            .iter()
+            .map(|partition| {
+                (
+                    partition.stream_id,
+                    partition.geo_mode,
+                    partition.unuploaded_tail_lost,
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (3, "geo", false),
+                (4, "geo_tiered", true),
+                (5, "geo", false),
+                (6, "geo", true),
+                (7, "geo", false),
+                (8, "geo_tiered", true),
+                (9, "geo_tiered", true),
+            ]
+        );
     }
 
     #[test]

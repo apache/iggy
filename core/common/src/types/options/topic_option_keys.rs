@@ -53,17 +53,21 @@ pub const REPLICATION_FACTOR: &str = "replication_factor";
 pub const SEGMENT_MAX_AGE: &str = "segment_max_age";
 /// Move sealed segments to the object store. An update only turns it on.
 pub const TIERED_STORAGE: &str = "tiered_storage";
-/// How long a tiered topic keeps an uploaded segment on local disk. At
-/// most a finite `message_expiry`.
+/// How long a tiered topic keeps an uploaded segment on local disk, and a
+/// geo topic in `geo` or `geo_tiered` a segment of either shape that its
+/// long-term segments hold. At most a finite `message_expiry`.
 pub const LOCAL_RETENTION_AGE: &str = "local_retention_age";
 /// Topic-wide cap on the uploaded segments a tiered topic keeps on local
-/// disk. At most a finite `max_topic_size`.
+/// disk, and on the segments a geo topic in `geo` or `geo_tiered` keeps
+/// there once its long-term segments hold them. At most a finite
+/// `max_topic_size`.
 pub const LOCAL_RETENTION_SIZE: &str = "local_retention_size";
 /// `normal` or `geo`, as a `String`, create-only. See
 /// [`super::TopicType`].
 pub const TOPIC_TYPE: &str = "topic_type";
-/// `geo` or `geo_tiered`, as a `String`, create-only and only on a geo
-/// topic. See [`super::GeoMode`].
+/// `geo`, `geo_tiered` or `geo_link`, as a `String`, only on a geo topic.
+/// An update can switch between `geo` and `geo_tiered`. See
+/// [`super::GeoMode`].
 pub const GEO_MODE: &str = "geo_mode";
 /// The longest time a send to a geo topic waits for its upload to start:
 /// `Uint64` micros or a humantime string, at most

@@ -306,7 +306,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
-                            self.places_batches(),
+                            self.segment_bodies(),
                         )),
                     );
                     self.start_persistence();
@@ -1075,6 +1075,7 @@ where
         *self.segment_checksum_cache.borrow_mut() = memos;
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
+        self.forget_whole_end();
     }
 
     /// Keep the transferred chain, and count every installed segment, the
@@ -1107,6 +1108,7 @@ where
             );
         }
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(
             u32::try_from(self.log.segments().len()).expect("manifest segment count fits u32"),
         );
@@ -1146,6 +1148,7 @@ where
         self.set_repair(None);
         self.forget_recovered_commit();
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     fn recover_install_tail(&self, install: &PendingInstall, checkpoint: u64) {
@@ -1189,10 +1192,12 @@ where
             && install.offsets_wire.next_offset > 0)
             .then_some(install.offsets_wire.next_offset);
         self.stats.zero_out_all();
+        self.forget_evicted_copies();
         self.stats.increment_segments_count(1);
         self.stats.set_current_offset(end);
         self.set_repair(None);
         self.transfer_offer_cache.borrow_mut().take();
+        self.forget_whole_end();
     }
 
     #[allow(clippy::too_many_lines)]

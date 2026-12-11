@@ -865,6 +865,7 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         checksum: 0,
         linked: false,
         gap_start: None,
+        holds_placed: false,
     };
     let mut scanned = ReuseScanned::default();
     scanned.reused.push((0, adopted));

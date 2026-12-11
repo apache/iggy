@@ -605,6 +605,7 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
             source: source(),
             successor: SUCCESSOR_CLUSTER,
         },
+        geo_mode_of(4, GeoMode::GeoTiered),
     ];
     for request in requests {
         let bytes = request.to_bytes();
@@ -740,12 +741,8 @@ fn given_an_adopted_topic_when_adopted_again_should_change_nothing() {
 #[test]
 fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_its_modes_durability()
  {
-    for (geo_mode, durability) in [
-        (GeoMode::Geo, Durability::Persisted),
-        (GeoMode::GeoTiered, Durability::Replicated),
-        (GeoMode::GeoLink, Durability::Persisted),
-    ] {
-        let expected = ([durability; 2], [durability; 2]);
+    for geo_mode in [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink] {
+        let expected = ([Durability::Persisted; 2], [Durability::Persisted; 2]);
         let mut inner = StreamsInner::new();
         let create = ShadowTopicRequest::CreateStream {
             source: source(),
@@ -1574,6 +1571,67 @@ fn given_a_retired_origin_when_a_queued_read_cache_update_applies_should_change_
             read_ahead: Some(MIB),
         }
     );
+}
+
+/// The operation that makes the shadow topic `PEER_TOPIC` in the stream
+/// `stream_id` report `geo_mode`.
+fn geo_mode_of(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
+    ShadowTopicRequest::SetGeoMode {
+        target: target(stream_id),
+        geo_mode,
+    }
+}
+
+fn geo_mode_in(inner: &StreamsInner, stream_id: u32) -> GeoMode {
+    inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+        .shadow
+        .unwrap()
+        .geo_mode
+}
+
+/// The peer switches its topic to `geo_tiered` and back. The shadow topic
+/// adopted as `geo` reports each mode, and announces the change.
+#[test]
+fn given_a_shadow_topic_when_its_peer_switches_the_mode_should_report_the_new_mode() {
+    let (mut inner, stream_id) = shadowed();
+    let topic_updated = |inner: &StreamsInner| {
+        let stream = &inner.items[stream_id as usize];
+        let body = topic_body(stream, &stream.topics[PEER_TOPIC as usize]).unwrap();
+        vec![AppliedChange::new(
+            &WireMetadataChange::TopicUpdated(body),
+            None,
+        )]
+    };
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+
+    let tiered = apply(&mut inner, 4, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!(tiered.code, 0);
+    assert_eq!(tiered.changes, topic_updated(&inner));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::GeoTiered);
+    let again = apply(&mut inner, 5, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!((again.code, again.changes), (0, Vec::new()));
+
+    let back = apply(&mut inner, 6, &geo_mode_of(stream_id, GeoMode::Geo));
+    assert_eq!(back.code, 0);
+    assert_eq!(back.changes, topic_updated(&inner));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+}
+
+/// A shadow topic that reads its peer's store never becomes one that holds
+/// a copy of the log, and a retired origin is followed no more.
+#[test]
+fn given_a_switch_to_geo_link_or_a_retired_origin_when_setting_the_mode_should_change_nothing() {
+    let (mut inner, stream_id) = shadowed();
+
+    let linked = apply(&mut inner, 4, &geo_mode_of(stream_id, GeoMode::GeoLink));
+    assert_eq!((linked.code, linked.changes), (0, Vec::new()));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+
+    assert_eq!(apply(&mut inner, 5, &retirement(PEER)).code, 0);
+    let queued = apply(&mut inner, 6, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!(queued.code, u32::from(ShadowTopicResult::TopicNotFound));
+    assert_eq!(queued.changes, Vec::new());
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
 }
 
 #[test]

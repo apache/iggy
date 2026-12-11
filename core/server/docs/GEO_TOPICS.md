@@ -32,6 +32,7 @@ positions](../README.md#consumer-group-positions).
 - [Configure each cluster](#configure-each-cluster)
 - [Create a geo topic](#create-a-geo-topic)
   - [The `geo_link` mode](#the-geo_link-mode)
+  - [The `geo_tiered` mode](#the-geo_tiered-mode)
   - [Durations of a geo topic](#durations-of-a-geo-topic)
   - [Add partitions](#add-partitions)
 - [Produce and consume](#produce-and-consume)
@@ -133,7 +134,9 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Pull the messages of a `geo_link` topic over that link into each peer         | Yes             |
 | Consumer positions of a `geo_link` topic that move over that link             | Yes             |
 | Add partitions to a `geo_link` topic, which its shadow topics take            | Yes             |
-| The `geo_tiered` mode, and a switch between modes                             | No              |
+| Create a geo topic in mode `geo_tiered`, which replicates first               | Yes             |
+| Switch a live geo topic between `geo` and `geo_tiered`                        | Yes             |
+| Switch a topic into or out of `geo_link`, or between geo and normal           | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
 | Keep a copy of a peer's published segments in this cluster's bucket           | Yes             |
@@ -405,7 +408,8 @@ that it is gone or created again. The shadow topic is then removed after this cl
 new shadow topic once the old one is removed. A listing that fails changes nothing. A topic that
 the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
 it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic, and
-so do the partitions that the peer adds to the topic, see
+so does a switch of the topic between `geo` and `geo_tiered` once the peer publishes the topic's
+object again, and so do the partitions that the peer adds to the topic, see
 [Add partitions to a `geo_link` topic](#add-partitions-to-a-geo_link-topic). A shadow topic keeps
 the retention and other options that it was adopted with.
 
@@ -840,31 +844,40 @@ The other SDKs set the same option keys, `topic_type` and `geo_mode`. `iggy opti
 every topic option the server takes.
 
 `geo_mode` defaults to `geo` on a geo topic. A client can also pick `geo_link`, see
-[The `geo_link` mode](#the-geo_link-mode). The server stores `partition_resize_policy` as
+[The `geo_link` mode](#the-geo_link-mode), or `geo_tiered`, see
+[The `geo_tiered` mode](#the-geo_tiered-mode). The server stores `partition_resize_policy` as
 `grow_only` on a geo topic. Only a geo topic can have `grow_only`: a normal topic that asks for it
 is refused.
 
-A geo topic in the `geo` mode has no durability choice: its messages and its consumer offsets
-are always `persisted`. The server ignores the `durability` and `consumer_offset_durability`
-options on create, which the CLI and every SDK send as `replicated` unless told otherwise, and
-`GetTopic` reports both as `persisted`, derived. The server still checks a value it ignores, so
-a create that names one that is not `replicated` or `persisted` fails with `InvalidOptionValue`
-(4042). A send to a geo topic already waits for its
-upload to the bucket. With `persisted` it also waits until the record that places its batch is
-on disk on a quorum of the cluster's nodes. Without that record no datacenter can read the
-batch. On GCP, a power loss of every node of a cluster lost 70 of 10,500 acknowledged messages
-with `replicated` and none with `persisted`. The flush cost about 4 ms on a 65 ms send.
+A geo topic has no durability choice, in any mode: its messages and its consumer offsets are
+always `persisted`. The server ignores the `durability` and `consumer_offset_durability` options
+on create, which the CLI and every SDK send as `replicated` unless told otherwise, and `GetTopic`
+reports both as `persisted`, derived. The server still checks a value it ignores, so a create
+that names one that is not `replicated` or `persisted` fails with `InvalidOptionValue` (4042).
+
+A geo topic exists for the case where a whole cluster goes down, so what it acknowledged has to
+outlive a power loss of every node at once. A `replicated` acknowledgement does not wait for the
+disk, and in each mode such a loss can take back an acknowledged message:
+
+- A send to a topic in the `geo` mode already waits for its upload to the bucket. With
+  `persisted` it also waits until the record that places its batch is on disk on a quorum of the
+  cluster's nodes. Without that record no datacenter can read the batch. On GCP, a power loss of
+  every node of a cluster lost 70 of 10,500 acknowledged messages with `replicated` and none with
+  `persisted`. The flush cost about 4 ms on a 65 ms send.
+- A message of a topic in the `geo_tiered` mode is only in the cluster's local log until the
+  rewrite uploads the segment that holds it.
+- A peer pulls a message of a topic in the `geo_link` mode as soon as it commits, and its shadow
+  topic would then hold what its origin lost.
 
 An offset store waits in the same way. A node that answers a store before it is on disk can
 come back without it, and after every node of a cluster stops at once the partition then
 trusts no node's log: it elects a primary only once all of its nodes are back. With both
-`persisted`, any quorum of them elects. The `geo_tiered` mode, not available in this version,
-is the one meant for a faster path.
+`persisted`, any quorum of them elects.
 
-A geo topic in the `geo` mode that an earlier build of the server stored with `replicated`, and
-a shadow topic of one, take `persisted` for both when a node loads its metadata, from a snapshot
-or from its log. `GetTopic` then reports what the partitions run with. What such a topic
-acknowledged before that load has the guarantee of `replicated` only.
+A geo topic that an earlier build of the server stored with `replicated`, and a shadow topic of
+one, take `persisted` for both when a node loads its metadata, from a snapshot or from its log.
+`GetTopic` then reports what the partitions run with. What such a topic acknowledged before that
+load has the guarantee of `replicated` only.
 
 ### The `geo_link` mode
 
@@ -886,7 +899,7 @@ rest, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket)
 The server fixes three options of a `geo_link` topic and reports them as derived:
 
 - `tiered_storage` is `true`. A create that sets it to `false` is refused.
-- `durability` and `consumer_offset_durability` are `persisted`, as in the `geo` mode. The link
+- `durability` and `consumer_offset_durability` are `persisted`, as in every geo mode. The link
   hands over committed messages only, and with `persisted` a committed message is on disk on a
   quorum of the nodes, so a power loss of the whole cluster cannot take back a message that
   another datacenter already holds.
@@ -1067,12 +1080,87 @@ messages, so a shadow removes a message about when the origin does, and a messag
 lives only for what is left of its time. The shadow holds its own copy: it serves what it pulled
 without the origin's bucket or the link, and keeps it after the origin removed it.
 
+### The `geo_tiered` mode
+
+A topic in the `geo_tiered` mode writes like a normal topic: a send commits through replication
+and never waits for an upload. The long-term rewrite then writes the committed messages into
+long-term segments in the bucket, at the latest `long_term_rewrite_max_interval` after the last
+rewrite, and the partition manifest lists them. Peers read only those segments, so they see a
+message once its rewrite is published, not at its commit. The topic keeps `tiered_storage` off.
+Its durabilities are `persisted`, as in every geo mode: until the rewrite uploads a message, the
+cluster's local log is its only copy, see [Create a geo topic](#create-a-geo-topic).
+
+The partition keeps its local segments until the rewrite covers them. Past that point
+`local_retention_age` and `local_retention_size` remove whole local segments, as on a tiered
+topic, and a poll below what the disk holds reads the long-term segments from the bucket. A
+segment above the rewrite is never removed. The same limits apply to a topic in the `geo` mode,
+whose local segments the rewrite covers in the same way.
+
+The partition's manifest also says that the partition may hold messages that only the local
+disks hold, which an [origin recovery](#recover-an-origin-that-lost-its-disks) cannot bring
+back. The leader stores a manifest that says so at once when it starts to lead the partition,
+in a new topic, after a restart or after a change of leader, and when the partition takes the
+`geo_tiered` mode, without waiting for the 1 s between two stores of the manifest. Sends do not
+wait for that store: a `geo_tiered` partition never waits on the bucket to take a send.
+
+```bash
+iggy topic create my-stream orders 3 none --set topic_type=geo --set geo_mode=geo_tiered
+```
+
+#### Switch between `geo` and `geo_tiered`
+
+A topic update switches a live geo topic between the two modes:
+
+```bash
+iggy topic update my-stream orders --set geo_mode=geo_tiered
+iggy topic update my-stream orders --set geo_mode=geo
+```
+
+The switch is one metadata operation, and the update returns once it commits. Each node then
+applies the mode to the partitions it holds in its next reconciler pass, which a commit starts
+at once and which runs at the latest after `[sharding] reconcile_periodic_interval` (1 s by
+default). Until the leader of a partition applies it, that partition writes its sends in the
+old mode: a send that the client makes right after a switch to `geo` can still commit as a
+`geo_tiered` send, without an upload first, and one made right after a switch to `geo_tiered`
+can still go through the store. The node logs `geo topic partition writes its next sends in its
+new mode`, with the `stream_id`, `topic_id`, `partition_id` and `geo_mode`, when a partition it
+holds takes the mode. From the line on the partition's leader on, every send of that partition
+is written in the new mode.
+
+Sends already on their way finish in the mode they started in, and a send never overtakes an
+earlier one of its partition: a send that arrives while sends of the old mode are unanswered
+waits for them. After a switch to `geo`, the leader holds the sends of a partition until the
+long-term rewrite has stored every batch the partition wrote in the `geo_tiered` mode and the
+leader has stored a manifest that lists them. It starts that rewrite at once, so the wait is
+about one rewrite and one store of the manifest, a second or two. A new leader of a partition
+that still holds such a batch, after a restart or a change of leader, holds them the same way
+until its first store of the manifest, which it makes at once. A held send is refused as
+`TransientNotAccepted` (58), and producers send it again, for one of three reasons: it was held
+for 10 s, as while the bucket does not answer; holding it would take the held sends of its
+partition past their share, `[tiered_storage] fresh_partition_pending_bytes`; or holding it
+would take the sends that wait on the shard past its cap,
+`[tiered_storage] fresh_pending_bytes`. The later sends of that partition held behind it are
+refused with it in the same step, so none commits ahead of the one sent again. When the
+partition stops placing, as after a switch back to `geo_tiered`, or stops being led here, its
+held sends are refused at once that way. A partition is then never placed above a batch that no
+stored manifest lists, so an origin recovery brings back each proven message. The manifest that
+lists the last of those batches is the first one that no longer says the partition may hold
+messages only the local disks hold. After a switch to `geo_tiered`, the leader stores a manifest
+that says so again at once, as [The `geo_tiered` mode](#the-geo_tiered-mode) describes, and
+takes sends without waiting for it. Messages stay where they were written: the partition holds
+both kinds, every read serves them in offset order, and the long-term rewrite takes both. A node
+that restarts or a primary that changes during the switch reads the committed mode and goes on
+with it.
+
+A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
+`persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
+change between a geo topic and a normal one.
+
 ### What a create refuses
 
 | Request                                                              | Answer                        |
 | -------------------------------------------------------------------- | ----------------------------- |
 | `topic_type=geo` while a node does not pass the store identity check | `FeatureUnavailable` (5)      |
-| `geo_mode=geo_tiered`                                                | `FeatureUnavailable` (5)      |
 | `geo_mode=geo_link` in a cluster that sets no `[geo] origin`         | `InvalidConfiguration` (2)    |
 | A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
 | `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
@@ -1084,13 +1172,15 @@ without the origin's bucket or the link, and keeps it after the origin removed i
 | A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |
 | Any topic create in a shadow stream                                  | `ShadowStreamReadOnly` (1021) |
 
-After the create, the topic refuses changes, all but a change of its durations and of its
-`read_cache_size` and `read_ahead`, and new partitions:
+After the create, the topic refuses changes, all but a change of its durations, of its
+`read_cache_size` and `read_ahead`, of its local retention, of its mode between `geo` and
+`geo_tiered`, and new partitions:
 
 | Request on a geo topic                                                      | Answer                           |
 | --------------------------------------------------------------------------- | -------------------------------- |
-| An update of its name or of any option but a duration or a read cache key   | `OptionNotUpdatable` (4103)      |
-| A reset of a duration or of a read cache key                                | `OptionNotResettable` (4104)     |
+| An update of its name, or of an option that the text above does not name    | `OptionNotUpdatable` (4103)      |
+| A reset of a duration, a read cache key or its mode                         | `OptionNotResettable` (4104)     |
+| A switch into or out of `geo_link`                                          | `InvalidOptionValue` (4042)      |
 | Deleting partitions                                                         | `PartitionResizeDisabled` (2023) |
 
 A `FeatureUnavailable` from a cluster that is not ready is worth retrying while its nodes pass
@@ -1241,10 +1331,14 @@ The producer is acknowledged after its messages are stored in the bucket and the
 commits. When the bucket does not answer, a send is answered with `TransientNotAccepted` (58),
 which the SDKs retry, after at most 3 attempts at the upload within 10 seconds. A shard also
 answers 58 while it holds `fresh_pending_bytes` (32 MiB by default) of sends that wait for the
-bucket or for their partition, or `fresh_partition_pending_bytes` (8 MiB by default) of the sends
-of one partition. [Tunables](#tunables) says when to raise them. When the messages a partition
-committed and no long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed
-instead of refused: each waits 10 ms to 250 ms before the shard takes it.
+bucket or for their partition, sends held after a switch of `geo_mode` included, or
+`fresh_partition_pending_bytes` (8 MiB by default) of the sends of one partition.
+[Tunables](#tunables) says when to raise them. When the messages a partition committed and no
+long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed: each waits 10 ms
+to 250 ms before the shard takes it. A `geo` partition is never refused for it. A `geo_tiered`
+partition keeps those messages on its local disk until the rewrite publishes them, so past twice
+the limit its sends are answered with 58 until the rewrite catches up, for example once the
+bucket answers again.
 
 A send to a shadow topic returns `ShadowStreamReadOnly` (1021). No SDK retries it, since a
 shadow topic never takes a send.
@@ -1261,7 +1355,7 @@ A client recognizes a shadow stream by the read-only key `shadow_origin`, which 
 A stream read reports it, alone or in a listing, and no other stream carries it. Every SDK has a
 typed getter for it, and for the `topic_type` and `geo_mode` of a topic. A shadow topic reads as a
 geo topic with the `geo_mode` of its origin, although this cluster stores it as a normal topic and
-runs none of a geo topic's write path for it. In the `geo` mode it reads as `persisted` for its
+runs none of a geo topic's write path for it. In every mode it reads as `persisted` for its
 messages and its consumer offsets, and its partitions run with both. The CLI shows the origin in
 `iggy stream list`, and the type, the mode and the origin in `iggy topic get`.
 
@@ -1625,8 +1719,9 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                   |
-| A cluster's bucket does not answer                                 | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                          |
-| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic in the `geo` mode is always `persisted`, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                   |
+| A cluster's bucket does not answer                                 | Its `geo` topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                        |
+| A cluster's bucket does not answer, on a `geo_tiered` topic        | The topic takes sends into its local log, slowed past `long_term_backlog_limit` and refused with 58 past twice it, since no rewrite publishes them. Polls, offsets, rewrites and peers behave as in the row above.                                                                                                                                        |
+| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic is always `persisted`, in every mode, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                      |
 | A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
 | A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
 | A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
@@ -1771,6 +1866,25 @@ For each partition of each geo topic that the lost cluster held:
   adoption. An adopted batch takes the timestamp of the batch before it plus one, or the
   time its object was written if that is later.
 
+For a partition of a `geo_tiered` topic the same holds, but only the batches that the topic
+wrote in the `geo` mode have fresh objects and proofs. What it committed in the `geo_tiered`
+mode past the last long-term rewrite lived only on the lost disks, and nothing in the bucket
+says how much of it there was. The recovery takes the long-term segments and any proven batches
+that follow them without a gap, and gives the next message the offset after the cutover.
+
+The recovery flags such a partition with `unuploaded_tail_lost` in its report, and logs a
+warning that names the partition. That is every partition of a topic whose object names
+`geo_tiered`, and every partition whose last manifest says it may hold messages only its disks
+hold. The leader stores a manifest that no longer says so only once the long-term segments it
+lists hold every such message, in the `geo` mode. So a partition of a `geo` topic that was
+switched from `geo_tiered` and whose rewrite had not yet stored what it wrote in that mode is
+flagged, and one that never ran `geo_tiered`, or whose rewrite stored all of it, is not.
+
+One case can be under-reported. Right after a switch to `geo_tiered`, the leader takes sends
+before it has stored the manifest that says so, and the topic object in the bucket names the
+new mode only after the next pass of the metadata leader. A loss of every disk in that window
+can leave a partition with sends past its last rewrite and no flag.
+
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
 be missing when another batch took its offsets. Turn adoption off for at most once. Two
@@ -1820,8 +1934,9 @@ local disk and uploaded again once its segments seal.
 
 A restored topic takes its partitions, compression, retention, its own `tombstone_grace`, the
 only one of its durations that the object records, and its `read_cache_size` and `read_ahead`
-from its topic object. It keeps its mode, `geo` or `geo_link`, and is `persisted`. Its segment
-size is the node's.
+from its topic object. It keeps its mode, `geo`, `geo_tiered` or `geo_link`, and is `persisted`
+as every geo topic is, although its topic object records no durability. Its segment size is the
+node's.
 
 Nothing else comes back from the bucket: consumer offsets, consumer groups, users and
 permissions, normal topics, and the idempotent producer state of the published messages are
@@ -1959,6 +2074,8 @@ The report lists, per partition:
 | `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
 | `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
 | `dropped`                           | Each batch left out, with its object, its offsets and why.      |
+| `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.       |
+| `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.         |
 
 `linked_partitions` lists, per partition of a `geo_link` topic:
 
@@ -2130,7 +2247,7 @@ These cover the partitions that the shard leads.
 | `partition_long_term_backlog_bytes`        | gauge   | Most bytes of messages one partition committed that no long-term segment holds yet. |
 | `topic_partition_long_term_lag_messages`   | gauge   | Per partition this node leads: committed messages no long-term segment holds yet.   |
 | `topic_partition_long_term_lag_bytes`      | gauge   | Their bytes, absent until the partition counted them.                               |
-| `partition_long_term_delayed_sends`        | counter | Sends held back because their partition's backlog passed `long_term_backlog_limit`. |
+| `partition_long_term_delayed_sends`        | counter | Sends held for the backlog or behind unpublished whole batches, each counted once.  |
 | `partition_long_term_segments`             | gauge   | Most segments in the long-term log of one partition, of the 65,536 a log takes.     |
 | `partition_long_term_merges`               | counter | Merges of small segments that committed.                                            |
 | `partition_long_term_merged_segments`      | counter | Segments that those merges replaced.                                                |
@@ -2230,7 +2347,7 @@ Alert on these first:
 | Key                                              | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[tiered_storage] fresh_upload_interval`         | `10 ms`     | The shortest time between the starts of two uploads of fresh objects on one shard, unless an object fills to 4 MiB first. `0` uploads as soon as a slot is free. Up to `10 s`. A longer interval makes fewer and larger objects, and makes every producer wait longer. A geo topic can set its own.                                                                                                                                       |
-| `[tiered_storage] long_term_backlog_limit`       | `1 GiB`     | The bytes of messages one partition may have committed that no long-term segment holds yet. Past it, the primary holds each send to that partition for 10 ms, up to 250 ms at twice the limit, and never refuses one for it. Its next rewrite then waits only the shortest interval, 1 s after its last. `0` turns this off. Otherwise at least `64 MiB`.                                                                                 |
+| `[tiered_storage] long_term_backlog_limit`       | `1 GiB`     | The bytes of messages one partition may have committed that no long-term segment holds yet. Past it, the primary holds each send to that partition for 10 ms, up to 250 ms at twice the limit. Past twice it, a `geo_tiered` partition answers with 58, a `geo` one never. Its next rewrite then waits only the shortest interval, 1 s after its last. `0` turns this off. Otherwise at least `64 MiB`.                                   |
 | `[tiered_storage] fresh_pending_bytes`           | `32 MiB`    | The most bytes of messages one shard holds for sends to geo topics that have not reached their partitions: in the open window, in fresh objects that upload or wait for a slot, and in stored objects whose partition has no room yet. A send past it is answered with 58 and sent again by the client. A send larger than it still gets in while nothing waits on the shard. At least `4 MiB`, one fresh object.                         |
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
@@ -2304,12 +2421,19 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **No member check for plain consumers and Kafka groups.** A position from another datacenter
   moves them also while they read here. Read a log with one of them in one datacenter at a time.
 - **Frozen options, and partitions that only grow.** A geo topic keeps its name and its options,
-  including `message_expiry` and `max_topic_size`. Only its durations can change. It can take new
-  partitions and never loses one, and keys hashed to partitions move after a growth. In the `geo`
+  including `message_expiry` and `max_topic_size`. Only its durations, read cache keys, local
+  retention and its mode between `geo` and `geo_tiered` can change. It can take new
+  partitions and never loses one, and keys hashed to partitions move after a growth. In every
   mode it is always `persisted`.
 - **No reset of a duration.** An update cannot return a duration of a geo topic to the node's
   setting. Set the node's value instead.
-- **No `geo_tiered` mode.** It is refused, and a geo topic cannot change its mode.
+- **Local retention of a `geo_tiered` topic waits for consumers.** A segment that the long-term
+  rewrite covers still stays on disk while a stored consumer offset is below its end, as on any
+  topic, so one stalled consumer holds the local copy. The partition's stats count only what is
+  on local disk.
+- **A `geo_tiered` topic loses its unrewritten tail with its origin.** A recovery of an origin
+  that lost every disk restores what the long-term segments and the proofs hold, and reports the
+  rest as lost without counting it.
 - **A `geo_link` recovery waits for every linked peer.** A
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It

@@ -153,10 +153,10 @@ async fn given_a_geo_topic_when_producing_should_store_the_sends_and_read_them_b
     assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
-/// A geo topic in the `geo` mode has no durability choice, for its messages
-/// or its consumer offsets: whatever a create names, or with neither key at
-/// all, every transport reports both `persisted` as derived. A normal topic
-/// keeps the durabilities it names.
+/// A geo topic has no durability choice in any mode, for its messages or its
+/// consumer offsets: whatever a create names, or with neither key at all,
+/// every transport reports both `persisted` as derived. A normal topic keeps
+/// the durabilities it names.
 #[tokio::test]
 async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_report_persisted() {
     let store = tempfile::tempdir().expect("a directory for the object store");
@@ -189,6 +189,18 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     )
     .await
     .expect("create a geo topic that names replicated over HTTP");
+    http.create_topic(
+        &stream,
+        "geo-tiered-replicated",
+        &TopicCreateOptions {
+            geo_mode: Some(GeoMode::GeoTiered),
+            durability: Durability::Replicated,
+            consumer_offset_durability: Durability::Replicated,
+            ..geo.clone()
+        },
+    )
+    .await
+    .expect("create a geo_tiered topic that names replicated over HTTP");
     let create = CreateTopicRequest {
         stream_id: identifier_to_wire(&stream).expect("wire stream identifier"),
         partitions_count: 1,
@@ -219,6 +231,7 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     for (name, expected, explicit) in [
         ("sdk-defaults", Durability::Persisted, false),
         ("http-replicated", Durability::Persisted, false),
+        ("geo-tiered-replicated", Durability::Persisted, false),
         ("no-key", Durability::Persisted, false),
         ("normal", Durability::Replicated, true),
     ] {
@@ -404,11 +417,11 @@ async fn given_a_geo_topic_when_changing_it_should_take_new_partitions_and_keep_
         .expect("the topic keeps its name");
     assert_eq!(details.partitions_count, 2);
 
-    // The cluster can hold geo topics now, and still refuses the mode
-    // clients cannot pick yet.
+    // The cluster can hold geo topics now, in every mode it has no other
+    // condition for.
     assert_eq!(
         create_geo_topic(&client, &stream, "geo-tiered", Some(GeoMode::GeoTiered)).await,
-        Err(IggyError::FeatureUnavailable)
+        Ok(())
     );
 }
 

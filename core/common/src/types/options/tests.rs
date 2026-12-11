@@ -704,14 +704,92 @@ fn given_a_create_when_admitting_a_geo_topic_should_need_a_ready_cluster_and_the
         (OptionKey::TopicType, "geo"),
         (OptionKey::GeoMode, "geo_tiered"),
     ]);
-    for cluster_ready in [false, true] {
-        for has_origin in [false, true] {
+    for has_origin in [false, true] {
+        assert_eq!(
+            admit_geo_topic(&geo_tiered, cluster(true, has_origin)),
+            Ok(())
+        );
+        assert_eq!(
+            admit_geo_topic(&geo_tiered, cluster(false, has_origin)),
+            Err(IggyError::FeatureUnavailable)
+        );
+    }
+}
+
+fn geo_topic_stored(mode: &str, durability: &str, offsets: &str) -> ResourceOptions {
+    explicit_options(&[
+        (OptionKey::TopicType, "geo"),
+        (OptionKey::GeoMode, mode),
+        (OptionKey::Durability, durability),
+        (OptionKey::ConsumerOffsetDurability, offsets),
+    ])
+}
+
+fn with_mode(stored: &ResourceOptions, mode: &str) -> ResourceOptions {
+    let mut patched = stored.clone();
+    patched.insert(
+        HeaderKey::from(OptionKey::GeoMode),
+        OptionValue::explicit(HeaderValue::try_from(mode).unwrap()),
+    );
+    patched
+}
+
+#[test]
+fn given_a_geo_topic_when_switching_its_mode_should_allow_only_geo_and_geo_tiered() {
+    let refused = |key: &str| Err(IggyError::InvalidOptionValue(key.to_owned()));
+    for (from, to, verdict) in [
+        ("geo", "geo", Ok(())),
+        ("geo", "geo_tiered", Ok(())),
+        ("geo_tiered", "geo", Ok(())),
+        ("geo_tiered", "geo_tiered", Ok(())),
+        ("geo_link", "geo_link", Ok(())),
+        ("geo", "geo_link", refused("geo_mode")),
+        ("geo_tiered", "geo_link", refused("geo_mode")),
+        ("geo_link", "geo", refused("geo_mode")),
+        ("geo_link", "geo_tiered", refused("geo_mode")),
+    ] {
+        let stored = geo_topic_stored(from, "persisted", "persisted");
+        assert_eq!(
+            validate_geo_mode_switch(&stored, &with_mode(&stored, to)),
+            verdict,
+            "{from} -> {to}"
+        );
+    }
+}
+
+/// Every geo mode runs `persisted`, so a switch has no durability to check,
+/// and a topic stored with `replicated` before its mode fixed the durability
+/// switches too, and comes out `persisted`.
+#[test]
+fn given_a_geo_topic_when_switching_between_geo_and_geo_tiered_should_keep_it_persisted() {
+    for (from, to) in [("geo", "geo_tiered"), ("geo_tiered", "geo")] {
+        for stored_durability in ["persisted", "replicated"] {
+            let stored = geo_topic_stored(from, stored_durability, stored_durability);
+            let mut patched = with_mode(&stored, to);
             assert_eq!(
-                admit_geo_topic(&geo_tiered, cluster(cluster_ready, has_origin)),
-                Err(IggyError::FeatureUnavailable)
+                validate_geo_mode_switch(&stored, &patched),
+                Ok(()),
+                "{from} ({stored_durability}) -> {to}"
+            );
+            let resolved = fix_options_by_mode(&mut patched, None);
+            assert_eq!(resolved.geo_mode, Some(to.parse().unwrap()));
+            assert_eq!(resolved.runtime.durability, Durability::Persisted);
+            assert_eq!(
+                resolved.runtime.consumer_offset_durability,
+                Durability::Persisted
             );
         }
     }
+}
+
+#[test]
+fn given_a_normal_topic_when_an_update_names_a_geo_mode_should_refuse_it() {
+    let stored = explicit_options(&[(OptionKey::TopicType, "normal")]);
+    assert_eq!(
+        validate_geo_mode_switch(&stored, &with_mode(&stored, "geo_tiered")),
+        Err(IggyError::InvalidOptionValue("geo_mode".to_owned()))
+    );
+    assert_eq!(validate_geo_mode_switch(&stored, &stored), Ok(()));
 }
 
 #[test]
@@ -797,12 +875,14 @@ fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_pla
         PartitionResizePolicy::Mutable
     );
     assert!(!normal.runtime.places_batches);
+    assert!(!normal.runtime.long_term_log);
     let geo = stored(&[
         (OptionKey::TopicType, "geo"),
         (OptionKey::PartitionResizePolicy, "mutable"),
     ]);
     assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::GrowOnly);
     assert!(geo.runtime.places_batches);
+    assert!(geo.runtime.long_term_log);
     assert!(!geo.runtime.tiered_storage);
     let geo_tiered = stored(&[
         (OptionKey::TopicType, "geo"),
@@ -813,6 +893,7 @@ fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_pla
         PartitionResizePolicy::GrowOnly
     );
     assert!(!geo_tiered.runtime.places_batches);
+    assert!(geo_tiered.runtime.long_term_log);
 }
 
 #[test]
@@ -845,6 +926,7 @@ fn given_a_stored_geo_link_topic_when_resolving_should_keep_a_tiered_local_log()
         assert!(runtime.geo_link_origin);
         assert!(!runtime.geo_link_shadow);
         assert!(!runtime.places_batches);
+        assert!(!runtime.long_term_log);
         assert!(!runtime.awaits_topic_object());
     }
 

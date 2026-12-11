@@ -382,7 +382,7 @@ where
         now: IggyTimestamp,
         committed_up_to: u64,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
         }
         if !self.deletes_objects() {
@@ -445,7 +445,7 @@ where
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
     ) -> usize {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.finish_long_term_delete(id, outcome, now);
         }
         self.finish_segment_object_delete(id, outcome, now);

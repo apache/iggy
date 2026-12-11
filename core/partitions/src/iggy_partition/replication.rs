@@ -971,9 +971,10 @@ where
     /// merge takes a header no sender can serve as proof that sender never
     /// journaled the op.
     pub(super) async fn journal_append(&self, entry: Frozen<4096>) -> Result<(), IggyError> {
-        let appended = self.log.journal().inner.append(entry).await;
+        let appended = self.log.journal().inner.append(entry.clone()).await;
         self.consensus.note_journal_mutation();
         if appended.is_ok() {
+            self.note_journaled_batch(&entry);
             self.stamp_checkpoint_op();
         }
         appended.map_err(|_| IggyError::CannotAppendMessage)

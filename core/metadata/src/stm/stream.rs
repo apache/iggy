@@ -1475,6 +1475,10 @@ pub enum PartitionChangeKind {
     /// The partition's topic turned tiered storage on, so every replica of
     /// the partition starts its chain file.
     TieringEnabled,
+    /// The partition's geo topic switched between `geo` and `geo_tiered`, so
+    /// the replica that leads the partition writes its next sends the other
+    /// way.
+    GeoModeSwitched,
     /// A move named another voter configuration for the partition.
     Reconfigured,
 }

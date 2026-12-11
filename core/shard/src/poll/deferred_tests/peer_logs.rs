@@ -55,6 +55,7 @@ fn origin_manifest(
             .or(trim_point),
         trim_point,
         segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
         segments,
     }
 }
@@ -156,6 +157,7 @@ async fn given_a_parked_read_of_a_peer_log_when_a_trim_drops_its_segment_should_
 fn keyed_origin_manifest(segments: &[(u64, u64)]) -> iggy_object_store::PartitionManifest {
     iggy_object_store::PartitionManifest {
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         ..origin_manifest(None, segments)
     }
 }

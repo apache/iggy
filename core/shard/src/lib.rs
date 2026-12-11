@@ -158,6 +158,7 @@ mod partition_transfer_install;
 mod partition_transfer_serve;
 mod prepare_repair;
 mod reconcile;
+mod send_routes;
 mod ticks;
 mod view_changes;
 mod view_fences;
@@ -1659,6 +1660,9 @@ pub enum LifecycleFrame {
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
+        /// What the partition keeps of its segments at or below the
+        /// long-term floor. `None` keeps them until the trim point passes.
+        local: Option<partitions::LocalEnvelope>,
     },
 }
 

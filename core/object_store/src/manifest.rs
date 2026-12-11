@@ -37,7 +37,8 @@
 //! The magic names the version. A reader refuses a magic it does not know.
 //!
 //! `flags` holds one bit for each of: the floor is present, the trim point
-//! is present, and the segments are keyed by both their offsets. A reader
+//! is present, the segments are keyed by both their offsets, and the
+//! partition may hold whole batches that no listed segment holds. A reader
 //! ignores the bits it does not know.
 
 use crate::layout::ObjectPrefix;
@@ -51,6 +52,7 @@ const CHECKSUM_LEN: usize = size_of::<u32>();
 const HAS_FLOOR: u64 = 1;
 const HAS_TRIM_POINT: u64 = 1 << 1;
 const SEGMENTS_KEYED_BY_BOTH_OFFSETS: u64 = 1 << 2;
+const MAY_HOLD_UNPUBLISHED_WHOLE_BATCHES: u64 = 1 << 3;
 
 /// A segment whose `.log` and `.index` objects the store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,15 @@ pub struct PartitionManifest {
     /// written before this flag reads as `false`, which is how its segments
     /// are keyed.
     pub segments_keyed_by_both_offsets: bool,
+    /// Whether the partition may have committed whole batches above the
+    /// listed segments, which only the disks of its cluster hold: it writes
+    /// in the `geo_tiered` mode, or the long-term rewrite has not published
+    /// every whole batch it wrote. The partition's primary takes no whole
+    /// batch before a manifest of its view that says so is stored, so a
+    /// reader that finds `false` knows the listed segments hold every whole
+    /// batch the partition acknowledged. Only the cluster that writes the
+    /// partition sets it.
+    pub may_hold_unpublished_whole_batches: bool,
     /// In offset order. Each one ends at or below the floor and above the
     /// trim point.
     pub segments: Vec<ManifestSegment>,
@@ -153,6 +164,11 @@ impl PartitionManifest {
             }
             | if self.segments_keyed_by_both_offsets {
                 SEGMENTS_KEYED_BY_BOTH_OFFSETS
+            } else {
+                0
+            }
+            | if self.may_hold_unpublished_whole_batches {
+                MAY_HOLD_UNPUBLISHED_WHOLE_BATCHES
             } else {
                 0
             };
@@ -265,6 +281,7 @@ impl PartitionManifest {
             floor,
             trim_point,
             segments_keyed_by_both_offsets: flags & SEGMENTS_KEYED_BY_BOTH_OFFSETS != 0,
+            may_hold_unpublished_whole_batches: flags & MAY_HOLD_UNPUBLISHED_WHOLE_BATCHES != 0,
             segments,
         })
     }
@@ -324,6 +341,7 @@ mod tests {
             floor: Some(29),
             trim_point: Some(9),
             segments_keyed_by_both_offsets: false,
+            may_hold_unpublished_whole_batches: false,
             segments: vec![segment(10, 19), segment(20, 29)],
         }
     }
@@ -373,10 +391,30 @@ mod tests {
     }
 
     #[test]
+    fn given_a_partition_that_may_hold_unpublished_whole_batches_when_encoding_and_decoding_should_keep_the_mark()
+     {
+        let marked = PartitionManifest {
+            may_hold_unpublished_whole_batches: true,
+            ..manifest()
+        };
+
+        let encoded = marked.encode();
+
+        assert_eq!(flags_of(&encoded), 0b1011);
+        assert_eq!(encoded.len(), manifest().encode().len());
+        assert_eq!(PartitionManifest::decode(&encoded), Ok(marked));
+        assert!(
+            !PartitionManifest::decode(&manifest().encode())
+                .unwrap()
+                .may_hold_unpublished_whole_batches
+        );
+    }
+
+    #[test]
     fn given_a_flag_bit_this_build_does_not_know_when_decoding_should_ignore_it() {
         let encoded = manifest().encode();
 
-        let later = with_flags(&encoded, flags_of(&encoded) | 1 << 3);
+        let later = with_flags(&encoded, flags_of(&encoded) | 1 << 4);
 
         assert_eq!(PartitionManifest::decode(&later), Ok(manifest()));
     }
@@ -396,6 +434,7 @@ mod tests {
             floor: None,
             trim_point: None,
             segments_keyed_by_both_offsets: false,
+            may_hold_unpublished_whole_batches: false,
             segments: Vec::new(),
         };
 

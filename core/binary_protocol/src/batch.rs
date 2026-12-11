@@ -684,6 +684,138 @@ impl<'a> BatchChecksum<'a> {
     }
 }
 
+/// [`verify_and_recompute_batch_checksum`] taken a stretch of the blob at a
+/// time, for a caller that lets other work run in between.
+///
+/// A message that a stretch ends inside is hashed on into the next one, so
+/// no split hashes a whole large message at once. Any split gives the
+/// one-shot result.
+pub struct BatchVerifier<'a> {
+    hasher: XxHash3_64,
+    frames: BatchIteratorWithOffsets<'a>,
+    base_offset: u64,
+    message_count: u32,
+    verified: u32,
+    covered: usize,
+    /// The message the last stretch ended inside.
+    open: Option<OpenMessage>,
+}
+
+/// A message whose cover [`BatchVerifier`] hashed up to `at` of the blob.
+struct OpenMessage {
+    hasher: XxHash3_64,
+    at: usize,
+    end: usize,
+    stored: u64,
+    offset: u64,
+}
+
+impl<'a> BatchVerifier<'a> {
+    /// The header fields hashed, and no stretch of `blob` taken yet.
+    #[must_use]
+    pub fn new(header: &BatchHeader, blob: &'a [u8]) -> Self {
+        let mut hasher = XxHash3_64::new();
+        write_batch_header_fields(&mut hasher, header);
+        Self {
+            hasher,
+            frames: BatchIteratorWithOffsets { blob, position: 0 },
+            base_offset: header.base_offset,
+            message_count: header.message_count,
+            verified: 0,
+            covered: 0,
+            open: None,
+        }
+    }
+
+    /// Verify the bytes of the blob before `end`.
+    ///
+    /// # Errors
+    /// [`WireError::InvalidMessageChecksum`] on the first message that ends
+    /// before `end` and does not match its checksum.
+    pub fn verify_until(&mut self, end: usize) -> Result<(), WireError> {
+        let blob = self.frames.blob;
+        loop {
+            if let Some(open) = &mut self.open {
+                let stop = open.end.min(end);
+                if stop <= open.at {
+                    return Ok(());
+                }
+                open.hasher.write(&blob[open.at..stop]);
+                open.at = stop;
+                if open.at < open.end {
+                    return Ok(());
+                }
+                let computed = open.hasher.finish();
+                let (stored, offset, message_end) = (open.stored, open.offset, open.end);
+                self.open = None;
+                self.passed(stored, computed, offset, message_end)?;
+                continue;
+            }
+            if self.frames.position >= end.min(blob.len()) {
+                return Ok(());
+            }
+            let Some(framed) = self.frames.next() else {
+                // The frame walk of the one-shot verify ends here too, and
+                // `finish` refuses the frames for not tiling the blob.
+                self.frames.position = blob.len();
+                return Ok(());
+            };
+            let stored = framed.message.header.checksum;
+            let offset = self
+                .base_offset
+                .saturating_add(u64::from(framed.message.header.offset_delta));
+            self.hasher.write(&blob[framed.start..framed.start + 8]);
+            let cover = framed.start + 8;
+            if framed.end <= end {
+                let computed = XxHash3_64::oneshot(&blob[cover..framed.end]);
+                self.passed(stored, computed, offset, framed.end)?;
+            } else {
+                self.open = Some(OpenMessage {
+                    hasher: XxHash3_64::new(),
+                    at: cover,
+                    end: framed.end,
+                    stored,
+                    offset,
+                });
+            }
+        }
+    }
+
+    /// The batch checksum, once every message passed and the messages tile
+    /// the blob. Verifies what no stretch did yet.
+    ///
+    /// # Errors
+    /// As [`verify_and_recompute_batch_checksum`].
+    pub fn finish(mut self) -> Result<u64, WireError> {
+        self.verify_until(self.frames.blob.len())?;
+        if self.verified != self.message_count || self.covered != self.frames.blob.len() {
+            return Err(WireError::Validation(std::borrow::Cow::Borrowed(
+                "batch frames do not tile message_count exactly",
+            )));
+        }
+        Ok(self.hasher.finish())
+    }
+
+    const fn passed(
+        &mut self,
+        stored: u64,
+        computed: u64,
+        offset: u64,
+        message_end: usize,
+    ) -> Result<(), WireError> {
+        if computed != stored {
+            return Err(WireError::InvalidMessageChecksum {
+                stored,
+                computed,
+                offset,
+            });
+        }
+        self.verified += 1;
+        self.covered = message_end;
+        Ok(())
+    }
+}
+
 fn write_batch_header_fields(hasher: &mut XxHash3_64, header: &BatchHeader) {
     hasher.write(&header.partition_id.to_le_bytes());
     hasher.write(&header.base_offset.to_le_bytes());
@@ -926,6 +1058,52 @@ mod tests {
         assert_eq!(views[0].payload, b"first");
         assert_eq!(views[1].payload, b"second");
         assert_eq!(views[1].header.offset_delta, 1);
+    }
+
+    /// Every split of the blob into stretches, the stretches ending inside
+    /// messages too, gives the one-shot verify's checksum, and fails at the
+    /// message a flipped body byte is in.
+    #[test]
+    fn given_any_split_of_a_blob_when_verifying_in_stretches_should_give_the_one_shot_result() {
+        let frames = [
+            frame(1, 0, 0, b"first"),
+            frame(2, 1, 5, &[7; 300]),
+            frame(3, 2, 9, b""),
+            frame(4, 3, 11, b"last"),
+        ];
+        let bytes = batch_bytes(&frames);
+        let batch = decode_batch_slice(&bytes).unwrap();
+        let one_shot = verify_and_recompute_batch_checksum(&batch).unwrap();
+        let blob = batch.blob();
+        // Strides that end in frame headers, in bodies and on boundaries.
+        for stride in [1, 7, 48, 53, 64, 100, 353, blob.len()] {
+            let mut verifier = BatchVerifier::new(&batch.header, blob);
+            for end in (stride..blob.len()).step_by(stride) {
+                verifier.verify_until(end).unwrap();
+            }
+            assert_eq!(verifier.finish(), Ok(one_shot), "stride {stride}");
+        }
+
+        let mut flipped = blob.to_vec();
+        flipped[frames[0].len() + BATCH_MESSAGE_HEADER_SIZE + 100] ^= 0xFF;
+        for stride in [1, 64, flipped.len()] {
+            let mut verifier = BatchVerifier::new(&batch.header, &flipped);
+            let failed = (stride..=flipped.len())
+                .step_by(stride)
+                .find_map(|end| verifier.verify_until(end).err());
+            assert!(
+                matches!(
+                    failed,
+                    Some(WireError::InvalidMessageChecksum { offset: 1, .. })
+                ),
+                "stride {stride}: {failed:?}"
+            );
+        }
+        let short = &blob[..blob.len() - 1];
+        assert!(matches!(
+            BatchVerifier::new(&batch.header, short).finish(),
+            Err(WireError::Validation(_) | WireError::InvalidMessageChecksum { .. })
+        ));
     }
 
     #[test]

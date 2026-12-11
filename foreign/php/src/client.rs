@@ -412,12 +412,14 @@ impl IggyClient {
     /// also become readable in the other datacenters through the object store. A geo topic needs
     /// an object store on every node of the cluster: while one is not ready, the server refuses
     /// `geo` with `Feature is unavailable`. A geo topic refuses an encrypted stream, and tiered
-    /// storage outside the `geo_link` mode, keeps its name and every option but the durations
-    /// and the read cache settings below, and can add partitions but never delete one.
+    /// storage outside the `geo_link` mode, keeps its name and every option but its mode, its
+    /// local retention, the durations and the read cache settings below, and can add partitions
+    /// but never delete one.
     /// `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
     /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-    /// fixes `tiered_storage` to true and both durabilities to `persisted`. The server refuses
-    /// `geo_tiered` with `Feature is unavailable` for now, and any mode on a normal topic.
+    /// fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+    /// topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
+    /// mode on a normal topic.
     ///
     /// The six durations after `geo_mode` override, for a geo topic, the server settings of the
     /// same name on each node: `[tiered_storage] fresh_upload_interval` (at most 10 s) and the
@@ -528,12 +530,17 @@ impl IggyClient {
     /// and the same refusal of 0 as the expiry and the size cap.
     ///
     /// The six durations of a geo topic take the values `createTopic()` takes, 0 included. With
-    /// the read cache settings, they are the only options an update can change on a geo topic. A
-    /// normal topic refuses them with `Invalid option value`, and they cannot be reset: a `reset`
-    /// case or a `raw_reset` name of one is refused with `Option cannot be reset`.
+    /// the mode, the local retention and the read cache settings, they are the only options an
+    /// update can change on a geo topic. A normal topic refuses them with `Invalid option value`,
+    /// and they cannot be reset: a `reset` case or a `raw_reset` name of one is refused with
+    /// `Option cannot be reset`.
     ///
     /// `read_cache_size` and `read_ahead` take the values `createTopic()` takes, 0 included, and
     /// an update can change them on any topic. They cannot be reset either.
+    ///
+    /// `geo_mode` switches a geo topic between `geo` and `geo_tiered`, and the topic stays
+    /// `persisted`. The server refuses any other change of mode, and a mode on a normal topic,
+    /// with `Invalid option value`. A mode cannot be reset either.
     #[allow(clippy::too_many_arguments)]
     #[php(defaults(reset = Vec::<TopicOptionKey>::new()))]
     pub fn update_topic(
@@ -557,6 +564,7 @@ impl IggyClient {
         long_term_rewrite_max_interval_micros: Option<&Zval>,
         read_cache_size: Option<&Zval>,
         read_ahead: Option<&Zval>,
+        geo_mode: Option<String>,
     ) -> PhpResult {
         let options = topic_update_options(
             name,
@@ -576,6 +584,7 @@ impl IggyClient {
             long_term_rewrite_max_interval_micros,
             read_cache_size,
             read_ahead,
+            geo_mode,
         )?;
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
@@ -1564,11 +1573,7 @@ fn topic_create_options(
         .map(TopicType::from_str)
         .transpose()
         .map_err(|_| to_php_exception("'topic_type' must be 'normal' or 'geo'"))?;
-    let geo_mode = geo_mode
-        .as_deref()
-        .map(GeoMode::from_str)
-        .transpose()
-        .map_err(|_| to_php_exception("'geo_mode' must be 'geo', 'geo_tiered' or 'geo_link'"))?;
+    let geo_mode = geo_mode_argument(geo_mode)?;
     let geo_durations = geo_durations(
         fresh_upload_interval_micros,
         consumer_offset_upload_interval_micros,
@@ -1638,6 +1643,7 @@ fn topic_update_options(
     long_term_rewrite_max_interval_micros: Option<&Zval>,
     read_cache_size: Option<&Zval>,
     read_ahead: Option<&Zval>,
+    geo_mode: Option<String>,
 ) -> PhpResult<TopicUpdateOptions> {
     let message_expiry = optional_u64(message_expiry_micros, "message_expiry_micros")?
         .map(|micros| positive_update(micros, "message_expiry_micros").map(IggyExpiry::from))
@@ -1662,6 +1668,7 @@ fn topic_update_options(
         positions_resume_timeout_micros,
         long_term_rewrite_max_interval_micros,
     )?;
+    let geo_mode = geo_mode_argument(geo_mode)?;
     let read_cache = read_cache(read_cache_size, read_ahead)?;
     let (reset, raw_reset) = reset_names(reset, raw_reset)?;
     Ok(TopicUpdateOptions {
@@ -1672,11 +1679,21 @@ fn topic_update_options(
         local_retention_age,
         local_retention_size,
         geo_durations,
+        geo_mode,
         read_cache,
         reset,
         raw_reset,
         raw: raw.unwrap_or_default(),
     })
+}
+
+/// A geo topic's mode by its catalog name, the same on create and update.
+fn geo_mode_argument(geo_mode: Option<String>) -> PhpResult<Option<GeoMode>> {
+    geo_mode
+        .as_deref()
+        .map(GeoMode::from_str)
+        .transpose()
+        .map_err(|_| to_php_exception("'geo_mode' must be 'geo', 'geo_tiered' or 'geo_link'"))
 }
 
 /// The durations of a geo topic, each an int or a decimal string of microseconds.
@@ -2092,6 +2109,7 @@ mod tests {
                 rewrite.as_ref(),
                 read_cache_size.as_ref(),
                 read_ahead.as_ref(),
+                None,
             )
             .expect("typed arguments convert");
             let patch = options.to_patch().expect("patch encodes");
@@ -2179,6 +2197,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("zero converts")
         .to_patch()
@@ -2248,10 +2267,56 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert!(created.is_err());
         assert!(updated.is_err());
+    }
+
+    #[test]
+    fn given_geo_mode_update_when_building_options_should_send_the_mode_and_refuse_a_reset() {
+        let update = |reset: Vec<TopicOptionKey>, geo_mode: Option<&str>| {
+            topic_update_options(
+                None,
+                None,
+                None,
+                reset,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                geo_mode.map(str::to_owned),
+            )
+        };
+
+        let set = update(Vec::new(), Some("geo_tiered"))
+            .expect("mode converts")
+            .to_patch()
+            .expect("a mode alone is a change")
+            .set;
+        let sent = resource_options_from_wire(&set, true).expect("options decode");
+        assert_eq!(sent.len(), 1);
+        let mode = sent
+            .get(&HeaderKey::from(OptionKey::GeoMode))
+            .map(|option| option.value.as_str().expect("string mode").to_owned());
+        assert_eq!(mode.as_deref(), Some("geo_tiered"));
+
+        let reset = update(vec![TopicOptionKey::GeoMode], None)
+            .expect("reset converts")
+            .to_patch()
+            .expect_err("a mode cannot be reset");
+        assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
+        assert!(update(Vec::new(), Some("tiered")).is_err());
     }
 
     fn vectors(section: &str) -> Vec<Value> {

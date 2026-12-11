@@ -58,7 +58,7 @@ use consensus::{
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::linked::LinkedStart;
-use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
+use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
 use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
@@ -528,6 +528,8 @@ pub struct StagedSegmentMeta {
     /// marked to continue the log above one: the segment may start above
     /// the end of the one before it only when that end is just below this.
     pub gap_start: Option<u64>,
+    /// The segment holds placed batches, as its first batch says.
+    pub holds_placed: bool,
 }
 
 /// Memoized checksum state for one segment file.
@@ -609,6 +611,7 @@ impl StagedSegmentMeta {
             checksum: entry.checksum,
             linked: false,
             gap_start: stats.gap_start,
+            holds_placed: stats.holds_placed,
         }
     }
 }
@@ -1396,6 +1399,8 @@ pub(crate) struct SegmentWalkStats {
     /// linked one marked to continue the log above a gap. The batch
     /// checksum that the walk verified covers it.
     pub gap_start: Option<u64>,
+    /// The segment holds placed batches.
+    pub holds_placed: bool,
 }
 
 /// Failure validating a transferred segment payload.
@@ -1462,9 +1467,9 @@ impl std::error::Error for SegmentWalkError {}
 pub(crate) async fn walk_segment_payload(
     base_offset: u64,
     bytes: &[u8],
-    placed: bool,
+    long_term: bool,
 ) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
-    let mut walk = SegmentWalk::new(base_offset, placed);
+    let mut walk = SegmentWalk::new(base_offset, long_term);
     walk.advance(bytes).await?;
     walk.finish()
 }
@@ -1472,9 +1477,12 @@ pub(crate) async fn walk_segment_payload(
 /// A walk that stops at the end of the bytes it was given and resumes there,
 /// so a seeded prefix and the suffix that completes it are each walked once.
 pub(crate) struct SegmentWalk {
-    /// Whether the payload holds placed batches: the segment of a partition
-    /// that places its batches. Each one passes its own checksum, where a
-    /// whole batch passes its batch and message checksums.
+    /// Whether the payload may hold placed batches: the segment of a
+    /// partition that keeps the long-term log. Its first batch says whether
+    /// it does.
+    long_term: bool,
+    /// Whether the payload holds placed batches. Each one passes its own
+    /// checksum, where a whole batch passes its batch and message checksums.
     placed: bool,
     base_offset: u64,
     /// Payload bytes walked so far.
@@ -1486,9 +1494,10 @@ pub(crate) struct SegmentWalk {
 }
 
 impl SegmentWalk {
-    pub(crate) const fn new(base_offset: u64, placed: bool) -> Self {
+    pub(crate) const fn new(base_offset: u64, long_term: bool) -> Self {
         Self {
-            placed,
+            long_term,
+            placed: false,
             base_offset,
             position: 0,
             next_offset: base_offset,
@@ -1516,6 +1525,9 @@ impl SegmentWalk {
             if since_yield >= OFFER_HASH_CHUNK_LEN {
                 since_yield = 0;
                 yield_to_reactor().await;
+            }
+            if self.position == 0 {
+                self.placed = self.long_term && placement::is_placed(bytes);
             }
             let (header, stored_len) = if self.placed {
                 let placed = PlacedBatch::decode(&bytes[self.position..]).map_err(|_| {
@@ -1595,6 +1607,7 @@ impl SegmentWalk {
                     end_timestamp: timestamp,
                     max_timestamp: timestamp,
                     gap_start: header.linked.and_then(LinkedStart::gap_start),
+                    holds_placed: self.placed,
                 },
                 |previous| SegmentWalkStats {
                     end_offset: batch_end,
@@ -1602,6 +1615,7 @@ impl SegmentWalk {
                     end_timestamp: timestamp,
                     max_timestamp: previous.max_timestamp.max(timestamp),
                     gap_start: previous.gap_start,
+                    holds_placed: previous.holds_placed,
                 },
             ));
             self.next_offset =
@@ -2880,7 +2894,7 @@ const fn segment_spill_stopped() -> Result<SpilledSegment, SpillError> {
 }
 
 struct SegmentSpillJob {
-    /// Whether the segment holds placed batches.
+    /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
     entry: consensus::StateArtifact,
@@ -2979,7 +2993,7 @@ impl SegmentSpillJob {
 /// A reuse scan that a detached task runs. It holds no partition state, so
 /// the pump runs while it does.
 struct ReuseScanJob {
-    /// Whether the segments hold placed batches.
+    /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
     namespace_raw: u64,

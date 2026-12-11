@@ -259,33 +259,50 @@ fn given_topic_type_and_geo_mode_when_admitted_should_store_canonical_names() {
 }
 
 #[test]
-fn given_topic_type_and_geo_mode_when_updated_should_refuse_both() {
-    for (key, value) in [(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")] {
-        let descriptor = key.descriptor();
-        assert!(!descriptor.is_updatable());
-        assert!(!descriptor.is_resettable());
-        assert_eq!(descriptor.flags(), OPTION_FLAG_CRITICAL);
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &block(&[(key, HeaderValue::try_from(value).unwrap())]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::OptionNotUpdatable(key.to_string()))
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &WireOptions::empty(),
-                &[key.to_string()],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::OptionNotUpdatable(key.to_string()))
-        );
-    }
+fn given_topic_type_when_updated_should_refuse_it_and_take_a_geo_mode_but_never_reset_it() {
+    let update = |set: &WireOptions, reset: &[String]| {
+        admit(
+            OptionsScope::Topic,
+            OptionOperation::Update,
+            set,
+            reset,
+            &OptionAdmissionContext::default(),
+        )
+        .map(|_| ())
+    };
+    let topic_type = OptionKey::TopicType;
+    assert!(!topic_type.descriptor().is_updatable());
+    assert_eq!(
+        update(
+            &block(&[(topic_type, HeaderValue::try_from("geo").unwrap())]),
+            &[]
+        ),
+        Err(IggyError::OptionNotUpdatable(topic_type.to_string()))
+    );
+    assert_eq!(
+        update(&WireOptions::empty(), &[topic_type.to_string()]),
+        Err(IggyError::OptionNotUpdatable(topic_type.to_string()))
+    );
+
+    let geo_mode = OptionKey::GeoMode;
+    assert!(geo_mode.descriptor().is_updatable());
+    assert!(!geo_mode.descriptor().is_resettable());
+    assert_eq!(
+        update(
+            &block(&[(geo_mode, HeaderValue::try_from("geo_tiered").unwrap())]),
+            &[]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        update(&WireOptions::empty(), &[geo_mode.to_string()]),
+        Err(IggyError::OptionNotResettable(geo_mode.to_string()))
+    );
+    assert_eq!(topic_type.descriptor().flags(), OPTION_FLAG_CRITICAL);
+    assert_eq!(
+        geo_mode.descriptor().flags(),
+        OPTION_FLAG_CRITICAL | OPTION_FLAG_UPDATABLE
+    );
 }
 
 #[test]
@@ -347,15 +364,25 @@ fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_o
 #[test]
 fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_its_type_and_mode_set()
  {
-    for geo in [
-        derived_for(&[(OptionKey::TopicType, "geo")]),
-        derived_for(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+    for (case, geo) in [
+        ("no mode", derived_for(&[(OptionKey::TopicType, "geo")])),
+        (
+            "geo",
+            derived_for(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+        ),
+        (
+            "geo_tiered",
+            derived_for(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_tiered"),
+            ]),
+        ),
     ] {
         for key in Durability::KEYS {
             assert_eq!(
                 geo.get(&HeaderKey::from(key)).cloned(),
                 derived_entry("persisted"),
-                "{key}"
+                "{case} {key}"
             );
         }
     }
@@ -364,13 +391,6 @@ fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_it
         OptionValue::explicit(HeaderValue::from(true)),
     )]);
     for (case, derived) in [
-        (
-            "geo_tiered",
-            derived_for(&[
-                (OptionKey::TopicType, "geo"),
-                (OptionKey::GeoMode, "geo_tiered"),
-            ]),
-        ),
         ("no type", derived_for(&[])),
         ("normal", derived_for(&[(OptionKey::TopicType, "normal")])),
         (
@@ -411,8 +431,7 @@ fn given_a_geo_create_naming_a_malformed_durability_when_admitted_should_refuse_
 }
 
 #[test]
-fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_geo_topic_in_the_geo_mode()
- {
+fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_on_a_geo_topic_in_any_mode() {
     let admitted = |entries: &[(OptionKey, &str)]| {
         let entries: Vec<(OptionKey, HeaderValue)> = entries
             .iter()
@@ -440,6 +459,14 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
         for geo in [
             with_durabilities(&[(OptionKey::TopicType, "geo")]),
             with_durabilities(&[(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, "geo")]),
+            with_durabilities(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_tiered"),
+            ]),
+            with_durabilities(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_link"),
+            ]),
         ] {
             let derived = derived_defaults(OptionsScope::Topic, &geo).unwrap();
             for key in Durability::KEYS {
@@ -453,13 +480,6 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
             }
         }
         for (case, kept) in [
-            (
-                "geo_tiered",
-                with_durabilities(&[
-                    (OptionKey::TopicType, "geo"),
-                    (OptionKey::GeoMode, "geo_tiered"),
-                ]),
-            ),
             ("no type", with_durabilities(&[])),
             (
                 "normal",
@@ -480,7 +500,7 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_only_on_a_g
 }
 
 #[test]
-fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should_replace_them_only_where_the_mode_fixes_them()
+fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should_replace_them_on_every_geo_and_shadow_topic()
  {
     let stored = |entries: &[(OptionKey, &str)]| -> ResourceOptions {
         entries
@@ -510,7 +530,7 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
 
     for (case, mut options, shadow, fixed) in [
         ("geo", geo, None, true),
-        ("geo_tiered", geo_tiered, None, false),
+        ("geo_tiered", geo_tiered, None, true),
         ("geo_link", geo_link, None, true),
         ("normal", normal.clone(), None, false),
         ("shadow of geo", normal.clone(), Some(GeoMode::Geo), true),
@@ -518,7 +538,7 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
             "shadow of geo_tiered",
             normal.clone(),
             Some(GeoMode::GeoTiered),
-            false,
+            true,
         ),
         ("shadow of geo_link", normal, Some(GeoMode::GeoLink), true),
     ] {
@@ -683,6 +703,16 @@ fn given_a_stored_geo_topic_when_admitting_an_update_should_refuse_any_key() {
             update(set, reset, &geo),
             Err(IggyError::OptionNotUpdatable(key.to_string()))
         );
+    }
+    for (key, value) in [
+        (
+            OptionKey::GeoMode,
+            HeaderValue::try_from("geo_tiered").unwrap(),
+        ),
+        (OptionKey::LocalRetentionAge, HeaderValue::from(9u64)),
+        (OptionKey::LocalRetentionSize, HeaderValue::from(4096u64)),
+    ] {
+        assert_eq!(update(&block(&[(key, value)]), &[], &geo), Ok(()), "{key}");
     }
     assert_eq!(update(&expiry, &[], &stored("normal")), Ok(()));
     assert_eq!(

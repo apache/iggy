@@ -116,6 +116,10 @@ mod geo_grow_partitions_fs;
 // A geo peer whose region goes down: with keep_copy, a shadow serves what the
 // peer published from the copy in this cluster's bucket; without it, nothing.
 mod geo_peer_copy_fs;
+// A geo topic of one cluster on fs in the geo_tiered mode, or switching
+// between geo and geo_tiered under load and across a restart: the origin and
+// the peer serve every message once and in order.
+mod geo_tiered_fs;
 // A geo topic whose object store goes down: its sends are refused as
 // retryable, a normal topic keeps serving, and nothing refused is stored.
 mod geo_mode_faults_fs;

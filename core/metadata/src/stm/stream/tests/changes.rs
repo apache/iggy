@@ -40,6 +40,24 @@ fn given_topic_that_places_batches_when_checking_should_report_store_data() {
     assert!(Streams::from(inner).has_topic_with_store_data());
 }
 
+/// A `geo_tiered` topic places nothing and is not tiered, yet its long-term
+/// segments are in the store. A node that restarts and finds the store's
+/// identity missing must not claim the store as empty.
+#[test]
+fn given_only_a_geo_tiered_topic_when_checking_should_report_store_data() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 1);
+    assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
+
+    store_geo_topic(&mut inner, "geo_tiered");
+
+    let topic = &inner.items[0].topics[0];
+    assert!(!topic.resolved.tiered_storage);
+    assert!(!topic.resolved.runtime.places_batches);
+    assert!(Streams::from(inner).has_topic_with_store_data());
+}
+
 #[test]
 fn given_topic_turned_tiered_when_checking_should_report_store_data() {
     let mut inner = StreamsInner::new();
@@ -829,4 +847,199 @@ fn make_create_stream_prepare(
     }
     buffer.as_mut_slice()[header_size..].copy_from_slice(&body);
     Message::try_from(buffer).unwrap()
+}
+
+fn store_geo_topic(inner: &mut StreamsInner, mode: &str) {
+    let mut options = ResourceOptions::new();
+    for (key, value) in [(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, mode)] {
+        options.insert(
+            HeaderKey::from(key),
+            OptionValue::explicit(HeaderValue::try_from(value).unwrap()),
+        );
+    }
+    inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0].set_options(options);
+}
+
+/// The patch as the metadata primary builds it, with the marker of the
+/// critical key it sets.
+fn geo_mode_patch(mode: &str) -> UpdateTopicResolvedRequest {
+    let mut explicit = ResourceOptions::new();
+    explicit.insert(
+        HeaderKey::from(OptionKey::GeoMode),
+        OptionValue::explicit(HeaderValue::try_from(mode).unwrap()),
+    );
+    explicit.insert(
+        HeaderKey::from(OptionKey::CriticalKeys),
+        OptionValue::explicit(iggy_common::critical_keys_marker(&[OptionKey::GeoMode]).unwrap()),
+    );
+    UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All).unwrap(),
+        derived_options: WireOptions::empty(),
+    }
+}
+
+/// The leader of each partition writes the topic's next sends the other way
+/// once its node's reconciler learns of the switch, so the switch records
+/// one change per partition. A patch that names the mode the topic has
+/// records nothing. Every geo mode runs `persisted`, so the topic keeps it
+/// across each switch.
+#[test]
+fn given_a_geo_topic_when_its_mode_switches_should_record_each_partition_once() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 2);
+    store_geo_topic(&mut inner, "geo");
+    assert_persisted(&inner.items[0].topics[0]);
+    let created = inner.revision;
+
+    let to_geo_tiered = geo_mode_patch("geo_tiered");
+    assert_eq!(
+        StateHandler::apply(&to_geo_tiered, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &inner.items[0].topics[0];
+    assert_eq!(topic.resolved.geo_mode, Some(GeoMode::GeoTiered));
+    assert!(!topic.resolved.runtime.places_batches);
+    assert!(topic.resolved.runtime.geo_topic);
+    assert_persisted(topic);
+    let switched = inner.revision;
+    assert_eq!(switched, created + 1);
+    let change = |partition_id| {
+        (
+            switched,
+            PartitionChange {
+                namespace: IggyNamespace::new(0, 0, partition_id),
+                created_revision: created,
+                kind: PartitionChangeKind::GeoModeSwitched,
+                skips_object_deletes: true,
+            },
+        )
+    };
+    assert_eq!(changes_since(&inner, created), [change(0), change(1)]);
+
+    assert_eq!(
+        StateHandler::apply(&to_geo_tiered, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    assert_eq!(inner.revision, switched);
+
+    assert_eq!(
+        StateHandler::apply(&geo_mode_patch("geo"), &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &inner.items[0].topics[0];
+    assert_eq!(topic.resolved.geo_mode, Some(GeoMode::Geo));
+    assert!(topic.resolved.runtime.places_batches);
+    assert_persisted(topic);
+    assert_eq!(inner.revision, switched + 1);
+}
+
+fn assert_persisted(topic: &Topic) {
+    let persisted = OptionValue::derived(HeaderValue::try_from("persisted").unwrap());
+    for key in Durability::KEYS {
+        assert_eq!(
+            topic.options.get(&HeaderKey::from(key)),
+            Some(&persisted),
+            "{key}"
+        );
+    }
+    assert_eq!(topic.resolved.runtime.durability, Durability::Persisted);
+    assert_eq!(
+        topic.resolved.runtime.consumer_offset_durability,
+        Durability::Persisted
+    );
+}
+
+/// The apply rules again on what the edge admitted, so a patch admitted
+/// against a stale view changes nothing.
+#[test]
+fn given_a_geo_topic_when_a_patch_asks_for_a_switch_it_may_not_make_should_refuse_it() {
+    for (stored, target) in [
+        ("geo", "geo_link"),
+        ("geo_tiered", "geo_link"),
+        ("geo_link", "geo"),
+        ("geo_link", "geo_tiered"),
+    ] {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        create_topic_with_partitions(&mut inner, 1);
+        store_geo_topic(&mut inner, stored);
+        let before = inner.items[0].topics[0].options.clone();
+        let revision = inner.revision;
+
+        let reply = StateHandler::apply(&geo_mode_patch(target), &mut inner, IggyTimestamp::now());
+
+        assert_ne!(reply.code, 0, "{stored} -> {target}");
+        assert_eq!(inner.items[0].topics[0].options, before);
+        assert_eq!(inner.revision, revision);
+    }
+}
+
+/// A reset reaches the apply as the key's catalog default in the derived
+/// block. A geo topic takes one for each key an update may change on it, so
+/// a client that resets a local retention limit it set gets the default
+/// back, and a reset of any other key is still refused.
+#[test]
+fn given_a_geo_topic_with_local_retention_when_a_patch_resets_it_should_store_the_default() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 1);
+    store_geo_topic(&mut inner, "geo_tiered");
+    let patch =
+        |explicit: &ResourceOptions, derived: &ResourceOptions| UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(explicit, OptionsProvenance::All).unwrap(),
+            derived_options: resource_options_to_wire(derived, OptionsProvenance::All).unwrap(),
+        };
+    let defaults = |keys: &[OptionKey]| -> ResourceOptions {
+        keys.iter()
+            .map(|key| {
+                let default = key.descriptor().default_value().unwrap().unwrap();
+                (HeaderKey::from(*key), OptionValue::derived(default))
+            })
+            .collect()
+    };
+    let limits = ResourceOptions::from([
+        (
+            HeaderKey::from(OptionKey::LocalRetentionAge),
+            OptionValue::explicit(HeaderValue::from(3_600_000_000u64)),
+        ),
+        (
+            HeaderKey::from(OptionKey::LocalRetentionSize),
+            OptionValue::explicit(HeaderValue::from(1_048_576u64)),
+        ),
+    ]);
+    let set = patch(&limits, &ResourceOptions::new());
+    assert_eq!(
+        StateHandler::apply(&set, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let retention_keys = [OptionKey::LocalRetentionAge, OptionKey::LocalRetentionSize];
+
+    let reset = patch(&ResourceOptions::new(), &defaults(&retention_keys));
+    assert_eq!(
+        StateHandler::apply(&reset, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+
+    let options = &inner.items[0].topics[0].options;
+    for (key, default) in defaults(&retention_keys) {
+        assert_eq!(options.get(&key), Some(&default), "{key:?}");
+    }
+    let before = options.clone();
+    let not_updatable = IggyError::OptionNotUpdatable(String::new()).as_code();
+    let reset_expiry = patch(
+        &ResourceOptions::new(),
+        &defaults(&[OptionKey::MessageExpiry]),
+    );
+    assert_eq!(
+        StateHandler::apply(&reset_expiry, &mut inner, IggyTimestamp::now()).code,
+        not_updatable
+    );
+    assert_eq!(inner.items[0].topics[0].options, before);
 }

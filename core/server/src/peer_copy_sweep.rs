@@ -497,6 +497,7 @@ async fn delete_copy(
                 floor: None,
                 trim_point: None,
                 segments_keyed_by_both_offsets: false,
+                may_hold_unpublished_whole_batches: false,
                 segments: Vec::new(),
             };
             match store
@@ -617,6 +618,7 @@ mod tests {
                 floor: Some(9),
                 trim_point: None,
                 segments_keyed_by_both_offsets: true,
+                may_hold_unpublished_whole_batches: false,
                 segments: vec![segment],
             };
             fixture.store_version(1, &listing);

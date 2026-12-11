@@ -562,7 +562,7 @@ where
             .plane
             .partitions()
             .with_partition(&namespace, |partition| {
-                let geo = partition.places_batches() || partition.peer_log().is_some();
+                let geo = partition.keeps_long_term_log() || partition.peer_log().is_some();
                 let unbound = partition
                     .geo_positions()
                     .filter(|positions| positions.bound_to(kind, id).is_none())
@@ -629,7 +629,7 @@ where
             .plane
             .partitions()
             .with_partition(&namespace, |partition| {
-                partition.places_batches() || partition.peer_log().is_some()
+                partition.keeps_long_term_log() || partition.peer_log().is_some()
             })?;
         ((geo || self.is_link_namespace(namespace)) && self.geo_positions_resume_waiting(namespace))
             .then_some(IggyError::TransientNotAccepted)

@@ -17,18 +17,20 @@
 
 use super::link_hold::held_retention;
 use super::{
-    HeldRetention, IggyPartition, LinkHoldCap, LocalEnvelope, PendingTiering,
-    SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentEviction, SegmentRemoval, leading_expired_end,
-    leading_oversized_end, peek_operation, retention_end, settle_cleaned_segment,
+    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
+    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentEviction,
+    SegmentRemoval, leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
-use crate::segment::SegmentLocation;
+use crate::segment::{Segment, SegmentLocation};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
 use server_common::iobuf::Frozen;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
@@ -505,7 +507,7 @@ where
         // Its segments hold placed batches, whose size and age say nothing
         // of the messages they name. Those are in the long-term segments,
         // so what was trimmed there is all that goes here.
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.remove_trimmed_segments().await;
         }
         let expired = leading_expired_end(self.log.segments(), now, message_expiry);
@@ -603,7 +605,7 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
     ) -> Option<u64> {
-        if !self.places_batches() || !self.state_machines_current() {
+        if !self.keeps_long_term_log() || !self.state_machines_current() {
             return None;
         }
         retention_end(
@@ -618,23 +620,77 @@ where
     /// Remove the sealed segments of placed batches that end at or below the
     /// trim point of the long-term log, on any replica. A segment that
     /// reaches past the trim point stays, as does every one between it and
-    /// the long-term floor.
+    /// the long-term floor. The messages of the local copies removed before
+    /// leave the partition's counts here, once the trim passes them.
     ///
     /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
     pub async fn remove_trimmed_segments(&mut self) -> SegmentRemoval {
-        match self.long_term_trim_point() {
-            Some(trim_point) if self.places_batches() => {
-                self.remove_sealed_segments_up_to(trim_point).await
-            }
-            _ => SegmentRemoval::default(),
+        if !self.keeps_long_term_log() {
+            return SegmentRemoval::default();
         }
+        self.count_evicted_copies();
+        let Some(trim_point) = self.long_term_trim_point() else {
+            return SegmentRemoval::default();
+        };
+        self.settle_evicted_copies(trim_point);
+        self.remove_sealed_segments_up_to(trim_point).await
+    }
+
+    /// Remove the leading sealed segments at or below the long-term floor
+    /// that left `envelope`, on any replica: their messages stay readable
+    /// from the long-term segments. Nothing above the floor leaves.
+    ///
+    /// Only the local copy leaves, so no consumer offset holds it, and the
+    /// partition keeps counting its messages and bytes.
+    ///
+    /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
+    pub async fn remove_local_segments(
+        &mut self,
+        now: IggyTimestamp,
+        envelope: LocalEnvelope,
+    ) -> SegmentRemoval {
+        match self.local_retention_end(now, envelope) {
+            Some(through) => self.remove_sealed_segments_up_to(through).await,
+            None => SegmentRemoval::default(),
+        }
+    }
+
+    /// The end offset of the last segment [`Self::remove_local_segments`]
+    /// removes: the run of leading sealed segments at or below the long-term
+    /// floor, up to the last one that is older than the envelope's age or
+    /// that leaves the sealed local bytes after it above the envelope's
+    /// size.
+    #[must_use]
+    pub fn local_retention_end(&self, now: IggyTimestamp, envelope: LocalEnvelope) -> Option<u64> {
+        if !self.keeps_long_term_log() {
+            return None;
+        }
+        let floor = self.long_term_floor()?;
+        let sealed = self.log.segments().split_last()?.1;
+        let mut local: u64 = sealed
+            .iter()
+            .map(|segment| segment.size.as_bytes_u64())
+            .sum();
+        let mut through = None;
+        for segment in sealed {
+            let outside = segment.is_expired(now, envelope.age)
+                || envelope.size.is_some_and(|size| local > size);
+            if !segment.sealed || segment.end_offset > floor || !outside {
+                break;
+            }
+            local -= segment.size.as_bytes_u64();
+            through = Some(segment.end_offset);
+        }
+        through
     }
 
     /// Remove the oldest sealed segments whose `end_offset <= up_to_offset`,
     /// never the active segment and never past the consumer barrier (the
-    /// minimum committed consumer/group offset). Unlinks the messages and
-    /// index files and decrements partition stats. Idempotent: an offset below
-    /// the oldest sealed segment removes nothing.
+    /// minimum committed consumer/group offset), unless the segment is only a
+    /// local copy of the long-term log. Unlinks the messages and index files
+    /// and decrements partition stats, all but the messages and bytes of a
+    /// local copy. Idempotent: an offset below the oldest sealed segment
+    /// removes nothing.
     ///
     /// NOT exhaustive: at most `SEGMENT_REMOVAL_BUDGET_PER_PASS` segments go
     /// per call, so a caller enforcing a retention decision has to re-issue it
@@ -698,7 +754,8 @@ where
         // where its messages sit in the object store. Removing it would lose
         // them for the rewrite, and so for every other cluster, whoever
         // asked: retention, or a client that deletes segments.
-        let up_to_offset = if self.places_batches() {
+        let up_to_offset = if self.keeps_long_term_log() {
+            self.count_evicted_copies();
             match self.long_term_floor() {
                 Some(floor) => up_to_offset.min(floor),
                 None => return SegmentRemoval::default(),
@@ -745,7 +802,9 @@ where
             self.maintenance.retention = None;
             return false;
         }
-        if let Some((barrier, kind, consumer_id)) = self.min_committed_offset()
+        // A consumer behind a local copy reads it from the long-term log.
+        if !self.holds_a_local_copy(segment)
+            && let Some((barrier, kind, consumer_id)) = self.min_committed_offset()
             && segment.end_offset > barrier
         {
             warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), start_offset = segment.start_offset, end_offset = segment.end_offset, barrier, %kind, consumer_id, "segment retained: blocked by committed consumer offset");
@@ -826,6 +885,10 @@ where
         if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
             chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
         }
+        if self.holds_a_local_copy(&segment) {
+            self.evict_local_copy(&segment);
+            return Some(0);
+        }
         let (messages, shortfall) = settle_cleaned_segment(&self.stats, &segment);
         shortfall.report(
             self.namespace(),
@@ -837,6 +900,98 @@ where
             IggyTimestamp::now(),
         );
         Some(messages)
+    }
+
+    /// Whether `segment` is only a local copy of messages the long-term log
+    /// keeps: it ends at or below the floor and past the trim point. A trim
+    /// is the only deletion of such a partition's messages.
+    fn holds_a_local_copy(&self, segment: &Segment) -> bool {
+        self.keeps_long_term_log()
+            && self
+                .long_term_floor()
+                .is_some_and(|floor| segment.end_offset <= floor)
+            && self
+                .long_term_trim_point()
+                .is_none_or(|trim_point| segment.end_offset > trim_point)
+    }
+
+    /// Note that the local copy `segment` left the disk. It leaves the
+    /// segment count, and its messages and bytes stay counted until
+    /// [`Self::settle_evicted_copies`].
+    fn evict_local_copy(&mut self, segment: &Segment) {
+        let shortfall = CleanupShortfall {
+            segments: self.stats.decrement_segments_count(1),
+            ..CleanupShortfall::default()
+        };
+        shortfall.report(
+            self.namespace(),
+            Some((segment.start_offset, segment.end_offset)),
+        );
+        let copies = self.evicted_copies.get_or_insert_with(Box::default);
+        copies.0.push_back(EvictedCopy {
+            end_offset: segment.end_offset,
+            messages: segment.end_offset - segment.start_offset + 1,
+            bytes: segment.size.as_bytes_u64(),
+        });
+    }
+
+    /// Take the messages and bytes of the local copies that end at or below
+    /// `trim_point` out of the partition's counts.
+    fn settle_evicted_copies(&mut self, trim_point: u64) {
+        while let Some(copy) = self
+            .evicted_copies
+            .as_mut()
+            .and_then(|copies| copies.0.pop_front_if(|copy| copy.end_offset <= trim_point))
+        {
+            let shortfall = CleanupShortfall {
+                size_bytes: self.stats.decrement_size_bytes(copy.bytes),
+                messages: self.stats.decrement_messages_count(copy.messages),
+                ..CleanupShortfall::default()
+            };
+            shortfall.report(self.namespace(), None);
+        }
+    }
+
+    /// Count the offsets between the trim point and the first local segment,
+    /// once after a boot or an install: their local copies left before, and
+    /// the counts started from the segments on disk. Their bytes are the
+    /// long-term segments' share of them.
+    fn count_evicted_copies(&mut self) {
+        if self.evicted_copies.is_some() {
+            return;
+        }
+        let first_kept = self
+            .long_term_trim_point()
+            .map_or(0, |trim_point| trim_point.saturating_add(1));
+        let first_local = self.log.segments().first().map(|first| first.start_offset);
+        let copies: VecDeque<EvictedCopy> = self
+            .long_term_segments()
+            .iter()
+            .filter_map(|segment| {
+                let from = segment.start_offset.max(first_kept);
+                let through = segment.end_offset.min(first_local?.checked_sub(1)?);
+                let messages = through.checked_sub(from)?.checked_add(1)?;
+                let span = segment.end_offset - segment.start_offset + 1;
+                let bytes =
+                    u128::from(segment.size) * u128::from(messages) / u128::from(span.max(1));
+                Some(EvictedCopy {
+                    end_offset: through,
+                    messages,
+                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+                })
+            })
+            .collect();
+        for copy in &copies {
+            self.stats.increment_messages_count(copy.messages);
+            self.stats.increment_size_bytes(copy.bytes);
+        }
+        self.evicted_copies = Some(Box::new(EvictedCopies(copies)));
+    }
+
+    /// Forget the local copies counted so far, for an install that counts
+    /// the partition again from what it installed.
+    pub(crate) fn forget_evicted_copies(&mut self) {
+        self.evicted_copies = None;
     }
 
     /// Evict the leading uploaded segments that left the local envelope. Each
