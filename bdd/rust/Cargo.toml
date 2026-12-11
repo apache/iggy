@@ -62,11 +62,6 @@ harness = false
 required-features = ["bdd"]
 
 [[test]]
-name = "resource_options_patch"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
 name = "metadata_changes"
 harness = false
 required-features = ["bdd"]

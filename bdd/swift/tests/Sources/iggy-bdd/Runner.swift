@@ -123,13 +123,6 @@ final class World: @unchecked Sendable {
         return Identifier(numeric: lastTopicID)
     }
 
-    func requireUser() throws -> Identifier {
-        guard let userID else {
-            throw StepFailure("no user was created in this scenario")
-        }
-        return Identifier(numeric: userID)
-    }
-
     func requirePoll() throws -> Task<PolledMessages, any Error> {
         guard let poll else {
             throw StepFailure("no deferred poll was started")

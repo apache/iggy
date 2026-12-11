@@ -79,7 +79,6 @@ def pytest_configure(config: pytest.Config) -> None:
         "raw-command: shared raw command scenarios",
         "session-contract: shared session contract scenarios",
         "stream-options: shared stream option scenarios",
-        "resource-options-patch: shared resource patch scenarios",
         "metadata-changes: shared metadata change log scenarios",
         "deferred-polling: shared deferred polling scenarios",
         "serial: scenarios that must not share the server with other runs",
