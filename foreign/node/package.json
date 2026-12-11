@@ -67,7 +67,11 @@
     "typescript-eslint": "^8.47.0"
   },
   "overrides": {
-    "flatted": "^3.4.2"
+    "flatted": "^3.4.2",
+    "test-exclude@8": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.10"
+    }
   },
   "optionalDependencies": {
     "@swc/core-darwin-arm64": "^1.15.3",
