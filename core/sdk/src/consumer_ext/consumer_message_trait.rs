@@ -20,6 +20,7 @@ use crate::prelude::ReadError;
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
+/// Runs a handler on each message of a consumer, until a shutdown signal or an error.
 #[async_trait]
 pub trait IggyConsumerMessageExt<'a> {
     /// This function starts an event loop that consumes messages from the stream and

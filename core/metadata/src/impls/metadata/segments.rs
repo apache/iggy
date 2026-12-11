@@ -54,8 +54,11 @@ pub(super) fn fold_segments(
     let mut fold = SegmentFold::default();
     for segment in segments.iter().rev() {
         let path = root.with_file_name(segment.file_name());
-        fold_segment(&mut fold, &path, segment).inspect_err(|error| {
-            error!(target: "metadata::impls::metadata", path = %path.display(), %error, "a listed segment file does not load");
+        fold_segment(&mut fold, &path, segment).map_err(|source| {
+            SnapshotError::ReferencedSegment {
+                path,
+                source: Box::new(source),
+            }
         })?;
     }
     let counts = fold.counts();
@@ -83,7 +86,6 @@ fn fold_segment(
 /// # Errors
 /// What [`verify_listed_once`], [`verify_segment_len`],
 /// [`verify_segment_checksum`] and [`SegmentFold::add`] return.
-#[allow(clippy::future_not_send)]
 pub(super) async fn fold_segment_payloads(
     segments: &[StreamSegmentRef],
     payloads: &[Vec<u8>],
@@ -137,7 +139,6 @@ pub(super) fn listed_segment_payload<'a>(
 ///
 /// # Errors
 /// What [`listed_segment_payload`] returns, checked in the same order.
-#[allow(clippy::future_not_send)]
 pub(super) async fn listed_segment_payload_in_steps<'a>(
     file: &'a [u8],
     segment: &StreamSegmentRef,
@@ -202,7 +203,7 @@ impl<M> SnapshotCoordinator<M> {
         let mut leftover = self.leftover_segments.borrow_mut();
         leftover.extend(listed.iter().map(|segment| segment.id));
         for segment in &segments {
-            leftover.remove(&segment.id);
+            let _: bool = leftover.remove(&segment.id);
             self.next_segment_id
                 .set(self.next_segment_id.get().max(segment.id.saturating_add(1)));
         }
@@ -225,7 +226,6 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// The directory is not persisted. A power loss can bring back a removed
     /// file, which the next boot removes.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn remove_leftover_segments(&self) {
         let first_removable = if self.root_on_disk_unknown.get() {
             self.unknown_root_ids_end.get()
@@ -240,10 +240,10 @@ impl<M> SnapshotCoordinator<M> {
             .collect();
         let root = self.snapshot_path();
         for id in leftover {
-            let path = root.with_file_name(segment_file_name(id));
+            let segment_path = root.with_file_name(segment_file_name(id));
             // A write that stopped ahead of its rename left the temporary file.
             let mut removed = true;
-            for path in [temporary_path(&path), path] {
+            for path in [temporary_path(&segment_path), segment_path] {
                 if let Err(error) = self.io.remove(&path).await
                     && error.kind() != io::ErrorKind::NotFound
                 {
@@ -252,7 +252,7 @@ impl<M> SnapshotCoordinator<M> {
                 }
             }
             if removed {
-                self.leftover_segments.borrow_mut().remove(&id);
+                let _: bool = self.leftover_segments.borrow_mut().remove(&id);
             }
         }
     }
@@ -280,7 +280,6 @@ impl<M> SnapshotCoordinator<M> {
     /// What [`Self::write_segment`], [`MetadataCapture::list_segments`] and
     /// [`Self::write_root`] return. The files that were written are leftovers
     /// then, for [`Self::remove_leftover_segments`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn write_capture(
         &self,
         mut capture: MetadataCapture,
@@ -339,7 +338,7 @@ impl<M> SnapshotCoordinator<M> {
         .await;
         if adopted.is_some() {
             if written.is_ok() {
-                self.merge_result.take();
+                let _: Option<MergeResult> = self.merge_result.take();
             } else if !self.root_on_disk_unknown.get() {
                 self.void_merge();
             }
@@ -373,7 +372,8 @@ impl<M> SnapshotCoordinator<M> {
                 });
             if let Some(start) = start {
                 let end = start + result.inputs.len();
-                segments.splice(start..end, result.outputs.iter().copied());
+                // The splice happens when the iterator drops.
+                drop(segments.splice(start..end, result.outputs.iter().copied()));
                 return Some(result.dropped_entries);
             }
         }
@@ -404,7 +404,6 @@ impl<M> SnapshotCoordinator<M> {
     /// What [`Self::write_segment`], [`MetadataSnapshot::encode_root`] and
     /// [`Self::write_root`] return. The files that were written are leftovers
     /// then, for [`Self::remove_leftover_segments`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn write_segmented_snapshot(
         &self,
         snapshot: &mut IggySnapshot,
@@ -449,7 +448,6 @@ impl<M> SnapshotCoordinator<M> {
     /// # Errors
     /// [`SnapshotError::InvalidState`] once the ids are used up, else what
     /// [`write_snapshot_file`] returns.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn write_segment(
         &self,
         run: Option<u64>,
@@ -461,7 +459,7 @@ impl<M> SnapshotCoordinator<M> {
             .checked_add(1)
             .ok_or(SnapshotError::InvalidState("the segment ids are used up"))?;
         self.next_segment_id.set(next);
-        ids.borrow_mut().insert(id);
+        let _: bool = ids.borrow_mut().insert(id);
         let path = self.snapshot_path().with_file_name(segment_file_name(id));
         // Not `IggySnapshot::write_durably`: its task under `SNAPSHOT_IO` is
         // there because every root shares one temporary path. A segment has
@@ -490,7 +488,6 @@ impl<M> SnapshotCoordinator<M> {
     /// # Errors
     /// What [`IggySnapshot::write_durably`] returns, or [`write_snapshot_file`]
     /// with synchronous I/O. The record does not move then.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn write_root(
         &self,
         checkpoint_op: u64,
@@ -560,7 +557,6 @@ impl<M> SnapshotCoordinator<M> {
     /// the input again and logs again. A read that failed with a passing
     /// error ends the merge with the error line too and leaves the list as
     /// it is, see [`is_passing_read_error`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn merge_segments(&self, bus: &impl MessageBus, replica_id: u8) {
         let Some(running) = RunningMerge::start(self) else {
             return;
@@ -595,7 +591,23 @@ impl<M> SnapshotCoordinator<M> {
                     SnapshotError::Io(read) if read.kind() != io::ErrorKind::NotFound => {
                         "a listed segment file did not read, so the segment merge stopped"
                     }
-                    _ => "a listed segment file is damaged, so the segment merge stopped",
+                    SnapshotError::InvalidState(_)
+                    | SnapshotError::Serialize(_)
+                    | SnapshotError::Deserialize(_)
+                    | SnapshotError::ClientTable(_)
+                    | SnapshotError::ReferencedSegment { .. }
+                    | SnapshotError::MissingClientTable
+                    | SnapshotError::Io(_)
+                    | SnapshotError::Persist { .. }
+                    | SnapshotError::ChecksumMismatch { .. }
+                    | SnapshotError::InvalidTrailer
+                    | SnapshotError::Truncated { .. }
+                    | SnapshotError::UnsupportedFormatVersion { .. }
+                    | SnapshotError::IncoherentManifest { .. }
+                    | SnapshotError::HistoryBindingNotDurable { .. }
+                    | SnapshotError::TransferTailExceedsJournal { .. } => {
+                        "a listed segment file is damaged, so the segment merge stopped"
+                    }
                 };
                 error!(
                     target: "iggy.metadata.diag",
@@ -649,7 +661,6 @@ impl<M> SnapshotCoordinator<M> {
     /// [`MergeStop::Damaged`] for a listed input that does not read, is not
     /// its listed file or does not merge. [`MergeStop::Failed`] for an output
     /// that is not written.
-    #[allow(clippy::future_not_send)]
     async fn merge_inputs(
         &self,
         running: &RunningMerge<'_, M>,
@@ -713,7 +724,6 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// # Errors
     /// What [`Self::write_segment`] returns.
-    #[allow(clippy::future_not_send)]
     async fn write_merge_outputs(
         &self,
         running: &RunningMerge<'_, M>,
@@ -743,7 +753,6 @@ impl<M> SnapshotCoordinator<M> {
 /// # Errors
 /// What [`listed_segment_payload_in_steps`] returns, then what
 /// [`MergeInput::new`] and [`SegmentMerge::add`] return.
-#[allow(clippy::future_not_send)]
 pub(super) async fn merge_listed_segment(
     merge: &mut SegmentMerge,
     file: &[u8],
@@ -781,6 +790,10 @@ fn merge_read_time(bytes: u64) -> Duration {
 /// With `checkpoint_op`, if the checkpoint does not load. With the id of the
 /// first stream that differs too, if the two sections differ.
 #[cfg(any(test, feature = "simulator"))]
+#[expect(
+    clippy::panic,
+    reason = "a checkpoint that does not match its state stops the test or the simulator run"
+)]
 pub(super) fn verify_checkpoint_streams(root: &Path, checkpoint_op: u64, captured: StreamsCapture) {
     let loaded = match IggySnapshot::load(root) {
         Ok((snapshot, _)) => snapshot.snapshot.streams,

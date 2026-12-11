@@ -65,8 +65,8 @@ use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
 };
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
-    ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyError, IggyExpiry,
+    IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,9 +137,21 @@ pub struct ShadowTopic {
     pub retention: ShadowRetention,
     /// How the peer writes the topic, as its object said at adoption. A
     /// read of the shadow topic reports it, and the topic as a geo topic,
-    /// although it is stored as a normal one.
+    /// although it is stored as a normal one. It also says where the shadow
+    /// topic's messages are, see [`Self::is_linked`].
     #[serde(default)]
     pub geo_mode: GeoMode,
+}
+
+impl ShadowTopic {
+    /// Whether the shadow topic holds its own copy of the peer's log, which
+    /// the link between the clusters appends to: the peer writes the topic
+    /// in the `geo_link` mode. Any other shadow topic holds no messages and
+    /// reads the log that the peer publishes in its store.
+    #[must_use]
+    pub const fn is_linked(&self) -> bool {
+        self.geo_mode.is_link()
+    }
 }
 
 /// The retention of a peer's geo topic, as the topic's object writes it.
@@ -180,6 +192,23 @@ impl ShadowRetention {
             bytes => Some(bytes),
         }
     }
+
+    /// [`Self::expiry_micros`] as a topic's `message_expiry`.
+    #[must_use]
+    pub fn message_expiry(&self) -> IggyExpiry {
+        self.expiry_micros()
+            .map_or(IggyExpiry::NeverExpire, |micros| {
+                IggyExpiry::ExpireDuration(IggyDuration::from(micros))
+            })
+    }
+
+    /// [`Self::max_bytes`] as a topic's `max_topic_size`.
+    #[must_use]
+    pub fn topic_size(&self) -> MaxTopicSize {
+        self.max_bytes().map_or(MaxTopicSize::Unlimited, |bytes| {
+            MaxTopicSize::Custom(IggyByteSize::from(bytes))
+        })
+    }
 }
 
 impl ShadowTopic {
@@ -197,7 +226,9 @@ impl ShadowTopic {
 /// apply their own settings then.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShadowReadCache {
+    /// The `read_cache_size` of the peer's topic.
     pub size: Option<u64>,
+    /// The `read_ahead` of the peer's topic.
     pub read_ahead: Option<u64>,
 }
 
@@ -245,10 +276,11 @@ impl ShadowReadCache {
             let key = HeaderKey::from(key);
             match size {
                 Some(bytes) => {
-                    options.insert(key, OptionValue::explicit(HeaderValue::from(bytes)));
+                    let _: Option<OptionValue> =
+                        options.insert(key, OptionValue::explicit(HeaderValue::from(bytes)));
                 }
                 None => {
-                    options.remove(&key);
+                    let _: Option<OptionValue> = options.remove(&key);
                 }
             }
         }
@@ -260,9 +292,12 @@ impl ShadowReadCache {
 pub struct ShadowTopicTarget {
     /// The shadow stream in this cluster.
     pub stream_id: u32,
+    /// The peer stream that the shadow stream holds.
     pub source: ShadowStream,
     /// The same in the peer and in this cluster.
     pub topic_id: u32,
+    /// The revision that the peer created the topic's partitions at, see
+    /// [`ShadowTopic::created_revision`].
     pub created_revision: u64,
 }
 
@@ -272,60 +307,86 @@ pub struct ShadowTopicTarget {
 pub enum ShadowTopicRequest {
     /// Create the empty shadow stream `name` for `source`.
     CreateStream {
+        /// The peer stream.
         source: ShadowStream,
+        /// The name of the shadow stream.
         name: WireName,
     },
     /// Rename the shadow stream after its peer stream.
     RenameStream {
+        /// The shadow stream in this cluster.
         stream_id: u32,
+        /// The peer stream that the shadow stream holds.
         source: ShadowStream,
+        /// The new name.
         name: WireName,
     },
     /// Remove a shadow stream that holds no topic.
     RemoveStream {
+        /// The shadow stream in this cluster.
         stream_id: u32,
+        /// The peer stream that the shadow stream holds.
         source: ShadowStream,
     },
     /// Add a peer's topic to its shadow stream. `create` names the topic and
     /// carries its options and partitions, as a create of a topic does.
     AdoptTopic {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The create of the topic.
         create: Box<CreateTopicWithAssignmentsRequest>,
+        /// The retention of the topic in the peer.
         retention: ShadowRetention,
+        /// How the peer writes the topic.
         geo_mode: GeoMode,
     },
     /// The peer deleted the topic at `deleted_at`.
     DetachTopic {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// When the peer wrote the topic's tombstone, in microseconds since
+        /// the Unix epoch.
         deleted_at: u64,
     },
     /// Remove the shadow topic and its partitions.
-    RemoveTopic { target: ShadowTopicTarget },
+    RemoveTopic {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+    },
     /// Create the stream `name` of this cluster at `source.stream_id`, the
     /// id the retired cluster `source.cluster_uid` gave it.
     RestoreStream {
+        /// The stream of the retired cluster.
         source: ShadowStream,
+        /// The name of the stream.
         name: WireName,
     },
     /// Create a geo topic of this cluster in the restored stream, at the
     /// topic id and with the partitions' revision of the retired cluster.
     /// `create` names the topic and carries its options and partitions.
     RestoreTopic {
+        /// The restored topic.
         target: ShadowTopicTarget,
+        /// The create of the topic.
         create: Box<CreateTopicWithAssignmentsRequest>,
     },
     /// Give the shadow topic the `read_cache_size` and `read_ahead` that the
     /// peer's topic sets now, and take away each one that it does not set.
     SetReadCache {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The sizes that the peer's topic sets.
         read_cache: ShadowReadCache,
     },
     /// Add the partitions of `create` to the shadow topic, after its last
     /// one, when that brings it to the peer's `partition_count`. `create`
     /// carries the partitions as a create of partitions does.
     AddPartitions {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The partition count of the peer's topic.
         partition_count: u32,
+        /// The create of the partitions.
         create: Box<CreatePartitionsWithAssignmentsRequest>,
     },
     /// Add the partitions of `create` to a topic that a `RestoreTopic`
@@ -333,9 +394,31 @@ pub enum ShadowTopicRequest {
     /// `partition_count`. A restore of more partitions than one create takes
     /// adds the rest with these.
     RestorePartitions {
+        /// The restored topic.
         target: ShadowTopicTarget,
+        /// The partition count of the topic in the retired cluster.
         partition_count: u32,
+        /// The create of the partitions.
         create: Box<CreatePartitionsWithAssignmentsRequest>,
+    },
+    /// The peer `source.origin` took back the store of `source.cluster_uid`
+    /// in an origin recovery, as the cluster `successor`: every shadow stream
+    /// of the peer that came from `source.cluster_uid` comes from `successor`
+    /// from now on. `source.stream_id` is not read.
+    FollowSuccessor {
+        /// The peer and the retired cluster whose shadow streams move.
+        source: ShadowStream,
+        /// The cluster that took back the retired cluster's store.
+        successor: u128,
+    },
+    /// The peer switched its topic between `geo` and `geo_tiered`: the
+    /// shadow topic reports `geo_mode` from now on. A switch to or from
+    /// `geo_link` does not happen, as that mode is chosen at creation.
+    SetGeoMode {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+        /// The mode the peer's topic switched to.
+        geo_mode: GeoMode,
     },
 }
 
@@ -350,6 +433,8 @@ const RESTORE_TOPIC: u8 = 8;
 const SET_READ_CACHE: u8 = 9;
 const ADD_PARTITIONS: u8 = 10;
 const RESTORE_PARTITIONS: u8 = 11;
+const FOLLOW_SUCCESSOR: u8 = 12;
+const SET_GEO_MODE: u8 = 13;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
@@ -392,7 +477,15 @@ impl ShadowTopicRequest {
                 *partition_count = partition_count.saturating_sub(dropped);
                 Some(create.request.partitions_count)
             }
-            _ => None,
+            Self::CreateStream { .. }
+            | Self::RenameStream { .. }
+            | Self::RemoveStream { .. }
+            | Self::DetachTopic { .. }
+            | Self::RemoveTopic { .. }
+            | Self::RestoreStream { .. }
+            | Self::SetReadCache { .. }
+            | Self::FollowSuccessor { .. }
+            | Self::SetGeoMode { .. } => None,
         }
     }
 
@@ -406,7 +499,15 @@ impl ShadowTopicRequest {
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 create.partitions = partitions;
             }
-            _ => {}
+            Self::CreateStream { .. }
+            | Self::RenameStream { .. }
+            | Self::RemoveStream { .. }
+            | Self::DetachTopic { .. }
+            | Self::RemoveTopic { .. }
+            | Self::RestoreStream { .. }
+            | Self::SetReadCache { .. }
+            | Self::FollowSuccessor { .. }
+            | Self::SetGeoMode { .. } => {}
         }
     }
 
@@ -423,6 +524,8 @@ impl ShadowTopicRequest {
             Self::SetReadCache { .. } => SET_READ_CACHE,
             Self::AddPartitions { .. } => ADD_PARTITIONS,
             Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
+            Self::FollowSuccessor { .. } => FOLLOW_SUCCESSOR,
+            Self::SetGeoMode { .. } => SET_GEO_MODE,
         }
     }
 
@@ -431,14 +534,16 @@ impl ShadowTopicRequest {
             Self::CreateStream { source, .. }
             | Self::RenameStream { source, .. }
             | Self::RemoveStream { source, .. }
-            | Self::RestoreStream { source, .. } => source,
+            | Self::RestoreStream { source, .. }
+            | Self::FollowSuccessor { source, .. } => source,
             Self::AdoptTopic { target, .. }
             | Self::DetachTopic { target, .. }
             | Self::RemoveTopic { target }
             | Self::RestoreTopic { target, .. }
             | Self::SetReadCache { target, .. }
             | Self::AddPartitions { target, .. }
-            | Self::RestorePartitions { target, .. } => &target.source,
+            | Self::RestorePartitions { target, .. }
+            | Self::SetGeoMode { target, .. } => &target.source,
         }
     }
 }
@@ -463,6 +568,9 @@ impl ShadowTopicRequest {
 //   add partitions: stream_id u32 | topic_id u32 | created_revision u64
 //                  | partition_count u32 | create length u32 | create
 //   restore partitions: as add partitions
+//   follow successor: successor cluster_uid u128
+//   set geo mode:  stream_id u32 | topic_id u32 | created_revision u64
+//                  | geo_mode u8
 //
 // A retention is message_expiry u64 | max_topic_size u64.
 //
@@ -497,9 +605,22 @@ impl WireEncode for ShadowTopicRequest {
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 TARGET_LEN + 4 + 4 + create.encoded_size()
             }
+            Self::FollowSuccessor { .. } => 16,
+            Self::SetGeoMode { .. } => TARGET_LEN + 1,
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "an origin comes from the configuration, where `check_origin` admits at most \
+                  `MAX_ORIGIN_LEN` (32) bytes, or from the shadow stream of committed state, \
+                  which only `create_stream` sets, from a decoded `WireName` of at most 255 \
+                  bytes, and which a checkpoint or a state transfer carries unchanged; and a \
+                  create is either one that `fit_partitions_to_frame` fit into one prepare of \
+                  the bus frame limit, which `MessageBusConfig::validate` caps at \
+                  `MAX_MESSAGE_SIZE_UPPER_BYTES` (256 MiB), or one whose length `decode` read \
+                  as a `u32`"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         let source = self.source();
         buf.put_u8(self.kind());
@@ -553,6 +674,11 @@ impl WireEncode for ShadowTopicRequest {
                 buf.put_u32_le(length);
                 create.encode(buf);
             }
+            Self::FollowSuccessor { successor, .. } => buf.put_u128_le(*successor),
+            Self::SetGeoMode { target, geo_mode } => {
+                encode_target(target, buf);
+                buf.put_u8(geo_mode_code(*geo_mode));
+            }
         }
     }
 }
@@ -563,6 +689,13 @@ fn encode_target(target: &ShadowTopicTarget, buf: &mut BytesMut) {
     buf.put_u64_le(target.created_revision);
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a create is either one that `fit_partitions_to_frame` fit into one prepare of \
+              the bus frame limit, which `MessageBusConfig::validate` caps at \
+              `MAX_MESSAGE_SIZE_UPPER_BYTES` (256 MiB), or one whose length `decode` read as a \
+              `u32`"
+)]
 fn encode_create(
     target: &ShadowTopicTarget,
     create: &CreateTopicWithAssignmentsRequest,
@@ -583,6 +716,7 @@ const fn geo_mode_code(geo_mode: GeoMode) -> u8 {
     match geo_mode {
         GeoMode::Geo => 0,
         GeoMode::GeoTiered => 1,
+        GeoMode::GeoLink => 2,
     }
 }
 
@@ -590,6 +724,7 @@ fn decode_geo_mode(buf: &[u8], position: usize) -> Result<GeoMode, WireError> {
     match read_u8(buf, position)? {
         0 => Ok(GeoMode::Geo),
         1 => Ok(GeoMode::GeoTiered),
+        2 => Ok(GeoMode::GeoLink),
         code => Err(WireError::Validation(
             format!("unknown geo mode {code} of a shadow topic").into(),
         )),
@@ -641,16 +776,16 @@ fn decode_read_cache(buf: &[u8], position: usize) -> Result<ShadowReadCache, Wir
 impl WireDecode for ShadowTopicRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let kind = read_u8(buf, 0)?;
-        let (origin, consumed) = WireName::decode(slice_from(buf, 1)?)?;
-        let mut position = 1 + consumed;
+        let (origin, origin_len) = WireName::decode(slice_from(buf, 1)?)?;
+        let mut position = 1 + origin_len;
         let cluster_uid = read_u128_le(buf, position)?;
         position += 16;
-        let stream_id = read_u64_le(buf, position)?;
+        let peer_stream_id = read_u64_le(buf, position)?;
         position += 8;
         let source = ShadowStream {
             origin: origin.as_str().to_owned(),
             cluster_uid,
-            stream_id,
+            stream_id: peer_stream_id,
         };
         let request = match kind {
             CREATE_STREAM | RESTORE_STREAM => {
@@ -677,8 +812,13 @@ impl WireDecode for ShadowTopicRequest {
                 position += 4;
                 Self::RemoveStream { stream_id, source }
             }
+            FOLLOW_SUCCESSOR => {
+                let successor = read_u128_le(buf, position)?;
+                position += 16;
+                Self::FollowSuccessor { source, successor }
+            }
             ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE
-            | ADD_PARTITIONS | RESTORE_PARTITIONS => {
+            | ADD_PARTITIONS | RESTORE_PARTITIONS | SET_GEO_MODE => {
                 let target = ShadowTopicTarget {
                     stream_id: read_u32_le(buf, position)?,
                     source,
@@ -746,6 +886,13 @@ fn decode_topic_request(
             },
             READ_CACHE_LEN,
         ),
+        SET_GEO_MODE => (
+            ShadowTopicRequest::SetGeoMode {
+                target,
+                geo_mode: decode_geo_mode(buf, position)?,
+            },
+            1,
+        ),
         ADD_PARTITIONS | RESTORE_PARTITIONS => {
             let partition_count = read_u32_le(buf, position)?;
             let length = read_u32_le(buf, position + 4)? as usize;
@@ -809,9 +956,10 @@ impl StreamsInner {
         let mut recorded: BTreeMap<String, BTreeSet<u128>> = BTreeMap::new();
         for (origin, cluster_uid) in self.recorded_clusters() {
             if let Some(clusters) = recorded.get_mut(origin) {
-                clusters.insert(cluster_uid);
+                let _: bool = clusters.insert(cluster_uid);
             } else {
-                recorded.insert(origin.to_owned(), BTreeSet::from([cluster_uid]));
+                let _: Option<BTreeSet<u128>> =
+                    recorded.insert(origin.to_owned(), BTreeSet::from([cluster_uid]));
             }
         }
         recorded
@@ -850,7 +998,7 @@ impl StateHandler for RetireGeoOriginRequest {
                 .filter(|source| source.origin == origin)
                 .map(|source| source.cluster_uid)
                 .collect();
-            state.retired_origins.insert(
+            let _: Option<RetiredOrigin> = state.retired_origins.insert(
                 origin.to_owned(),
                 RetiredOrigin {
                     cluster_uids: cluster_uids.into_iter().collect(),
@@ -900,10 +1048,61 @@ impl StateHandler for ShadowTopicRequest {
                 partition_count,
                 create,
             } => restore_partitions(state, target, *partition_count, create, timestamp),
+            Self::FollowSuccessor { source, successor } => {
+                follow_successor(state, source, *successor)
+            }
+            Self::SetGeoMode { target, geo_mode } => set_geo_mode(state, target, *geo_mode),
         };
         state.shadow_write = false;
         reply
     }
+}
+
+/// Move every shadow stream of `source.origin` that came from
+/// `source.cluster_uid` to `successor`. A stream that came from `successor`
+/// already shadows the same peer stream as one that would move: the request
+/// changes nothing then.
+fn follow_successor(
+    state: &mut StreamsInner,
+    source: &ShadowStream,
+    successor: u128,
+) -> ApplyReply {
+    let follows = |shadow: &ShadowStream| {
+        shadow.origin == source.origin && shadow.cluster_uid == source.cluster_uid
+    };
+    let moving: Vec<(usize, u64)> = state
+        .items
+        .iter()
+        .filter_map(|(stream_id, stream)| {
+            stream
+                .shadow
+                .as_ref()
+                .filter(|shadow| follows(shadow))
+                .map(|shadow| (stream_id, shadow.stream_id))
+        })
+        .collect();
+    let taken = state.items.iter().any(|(_, stream)| {
+        stream.shadow.as_ref().is_some_and(|shadow| {
+            shadow.origin == source.origin
+                && shadow.cluster_uid == successor
+                && moving
+                    .iter()
+                    .any(|(_, peer_stream)| *peer_stream == shadow.stream_id)
+        })
+    });
+    if taken || successor == source.cluster_uid {
+        return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists);
+    }
+    for (stream_id, _) in moving {
+        if let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+            && let Some(shadow) = stream.shadow.as_mut()
+        {
+            shadow.cluster_uid = successor;
+        }
+    }
+    ApplyReply::ok(Bytes::new())
 }
 
 /// The shadow stream `stream_id` when it still shadows `source`.
@@ -945,16 +1144,17 @@ fn create_stream(
     if !admits_slab_key(id, MAX_STREAMS) {
         return ApplyReply::err(ShadowTopicResult::TooManyStreams);
     }
-    let mut stream = Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
-    stream.id = id;
-    stream.created_op = state.apply_context.metadata_op;
-    stream.shadow = Some(source.clone());
+    let mut new_stream =
+        Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
+    new_stream.id = id;
+    new_stream.created_op = state.apply_context.metadata_op;
+    new_stream.shadow = Some(source.clone());
     let inserted = state
         .items
-        .insert(Arc::new(stream), state.apply_context.metadata_op);
+        .insert(Arc::new(new_stream), state.apply_context.metadata_op);
     debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
-    state.index.insert(name, id);
-    state.created_index.insert((timestamp.as_micros(), id));
+    let _: Option<usize> = state.index.insert(name, id);
+    let _: bool = state.created_index.insert((timestamp.as_micros(), id));
     let changes = state
         .items
         .get(id)
@@ -997,9 +1197,9 @@ fn rename_stream(
     else {
         return ApplyReply::err(ShadowTopicResult::StreamNotFound);
     };
-    state.index.remove(&stream.name);
+    let _: Option<usize> = state.index.remove(&stream.name);
     stream.name = name.clone();
-    state.index.insert(name, stream_id);
+    let _: Option<usize> = state.index.insert(name, stream_id);
     let changes = stream_body(&state.items[stream_id])
         .map(|body| {
             AppliedChange::new(
@@ -1144,12 +1344,12 @@ fn set_read_cache(
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
     // Read first: `make_mut` copies a stream that a checkpoint capture shares.
-    let stream = &state.items[stream_id];
-    let Some(topic) = stream.topics.get(topic_id) else {
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let before = topic_body(stream, topic);
-    let mut options = topic.options.clone();
+    let before = topic_body(current_stream, current_topic);
+    let mut options = current_topic.options.clone();
     read_cache.store_in(&mut options);
     let Some(stream) = state
         .items
@@ -1157,10 +1357,71 @@ fn set_read_cache(
     else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let Some(topic) = stream.topics.get_mut(topic_id) else {
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    topic.set_options(options);
+    updated_topic.set_options(options);
+    let changes = stream
+        .topics
+        .get(topic_id)
+        .and_then(|topic| topic_body(stream, topic))
+        .filter(|after| before.as_ref() != Some(after))
+        .map(|body| {
+            AppliedChange::new(
+                &WireMetadataChange::TopicUpdated(body),
+                change_actor(&state.apply_context),
+            )
+        })
+        .into_iter()
+        .collect();
+    ApplyReply {
+        changes,
+        ..ApplyReply::ok(Bytes::new())
+    }
+}
+
+/// Make the shadow topic `target` names report `geo_mode`, the mode its
+/// peer switched to. Only a switch between `geo` and `geo_tiered` changes
+/// anything: a linked shadow topic holds its own copy of the log, and one
+/// that reads its peer's store does not, so neither can become the other.
+///
+/// A retired origin is followed no more, so a switch that its retirement
+/// overtook in the log changes nothing.
+fn set_geo_mode(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    geo_mode: GeoMode,
+) -> ApplyReply {
+    if state.retired_origins.contains_key(&target.source.origin) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    // Read first: `make_mut` copies a stream that a checkpoint capture shares.
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(shadow) = current_topic.shadow else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    if shadow.geo_mode == geo_mode || shadow.is_linked() || geo_mode.is_link() {
+        return ApplyReply::ok(Bytes::new());
+    }
+    let before = topic_body(current_stream, current_topic);
+    let options = current_topic.options.clone();
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    updated_topic.shadow = Some(ShadowTopic { geo_mode, ..shadow });
+    updated_topic.set_options(options);
     let changes = stream
         .topics
         .get(topic_id)
@@ -1307,17 +1568,18 @@ fn restore_stream(
     if state.index.contains_key(&name) {
         return ApplyReply::err(ShadowTopicResult::StreamNameAlreadyExists);
     }
-    let mut stream = Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
-    stream.id = id;
-    stream.created_op = state.apply_context.metadata_op;
+    let mut new_stream =
+        Stream::with_stats(name.clone(), timestamp, state.stats_registry.stream(id));
+    new_stream.id = id;
+    new_stream.created_op = state.apply_context.metadata_op;
     if !state
         .items
-        .insert_at(id, Arc::new(stream), state.apply_context.metadata_op)
+        .insert_at(id, Arc::new(new_stream), state.apply_context.metadata_op)
     {
         return ApplyReply::err(ShadowTopicResult::InvalidStreamId);
     }
-    state.index.insert(name, id);
-    state.created_index.insert((timestamp.as_micros(), id));
+    let _: Option<usize> = state.index.insert(name, id);
+    let _: bool = state.created_index.insert((timestamp.as_micros(), id));
     let changes = state
         .items
         .get(id)

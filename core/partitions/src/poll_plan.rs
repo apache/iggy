@@ -500,6 +500,7 @@ impl PollReadResult {
         self
     }
 
+    /// Messages the read selected.
     #[must_use]
     pub const fn message_count(&self) -> u32 {
         self.message_count
@@ -554,6 +555,7 @@ impl PollReadResult {
         })
     }
 
+    /// Whether a consumer or a consumer group polled.
     #[must_use]
     pub const fn consumer_kind(&self) -> ConsumerKind {
         match self.context.consumer {
@@ -961,6 +963,22 @@ impl DiskWalk {
         })
     }
 
+    /// Charge the fragments that one chunk pushed from `first` on: the
+    /// allocations they keep alive and their descriptors to `retained_bytes`,
+    /// their bytes to `selected_bytes`.
+    fn charge_chunk_fragments(&mut self, first: usize, chunk: &Frozen<4096>) {
+        // Detached from the pump, so the ratio alone bounds the copy.
+        unpin_sparse_source(&mut self.fragments, first, chunk, usize::MAX);
+        let added = &self.fragments[first..];
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_add(charge_allocations(&mut self.charged, added))
+            .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
+        self.selected_bytes = self
+            .selected_bytes
+            .saturating_add(added.iter().map(Fragment::len).sum());
+    }
+
     fn starting_at(position: u64, skipped: u32) -> Self {
         Self {
             position,
@@ -1214,7 +1232,12 @@ impl DiskReadPlan {
     /// so narrowing it to a `usize` cannot truncate. The chunk itself is not
     /// bounded by `DISK_POLL_CHUNK_MAX`: a batch wider than the ceiling grows
     /// past it below.
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`len` is clipped to the segment's persisted bytes and `floor` to four reads \
+                  of them, byte counts of one file that a 64-bit `usize` holds whole; the \
+                  server builds for 64-bit targets only"
+    )]
     async fn walk_segment(
         &self,
         bytes: &SegmentBytes<'_>,
@@ -1273,9 +1296,7 @@ impl DiskReadPlan {
                 &chunk,
                 query,
                 count,
-                &mut walk.matched,
-                &mut walk.fragments,
-                &mut walk.last_matching_offset,
+                walk,
                 // Bytes that crossed a network are checked whatever the knob
                 // says: nothing else stands between the store and a consumer.
                 if self.validate_checksum || matches!(bytes, SegmentBytes::Remote { .. }) {
@@ -1285,21 +1306,7 @@ impl DiskReadPlan {
                 },
                 self.namespace_raw,
             );
-            // Detached from the pump, so the ratio alone bounds the copy.
-            unpin_sparse_source(
-                &mut walk.fragments,
-                fragments_before_chunk,
-                &chunk,
-                usize::MAX,
-            );
-            let added = &walk.fragments[fragments_before_chunk..];
-            walk.retained_bytes = walk
-                .retained_bytes
-                .saturating_add(charge_allocations(&mut walk.charged, added))
-                .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
-            walk.selected_bytes = walk
-                .selected_bytes
-                .saturating_add(added.iter().map(Fragment::len).sum());
+            walk.charge_chunk_fragments(fragments_before_chunk, &chunk);
             if walk.matched > 0 && walk.retained_bytes > walk.max_bytes {
                 walk.limited = true;
                 return SegmentWalk::Limited;
@@ -1824,9 +1831,10 @@ impl DiskReadPlan {
     /// Read one chunk for a disk poll, retrying transient IO failures.
     #[cfg_attr(
         not(feature = "poll-diagnostics"),
-        allow(
+        expect(
             clippy::needless_pass_by_ref_mut,
-            reason = "The mutable reference is needed to update counters when poll diagnostics are enabled"
+            reason = "The mutable reference is needed to update counters when poll diagnostics are \
+                      enabled"
         )
     )]
     async fn read_chunk_with_retry(
@@ -1902,7 +1910,7 @@ fn resolve_index_position(index: &IggyIndexCache, query: MessageLookup) -> Optio
 
 /// Whether the batch that starts `chunk`, read at the entry's position, is the
 /// one `entry` was written for.
-fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
+pub fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
     BatchHeader::decode(chunk).is_ok_and(|header| {
         header.base_offset == entry.offset && header.base_timestamp == entry.timestamp
     })
@@ -1933,14 +1941,11 @@ fn charge_allocations<'a>(
 /// chunk, pushing matching fragments. Returns bytes consumed: the start
 /// of the first batch that did not fully fit in the chunk (the caller
 /// re-reads from there), or the chunk end when everything decoded.
-#[allow(clippy::too_many_arguments)]
 fn walk_disk_chunk(
     chunk: &Frozen<4096>,
     query: MessageLookup,
     count: u32,
-    matched: &mut u32,
-    fragments: &mut PollFragments<4096>,
-    last_matching_offset: &mut Option<u64>,
+    walk: &mut DiskWalk,
     integrity: BatchIntegrity,
     namespace_raw: u64,
 ) -> ChunkWalk {
@@ -1948,7 +1953,7 @@ fn walk_disk_chunk(
     let mut cursor = 0usize;
     let mut needed = 0usize;
 
-    while *matched < count && cursor + COMMAND_HEADER_SIZE <= bytes.len() {
+    while walk.matched < count && cursor + COMMAND_HEADER_SIZE <= bytes.len() {
         let batch = match batch::decode_batch_slice_with(&bytes[cursor..], integrity) {
             Ok(batch) => batch,
             Err(WireError::InvalidBatchChecksum {
@@ -1991,13 +1996,13 @@ fn walk_disk_chunk(
         };
         let total_size = batch.header.total_size();
 
-        if let Some(selection) = select_batch_slice(&batch, query, *matched) {
+        if let Some(selection) = select_batch_slice(&batch, query, walk.matched) {
             // On disk a batch is the bare `[256B header][blob]`, so the batch
             // base is the chunk cursor (no preceding prepare header).
             push_selected_batch_fragments(
-                fragments,
-                last_matching_offset,
-                matched,
+                &mut walk.fragments,
+                &mut walk.last_matching_offset,
+                &mut walk.matched,
                 chunk,
                 cursor,
                 &batch,
@@ -2027,6 +2032,11 @@ struct ChunkWalk {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;

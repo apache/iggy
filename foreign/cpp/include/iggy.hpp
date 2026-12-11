@@ -1449,6 +1449,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
+    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -1457,6 +1458,8 @@ constexpr std::string_view to_string(const GeoMode geo_mode) {
             return "geo";
         case GeoMode::GeoTiered:
             return "geo_tiered";
+        case GeoMode::GeoLink:
+            return "geo_link";
     }
     throw std::invalid_argument("Unknown geo mode");
 }
@@ -3386,11 +3389,11 @@ constexpr std::string_view to_string(const StreamOptionKey key) {
  *
  * Name, MessageExpiry, MaxTopicSize, LocalRetentionAge, and
  * LocalRetentionSize are updatable, and all of them but Name are also
- * resettable. An update can turn TieredStorage on, never off. The durations
- * from FreshUploadInterval to LongTermRewriteMaxInterval are only on a geo
- * topic, where an update can set them but not reset them. An update can set
- * ReadCacheSize and ReadAhead on any topic but not reset them. Every other
- * key is create-only.
+ * resettable. An update can turn TieredStorage on, never off. GeoMode and the
+ * durations from FreshUploadInterval to LongTermRewriteMaxInterval are only
+ * on a geo topic, where an update can set them but not reset them. An update
+ * can set ReadCacheSize and ReadAhead on any topic but not reset them. Every
+ * other key is create-only.
  */
 enum class TopicOptionKey : std::uint8_t {
     Name,
@@ -3881,9 +3884,9 @@ class TopicCreateOptions final {
      * @return Reference to this options object.
      * @note A geo topic needs an object store on every node of the cluster:
      *       while one is not ready, the server refuses TopicType::Geo with
-     *       FeatureUnavailable. A geo topic refuses tiered storage and an
-     *       encrypted stream, keeps its name and options, and can add
-     *       partitions but never delete one.
+     *       FeatureUnavailable. A geo topic refuses an encrypted stream, and
+     *       tiered storage outside GeoMode::GeoLink, keeps its name and
+     *       options, and can add partitions but never delete one.
      */
     TopicCreateOptions &SetTopicType(::iggy::TopicType topic_type) noexcept {
         topic_type_ = topic_type;
@@ -3900,9 +3903,15 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later.
+     *        sealed segments later. GeoMode::GeoLink does the same, and the
+     *        other datacenters pull the messages over a link between the
+     *        clusters.
      * @return Reference to this options object.
-     * @note The server refuses any mode on a normal topic.
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
+     *       tiered storage to on. Every mode fixes both durability policies
+     *       to Durability::Persisted. A topic update switches a geo topic
+     *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
+     *       any mode on a normal topic.
      */
     TopicCreateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
         geo_mode_ = geo_mode;
@@ -4176,14 +4185,15 @@ class TopicCreateOptions final {
  * typed setting takes precedence. An update must change at least one setting,
  * and must not both set and reset the same one.
  *
- * The durations from SetFreshUploadInterval() to
+ * SetGeoMode(), the durations from SetFreshUploadInterval() to
  * SetLongTermRewriteMaxInterval() and the read cache settings
- * SetReadCacheSize() and SetReadAhead() are the only settings an update can
- * change on a geo topic. They have no default, so none of them can be reset:
- * UpdateTopic() refuses a Reset() of one before sending with
- * OptionNotResettable. The server refuses a duration on a normal topic with
- * InvalidOptionValue, while the read cache settings apply to any topic. Zero
- * is a value, sent as zero.
+ * SetReadCacheSize() and SetReadAhead() have no default, so none of them can
+ * be reset: UpdateTopic() refuses a Reset() of one before sending with
+ * OptionNotResettable. With the local retention settings they are the only
+ * settings an update can change on a geo topic. The server refuses a mode or
+ * a duration on a normal topic with InvalidOptionValue, while the read cache
+ * settings apply to any topic. A zero duration or size is a value, sent as
+ * zero.
  */
 class TopicUpdateOptions final {
   public:
@@ -4460,6 +4470,26 @@ class TopicUpdateOptions final {
     }
 
     /**
+     * @brief Returns the mode this update switches the geo topic to.
+     * @return Requested mode, or `std::nullopt` when this update keeps it.
+     */
+    [[nodiscard]] std::optional<::iggy::GeoMode> GeoMode() const noexcept { return geo_mode_; }
+
+    /**
+     * @brief Switches how the geo topic writes its messages.
+     * @param geo_mode Mode to switch to.
+     * @return Reference to this options object.
+     * @note The server switches only between GeoMode::Geo and
+     *       GeoMode::GeoTiered, and the topic stays Durability::Persisted.
+     *       It refuses any other change of mode, and a mode on a normal topic, with
+     *       InvalidOptionValue. A mode cannot be reset.
+     */
+    TopicUpdateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
+        geo_mode_ = geo_mode;
+        return *this;
+    }
+
+    /**
      * @brief Returns the requested read cache size of the topic.
      * @return Bytes to apply, or `std::nullopt` when this update leaves it
      *         unchanged.
@@ -4583,6 +4613,7 @@ class TopicUpdateOptions final {
     std::optional<::iggy::Expiry> local_retention_age_;
     std::optional<::iggy::MaxTopicSize> local_retention_size_;
     detail::GeoTopicDurations geo_durations_;
+    std::optional<::iggy::GeoMode> geo_mode_;
     detail::TopicReadCache read_cache_;
     std::map<std::string, std::string> raw_;
     std::set<TopicOptionKey> reset_;

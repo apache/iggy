@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.SystemClient;
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.serde.BytesDeserializer;
@@ -129,6 +130,22 @@ public class SystemTcpClient implements SystemClient {
                 connection().send(CommandCode.System.GET_CLUSTER_METADATA.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readClusterMetadata(response);
+                    } finally {
+                        response.release();
+                    }
+                });
+    }
+
+    @Override
+    public CompletableFuture<ClusterIdentity> getClusterIdentity() {
+        var payload = Unpooled.EMPTY_BUFFER;
+
+        log.debug("Getting cluster identity");
+
+        return AsyncTcpConnection.mapResponse(
+                connection().send(CommandCode.System.GET_CLUSTER_IDENTITY.getValue(), payload), response -> {
+                    try {
+                        return BytesDeserializer.readClusterIdentity(response);
                     } finally {
                         response.release();
                     }

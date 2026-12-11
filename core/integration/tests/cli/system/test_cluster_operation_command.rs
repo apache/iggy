@@ -147,7 +147,7 @@ impl TestClusterOperationCmd {
         let executing = if quiet {
             String::new()
         } else {
-            format!("Executing cancel cluster admission: {operation_id}\n")
+            format!("Executing cancel cluster operation {operation_id}\n")
         };
         let request_id = stdout
             .strip_prefix(&format!("{executing}{RETRY_PREFIX}"))
@@ -160,7 +160,7 @@ impl TestClusterOperationCmd {
         assert_ne!(request_id, self.cancel_request_id());
         assert!(
             stderr.contains(&format!(
-                "Problem cancelling cluster admission: {operation_id}"
+                "Problem cancelling cluster operation {operation_id}"
             )),
             "{stderr}"
         );
@@ -256,7 +256,7 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                 assert_eq!(
                     stdout,
                     format!(
-                        "Executing cancel cluster admission: {operation_id}\n\
+                        "Executing cancel cluster operation {operation_id}\n\
                          {RETRY_PREFIX}{request_id}\n\
                          Cluster admission {operation_id} cancelled\n"
                     )
@@ -271,7 +271,7 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                 assert_eq!(
                     stdout,
                     format!(
-                        "Executing cancel cluster admission: {operation_id}\n\
+                        "Executing cancel cluster operation {operation_id}\n\
                          {RETRY_PREFIX}{}\n\
                          Cluster admission {operation_id} cancelled, cancelled before\n",
                         self.cancel_request_id()

@@ -224,7 +224,17 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         })
         .find_map(|action| match action {
             VsrAction::SendStartViewChange { view, .. } => Some(view),
-            _ => None,
+            VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
         })
         .expect("the receiver may elect after unanswered probes");
     let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
@@ -271,6 +281,8 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,

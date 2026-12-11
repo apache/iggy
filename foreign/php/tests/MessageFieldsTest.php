@@ -278,6 +278,15 @@ final class MessageFieldsTest extends TestCase
         self::assertLessThanOrEqual($after, $message->originTimestamp());
     }
 
+    #[TestDox('An empty message polls back with an empty payload and a zero length')]
+    public function testEmptyMessageRoundTrip(): void
+    {
+        [$message] = $this->sendAndPoll(new_client(), [new SendMessage('')]);
+
+        assert_same('', $message->payload());
+        assert_same(0, $message->length());
+    }
+
     private function sendAndPoll(IggyClient $client, array $messages): array
     {
         $stream = unique_name('fields-stream');

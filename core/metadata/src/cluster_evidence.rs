@@ -16,25 +16,41 @@
 // under the License.
 
 use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachability};
+use iggy_common::StorageIncarnation;
 
 /// What shard 0 of a node observes of the metadata group, for the membership
 /// reads. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterEvidence {
+    /// The cluster id of the metadata group, 0 on a node without consensus.
     pub cluster_id: u128,
     /// The node that observed.
     pub observer: u8,
+    /// The role of the observer in the metadata group, as it sees it.
     pub observer_role: WireObserverRole,
+    /// The metadata view the observation belongs to.
     pub metadata_view: u32,
+    /// The epoch of the metadata group configuration.
     pub configuration_epoch: u64,
+    /// One entry per node the observer has evidence of. Only the primary
+    /// observes its peers. Any other observer lists only itself, and a node
+    /// without consensus lists none.
     pub nodes: Vec<NodeEvidence>,
+    /// Activation generation, node slot and disk whose readiness is outstanding.
+    pub activation_readiness_blocker: Option<(u64, u8, StorageIncarnation)>,
 }
 
 /// What the observer saw of one node in `metadata_view`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeEvidence {
+    /// The node this evidence is about.
     pub node: u8,
+    /// Whether the observer reaches the node: reachable only on fresh
+    /// evidence of the observed view, unknown on stale or missing evidence.
     pub reachability: WireReachability,
+    /// Whether the node reported itself ready and the observer reaches it.
+    /// Always false in the entry that an observer without peer observations
+    /// lists for itself.
     pub ready: bool,
     /// `NO_ANSWER_AGE` without an answer in the observed view.
     pub answer_age_us: u64,
@@ -70,6 +86,7 @@ mod tests {
                 seen(2, WireReachability::Unknown, 900),
                 seen(0, WireReachability::Reachable, 10),
             ],
+            activation_readiness_blocker: None,
         };
 
         assert_eq!(

@@ -21,10 +21,11 @@ use crate::state_transfer::PartitionTransferSession;
 use crate::types::RepairSession;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
+use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::{BatchHeader, decode_prepare_batch};
+use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ where
         self.repair.as_deref()
     }
 
+    /// The open repair session, mutable. `None` while no repair runs.
     // A match, because the const `note_repair_floor` calls this and
     // `Option::as_deref_mut` is not a const fn yet.
     pub const fn repair_mut(&mut self) -> Option<&mut RepairSession> {
@@ -116,6 +118,7 @@ where
         self.transfer.as_deref()
     }
 
+    /// The open transfer session, mutable. See [`Self::transfer`].
     pub fn transfer_mut(&mut self) -> Option<&mut PartitionTransferSession> {
         self.transfer.as_deref_mut()
     }
@@ -218,39 +221,86 @@ where
 
     /// Install this topic's runtime knobs, as resolved at topic admission.
     /// Unset fields keep the shard-wide configured values.
+    ///
+    /// The partition of a linked shadow topic takes its log from the link,
+    /// see [`Self::set_linked`], so every build of it calls this before the
+    /// partition opens its WAL and restores its offsets.
     pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
         self.runtime_options = runtime_options;
+        self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
     }
 
-    /// Make this a partition that places its batches, as the topic's runtime
-    /// options do. Call it before the partition opens its WAL and takes its
-    /// first prepare: its segments hold one kind of batch for good.
+    /// Set whether this partition's next send places its batch. A live
+    /// partition takes the change: every batch it already holds keeps its
+    /// shape, and the first batch of the other shape starts the next
+    /// segment. A partition that places its batches keeps the long-term
+    /// log, so `true` makes it one for good.
     pub const fn set_places_batches(&mut self, places_batches: bool) {
         self.runtime_options.places_batches = places_batches;
+        if places_batches {
+            self.runtime_options.long_term_log = true;
+        }
     }
 
-    /// Whether this partition places its batches: a message prepare carries
-    /// the batch header and where the messages sit in the object store, not
-    /// the messages. A partition that follows another cluster's log takes no
-    /// batch at all, whatever its topic's options say.
+    /// Whether this partition's next send places its batch: a message
+    /// prepare carries the batch header and where the messages sit in the
+    /// object store, not the messages. A partition that follows another
+    /// cluster's log takes no batch at all, whatever its topic's options say.
+    ///
+    /// Only what the next send is depends on it. What the partition may hold
+    /// is [`Self::keeps_long_term_log`].
     #[must_use]
     pub const fn places_batches(&self) -> bool {
         self.runtime_options.places_batches && self.peer_log.is_none()
     }
 
-    /// The batch header of a message prepare this replica did not stamp,
-    /// checked in full. The prepare must carry what this partition's segments
-    /// hold: the whole batch, or a placed one.
+    /// Whether this partition keeps the long-term log: it holds batches of
+    /// either shape, rewrites its sealed segments into long-term segments
+    /// and publishes the manifest. A partition of this cluster's geo topic
+    /// in the `geo` or the `geo_tiered` mode does, whatever its current
+    /// mode. One that follows another cluster's log does not.
+    #[must_use]
+    pub const fn keeps_long_term_log(&self) -> bool {
+        self.runtime_options.keeps_long_term_log() && self.peer_log.is_none()
+    }
+
+    /// What the WAL segments of this partition hold. Fixed by what the
+    /// partition is, never by its current mode, since the layout is chosen
+    /// when the WAL opens.
+    #[must_use]
+    pub const fn segment_bodies(&self) -> SegmentBodies {
+        if self.keeps_long_term_log() {
+            SegmentBodies::Either
+        } else {
+            SegmentBodies::Whole
+        }
+    }
+
+    /// Whether this partition may hold a batch of the shape `placed`. A
+    /// partition that keeps the long-term log holds both, any other one
+    /// only whole batches.
+    #[must_use]
+    pub const fn holds_batches_of(&self, placed: bool) -> bool {
+        !placed || self.keeps_long_term_log()
+    }
+
+    /// The batch of a message prepare this replica did not stamp, checked in
+    /// full. The prepare must carry what this partition's segments may hold:
+    /// the whole batch, or a placed one. It must come from where this partition's
+    /// log does: a link, or the clients of this cluster.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
-    ) -> Result<BatchHeader, IggyError> {
+    ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
-        if batch.placement.is_some() != self.places_batches() || self.peer_log.is_some() {
+        if !self.holds_batches_of(batch.placement.is_some())
+            || self.peer_log.is_some()
+            || batch.linked.is_some() != self.linked
+        {
             return Err(IggyError::CannotAppendMessage);
         }
-        Ok(batch.header)
+        Ok(batch)
     }
 
     /// A replica whose materialization is missing lost the prepares it
@@ -269,15 +319,18 @@ where
         self.durability().is_persisted() && self.consumer_offset_durability().is_persisted()
     }
 
+    /// The topic options this partition runs with.
     #[must_use]
     pub const fn runtime_options(&self) -> TopicRuntimeOptions {
         self.runtime_options
     }
 
+    /// Set the at-rest encryptor of the stream, `None` for a plaintext one.
     pub fn set_encryptor(&mut self, encryptor: Option<Arc<EncryptorKind>>) {
         self.encryptor = encryptor;
     }
 
+    /// The at-rest encryptor of the stream, `None` for a plaintext one.
     #[must_use]
     pub const fn encryptor(&self) -> Option<&Arc<EncryptorKind>> {
         self.encryptor.as_ref()
@@ -292,7 +345,7 @@ where
     /// Microseconds past a segment's first batch at which a batch starts the
     /// next one, shared by materialization and the WAL. `None` rolls by size.
     #[must_use]
-    pub fn effective_segment_max_age(&self) -> Option<u64> {
+    pub const fn effective_segment_max_age(&self) -> Option<u64> {
         self.runtime_options.effective_segment_max_age()
     }
 
@@ -302,6 +355,8 @@ where
         self.runtime_options.durability
     }
 
+    /// The stable-storage requirement for an explicit consumer offset store
+    /// or delete.
     #[must_use]
     pub const fn consumer_offset_durability(&self) -> iggy_common::Durability {
         self.runtime_options.consumer_offset_durability

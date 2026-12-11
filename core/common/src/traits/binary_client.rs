@@ -18,8 +18,9 @@
 use crate::{BinaryTransport, Client};
 use async_trait::async_trait;
 
-/// A client that can send and receive binary messages. It also exposes the
-/// sealed [`VsrSessionControl`](crate::VsrSessionControl) for the SDK's
+/// A client that can send and receive binary messages.
+///
+/// It also exposes the sealed [`VsrSessionControl`](crate::VsrSessionControl) for the SDK's
 /// login/logout flows; that surface stays out of [`BinaryTransport`] so
 /// external `&dyn BinaryTransport` consumers can't touch consensus session
 /// state.

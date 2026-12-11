@@ -179,6 +179,21 @@ components:
     tasks:
       - "test-storage-compat"
 
+  rust-scaling-compat:
+    depends_on:
+      - "rust-storage-compat"
+      - "rust-sdk"
+      - "rust-object-store"
+    paths:
+      - "core/message_bus/**"
+      - "core/integration/tests/cluster/**"
+      - "core/integration/tests/server/geo_grow_partitions_fs.rs"
+      - "core/integration/tests/server/mod.rs"
+      - "core/integration/tests/server/raw_tcp.rs"
+      - "scripts/ci/scaling-compat.sh"
+    tasks:
+      - "test-scaling-compat"
+
   # Standalone simulation tool, does NOT affect server binary or foreign SDKs.
   # Split from rust-cluster to avoid triggering SDK tests on simulator-only changes.
   rust-simulator:
@@ -373,8 +388,6 @@ components:
       - "scripts/run-bdd-tests.sh"
       - "bdd/docker-compose.yml"
       - "bdd/docker-compose.server.yml"
-      - "bdd/docker-compose.cluster.yml"
-      - "bdd/docker-compose.no-quorum.yml"
       - "bdd/docker-compose.coverage.yml"
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.
@@ -510,7 +523,7 @@ components:
       - "ci-infrastructure"
     paths:
       - "bdd/php/**"
-      - "bdd/scenarios/basic_messaging.feature"
+      - "bdd/scenarios/raw_command.feature"
       - "bdd/scenarios/deferred_polling.feature"
     tasks: ["bdd-php"]
 

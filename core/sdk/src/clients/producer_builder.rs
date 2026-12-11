@@ -24,17 +24,22 @@ use iggy_common::{
 };
 use std::sync::Arc;
 
+/// How an [`IggyProducer`] sends. It keeps its mode for its lifetime.
 pub enum SendMode {
+    /// Each send writes from the calling task and returns the confirmations of the server.
     Direct(DirectConfig),
+    /// Each send queues its batch on a background dispatcher, which writes it later.
     Background(BackgroundConfig),
 }
 
 impl Default for SendMode {
     fn default() -> Self {
-        SendMode::Direct(DirectConfig::builder().build())
+        Self::Direct(DirectConfig::builder().build())
     }
 }
 
+/// Builds an [`IggyProducer`]. Get one from
+/// [`IggyClient::producer`](crate::prelude::IggyClient::producer).
 pub struct IggyProducerBuilder {
     client: IggyRwLock<ClientWrapper>,
     stream: Identifier,
@@ -55,7 +60,6 @@ pub struct IggyProducerBuilder {
 }
 
 impl IggyProducerBuilder {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         client: IggyRwLock<ClientWrapper>,
         stream: Identifier,
@@ -86,16 +90,19 @@ impl IggyProducerBuilder {
     }
 
     /// Sets the stream identifier.
+    #[must_use]
     pub fn stream(self, stream: Identifier) -> Self {
         Self { stream, ..self }
     }
 
     /// Sets the topic identifier.
+    #[must_use]
     pub fn topic(self, topic: Identifier) -> Self {
         Self { topic, ..self }
     }
 
     /// Sets the encryptor for encrypting the messages' payloads.
+    #[must_use]
     pub fn encryptor(self, encryptor: Arc<EncryptorKind>) -> Self {
         Self {
             encryptor: Some(encryptor),
@@ -104,6 +111,7 @@ impl IggyProducerBuilder {
     }
 
     /// Clears the encryptor for encrypting the messages' payloads.
+    #[must_use]
     pub fn without_encryptor(self) -> Self {
         Self {
             encryptor: None,
@@ -112,6 +120,7 @@ impl IggyProducerBuilder {
     }
 
     /// Sets the partitioning strategy for messages.
+    #[must_use]
     pub fn partitioning(self, partitioning: Partitioning) -> Self {
         Self {
             partitioning: Some(partitioning),
@@ -120,6 +129,7 @@ impl IggyProducerBuilder {
     }
 
     /// Clears the partitioning strategy.
+    #[must_use]
     pub fn without_partitioning(self) -> Self {
         Self {
             partitioning: None,
@@ -128,6 +138,7 @@ impl IggyProducerBuilder {
     }
 
     /// Sets the partitioner for messages.
+    #[must_use]
     pub fn partitioner(self, partitioner: Arc<dyn Partitioner>) -> Self {
         Self {
             partitioner: Some(partitioner),
@@ -136,6 +147,7 @@ impl IggyProducerBuilder {
     }
 
     /// Clears the partitioner.
+    #[must_use]
     pub fn without_partitioner(self) -> Self {
         Self {
             partitioner: None,
@@ -144,6 +156,7 @@ impl IggyProducerBuilder {
     }
 
     /// Creates the stream if it does not exist - requires user to have the necessary permissions.
+    #[must_use]
     pub fn create_stream_if_not_exists(self) -> Self {
         Self {
             create_stream_if_not_exists: true,
@@ -152,6 +165,7 @@ impl IggyProducerBuilder {
     }
 
     /// Does not create the stream if it does not exist.
+    #[must_use]
     pub fn do_not_create_stream_if_not_exists(self) -> Self {
         Self {
             create_stream_if_not_exists: false,
@@ -160,6 +174,7 @@ impl IggyProducerBuilder {
     }
 
     /// Creates the topic if it does not exist - requires user to have the necessary permissions.
+    #[must_use]
     pub fn create_topic_if_not_exists(
         self,
         partitions_count: u32,
@@ -178,6 +193,7 @@ impl IggyProducerBuilder {
     /// Sets message durability for an automatically created topic.
     /// Defaults to Replicated. `Durability::Persisted` also provides stable
     /// storage and crash-safe retry receipts.
+    #[must_use]
     pub fn topic_durability(self, durability: Durability) -> Self {
         Self {
             topic_durability: durability,
@@ -186,6 +202,7 @@ impl IggyProducerBuilder {
     }
 
     /// Does not create the topic if it does not exist.
+    #[must_use]
     pub fn do_not_create_topic_if_not_exists(self) -> Self {
         Self {
             create_topic_if_not_exists: false,
@@ -205,6 +222,7 @@ impl IggyProducerBuilder {
     /// every consumer of the topic first. See [`IggyProducer`].
     ///
     /// [`next_producer_id`]: iggy_common::MessageClient::next_producer_id
+    #[must_use]
     pub fn idempotent(self) -> Self {
         Self {
             idempotent: true,
@@ -213,6 +231,7 @@ impl IggyProducerBuilder {
     }
 
     /// Turns off the idempotent mode, the default.
+    #[must_use]
     pub fn without_idempotence(self) -> Self {
         Self {
             idempotent: false,
@@ -223,6 +242,7 @@ impl IggyProducerBuilder {
     /// Sets the producer to use direct message sending.
     /// This mode sends from the calling task without buffering between calls.
     /// `DirectConfig::linger_time` can delay a call before its requests are sent.
+    #[must_use]
     pub fn direct(mut self, config: DirectConfig) -> Self {
         self.mode = SendMode::Direct(config);
         self
@@ -230,11 +250,15 @@ impl IggyProducerBuilder {
 
     /// Sets the producer to use background message sending.
     /// This mode buffers messages and sends them in the background.
+    #[must_use]
     pub fn background(mut self, config: BackgroundConfig) -> Self {
         self.mode = SendMode::Background(config);
         self
     }
 
+    /// Builds the producer. It does not talk to the server: await
+    /// [`IggyProducer::init`] before the first send.
+    #[must_use]
     pub fn build(self) -> IggyProducer {
         IggyProducer::new(
             self.client,

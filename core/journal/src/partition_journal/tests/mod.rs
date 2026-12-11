@@ -42,6 +42,7 @@ use std::os::unix::fs::MetadataExt;
 
 mod aged_segments;
 mod frontier_slots;
+mod linked_gaps;
 mod owned_segments;
 mod placed_segments;
 mod references;
@@ -341,7 +342,7 @@ async fn given_an_installed_checkpoint_body_outside_its_segment_when_writing_it_
             },
             (4 * BODY_BYTES) as u64,
             None,
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();

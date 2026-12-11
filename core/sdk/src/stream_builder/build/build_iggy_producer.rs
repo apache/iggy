@@ -39,7 +39,7 @@ use tracing::{error, trace};
 /// This function will create a new `IggyProducer` with the given `IggyClient` and `IggyProducerConfig`.
 /// The `IggyProducerConfig` fields are used to configure the `IggyProducer`.
 ///
-pub(crate) async fn build_iggy_producer(
+pub async fn build_iggy_producer(
     client: &IggyClient,
     config: &IggyProducerConfig,
 ) -> Result<IggyProducer, IggyError> {

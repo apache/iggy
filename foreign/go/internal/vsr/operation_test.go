@@ -79,6 +79,7 @@ func TestOperationForCode_FallsBackToNonReplicated(t *testing.T) {
 		command.GetSnapshotFileCode,
 		command.GetClusterMetadataCode,
 		command.GetMetadataChangesCode,
+		command.GetClusterIdentityCode,
 		command.PollMessagesCode,
 		command.GetOffsetCode,
 		command.GetStreamCode,

@@ -20,9 +20,9 @@ use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
-    Client, ClusterMutation, ClusterNodeId, ClusterRequestId, EvacuateClusterNode,
-    MaintainClusterNode, MoveClusterPartition, PromoteMetadataVoters, RedistributeClusterNodes,
-    RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, Client, ClusterMutation, ClusterNodeId, ClusterRequestId, EvacuateClusterNode,
+    IggyError, MaintainClusterNode, MoveClusterPartition, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use tracing::{Level, event};
 
@@ -69,6 +69,15 @@ pub enum ClusterPlacement {
         /// Voter that leads the target configuration first.
         primary_node: ClusterNodeId,
     },
+    /// Activate a release behavior level using the caller's original revision.
+    ActivateRelease {
+        /// Level currently selected by the cluster.
+        source_level: u32,
+        /// Level to activate for the frozen groups.
+        target_level: u32,
+        /// Revision from the caller's original attempt.
+        expected_revision: u64,
+    },
 }
 
 /// Start a placement operation using the current membership revision.
@@ -92,47 +101,14 @@ impl PlaceClusterPartitionsCmd {
             quiet_mode,
         }
     }
-}
 
-#[async_trait]
-impl CliCommand for PlaceClusterPartitionsCmd {
-    fn explain(&self) -> String {
-        match &self.placement {
-            ClusterPlacement::Move {
-                stream_id,
-                topic_id,
-                partition_id,
-                ..
-            } => format!("move cluster partition: {stream_id}/{topic_id}/{partition_id}"),
-            ClusterPlacement::Evacuate(node_id) => format!("evacuate cluster node: {node_id}"),
-            ClusterPlacement::Redistribute(node_ids) => {
-                format!("redistribute onto cluster nodes: {node_ids:?}")
-            }
-            ClusterPlacement::Replace {
-                node_id,
-                spare_node_id,
-            } => format!("replace cluster node {node_id} with {spare_node_id}"),
-            ClusterPlacement::Maintain(node_id) => format!("maintain cluster node: {node_id}"),
-            ClusterPlacement::PromoteVoters { nodes, .. } => {
-                format!("promote metadata voters: {nodes:?}")
-            }
-            ClusterPlacement::RemoveVoter { node, .. } => {
-                format!("remove metadata voter: {node}")
-            }
-        }
-    }
-
-    async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        let request_id = match self.request_id {
-            Some(id) => id,
-            None => ClusterRequestId::generate()?,
-        };
-        let expected_revision = cluster_revision(client).await?.revision;
-        print_result(
-            self.quiet_mode,
-            format_args!("Repeat a lost request with --request-id {request_id}"),
-        );
-        let committed: ClusterMutation = match self.placement.clone() {
+    async fn submit(
+        &self,
+        client: &dyn Client,
+        request_id: ClusterRequestId,
+        expected_revision: u64,
+    ) -> Result<ClusterMutation, IggyError> {
+        match self.placement.clone() {
             ClusterPlacement::Move {
                 stream_id,
                 topic_id,
@@ -205,6 +181,20 @@ impl CliCommand for PlaceClusterPartitionsCmd {
                     })
                     .await
             }
+            ClusterPlacement::ActivateRelease {
+                source_level,
+                target_level,
+                ..
+            } => {
+                client
+                    .activate_release(&ActivateRelease {
+                        request_id,
+                        expected_revision,
+                        source_level,
+                        target_level,
+                    })
+                    .await
+            }
             ClusterPlacement::RemoveVoter { node, primary_node } => {
                 client
                     .remove_metadata_voter(&RemoveMetadataVoter {
@@ -216,7 +206,71 @@ impl CliCommand for PlaceClusterPartitionsCmd {
                     .await
             }
         }
-        .with_context(|| format!("Problem starting to {}", self.explain()))?;
+    }
+}
+
+#[async_trait]
+impl CliCommand for PlaceClusterPartitionsCmd {
+    fn explain(&self) -> String {
+        match &self.placement {
+            ClusterPlacement::Move {
+                stream_id,
+                topic_id,
+                partition_id,
+                ..
+            } => format!("move cluster partition: {stream_id}/{topic_id}/{partition_id}"),
+            ClusterPlacement::Evacuate(node_id) => format!("evacuate cluster node: {node_id}"),
+            ClusterPlacement::Redistribute(node_ids) => {
+                format!("redistribute onto cluster nodes: {node_ids:?}")
+            }
+            ClusterPlacement::Replace {
+                node_id,
+                spare_node_id,
+            } => format!("replace cluster node {node_id} with {spare_node_id}"),
+            ClusterPlacement::Maintain(node_id) => format!("maintain cluster node: {node_id}"),
+            ClusterPlacement::PromoteVoters { nodes, .. } => {
+                format!("promote metadata voters: {nodes:?}")
+            }
+            ClusterPlacement::RemoveVoter { node, .. } => {
+                format!("remove metadata voter: {node}")
+            }
+            ClusterPlacement::ActivateRelease {
+                source_level,
+                target_level,
+                ..
+            } => {
+                format!("activate release behavior {source_level} to {target_level}")
+            }
+        }
+    }
+
+    async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
+        let request_id = match self.request_id {
+            Some(id) => id,
+            None => ClusterRequestId::generate()?,
+        };
+        let expected_revision = if let ClusterPlacement::ActivateRelease {
+            expected_revision, ..
+        } = self.placement
+        {
+            print_result(
+                self.quiet_mode,
+                format_args!(
+                    "Repeat a lost request with --request-id {request_id} --expected-revision {expected_revision}"
+                ),
+            );
+            expected_revision
+        } else {
+            print_result(
+                self.quiet_mode,
+                format_args!("Repeat a lost request with --request-id {request_id}"),
+            );
+            cluster_revision(client).await?.revision
+        };
+        let committed = self
+            .submit(client, request_id, expected_revision)
+            .await
+            .with_context(|| format!("Problem starting to {}", self.explain()))?;
 
         print_mutation(&committed);
         Ok(())

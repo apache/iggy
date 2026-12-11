@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use super::*;
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
@@ -27,7 +32,7 @@ use crate::stm::segment::tests::{encode_files, every_stream, folded, snapshot_it
 use crate::stm::snapshot::Snapshotable;
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
-use crate::stm::stream::{Streams, TruncatePartitionRequest};
+use crate::stm::stream::{Streams, Topic, TruncatePartitionRequest};
 use iggy_binary_protocol::WireOptions;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -601,6 +606,11 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
         read_cache_of(4, Some(64 * MIB), Some(0)),
         growth(4, 5, 2),
         restore_batch(RETIRED_REVISION, 5, 2),
+        ShadowTopicRequest::FollowSuccessor {
+            source: source(),
+            successor: SUCCESSOR_CLUSTER,
+        },
+        geo_mode_of(4, GeoMode::GeoTiered),
     ];
     for request in requests {
         let bytes = request.to_bytes();
@@ -736,11 +746,8 @@ fn given_an_adopted_topic_when_adopted_again_should_change_nothing() {
 #[test]
 fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_its_modes_durability()
  {
-    for (geo_mode, durability) in [
-        (GeoMode::Geo, Durability::Persisted),
-        (GeoMode::GeoTiered, Durability::Replicated),
-    ] {
-        let expected = ([durability; 2], [durability; 2]);
+    for geo_mode in [GeoMode::Geo, GeoMode::GeoTiered, GeoMode::GeoLink] {
+        let expected = ([Durability::Persisted; 2], [Durability::Persisted; 2]);
         let mut inner = StreamsInner::new();
         let create = ShadowTopicRequest::CreateStream {
             source: source(),
@@ -786,6 +793,94 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
             "restored {geo_mode:?}"
         );
     }
+}
+
+fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
+    let ShadowTopicRequest::AdoptTopic {
+        target,
+        create,
+        retention,
+        ..
+    } = adoption(stream_id, 2)
+    else {
+        unreachable!()
+    };
+    ShadowTopicRequest::AdoptTopic {
+        target,
+        create,
+        retention,
+        geo_mode,
+    }
+}
+
+#[test]
+fn given_an_adoption_in_each_mode_when_encoded_should_decode_to_the_same_mode_and_refuse_an_unknown_code()
+ {
+    for (geo_mode, code) in [
+        (GeoMode::Geo, 0),
+        (GeoMode::GeoTiered, 1),
+        (GeoMode::GeoLink, 2),
+    ] {
+        let request = adoption_in(4, geo_mode);
+        let bytes = request.to_bytes();
+        assert_eq!(bytes.last(), Some(&code), "{geo_mode}");
+        assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
+    }
+    let mut unknown = adoption_in(4, GeoMode::GeoLink).to_bytes().to_vec();
+    *unknown.last_mut().unwrap() = 3;
+    assert!(ShadowTopicRequest::decode_from(&unknown).is_err());
+}
+
+#[test]
+fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_delete_its_objects()
+{
+    let mut inner = StreamsInner::new();
+    let create = ShadowTopicRequest::CreateStream {
+        source: source(),
+        name: name(SHADOW_NAME),
+    };
+    assert_eq!(apply(&mut inner, 1, &create).code, 0);
+    let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
+    assert_eq!(
+        apply(&mut inner, 2, &adoption_in(stream_id, GeoMode::GeoLink)).code,
+        0
+    );
+
+    let check = |topic: &Topic, case: &str| {
+        let shadow = topic.shadow.expect("the topic is a shadow topic");
+        assert!(shadow.is_linked(), "{case}");
+        assert!(!topic.is_geo(), "{case}: stored as a normal topic");
+        assert!(!topic.skips_object_deletes(), "{case}");
+        assert!(topic.resolved.tiered_storage, "{case}");
+        let runtime = topic.resolved.runtime;
+        assert!(runtime.geo_link_shadow && runtime.tiered_storage, "{case}");
+        assert!(!runtime.geo_link_origin && !runtime.geo_topic, "{case}");
+        assert!(!runtime.places_batches, "{case}");
+        assert!(!runtime.awaits_topic_object(), "{case}");
+        assert_eq!(runtime.durability, Durability::Persisted, "{case}");
+        assert_eq!(
+            TopicCreateOptions::from_resource_options(&topic.options).tiered_storage,
+            Some(true),
+            "{case}: a read reports what the partitions run with"
+        );
+    };
+    check(
+        &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        "applied",
+    );
+    let snapshot = Streams::from(inner).to_snapshot();
+    let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+    check(
+        &restored.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        "restored",
+    );
+
+    let (inner, stream_id) = shadowed();
+    let followed = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
+    assert!(!followed.shadow.unwrap().is_linked());
+    assert!(followed.skips_object_deletes());
+    assert!(!followed.resolved.runtime.geo_link_shadow);
+    assert!(!followed.resolved.tiered_storage);
 }
 
 #[test]
@@ -1483,6 +1578,67 @@ fn given_a_retired_origin_when_a_queued_read_cache_update_applies_should_change_
     );
 }
 
+/// The operation that makes the shadow topic `PEER_TOPIC` in the stream
+/// `stream_id` report `geo_mode`.
+fn geo_mode_of(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
+    ShadowTopicRequest::SetGeoMode {
+        target: target(stream_id),
+        geo_mode,
+    }
+}
+
+fn geo_mode_in(inner: &StreamsInner, stream_id: u32) -> GeoMode {
+    inner.items[stream_id as usize].topics[PEER_TOPIC as usize]
+        .shadow
+        .unwrap()
+        .geo_mode
+}
+
+/// The peer switches its topic to `geo_tiered` and back. The shadow topic
+/// adopted as `geo` reports each mode, and announces the change.
+#[test]
+fn given_a_shadow_topic_when_its_peer_switches_the_mode_should_report_the_new_mode() {
+    let (mut inner, stream_id) = shadowed();
+    let topic_updated = |inner: &StreamsInner| {
+        let stream = &inner.items[stream_id as usize];
+        let body = topic_body(stream, &stream.topics[PEER_TOPIC as usize]).unwrap();
+        vec![AppliedChange::new(
+            &WireMetadataChange::TopicUpdated(body),
+            None,
+        )]
+    };
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+
+    let tiered = apply(&mut inner, 4, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!(tiered.code, 0);
+    assert_eq!(tiered.changes, topic_updated(&inner));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::GeoTiered);
+    let again = apply(&mut inner, 5, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!((again.code, again.changes), (0, Vec::new()));
+
+    let back = apply(&mut inner, 6, &geo_mode_of(stream_id, GeoMode::Geo));
+    assert_eq!(back.code, 0);
+    assert_eq!(back.changes, topic_updated(&inner));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+}
+
+/// A shadow topic that reads its peer's store never becomes one that holds
+/// a copy of the log, and a retired origin is followed no more.
+#[test]
+fn given_a_switch_to_geo_link_or_a_retired_origin_when_setting_the_mode_should_change_nothing() {
+    let (mut inner, stream_id) = shadowed();
+
+    let linked = apply(&mut inner, 4, &geo_mode_of(stream_id, GeoMode::GeoLink));
+    assert_eq!((linked.code, linked.changes), (0, Vec::new()));
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+
+    assert_eq!(apply(&mut inner, 5, &retirement(PEER)).code, 0);
+    let queued = apply(&mut inner, 6, &geo_mode_of(stream_id, GeoMode::GeoTiered));
+    assert_eq!(queued.code, u32::from(ShadowTopicResult::TopicNotFound));
+    assert_eq!(queued.changes, Vec::new());
+    assert_eq!(geo_mode_in(&inner, stream_id), GeoMode::Geo);
+}
+
 #[test]
 fn given_a_shadow_topic_when_its_peer_grows_should_add_the_next_partitions_under_its_revision() {
     let (mut inner, stream_id) = shadowed();
@@ -1728,4 +1884,103 @@ fn given_a_shadow_topic_when_its_read_cache_is_set_after_a_checkpoint_should_be_
     let set = read_cache_of(stream_id, Some(16 * MIB), Some(0));
 
     assert_next_checkpoint_holds_the_change(inner, &set);
+}
+
+const SUCCESSOR_CLUSTER: u128 = 0x0c0c_0c0c_0c0c_0c0c_0c0c_0c0c_0c0c_0c0c;
+const NEXT_CLUSTER: u128 = 0x0d0d;
+
+fn follow(predecessor: u128, successor: u128) -> ShadowTopicRequest {
+    ShadowTopicRequest::FollowSuccessor {
+        source: ShadowStream {
+            stream_id: 0,
+            cluster_uid: predecessor,
+            ..source()
+        },
+        successor,
+    }
+}
+
+fn shadow_sources(inner: &StreamsInner) -> Vec<(String, u128, u64)> {
+    inner
+        .items
+        .iter()
+        .filter_map(|(_, stream)| stream.shadow.as_ref())
+        .map(|shadow| (shadow.origin.clone(), shadow.cluster_uid, shadow.stream_id))
+        .collect()
+}
+
+#[test]
+fn given_shadow_streams_of_a_recovered_peer_when_following_its_successor_should_move_each_one_and_keep_its_topics()
+ {
+    let (mut inner, stream_id) = shadowed();
+    let other_stream = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            stream_id: PEER_STREAM + 1,
+            ..source()
+        },
+        name: name("__shadow_dc-b_refunds"),
+    };
+    assert_eq!(apply(&mut inner, 4, &other_stream).code, 0);
+    let foreign = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            origin: "dc-c".to_owned(),
+            ..source()
+        },
+        name: name("__shadow_dc-c_orders"),
+    };
+    assert_eq!(apply(&mut inner, 5, &foreign).code, 0);
+
+    assert_eq!(
+        apply(&mut inner, 6, &follow(PEER_CLUSTER, SUCCESSOR_CLUSTER)).code,
+        0
+    );
+
+    assert_eq!(
+        shadow_sources(&inner),
+        [
+            (PEER.to_owned(), SUCCESSOR_CLUSTER, PEER_STREAM),
+            (PEER.to_owned(), SUCCESSOR_CLUSTER, PEER_STREAM + 1),
+            ("dc-c".to_owned(), PEER_CLUSTER, PEER_STREAM),
+        ]
+    );
+    assert_eq!(
+        inner.recorded_cluster_uids(PEER),
+        BTreeSet::from([SUCCESSOR_CLUSTER])
+    );
+    let stream = &inner.items[stream_id as usize];
+    assert!(stream.topics.contains(PEER_TOPIC as usize));
+    assert_eq!(partition_ids(&inner, stream_id).len(), 2);
+
+    // A second recovery moves them on again, and a repeat changes nothing.
+    assert_eq!(
+        apply(&mut inner, 7, &follow(SUCCESSOR_CLUSTER, NEXT_CLUSTER)).code,
+        0
+    );
+    assert_eq!(
+        apply(&mut inner, 8, &follow(SUCCESSOR_CLUSTER, NEXT_CLUSTER)).code,
+        0
+    );
+    assert_eq!(
+        inner.recorded_cluster_uids(PEER),
+        BTreeSet::from([NEXT_CLUSTER])
+    );
+}
+
+#[test]
+fn given_a_shadow_stream_of_the_successor_already_when_following_it_should_change_nothing() {
+    let (mut inner, _) = shadowed();
+    let of_successor = ShadowTopicRequest::CreateStream {
+        source: ShadowStream {
+            cluster_uid: SUCCESSOR_CLUSTER,
+            ..source()
+        },
+        name: name("__shadow_dc-b_orders_2"),
+    };
+    assert_eq!(apply(&mut inner, 4, &of_successor).code, 0);
+    let before = shadow_sources(&inner);
+
+    let refused = apply(&mut inner, 5, &follow(PEER_CLUSTER, SUCCESSOR_CLUSTER));
+
+    assert_ne!(refused.code, 0);
+    assert_eq!(shadow_sources(&inner), before);
 }

@@ -141,6 +141,8 @@ pub enum Command {
     CommitReply = 35,
     /// A replication progress probe or reply, or a storage recovery probe or reply.
     PrepareProgress = 36,
+    /// A release activation challenge or reply on the current authenticated metadata link.
+    ActivationReadiness = 37,
 }
 
 // SAFETY: Command is #[repr(u8)] with no padding bytes.
@@ -154,13 +156,13 @@ unsafe impl NoUninit for Command {}
 #[expect(
     unsafe_code,
     reason = "`Command` is `#[repr(u8)]` with the contiguous discriminants 0 to \
-              `PrepareProgress`, and `is_valid_bit_pattern` accepts exactly that range"
+              `ActivationReadiness`, and `is_valid_bit_pattern` accepts exactly that range"
 )]
 unsafe impl CheckedBitPattern for Command {
     type Bits = u8;
 
     fn is_valid_bit_pattern(bits: &u8) -> bool {
-        *bits <= Self::PrepareProgress as u8
+        *bits <= Self::ActivationReadiness as u8
     }
 }
 
@@ -181,7 +183,7 @@ mod tests {
 
     #[test]
     fn replica_auth_commands_are_valid_bit_patterns() {
-        for command in 14u8..=36 {
+        for command in 14u8..=37 {
             let mut buf: AVec<u8, ConstAlign<16>> = AVec::new(16);
             buf.resize(256, 0);
             buf[60] = command;
@@ -189,7 +191,7 @@ mod tests {
         }
         let mut buf: AVec<u8, ConstAlign<16>> = AVec::new(16);
         buf.resize(256, 0);
-        buf[60] = 37;
+        buf[60] = 38;
         assert!(bytemuck::checked::try_from_bytes::<GenericHeader>(&buf).is_err());
     }
 }

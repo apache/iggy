@@ -54,7 +54,7 @@ final class SensitiveParameterTest extends TestCase
             'createStream' => ['createStream', 2, static fn (IggyClient $client, array $raw) => $client->createStream('never-sent', null, $raw, 'unexpected')],
             'updateStream' => ['updateStream', 3, static fn (IggyClient $client, array $raw) => $client->updateStream('never-sent', null, [], $raw, null, 'unexpected')],
             'createTopic' => ['createTopic', 14, static fn (IggyClient $client, array $raw) => $client->createTopic('never-sent', 'never-sent', 1, null, null, null, null, null, null, null, null, null, null, null, $raw, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
-            'updateTopic' => ['updateTopic', 6, static fn (IggyClient $client, array $raw) => $client->updateTopic('never-sent', 'never-sent', null, null, null, [], $raw, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
+            'updateTopic' => ['updateTopic', 6, static fn (IggyClient $client, array $raw) => $client->updateTopic('never-sent', 'never-sent', null, null, null, [], $raw, null, null, null, null, null, null, null, null, null, null, null, null, null, 'unexpected')],
             'createUser' => ['createUser', 4, static fn (IggyClient $client, array $raw) => $client->createUser('never-sent', 'never-sent', null, null, $raw, 'unexpected')],
             'updateUser' => ['updateUser', 3, static fn (IggyClient $client, array $raw) => $client->updateUser('never-sent', null, null, $raw, null, 'unexpected')],
         ];

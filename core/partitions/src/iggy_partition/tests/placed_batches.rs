@@ -23,6 +23,7 @@ use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
 
 mod backlog;
+mod both_shapes;
 mod bucket_reads;
 mod long_term;
 mod placement;
@@ -32,6 +33,7 @@ mod primaries;
 mod recovery;
 mod replicas;
 mod rewrites;
+mod whole_tail_mark;
 
 /// The placed batch of a one-message batch whose blob is the `index`-th one
 /// of the object `7`, with the offsets still to be stamped.
@@ -271,6 +273,22 @@ fn placed_client_request(
     server_common::send_messages::place_request(&admitted, placement).unwrap()
 }
 
+/// Store the manifest a pass of `partition` builds at `now`, as a store
+/// that takes it does. Returns the manifest, `None` when the pass started no
+/// publish.
+pub(super) fn store_manifest(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    now: IggyTimestamp,
+) -> Option<iggy_object_store::PartitionManifest> {
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now)?;
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        now,
+    );
+    Some(manifest)
+}
+
 /// A primary alone in its group, so a request commits without a backup.
 pub(super) async fn placing_primary() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
     let config = repair_config();
@@ -390,7 +408,7 @@ impl iggy_object_store::ObjectStore for SharedStore {
         key: &str,
         body: iggy_object_store::PutBody,
         options: &iggy_object_store::PutOptions,
-    ) -> Result<(), iggy_object_store::ObjectStoreError> {
+    ) -> Result<iggy_object_store::PutOutcome, iggy_object_store::ObjectStoreError> {
         self.0.put(key, body, options).await
     }
 
@@ -756,10 +774,10 @@ pub(super) async fn publish_manifest(
         super::remote_poll::layout(),
     );
     let now = partition.manifest_store_allowed_from(IggyTimestamp::now());
-    let (id, manifest, scope) = partition
+    let (id, manifest, base, scope) = partition
         .begin_manifest_publish(now)
         .expect("the manifest changed");
-    let outcome = publisher.publish(manifest, scope).await;
+    let outcome = publisher.publish(manifest, base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
 }
 

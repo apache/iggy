@@ -772,6 +772,20 @@ class TestSharedVectors:
             assert_option_error(refusal.value, "option_not_resettable")
 
     @pytest.mark.unit
+    def test_given_geo_mode_when_updating_should_take_it_and_refuse_reset_before_io(
+        self,
+    ):
+        """A mode is an update keyword, and a reset of it is refused."""
+        assert "geo_mode" in parameters(IggyClient.update_topic)
+
+        client = IggyClient("127.0.0.1:1")
+        with pytest.raises(
+            OptionError, match=ERROR_MESSAGES["option_not_resettable"]
+        ) as refusal:
+            client.update_topic(1, 2, reset=[OptionKey.GeoMode])
+        assert_option_error(refusal.value, "option_not_resettable")
+
+    @pytest.mark.unit
     def test_given_invalid_key_when_encoding_should_reject_before_network_io(
         self,
     ):

@@ -60,9 +60,13 @@ where
             .max(self.durable_offset_frontier.get())
     }
 
+    // A linked log reserves nothing. Its offsets are another cluster's, so a
+    // restart that lost a tail takes the same batches at the same offsets
+    // again.
     pub(super) const fn offset_range_is_reserved(&self, end_offset: u64) -> bool {
         self.consensus.replica_count() > 1
             || self.superblock.is_none()
+            || self.linked
             || self.durable_offset_reserved.get() > end_offset
     }
 
@@ -157,7 +161,6 @@ where
     }
 
     /// Write `intent` under `superblock_lock`. The caller owns the backoff gate.
-    #[allow(clippy::future_not_send)]
     async fn write_superblock_locked(&self, superblock: &Rc<SB>, intent: SuperblockIntent) -> bool {
         let _guard = self.superblock_lock.acquire().await;
         let state = self.superblock_state(intent);
@@ -298,7 +301,10 @@ where
             return;
         }
         let frontier = state.offset_frontier;
-        let reserved = if self.consensus.replica_count() == 1 && !self.durability().is_persisted() {
+        let reserved = if self.consensus.replica_count() == 1
+            && !self.durability().is_persisted()
+            && !self.linked
+        {
             state.offset_reserved
         } else {
             0
@@ -475,6 +481,11 @@ where
     /// # Panics
     /// If the retained image contains inconsistent retry protection.
     #[cfg(any(test, feature = "simulator"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "a retained image whose retry protection `install_watermarks` refuses is a \
+                  harness bug, and the `# Panics` section names it"
+    )]
     pub fn adopt_retained_log(&mut self, state: crate::RetainedPartitionState) {
         self.invalidate_poll_history();
         let crate::RetainedPartitionState {
@@ -534,11 +545,11 @@ where
         self.required_metadata_frontier = required_metadata_frontier;
         self.retirement_paid_through = retirement_paid_through;
         for (consumer_id, offset) in consumer_offsets {
-            self.consumer_offsets.borrow_mut().insert(
+            let _: Option<ConsumerOffset> = self.consumer_offsets.borrow_mut().insert(
                 consumer_id as usize,
                 ConsumerOffset::new(ConsumerKind::Consumer, consumer_id, offset, String::new()),
             );
-            self.durable_consumer_offsets.record_explicit(
+            let _: bool = self.durable_consumer_offsets.record_explicit(
                 ConsumerKind::Consumer,
                 consumer_id,
                 offset,
@@ -546,11 +557,11 @@ where
             );
         }
         for (group_id, offset) in consumer_group_offsets {
-            self.consumer_group_offsets.borrow_mut().insert(
+            let _: Option<ConsumerOffset> = self.consumer_group_offsets.borrow_mut().insert(
                 ConsumerGroupId(group_id as usize),
                 ConsumerOffset::new(ConsumerKind::ConsumerGroup, group_id, offset, String::new()),
             );
-            self.durable_consumer_offsets.record_explicit(
+            let _: bool = self.durable_consumer_offsets.record_explicit(
                 ConsumerKind::ConsumerGroup,
                 group_id,
                 offset,
@@ -558,7 +569,7 @@ where
             );
         }
         for (group_id, offset) in external_group_offsets {
-            self.durable_consumer_offsets.record_explicit(
+            let _: bool = self.durable_consumer_offsets.record_explicit(
                 ConsumerKind::ExternalGroup,
                 group_id,
                 offset,
@@ -601,7 +612,7 @@ where
             self.materialization_missing = true;
             self.ensure_materialization_recovery();
         } else if empty_wal {
-            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+            let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
         self.restore_recovered_log_view(&persistence, !empty_wal);
         if !self.materialization_missing && persistence.recovered_frontier() {
@@ -638,16 +649,18 @@ where
         self.materialization_missing = false;
         self.refresh_recovered_log_complete();
         self.consensus().set_recovery_election_allowed(true);
-        self.take_transfer();
+        let _: Option<crate::state_transfer::PartitionTransferSession> = self.take_transfer();
         if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
             self.consensus()
                 .set_state_transfer_stage(consensus::StateTransferStage::Idle);
         }
         if let Some(persistence) = &self.persistence {
-            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+            let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
     }
 
+    /// The committed offsets of `kind` by consumer id, as the durable offset
+    /// table holds them.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn retained_consumer_offsets(&self, kind: ConsumerKind) -> Vec<(u32, u64)> {
@@ -684,7 +697,7 @@ where
             if self.log.retire_back().is_none() {
                 break;
             }
-            self.stats.decrement_segments_count(1);
+            let _: u32 = self.stats.decrement_segments_count(1);
         }
         let tail = self
             .log
@@ -884,7 +897,6 @@ where
     /// the headroom the trigger had left, about half a lease, and doubles the
     /// write rate the default lease is sized for. Maxed against the append point
     /// so a ceiling that somehow fell behind still comes forward.
-    #[allow(clippy::future_not_send)]
     pub async fn extend_offset_reservation(&self) -> bool {
         let ceiling = self.durable_offset_reserved.get().max(self.mint_frontier());
         self.complete_superblock_intent(SuperblockIntent::Advance {
@@ -914,6 +926,7 @@ where
     ) -> Option<u64> {
         if message.header().operation != Operation::SendMessages
             || self.consensus.replica_count() > 1
+            || self.linked
         {
             return None;
         }
@@ -945,7 +958,6 @@ where
     ///
     /// The frontier is exclusive: `u64::MAX` cannot be covered. Saturating its
     /// successor would permit an offset that recovery could mint again.
-    #[allow(clippy::future_not_send)]
     #[must_use = "the bool is the fence verdict; dropping it lets the append escape unreserved"]
     pub async fn reserve_offsets_through(&self, end_offset: u64) -> bool {
         if self.offset_range_is_reserved(end_offset) {
@@ -977,7 +989,6 @@ where
     /// Minting performs no I/O and requires this exact range to be covered.
     /// Backoff keeps client retries from repeating atomic replacements on a
     /// failing disk while already-covered requests can continue.
-    #[allow(clippy::future_not_send)]
     #[must_use = "the bool is the fence verdict; dropping it lets the append escape unreserved"]
     pub(super) async fn reserve_offsets_through_retryable(
         &self,
@@ -1005,7 +1016,6 @@ where
 
     /// Check reservation coverage before direct sequencing or queue promotion.
     /// Pending retains the original request and reply in the bounded request queue.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn admit_reserved_send(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -1024,7 +1034,6 @@ where
     /// SDK recheck the leader and walk the roster, which finds no better node
     /// when the fault is this one's disk -- wasteful, but the weaker code would
     /// claim an unknown outcome for a request that provably has none.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn deny_unreserved_send(
         &self,
         header: &RoutedRequestHeader,

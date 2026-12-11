@@ -125,9 +125,14 @@ impl MetadataTransitionDriver {
     }
 
     async fn drive(&self, shard: &ServerShard, formation: &[ClusterNodeConfig]) {
-        let cluster = shard.plane.metadata().mux_stm.streams().cluster_state();
-        self.enforce_retirements(shard, &cluster);
-        self.advance(shard, &cluster, async |path, record| {
+        let occupants = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| retired_nodes::disk_occupants(&state.cluster));
+        self.enforce_retirements(shard, occupants);
+        self.advance(shard, async |path, record| {
             if self.recorded.borrow().is_none() {
                 metadata_bootstrap::record_formation(
                     path,
@@ -147,7 +152,6 @@ impl MetadataTransitionDriver {
     pub async fn advance<B, J, S, M, T, SB>(
         &self,
         shard: &IggyShard<B, J, S, M, T, SB>,
-        cluster: &ClusterState,
         persist: impl AsyncFnOnce(
             &Path,
             &MetadataBootstrap,
@@ -165,26 +169,28 @@ impl MetadataTransitionDriver {
             return;
         };
         let now = consensus.message_bus().monotonic_now();
-        let Some(record) = cluster.metadata_transitions.values().next_back() else {
+        let transition = metadata.mux_stm.streams().read(|state| {
+            let cluster = &state.cluster;
+            let record = cluster.metadata_transitions.values().next_back()?;
+            let local = LocalGroup {
+                primary: consensus.is_primary(),
+                storage_verified: metadata.applied_frontier().storage_verified(),
+                view: consensus.view(),
+                epoch: consensus.configuration_epoch(),
+                commit_min: consensus.commit_min(),
+                idle_head: consensus.pipeline_is_empty().then(|| consensus.sequencer().current_sequence()),
+                learners_hold_cut: match record.phase {
+                    BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self.learners_hold_cut(record, now, |node| metadata.learner_staged(node, cut_op)),
+                    _ => true,
+                },
+            };
+            let recover_storage = matches!(record.phase, BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op);
+            Some((record.operation_id, recover_storage, self.next_step(cluster, record, &local)))
+        });
+        let Some((operation_id, recover_storage, step)) = transition else {
             return;
         };
-        let local = LocalGroup {
-            primary: consensus.is_primary(),
-            storage_verified: metadata.applied_frontier().storage_verified(),
-            view: consensus.view(),
-            epoch: consensus.configuration_epoch(),
-            commit_min: consensus.commit_min(),
-            idle_head: consensus
-                .pipeline_is_empty()
-                .then(|| consensus.sequencer().current_sequence()),
-            learners_hold_cut: match record.phase {
-                BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self
-                    .learners_hold_cut(record, now, |node| metadata.learner_staged(node, cut_op)),
-                _ => true,
-            },
-        };
-        let operation_id = record.operation_id;
-        match self.next_step(cluster, record, &local) {
+        match step {
             MetadataStep::Idle => {}
             MetadataStep::Record(bootstrap) => match persist(&self.data_dir, &bootstrap).await {
                 Ok(()) => {
@@ -234,8 +240,7 @@ impl MetadataTransitionDriver {
                 configuration,
                 view,
             } => {
-                if matches!(record.phase, BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op)
-                {
+                if recover_storage {
                     consensus.begin_storage_recovery();
                 }
                 match consensus.enter_configuration_in_place(*configuration, view) {
@@ -427,8 +432,7 @@ impl MetadataTransitionDriver {
     /// disk that took the slot over is let in without a restart. Reads the file
     /// without an await: the reconciler publishes the bus mask after each write,
     /// so a read that raced a write is overwritten by it.
-    fn enforce_retirements(&self, shard: &ServerShard, cluster: &ClusterState) {
-        let occupants = retired_nodes::disk_occupants(cluster);
+    fn enforce_retirements(&self, shard: &ServerShard, occupants: Vec<(u8, StorageIncarnation)>) {
         if self.occupants.borrow().as_ref() == Some(&occupants) {
             return;
         }

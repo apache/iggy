@@ -62,7 +62,7 @@ where
     }
 
     #[must_use]
-    pub const fn has_remote_segments(&self) -> bool {
+    pub(crate) const fn has_remote_segments(&self) -> bool {
         self.remote_segments.is_some()
     }
 
@@ -131,7 +131,6 @@ where
     /// budget, whichever comes first. Remote segments make the list as long
     /// as total retention, so a snapshot that ran to the tail would cost a
     /// poll near the front of a long topic a clone per segment.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn build_poll_plan_within(
         &mut self,
         consumer: PollingConsumer,
@@ -144,29 +143,7 @@ where
         // commit). Also used below as the poll's high-water bound: this function
         // is fully synchronous, so the single load cannot drift mid-plan.
         let commit_offset = self.offsets().commit_offset;
-        let owner = match consumer {
-            PollingConsumer::ConsumerGroup(group_id, _) => {
-                self.consumer_group_owner(group_id as u64)
-            }
-            PollingConsumer::Consumer(..) => None,
-        };
-        let group_poll = match consumer {
-            PollingConsumer::ConsumerGroup(group_id, _) if owner.is_some() => Some(Arc::clone(
-                self.consumer_group_polls
-                    .entry(group_id as u64)
-                    .or_default(),
-            )),
-            _ => None,
-        };
-        let mut context = PollContext {
-            history: self.poll_history,
-            consumer,
-            auto_commit: args.auto_commit,
-            owner,
-            _group_poll: group_poll,
-            peer_first_segment: None,
-            peer_segments: None,
-        };
+        let mut context = self.poll_context(consumer, args.auto_commit);
         if !self.offset_space.committed_seeded || args.count == 0 {
             return PollPlan {
                 commit_offset,
@@ -178,10 +155,14 @@ where
         let query = match args.kind {
             PollingKind::Timestamp => MessageLookup::Timestamp {
                 timestamp: args.value,
+                first_offset: self.first_retained_offset(),
                 count: args.count,
                 ceiling: commit_offset,
             },
-            kind => {
+            kind @ (PollingKind::Offset
+            | PollingKind::First
+            | PollingKind::Last
+            | PollingKind::Next) => {
                 let start_offset = match kind {
                     PollingKind::Offset => args.value,
                     PollingKind::First => 0,
@@ -191,6 +172,10 @@ where
                         .map_or(0, |offset| offset + 1),
                     PollingKind::Timestamp => unreachable!(),
                 };
+                // A trim of the long-term log deletes the offsets up to its
+                // trim point, and the local segment it ends in still holds
+                // them on disk until a later trim passes its end.
+                let start_offset = start_offset.max(self.first_retained_offset());
                 if start_offset > commit_offset {
                     return PollPlan {
                         commit_offset,
@@ -209,18 +194,10 @@ where
         if args.auto_commit
             && let Ok(pending) = PendingConsumerOffsetCommit::try_from_polling_consumer(consumer, 0)
         {
-            let capacity = self.consumer_offset_capacity_for(pending.kind);
-            if !capacity.is_uncertain()
-                && !self.offset_key_exists(pending.kind, pending.consumer_id)
-            {
-                let map_count = self.consumer_offset_map_count(pending.kind);
-                if map_count >= capacity.limit() {
-                    self.reclaim_phantom_offsets(pending.kind, map_count);
-                }
-            }
+            self.reclaim_offset_room_for(pending);
         }
 
-        if self.places_batches() {
+        if self.keeps_long_term_log() && !self.polls_whole_tail(&query) {
             return PollPlan {
                 commit_offset,
                 context,
@@ -260,6 +237,75 @@ where
             };
         }
 
+        let tier = self.disk_poll_tier(
+            &mut context,
+            query,
+            args.count,
+            validate_checksum,
+            byte_budget,
+            read_settings,
+        );
+        PollPlan {
+            commit_offset,
+            context,
+            tier,
+        }
+    }
+
+    /// The admission inputs of a poll by `consumer`. A group poll also gets
+    /// the installed owner and, while one is installed, a hold on the
+    /// evidence that the group drained.
+    fn poll_context(&mut self, consumer: PollingConsumer, auto_commit: bool) -> PollContext {
+        let owner = match consumer {
+            PollingConsumer::ConsumerGroup(group_id, _) => {
+                self.consumer_group_owner(group_id as u64)
+            }
+            PollingConsumer::Consumer(..) => None,
+        };
+        let group_poll = match consumer {
+            PollingConsumer::ConsumerGroup(group_id, _) if owner.is_some() => Some(Arc::clone(
+                self.consumer_group_polls
+                    .entry(group_id as u64)
+                    .or_default(),
+            )),
+            PollingConsumer::ConsumerGroup(..) | PollingConsumer::Consumer(..) => None,
+        };
+        PollContext {
+            history: self.poll_history,
+            consumer,
+            auto_commit,
+            owner,
+            _group_poll: group_poll,
+            peer_first_segment: None,
+            peer_segments: None,
+        }
+    }
+
+    /// Reclaims the offset keys that no durable offset holds when a full map
+    /// leaves no room for the new key of the auto-commit `pending`.
+    fn reclaim_offset_room_for(&self, pending: PendingConsumerOffsetCommit) {
+        let capacity = self.consumer_offset_capacity_for(pending.kind);
+        if !capacity.is_uncertain() && !self.offset_key_exists(pending.kind, pending.consumer_id) {
+            let map_count = self.consumer_offset_map_count(pending.kind);
+            if map_count >= capacity.limit() {
+                self.reclaim_phantom_offsets(pending.kind, map_count);
+            }
+        }
+    }
+
+    /// The disk tier of a poll for `query`: the segments that the walk visits,
+    /// cut at `count` messages or `byte_budget` bytes, and a snapshot of the
+    /// resident journal tail. [`PollTier::Empty`] when a peer copy holds no
+    /// first segment yet.
+    fn disk_poll_tier(
+        &mut self,
+        context: &mut PollContext,
+        query: MessageLookup,
+        count: u32,
+        validate_checksum: bool,
+        byte_budget: usize,
+        read_settings: crate::remote_segments::ReadPolicy,
+    ) -> PollTier {
         let (start_segment, start_position, start_index_offset) = self.disk_poll_start(&query);
         // Cap resident sealed read handles: touch this poll's start segment so
         // the LRU keeps the hot set and drops the least-recently-used fd +
@@ -272,17 +318,9 @@ where
         // reuses (or fills) the cached fd; only a sealed one also resolves its
         // start byte from the shared sparse index.
         let object_prefix = self.read_prefix();
-        let walked = walked_segments(
-            &self.log.segments()[start_segment..],
-            args.count,
-            byte_budget,
-        );
+        let walked = walked_segments(&self.log.segments()[start_segment..], count, byte_budget);
         let Some((remote, walked)) = self.peer_copy_run(start_segment, walked) else {
-            return PollPlan {
-                commit_offset,
-                context,
-                tier: PollTier::Empty,
-            };
+            return PollTier::Empty;
         };
         if self.peer_log.is_some() {
             context.peer_first_segment = self
@@ -352,14 +390,10 @@ where
         // partition reference. Point-in-time, so immune to a concurrent commit
         // evicting the run just past the disk match.
         let resident_tail = self.resident_tail_snapshot();
-        PollPlan {
-            commit_offset,
-            context,
-            tier: PollTier::Disk {
-                disk,
-                query,
-                resident_tail,
-            },
+        PollTier::Disk {
+            disk,
+            query,
+            resident_tail,
         }
     }
 
@@ -390,6 +424,72 @@ where
     /// safe under a partition borrow.
     pub(crate) fn journal_get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
         self.log.journal().inner.get_sync(query)
+    }
+
+    /// The first offset a poll may read: past the trim point of the
+    /// long-term log on a partition that keeps one, the first offset
+    /// otherwise.
+    fn first_retained_offset(&self) -> u64 {
+        if !self.keeps_long_term_log() {
+            return 0;
+        }
+        self.long_term_trim_point()
+            .map_or(0, |trim_point| trim_point.saturating_add(1))
+    }
+
+    /// Whether a poll of a long-term partition starts in its local segments
+    /// and above every placed batch it holds, so the disk and journal tier
+    /// read it with their cached handles. Placed batches only the placed
+    /// read puts back together.
+    ///
+    /// A timestamp poll starts above them when every placed batch is stamped
+    /// before it, and in the local segments when no long-term segment that
+    /// starts below them holds a message stamped at or after it: local
+    /// retention may have removed those segments' local copies.
+    fn polls_whole_tail(&self, query: &MessageLookup) -> bool {
+        let Some(first) = self
+            .log
+            .segments()
+            .first()
+            .filter(|first| first.location == SegmentLocation::Local)
+        else {
+            return false;
+        };
+        match *query {
+            MessageLookup::Offset { offset, .. } => {
+                first.start_offset <= offset
+                    && self
+                        .newest_placed_offset()
+                        .is_none_or(|newest| newest < offset)
+            }
+            MessageLookup::Timestamp { timestamp, .. } => {
+                let long_term = self.long_term_segments();
+                let below =
+                    long_term.partition_point(|segment| segment.start_offset < first.start_offset);
+                self.newest_placed_timestamp()
+                    .is_none_or(|newest| newest < timestamp)
+                    && long_term[..below]
+                        .iter()
+                        .all(|segment| segment.max_timestamp < timestamp)
+            }
+        }
+    }
+
+    /// The last offset of the newest placed batch this partition took, in a
+    /// segment or in its journal, or past it: neither side forgets a batch
+    /// that leaves. `None` when it never took one.
+    pub(crate) fn newest_placed_offset(&self) -> Option<u64> {
+        self.log
+            .newest_placed_offset()
+            .max(self.log.journal().inner.newest_placed_offset())
+    }
+
+    /// The broker timestamp of the newest placed batch this partition took,
+    /// kept as [`Self::newest_placed_offset`] is.
+    pub(crate) fn newest_placed_timestamp(&self) -> Option<u64> {
+        self.log
+            .newest_placed_timestamp()
+            .max(self.log.journal().inner.newest_placed_timestamp())
     }
 
     /// What a poll of this partition reads when it places its batches: its
@@ -429,6 +529,7 @@ where
                 end_offset: segment.end_offset,
                 max_timestamp: segment.max_timestamp,
                 size: segment.size.as_bytes_u64(),
+                holds_placed: segment.holds_placed,
             })
             .collect();
         crate::placed_read::PlacedReadPlan {

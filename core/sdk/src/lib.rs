@@ -300,22 +300,33 @@
 //! [`foreign`]: https://github.com/apache/iggy/tree/master/foreign
 //! [`schema spec`]: https://iggy.apache.org/docs/server/schema/
 //! [`server command enum`]: https://github.com/apache/iggy/blob/3e27ebc8dd5dbf257b816993908dc0747c4f8849/core/server/src/binary/command.rs#L74
+/// The traits of a client that speaks the binary protocol, over TCP, QUIC or WebSocket.
 pub mod binary;
+/// Builds a client for the transport that a configuration or the CLI arguments name.
 pub mod client_provider;
+/// One type over the clients of all transports, and the address that each one is connected to.
 pub mod client_wrappers;
+/// `IggyClient` and the producers, consumers and readers that it builds.
 pub mod clients;
+/// Runs a handler on each message of a consumer.
 pub mod consumer_ext;
 mod diagnostic_events;
 mod driver;
+/// The client of the HTTP REST API.
 pub mod http;
 mod links;
 pub mod prelude;
+/// The client over QUIC.
 pub mod quic;
 pub mod session;
 mod session_owner;
+/// Builds a producer and a consumer from one configuration, and creates their stream and topic
+/// on request.
 pub mod stream_builder;
+/// The client over TCP, with TLS on request.
 pub mod tcp;
 mod vsr;
+/// The client over WebSocket.
 pub mod websocket;
 
 /// Rust SDK version sent in the login-register version prefix; must be this

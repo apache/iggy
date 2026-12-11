@@ -143,12 +143,14 @@ pub(super) fn keyed(trim_point: Option<u64>, segments: &[ManifestSegment]) -> Pa
     PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments
             .last()
             .map(|segment| segment.end_offset)
             .or(trim_point),
         trim_point,
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         segments: segments.to_vec(),
     }
 }
@@ -239,7 +241,11 @@ fn read_keys(calls: &[StoreCall]) -> Vec<&str> {
         .iter()
         .map(|call| match call {
             StoreCall::GetRange { key, .. } => key.as_str(),
-            other => panic!("the follower sent {other:?}"),
+            other @ (StoreCall::Put { .. }
+            | StoreCall::Head { .. }
+            | StoreCall::Delete { .. }
+            | StoreCall::List { .. }
+            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
         })
         .collect()
 }
