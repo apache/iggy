@@ -68,6 +68,7 @@ fn manifest(segments: u64) -> PartitionManifest {
     PartitionManifest {
         prefix: PEER_PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|segment| segment.end_offset),
         trim_point: None,
         segments_keyed_by_both_offsets: false,

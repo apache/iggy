@@ -937,6 +937,7 @@ impl RecoveryPlan {
                 &options,
             )
             .await
+            .map(drop)
     }
 
     /// The plan of `prefix` that `successor_cluster_uid` stored in its

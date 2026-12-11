@@ -580,9 +580,10 @@ struct TopicOptionsTests {
         #expect(explicit.localRetentionSize == .bytes(1 << 20))
     }
 
-    /// The type and mode travel as the server's canonical names. Both are
-    /// fixed at create, so an update refuses a reset before anything is sent.
-    @Test func topicTypeAndGeoModeAreCreateOnly() throws {
+    /// The type and mode travel as the server's canonical names. The type is
+    /// fixed at create and the mode is never reset, so an update refuses a
+    /// reset of either before anything is sent.
+    @Test func topicTypeAndGeoModeAreNeverReset() throws {
         let typeKey = TopicOptionKey.topicType.rawValue
         let modeKey = TopicOptionKey.geoMode.rawValue
         let defaults = try TopicCreateOptions().toResourceOptions()
@@ -595,9 +596,8 @@ struct TopicOptionsTests {
         #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geo).toResourceOptions()[modeKey] == .explicit("geo"))
         #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geoLink).toResourceOptions()[modeKey] == .explicit("geo_link"))
         #expect(GeoMode.allCases.map(\.rawValue) == ["geo", "geo_tiered", "geo_link"])
-        for key in [TopicOptionKey.topicType, .geoMode] {
-            #expect(throws: IggyError(.optionNotUpdatable)) { try TopicUpdateOptions(reset: [key]).toPatch() }
-        }
+        #expect(throws: IggyError(.optionNotUpdatable)) { try TopicUpdateOptions(reset: [.topicType]).toPatch() }
+        #expect(throws: IggyError(.optionNotResettable)) { try TopicUpdateOptions(reset: [.geoMode]).toPatch() }
     }
 
     /// The durations of a geo topic travel as whole microseconds. Zero is a

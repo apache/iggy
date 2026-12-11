@@ -21,7 +21,8 @@ use std::ops::Range;
 
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ManifestSegment, MemoryStore,
-    ObjectMeta, ObjectRange, PutBody, PutOptions, SEGMENT_HASH_LEN, TierScope, UserMetadata,
+    ObjectMeta, ObjectRange, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, TierScope,
+    UserMetadata,
 };
 use server_common::yield_to_reactor;
 use std::future::Future;
@@ -93,6 +94,7 @@ fn manifest(segments: &[(u64, u64)], trim_point: Option<u64>) -> ManifestRead {
     ManifestRead::Read(PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|(_, end)| *end),
         trim_point,
         segments_keyed_by_both_offsets: false,
@@ -1536,7 +1538,7 @@ impl ObjectStore for SlowHeads {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 
@@ -1598,7 +1600,7 @@ impl ObjectStore for HeadBeforeReplace {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 

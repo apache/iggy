@@ -25,10 +25,20 @@
 //!
 //! A pass publishes when the manifest would differ from the one this primary
 //! last stored. A new primary stores one on its first pass, whatever the
-//! store holds. It stores the same one again [`MANIFEST_REPEAT_AFTER`]
-//! later: the put of a deposed primary can reach the store after its job was
-//! cancelled, and would otherwise leave an older manifest there until the
-//! next change.
+//! store holds, and the same one again [`MANIFEST_REPEAT_AFTER`] later.
+//!
+//! A primary stores its manifest only over the one it last read or stored:
+//! each put is conditional on that manifest's etag, or on no manifest. The
+//! manifest names its writer, the cluster lifetime and the view of the
+//! partition's consensus group, see [`ManifestWriter`]. A new primary reads
+//! the stored manifest once before its first put. A put that fails its
+//! condition reads it again: a manifest of a later view of this cluster
+//! lifetime means this primary is deposed, and it stores nothing more in its
+//! view. One of its own view, a put of its own whose answer was lost, or of
+//! an earlier writer, is replaced, a few times at most per publish. So the
+//! put of a deposed primary that reaches the store after its job was
+//! cancelled finds the etag it was conditional on gone, and never replaces
+//! the newer manifest.
 //!
 //! A partition that places its batches stores its manifest at most once a
 //! [`MANIFEST_STORE_INTERVAL`]: the changes of its long-term log within that
@@ -40,32 +50,33 @@
 //!
 //! The manifest of a partition that keeps the long-term log also says
 //! whether the partition may hold whole batches above its segments, which
-//! only the disks of this cluster hold. A store that sets the mark does not
-//! wait for the interval, but whole sends do not wait for that store: a
-//! `geo_tiered` partition never waits on the bucket to take a send. So the
-//! mark may reach the store after a whole batch is acknowledged, and an
-//! origin recovery also counts the topic's mode, see the server's recovery
-//! report. The mark clears only in a manifest built from a state in which
-//! the partition places its batches, holds no whole batch above its floor
-//! and has no whole send queued, so the segments that manifest lists hold
-//! every whole batch the partition acknowledged.
+//! only the disks of this cluster hold. The store holds the mark only once
+//! a conditional put of this view that carries it succeeded, and a store
+//! that sets the mark does not wait for the interval. Whole sends do not
+//! wait for that store: a `geo_tiered` partition never waits on the bucket
+//! to take a send. So the mark may reach the store after a whole batch is
+//! acknowledged, or not at all from a deposed primary, and an origin
+//! recovery also counts the topic's mode, see the server's recovery report.
+//! The mark clears only in a manifest built from a state in which the
+//! partition places its batches, holds no whole batch above its floor and
+//! has no whole send queued, so the segments that manifest lists hold every
+//! whole batch the partition acknowledged.
 
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestError, ManifestSegment, ObjectPrefix, ObjectStore, ObjectStoreError,
+    KeyLayout, ManifestError, ManifestSegment, ManifestWriter, ObjectStore, ObjectStoreError,
     PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass,
     TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::IggyPartition;
 use crate::segment_chain::SegmentRecord;
@@ -91,32 +102,54 @@ pub const MANIFEST_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// The longest wait before a failed publish is tried again.
 pub const MANIFEST_RETRY_AFTER_MAX: Duration = Duration::from_mins(1);
 
+/// The most puts of one publish.
+///
+/// Each put that fails its condition reads the stored manifest again, and
+/// another writer can race each one, so a publish that runs out fails and
+/// waits [`MANIFEST_RETRY_AFTER`] as any failure does.
+pub const MANIFEST_PUT_ATTEMPTS: u32 = 3;
+
 /// The result of a publish: the store's answer, or that the job's scope was
 /// cancelled first.
-pub type ManifestPublishOutcome = Result<Result<(), ObjectStoreError>, TierJobCancelled>;
+pub type ManifestPublishOutcome =
+    Result<Result<ManifestPublished, ObjectStoreError>, TierJobCancelled>;
 
-#[derive(Clone, Default)]
-pub struct ManifestReceipt(Rc<RefCell<Option<(ObjectPrefix, ManifestProgress, String)>>>);
+/// What the primary knows of the manifest object in the store, which its
+/// next put is conditional on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ManifestBase {
+    /// Nothing yet in this view: the publish reads the stored manifest first.
+    #[default]
+    Unread,
+    /// The store holds no manifest, so the put creates one.
+    Absent,
+    /// The store holds the manifest of this etag, so the put replaces it.
+    Etag(String),
+}
+
+/// What a publish that the store answered did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestPublished {
+    /// The manifest is stored. `etag` is the stored object's, `None` when
+    /// the store named none and the next publish reads it first.
+    Stored { etag: Option<String> },
+    /// The store holds a manifest of `by`, a later view of this cluster
+    /// lifetime, so this primary is deposed and stored nothing.
+    Deposed { by: ManifestWriter },
+}
 
 /// Stores the manifests of a shard's partitions, behind a pointer, so the
 /// shard does not carry the executor's type.
 pub trait ManifestPublisher {
-    /// Store `manifest` under `scope`. The job stops when the scope is
-    /// cancelled, as when its partition loses primacy.
+    /// Store `manifest` over `base`, see [`put_manifest`], under `scope`.
+    /// The job stops when the scope is cancelled, as when its partition
+    /// loses primacy.
     fn publish(
         &self,
         manifest: PartitionManifest,
+        base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome>;
-
-    fn publish_with_receipt(
-        &self,
-        manifest: PartitionManifest,
-        scope: TierScopeToken,
-        _receipt: ManifestReceipt,
-    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
-        self.publish(manifest, scope)
-    }
 }
 
 /// Publishes through a tier executor, in its upload class.
@@ -142,94 +175,167 @@ impl<E> ExecutorManifestPublisher<E> {
     }
 }
 
-impl<E> ExecutorManifestPublisher<E> {
-    #[allow(clippy::future_not_send)]
-    async fn publication_mode(
-        store: &impl ObjectStore,
-        key: &str,
-        manifest: &PartitionManifest,
-    ) -> Result<PutMode, ObjectStoreError> {
-        let read = match store.get_range(key, 0..u64::MAX).await {
-            Ok(read) => read,
-            Err(ObjectStoreError::NotFound { .. }) => return Ok(PutMode::IfAbsent),
-            Err(ObjectStoreError::InvalidRange { .. }) => {
-                let head = store.head(key).await?;
-                if head.size == 0 {
-                    return Ok(PutMode::IfMatch(head.etag));
-                }
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        match PartitionManifest::decode(&read.bytes) {
-            Ok(stored) if stored.prefix == manifest.prefix => {
-                if stored.trim_point > manifest.trim_point
-                    || ManifestProgress::from(&stored) > ManifestProgress::from(manifest)
-                {
-                    return Err(ObjectStoreError::PreconditionFailed {
-                        key: key.to_owned(),
-                    });
-                }
-            }
-            Err(error @ ManifestError::UnsupportedVersion(_)) => {
-                return Err(ObjectStoreError::Malformed(error.to_string()));
-            }
-            _ => warn!(%key, "replacing a damaged or misplaced partition manifest"),
-        }
-        Ok(PutMode::IfMatch(read.etag))
-    }
-}
-
 impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
     fn publish(
         &self,
         manifest: PartitionManifest,
+        base: ManifestBase,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
-        self.publish_with_receipt(manifest, scope, ManifestReceipt::default())
-    }
-
-    fn publish_with_receipt(
-        &self,
-        manifest: PartitionManifest,
-        scope: TierScopeToken,
-        receipt: ManifestReceipt,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
         let key = self.layout.manifest_key(&manifest.prefix);
-        let body = manifest.encode();
+        let writer = manifest.writer;
+        let body = Bytes::from(manifest.encode());
         let request =
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                let progress = ManifestProgress::from(&manifest);
-                let cached = receipt
-                    .0
-                    .borrow_mut()
-                    .take()
-                    .filter(|(prefix, _, _)| *prefix == manifest.prefix);
-                let mode = if let Some((_, stored, etag)) = cached {
-                    if stored > progress || stored.trim_point > progress.trim_point {
-                        return Err(ObjectStoreError::PreconditionFailed { key });
-                    }
-                    PutMode::IfMatch(etag)
-                } else {
-                    Self::publication_mode(&*store, &key, &manifest).await?
-                };
-                let options = PutOptions {
-                    mode,
-                    crc32c: Some(crc32c::crc32c(&body)),
-                    ..PutOptions::default()
-                };
-                let etag = store
-                    .put_with_etag(&key, PutBody::from_bytes(body), &options)
-                    .await?;
-                *receipt.0.borrow_mut() = etag.map(|etag| (manifest.prefix, progress, etag));
-                Ok(())
+                put_manifest(&*store, &key, body, writer, base).await
             })
             .boxed_local()
     }
+}
+
+/// Store `body`, a manifest of `writer`, under `key`, only over the manifest
+/// that `base` names.
+///
+/// A put that fails its condition reads the stored manifest and stops when
+/// its writer deposes `writer`, see
+/// [`ManifestWriter::deposed_by`]. Otherwise it puts again over what it read,
+/// [`MANIFEST_PUT_ATTEMPTS`] puts at most.
+///
+/// A read that finds a manifest of the same partition ahead of `body`, by its
+/// trim point or its progress, stores nothing: a replica that has not caught
+/// up never takes segments back out of the store's listing.
+///
+/// # Errors
+/// [`ObjectStoreError::PreconditionFailed`] when every put failed its
+/// condition or the stored manifest is ahead of `body`,
+/// [`ObjectStoreError::Malformed`] when the stored manifest is of a format
+/// this build cannot read, and any other error of a read or a put.
+pub async fn put_manifest<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    body: Bytes,
+    writer: ManifestWriter,
+    mut base: ManifestBase,
+) -> Result<ManifestPublished, ObjectStoreError> {
+    let crc32c = crc32c::crc32c(&body);
+    let own = PartitionManifest::decode(&body).ok();
+    for _ in 0..MANIFEST_PUT_ATTEMPTS {
+        let mode = match std::mem::take(&mut base) {
+            ManifestBase::Unread => match read_stored_manifest(store, key).await? {
+                StoredManifest::Absent => PutMode::IfAbsent,
+                StoredManifest::Present {
+                    stored: Some(stored),
+                    ..
+                } if writer.deposed_by(&stored.writer) => {
+                    return Ok(ManifestPublished::Deposed { by: stored.writer });
+                }
+                StoredManifest::Present {
+                    stored: Some(stored),
+                    ..
+                } if own.as_ref().is_some_and(|own| stored_ahead(&stored, own)) => {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    });
+                }
+                StoredManifest::Present { etag, .. } => PutMode::IfMatch(etag),
+            },
+            ManifestBase::Absent => PutMode::IfAbsent,
+            ManifestBase::Etag(etag) => PutMode::IfMatch(etag),
+        };
+        let options = PutOptions {
+            mode,
+            crc32c: Some(crc32c),
+            ..PutOptions::default()
+        };
+        match store
+            .put(key, PutBody::from_bytes(body.clone()), &options)
+            .await
+        {
+            Ok(stored) => return Ok(ManifestPublished::Stored { etag: stored.etag }),
+            Err(ObjectStoreError::PreconditionFailed { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ObjectStoreError::PreconditionFailed {
+        key: key.to_owned(),
+    })
+}
+
+/// Whether `stored`, a manifest of the same partition as `own`, lists past
+/// it: a later trim point, or more progress.
+fn stored_ahead(stored: &PartitionManifest, own: &PartitionManifest) -> bool {
+    stored.prefix == own.prefix
+        && (stored.trim_point > own.trim_point
+            || ManifestProgress::from(stored) > ManifestProgress::from(own))
+}
+
+/// The manifest object under a key, as a conditional put needs it.
+enum StoredManifest {
+    Absent,
+    /// An object of `etag`. `stored` is `None` for bytes that do not decode
+    /// as a manifest, which no writer is deposed by.
+    Present {
+        etag: String,
+        stored: Option<PartitionManifest>,
+    },
+}
+
+/// Read the manifest under `key` whole, with the etag of the object its bytes
+/// come from. The primary wrote it, so it is no larger than the body the
+/// primary is about to put.
+///
+/// # Errors
+/// [`ObjectStoreError::PreconditionFailed`] when the object turned from
+/// empty to not empty between a read and a head on every attempt, and any
+/// other error of a read or a head.
+async fn read_stored_manifest<S: ObjectStore>(
+    store: &S,
+    key: &str,
+) -> Result<StoredManifest, ObjectStoreError> {
+    for _ in 0..MANIFEST_PUT_ATTEMPTS {
+        match store.get_range(key, 0..u64::MAX).await {
+            Ok(read) => {
+                let stored = match PartitionManifest::decode(&read.bytes) {
+                    Ok(stored) => Some(stored),
+                    // A later build wrote it, and this one must not take its
+                    // listing over.
+                    Err(error @ ManifestError::UnsupportedVersion(_)) => {
+                        return Err(ObjectStoreError::Malformed(error.to_string()));
+                    }
+                    Err(_) => {
+                        warn!(%key, "replacing a damaged partition manifest");
+                        None
+                    }
+                };
+                return Ok(StoredManifest::Present {
+                    etag: read.etag,
+                    stored,
+                });
+            }
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredManifest::Absent),
+            // An empty object has no readable range, and only a head gives
+            // its etag. A head that finds bytes found a manifest stored after
+            // the read, maybe by a later primary, so its writer must be read
+            // before a put may replace it.
+            Err(ObjectStoreError::InvalidRange { start: 0, .. }) => match store.head(key).await {
+                Ok(head) if head.size == 0 => {
+                    return Ok(StoredManifest::Present {
+                        etag: head.etag,
+                        stored: None,
+                    });
+                }
+                Ok(_) => {}
+                Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredManifest::Absent),
+                Err(error) => return Err(error),
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ObjectStoreError::PreconditionFailed {
+        key: key.to_owned(),
+    })
 }
 
 /// What a manifest says the store holds: its floor, its trim point and how
@@ -286,7 +392,6 @@ impl PartialOrd for ManifestProgress {
 /// Nothing here is persisted.
 #[derive(Default)]
 pub struct ManifestPublishes {
-    receipt: Option<ManifestReceipt>,
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
@@ -309,6 +414,13 @@ pub struct ManifestPublishes {
     /// When this view last started to store the manifest. A new view
     /// stores its first one at once.
     started_at: Option<IggyTimestamp>,
+    /// What the next put of this view is conditional on.
+    base: ManifestBase,
+    /// The later view of this cluster whose manifest the store holds. This
+    /// view stores nothing more once it is set. Only the view is kept, since
+    /// a deposing writer is of this cluster, and the partition must fit one
+    /// allocator size class.
+    deposed_in: Option<u32>,
 }
 
 /// Whether the manifests of a view say the partition may hold unpublished
@@ -320,9 +432,9 @@ struct ManifestMarks {
     published: bool,
     /// Whether the manifest of the job in flight carries it.
     running: bool,
-    /// Whether the store holds a manifest of this view that carries it, and
-    /// no publish of this view without it is in flight or may have landed
-    /// after it.
+    /// Whether a conditional put of this view stored a manifest that
+    /// carries it, and no publish of this view without it is in flight or
+    /// may have landed after it.
     in_store: bool,
 }
 
@@ -441,6 +553,7 @@ where
         Some(PartitionManifest {
             prefix: self.object_prefix()?,
             published_at: now.as_micros(),
+            writer: self.manifest_writer(),
             floor: listed_up_to.or(trim_point),
             trim_point,
             segments_keyed_by_both_offsets: false,
@@ -456,11 +569,22 @@ where
         PartitionManifest {
             prefix: crate::object_prefix(self.namespace(), self.created_revision()),
             published_at: now.as_micros(),
+            writer: self.manifest_writer(),
             floor: self.long_term_floor(),
             trim_point: self.long_term_trim_point(),
             segments_keyed_by_both_offsets: true,
             may_hold_unpublished_whole_batches: self.may_hold_unpublished_whole_batches(),
             segments: self.long_term_segments().to_vec(),
+        }
+    }
+
+    /// The writer of a manifest this replica builds: its view, in no cluster
+    /// lifetime yet. The shard that publishes it names its own, see
+    /// [`ManifestWriter::cluster_uid`].
+    const fn manifest_writer(&self) -> ManifestWriter {
+        ManifestWriter {
+            cluster_uid: 0,
+            view: self.consensus().view(),
         }
     }
 
@@ -473,11 +597,11 @@ where
         }
     }
 
-    /// Whether the store holds a manifest of this view that says the
-    /// partition may hold unpublished whole batches, and no publish of this
-    /// view that says otherwise is in flight or failed after it. A publish
-    /// that failed may still have stored its manifest. While not, the next
-    /// store that carries the mark skips [`MANIFEST_STORE_INTERVAL`].
+    /// Whether a conditional put of this view stored a manifest that says
+    /// the partition may hold unpublished whole batches, and no publish of
+    /// this view that says otherwise is in flight or failed after it. A
+    /// publish that failed may still have stored its manifest. While not, the
+    /// next store that carries the mark skips [`MANIFEST_STORE_INTERVAL`].
     #[must_use]
     pub fn store_marks_unpublished_whole_batches(&self) -> bool {
         self.manifest_publishes_in_current_view()
@@ -513,15 +637,6 @@ where
             && self.takes_messages_of_its_topic()
     }
 
-    #[must_use]
-    pub fn manifest_receipt(&mut self) -> ManifestReceipt {
-        self.manifest_publishes
-            .get_or_insert_default()
-            .receipt
-            .get_or_insert_default()
-            .clone()
-    }
-
     /// Whether this replica is the primary of a partition that places its
     /// batches and no pass ran over it in this view. Until its first publish,
     /// a reader finds the manifest an earlier primary stored, which may list
@@ -544,8 +659,10 @@ where
     #[must_use]
     pub fn manifest_pass_due_at(&self) -> Option<IggyTimestamp> {
         let publishes = self.manifest_publishes_in_current_view()?;
-        let owes =
-            publishes.running.is_none() && self.keeps_long_term_log() && self.publishes_manifest();
+        let owes = publishes.running.is_none()
+            && publishes.deposed_in.is_none()
+            && self.keeps_long_term_log()
+            && self.publishes_manifest();
         if !owes {
             return None;
         }
@@ -562,6 +679,7 @@ where
             return false;
         };
         publishes.running.is_none()
+            && publishes.deposed_in.is_none()
             && self.keeps_long_term_log()
             && publishes
                 .next_store_at()
@@ -579,15 +697,16 @@ where
     /// publish of a manifest without the mark ends what
     /// [`Self::store_marks_unpublished_whole_batches`] says from its start,
     /// since its put may land at any moment. The caller runs it under the
-    /// returned scope and hands the result to
-    /// [`Self::finish_manifest_publish`] with the returned number.
+    /// returned scope, over the returned base, and hands the result to
+    /// [`Self::finish_manifest_publish`] with the returned number. A view
+    /// that found itself deposed starts none.
     ///
     /// A replica that is not the primary cancels the job it started, so a
     /// pass over a demoted replica is what stops its job.
     pub fn begin_manifest_publish(
         &mut self,
         now: IggyTimestamp,
-    ) -> Option<(u64, PartitionManifest, TierScopeToken)> {
+    ) -> Option<(u64, PartitionManifest, ManifestBase, TierScopeToken)> {
         if !self.publishes_manifest() {
             self.manifest_publishes = None;
             return None;
@@ -609,6 +728,7 @@ where
         // manifest carries it.
         let sets_mark = marked && !publishes.marks.in_store;
         if publishes.running.is_some()
+            || publishes.deposed_in.is_some()
             || (publishes.published == Some(progress)
                 && publishes.marks.published == marked
                 && !sets_mark
@@ -629,7 +749,7 @@ where
         publishes.marks.running = marked;
         publishes.started_at = Some(now);
         publishes.marks.in_store &= marked;
-        Some((id, manifest, token))
+        Some((id, manifest, publishes.base.clone(), token))
     }
 
     /// Take the result of the publish numbered `id`. A result of a job this
@@ -676,7 +796,10 @@ where
         };
         let marked = publishes.marks.running;
         match outcome {
-            Ok(Ok(())) => {
+            Ok(Ok(ManifestPublished::Stored { etag })) => {
+                publishes.base = etag
+                    .clone()
+                    .map_or(ManifestBase::Unread, ManifestBase::Etag);
                 match publishes.first_published_at {
                     Some(first) => publishes.repeated |= now.as_micros() >= repeat_at(first),
                     None => publishes.first_published_at = Some(now),
@@ -697,7 +820,24 @@ where
                 );
                 long_term.is_some_and(|current| current != (progress, marked))
             }
+            Ok(Ok(ManifestPublished::Deposed { by })) => {
+                publishes.deposed_in = Some(by.view);
+                publishes.marks.in_store = false;
+                info!(
+                    namespace_raw,
+                    view,
+                    stored_view = by.view,
+                    "the store holds a manifest of a later view, so this replica stops \
+                     publishing the manifest of the partition in its view"
+                );
+                false
+            }
             Ok(Err(error)) => {
+                // Every put failed its condition, so the next one reads the
+                // stored manifest first.
+                if matches!(error, ObjectStoreError::PreconditionFailed { .. }) {
+                    publishes.base = ManifestBase::Unread;
+                }
                 publishes.note_failure(now);
                 warn!(
                     namespace_raw,
@@ -770,7 +910,401 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+    use std::pin::pin;
+
+    use futures::channel::oneshot;
+    use futures::poll;
+    use iggy_object_store::{
+        DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
+        PutOutcome,
+    };
+
     use super::*;
+
+    const KEY: &str = "iggy/streams/1/topics/2/partitions/0/4096/manifest";
+    const CLUSTER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+
+    fn writer(view: u32) -> ManifestWriter {
+        ManifestWriter {
+            cluster_uid: CLUSTER,
+            view,
+        }
+    }
+
+    /// The manifest of a primary of `view`, which lists nothing up to
+    /// `floor`, encoded.
+    fn manifest_of(view: u32, floor: u64) -> Bytes {
+        Bytes::from(
+            PartitionManifest {
+                prefix: ObjectPrefix {
+                    stream_id: 1,
+                    topic_id: 2,
+                    partition_id: 0,
+                    created_revision: 4096,
+                },
+                published_at: u64::from(view) * 1_000 + floor,
+                writer: writer(view),
+                floor: None,
+                trim_point: Some(floor),
+                segments_keyed_by_both_offsets: true,
+                may_hold_unpublished_whole_batches: false,
+                segments: Vec::new(),
+            }
+            .encode(),
+        )
+    }
+
+    async fn stored(store: &impl ObjectStore) -> PartitionManifest {
+        let read = store.get_range(KEY, 0..u64::MAX).await.unwrap();
+        PartitionManifest::decode(&read.bytes).unwrap()
+    }
+
+    async fn etag_of(store: &impl ObjectStore) -> String {
+        store.head(KEY).await.unwrap().etag
+    }
+
+    /// A store in memory whose first put waits for its gate before it
+    /// reaches the store, as a put does that is still on the wire, and
+    /// which counts the puts it takes and loses the answer of the first
+    /// `lost_answers`.
+    #[derive(Default)]
+    struct Wire {
+        store: MemoryStore,
+        gate: RefCell<Option<oneshot::Receiver<()>>>,
+        puts: Cell<u32>,
+        lost_answers: Cell<u32>,
+        /// A body that replaces the object right after the next read
+        /// returns, as a put of another primary does that lands between a
+        /// read and the head after it.
+        replace_after_read: RefCell<Option<Bytes>>,
+    }
+
+    impl Wire {
+        fn held() -> (Self, oneshot::Sender<()>) {
+            let (open, gate) = oneshot::channel();
+            let wire = Self {
+                gate: RefCell::new(Some(gate)),
+                ..Self::default()
+            };
+            (wire, open)
+        }
+
+        fn losing_answers(lost_answers: u32) -> Self {
+            Self {
+                lost_answers: Cell::new(lost_answers),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl ObjectStore for Wire {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            self.puts.set(self.puts.get() + 1);
+            let gate = self.gate.borrow_mut().take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let stored = self.store.put(key, body, options).await;
+            if stored.is_ok() && self.lost_answers.get() > 0 {
+                self.lost_answers.set(self.lost_answers.get() - 1);
+                return Err(ObjectStoreError::Transport("no answer".to_owned()));
+            }
+            stored
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            let read = self.store.get_range(key, range).await;
+            let replacement = self.replace_after_read.borrow_mut().take();
+            if let Some(body) = replacement {
+                self.store
+                    .put(key, PutBody::from_bytes(body), &PutOptions::default())
+                    .await?;
+            }
+            read
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.store.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.store.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.store.list(request).await
+        }
+    }
+
+    /// The primary of view 1 read an empty object. The primary of view 2
+    /// stored its manifest before the head that gives the empty object's
+    /// etag, so that head gives the etag of the newer manifest. The primary
+    /// of view 1 reads it again and stops instead of putting over it.
+    #[compio::test]
+    async fn given_an_empty_manifest_replaced_between_the_read_and_the_head_when_publishing_should_read_it_again_and_stop()
+     {
+        let wire = Wire::default();
+        wire.store
+            .put(
+                KEY,
+                PutBody::from_bytes(Bytes::new()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        wire.replace_after_read.replace(Some(manifest_of(2, 20)));
+
+        let published = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 10),
+            writer(1),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert_eq!(
+            published.unwrap(),
+            ManifestPublished::Deposed { by: writer(2) }
+        );
+        assert_eq!(stored(&wire).await.writer, writer(2));
+        assert_eq!(wire.puts.get(), 0);
+    }
+
+    /// The deposed primary of view 1 read no manifest and sent its put. The
+    /// new primary of view 2 stores its own before that put reaches the
+    /// store. The late put finds a manifest where it expected none, reads
+    /// it, and stops: the store keeps the newer manifest.
+    #[compio::test]
+    async fn given_a_deposed_primary_s_put_that_lands_after_the_new_primary_s_store_when_publishing_should_refuse_it_and_keep_the_newer_manifest()
+     {
+        let (wire, open) = Wire::held();
+        let mut deposed = pin!(put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 10),
+            writer(1),
+            ManifestBase::Absent,
+        ));
+        assert!(poll!(deposed.as_mut()).is_pending());
+
+        let newer = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(2, 20),
+            writer(2),
+            ManifestBase::Unread,
+        )
+        .await;
+        open.send(()).unwrap();
+        let late = deposed.await;
+
+        assert!(
+            matches!(newer, Ok(ManifestPublished::Stored { .. })),
+            "{newer:?}"
+        );
+        assert_eq!(late.unwrap(), ManifestPublished::Deposed { by: writer(2) });
+        assert_eq!(stored(&wire).await.writer, writer(2));
+        assert_eq!(stored(&wire).await.trim_point, Some(20));
+        assert_eq!(wire.puts.get(), 2, "the deposed primary put once");
+    }
+
+    /// The new primary of view 2 read the manifest of view 1, then the put
+    /// of the primary of view 1 landed over it. The new primary's put fails
+    /// its condition, reads the older manifest, and puts again over it.
+    #[compio::test]
+    async fn given_an_older_primary_s_put_that_landed_after_the_read_when_publishing_should_put_again_over_it_and_win()
+     {
+        let wire = Wire::default();
+        put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 10),
+            writer(1),
+            ManifestBase::Absent,
+        )
+        .await
+        .unwrap();
+        let read = etag_of(&wire).await;
+        put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 11),
+            writer(1),
+            ManifestBase::Etag(read.clone()),
+        )
+        .await
+        .unwrap();
+
+        let published = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(2, 20),
+            writer(2),
+            ManifestBase::Etag(read),
+        )
+        .await;
+
+        let etag = etag_of(&wire).await;
+        assert_eq!(
+            published.unwrap(),
+            ManifestPublished::Stored { etag: Some(etag) }
+        );
+        assert_eq!(stored(&wire).await.writer, writer(2));
+        assert_eq!(wire.puts.get(), 4, "one refused put, then one that won");
+    }
+
+    /// A put of this view lost its answer after the store took it, so the
+    /// publish failed. The next publish of the view is conditional on the
+    /// etag before that put, fails its condition, finds its own view, and
+    /// takes the stored manifest over in the same publish.
+    #[compio::test]
+    async fn given_an_own_put_that_timed_out_but_landed_when_publishing_again_should_take_it_over_in_one_publish()
+     {
+        let wire = Wire::losing_answers(1);
+        put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 10),
+            writer(1),
+            ManifestBase::Absent,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stored(&wire).await.trim_point, Some(10));
+
+        let published = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(1, 11),
+            writer(1),
+            ManifestBase::Absent,
+        )
+        .await;
+
+        assert!(
+            matches!(published, Ok(ManifestPublished::Stored { .. })),
+            "{published:?}"
+        );
+        assert_eq!(stored(&wire).await.trim_point, Some(11));
+        assert_eq!(wire.puts.get(), 3);
+    }
+
+    /// A stored manifest of a later view of another cluster lifetime, as
+    /// the cluster that took the store over in an origin recovery finds the
+    /// one of the cluster it retired, is replaced: views restart with a
+    /// lifetime.
+    #[compio::test]
+    async fn given_a_manifest_of_another_cluster_lifetime_when_publishing_should_replace_it_whatever_its_view()
+     {
+        let wire = Wire::default();
+        let retired = ManifestWriter {
+            cluster_uid: 7,
+            view: 40,
+        };
+        let mut body = PartitionManifest::decode(&manifest_of(40, 10)).unwrap();
+        body.writer = retired;
+        wire.store
+            .put(
+                KEY,
+                PutBody::from_bytes(body.encode()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let published = put_manifest(
+            &wire,
+            KEY,
+            manifest_of(0, 10),
+            writer(0),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert!(
+            matches!(published, Ok(ManifestPublished::Stored { .. })),
+            "{published:?}"
+        );
+        assert_eq!(stored(&wire).await.writer, writer(0));
+    }
+
+    /// Another writer lands before every put: the publish gives up after
+    /// [`MANIFEST_PUT_ATTEMPTS`] puts and fails, so the backoff of a failed
+    /// publish applies.
+    #[compio::test]
+    async fn given_a_writer_that_lands_before_every_put_when_publishing_should_fail_after_the_last_attempt()
+     {
+        struct Raced(Wire);
+
+        impl ObjectStore for Raced {
+            async fn put(
+                &self,
+                key: &str,
+                body: PutBody,
+                options: &PutOptions,
+            ) -> Result<PutOutcome, ObjectStoreError> {
+                let floor = u64::from(self.0.puts.get());
+                self.0
+                    .store
+                    .put(
+                        key,
+                        PutBody::from_bytes(manifest_of(1, floor)),
+                        &PutOptions::default(),
+                    )
+                    .await?;
+                self.0.put(key, body, options).await
+            }
+
+            async fn get_range(
+                &self,
+                key: &str,
+                range: Range<u64>,
+            ) -> Result<ObjectRange, ObjectStoreError> {
+                self.0.get_range(key, range).await
+            }
+
+            async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+                self.0.head(key).await
+            }
+
+            async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+                self.0.delete(keys).await
+            }
+
+            async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+                self.0.list(request).await
+            }
+        }
+        let raced = Raced(Wire::default());
+
+        let published = put_manifest(
+            &raced,
+            KEY,
+            manifest_of(2, 20),
+            writer(2),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert!(
+            matches!(published, Err(ObjectStoreError::PreconditionFailed { .. })),
+            "{published:?}"
+        );
+        assert_eq!(raced.0.puts.get(), MANIFEST_PUT_ATTEMPTS);
+        assert_eq!(stored(&raced.0).await.writer, writer(1));
+    }
 
     const fn progress(
         floor: Option<u64>,

@@ -45,6 +45,7 @@ const RECOVERED: &str = "recovered";
 const RECOVERY_RECORD: &str = "record";
 const RECOVERY_REPORT: &str = "report.json";
 const PEERS: &str = "peers";
+const PROBES: &str = "probes";
 /// Decimal digits of `u64::MAX`: the most that an id takes, and the width of
 /// a zero-padded offset.
 const U64_DIGITS: usize = 20;
@@ -172,6 +173,7 @@ pub struct LongTermKey {
 /// {root}/{stream_id}/{topic_id}/{partition_id}/{created_revision}/{start_offset:020}-{end_offset:020}.index
 /// {root}/meta/{stream_id}/{topic_id}/{partition_id}/{created_revision}/manifest.bin
 /// {root}/meta/identity
+/// {root}/meta/probes/{replica:02x}
 /// {root}/meta/fresh/{replica:02x}/{object_id:032x}
 /// {root}/meta/topics/{stream_id}/{topic_id}/{created_revision}
 /// ```
@@ -182,7 +184,7 @@ pub struct LongTermKey {
 /// accepts a key of the other kind. Ids are decimal and never `meta`, so no
 /// segment key falls under `{root}/meta/`.
 /// Under `{root}/meta/`, a manifest key goes on with an id, and `identity`,
-/// `fresh` and `topics` are not ids, so no two kinds share a key. The
+/// `probes`, `fresh` and `topics` are not ids, so no two kinds share a key. The
 /// cluster's identity is not part of any key: the store identity object
 /// under [`Self::identity_key`] claims the root for one cluster.
 ///
@@ -416,6 +418,14 @@ impl KeyLayout {
     #[must_use]
     pub fn identity_key(&self) -> String {
         format!("{}/{META}/{IDENTITY}", self.root)
+    }
+
+    /// The key of the object that the checks of conditional writes of
+    /// `replica` put and delete, see [`crate::check_conditional_writes`]. No
+    /// id of a stream is `probes`, so no manifest key is under it.
+    #[must_use]
+    pub fn probe_key(&self, replica: u8) -> String {
+        format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
     /// The key of the fresh object `object_id`: an object that holds the
@@ -1234,6 +1244,20 @@ mod tests {
             key,
             "a longer root has an identity key of its own"
         );
+    }
+
+    #[test]
+    fn given_probe_key_when_parsing_should_be_a_meta_key_of_no_other_kind() {
+        let layout = layout();
+        let key = layout.probe_key(u8::MAX);
+
+        assert!(validate_key(&key).is_ok(), "{key}");
+        assert!(layout.is_meta_key(&key));
+        assert_eq!(layout.parse_segment_key(&key), None);
+        assert_eq!(layout.parse_long_term_key(&key), None);
+        assert_eq!(layout.parse_manifest_key(&key), None);
+        assert_eq!(layout.parse_fresh_key(&key), None);
+        assert_ne!(key, layout.identity_key());
     }
 
     #[test]

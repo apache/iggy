@@ -31,7 +31,7 @@ use crate::{
 use iggy_object_store::{
     DeleteFailure, DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ListedObject,
     LongTermKey, MAX_KEYS_PER_REQUEST, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, SEGMENT_HASH_LEN, SegmentKey,
+    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, SegmentKey,
     SegmentMetadata, SegmentObject, TierJobClass, UserMetadata,
 };
 use std::collections::BTreeSet;
@@ -75,7 +75,7 @@ impl ObjectStore for Faulty {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.inner.put(key, body, options).await
     }
 

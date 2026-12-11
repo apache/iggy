@@ -613,9 +613,21 @@ other object under the partition's prefix can belong to an upload that never
 committed, or to a segment that retention removed. The partition's primary
 writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
-check a chain file it rebuilds, as the next paragraphs describe, and never
-takes a segment from one. The objects of a removed segment are deleted only
-once the manifest no longer lists it.
+check a chain file it rebuilds, as the next paragraphs describe, and to fence
+a deposed primary, and never takes a segment from one. The objects of a
+removed segment are deleted only once the manifest no longer lists it.
+
+The manifest names the primary that wrote it: the `cluster_uid` of the
+cluster and the view of the partition's consensus group. A primary replaces
+the manifest only over the one it read or stored last, with `If-Match` on its
+etag, or creates it with `If-None-Match` when none is there. A new primary
+reads the manifest once before its first put. A put that fails its condition
+reads the manifest again: one of a later view of the same cluster means that
+this primary was deposed, and it stores nothing more in its view. One of its
+own or an earlier view, or of another cluster, such as the one that an origin
+recovery retired, is replaced, three puts at most before the publish fails and
+waits for its retry. So the put of a deposed primary that reaches the store
+late never replaces a newer manifest.
 
 Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of
@@ -813,7 +825,8 @@ bucket goes in the URL path or in the host name.
 The `gcs` backend keeps the objects in a Google Cloud Storage bucket, which
 `[tiered_storage.gcs]` names. It talks to the JSON API of GCS, never to its
 S3 interoperability endpoint: GCS takes a create-only put as its own
-`ifGenerationMatch=0` precondition, and the server relies on create-only puts.
+`ifGenerationMatch=0` precondition and a replace of one object version as
+`ifGenerationMatch` with its generation, and the server relies on both.
 An empty `endpoint` is Google Cloud Storage. An emulator, such as
 fake-gcs-server, takes its own URL and `auth = "none"`. On any endpoint but an
 `https` one of Google, every object goes up whole, because an emulator
@@ -834,7 +847,8 @@ to `max_attempts` in all. A create-only put whose body the node holds in
 memory, a fresh object or a long-term segment, is sent again the same way,
 and each of its requests counts, a second attempt too. The shard does not
 upload a fresh object again after these attempts. An
-overwrite, such as a manifest, a positions object or a topic object, is sent
+overwrite, such as a positions object or a topic object, or a replace
+conditional on an etag, such as a manifest, is sent
 again only when its request never left the node, for example when the
 connection was refused or the name lookup or TLS handshake failed. An attempt
 that may have reached the store can land after a later overwrite of the same
@@ -973,7 +987,7 @@ on the bucket.
 
 At boot the server reads the store identity object `<prefix>/meta/identity`
 once. Only a missing bucket, rejected credentials or a store that ignores
-create-only puts stop the boot. If the store does not answer within
+conditional puts stop the boot. If the store does not answer within
 `request_timeout`, or 5 seconds at most, the server starts with the
 `object_store_unreachable` gauge at 1. The store identity check judges any
 other answer.
@@ -981,13 +995,31 @@ other answer.
 Fresh objects, segment uploads, the store identity object and recovery records
 are all written create-only, so of two writers that race on one key only one
 wins. A store that takes `If-None-Match` and overwrites anyway breaks that for
-all of them. So once the identity object holds this cluster's id, each node
-puts the same bytes once more, create-only, before its first upload, and the
-store must refuse that put. A store that takes it fails the check: the node
-runs no uploads or object deletes, and logs the settings to fix. At boot the
-probe sends the same put when the object is already there, and a store that
-takes it stops the boot. Either way the put writes the bytes that the object
-already holds.
+all of them. The manifest of each partition is replaced with `If-Match` on the
+etag its primary read, as described above, and a store that takes `If-Match`
+over another etag lets a deposed primary replace a newer manifest. Some
+S3-compatible stores decide `If-None-Match` and ignore `If-Match`. So the
+bucket must decide both: refuse a create-only put over an existing object,
+refuse a put with `If-Match` on an etag that the object does not have, and take
+one on the etag that it has. On S3 that is `If-None-Match: *` and `If-Match`,
+on GCS `ifGenerationMatch`, and the `fs` backend decides both itself.
+
+Once the identity object holds this cluster's id, each node checks the store
+before its first upload, under a probe key of its own,
+`<prefix>/meta/probes/<replica_id as two hex digits>`, and never over the
+identity object. It deletes what an earlier check left there, creates the
+object create-only, which the store must take, creates it again, which the
+store must refuse, puts with `If-Match` on an etag that differs from the
+object's in its last character, which the store must refuse, and with
+`If-Match` on the object's own etag, which the store must take. Then it
+deletes the object. A store that does otherwise fails the check: the node runs
+no uploads or object deletes, and logs the settings to fix. A refusal that
+meets another write of the probe key, such as a late put of a check that timed
+out, does not fail it, and the check runs again. The rule is the same for
+tiered and geo topics, because both publish their manifests the same way. At
+boot the probe sends the same puts when the identity object is already there,
+and a store that does otherwise stops the boot. The `fs` backend keeps one
+lock file next to each probe key, so a root holds at most one per node.
 
 The store identity object claims the prefix for one cluster. While replica 0 is
 the caught-up metadata primary and no topic keeps data in the store, it writes

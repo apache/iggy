@@ -520,6 +520,7 @@ impl OriginHistory {
         PartitionManifest {
             prefix: PREFIX,
             published_at: self.op,
+            writer: iggy_object_store::ManifestWriter::default(),
             floor: self.log.floor(),
             trim_point: self.log.trim_point(),
             segments_keyed_by_both_offsets: true,

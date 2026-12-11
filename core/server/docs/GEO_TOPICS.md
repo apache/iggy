@@ -168,7 +168,9 @@ shadow topic. A message becomes readable in another datacenter once its origin p
    segments** in the bucket, at most 64 MiB each, and commits each one to the partition's
    long-term log. It then stores the partition's **manifest**,
    `<prefix>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`, which lists the
-   long-term segments. The message is **published**.
+   long-term segments. The message is **published**. The manifest names the primary that wrote
+   it, by its cluster and the view of the partition's consensus group, and a primary replaces it
+   only over the manifest it read, so a primary that a later view deposed stores no more of them.
 6. Each node of another datacenter that leads a shadow partition of this topic lists the
    manifests of the stream every `[geo] manifest_poll_interval`, reads each one that changed, and
    commits it to the shadow partition. Its shadow partitions then serve the messages that the
@@ -199,6 +201,15 @@ the other datacenters pull its committed messages over a link, see
   `[tiered_storage.mock_s3]`, for benchmarks only: a restart loses every message of its geo topics,
   and no peer can read it. Create the bucket before the first start: a missing bucket stops the
   boot.
+- **The bucket decides conditional writes.** It must refuse a create-only put over an object
+  that exists, refuse a put with `If-Match` on an etag that the object does not have, and take
+  one on the etag that it has: `If-None-Match: *` and `If-Match` on S3, `ifGenerationMatch` on
+  GCS. Fresh objects and long-term segments are created only once, and each primary of a
+  partition replaces the manifest only over the one it read, so a deposed primary cannot replace
+  a newer one. Some S3-compatible stores decide `If-None-Match` and ignore `If-Match`. A node
+  puts a probe object of its own under `meta/probes/` with each condition before its first
+  upload, and a store that does not decide them stops the boot or runs no uploads, see
+  [Tiered storage](../README.md#tiered-storage).
 - **The bucket must not share fate with the cluster that writes to it.** A geo topic is exactly
   as durable as its bucket: the messages are only there, and the replicas hold only where they
   sit. Use a store that outlives the site, such as a regional cloud object store. The server
@@ -1101,7 +1112,10 @@ disks hold, which an [origin recovery](#recover-an-origin-that-lost-its-disks) c
 back. The leader stores a manifest that says so at once when it starts to lead the partition,
 in a new topic, after a restart or after a change of leader, and when the partition takes the
 `geo_tiered` mode, without waiting for the 1 s between two stores of the manifest. Sends do not
-wait for that store: a `geo_tiered` partition never waits on the bucket to take a send.
+wait for that store: a `geo_tiered` partition never waits on the bucket to take a send. Each put
+of the manifest replaces only the manifest the leader last read or stored, so a late put of a
+former leader never replaces a newer one. A leader whose put finds a manifest of a later view of
+the partition was deposed and stores none in its view.
 
 ```bash
 iggy topic create my-stream orders 3 none --set topic_type=geo --set geo_mode=geo_tiered
@@ -2438,6 +2452,10 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
   does not compare the shadow's incarnation with the bucket's.
+- **Peers on older builds stop following this build's manifests.** This build writes manifests
+  that 0.10.1-edge.2 and earlier builds cannot decode, so their shadows of this cluster's topics
+  take no new segment until they are upgraded. Upgrade the clusters that hold shadows first, see
+  the upgrade guide of the server.
 - **A restored topic takes the node's segment size**, not the one the lost cluster gave it.
 - **A peer follows one recovery at a time.** The rebuilt cluster names only the cluster it
   recovered, so a peer that missed a recovery refuses the cluster after it.

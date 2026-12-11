@@ -1042,7 +1042,7 @@ mod tests {
     use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, Placement};
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-        ObjectStoreError, PutBody, PutOptions,
+        ObjectStoreError, PutBody, PutOptions, PutOutcome,
     };
 
     use crate::placed_read::{PlacedSegment, REWRITE_YIELD_BYTES};
@@ -1296,7 +1296,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.clock.waited(self.put_micros).await;
             self.store.put(key, body, options).await
         }

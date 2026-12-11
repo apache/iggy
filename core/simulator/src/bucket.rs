@@ -48,7 +48,7 @@ use bytes::Bytes;
 use clock::Clock;
 use iggy_object_store::{
     DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, StoreCall, StoreIdentity,
+    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, PutOutcome, StoreCall, StoreIdentity,
     checked_crc32c, read_body, validate_delete, validate_key, validate_metadata, validate_prefix,
     validate_range,
 };
@@ -357,7 +357,7 @@ impl ObjectStore for BucketHandle {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
@@ -446,9 +446,9 @@ mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_object_store::{
-        ErrorClass, GeoLog, GeoPosition, InlineTierExecutor, ObjectPrefix, ObjectStore,
-        PartitionManifest, PositionHolder, PositionValue, PositionsKey, PositionsObject, PutBody,
-        PutMode, PutOptions, ReadOnlyStore, StoreCall, TierScope,
+        ErrorClass, GeoLog, GeoPosition, InlineTierExecutor, ManifestWriter, ObjectPrefix,
+        ObjectStore, PartitionManifest, PositionHolder, PositionValue, PositionsKey,
+        PositionsObject, PutBody, PutMode, PutOptions, ReadOnlyStore, StoreCall, TierScope,
     };
 
     use super::{Access, BucketFaults, BucketHandle, ClusterId, SimBucket};
@@ -459,7 +459,8 @@ mod tests {
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use metadata::stm::placement_operation::PlacementPhase;
     use partitions::{
-        ExecutorManifestPublisher, ExecutorTopicObjects, ManifestPublisher, TopicObjects,
+        ExecutorManifestPublisher, ExecutorTopicObjects, ManifestBase, ManifestPublisher,
+        TopicObjects,
     };
 
     const OWNER: ClusterId = ClusterId(0);
@@ -567,7 +568,7 @@ mod tests {
         executor.advance_time(Duration::from_millis(30));
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 
@@ -594,7 +595,7 @@ mod tests {
         );
         let scope = TierScope::new();
         let key = layout.manifest_key(&manifest(1).prefix);
-        block_on(publisher.publish(manifest(1), scope.token()))
+        block_on(publisher.publish(manifest(1), ManifestBase::Unread, scope.token()))
             .expect("job")
             .expect("initial manifest");
         let positions = ExecutorTopicObjects::new(
@@ -620,7 +621,10 @@ mod tests {
             ..BucketFaults::default()
         });
         let consumed = bucket.accesses().len();
-        let old = spawned(&mut executor, publisher.publish(manifest(2), scope.token()));
+        let old = spawned(
+            &mut executor,
+            publisher.publish(manifest(2), ManifestBase::Unread, scope.token()),
+        );
         await_accepted_put(&bucket, &mut executor, consumed, latency);
         assert!(old.borrow().is_none());
         bucket.set_faults(BucketFaults {
@@ -642,7 +646,7 @@ mod tests {
         bucket.set_faults(BucketFaults::default());
         let successor = evacuate_claimer(sim, &client);
         let new_position = store_position(successor, 9);
-        block_on(publisher.publish(manifest(3), scope.token()))
+        block_on(publisher.publish(manifest(3), ManifestBase::Unread, scope.token()))
             .expect("job")
             .expect("successor manifest");
         executor.advance_time(latency);
@@ -729,6 +733,7 @@ mod tests {
             segments_keyed_by_both_offsets: true,
             segments: Vec::new(),
             may_hold_unpublished_whole_batches: false,
+            writer: ManifestWriter::default(),
         }
     }
 
@@ -833,7 +838,7 @@ mod tests {
         bucket.heal();
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 

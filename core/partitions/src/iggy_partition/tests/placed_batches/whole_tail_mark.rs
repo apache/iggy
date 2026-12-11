@@ -19,7 +19,7 @@
 //! that only the disks of its cluster hold. Whole sends never wait for it.
 
 use super::*;
-use crate::{MANIFEST_STORE_INTERVAL, ManifestPublishOutcome};
+use crate::{MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher};
 
 const REFUSED: ManifestPublishOutcome = Ok(Err(iggy_object_store::ObjectStoreError::Unavailable(
     String::new(),
@@ -166,7 +166,7 @@ async fn given_a_switch_to_geo_before_the_rewrite_caught_up_when_storing_manifes
     Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
         .await
         .unwrap();
-    let (id, cleared, _scope) = partition
+    let (id, cleared, _, _scope) = partition
         .begin_manifest_publish(after(now, MANIFEST_STORE_INTERVAL))
         .unwrap();
     assert_eq!(cleared.floor, Some(0));
@@ -188,7 +188,7 @@ async fn given_a_failed_store_without_the_mark_when_the_partition_writes_whole_b
     store_manifest(&mut partition, now).unwrap();
     partition.set_places_batches(true);
     let later = after(now, MANIFEST_STORE_INTERVAL);
-    let (id, cleared, _scope) = partition.begin_manifest_publish(later).unwrap();
+    let (id, cleared, _, _scope) = partition.begin_manifest_publish(later).unwrap();
     assert!(!cleared.may_hold_unpublished_whole_batches);
     partition.finish_manifest_publish(id, &REFUSED, later);
 
@@ -245,5 +245,123 @@ async fn given_a_new_view_of_a_geo_tiered_partition_when_a_whole_send_arrives_be
     assert_eq!(Box::pin(send_whole(&mut partition, 2)).await, None);
     let first = store_manifest(&mut partition, now).unwrap();
     assert!(first.may_hold_unpublished_whole_batches);
+    assert!(partition.store_marks_unpublished_whole_batches());
+}
+
+/// A store in which another writer stores the manifest, one of the same
+/// view a moment older, before each of the next `races` puts, so each of
+/// those fails its condition.
+struct Raced {
+    store: Rc<iggy_object_store::MemoryStore>,
+    races: std::cell::Cell<u32>,
+}
+
+impl iggy_object_store::ObjectStore for Raced {
+    async fn put(
+        &self,
+        key: &str,
+        body: iggy_object_store::PutBody,
+        options: &iggy_object_store::PutOptions,
+    ) -> Result<iggy_object_store::PutOutcome, iggy_object_store::ObjectStoreError> {
+        let bytes = iggy_object_store::read_body(body).await?;
+        if self.races.get() > 0 {
+            self.races.set(self.races.get() - 1);
+            let mut older = iggy_object_store::PartitionManifest::decode(&bytes).unwrap();
+            older.published_at -= 1;
+            self.store
+                .put(
+                    key,
+                    iggy_object_store::PutBody::from_bytes(older.encode()),
+                    &iggy_object_store::PutOptions::default(),
+                )
+                .await?;
+        }
+        self.store
+            .put(key, iggy_object_store::PutBody::from_bytes(bytes), options)
+            .await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<iggy_object_store::ObjectRange, iggy_object_store::ObjectStoreError> {
+        self.store.get_range(key, range).await
+    }
+
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<iggy_object_store::ObjectMeta, iggy_object_store::ObjectStoreError> {
+        self.store.head(key).await
+    }
+
+    async fn delete(
+        &self,
+        keys: &[String],
+    ) -> Result<iggy_object_store::DeleteOutcome, iggy_object_store::ObjectStoreError> {
+        self.store.delete(keys).await
+    }
+
+    async fn list(
+        &self,
+        request: &iggy_object_store::ListRequest<'_>,
+    ) -> Result<iggy_object_store::ListPage, iggy_object_store::ObjectStoreError> {
+        self.store.list(request).await
+    }
+}
+
+/// After a switch to `geo_tiered`, every put of the publish that carries
+/// the mark fails its condition, so the publish fails and the store does
+/// not count as holding the mark. The primary takes whole sends all along.
+/// Its retry stores the mark by a conditional put that succeeds, and only
+/// then does the store count as holding it.
+#[compio::test]
+async fn given_a_mark_whose_conditional_puts_fail_when_publishing_should_count_it_as_stored_only_once_one_succeeds()
+ {
+    let (_directory, mut partition, store) = Box::pin(primary()).await;
+    let raced = Raced {
+        store: Rc::clone(&store),
+        races: std::cell::Cell::new(crate::MANIFEST_PUT_ATTEMPTS),
+    };
+    let publisher = crate::ExecutorManifestPublisher::new(
+        iggy_object_store::InlineTierExecutor::new(raced),
+        super::super::remote_poll::layout(),
+    );
+    let now = IggyTimestamp::now();
+    store_manifest(&mut partition, now).unwrap();
+    partition.set_places_batches(false);
+
+    let (id, marked, base, scope) = partition.begin_manifest_publish(now).unwrap();
+    assert!(marked.may_hold_unpublished_whole_batches);
+    let outcome = publisher.publish(marked, base, scope).await;
+    partition.finish_manifest_publish(id, &outcome, now);
+
+    assert!(
+        matches!(
+            outcome,
+            Ok(Err(
+                iggy_object_store::ObjectStoreError::PreconditionFailed { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert!(!partition.store_marks_unpublished_whole_batches());
+    assert_eq!(Box::pin(send_whole(&mut partition, 1)).await, None);
+    let retry_at = partition.manifest_pass_due_at().unwrap();
+    assert!(
+        retry_at.as_micros() > now.as_micros(),
+        "the backoff applies"
+    );
+
+    let (id, marked, base, scope) = partition.begin_manifest_publish(retry_at).unwrap();
+    assert_eq!(base, crate::ManifestBase::Unread);
+    let outcome = publisher.publish(marked, base, scope).await;
+    partition.finish_manifest_publish(id, &outcome, retry_at);
+
+    assert!(
+        matches!(outcome, Ok(Ok(crate::ManifestPublished::Stored { .. }))),
+        "{outcome:?}"
+    );
     assert!(partition.store_marks_unpublished_whole_batches());
 }

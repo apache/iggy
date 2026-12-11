@@ -1647,6 +1647,7 @@ mod tests {
                 let manifest = marked.map(|marked| PartitionManifest {
                     prefix,
                     published_at: 1,
+                    writer: iggy_object_store::ManifestWriter::default(),
                     floor: None,
                     trim_point: None,
                     segments_keyed_by_both_offsets: true,

@@ -536,6 +536,7 @@ impl TopicObject {
                 &options,
             )
             .await
+            .map(drop)
     }
 }
 
@@ -639,7 +640,7 @@ mod tests {
 
     use super::*;
     use crate::memory::MemoryStore;
-    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
+    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, PutOutcome};
 
     const KEY: TopicKey = TopicKey {
         stream_id: 1,
@@ -1104,7 +1105,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             if options.mode != PutMode::Overwrite {
                 return Err(ObjectStoreError::Unsupported("a condition".to_owned()));
             }
@@ -1163,7 +1164,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.store.put(key, body, options).await
         }
 

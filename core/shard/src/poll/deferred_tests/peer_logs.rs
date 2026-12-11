@@ -49,6 +49,7 @@ fn origin_manifest(
     iggy_object_store::PartitionManifest {
         prefix: ORIGIN_PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments
             .last()
             .map(|segment| segment.end_offset)

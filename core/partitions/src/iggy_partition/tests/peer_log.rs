@@ -324,6 +324,7 @@ pub(super) fn manifest_of(trim_point: Option<u64>, segments: &[(u64, u64)]) -> P
     PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments
             .last()
             .map(|segment| segment.end_offset)

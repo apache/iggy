@@ -500,10 +500,14 @@ async fn given_expired_long_term_segments_when_the_trim_retention_decides_commit
     assert_eq!(partition.long_term_trim_point(), Some(second.end_offset));
     assert_eq!(partition.long_term_segments(), [third]);
     assert!(partition.take_long_term_changed());
-    let (id, manifest, _scope) = partition
+    let (id, manifest, _, _scope) = partition
         .begin_manifest_publish(much_later)
         .expect("the manifest changed");
-    partition.finish_manifest_publish(id, &Ok(Ok(())), much_later);
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        much_later,
+    );
     assert_eq!(manifest.trim_point, Some(second.end_offset));
     assert_eq!(manifest.segments, [third]);
     assert_eq!(partition.queued_dead_long_term_objects(), 2);
