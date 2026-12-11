@@ -79,11 +79,17 @@ kafka:
     enabled: false
   # -- Cluster domain of the per-pod DNS names that each gateway advertises to Kafka clients
   clusterDomain: cluster.local
+  # -- (int) Partitions of a topic created without a count, by auto-creation or by a
+  # `CreateTopics` that sends -1 (`num.partitions`). At most 1000. Unset, the gateway uses 1.
+  # Needs a gateway newer than 0.2.1-edge.2, so set `image.tag`: an older gateway does not start
+  # with it set
+  topicPartitions:
   autoCreateTopics:
     # -- Create a missing topic when a client looks it up in Metadata
     # (`auto.create.topics.enable`)
     enabled: false
-    # -- Partitions of a topic created that way
+    # -- Former name of `kafka.topicPartitions`. Read only while `enabled` is true and
+    # `kafka.topicPartitions` is unset
     partitions: 1
 
 http:
