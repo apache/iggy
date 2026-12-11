@@ -51,7 +51,7 @@ use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEYS_PER_REQUEST, ObjectMeta,
     ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, StoredPart, SweptUploads, UserMetadata, validate_delete, validate_key,
+    PutOptions, PutOutcome, StoredPart, SweptUploads, UserMetadata, validate_delete, validate_key,
     validate_metadata, validate_prefix, validate_range,
 };
 use json::{ErrorBody, ObjectResource, UploadMetadata};
@@ -465,6 +465,7 @@ impl GcsStore {
             | ObjectStoreError::NotSent(_)
             | ObjectStoreError::ChecksumMismatch { .. }
             | ObjectStoreError::UploadConflict { .. }
+            | ObjectStoreError::Contended { .. }
             | ObjectStoreError::Auth(_)
             | ObjectStoreError::BucketNotFound(_)
             | ObjectStoreError::Archived { .. }
@@ -591,6 +592,7 @@ impl GcsStore {
             | ObjectStoreError::NotSent(_)
             | ObjectStoreError::ChecksumMismatch { .. }
             | ObjectStoreError::UploadConflict { .. }
+            | ObjectStoreError::Contended { .. }
             | ObjectStoreError::Auth(_)
             | ObjectStoreError::BucketNotFound(_)
             | ObjectStoreError::Archived { .. }
@@ -624,29 +626,17 @@ impl ObjectStore for GcsStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let response = self.upload_object(key, body, options).await?;
-        // The store committed the object. Reading the answer lets the
-        // connection serve the next request.
-        let _: Option<Bytes> = response.bytes().await.ok();
-        Ok(())
-    }
-
-    async fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<Option<String>, ObjectStoreError> {
-        let response = self.upload_object(key, body, options).await?;
-        // The store committed the object. Reading the answer lets the
-        // connection serve the next request.
-        let bytes = response.bytes().await.ok();
-        Ok(bytes
-            .and_then(|response_body| {
-                serde_json::from_slice::<json::ObjectResource>(&response_body).ok()
-            })
-            .map(|object| object.generation.to_string()))
+        // The store committed the object, so an answer that does not read
+        // or parse must not fail the put. The etag of an object of this
+        // provider is its generation.
+        let etag = response.bytes().await.ok().and_then(|answer| {
+            json::parse_object(&answer)
+                .ok()
+                .map(|object| object.generation.to_string())
+        });
+        Ok(PutOutcome { etag })
     }
 
     async fn get_range(
@@ -2018,7 +2008,7 @@ mod tests {
         );
     }
 
-    fn put_to(endpoint: &str) -> Result<(), ObjectStoreError> {
+    fn put_to(endpoint: &str) -> Result<PutOutcome, ObjectStoreError> {
         let store = GcsStore::new(config(endpoint)).unwrap();
         let options = PutOptions {
             mode: PutMode::IfAbsent,
@@ -2601,6 +2591,7 @@ mod tests {
                 | ObjectStoreError::NotSent(_)
                 | ObjectStoreError::ChecksumMismatch { .. }
                 | ObjectStoreError::UploadConflict { .. }
+                | ObjectStoreError::Contended { .. }
                 | ObjectStoreError::BucketNotFound(_)
                 | ObjectStoreError::Archived { .. }
                 | ObjectStoreError::Malformed(_)
@@ -2611,6 +2602,42 @@ mod tests {
                 | ObjectStoreError::Body(_) => Self::Other,
             }
         }
+    }
+
+    /// The etag a put returns is the generation of the object it stored, as
+    /// a ranged read reports it. An answer that names no generation still
+    /// stored the object, and the put says it knows no etag.
+    #[test]
+    fn given_an_answer_to_a_put_when_putting_should_return_the_generation_as_the_etag() {
+        let fake = FakeGcs::start(|request| {
+            if request.target.contains("ifGenerationMatch") {
+                (200, br#"{"name":"a/b"}"#.to_vec())
+            } else {
+                (
+                    200,
+                    br#"{"name":"a/b","size":"5","generation":"1700000000000042",
+                        "timeCreated":"2026-10-28T00:00:00Z"}"#
+                        .to_vec(),
+                )
+            }
+        });
+        let store = fake.store(GcsAuth::Anonymous);
+        let if_absent = PutOptions {
+            mode: PutMode::IfAbsent,
+            ..PutOptions::default()
+        };
+        let runtime = crate::contract::shard_runtime();
+
+        let stored = runtime.block_on(store.put(
+            "a/b",
+            PutBody::from_bytes("bytes"),
+            &PutOptions::default(),
+        ));
+        let without_generation =
+            runtime.block_on(store.put("a/b", PutBody::from_bytes("bytes"), &if_absent));
+
+        assert_eq!(stored.unwrap(), PutOutcome::with_etag("1700000000000042"));
+        assert_eq!(without_generation.unwrap(), PutOutcome { etag: None });
     }
 
     #[test]

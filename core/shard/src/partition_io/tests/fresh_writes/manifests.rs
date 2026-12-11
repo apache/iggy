@@ -62,6 +62,7 @@ impl ManifestPublisher for TimedPublisher {
     fn publish(
         &self,
         manifest: PartitionManifest,
+        base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
         self.stored.borrow_mut().push(StoredManifest {
@@ -69,7 +70,7 @@ impl ManifestPublisher for TimedPublisher {
             floor: manifest.floor,
             segments: manifest.segments.len(),
         });
-        self.publisher.publish(manifest, scope)
+        self.publisher.publish(manifest, base, scope)
     }
 }
 

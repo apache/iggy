@@ -49,8 +49,9 @@ use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    PartsLimits, PartsUpload, PutBody, PutMode, PutOptions, StoredPart, SweptUploads, UserMetadata,
-    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PartsLimits, PartsUpload, PutBody, PutMode, PutOptions, PutOutcome, StoredPart, SweptUploads,
+    UserMetadata, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 use sigv4::{EMPTY_PAYLOAD_SHA256, SigningRequest, UNSIGNED_PAYLOAD};
 
@@ -426,16 +427,7 @@ impl ObjectStore for S3Store {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
-        self.put_with_etag(key, body, options).await.map(drop)
-    }
-
-    async fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<Option<String>, ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let mut headers: Vec<(String, String)> = options
@@ -458,7 +450,11 @@ impl ObjectStore for S3Store {
         };
         let response = self.send_body(request, body).await?;
         if response.status().is_success() {
-            return Ok(etag(response.headers()).ok());
+            // The store committed the object, so an answer without a
+            // readable `ETag` must not fail the put.
+            return Ok(PutOutcome {
+                etag: etag(response.headers()).ok(),
+            });
         }
         let (status, date, error) = read_failure(response).await;
         Err(self.failure(status, date, &error, &Subject::Object(key)))
@@ -1382,7 +1378,7 @@ mod tests {
         assert_eq!(fake.requests()[0].headers["if-match"], "\"prior\"");
     }
 
-    fn put_to(store: &S3Store) -> Result<(), ObjectStoreError> {
+    fn put_to(store: &S3Store) -> Result<PutOutcome, ObjectStoreError> {
         let options = PutOptions {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
@@ -1411,6 +1407,28 @@ mod tests {
         assert_eq!(request.method, "PUT");
         assert_eq!(request.headers["if-match"], "\"e1\"");
         assert!(!request.headers.contains_key("if-none-match"));
+    }
+
+    /// The etag a put returns is the one a range read reports, so the next
+    /// `IfMatch` put needs no read. A store that leaves `ETag` out of its
+    /// answer still stored the object, and the put says it knows no etag.
+    #[test]
+    fn given_an_answer_to_a_put_when_putting_should_return_the_etag_a_range_read_reports() {
+        let fake = Recorder::start(|request| match request.headers.get("if-match") {
+            Some(_) => (200, Vec::new(), Vec::new()),
+            None => (200, vec![("etag", "\"abc\"".to_owned())], Vec::new()),
+        });
+        let store = static_store(&fake.endpoint);
+        let if_match = PutOptions {
+            mode: PutMode::IfMatch("abc".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let stored = run(store.put("a/b", PutBody::from_bytes("bytes"), &PutOptions::default()));
+        let without_etag = run(store.put("a/b", PutBody::from_bytes("bytes"), &if_match));
+
+        assert_eq!(stored.unwrap(), PutOutcome::with_etag("abc"));
+        assert_eq!(without_etag.unwrap(), PutOutcome { etag: None });
     }
 
     #[test]

@@ -59,6 +59,18 @@ func (m *GetClusterMetadata) MarshalBinary() ([]byte, error) {
 	return []byte{}, nil
 }
 
+// GetClusterIdentity asks a node what tells its cluster apart from every
+// other one.
+type GetClusterIdentity struct{}
+
+func (i *GetClusterIdentity) Code() Code {
+	return GetClusterIdentityCode
+}
+
+func (i *GetClusterIdentity) MarshalBinary() ([]byte, error) {
+	return []byte{}, nil
+}
+
 // DescribeOptions asks for the option catalog of one resource scope.
 type DescribeOptions struct {
 	Scope iggcon.OptionsScope

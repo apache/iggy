@@ -286,10 +286,7 @@ async fn given_auto_topic_creation_when_the_java_producer_sends_to_a_new_topic_s
         &server,
         &[],
         GatewayConfig {
-            auto_topic_creation: AutoTopicCreationConfig {
-                enabled: true,
-                partitions: 1,
-            },
+            auto_topic_creation: AutoTopicCreationConfig { enabled: true },
             ..GatewayConfig::default()
         },
     )

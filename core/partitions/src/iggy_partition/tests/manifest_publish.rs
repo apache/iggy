@@ -26,13 +26,14 @@ use super::*;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
-    TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
+    ManifestPublished, ManifestPublisher, TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
 };
 use iggy_object_store::{
-    FsStore, InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PartitionManifest,
-    PutOptions, RecordingStore, SegmentKey, SegmentObject, StoreCall, TierJobCancelled, TierScope,
-    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead, TopicState,
+    FsStore, InlineTierExecutor, ManifestWriter, MemoryStore, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutOptions, RecordingStore, SegmentKey, SegmentObject, StoreCall,
+    TierJobCancelled, TierScope, TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicRead,
+    TopicState,
 };
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ use std::time::Duration;
 /// `(first offset, last offset)`.
 pub(super) const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
 
-const STORED: ManifestPublishOutcome = Ok(Ok(()));
+const STORED: ManifestPublishOutcome = Ok(Ok(ManifestPublished::Stored { etag: None }));
 
 type Publisher = ExecutorManifestPublisher<InlineTierExecutor<MemoryStore>>;
 
@@ -73,7 +74,7 @@ fn pass(
     now: IggyTimestamp,
     outcome: &ManifestPublishOutcome,
 ) -> Option<PartitionManifest> {
-    let (id, manifest, _scope) = partition.begin_manifest_publish(now)?;
+    let (id, manifest, _, _scope) = partition.begin_manifest_publish(now)?;
     partition.finish_manifest_publish(id, outcome, now);
     Some(manifest)
 }
@@ -225,7 +226,7 @@ async fn given_a_publish_the_store_refused_when_the_next_pass_runs_should_publis
 async fn given_a_publish_in_flight_when_another_pass_runs_should_start_none() {
     let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
     let now = IggyTimestamp::now();
-    let (id, _manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
 
     assert!(partition.begin_manifest_publish(now).is_none());
 
@@ -240,7 +241,7 @@ async fn given_a_publish_in_flight_when_another_pass_runs_should_start_none() {
 async fn given_a_backup_when_a_pass_runs_should_publish_nothing_and_cancel_its_job() {
     let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
     let now = IggyTimestamp::now();
-    let (id, _manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, scope) = partition.begin_manifest_publish(now).unwrap();
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
     assert!(!partition.consensus.is_primary());
@@ -302,9 +303,9 @@ async fn given_a_publish_of_an_earlier_view_when_its_result_arrives_during_the_n
     let now = IggyTimestamp::now();
     Box::pin(partition.remove_sealed_segments_up_to(SEALED[0].1)).await;
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
-    let (earlier, _manifest, _scope) = partition.begin_manifest_publish(now).unwrap();
+    let (earlier, _manifest, _, _scope) = partition.begin_manifest_publish(now).unwrap();
     regain_primacy(&mut partition);
-    let (id, _manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, _manifest, _, scope) = partition.begin_manifest_publish(now).unwrap();
 
     partition.finish_manifest_publish(earlier, &STORED, now);
 
@@ -333,12 +334,15 @@ async fn given_a_manifest_when_publishing_through_an_executor_should_store_it_un
     let (_directory, mut partition) = Box::pin(partition_with_stored(2)).await;
     let publisher = publisher();
     let now = IggyTimestamp::now();
-    let (id, manifest, scope) = partition.begin_manifest_publish(now).unwrap();
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
 
-    let outcome = publisher.publish(manifest.clone(), scope).await;
+    let outcome = publisher.publish(manifest.clone(), base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Stored { .. }))),
+        "{outcome:?}"
+    );
     let store = publisher.executor().store();
     let key = layout().manifest_key(&PREFIX);
     assert_eq!(store.keys(), std::slice::from_ref(&key));
@@ -368,10 +372,13 @@ async fn published_pass(
     publisher: &Publisher,
     now: IggyTimestamp,
 ) {
-    let (id, manifest, scope) = partition.begin_manifest_publish(now).unwrap();
-    let outcome = publisher.publish(manifest, scope).await;
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
+    let outcome = publisher.publish(manifest, base, scope).await;
     partition.finish_manifest_publish(id, &outcome, now);
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Stored { .. }))),
+        "{outcome:?}"
+    );
 }
 
 async fn manifest_in(store: &MemoryStore) -> PartitionManifest {
@@ -538,7 +545,7 @@ async fn given_a_publish_in_flight_or_a_backup_when_asking_should_owe_no_pass() 
     assert!(pass(&mut partition, now, &REFUSED).is_some());
     let due_at = partition.manifest_pass_due_at().unwrap();
 
-    let (id, _manifest, _scope) = partition.begin_manifest_publish(due_at).unwrap();
+    let (id, _manifest, _, _scope) = partition.begin_manifest_publish(due_at).unwrap();
     assert_eq!(partition.manifest_pass_due_at(), None, "a publish runs");
     partition.finish_manifest_publish(id, &REFUSED, due_at);
     assert!(partition.manifest_pass_due_at().is_some());
@@ -715,22 +722,86 @@ async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_i
     assert!(partition.begin_manifest_publish(later).is_some());
 }
 
+/// The store holds a manifest of a later view of this cluster lifetime, as
+/// one that a new primary stored while this replica still thought it led.
+/// The publish of this view finds it, stores nothing, and this view
+/// publishes nothing more, until primacy comes back in a later view, which
+/// stores over it.
 #[compio::test]
-async fn given_a_manifest_receipt_when_publishing_again_should_read_only_after_the_etag_changes() {
+async fn given_a_manifest_of_a_later_view_in_the_store_when_publishing_should_stop_publishing_in_this_view()
+ {
+    let (_directory, mut partition) = Box::pin(partition_with_stored(2)).await;
+    let publisher = publisher();
+    let store = publisher.executor().store();
+    let now = IggyTimestamp::now();
+    let view = partition.consensus.view();
+    let newer = PartitionManifest {
+        writer: ManifestWriter {
+            cluster_uid: 0,
+            view: view + 1,
+        },
+        ..partition.manifest(now).unwrap()
+    };
+    store
+        .put(
+            &layout().manifest_key(&PREFIX),
+            PutBody::from_bytes(newer.encode()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (id, manifest, base, scope) = partition.begin_manifest_publish(now).unwrap();
+    assert_eq!(
+        base,
+        ManifestBase::Unread,
+        "a new view reads the store first"
+    );
+
+    let outcome = publisher.publish(manifest, base, scope).await;
+    let moved = partition.finish_manifest_publish(id, &outcome, now);
+
+    assert!(
+        matches!(outcome, Ok(Ok(ManifestPublished::Deposed { by })) if by == newer.writer),
+        "{outcome:?}"
+    );
+    assert!(!moved);
+    assert_eq!(manifest_in(store).await, newer);
+    let much_later = after(now, MANIFEST_REPEAT_AFTER);
+    assert!(partition.begin_manifest_publish(much_later).is_none());
+    assert!(partition.manifest_pass_due_at().is_none());
+
+    regain_primacy(&mut partition);
+    let view = partition.consensus.view();
+    assert!(view > newer.writer.view);
+    Box::pin(published_pass(&mut partition, &publisher, much_later)).await;
+    assert_eq!(manifest_in(store).await.writer.view, view);
+}
+
+/// A publish that knows the etag of its last put puts over it with no read,
+/// and reads the store again only when that put fails its condition.
+#[compio::test]
+async fn given_the_etag_of_the_last_put_when_publishing_again_should_read_only_after_the_etag_changes()
+ {
     let store = RecordingStore::new(MemoryStore::new());
     let calls = store.calls();
     let publisher = ExecutorManifestPublisher::new(InlineTierExecutor::new(store), layout());
-    let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
-    let receipt = partition.manifest_receipt();
+    let (_directory, partition) = Box::pin(partition_with_stored(1)).await;
     let manifest = partition.manifest(IggyTimestamp::now()).unwrap();
     let scope = TierScope::new();
-    for _ in 0..2 {
+    let stored_etag = |outcome: ManifestPublishOutcome| match outcome {
+        Ok(Ok(ManifestPublished::Stored { etag: Some(etag) })) => etag,
+        other => panic!("{other:?}"),
+    };
+    let first = stored_etag(
         publisher
-            .publish_with_receipt(manifest.clone(), scope.token(), receipt.clone())
-            .await
-            .unwrap()
-            .unwrap();
-    }
+            .publish(manifest.clone(), ManifestBase::Unread, scope.token())
+            .await,
+    );
+    let second = stored_etag(
+        publisher
+            .publish(manifest.clone(), ManifestBase::Etag(first), scope.token())
+            .await,
+    );
     let reads = || {
         calls
             .all()
@@ -742,29 +813,24 @@ async fn given_a_manifest_receipt_when_publishing_again_should_read_only_after_t
     let store = publisher.executor().store();
     let key = layout().manifest_key(&manifest.prefix);
     store
-        .put(
-            &key,
-            iggy_object_store::PutBody::from_bytes("damaged"),
-            &iggy_object_store::PutOptions::default(),
-        )
+        .put(&key, PutBody::from_bytes("damaged"), &PutOptions::default())
         .await
         .unwrap();
-    assert!(matches!(
+
+    let _: String = stored_etag(
         publisher
-            .publish_with_receipt(manifest.clone(), scope.token(), receipt.clone())
+            .publish(manifest, ManifestBase::Etag(second), scope.token())
             .await,
-        Ok(Err(ObjectStoreError::PreconditionFailed { .. }))
-    ));
-    publisher
-        .publish_with_receipt(manifest, scope.token(), receipt)
-        .await
-        .unwrap()
-        .unwrap();
+    );
+
     assert_eq!(reads(), 2);
 }
 
+/// Two publishers of one partition, one behind the other. The one behind
+/// never takes segments back out of the stored listing, and neither replaces
+/// a manifest of a format this build cannot read.
 #[compio::test]
-async fn given_two_filesystem_publishers_when_a_receipt_is_stale_should_preserve_newer_progress() {
+async fn given_two_filesystem_publishers_when_one_is_behind_should_preserve_newer_progress() {
     let directory = tempfile::tempdir().unwrap();
     let open = || {
         ExecutorManifestPublisher::new(
@@ -775,37 +841,32 @@ async fn given_two_filesystem_publishers_when_a_receipt_is_stale_should_preserve
     let first = open();
     let second = open();
     let store = first.executor().store();
-    let (_disk, mut partition) = Box::pin(partition_with_stored(2)).await;
+    let (_disk, partition) = Box::pin(partition_with_stored(2)).await;
     let newer = partition.manifest(IggyTimestamp::now()).unwrap();
     let mut older = newer.clone();
     older.segments.pop().unwrap();
     older.floor = older.segments.last().map(|segment| segment.end_offset);
     let key = layout().manifest_key(&older.prefix);
     let scope = TierScope::new();
-    let receipt = partition.manifest_receipt();
     for damaged in [Vec::new(), b"damaged".to_vec()] {
         store
-            .put(
-                &key,
-                iggy_object_store::PutBody::from_bytes(damaged),
-                &PutOptions::default(),
-            )
+            .put(&key, PutBody::from_bytes(damaged), &PutOptions::default())
             .await
             .unwrap();
         first
-            .publish_with_receipt(older.clone(), scope.token(), receipt.clone())
+            .publish(older.clone(), ManifestBase::Unread, scope.token())
             .await
             .unwrap()
             .unwrap();
         second
-            .publish(newer.clone(), scope.token())
+            .publish(newer.clone(), ManifestBase::Unread, scope.token())
             .await
             .unwrap()
             .unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 first
-                    .publish_with_receipt(older.clone(), scope.token(), receipt.clone())
+                    .publish(older.clone(), ManifestBase::Unread, scope.token())
                     .await,
                 Ok(Err(ObjectStoreError::PreconditionFailed { .. }))
             ));
@@ -814,17 +875,19 @@ async fn given_two_filesystem_publishers_when_a_receipt_is_stale_should_preserve
         assert_eq!(current.bytes.as_ref(), newer.encode());
     }
     let mut unsupported = newer.encode();
-    unsupported[..8].copy_from_slice(b"IGGYMAN2");
+    unsupported[..8].copy_from_slice(b"IGGYMAN3");
     store
         .put(
             &key,
-            iggy_object_store::PutBody::from_bytes(unsupported.clone()),
+            PutBody::from_bytes(unsupported.clone()),
             &PutOptions::default(),
         )
         .await
         .unwrap();
     assert!(matches!(
-        second.publish(newer, scope.token()).await,
+        second
+            .publish(newer, ManifestBase::Unread, scope.token())
+            .await,
         Ok(Err(ObjectStoreError::Malformed(_)))
     ));
     assert_eq!(

@@ -83,7 +83,7 @@ var optionCatalog = []optionRule{
 	{key: string(iggcon.TopicOptionLocalRetentionAge), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true, resettable: true},
 	{key: string(iggcon.TopicOptionLocalRetentionSize), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true, resettable: true},
 	{key: string(iggcon.TopicOptionTopicType), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}},
-	{key: string(iggcon.TopicOptionGeoMode), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}},
+	{key: string(iggcon.TopicOptionGeoMode), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true},
 	{key: string(iggcon.TopicOptionFreshUploadInterval), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true},
 	{key: string(iggcon.TopicOptionConsumerOffsetUploadInterval), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true},
 	{key: string(iggcon.TopicOptionPositionsPublishInterval), scopes: []iggcon.OptionsScope{iggcon.OptionsScopeTopic}, updatable: true},

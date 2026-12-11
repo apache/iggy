@@ -88,7 +88,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::{
 use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::get_stats::{CacheMetricEntry, StatsResponse};
 use iggy_binary_protocol::responses::system::{
-    ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
+    ClusterIdentityResponse, ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
     GetMetadataChangesResponse, OptionDescriptor, WireMetadataChangeRecord,
 };
 use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
@@ -1072,6 +1072,11 @@ fn main() {
     );
     add(
         &mut vectors,
+        "request.get_cluster_identity",
+        &GetClusterIdentityRequest,
+    );
+    add(
+        &mut vectors,
         "request.get_snapshot",
         &GetSnapshotRequest {
             compression: 2,
@@ -1736,6 +1741,30 @@ fn main() {
             ],
         },
     );
+    add(
+        &mut vectors,
+        "response.cluster_identity",
+        &ClusterIdentityResponse {
+            name: "prod-cluster".to_owned(),
+            geo_origin: "dc-a".to_owned(),
+            cluster_uid: Some(u128::MAX - 2),
+            // A recovered cluster names the clusters it took over. The SDK
+            // has no use for them and must read past them.
+            predecessors: vec![u128::MAX - 7],
+        },
+    );
+    // A cluster that sets no origin, read before its first metadata
+    // operation committed: the uid bytes stay on the wire as zeros.
+    add(
+        &mut vectors,
+        "response.cluster_identity.unset",
+        &ClusterIdentityResponse {
+            name: "prod-cluster".to_owned(),
+            geo_origin: String::new(),
+            cluster_uid: None,
+            predecessors: Vec::new(),
+        },
+    );
     let stream_created = WireMetadataChange::StreamCreated(WireStreamBody {
         key: WireStreamKey {
             stream_id: 3,
@@ -1976,6 +2005,17 @@ fn main() {
         &mut vectors,
         "options.topic_create.raw",
         &raw_options.to_wire().expect("encodes"),
+    );
+    let geo_link_options = TopicCreateOptions {
+        tiered_storage: Some(true),
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..Default::default()
+    };
+    add(
+        &mut vectors,
+        "options.topic_create.geo_link",
+        &geo_link_options.to_wire().expect("encodes"),
     );
 
     vectors.insert(

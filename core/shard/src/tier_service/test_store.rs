@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use iggy_object_store::{
     CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta,
-    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
 };
 
 #[derive(Default)]
@@ -69,7 +69,7 @@ impl ObjectStore for TestStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.set(self.puts.get() + 1);
         self.enter().await?;
         let mut pieces = body.into_pieces();
@@ -93,7 +93,7 @@ impl ObjectStore for TestStore {
             std::future::pending::<()>().await;
         }
         if self.discard_bodies.get() {
-            return Ok(());
+            return Ok(PutOutcome::default());
         }
         self.inner
             .put(key, PutBody::from_bytes(bytes), options)

@@ -38,7 +38,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use clock::Clock;
 use configs::geo::{GeoConfig, GeoPeerConfig};
-use configs::tiered_storage::TieredStorageConfig;
+use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use consensus::MetadataHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -124,8 +124,13 @@ impl SimGeo {
     /// same prefix as this cluster's own.
     #[must_use]
     pub fn with_peer(mut self, origin: &str, bucket: SimBucket) -> Self {
+        // The passes read the peer's store only when its entry names a
+        // backend. The simulator hands them `bucket` in its place, so the
+        // path is never opened.
         self.geo.peers.push(GeoPeerConfig {
             origin: origin.to_owned(),
+            backend: TieredStorageBackend::Fs,
+            path: format!("sim-bucket-{origin}"),
             prefix: self.tiered.prefix.clone(),
             ..GeoPeerConfig::default()
         });

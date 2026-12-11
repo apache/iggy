@@ -172,6 +172,15 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
     }
 
     @Test
+    void shouldGetClusterIdentity() {
+        // when
+        var identity = systemClient.getClusterIdentity();
+
+        // then
+        assertThat(identity.name()).isEqualTo(systemClient.getClusterMetadata().name());
+    }
+
+    @Test
     void shouldPing() {
         // when
         var result = systemClient.ping();

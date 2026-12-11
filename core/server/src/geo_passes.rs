@@ -17,8 +17,8 @@
 
 //! The geo passes of a shard: the objects of this cluster's geo topics, the
 //! shadow streams of the peers' topics, the listings of the peers' manifests
-//! and positions, and the reads of topic objects that a new partition
-//! primary waits for.
+//! and positions, the reads of positions over the links, and the reads of
+//! topic objects that a new partition primary waits for.
 //!
 //! The partition reconciler runs them after each of its passes. The caller
 //! passes the time, so the simulator runs them on its virtual clock.
@@ -35,6 +35,7 @@ use partitions::TOPIC_OBJECT_RETRY;
 use server_common::Message;
 
 use crate::geo_topics::GeoTopics;
+use crate::link_positions::LinkPositionLister;
 use crate::peer_manifests::{NodePlace, PeerManifestLister};
 use crate::peer_positions::PeerPositionLister;
 use crate::shadow_topics::ShadowTopics;
@@ -54,6 +55,10 @@ pub struct GeoPasses {
     /// The listings of the geo peers' consumer group positions, which the
     /// primaries here adopt when they win. Shard 0 only.
     peer_positions: PeerPositionLister,
+    /// The reads of the consumer group positions of `geo_link` topics over
+    /// the links to the peers, which the primaries here adopt when they win.
+    /// Shard 0 only.
+    link_positions: LinkPositionLister,
     /// When the next pass over the partitions of geo topics may be staged,
     /// in microseconds since the Unix epoch.
     next_topic_object_check_at: Cell<u64>,
@@ -67,6 +72,7 @@ impl GeoPasses {
             shadow_topics: ShadowTopics::new(config),
             peer_manifests: PeerManifestLister::new(config),
             peer_positions: PeerPositionLister::new(config),
+            link_positions: LinkPositionLister::new(config),
             next_topic_object_check_at: Cell::new(0),
         }
     }
@@ -89,6 +95,7 @@ impl GeoPasses {
         self.shadow_topics.pass(shard, now);
         self.peer_manifests.pass(shard, now, place);
         self.peer_positions.pass(shard, now, place);
+        self.link_positions.pass(shard, now, place);
         self.stage_topic_object_checks(shard, now);
     }
 
@@ -105,6 +112,7 @@ impl GeoPasses {
         self.shadow_topics.stop(shard);
         self.peer_manifests.stop();
         self.peer_positions.stop();
+        self.link_positions.stop();
         shard.stop_geo_positions();
     }
 

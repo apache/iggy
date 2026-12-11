@@ -110,7 +110,11 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// and each `PartitionSnapshot` its configuration epoch, member
 /// disks, epoch view and move in progress, all as trailing, defaulted fields,
 /// so versions 21 through 23 stay readable.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 24;
+///
+/// Version 25: `StreamsSnapshot` gained `predecessors`, the clusters whose geo
+/// topics a recovery restored, as a trailing, defaulted field, so versions 21
+/// through 24 stay readable.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -1301,7 +1305,7 @@ pub(crate) mod tests {
         // operator's boot reading one field's bytes as another's. Changing either
         // number is the reminder to change the other.
         const FIELD_COUNT: u32 = 8;
-        const PINNED_VERSION: u32 = 24;
+        const PINNED_VERSION: u32 = 25;
 
         let encoded = MetadataSnapshot::new(0).encode().unwrap();
         let mut cursor = encoded.as_slice();
@@ -1326,7 +1330,7 @@ pub(crate) mod tests {
         // actually grows need their own pins.
         const TOPIC_FIELD_COUNT: u32 = 12;
         const STREAM_FIELD_COUNT: u32 = 8;
-        const STREAMS_FIELD_COUNT: u32 = 7;
+        const STREAMS_FIELD_COUNT: u32 = 8;
         const CLUSTER_FIELD_COUNT: u32 = 9;
         const STORE_DUTIES_FIELD_COUNT: u32 = 2;
         const STORE_CLAIM_FIELD_COUNT: u32 = 4;
@@ -1455,6 +1459,7 @@ pub(crate) mod tests {
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
         };
         let encoded = rmp_serde::to_vec(&streams).unwrap();
         assert_eq!(
@@ -1980,6 +1985,7 @@ pub(crate) mod tests {
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(3, stream)],
@@ -2010,6 +2016,7 @@ pub(crate) mod tests {
             retired_origins: BTreeMap::new(),
             cluster: ClusterState::default(),
             segments,
+            predecessors: std::collections::BTreeSet::new(),
         }
     }
 
@@ -2452,16 +2459,16 @@ pub(crate) mod tests {
     #[test]
     fn given_a_snapshot_of_an_earlier_format_when_decoding_should_read_its_streams_inline() {
         /// An empty msgpack array, which is what this build writes for the
-        /// segment list of an inline root.
+        /// segment list of an inline root and for no predecessor.
         const EMPTY_LIST_BYTES: usize = 1;
         let no_cluster_bytes = rmp_serde::to_vec(&ClusterState::default()).unwrap().len();
         for (shape, cluster, absent_bytes) in [
             (
                 FORMAT_TWENTY_ONE,
                 ClusterState::default(),
-                no_cluster_bytes + EMPTY_LIST_BYTES,
+                no_cluster_bytes + 2 * EMPTY_LIST_BYTES,
             ),
-            (FORMAT_TWENTY_TWO, admitted_cluster(), EMPTY_LIST_BYTES),
+            (FORMAT_TWENTY_TWO, admitted_cluster(), 2 * EMPTY_LIST_BYTES),
         ] {
             let mut inline = MetadataSnapshot::new(9);
             inline.streams = Some(StreamsSnapshot {
@@ -2499,9 +2506,9 @@ pub(crate) mod tests {
     fn decode_refuses_any_format_version_outside_the_readable_window() {
         // The stamps that this build reads, as literals: a change of either
         // bound must be a decision, not a side effect.
-        const READABLE: std::ops::RangeInclusive<u32> = 21..=24;
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=25;
         // Version 0 is what a zeroed or absent stamp reads as.
-        for stamp in [0, 20, 21, 22, 23, 24, 25] {
+        for stamp in [0, 20, 21, 22, 23, 24, 25, 26] {
             let mut snapshot = MetadataSnapshot::new(9);
             snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();
@@ -2567,6 +2574,7 @@ pub(crate) mod tests {
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(
@@ -2715,6 +2723,7 @@ pub(crate) mod tests {
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![

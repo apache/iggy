@@ -16,6 +16,7 @@
 // under the License.
 
 using System.Text;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Headers;
 using Apache.Iggy.Utils;
 using Apache.Iggy.Vsr;
@@ -79,7 +80,7 @@ internal static class OptionKeys
         new("local_retention_age", HeaderKind.Uint64, OptionFlags.Updatable | OptionFlags.Resettable),
         new("local_retention_size", HeaderKind.Uint64, OptionFlags.Updatable | OptionFlags.Resettable),
         new("topic_type", HeaderKind.String, OptionFlags.Critical),
-        new("geo_mode", HeaderKind.String, OptionFlags.Critical),
+        new("geo_mode", HeaderKind.String, OptionFlags.Updatable | OptionFlags.Critical),
         new("fresh_upload_interval", HeaderKind.Uint64, OptionFlags.Updatable),
         new("consumer_offset_upload_interval", HeaderKind.Uint64, OptionFlags.Updatable),
         new("positions_publish_interval", HeaderKind.Uint64, OptionFlags.Updatable),
@@ -184,6 +185,19 @@ internal static class OptionKeys
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(duration, TimeSpan.Zero, property);
         return HeaderValue.FromUInt64(DurationHelpers.ToDuration(duration));
+    }
+
+    /// <summary>A geo topic's mode under its canonical name, the same on create and update.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode" /> is not a known mode.</exception>
+    internal static HeaderValue GeoModeValue(GeoMode mode, string property)
+    {
+        return HeaderValue.FromString(mode switch
+        {
+            GeoMode.Geo => "geo",
+            GeoMode.GeoTiered => "geo_tiered",
+            GeoMode.GeoLink => "geo_link",
+            _ => throw new ArgumentOutOfRangeException(property, mode, "Unknown geo mode")
+        });
     }
 
     /// <summary>Raw entries first, so a typed field the caller inserts afterwards wins on collision.</summary>

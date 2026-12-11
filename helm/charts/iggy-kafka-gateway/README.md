@@ -100,10 +100,11 @@ scripts/ci/test-helm.sh validate
 | image.tag | string | `""` | Gateway image tag. Empty uses the chart appVersion. Pin a version, not `edge`. |
 | imagePullSecrets | list | `[]` | Secrets for pulling the image from a private registry |
 | kafka.autoCreateTopics.enabled | bool | `false` | Create a missing topic when a client looks it up in Metadata (`auto.create.topics.enable`) |
-| kafka.autoCreateTopics.partitions | int | `1` | Partitions of a topic created that way |
+| kafka.autoCreateTopics.partitions | int | `1` | Former name of `kafka.topicPartitions`. Read only while `enabled` is true and `kafka.topicPartitions` is unset |
 | kafka.clusterDomain | string | `"cluster.local"` | Cluster domain of the per-pod DNS names that each gateway advertises to Kafka clients |
 | kafka.port | int | `9093` | Port of the Kafka listener, in the container and on the Services |
 | kafka.sasl.enabled | bool | `false` | Run SASL/PLAIN on the Kafka listener (SASL_PLAINTEXT). Clients sign in with Iggy users. Off, any pod that reaches the listener can create and delete topics as `iggy.username`. Turn it on, and give the bridge a user without root rights where you can. |
+| kafka.topicPartitions | int | `nil` | Partitions of a topic created without a count, by auto-creation or by a `CreateTopics` that sends -1 (`num.partitions`). At most 1000. Unset, the gateway uses 1. Needs a gateway newer than 0.2.1-edge.2, so set `image.tag`: an older gateway does not start with it set |
 | livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/live","port":"http"},"periodSeconds":10,"timeoutSeconds":3}` | Liveness probe on /live. It fails only when the process stops answering, not while Iggy is unreachable: a restart does not bring Iggy back. |
 | nameOverride | string | `""` | Override the chart name |
 | nodeSelector | object | `{}` | Node selector of the gateway pods |
