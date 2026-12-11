@@ -52,11 +52,7 @@ The `IGGY-METADATA-SEGMENTS-1` storage gate takes over data directories marked
 `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` and re-marks them.
 Every older marker requires fresh storage, and the gate rejects those directories
 without modifying them.
-The metadata snapshot keeps its streams in segment files, and snapshot format 23
-lists them. This build writes format 25 and still reads formats 21 through 24, so
-a restart of all nodes on it keeps the data of such a directory. A build from
-before that change reads no format 23 snapshot. So boot replaces the marker ahead of every other write, and
-such a build then refuses the directory.
+The metadata snapshot keeps its streams in segment files, and snapshot format 23 lists them. Revision 14 reads formats 21 through 26. It writes format 25 before the metadata activation barrier and format 26 afterward. Boot replaces the storage marker before any other write so builds that predate segment files refuse the directory.
 A partition of a tiered topic keeps a chain file, and its older segments live
 only in the object store. A build from before tiered storage would read such a
 partition as one that lost data, so `IGGY-METADATA-CHANGE-LOG-2` data directories
@@ -1629,17 +1625,19 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire revision 13 is checked separately when servers connect.
+This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 14 when connecting to peers.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot formats 21 through 25 are readable, and this build writes 25. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
+Revision 14 reads metadata snapshot formats 21 through 26. It writes format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
 
-A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, and a revision 12 build fails when it decodes a format 25 snapshot.
+Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
+
+A revision 4, 5, 6, 7, 8, 9, 10, 12 or 13 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 14. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
 
 Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
 
-Each node keeps its format 21, 22, 23 or 24 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 25 snapshot. Until then a state transfer can ship the older snapshot.
+A node that reopens a format 21 through 24 snapshot keeps it until the next checkpoint advances past its operation. State transfer can ship the older snapshot in the meantime. Once a release activation request commits, its WAL record can prevent rollback even before the metadata checkpoint reaches format 26.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The

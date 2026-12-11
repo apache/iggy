@@ -351,6 +351,7 @@ impl ClusterState {
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
+            | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. } => 0,
         };
@@ -493,6 +494,7 @@ impl ClusterState {
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
+            | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. } => {
                 Err(ManageClusterResult::InvalidCommand)

@@ -976,6 +976,10 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterVoterCertificateUnpinned,
         IggyError::ClusterStoreClaimHeld,
         IggyError::ClusterStoreObjectsHeld,
+        IggyError::ClusterActivationRequiresAuth,
+        IggyError::ClusterActivationLevelMismatch,
+        IggyError::ClusterActivationCancellationClosed,
+        IggyError::ClusterStoreAuthorityUnknown,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -1249,6 +1253,10 @@ mod tests {
             IggyError::ClusterVoterCertificateUnpinned,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
+            IggyError::ClusterActivationRequiresAuth,
+            IggyError::ClusterActivationLevelMismatch,
+            IggyError::ClusterActivationCancellationClosed,
+            IggyError::ClusterStoreAuthorityUnknown,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
             let status = if matches!(
@@ -1256,6 +1264,14 @@ mod tests {
                 IggyError::ClusterOperationNotFound | IggyError::ClusterNodeUnknown
             ) {
                 StatusCode::NOT_FOUND
+            } else if matches!(
+                error,
+                IggyError::ClusterActivationRequiresAuth
+                    | IggyError::ClusterActivationLevelMismatch
+                    | IggyError::ClusterActivationCancellationClosed
+                    | IggyError::ClusterStoreAuthorityUnknown
+            ) {
+                StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
             };
