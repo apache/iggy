@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::{
     CREATE_REPLY_BUDGET, CompletionKey, CompletionRelays, commit_retention_truncate,
     committed_reply_commit, decode_relayed_truncation, forward_completion_message,
@@ -327,7 +336,10 @@ impl CreateFixture {
                 reply,
                 ..
             }) => Some((namespace, reply)),
-            _ => panic!("only primary reads go to the owner"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_)
+            | _ => panic!("only primary reads go to the owner"),
         }
     }
 }

@@ -912,6 +912,10 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
 /// Metadata keeps the groups of a topic in a hash map, and a partition
 /// refuses a catalog whose live ids are out of order.
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a cleanup pass submits only offset deletes and owner retirements, and any other operation fails the test"
+)]
 async fn given_burst_group_deletes_when_reconciling_should_bound_actual_submissions() {
     let groups = u32::try_from(GROUP_OFFSET_DELETES_PER_PASS + 1).unwrap();
     let tmp = TempDir::new().unwrap();

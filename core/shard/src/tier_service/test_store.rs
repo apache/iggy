@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "tests check the resulting state at each step"
+)]
+
 //! A memory store for the tests of the tier service and of the jobs that run
 //! on it, which can fail, stall or slow down its calls.
 

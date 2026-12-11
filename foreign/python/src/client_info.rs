@@ -42,7 +42,7 @@ impl From<RustClientInfo> for ClientInfo {
 impl ClientInfo {
     /// The unique identifier (numeric) of the client.
     #[getter]
-    pub fn client_id(&self) -> u32 {
+    pub const fn client_id(&self) -> u32 {
         self.inner.client_id
     }
 
@@ -50,7 +50,7 @@ impl ClientInfo {
     /// or `None` when the client is not logged in.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
-    pub fn user_id(&self) -> Option<u32> {
+    pub const fn user_id(&self) -> Option<u32> {
         self.inner.user_id
     }
 
@@ -72,7 +72,7 @@ impl ClientInfo {
 
     /// The number of consumer groups the client has joined.
     #[getter]
-    pub fn consumer_groups_count(&self) -> u32 {
+    pub const fn consumer_groups_count(&self) -> u32 {
         self.inner.consumer_groups_count
     }
 }
@@ -96,7 +96,7 @@ impl From<RustClientInfoDetails> for ClientInfoDetails {
 impl ClientInfoDetails {
     /// The unique identifier (numeric) of the client.
     #[getter]
-    pub fn client_id(&self) -> u32 {
+    pub const fn client_id(&self) -> u32 {
         self.inner.client_id
     }
 
@@ -104,7 +104,7 @@ impl ClientInfoDetails {
     /// or `None` when the client is not logged in.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
-    pub fn user_id(&self) -> Option<u32> {
+    pub const fn user_id(&self) -> Option<u32> {
         self.inner.user_id
     }
 
@@ -126,7 +126,7 @@ impl ClientInfoDetails {
 
     /// The number of consumer groups the client has joined.
     #[getter]
-    pub fn consumer_groups_count(&self) -> u32 {
+    pub const fn consumer_groups_count(&self) -> u32 {
         self.inner.consumer_groups_count
     }
 
@@ -165,19 +165,19 @@ impl From<&RustConsumerGroupInfo> for ConsumerGroupInfo {
 impl ConsumerGroupInfo {
     /// The unique identifier (numeric) of the stream.
     #[getter]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
     /// The unique identifier (numeric) of the topic within the stream.
     #[getter]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
     /// The unique identifier (numeric) of the consumer group within the topic.
     #[getter]
-    pub fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> u32 {
         self.inner.group_id
     }
 }

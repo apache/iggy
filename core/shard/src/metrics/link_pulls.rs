@@ -30,24 +30,24 @@ use prometheus_client::registry::Registry;
 /// from and its ids in this cluster.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct LinkedPartitionLabel {
-    pub origin: String,
-    pub stream_id: u32,
-    pub topic_id: u32,
-    pub partition_id: u32,
+    pub(crate) origin: String,
+    pub(crate) stream_id: u32,
+    pub(crate) topic_id: u32,
+    pub(crate) partition_id: u32,
 }
 
 /// Label of the `geo_link_pull_state` gauge: a partition and one state.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct LinkedPartitionStateLabel {
-    pub origin: String,
-    pub stream_id: u32,
-    pub topic_id: u32,
-    pub partition_id: u32,
-    pub state: &'static str,
+struct LinkedPartitionStateLabel {
+    origin: String,
+    stream_id: u32,
+    topic_id: u32,
+    partition_id: u32,
+    state: &'static str,
 }
 
 #[derive(Clone, Default)]
-pub struct LinkPullMetrics {
+pub(super) struct LinkPullMetrics {
     offset_lag: Family<LinkedPartitionLabel, Gauge>,
     time_lag_ms: Family<LinkedPartitionLabel, Gauge>,
     pulled_bytes: Family<LinkedPartitionLabel, Counter>,
@@ -107,49 +107,67 @@ impl LinkPullMetrics {
 }
 
 impl ShardMetrics {
-    pub fn set_geo_link_lag(&self, label: &LinkedPartitionLabel, offsets: u64, millis: u64) {
-        self.link_pulls
+    pub(crate) fn set_geo_link_lag(&self, label: &LinkedPartitionLabel, offsets: u64, millis: u64) {
+        let _: i64 = self
+            .link_pulls
             .offset_lag
             .get_or_create(label)
             .set(i64::try_from(offsets).unwrap_or(i64::MAX));
-        self.link_pulls
+        let _: i64 = self
+            .link_pulls
             .time_lag_ms
             .get_or_create(label)
             .set(i64::try_from(millis).unwrap_or(i64::MAX));
     }
 
-    pub fn record_geo_link_pulled(&self, label: &LinkedPartitionLabel, batches: u64, bytes: u64) {
-        self.link_pulls
+    pub(crate) fn record_geo_link_pulled(
+        &self,
+        label: &LinkedPartitionLabel,
+        batches: u64,
+        bytes: u64,
+    ) {
+        let _: u64 = self
+            .link_pulls
             .pulled_batches
             .get_or_create(label)
             .inc_by(batches);
-        self.link_pulls
+        let _: u64 = self
+            .link_pulls
             .pulled_bytes
             .get_or_create(label)
             .inc_by(bytes);
     }
 
-    pub fn record_geo_link_bucket(&self, label: &LinkedPartitionLabel, batches: u64, bytes: u64) {
-        self.link_pulls
+    pub(crate) fn record_geo_link_bucket(
+        &self,
+        label: &LinkedPartitionLabel,
+        batches: u64,
+        bytes: u64,
+    ) {
+        let _: u64 = self
+            .link_pulls
             .bucket_batches
             .get_or_create(label)
             .inc_by(batches);
-        self.link_pulls
+        let _: u64 = self
+            .link_pulls
             .bucket_bytes
             .get_or_create(label)
             .inc_by(bytes);
     }
 
-    pub fn record_geo_link_skipped(&self, label: &LinkedPartitionLabel, offsets: u64) {
-        self.link_pulls
+    pub(crate) fn record_geo_link_skipped(&self, label: &LinkedPartitionLabel, offsets: u64) {
+        let _: u64 = self
+            .link_pulls
             .skipped_offsets
             .get_or_create(label)
             .inc_by(offsets);
     }
 
-    pub fn set_geo_link_pull_state(&self, label: &LinkedPartitionLabel, state: PullState) {
+    pub(crate) fn set_geo_link_pull_state(&self, label: &LinkedPartitionLabel, state: PullState) {
         for known in PullState::ALL {
-            self.link_pulls
+            let _: i64 = self
+                .link_pulls
                 .state
                 .get_or_create(&state_label(label, known))
                 .set(i64::from(known == state));
@@ -158,19 +176,22 @@ impl ShardMetrics {
 
     /// Drop the series of a partition that this shard no longer pulls, so
     /// that a scrape does not report a primary that moved elsewhere.
-    pub fn forget_geo_link_partition(&self, label: &LinkedPartitionLabel) {
+    pub(crate) fn forget_geo_link_partition(&self, label: &LinkedPartitionLabel) {
         let metrics = &self.link_pulls;
-        metrics.offset_lag.remove(label);
-        metrics.time_lag_ms.remove(label);
+        let _: bool = metrics.offset_lag.remove(label);
+        let _: bool = metrics.time_lag_ms.remove(label);
         for known in PullState::ALL {
-            metrics.state.remove(&state_label(label, known));
+            let _: bool = metrics.state.remove(&state_label(label, known));
         }
     }
 
     /// The state that the gauge shows for the partition `label`.
     #[cfg(test)]
     #[must_use]
-    pub fn geo_link_pull_state_value(&self, label: &LinkedPartitionLabel) -> Option<PullState> {
+    pub(crate) fn geo_link_pull_state_value(
+        &self,
+        label: &LinkedPartitionLabel,
+    ) -> Option<PullState> {
         PullState::ALL.into_iter().find(|&state| {
             self.link_pulls
                 .state
@@ -182,7 +203,7 @@ impl ShardMetrics {
 
     #[cfg(test)]
     #[must_use]
-    pub fn geo_link_skipped_value(&self, label: &LinkedPartitionLabel) -> u64 {
+    pub(crate) fn geo_link_skipped_value(&self, label: &LinkedPartitionLabel) -> u64 {
         self.link_pulls.skipped_offsets.get_or_create(label).get()
     }
 }

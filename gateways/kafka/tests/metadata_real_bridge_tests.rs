@@ -20,6 +20,16 @@
 //! `create_topics_real_bridge_tests.rs` for why requests/responses are hand-built here rather
 //! than through `kafka_protocol`'s own `Encodable`/`Decodable` (this crate builds
 //! `broker`-feature-only: request `Decodable` and response `Encodable`, not the reverse).
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

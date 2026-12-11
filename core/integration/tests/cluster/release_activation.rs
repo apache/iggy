@@ -195,7 +195,7 @@ async fn given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_
         .start_node(usize::from(rebooting))
         .expect("reopen the same disk");
     let refreshed = await_readiness(&responses, rebooting, |frame| {
-        frame.generation == first.operation_id && frame.boot != old.boot
+        frame.generation == old.generation && frame.boot != old.boot
     })
     .await;
     assert_eq!(refreshed.disk, old.disk);
@@ -442,11 +442,11 @@ async fn given_an_offline_required_voter_when_the_coordinator_dies_before_dispat
 async fn given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume()
  {
     let hold = Arc::new(AtomicBool::new(false));
-    let held = Arc::clone(&hold);
+    let blocked = Arc::clone(&hold);
     let order_seen = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&order_seen);
     let mut harness = activation_cluster(move |frame| {
-        if !held.load(Ordering::Acquire) {
+        if !blocked.load(Ordering::Acquire) {
             return true;
         }
         if matches!(
@@ -559,28 +559,17 @@ async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_s
         .expect("primary client");
     let stream = Identifier::named(STREAM_NAME).expect("stream");
     let topic = Identifier::named(TOPIC_NAME).expect("topic");
-    let stream_id = client
-        .get_stream(&stream)
-        .await
-        .expect("read stream")
-        .expect("stream")
-        .id;
-    let topic_id = client
-        .get_topic(&stream, &topic)
-        .await
-        .expect("read topic")
-        .expect("topic")
-        .id;
+    let (stream_id, topic_id) = activation_topic_ids(&client, &stream, &topic).await;
     let quiet_namespace = IggyNamespace::new(stream_id as usize, topic_id as usize, 1).inner();
     held.store(quiet_namespace, Ordering::Release);
     let (_, first) = submit_activation(&client).await;
-    let partial = await_operation(&client, first.operation_id, |operation| {
+    let two_crossed = |operation: &ClusterOperation| {
         operation.state == ClusterOperationState::InProgress
             && operation
                 .activation
                 .is_some_and(|status| status.groups_crossed == 2)
-    })
-    .await;
+    };
+    let partial = await_operation(&client, first.operation_id, two_crossed).await;
     let quiet_group = partial
         .groups
         .items
@@ -610,13 +599,7 @@ async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_s
         .kill_node(usize::from(primary))
         .expect("kill the coordinator after two groups crossed");
     let (_, survivor) = successor(&harness, primary).await;
-    let recovered = await_operation(&survivor, first.operation_id, |operation| {
-        operation.state == ClusterOperationState::InProgress
-            && operation
-                .activation
-                .is_some_and(|status| status.groups_crossed == 2)
-    })
-    .await;
+    let recovered = await_operation(&survivor, first.operation_id, two_crossed).await;
     assert_eq!(recovered.request_id, partial.request_id);
     assert_eq!(
         recovered
@@ -679,18 +662,7 @@ async fn restart_published_activation(lose_wal_tails: bool) {
     let caller = harness.tcp_root_client().await.expect("submitter");
     let stream = Identifier::named(STREAM_NAME).expect("stream");
     let topic = Identifier::named(TOPIC_NAME).expect("topic");
-    let stream_id = caller
-        .get_stream(&stream)
-        .await
-        .expect("read stream")
-        .expect("stream")
-        .id;
-    let topic_id = caller
-        .get_topic(&stream, &topic)
-        .await
-        .expect("read topic")
-        .expect("topic")
-        .id;
+    let (stream_id, topic_id) = activation_topic_ids(&caller, &stream, &topic).await;
     let (request, first) = submit_activation(&caller).await;
     drop(caller);
     let observer = harness
@@ -766,10 +738,7 @@ async fn restart_published_activation(lose_wal_tails: bool) {
         .start()
         .await
         .expect("reopen the completed generation");
-    let caller = harness
-        .tcp_root_client()
-        .await
-        .expect("new session for the original caller");
+    let caller = harness.tcp_root_client().await.expect("new session");
     let retry = caller
         .activate_release(&request)
         .await
@@ -788,6 +757,26 @@ async fn restart_published_activation(lose_wal_tails: bool) {
     expect_messages(&caller, &stream, &topic, 0, 8).await;
     send(&caller, &stream, &topic, 0, 8..9).await;
     expect_messages(&caller, &stream, &topic, 0, 9).await;
+}
+
+async fn activation_topic_ids(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> (u32, u32) {
+    let stream_id = client
+        .get_stream(stream)
+        .await
+        .expect("read stream")
+        .expect("stream")
+        .id;
+    let topic_id = client
+        .get_topic(stream, topic)
+        .await
+        .expect("read topic")
+        .expect("topic")
+        .id;
+    (stream_id, topic_id)
 }
 
 #[cfg(target_os = "linux")]
@@ -952,7 +941,11 @@ fn copy_stopped_disk(source: &Path, destination: &Path) {
         if kind.is_dir() {
             copy_stopped_disk(&entry.path(), &target);
         } else {
-            assert!(kind.is_file(), "unexpected disk entry: {:?}", entry.path());
+            assert!(
+                kind.is_file(),
+                "unexpected disk entry: {}",
+                entry.path().display()
+            );
             fs::copy(entry.path(), target).expect("copy the file without shared links");
         }
     }
@@ -1093,7 +1086,7 @@ async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMut
                 return (request, receipt);
             }
             Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
-                sleep(POLL_INTERVAL).await
+                sleep(POLL_INTERVAL).await;
             }
             Err(error) => panic!("activation refused: {error}"),
         }
@@ -1144,7 +1137,7 @@ async fn cancel_activation(
         };
         match client.cancel_cluster_admission(&request).await {
             Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
-                sleep(POLL_INTERVAL).await
+                sleep(POLL_INTERVAL).await;
             }
             result => return result,
         }

@@ -63,7 +63,7 @@ use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_FETCH,
     min_version: 4,
     max_version: 12,
@@ -459,7 +459,7 @@ impl<'a> Fetch<'a> {
                     readable(&snapshot, now)
                 });
                 if self.bridge.record_waits_on() {
-                    raise_to_seen(&mut in_hand, &board.seen(topic, now));
+                    let _: bool = raise_to_seen(&mut in_hand, &board.seen(topic, now));
                 }
                 in_hand
             })
@@ -612,8 +612,10 @@ impl<'a> Fetch<'a> {
         let board = &self.state.probe_board;
         if held.iter().all(|&held| held) {
             sleep_until(wait_until).await;
-            let probes = self.probe_all(board.recent(Instant::now())).await;
-            return (probes, Runs::new());
+            return (
+                self.probe_all(board.recent(Instant::now())).await,
+                Runs::new(),
+            );
         }
         let min_bytes = u64::try_from(min_bytes).unwrap_or(0);
         let mut writes: Vec<_> = self
@@ -1173,7 +1175,7 @@ impl<'a> Reader<'a> {
         let mut ahead = ReadAhead::new(plan);
         if ahead.has_polls() || kept.iter().any(Option::is_some) {
             // With no slot by the deadline, each read finds none in its turn either.
-            self.client().await;
+            let _: Option<FetchClient> = self.client().await;
         }
         let mut answers = Vec::with_capacity(fetch.wanted.len());
         let mut empty = Vec::new();
@@ -1362,7 +1364,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Polls one partition that has records waiting, and answers with what its budget holds.
-    /// `first` stands in for its first poll.
+    /// `first_poll` stands in for its first poll.
     async fn read(
         &mut self,
         want: &Wanted<'_>,
@@ -1370,7 +1372,7 @@ impl<'a> Reader<'a> {
         offset: u64,
         probe: PartitionProbe,
         mut polled: Polled,
-        mut first: Option<PollOutcome>,
+        mut first_poll: Option<PollOutcome>,
     ) -> Read {
         let budget = want.max_bytes.min(self.bytes_left);
         if worth_polling(self.owes_first_record, budget, probe.average_size) {
@@ -1379,7 +1381,7 @@ impl<'a> Reader<'a> {
                 let page_at = (polled.next, probe.high_watermark);
                 let PollOutcome { asked, page } = self
                     .poll_or(
-                        first.take(),
+                        first_poll.take(),
                         want.topic,
                         at.index,
                         page_at,
@@ -1563,7 +1565,7 @@ impl<'a> Reader<'a> {
             EmptyPoll::Unproven => return read.unproven(want.partition, after),
             // The poll found nothing, so 6 within the grace or past it.
             EmptyPoll::Loading => {
-                sight_loading(&fetch.state.loading, topic, index, now);
+                let _: bool = sight_loading(&fetch.state.loading, topic, index, now);
                 ERROR_NOT_LEADER_OR_FOLLOWER
             }
             EmptyPoll::NotReady => {
@@ -1595,7 +1597,7 @@ impl<'a> Reader<'a> {
     ) -> PartitionData {
         let code = refusal(want.topic, error);
         if code == ERROR_UNKNOWN_SERVER_ERROR {
-            hold(
+            let _: bool = hold(
                 &self.fetch.connection.stuck_offsets,
                 want.topic,
                 at.index,
@@ -2010,10 +2012,11 @@ impl<T> PartitionMap<T> {
         }
         match self.by_topic.get_mut(topic) {
             Some(partitions) => {
-                partitions.insert(partition, value);
+                let _: Option<T> = partitions.insert(partition, value);
             }
             None => {
-                self.by_topic
+                let _: Option<HashMap<u32, T>> = self
+                    .by_topic
                     .insert(topic.to_owned(), HashMap::from([(partition, value)]));
             }
         }
@@ -2029,7 +2032,7 @@ impl<T> PartitionMap<T> {
         let partitions = self.by_topic.get_mut(topic)?;
         let removed = partitions.remove(&partition)?;
         if partitions.is_empty() {
-            self.by_topic.remove(topic);
+            let _: Option<HashMap<u32, T>> = self.by_topic.remove(topic);
         }
         self.len -= 1;
         Some(removed)
@@ -2112,7 +2115,7 @@ impl Spells {
         }
         let mut spell = Spell::new(now);
         let sighting = spell.sight(now);
-        self.insert(topic, partition, spell, |spell| !spell.ended(now));
+        let _: Option<Spell> = self.insert(topic, partition, spell, |spell| !spell.ended(now));
         sighting
     }
 }
@@ -2246,7 +2249,7 @@ pub(crate) fn recheck(
         return;
     }
     let (bridge, records, topic) = (Arc::clone(bridge), Arc::clone(records), topic.to_owned());
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let options = PollOptions {
             count: 1,
             max_bytes: ONE_MESSAGE_MAX_BYTES,
@@ -2270,7 +2273,7 @@ pub(crate) fn recheck(
             .then(|| now.saturating_duration_since(asked));
         let poll = PollKind::Recheck;
         record_poll(&records, &topic, partition, poll, asked, answered, now);
-    });
+    }));
 }
 
 /// Claims the due re-check of `partition` of `topic`. `false` if none is due, or another request
@@ -2298,7 +2301,8 @@ pub(crate) fn record_poll(
         let mut records = records.lock().unwrap_or_else(PoisonError::into_inner);
         if records.get(topic, partition).is_none() {
             let fresh = PollRecord::new(now);
-            records.insert(topic, partition, fresh, |record| record.live(now));
+            let _: Option<PollRecord> =
+                records.insert(topic, partition, fresh, |record| record.live(now));
         }
         records
             .get_mut(topic, partition)
@@ -2500,13 +2504,14 @@ fn sight_unplaced(
     }
     let mut entry = fresh;
     let sighting = entry.spell.sight(now);
-    unplaced.insert(topic, partition, entry, |entry| !entry.spell.ended(now));
+    let _: Option<UnplacedOffset> =
+        unplaced.insert(topic, partition, entry, |entry| !entry.spell.ended(now));
     sighting
 }
 
 /// Ends the spell of `partition` of `topic`: the connection just read there in range.
 fn forget_unplaced(unplaced: &Mutex<Unplaced>, topic: &str, partition: u32) {
-    unplaced
+    let _: Option<UnplacedOffset> = unplaced
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(topic, partition);

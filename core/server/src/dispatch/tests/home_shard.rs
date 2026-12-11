@@ -38,9 +38,11 @@ async fn dispatch_on_home_shard(
 
     handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &ClientRequestQueues::default(),
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &ClientRequestQueues::default(),
+        },
         &Rc::new(ClientDrain::new(&server_config)),
         ClientOrigin::capture(&shard.bus, HOME_TRANSPORT),
         request.into_generic(),
@@ -117,9 +119,11 @@ fn home_shard(
         .borrow_mut()
         .bind_authenticated_connection(
             HOME_TRANSPORT,
-            HOME_CLIENT,
-            HOME_SESSION,
-            USER,
+            SessionBinding {
+                client_id: HOME_CLIENT,
+                session: HOME_SESSION,
+                user_id: USER,
+            },
             attachment,
             HOME_SESSION,
             std::time::Instant::now(),
@@ -160,7 +164,6 @@ async fn forwarded_metadata_submit(owner_inbox: &Receiver<ShardFrame>) -> Metada
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_victim_transport_id_in_wire_header_when_signing_in_writing_and_out_should_only_change_caller()
  {
     const CALLER: u128 = 97;
@@ -420,9 +423,11 @@ async fn given_a_metadata_write_waiting_for_the_lane_when_its_binding_expires_sh
         .borrow_mut()
         .bind_authenticated_connection(
             HOME_TRANSPORT,
-            HOME_CLIENT,
-            HOME_SESSION,
-            USER,
+            SessionBinding {
+                client_id: HOME_CLIENT,
+                session: HOME_SESSION,
+                user_id: USER,
+            },
             attachment.expiring_at(EXPIRES_AT),
             HOME_SESSION,
             std::time::Instant::now(),

@@ -55,7 +55,7 @@ mod placement_admin;
 mod placement_operations;
 mod register_forwarding;
 mod release_activation;
-pub(crate) mod release_compatibility;
+pub mod release_compatibility;
 mod replica_links;
 mod replica_raw_request;
 mod replica_read_batching;

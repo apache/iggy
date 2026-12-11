@@ -45,7 +45,7 @@ use crate::protocol::bounds_guard::validate_metadata_shape;
 use crate::protocol::dedup::dedup_first_seen;
 use crate::protocol::handlers::{decode_metadata_guarded, encode_message, respond_or_close};
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_METADATA,
     min_version: 0,
     max_version: 9,
@@ -58,6 +58,11 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// benchmark if it proves too high or too low in practice.
 const BLOCKING_ENCODE_REPLICA_THRESHOLD: u64 = 20_000;
 
+/// Answers one `Metadata` request: the brokers of this listener, and the named topics or all of
+/// them.
+///
+/// With auto topic creation on, and allowed by the request, it starts creating each missing topic,
+/// which a `principal` without Iggy's `manage_topics` is refused.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -689,6 +694,11 @@ fn decode_requested_topics(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use kafka_protocol::protocol::Decodable;
     use tokio_util::sync::CancellationToken;

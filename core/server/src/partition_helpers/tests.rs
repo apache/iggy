@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use bytes::Bytes;
 use configs::server::ServerConfig;
@@ -39,6 +46,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::pin::pin;
 use std::process::Stdio;
 
+mod disk_records;
 mod frontier_rebuilds;
 mod placement;
 mod superblocks;
@@ -74,19 +82,21 @@ async fn given_a_partition_created_inside_clock_skew_when_recovering_the_disk_sh
             .await
             .expect("record recovery revision");
         let (partition, _) = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition {
-                created_op: REVISION,
-                ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition {
+                    created_op: REVISION,
+                    ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
+                },
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
             },
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -122,17 +132,19 @@ async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_t
         record_storage_revision(&system, 9).await.unwrap();
         let namespace = IggyNamespace::new(1, 1, 0);
         let (loaded, _) = load_partition_or_fence(
-            &config,
-            StorageDates::read(&system).await.unwrap(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition {
-                created_op: 7,
-                ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&system).await.unwrap(),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition {
+                    created_op: 7,
+                    ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
+                },
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
             },
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -207,14 +219,16 @@ async fn given_a_disk_older_than_its_storage_records_when_building_a_copy_it_lac
             .await
             .expect("storage dates"),
         &solo_partitions_config(&config),
-        IggyNamespace::new(1, 1, 0),
-        Arc::new(PartitionStats::default()),
-        REVISION,
-        CUTOFF,
-        0,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        0,
+        FreshPartition {
+            namespace: IggyNamespace::new(1, 1, 0),
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: REVISION,
+            created_op: CUTOFF,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
         ReplicaSet::all(REPLICAS),
         0,
         Rc::new(IggyMessageBus::new(0)),
@@ -262,16 +276,24 @@ async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_w
         .expect("recovered metadata head");
     let partitions = solo_partitions(&config);
     let (partition, _) = load_partition_or_fence(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), revision, 0),
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(
+                0,
+                namespace.inner(),
+                IggyTimestamp::now(),
+                revision,
+                0,
+            ),
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
@@ -316,16 +338,24 @@ async fn assert_uninitialized_partition_recovers(replica_count: u8) {
             .unwrap();
         }
         let recovered = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    REVISION,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(replica_count),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -363,14 +393,16 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
             .await
             .expect("storage dates"),
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        REVISION,
-        0,
-        0,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
+        FreshPartition {
+            namespace,
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: REVISION,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         ReplicaSet::all(REPLICAS),
         0,
         Rc::new(IggyMessageBus::new(0)),
@@ -386,16 +418,24 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
     .expect("an image taken before the initialization record");
 
     let (loaded, _) = load_partition_or_fence(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(
+                0,
+                namespace.inner(),
+                IggyTimestamp::now(),
+                REVISION,
+                0,
+            ),
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
@@ -429,14 +469,16 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
                 .await
                 .expect("storage dates"),
             partitions.config(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            0,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: REVISION,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(replica_count),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -446,16 +488,24 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
         drop(initialized);
         std::fs::remove_dir_all(config.get_partition_path(1, 1, 0)).unwrap();
         let recovered = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    REVISION,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(replica_count),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -509,19 +559,21 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_loading_should_
                     .unwrap();
             }
             let loaded = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition {
-                    created_op,
-                    ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
+                PartitionLoad {
+                    config: &config,
+                    dates: StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
+                    namespace,
+                    partition_stats: Arc::new(PartitionStats::default()),
+                    partition_metadata: &Partition {
+                        created_op,
+                        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
+                    },
+                    topic_runtime: TopicRuntimeOptions::default(),
+                    cluster_id: CLUSTER,
+                    self_replica_id: 0,
                 },
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
                 ReplicaSet::all(replica_count),
                 Rc::new(IggyMessageBus::new(0)),
                 &partitions,
@@ -586,14 +638,16 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_building_fresh_
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            created_op,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: REVISION,
+                created_op,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(replica_count),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -659,14 +713,16 @@ async fn given_a_lost_wider_member_when_built_should_hold_no_history_record_unti
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            created_op,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: REVISION,
+                created_op,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(REPLICAS),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -759,14 +815,16 @@ async fn given_a_lost_wider_member_when_its_build_stops_at_the_prepare_wal_shoul
             .await
             .expect("storage dates"),
         &solo_partitions_config(&config),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        REVISION,
-        CUTOFF,
-        0,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        0,
+        FreshPartition {
+            namespace,
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: REVISION,
+            created_op: CUTOFF,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
         ReplicaSet::all(REPLICAS),
         0,
         Rc::new(IggyMessageBus::new(0)),
@@ -812,14 +870,16 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                 .await
                 .expect("storage dates"),
             &partitions_config,
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             CREATED_VIEW,
             Rc::new(IggyMessageBus::new(0)),
@@ -845,17 +905,25 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
 
         let recovered = if use_loader {
             Box::pin(load_partition(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
+                PartitionLoad {
+                    config: &config,
+                    dates: StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
+                    namespace,
+                    partition_stats: Arc::new(PartitionStats::default()),
+                    partition_metadata: &Partition::new(
+                        0,
+                        namespace.inner(),
+                        IggyTimestamp::now(),
+                        0,
+                        CREATED_VIEW,
+                    ),
+                    topic_runtime: TopicRuntimeOptions::default(),
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
+                },
                 &partitions_config,
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
                 ReplicaSet::all(REPLICAS),
                 Rc::new(IggyMessageBus::new(0)),
                 None,
@@ -868,14 +936,16 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                     .await
                     .expect("storage dates"),
                 &partitions_config,
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
+                FreshPartition {
+                    namespace,
+                    stats: Arc::new(PartitionStats::default()),
+                    created_revision: 0,
+                    created_op: 0,
+                    created_at_us: 0,
+                    runtime_options: TopicRuntimeOptions::default(),
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
+                },
                 ReplicaSet::all(REPLICAS),
                 CREATED_VIEW,
                 Rc::new(IggyMessageBus::new(0)),
@@ -921,16 +991,24 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
         drop(store);
         let partitions = solo_partitions(&config);
         let loaded = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    CREATED_VIEW,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -957,14 +1035,16 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
                     .await
                     .expect("storage dates"),
                 partitions.config(),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
+                FreshPartition {
+                    namespace,
+                    stats: Arc::new(PartitionStats::default()),
+                    created_revision: 0,
+                    created_op: 0,
+                    created_at_us: 0,
+                    runtime_options: TopicRuntimeOptions::default(),
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
+                },
                 ReplicaSet::all(REPLICAS),
                 CREATED_VIEW,
                 Rc::new(IggyMessageBus::new(0)),
@@ -998,17 +1078,19 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
         ..Default::default()
     };
     let result = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &metadata,
-        runtime,
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -1023,16 +1105,18 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
         }) if dir == wal
     ));
     let loaded = load_partition_or_fence(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &metadata,
-        runtime,
-        CLUSTER,
-        REPLICA,
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
@@ -1123,16 +1207,24 @@ async fn given_a_record_under_another_configuration_when_loading_should_tombston
         let partitions = solo_partitions(&config);
 
         let loaded = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            self_node,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: self_node,
+            },
             ReplicaSet::new(&members).unwrap(),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -1262,14 +1354,16 @@ async fn given_retirement_fence_when_restarting_should_require_a_new_incarnation
                     .await
                     .expect("storage dates"),
                 &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                REVISION,
-                0,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
+                FreshPartition {
+                    namespace,
+                    stats: Arc::new(PartitionStats::default()),
+                    created_revision: REVISION,
+                    created_op: 0,
+                    created_at_us: 0,
+                    runtime_options: TopicRuntimeOptions::default(),
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
+                },
                 ReplicaSet::all(REPLICAS),
                 0,
                 Rc::new(IggyMessageBus::new(0)),
@@ -1329,14 +1423,22 @@ async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_sin
         std::fs::create_dir_all(Path::new(&directory).join("superblock.a")).unwrap();
         record_created_revision(&directory, 7).await.unwrap();
         let loaded = load_partition_or_fence(
-            &config,
-            StorageDates::default(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::default(),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    7,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(count),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -1401,14 +1503,16 @@ async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_err
     let mut exhausted = false;
     let partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0);
     let mut load = pin!(load_partition_or_fence(
-        &config,
-        StorageDates::default(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &partition,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        0,
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::default(),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &partition,
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
         ReplicaSet::all(1),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
@@ -1580,207 +1684,6 @@ async fn given_a_refused_copy_when_reading_its_superblock_should_report_its_own_
 }
 
 #[compio::test]
-async fn given_no_recorded_revision_when_loading_should_record_the_committed_one() {
-    const CREATED_REVISION: u64 = 4;
-    for directory_exists in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        if directory_exists {
-            // What an older server leaves: the same files, no marker.
-            drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-            std::fs::remove_file(Path::new(&directory).join(partitions::CREATED_REVISION_FILE))
-                .unwrap();
-        }
-        let partitions = solo_partitions(&config);
-
-        assert!(
-            load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-                .await
-                .is_some()
-        );
-        assert_eq!(
-            partitions::read_created_revision(&directory).await.unwrap(),
-            Some(CREATED_REVISION)
-        );
-    }
-}
-
-#[compio::test]
-async fn given_unreadable_recorded_revision_when_loading_should_tombstone_in_place() {
-    const CREATED_REVISION: u64 = 1;
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let directory = config.get_partition_path(1, 1, 0);
-    drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-    let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
-    std::fs::write(&marker, [0u8; 3]).unwrap();
-    let partitions = solo_partitions(&config);
-
-    assert!(
-        load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-            .await
-            .is_none()
-    );
-    assert!(partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
-    assert_eq!(std::fs::read(&marker).unwrap(), [0u8; 3]);
-    assert!(Path::new(&solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).exists());
-}
-
-#[compio::test]
-async fn given_a_flipped_bit_in_the_recorded_revision_when_loading_should_tombstone_in_place() {
-    const CREATED_REVISION: u64 = 3;
-    for checked in [true, false] {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-        let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
-        let mut damaged = std::fs::read(&marker).unwrap();
-        if !checked {
-            damaged.truncate(size_of::<u64>());
-        }
-        // 3 now reads as 1, an incarnation older than the committed one.
-        damaged[0] ^= 0b10;
-        std::fs::write(&marker, &damaged).unwrap();
-        let partitions = solo_partitions(&config);
-
-        assert!(
-            load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-                .await
-                .is_none(),
-            "checked={checked}"
-        );
-        assert!(partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
-        assert_eq!(std::fs::read(&marker).unwrap(), damaged);
-        assert!(Path::new(&solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).exists());
-    }
-}
-
-#[compio::test]
-async fn given_revision_records_without_a_checksum_when_the_partition_loads_should_add_it() {
-    const CREATED_REVISION: u64 = 3;
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-    let records = [
-        config.get_partition_path(1, 1, 0),
-        partition_initialization_path(&config.get_system_path(), IggyNamespace::new(1, 1, 0)),
-    ]
-    .map(|directory| Path::new(&directory).join(partitions::CREATED_REVISION_FILE));
-    let read = || {
-        records
-            .each_ref()
-            .map(|record| std::fs::read(record).unwrap())
-    };
-    let written_by_this_build = read();
-    for record in &records {
-        std::fs::write(record, CREATED_REVISION.to_le_bytes()).unwrap();
-    }
-
-    assert!(
-        load_incarnation(&config, &solo_partitions(&config), CREATED_REVISION, 0)
-            .await
-            .is_some()
-    );
-
-    assert_eq!(read(), written_by_this_build);
-}
-
-#[compio::test]
-async fn given_a_damaged_recovery_fence_when_loading_should_keep_the_partition_behind_it() {
-    const CREATED_REVISION: u64 = 3;
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let directory = config.get_partition_path(1, 1, 0);
-    drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-    partitions::state_transfer::mark_materialization_missing(&directory, CREATED_REVISION)
-        .await
-        .unwrap();
-    let fence = Path::new(&directory).join("materialization.missing");
-    let mut damaged = std::fs::read(&fence).unwrap();
-    damaged[0] ^= 0b10;
-    std::fs::write(&fence, damaged).unwrap();
-    let partitions = solo_partitions(&config);
-
-    let partition = load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-        .await
-        .expect("the partition recovers from its peers");
-
-    assert!(partition.requires_state_transfer());
-}
-
-#[compio::test]
-async fn given_a_damaged_history_mark_when_loading_should_tombstone_in_place() {
-    const CREATED_REVISION: u64 = 3;
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-    let directory = partition_initialization_path(&config.get_system_path(), namespace);
-    partitions::write_revision_record(&directory, HISTORY_PENDING_FILE, CREATED_REVISION)
-        .await
-        .unwrap();
-    let mark = Path::new(&directory).join(HISTORY_PENDING_FILE);
-    let mut damaged = std::fs::read(&mark).unwrap();
-    // 3 now reads as 1, the mark of an older incarnation, which says nothing
-    // about this copy.
-    damaged[0] ^= 0b10;
-    std::fs::write(&mark, &damaged).unwrap();
-    let partitions = solo_partitions(&config);
-
-    assert!(
-        load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-            .await
-            .is_none()
-    );
-    assert!(partitions.is_tombstoned(&namespace));
-    assert_eq!(std::fs::read(&mark).unwrap(), damaged);
-}
-
-#[compio::test]
-async fn given_a_failed_hierarchy_sync_when_loading_should_leave_the_directory_unmarked() {
-    const CREATED_REVISION: u64 = 1;
-    const NOT_LISTABLE: u32 = 0o300;
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let directory = config.get_partition_path(1, 1, 0);
-    let parent = Path::new(&directory)
-        .parent()
-        .expect("a partition directory has a parent");
-    std::fs::create_dir_all(parent).unwrap();
-    let mode = std::fs::metadata(parent).unwrap().permissions().mode();
-    std::fs::set_permissions(parent, Permissions::from_mode(NOT_LISTABLE)).unwrap();
-    // Root opens the directory anyway, so nothing would fail its sync.
-    let blocked = std::fs::read_dir(parent).is_err();
-    let partitions = solo_partitions(&config);
-
-    let failed = try_load_incarnation(&config, &partitions, CREATED_REVISION, 0).await;
-    let marker = partitions::read_created_revision(&directory).await.unwrap();
-    std::fs::set_permissions(parent, Permissions::from_mode(mode)).unwrap();
-    if !blocked {
-        return;
-    }
-
-    assert!(failed.is_err(), "the parent directory cannot be synced");
-    assert_eq!(
-        marker, None,
-        "a marker must prove that the hierarchy sync finished"
-    );
-    assert!(
-        load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-            .await
-            .is_some(),
-        "the retry repeats the sync"
-    );
-    assert_eq!(
-        partitions::read_created_revision(&directory).await.unwrap(),
-        Some(CREATED_REVISION)
-    );
-}
-
-#[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_creation_floor_when_replaying_certified_wal_should_preserve_history_and_view() {
     const CREATED_VIEW: u32 = 2;
     const LOG_VIEW: u32 = 5;
@@ -1801,14 +1704,16 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
                 .await
                 .expect("storage dates"),
             &partitions_config,
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             CREATED_VIEW,
             Rc::new(IggyMessageBus::new(0)),
@@ -1864,17 +1769,25 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
             store.write(&state.to_bytes()).await.unwrap();
         }
         let recovered = Box::pin(load_partition(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    CREATED_VIEW,
+                ),
+                topic_runtime: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             &partitions_config,
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-            runtime,
-            CLUSTER,
-            REPLICA,
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             None,
@@ -1947,16 +1860,24 @@ async fn missing_or_corrupt_retry_checkpoints_fence_only_the_partition() {
         }
         let partitions = solo_partitions(&config);
         let outcome = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -2003,16 +1924,24 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
     for _ in 0..2 {
         let partitions = solo_partitions(&config);
         let recovered = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -2051,14 +1980,16 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            0,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(1),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -2086,16 +2017,24 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
     for store_view in [None, Some(&view)] {
         let partitions = solo_partitions(&config);
         let (partition, chain) = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            runtime,
-            CLUSTER,
-            0,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    0,
+                ),
+                topic_runtime: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: 0,
+            },
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -2146,14 +2085,16 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -2203,17 +2144,19 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
     std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
     let partitions = solo_partitions(&config);
     let partition = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        runtime,
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -2255,14 +2198,16 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -2291,16 +2236,18 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
 
     for _ in 0..2 {
         let partition = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &metadata,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &metadata,
+                topic_runtime: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -2391,14 +2338,16 @@ async fn build_solo_partition(
             .await
             .expect("storage dates"),
         &solo_partitions_config(config),
-        IggyNamespace::new(1, 1, 0),
-        Arc::new(PartitionStats::default()),
-        0,
-        0,
-        0,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        0,
+        FreshPartition {
+            namespace: IggyNamespace::new(1, 1, 0),
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: 0,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
         ReplicaSet::all(1),
         0,
         Rc::new(IggyMessageBus::new(0)),
@@ -2440,14 +2389,16 @@ async fn build_incarnation(
             .await
             .expect("storage dates"),
         &solo_partitions_config(config),
-        IggyNamespace::new(1, 1, 0),
-        Arc::new(PartitionStats::default()),
-        created_revision,
-        0,
-        0,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
+        FreshPartition {
+            namespace: IggyNamespace::new(1, 1, 0),
+            stats: Arc::new(PartitionStats::default()),
+            created_revision,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         ReplicaSet::all(REPLICAS),
         created_view,
         Rc::new(IggyMessageBus::new(0)),
@@ -2477,26 +2428,28 @@ async fn try_load_incarnation(
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
     let namespace = IggyNamespace::new(1, 1, 0);
     load_partition_or_fence(
-        config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(
-            0,
-            namespace.inner(),
-            IggyTimestamp::now(),
-            created_revision,
-            created_view,
-        ),
-        TopicRuntimeOptions {
-            durability: iggy_common::Durability::Persisted,
-            consumer_offset_durability: iggy_common::Durability::Persisted,
-            ..TopicRuntimeOptions::default()
+        PartitionLoad {
+            config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(
+                0,
+                namespace.inner(),
+                IggyTimestamp::now(),
+                created_revision,
+                created_view,
+            ),
+            topic_runtime: TopicRuntimeOptions {
+                durability: iggy_common::Durability::Persisted,
+                consumer_offset_durability: iggy_common::Durability::Persisted,
+                ..TopicRuntimeOptions::default()
+            },
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
         },
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         partitions,

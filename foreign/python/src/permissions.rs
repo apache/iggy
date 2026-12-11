@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 /// The permissions of a user: global permissions applied to all streams,
 /// optionally extended by per-stream permissions.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, from_py_object)]
 pub struct Permissions {
@@ -44,7 +44,7 @@ impl Permissions {
     /// Create permissions from global permissions and optional per-stream permissions.
     ///
     /// Args:
-    ///     global_permissions: Global permissions as `GlobalPermissions | None`;
+    ///     `global_permissions`: Global permissions as `GlobalPermissions | None`;
     ///         defaults to all denied.
     ///     streams: Per-stream permissions keyed by stream ID as
     ///         `dict[int, StreamPermissions] | None`; an empty dict is
@@ -87,6 +87,10 @@ impl Permissions {
     /// The per-stream permissions keyed by stream ID, or `None` when not set.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "dict[int, StreamPermissions] | None"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream and topic permission keys originate from 32-bit protocol identifiers"
+    )]
     fn streams(&self) -> Option<BTreeMap<u32, StreamPermissions>> {
         self.inner.streams.as_ref().map(|streams| {
             streams
@@ -106,7 +110,7 @@ impl Permissions {
 }
 
 /// Global permissions, applied to all streams without specifying them one by one.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, from_py_object)]
 pub struct GlobalPermissions {
@@ -124,20 +128,20 @@ impl GlobalPermissions {
     /// `send_messages`.
     ///
     /// Args:
-    ///     manage_servers: Allow managing servers; includes `read_servers`.
-    ///     read_servers: Allow reading server info (stats, clients).
-    ///     manage_users: Allow managing users; includes `read_users`.
-    ///     read_users: Allow reading user info.
-    ///     manage_streams: Allow managing all streams; includes `read_streams`
+    ///     `manage_servers`: Allow managing servers; includes `read_servers`.
+    ///     `read_servers`: Allow reading server info (stats, clients).
+    ///     `manage_users`: Allow managing users; includes `read_users`.
+    ///     `read_users`: Allow reading user info.
+    ///     `manage_streams`: Allow managing all streams; includes `read_streams`
     ///         and `manage_topics`.
-    ///     read_streams: Allow reading all streams; includes `read_topics`.
-    ///     manage_topics: Allow managing all topics; includes `read_topics`
+    ///     `read_streams`: Allow reading all streams; includes `read_topics`.
+    ///     `manage_topics`: Allow managing all topics; includes `read_topics`
     ///         and `send_messages`.
-    ///     read_topics: Allow reading all topics and managing consumer groups
+    ///     `read_topics`: Allow reading all topics and managing consumer groups
     ///         (including create and delete); includes `poll_messages`.
-    ///     poll_messages: Allow polling messages from all streams and managing
+    ///     `poll_messages`: Allow polling messages from all streams and managing
     ///         consumer offsets.
-    ///     send_messages: Allow sending messages to all streams.
+    ///     `send_messages`: Allow sending messages to all streams.
     #[new]
     #[pyo3(signature = (
         *,
@@ -152,8 +156,15 @@ impl GlobalPermissions {
         poll_messages=false,
         send_messages=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "each flag is a named permission in the Python API"
+    )]
+    const fn new(
         manage_servers: bool,
         read_servers: bool,
         manage_users: bool,
@@ -183,72 +194,72 @@ impl GlobalPermissions {
 
     /// Whether managing servers is allowed; includes `read_servers`.
     #[getter]
-    fn manage_servers(&self) -> bool {
+    const fn manage_servers(&self) -> bool {
         self.inner.manage_servers
     }
 
     /// Whether reading server info (stats, clients) is allowed.
     #[getter]
-    fn read_servers(&self) -> bool {
+    const fn read_servers(&self) -> bool {
         self.inner.read_servers
     }
 
     /// Whether managing users is allowed; includes `read_users`.
     #[getter]
-    fn manage_users(&self) -> bool {
+    const fn manage_users(&self) -> bool {
         self.inner.manage_users
     }
 
     /// Whether reading user info is allowed.
     #[getter]
-    fn read_users(&self) -> bool {
+    const fn read_users(&self) -> bool {
         self.inner.read_users
     }
 
     /// Whether managing all streams is allowed; includes `read_streams` and
     /// `manage_topics`.
     #[getter]
-    fn manage_streams(&self) -> bool {
+    const fn manage_streams(&self) -> bool {
         self.inner.manage_streams
     }
 
     /// Whether reading all streams is allowed; includes `read_topics`.
     #[getter]
-    fn read_streams(&self) -> bool {
+    const fn read_streams(&self) -> bool {
         self.inner.read_streams
     }
 
     /// Whether managing all topics is allowed; includes `read_topics` and
     /// `send_messages`.
     #[getter]
-    fn manage_topics(&self) -> bool {
+    const fn manage_topics(&self) -> bool {
         self.inner.manage_topics
     }
 
     /// Whether reading all topics and managing consumer groups is allowed;
     /// includes `poll_messages`.
     #[getter]
-    fn read_topics(&self) -> bool {
+    const fn read_topics(&self) -> bool {
         self.inner.read_topics
     }
 
     /// Whether polling messages from all streams and managing consumer
     /// offsets is allowed.
     #[getter]
-    fn poll_messages(&self) -> bool {
+    const fn poll_messages(&self) -> bool {
         self.inner.poll_messages
     }
 
     /// Whether sending messages to all streams is allowed.
     #[getter]
-    fn send_messages(&self) -> bool {
+    const fn send_messages(&self) -> bool {
         self.inner.send_messages
     }
 }
 
 /// Permissions for a specific stream and all its topics, optionally refined per topic.
 /// They extend the global permissions, they do not override them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, from_py_object)]
 pub struct StreamPermissions {
@@ -266,17 +277,17 @@ impl StreamPermissions {
     /// `send_messages`.
     ///
     /// Args:
-    ///     manage_stream: Allow managing the stream; includes `read_stream`
+    ///     `manage_stream`: Allow managing the stream; includes `read_stream`
     ///         and `manage_topics`.
-    ///     read_stream: Allow reading the stream; includes `read_topics`.
-    ///     manage_topics: Allow managing the stream topics; includes
+    ///     `read_stream`: Allow reading the stream; includes `read_topics`.
+    ///     `manage_topics`: Allow managing the stream topics; includes
     ///         `read_topics` and `send_messages`.
-    ///     read_topics: Allow reading the stream topics and managing their
+    ///     `read_topics`: Allow reading the stream topics and managing their
     ///         consumer groups (including create and delete); includes
     ///         `poll_messages`.
-    ///     poll_messages: Allow polling messages from the stream and managing
+    ///     `poll_messages`: Allow polling messages from the stream and managing
     ///         its consumer offsets.
-    ///     send_messages: Allow sending messages to the stream.
+    ///     `send_messages`: Allow sending messages to the stream.
     ///     topics: Per-topic permissions keyed by topic ID as
     ///         `dict[int, TopicPermissions] | None`; an empty dict is
     ///         treated as `None`.
@@ -291,6 +302,10 @@ impl StreamPermissions {
         send_messages=false,
         topics=None,
     ))]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "each flag is a named permission in the Python API"
+    )]
     fn new(
         manage_stream: bool,
         read_stream: bool,
@@ -325,46 +340,50 @@ impl StreamPermissions {
     /// Whether managing the stream is allowed; includes `read_stream` and
     /// `manage_topics`.
     #[getter]
-    fn manage_stream(&self) -> bool {
+    const fn manage_stream(&self) -> bool {
         self.inner.manage_stream
     }
 
     /// Whether reading the stream is allowed; includes `read_topics`.
     #[getter]
-    fn read_stream(&self) -> bool {
+    const fn read_stream(&self) -> bool {
         self.inner.read_stream
     }
 
     /// Whether managing the stream topics is allowed; includes `read_topics`
     /// and `send_messages`.
     #[getter]
-    fn manage_topics(&self) -> bool {
+    const fn manage_topics(&self) -> bool {
         self.inner.manage_topics
     }
 
     /// Whether reading the stream topics and managing their consumer groups
     /// is allowed; includes `poll_messages`.
     #[getter]
-    fn read_topics(&self) -> bool {
+    const fn read_topics(&self) -> bool {
         self.inner.read_topics
     }
 
     /// Whether polling messages from the stream and managing its consumer
     /// offsets is allowed.
     #[getter]
-    fn poll_messages(&self) -> bool {
+    const fn poll_messages(&self) -> bool {
         self.inner.poll_messages
     }
 
     /// Whether sending messages to the stream is allowed.
     #[getter]
-    fn send_messages(&self) -> bool {
+    const fn send_messages(&self) -> bool {
         self.inner.send_messages
     }
 
     /// The per-topic permissions keyed by topic ID, or `None` when not set.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "dict[int, TopicPermissions] | None"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream and topic permission keys originate from 32-bit protocol identifiers"
+    )]
     fn topics(&self) -> Option<BTreeMap<u32, TopicPermissions>> {
         self.inner.topics.as_ref().map(|topics| {
             topics
@@ -385,7 +404,7 @@ impl StreamPermissions {
 
 /// Permissions for a specific topic of a stream. The lowest level of permissions.
 /// They extend the stream and global permissions, they do not override them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, from_py_object)]
 pub struct TopicPermissions {
@@ -403,13 +422,13 @@ impl TopicPermissions {
     /// `poll_messages`.
     ///
     /// Args:
-    ///     manage_topic: Allow managing the topic; includes `read_topic` and
+    ///     `manage_topic`: Allow managing the topic; includes `read_topic` and
     ///         `send_messages`.
-    ///     read_topic: Allow reading the topic and managing its consumer
+    ///     `read_topic`: Allow reading the topic and managing its consumer
     ///         groups (including create and delete); includes `poll_messages`.
-    ///     poll_messages: Allow polling messages from the topic and managing
+    ///     `poll_messages`: Allow polling messages from the topic and managing
     ///         its consumer offsets.
-    ///     send_messages: Allow sending messages to the topic.
+    ///     `send_messages`: Allow sending messages to the topic.
     #[new]
     #[pyo3(signature = (
         *,
@@ -418,7 +437,16 @@ impl TopicPermissions {
         poll_messages=false,
         send_messages=false,
     ))]
-    fn new(manage_topic: bool, read_topic: bool, poll_messages: bool, send_messages: bool) -> Self {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "each flag is a named permission in the Python API"
+    )]
+    const fn new(
+        manage_topic: bool,
+        read_topic: bool,
+        poll_messages: bool,
+        send_messages: bool,
+    ) -> Self {
         Self {
             inner: RustTopicPermissions {
                 manage_topic,
@@ -432,27 +460,27 @@ impl TopicPermissions {
     /// Whether managing the topic is allowed; includes `read_topic` and
     /// `send_messages`.
     #[getter]
-    fn manage_topic(&self) -> bool {
+    const fn manage_topic(&self) -> bool {
         self.inner.manage_topic
     }
 
     /// Whether reading the topic and managing its consumer groups is allowed;
     /// includes `poll_messages`.
     #[getter]
-    fn read_topic(&self) -> bool {
+    const fn read_topic(&self) -> bool {
         self.inner.read_topic
     }
 
     /// Whether polling messages from the topic and managing its consumer
     /// offsets is allowed.
     #[getter]
-    fn poll_messages(&self) -> bool {
+    const fn poll_messages(&self) -> bool {
         self.inner.poll_messages
     }
 
     /// Whether sending messages to the topic is allowed.
     #[getter]
-    fn send_messages(&self) -> bool {
+    const fn send_messages(&self) -> bool {
         self.inner.send_messages
     }
 }

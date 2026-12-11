@@ -133,7 +133,7 @@ impl HttpSession {
             gates.retain(|_, gate| gate.strong_count() != 0);
         }
         let gate = Rc::new(Mutex::new(()));
-        gates.insert(namespace, Rc::downgrade(&gate));
+        let _: Option<Weak<Mutex<()>>> = gates.insert(namespace, Rc::downgrade(&gate));
         gate
     }
 
@@ -198,7 +198,7 @@ impl RegistrationBarrier {
                 if full {
                     return BarrierEntry::Full;
                 }
-                vacant.insert(Vec::new());
+                let _: &mut Vec<oneshot::Sender<()>> = vacant.insert(Vec::new());
                 BarrierEntry::Lead(RegistrationGuard {
                     barrier: self,
                     key: key.to_owned(),
@@ -212,7 +212,8 @@ impl Drop for RegistrationGuard<'_> {
     fn drop(&mut self) {
         // Dropping the vec of senders wakes every waiter (Canceled), which then
         // re-checks the table for the session this registrant installed.
-        self.barrier.inflight.borrow_mut().remove(&self.key);
+        let _: Option<Vec<oneshot::Sender<()>>> =
+            self.barrier.inflight.borrow_mut().remove(&self.key);
     }
 }
 
@@ -252,7 +253,7 @@ pub(in crate::http) fn forget_if_same(
                 .registry_token
                 .get()
                 .map(|token| (session.client_id, token));
-            table.remove(&session.key);
+            let _: Option<Rc<HttpSession>> = table.remove(&session.key);
             torn
         }
         _ => None,
@@ -273,6 +274,13 @@ pub(in crate::http) fn live_entry(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that \
+              it does not check with `let _`"
+)]
 mod tests {
     use super::*;
 

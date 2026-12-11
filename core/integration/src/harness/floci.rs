@@ -39,8 +39,11 @@ use tokio::sync::OnceCell;
 
 use crate::harness::error::TestBinaryError;
 
+/// The access key id that Floci accepts.
 pub const ACCESS_KEY_ID: &str = "test";
+/// The secret access key that Floci accepts.
 pub const SECRET_ACCESS_KEY: &str = "test";
+/// The region of every Floci bucket.
 pub const REGION: &str = "us-east-1";
 
 const IMAGE: &str = "floci/floci";
@@ -60,6 +63,7 @@ pub struct FlociBucket {
     /// The URL of Floci, with a host name, so that the provider's resolver
     /// runs.
     pub endpoint: String,
+    /// The bucket name, `iggy-` and 16 random hex digits.
     pub bucket: String,
 }
 

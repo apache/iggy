@@ -16,6 +16,16 @@
 // under the License.
 
 //! Version negotiation firewall - boundary tests for every scoped API key.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

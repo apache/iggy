@@ -79,7 +79,7 @@ impl From<RustConsumerGroupDetails> for ConsumerGroupDetails {
 #[php_impl]
 impl ConsumerGroupDetails {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -89,12 +89,12 @@ impl ConsumerGroupDetails {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn members_count(&self) -> u32 {
+    pub const fn members_count(&self) -> u32 {
         self.inner.members_count
     }
 
@@ -134,12 +134,12 @@ impl From<&RustConsumerGroupMember> for ConsumerGroupMember {
 #[php_impl]
 impl ConsumerGroupMember {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.partitions_count
     }
 

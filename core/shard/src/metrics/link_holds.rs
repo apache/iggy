@@ -28,14 +28,14 @@ use prometheus_client::registry::Registry;
 /// the peer's origin and the partition's ids in this cluster.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct LinkHoldLabel {
-    pub origin: String,
-    pub stream_id: u32,
-    pub topic_id: u32,
-    pub partition_id: u32,
+    pub(crate) origin: String,
+    pub(crate) stream_id: u32,
+    pub(crate) topic_id: u32,
+    pub(crate) partition_id: u32,
 }
 
 #[derive(Clone, Default)]
-pub struct LinkHoldMetrics {
+pub(super) struct LinkHoldMetrics {
     held_bytes: Family<LinkHoldLabel, Gauge>,
 }
 
@@ -51,21 +51,22 @@ impl LinkHoldMetrics {
 }
 
 impl ShardMetrics {
-    pub fn set_geo_link_hold_bytes(&self, label: &LinkHoldLabel, bytes: u64) {
-        self.link_holds
+    pub(crate) fn set_geo_link_hold_bytes(&self, label: &LinkHoldLabel, bytes: u64) {
+        let _: i64 = self
+            .link_holds
             .held_bytes
             .get_or_create(label)
             .set(i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
     /// Drop the series of a hold that this shard no longer judges.
-    pub fn forget_geo_link_hold(&self, label: &LinkHoldLabel) {
-        self.link_holds.held_bytes.remove(label);
+    pub(crate) fn forget_geo_link_hold(&self, label: &LinkHoldLabel) {
+        let _: bool = self.link_holds.held_bytes.remove(label);
     }
 
     #[cfg(test)]
     #[must_use]
-    pub fn geo_link_hold_bytes_value(&self, label: &LinkHoldLabel) -> Option<i64> {
+    pub(crate) fn geo_link_hold_bytes_value(&self, label: &LinkHoldLabel) -> Option<i64> {
         let family = &self.link_holds.held_bytes;
         family.get(label).map(|gauge| gauge.get())
     }

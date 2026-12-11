@@ -206,7 +206,7 @@ pub(super) enum ClusterAction {
 
 pub(super) async fn run(
     client: &TcpClient,
-    action: impl Fn(ClusterRequestId, u64) -> ClusterAction,
+    action: impl Fn(ClusterRequestId, u64) -> ClusterAction + Send + Sync,
 ) -> ClusterOperation {
     let started = start_operation(client, action).await;
     finish(client, started.operation_id).await
@@ -214,7 +214,7 @@ pub(super) async fn run(
 
 async fn start_operation(
     client: &TcpClient,
-    action: impl Fn(ClusterRequestId, u64) -> ClusterAction,
+    action: impl Fn(ClusterRequestId, u64) -> ClusterAction + Send + Sync,
 ) -> ClusterMutation {
     let request_id = ClusterRequestId::generate().expect("request id");
     admitted(client, OPERATION_BUDGET, |expected_revision| {

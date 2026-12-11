@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The knobs of a workload run: [`WorkloadOptions`] and the per-action
+//! sampling weights in [`ActionWeights`].
+
 use crate::workload::actions::Action;
 use server_common::sharding::IggyNamespace;
 use strum::{EnumCount, IntoEnumIterator};
@@ -189,6 +192,7 @@ impl ActionWeights {
         Self::new(&entries)
     }
 
+    /// The weight of `action`, in percent of the draws. `0` never draws it.
     #[must_use]
     pub const fn weight(&self, action: Action) -> u8 {
         self.weights[action as usize]
@@ -217,8 +221,10 @@ impl Default for ActionWeights {
 /// payload sequence bit-for-bit.
 #[derive(Debug, Clone)]
 pub struct WorkloadOptions {
+    /// The run seed. The workload derives its PRNG from it, and the failure
+    /// messages print it for replay.
     pub seed: u64,
-    pub replica_count: u8,
+    pub(crate) replica_count: u8,
     /// Number of clients registered with the simulator. Informational;
     /// `Workload` is client-agnostic and tracks in-flight state per
     /// `client_id`. Used by the CLI binary and multi-client tests.
@@ -226,10 +232,11 @@ pub struct WorkloadOptions {
     /// Pre-seeded namespaces. Fixture must call `Simulator::init_partition`
     /// for each before driving the workload.
     pub namespaces: Vec<IggyNamespace>,
+    /// How often the workload draws each action.
     pub weights: ActionWeights,
     /// Send-batch size = `batch_size_min + prng.range(batch_size_span)`.
     pub batch_size_min: u32,
-    pub batch_size_span: u32,
+    pub(crate) batch_size_span: u32,
     /// Probability a `StoreConsumerOffset` request uses `Quorum` vs `NoAck`.
     pub ack_quorum_ratio: f32,
     /// Probability a request targets a non-primary replica (exercises the
@@ -277,6 +284,8 @@ pub struct WorkloadOptions {
 }
 
 impl WorkloadOptions {
+    /// Options for `replica_count` replicas and the pre-seeded `namespaces`:
+    /// one client, the default weights, no crashes and no restarts.
     #[must_use]
     pub fn new(seed: u64, replica_count: u8, namespaces: Vec<IggyNamespace>) -> Self {
         Self {

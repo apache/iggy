@@ -48,7 +48,7 @@ impl ShardMetrics {
     /// The oldest proof row this shard has not stored yet has waited for
     /// `lag`, zero when none waits.
     pub(crate) fn set_fresh_proof_lag(&self, lag: Duration) {
-        self.fresh_proof_lag_seconds.set(lag.as_secs_f64());
+        let _: f64 = self.fresh_proof_lag_seconds.set(lag.as_secs_f64());
     }
 
     /// Test-only read, mirroring the siblings.
@@ -60,7 +60,7 @@ impl ShardMetrics {
 
     /// The shard stored an object of proof rows alone.
     pub(crate) fn record_fresh_confirmation(&self) {
-        self.fresh_confirmations_total.inc();
+        let _: u64 = self.fresh_confirmations_total.inc();
     }
 
     /// Test-only read, mirroring the siblings.
@@ -75,44 +75,50 @@ impl ShardMetrics {
     pub(crate) fn record_fresh_upload(&self, bytes: u64, elapsed: Duration, stored: bool) {
         self.fresh_upload.observe(elapsed.as_secs_f64());
         if stored {
-            self.fresh_uploads_total.inc();
-            self.fresh_upload_bytes_total.inc_by(bytes);
-            #[allow(clippy::cast_precision_loss)]
+            let _: u64 = self.fresh_uploads_total.inc();
+            let _: u64 = self.fresh_upload_bytes_total.inc_by(bytes);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a histogram sample of an object that the shard holds in memory, and every size \
+                          below 8 PiB converts exactly"
+            )]
             self.fresh_object_size.observe(bytes as f64);
         } else {
-            self.fresh_upload_failures_total.inc();
+            let _: u64 = self.fresh_upload_failures_total.inc();
         }
     }
 
     /// An attempt at storing a fresh object failed, and another follows.
     pub(crate) fn record_fresh_upload_retry(&self) {
-        self.fresh_upload_retries_total.inc();
+        let _: u64 = self.fresh_upload_retries_total.inc();
     }
 
     /// A send to a partition that places its batches was answered as not
     /// accepted.
     pub(crate) fn record_fresh_send_denied(&self) {
-        self.fresh_sends_denied_total.inc();
+        let _: u64 = self.fresh_sends_denied_total.inc();
     }
 
     /// A send was turned away because the waiting sends of its partition
     /// hold the partition's share of the bytes.
     pub(crate) fn record_fresh_send_over_partition_share(&self) {
-        self.fresh_sends_denied_partition_share_total.inc();
+        let _: u64 = self.fresh_sends_denied_partition_share_total.inc();
     }
 
     /// A send was turned away because the waiting sends of the shard hold
     /// all the bytes they may.
     pub(crate) fn record_fresh_send_over_shard_cap(&self) {
-        self.fresh_sends_denied_shard_cap_total.inc();
+        let _: u64 = self.fresh_sends_denied_shard_cap_total.inc();
     }
 
     /// The shard has `in_flight` uploads of fresh objects and holds `staged`
     /// sends for them.
     pub(crate) fn set_fresh_load(&self, in_flight: usize, staged: usize) {
-        self.fresh_uploads_in_flight
+        let _: i64 = self
+            .fresh_uploads_in_flight
             .set(i64::try_from(in_flight).unwrap_or(i64::MAX));
-        self.fresh_staged_sends
+        let _: i64 = self
+            .fresh_staged_sends
             .set(i64::try_from(staged).unwrap_or(i64::MAX));
     }
 
@@ -161,39 +167,48 @@ impl ShardMetrics {
         self.pump_tick_lateness.observe(lateness.as_secs_f64());
     }
 
-    /// Set `object_store_identity_verified`, for every shard that shares it.
     /// What the read cache of the shard did since the last take, see
     /// [`partitions::ReadCache::take_metrics`].
     pub fn record_remote_reads(&self, reads: &partitions::RemoteReadMetrics) {
-        self.remote_read_block_hits_total.inc_by(reads.block_hits);
-        self.remote_read_block_misses_total
+        let _: u64 = self.remote_read_block_hits_total.inc_by(reads.block_hits);
+        let _: u64 = self
+            .remote_read_block_misses_total
             .inc_by(reads.block_misses);
-        self.remote_read_ahead_hits_total
+        let _: u64 = self
+            .remote_read_ahead_hits_total
             .inc_by(reads.read_ahead_hits);
-        self.remote_read_blocks_fetched_ahead_total
+        let _: u64 = self
+            .remote_read_blocks_fetched_ahead_total
             .inc_by(reads.blocks_fetched_ahead);
-        self.remote_read_demand_bytes_total
+        let _: u64 = self
+            .remote_read_demand_bytes_total
             .inc_by(reads.demand_bytes);
-        self.remote_read_ahead_bytes_total.inc_by(reads.ahead_bytes);
-        self.remote_read_cache_bytes
+        let _: u64 = self.remote_read_ahead_bytes_total.inc_by(reads.ahead_bytes);
+        let _: i64 = self
+            .remote_read_cache_bytes
             .set(i64::try_from(reads.cached_bytes).unwrap_or(i64::MAX));
-        self.remote_read_held_bytes
+        let _: i64 = self
+            .remote_read_held_bytes
             .set(i64::try_from(reads.held_bytes).unwrap_or(i64::MAX));
-        self.remote_read_fresh_releases_total
+        let _: u64 = self
+            .remote_read_fresh_releases_total
             .inc_by(reads.fresh_releases);
-        self.remote_read_carried_bytes_total
+        let _: u64 = self
+            .remote_read_carried_bytes_total
             .inc_by(reads.carried_bytes);
-        self.remote_read_limit_evictions_total
+        let _: u64 = self
+            .remote_read_limit_evictions_total
             .inc_by(reads.limit_evictions);
     }
 
+    /// Set `object_store_identity_verified`, for every shard that shares it.
     pub fn set_object_store_identity_verified(&self, verified: bool) {
-        self.object_store_identity_verified.set(i64::from(verified));
+        let _: i64 = self.object_store_identity_verified.set(i64::from(verified));
     }
 
     /// Set `object_store_unreachable`, for every shard that shares it.
     pub fn set_object_store_unreachable(&self, unreachable: bool) {
-        self.object_store_unreachable.set(i64::from(unreachable));
+        let _: i64 = self.object_store_unreachable.set(i64::from(unreachable));
     }
 
     /// Set both gauges of the geo peer `origin`, for every shard that shares
@@ -202,10 +217,12 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_peer_identity_verified
+        let _: i64 = self
+            .geo_peer_identity_verified
             .get_or_create(&label)
             .set(i64::from(verified));
-        self.geo_peer_unreachable
+        let _: i64 = self
+            .geo_peer_unreachable
             .get_or_create(&label)
             .set(i64::from(unreachable));
     }
@@ -216,7 +233,7 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_peer_retired.get_or_create(&label).set(1);
+        let _: i64 = self.geo_peer_retired.get_or_create(&label).set(1);
     }
 
     /// The counters that the tier store of this shard moves.
@@ -248,7 +265,8 @@ impl ShardMetrics {
                 origin: origin.to_owned(),
                 state: known.label(),
             };
-            self.geo_link_state
+            let _: i64 = self
+                .geo_link_state
                 .get_or_create(&label)
                 .set(i64::from(known.label() == state));
         }
@@ -275,7 +293,8 @@ impl ShardMetrics {
     /// Count a check in which the link to the geo peer `origin` reached
     /// another cluster.
     pub fn inc_geo_link_identity_mismatches(&self, origin: &str) {
-        self.geo_link_identity_mismatches_total
+        let _: u64 = self
+            .geo_link_identity_mismatches_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -297,7 +316,8 @@ impl ShardMetrics {
     /// Set the count of shadow topics of the geo peer `origin` that nothing
     /// pulls for want of link settings.
     pub fn set_geo_shadow_topics_unlinked(&self, origin: &str, unlinked: usize) {
-        self.geo_shadow_topics_unlinked
+        let _: i64 = self
+            .geo_shadow_topics_unlinked
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -320,7 +340,8 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_shadow_topics_stale
+        let _: i64 = self
+            .geo_shadow_topics_stale
             .get_or_create(&label)
             .set(i64::try_from(stale).unwrap_or(i64::MAX));
     }
@@ -332,19 +353,22 @@ impl ShardMetrics {
             origin: origin.to_owned(),
             request: "list",
         };
-        self.geo_peer_manifest_requests_total
+        let _: u64 = self
+            .geo_peer_manifest_requests_total
             .get_or_create(&request)
             .inc();
         match listed_at {
             Some(listed_at) => {
-                self.geo_peer_manifest_listed_seconds
+                let _: i64 = self
+                    .geo_peer_manifest_listed_seconds
                     .get_or_create(&GeoPeerLabel {
                         origin: origin.to_owned(),
                     })
                     .set(i64::try_from(listed_at).unwrap_or(i64::MAX));
             }
             None => {
-                self.geo_peer_manifest_failures_total
+                let _: u64 = self
+                    .geo_peer_manifest_failures_total
                     .get_or_create(&request)
                     .inc();
             }
@@ -353,7 +377,8 @@ impl ShardMetrics {
 
     /// A read of a manifest of the geo peer `origin`.
     pub fn record_peer_manifest_read(&self, origin: &str) {
-        self.geo_peer_manifest_requests_total
+        let _: u64 = self
+            .geo_peer_manifest_requests_total
             .get_or_create(&GeoPeerRequestLabel {
                 origin: origin.to_owned(),
                 request: "get",
@@ -363,7 +388,8 @@ impl ShardMetrics {
 
     /// A read of a manifest of the geo peer `origin` that failed.
     pub fn record_peer_manifest_read_failure(&self, origin: &str) {
-        self.geo_peer_manifest_failures_total
+        let _: u64 = self
+            .geo_peer_manifest_failures_total
             .get_or_create(&GeoPeerRequestLabel {
                 origin: origin.to_owned(),
                 request: "get",
@@ -373,7 +399,8 @@ impl ShardMetrics {
 
     /// A manifest of the geo peer `origin` that a shadow partition refused.
     pub fn record_peer_manifest_refused(&self, origin: &str) {
-        self.geo_peer_manifests_refused_total
+        let _: u64 = self
+            .geo_peer_manifests_refused_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -383,7 +410,8 @@ impl ShardMetrics {
     /// `commands` commands proposed to commit a manifest of the geo peer
     /// `origin`.
     pub fn record_peer_manifest_commands(&self, origin: &str, commands: usize) {
-        self.geo_peer_manifest_commands_total
+        let _: u64 = self
+            .geo_peer_manifest_commands_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -396,13 +424,16 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_peer_copied_segments_total
+        let _: u64 = self
+            .geo_peer_copied_segments_total
             .get_or_create(&label)
             .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
-        self.geo_peer_copied_bytes_total
+        let _: u64 = self
+            .geo_peer_copied_bytes_total
             .get_or_create(&label)
             .inc_by(bytes);
-        self.geo_peer_copy_deleted_objects_total
+        let _: u64 = self
+            .geo_peer_copy_deleted_objects_total
             .get_or_create(&label)
             .inc_by(u64::try_from(deleted).unwrap_or(u64::MAX));
     }
@@ -410,7 +441,8 @@ impl ShardMetrics {
     /// A copy pass of a shadow partition of the geo peer `origin` that
     /// stopped early.
     pub fn record_peer_copy_failure(&self, origin: &str) {
-        self.geo_peer_copy_failures_total
+        let _: u64 = self
+            .geo_peer_copy_failures_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -420,7 +452,8 @@ impl ShardMetrics {
     /// A segment of the geo peer `origin` that waited too long for its copy,
     /// which a shadow partition here serves from the peer's store.
     pub fn record_peer_copy_exposed(&self, origin: &str) {
-        self.geo_peer_copy_exposed_segments_total
+        let _: u64 = self
+            .geo_peer_copy_exposed_segments_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -436,10 +469,12 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_peer_server_side_copies_total
+        let _: u64 = self
+            .geo_peer_server_side_copies_total
             .get_or_create(&label)
             .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
-        self.geo_peer_server_side_copied_bytes_total
+        let _: u64 = self
+            .geo_peer_server_side_copied_bytes_total
             .get_or_create(&label)
             .inc_by(bytes);
     }
@@ -447,7 +482,8 @@ impl ShardMetrics {
     /// The objects of the geo peer `origin` that one copy pass streamed
     /// through the node for `reason`.
     pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {
-        self.geo_peer_copy_fallbacks_total
+        let _: u64 = self
+            .geo_peer_copy_fallbacks_total
             .get_or_create(&GeoPeerReasonLabel {
                 origin: origin.to_owned(),
                 reason,
@@ -458,7 +494,8 @@ impl ShardMetrics {
     /// A refusal of the store to copy an object of the geo peer `origin`
     /// inside itself, for `reason`.
     pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
-        self.geo_peer_server_side_copy_refusals_total
+        let _: u64 = self
+            .geo_peer_server_side_copy_refusals_total
             .get_or_create(&GeoPeerReasonLabel {
                 origin: origin.to_owned(),
                 reason,
@@ -469,7 +506,8 @@ impl ShardMetrics {
     /// The segments of the geo peer `origin` that the shadow partitions
     /// here list and their copies do not hold yet.
     pub fn set_peer_copy_behind(&self, origin: &str, behind: usize) {
-        self.geo_peer_copy_behind_segments
+        let _: i64 = self
+            .geo_peer_copy_behind_segments
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -483,10 +521,12 @@ impl ShardMetrics {
         let label = GeoPeerLabel {
             origin: origin.to_owned(),
         };
-        self.geo_shadow_partitions_behind
+        let _: i64 = self
+            .geo_shadow_partitions_behind
             .get_or_create(&label)
             .set(i64::try_from(behind).unwrap_or(i64::MAX));
-        self.geo_shadow_manifest_lag_seconds
+        let _: i64 = self
+            .geo_shadow_manifest_lag_seconds
             .get_or_create(&label)
             .set(i64::try_from(lag_micros / 1_000_000).unwrap_or(i64::MAX));
     }
@@ -503,11 +543,13 @@ impl ShardMetrics {
             origin: origin.to_owned(),
             request,
         };
-        self.geo_peer_position_requests_total
+        let _: u64 = self
+            .geo_peer_position_requests_total
             .get_or_create(&label)
             .inc();
         if !succeeded {
-            self.geo_peer_position_failures_total
+            let _: u64 = self
+                .geo_peer_position_failures_total
                 .get_or_create(&label)
                 .inc();
         }
@@ -515,7 +557,8 @@ impl ShardMetrics {
 
     /// `positions` positions of the geo peer `origin` proposed for adoption.
     pub fn record_peer_positions_adopted(&self, origin: &str, positions: usize) {
-        self.geo_peer_positions_adopted_total
+        let _: u64 = self
+            .geo_peer_positions_adopted_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -525,15 +568,15 @@ impl ShardMetrics {
     /// An object of consumer group positions that the store took or refused.
     pub fn record_positions_stored(&self, stored: bool) {
         if stored {
-            self.geo_positions_stored_total.inc();
+            let _: u64 = self.geo_positions_stored_total.inc();
         } else {
-            self.geo_positions_store_failures_total.inc();
+            let _: u64 = self.geo_positions_store_failures_total.inc();
         }
     }
 
     /// A group offset store whose reply waited for its position, answered.
     pub fn record_geo_commit_answered(&self, answer: CommitAnswer) {
-        match answer {
+        let _: u64 = match answer {
             CommitAnswer::Committed => self.geo_positions_commits_confirmed_total.inc(),
             CommitAnswer::Uncertain => self.geo_positions_commits_uncertain_total.inc(),
         };
@@ -541,7 +584,7 @@ impl ShardMetrics {
 
     /// Whether the group polls here wait for the positions of the geo peers.
     pub fn set_positions_resume_waiting(&self, waiting: bool) {
-        self.geo_positions_resume_waiting.set(i64::from(waiting));
+        let _: i64 = self.geo_positions_resume_waiting.set(i64::from(waiting));
     }
 
     /// The counts of the manifest requests to the geo peer `origin` and of
@@ -585,16 +628,6 @@ impl ShardMetrics {
             .get()
     }
 
-    /// The count of stale shadow topics of the geo peer `origin`.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn geo_shadow_topics_stale_value(&self, origin: &str) -> i64 {
-        let label = GeoPeerLabel {
-            origin: origin.to_owned(),
-        };
-        self.geo_shadow_topics_stale.get_or_create(&label).get()
-    }
-
     /// Both gauges of the geo peer `origin`: verified, then unreachable.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
@@ -618,12 +651,15 @@ impl ShardMetrics {
         self.geo_peer_retired.get_or_create(&label).get() != 0
     }
 
+    /// Test and simulator read: whether `object_store_identity_verified` is
+    /// not 0.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn object_store_identity_verified_value(&self) -> bool {
         self.object_store_identity_verified.get() != 0
     }
 
+    /// Test and simulator read: whether `object_store_unreachable` is not 0.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn object_store_unreachable_value(&self) -> bool {

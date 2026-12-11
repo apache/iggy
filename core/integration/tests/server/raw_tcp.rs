@@ -42,7 +42,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 
-pub(crate) const TEST_BIND_SECRET: [u8; 32] = [0x5a; 32];
+pub const TEST_BIND_SECRET: [u8; 32] = [0x5a; 32];
 
 /// Per-frame reply wait. A server that drops the frame answers nothing at
 /// all, so an unanswered read is a verdict, not a reason to wait longer.
@@ -54,7 +54,7 @@ const COMMIT_BUDGET: Duration = Duration::from_secs(15);
 
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 
-pub(crate) async fn connect(harness: &TestHarness) -> TcpStream {
+pub async fn connect(harness: &TestHarness) -> TcpStream {
     let addr = harness
         .server()
         .tcp_addr()
@@ -62,11 +62,11 @@ pub(crate) async fn connect(harness: &TestHarness) -> TcpStream {
     connect_to(addr).await
 }
 
-pub(crate) async fn connect_to(addr: SocketAddr) -> TcpStream {
+pub async fn connect_to(addr: SocketAddr) -> TcpStream {
     TcpStream::connect(addr).await.unwrap()
 }
 
-pub(crate) async fn partition_context(
+pub async fn partition_context(
     client: &IggyClient,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -84,7 +84,7 @@ pub(crate) async fn partition_context(
         .context
 }
 
-pub(crate) fn request_header(
+pub fn request_header(
     operation: Operation,
     client: u128,
     session: u64,
@@ -104,18 +104,13 @@ pub(crate) fn request_header(
 
 /// A header-only `NonReplicated` frame; the command code travels in the
 /// first 4 reserved bytes.
-pub(crate) fn non_replicated_header(
-    client: u128,
-    session: u64,
-    request: u64,
-    code: u32,
-) -> RequestHeader {
+pub fn non_replicated_header(client: u128, session: u64, request: u64, code: u32) -> RequestHeader {
     let mut header = request_header(Operation::NonReplicated, client, session, request, 0);
     header.reserved[..4].copy_from_slice(&code.to_le_bytes());
     header
 }
 
-pub(crate) async fn write_frame(stream: &mut TcpStream, header: &RequestHeader, body: &[u8]) {
+pub async fn write_frame(stream: &mut TcpStream, header: &RequestHeader, body: &[u8]) {
     write_raw_frame(stream, bytemuck::bytes_of(header), body).await;
 }
 
@@ -127,7 +122,7 @@ async fn write_raw_frame(stream: &mut TcpStream, header: &[u8], body: &[u8]) {
 }
 
 /// Read the header of the next server frame, within [`REPLY_WAIT`].
-pub(crate) async fn read_frame_header(stream: &mut TcpStream) -> [u8; HEADER_SIZE] {
+pub async fn read_frame_header(stream: &mut TcpStream) -> [u8; HEADER_SIZE] {
     let mut header = [0u8; HEADER_SIZE];
     timeout(REPLY_WAIT, stream.read_exact(&mut header))
         .await
@@ -138,7 +133,7 @@ pub(crate) async fn read_frame_header(stream: &mut TcpStream) -> [u8; HEADER_SIZ
 
 /// Write one frame and read one Reply off the lockstep connection, the body
 /// sized by the reply's size field.
-pub(crate) async fn exchange(
+pub async fn exchange(
     stream: &mut TcpStream,
     header: &RequestHeader,
     body: &[u8],
@@ -148,7 +143,7 @@ pub(crate) async fn exchange(
 
 /// [`exchange`] for a header that [`RequestHeader`] cannot hold, such as one
 /// whose operation byte this build does not declare.
-pub(crate) async fn exchange_raw(
+pub async fn exchange_raw(
     stream: &mut TcpStream,
     header: &[u8],
     body: &[u8],
@@ -159,7 +154,7 @@ pub(crate) async fn exchange_raw(
 
 /// Read the next server frame, which must be a Reply, with the body sized by
 /// the reply's size field.
-pub(crate) async fn read_reply(stream: &mut TcpStream) -> ([u8; HEADER_SIZE], Vec<u8>) {
+pub async fn read_reply(stream: &mut TcpStream) -> ([u8; HEADER_SIZE], Vec<u8>) {
     let reply_header = read_frame_header(stream).await;
     let command = frame_command(&reply_header);
     assert_eq!(
@@ -186,18 +181,18 @@ pub(crate) async fn read_reply(stream: &mut TcpStream) -> ([u8; HEADER_SIZE], Ve
     (reply_header, reply_body)
 }
 
-pub(crate) fn frame_command(header: &[u8; HEADER_SIZE]) -> u8 {
+pub const fn frame_command(header: &[u8; HEADER_SIZE]) -> u8 {
     header[offset_of!(RequestHeader, command)]
 }
 
 /// The typed reason byte of an `Eviction` frame, read by field offset rather
 /// than by a hardcoded index: `EvictionReason` is renumberable, so a literal
 /// would keep passing while checking a different reason.
-pub(crate) fn eviction_reason(header: &[u8; HEADER_SIZE]) -> u8 {
+pub const fn eviction_reason(header: &[u8; HEADER_SIZE]) -> u8 {
     header[offset_of!(EvictionHeader, reason)]
 }
 
-pub(crate) fn reply_status(reply_header: &[u8; HEADER_SIZE]) -> u32 {
+pub fn reply_status(reply_header: &[u8; HEADER_SIZE]) -> u32 {
     let offset = offset_of!(ReplyHeader, status);
     u32::from_le_bytes(reply_header[offset..offset + 4].try_into().unwrap())
 }
@@ -206,7 +201,7 @@ pub(crate) fn reply_status(reply_header: &[u8; HEADER_SIZE]) -> u32 {
 /// rejections until it commits; returns the bound session id. The session
 /// binds to THIS transport connection server-side, so a frame that must ride
 /// it has to reuse the stream.
-pub(crate) async fn register_root(stream: &mut TcpStream, client: u128) -> u64 {
+pub async fn register_root(stream: &mut TcpStream, client: u128) -> u64 {
     let body = LoginRegisterRequest {
         version_info: ClientVersionInfo {
             protocol_version: IGGY_PROTOCOL_VERSION,
@@ -248,7 +243,7 @@ pub(crate) async fn register_root(stream: &mut TcpStream, client: u128) -> u64 {
     }
 }
 
-fn is_transient(code: u32) -> bool {
+const fn is_transient(code: u32) -> bool {
     code == IggyError::TransientNotCommitted.as_code()
         || code == IggyError::TransientNotAccepted.as_code()
         || code == IggyError::NotPrimary.as_code()

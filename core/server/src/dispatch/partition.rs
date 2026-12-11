@@ -111,6 +111,15 @@ pub enum PartitionAdmission {
     Denied,
 }
 
+/// Who sends a partition request: the VSR client id and the session bound to
+/// it, the connection the request arrived on, and the user it acts as.
+pub struct PartitionRequester {
+    pub vsr_client_id: u128,
+    pub bound_session: u64,
+    pub origin: ClientOrigin,
+    pub acting_user_id: Option<u32>,
+}
+
 /// Route a partition data-plane op (`SendMessages` / consumer-offset writes)
 /// through the shard mesh by namespace: the op belongs to the partition's
 /// own consensus group, not the metadata group. The owning shard's
@@ -133,18 +142,15 @@ pub enum PartitionAdmission {
 ///
 /// `vsr_client_id` keys the consumer-group offset fence (the member id),
 /// not the transport id stamped into the partition-op header.
-#[allow(
-    clippy::future_not_send,
-    clippy::too_many_arguments,
-    clippy::too_many_lines
-)]
 pub async fn dispatch_partition_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: Message<RoutedRequestHeader>,
-    vsr_client_id: u128,
-    bound_session: u64,
-    origin: ClientOrigin,
-    acting_user_id: Option<u32>,
+    PartitionRequester {
+        vsr_client_id,
+        bound_session,
+        origin,
+        acting_user_id,
+    }: PartitionRequester,
     consumer_session: Option<(u128, SessionAttachment)>,
     resolved_namespace: Option<u64>,
     mut in_flight: Option<InFlight>,
@@ -156,25 +162,19 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let transport_client_id = origin.id;
     let header = *request.header();
-    let admission_left = || {
-        let waited = shard
-            .bus
-            .monotonic_micros()
-            .saturating_sub(origin.arrived_us());
-        PARTITION_ADMISSION_BUDGET.saturating_sub(Duration::from_micros(waited))
-    };
-    if let Err(error) = admit_partition_request(
+    let admission_left =
+        || remaining_admission_budget(origin.arrived_us(), shard.bus.monotonic_micros());
+    if deny_unadmitted(
         shard,
-        header.minimum_metadata_op,
-        consumer_session.as_ref().map(|(_, attachment)| attachment),
-        in_flight.as_ref().map(|in_flight| &*in_flight.drain),
+        origin,
+        &header,
+        consumer_session.as_ref(),
+        in_flight.as_ref(),
         admission_left,
     )
     .await
     {
-        send_deny_reply(shard, origin, &header, error.as_code()).await;
         return PartitionAdmission::Denied;
     }
     let metadata_watermark = shard.plane.metadata().applied_frontier().get();
@@ -193,22 +193,7 @@ where
     ) {
         Ok(namespace) => namespace,
         Err(error) => {
-            // A partition op against a stream/topic that no longer resolves
-            // (e.g. a consumer's trailing auto-commit racing a `delete_stream`,
-            // or an explicit partition id that skipped the client-side
-            // resolve). The op never reached the partition plane, so a status-0
-            // reply would read as a committed ack for work that never happened.
-            // A silent drop is no better: the SDK connection processes replies
-            // in lockstep and would wedge forever.
-            warn!(
-                transport_client_id,
-                minimum_metadata_op = header.minimum_metadata_op,
-                metadata_watermark,
-                error = %error,
-                operation = ?header.operation,
-                "partition request with unresolved namespace; replying denied"
-            );
-            send_deny_reply(shard, origin, &header, error.as_code()).await;
+            deny_unresolved_namespace(shard, origin, &header, metadata_watermark, &error).await;
             return PartitionAdmission::Denied;
         }
     };
@@ -224,21 +209,16 @@ where
     // because it ages the evidence from its previous probe. This limits stale
     // grants while keeping partition traffic independent of metadata consensus.
     let scope = IggyNamespace::from_raw(namespace);
-    if let Some(status) = authorize_partition_op(
+    if deny_unauthorized(
         shard,
-        header.operation,
+        origin,
+        &header,
         request_body(&request),
         acting_user_id,
-        scope.stream_id(),
-        scope.topic_id(),
-    ) {
-        warn!(
-            transport_client_id,
-            status,
-            operation = ?header.operation,
-            "partition request denied by authorization; replying with status"
-        );
-        send_deny_reply(shard, origin, &header, status).await;
+        scope,
+    )
+    .await
+    {
         return PartitionAdmission::Denied;
     }
     let attachment = consumer_session
@@ -260,14 +240,182 @@ where
             return PartitionAdmission::Denied;
         }
     };
-    if let Err(error) = refuse_view_routes(shard, origin, scope) {
-        send_deny_reply(shard, origin, &header, error.as_code()).await;
+    if deny_unplaced(shard, origin, &header, scope, namespace, admission_left).await {
         return PartitionAdmission::Denied;
+    }
+    // A group consumer-offset op carries the group NAME on the wire; the
+    // partition plane keys the offset by the group's monotonic id (the same
+    // key the poll path auto-commits under and the read path resolves), so
+    // rewrite the consumer id before replication -- the apply layer has no
+    // metadata access to resolve it.
+    let Some(request) =
+        rewrite_offset_consumer_or_deny(shard, origin, &header, request, namespace).await
+    else {
+        return PartitionAdmission::Denied;
+    };
+    // The drain picks the lane of an offset write from the metadata of this
+    // node before the waits above. The write can resolve only after them, or
+    // to another key: a group created again under its name gets a new id. A
+    // read of the offset that the connection sent behind the write must still
+    // wait for it. The key names the consumer of the request that replicates,
+    // so the lane and the write agree on the group id.
+    if deny_moved_lane(shard, origin, &header, namespace, &request, &mut in_flight).await {
+        return PartitionAdmission::Denied;
+    }
+    let request = stamp_partition_request(
+        request,
+        namespace,
+        vsr_client_id,
+        bound_session,
+        acting_user_id,
+        metadata_watermark,
+    );
+    relay_partition_reply(
+        shard,
+        IggyNamespace::from_raw(namespace),
+        request,
+        origin,
+        &header,
+        attachment,
+        in_flight,
+    )
+    .await
+}
+
+const fn remaining_admission_budget(arrived_us: u64, now: u64) -> Duration {
+    PARTITION_ADMISSION_BUDGET.saturating_sub(Duration::from_micros(now.saturating_sub(arrived_us)))
+}
+
+/// Deny a partition request that [`admit_partition_request`] refuses. `true`
+/// when it denied the request.
+async fn deny_unadmitted<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    consumer_session: Option<&(u128, SessionAttachment)>,
+    in_flight: Option<&InFlight>,
+    admission_left: impl FnOnce() -> Duration,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if let Err(error) = admit_partition_request(
+        shard,
+        header.minimum_metadata_op,
+        consumer_session.map(|(_, attachment)| attachment),
+        in_flight.map(|in_flight| &*in_flight.drain),
+        admission_left,
+    )
+    .await
+    {
+        send_deny_reply(shard, origin, header, error.as_code()).await;
+        return true;
+    }
+    false
+}
+
+/// Deny a partition request whose namespace does not resolve.
+async fn deny_unresolved_namespace<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    metadata_watermark: u64,
+    error: &IggyError,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    // A partition op against a stream/topic that no longer resolves
+    // (e.g. a consumer's trailing auto-commit racing a `delete_stream`,
+    // or an explicit partition id that skipped the client-side
+    // resolve). The op never reached the partition plane, so a status-0
+    // reply would read as a committed ack for work that never happened.
+    // A silent drop is no better: the SDK connection processes replies
+    // in lockstep and would wedge forever.
+    warn!(
+        transport_client_id,
+        minimum_metadata_op = header.minimum_metadata_op,
+        metadata_watermark,
+        error = %error,
+        operation = ?header.operation,
+        "partition request with unresolved namespace; replying denied"
+    );
+    send_deny_reply(shard, origin, header, error.as_code()).await;
+}
+
+/// Deny a partition request that the acting user may not send. `true`
+/// when it denied the request.
+async fn deny_unauthorized<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    body: &[u8],
+    acting_user_id: Option<u32>,
+    scope: IggyNamespace,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    if let Some(status) = authorize_partition_op(
+        shard,
+        header.operation,
+        body,
+        acting_user_id,
+        scope.stream_id(),
+        scope.topic_id(),
+    ) {
+        warn!(
+            transport_client_id,
+            status,
+            operation = ?header.operation,
+            "partition request denied by authorization; replying with status"
+        );
+        send_deny_reply(shard, origin, header, status).await;
+        return true;
+    }
+    false
+}
+
+/// Deny a partition request that this node cannot route: a view route,
+/// a partition it does not store, or one that is not routable inside the
+/// admission budget. `true` when it denied the request.
+async fn deny_unplaced<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    scope: IggyNamespace,
+    namespace: u64,
+    admission_left: impl Fn() -> Duration + Copy,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    if let Err(error) = refuse_view_routes(shard, origin, scope) {
+        send_deny_reply(shard, origin, header, error.as_code()).await;
+        return true;
     }
     // No routing row is coming for a partition this node does not store.
     if !crate::namespace::stores_partition(shard, IggyNamespace::from_raw(namespace)) {
-        send_deny_reply(shard, origin, &header, IggyError::NotPrimary.as_code()).await;
-        return PartitionAdmission::Denied;
+        send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
+        return true;
     }
     // Convergence wait: a CreateTopic commit can return to the client before
     // the reconcilers of this node seed routing rows and materialise the
@@ -293,11 +441,11 @@ where
         send_deny_reply(
             shard,
             origin,
-            &header,
+            header,
             IggyError::TransientNotAccepted.as_code(),
         )
         .await;
-        return PartitionAdmission::Denied;
+        return true;
     }
     // The waits above end inside the admission budget, but the queue of the
     // connection can spend it first. A write submitted then can get its reply
@@ -312,23 +460,35 @@ where
         send_deny_reply(
             shard,
             origin,
-            &header,
+            header,
             IggyError::TransientNotAccepted.as_code(),
         )
         .await;
-        return PartitionAdmission::Denied;
+        return true;
     }
-    // A group consumer-offset op carries the group NAME on the wire; the
-    // partition plane keys the offset by the group's monotonic id (the same
-    // key the poll path auto-commits under and the read path resolves), so
-    // rewrite the consumer id before replication -- the apply layer has no
-    // metadata access to resolve it.
-    let request = match maybe_rewrite_consumer_offset_request(
-        shard,
-        request,
-        IggyNamespace::from_raw(namespace),
-    ) {
-        Ok(rewritten) => rewritten,
+    false
+}
+
+/// Rewrite the group name of a consumer offset request to the group id.
+/// `None` when it denied the request.
+async fn rewrite_offset_consumer_or_deny<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    request: Message<RoutedRequestHeader>,
+    namespace: u64,
+) -> Option<Message<RoutedRequestHeader>>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    match maybe_rewrite_consumer_offset_request(shard, request, IggyNamespace::from_raw(namespace))
+    {
+        Ok(rewritten) => Some(rewritten),
         // Metadata can change during the routing wait, so a previously valid
         // group may be missing now. Preserve the typed failure before submit.
         Err(error) => {
@@ -338,18 +498,33 @@ where
                 operation = ?header.operation,
                 "failed to rewrite consumer-offset request; replying denied"
             );
-            send_deny_reply(shard, origin, &header, error.as_code()).await;
-            return PartitionAdmission::Denied;
+            send_deny_reply(shard, origin, header, error.as_code()).await;
+            None
         }
-    };
-    // The drain picks the lane of an offset write from the metadata of this
-    // node before the waits above. The write can resolve only after them, or
-    // to another key: a group created again under its name gets a new id. A
-    // read of the offset that the connection sent behind the write must still
-    // wait for it. The key names the consumer of the request that replicates,
-    // so the lane and the write agree on the group id.
+    }
+}
+
+/// Deny an offset write that resolved to a progress lane other than the one
+/// the drain took it on, behind a request of that lane. `true` when it denied
+/// the request.
+async fn deny_moved_lane<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    namespace: u64,
+    request: &Message<RoutedRequestHeader>,
+    in_flight: &mut Option<InFlight>,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
     if let Some(in_flight) = in_flight.as_mut()
-        && let Some((kind, consumer_id)) = offset_write_consumer(&request)
+        && let Some((kind, consumer_id)) = offset_write_consumer(request)
         && !in_flight.claim_progress((namespace, kind, consumer_id), |queued| {
             progress_keys(shard, queued)
         })
@@ -363,13 +538,26 @@ where
         send_deny_reply(
             shard,
             origin,
-            &header,
+            header,
             IggyError::TransientNotAccepted.as_code(),
         )
         .await;
-        return PartitionAdmission::Denied;
+        return true;
     }
-    let request = request.transmute_header(|header, new_header: &mut RoutedRequestHeader| {
+    false
+}
+
+/// Stamp the partition group, the VSR session, the acting user and the
+/// metadata watermark over the header of a partition request.
+fn stamp_partition_request(
+    request: Message<RoutedRequestHeader>,
+    namespace: u64,
+    vsr_client_id: u128,
+    bound_session: u64,
+    acting_user_id: Option<u32>,
+    metadata_watermark: u64,
+) -> Message<RoutedRequestHeader> {
+    request.transmute_header(|header, new_header: &mut RoutedRequestHeader| {
         *new_header = header;
         new_header.group = namespace;
         // The VSR consensus id, exactly as metadata ops are stamped: it is the
@@ -390,17 +578,7 @@ where
         // type-level fallback here.
         new_header.user_id = acting_user_id.unwrap_or(0);
         new_header.metadata_watermark = metadata_watermark;
-    });
-    relay_partition_reply(
-        shard,
-        IggyNamespace::from_raw(namespace),
-        request,
-        origin,
-        &header,
-        attachment,
-        in_flight,
-    )
-    .await
+    })
 }
 
 /// Submit a partition write whose reply the bus cannot route (the routed
@@ -411,13 +589,12 @@ where
 /// two writes from one connection reach the owning shard in. The wait for the
 /// commit is spawned, so a connection keeps draining its queued polls and
 /// metadata ops instead of holding them behind one replication round trip.
-#[allow(clippy::future_not_send)]
 async fn relay_partition_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
     request: Message<RoutedRequestHeader>,
     origin: ClientOrigin,
-    header: &RoutedRequestHeader,
+    request_header: &RoutedRequestHeader,
     attachment: Option<ConsumerAttachment>,
     in_flight: Option<InFlight>,
 ) -> PartitionAdmission
@@ -437,13 +614,13 @@ where
         send_deny_reply(
             shard,
             origin,
-            header,
+            request_header,
             IggyError::TransientNotAccepted.as_code(),
         )
         .await;
         return PartitionAdmission::Denied;
     };
-    let header = *header;
+    let request_header = *request_header;
     let shard = Rc::clone(shard);
     // Through the bus, not the runtime directly: the simulator supplies its
     // own executor and virtual clock.
@@ -459,7 +636,7 @@ where
             send_deny_reply(
                 &shard,
                 origin,
-                &header,
+                &request_header,
                 IggyError::TransientNotCommitted.as_code(),
             )
             .await;
@@ -491,6 +668,10 @@ where
 
 /// The offset key shared by stored-offset reads and progress writes on a connection.
 /// Failed resolution is left to the normal handler's authorization and error path.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the offset reads and writes named here have a progress lane, and every other request has none"
+)]
 pub(super) fn progress_key<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     message: &Message<GenericHeader>,
@@ -583,7 +764,7 @@ where
     }
     // The targets share the stream, the topic and the consumer, so one
     // resolution names them all.
-    let (namespace, _, target) = resolve_consumer_offset_request(
+    let (namespace, _, consumer_target) = resolve_consumer_offset_request(
         shard,
         &GetConsumerOffsetRequest {
             consumer: fetch.consumer,
@@ -593,7 +774,7 @@ where
         },
     )
     .ok()?;
-    let (kind, consumer_id) = progress_consumer(&target)?;
+    let (kind, consumer_id) = progress_consumer(&consumer_target)?;
     // A wire partition id can be out of range, where `IggyNamespace::new`
     // panics. Such a fetch fails in its handler before any read, so it needs
     // no lane.
@@ -719,7 +900,6 @@ fn consumer_offset_kind(request: &Message<RoutedRequestHeader>) -> Option<Consum
 /// A consumer group poll fenced by the coordinator carries the resync sentinel.
 /// Other unexpected owner replies and encoding failures retain the empty poll
 /// fallback; these do not establish that the partition has no messages.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -924,7 +1104,6 @@ where
         .ok_or(IggyError::TransientNotAccepted)
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn read_deferred_poll<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: &Message<RoutedRequestHeader>,
@@ -1003,7 +1182,6 @@ where
 /// their error; a missing reply reports a communication error without claiming
 /// that the owner rejected the read. Decrypt and encoding failures deny with
 /// their error. Unexpected replies retain the empty poll fallback.
-#[allow(clippy::future_not_send)]
 async fn read_polled_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -1177,7 +1355,6 @@ pub(super) fn empty_poll_fallback(partition_id: u32) -> (Bytes, FrameChannel) {
 /// `TransientNotAccepted` (58) when the context is ahead of local metadata.
 /// The gate runs again after the owner answers, on the namespace the read
 /// resolved ([`authorize_served_partition_read`]).
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -1269,27 +1446,7 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
                 // retry it. The SDK retries every 50 ms, so the not-yet-held
                 // case logs at debug.
                 reply => {
-                    if matches!(reply, Some(PartitionReadReply::NotFound)) {
-                        debug!(
-                            transport_client_id,
-                            namespace = namespace.inner(),
-                            "consumer offset partition not held by owner; replying not accepted"
-                        );
-                    } else {
-                        warn!(
-                            transport_client_id,
-                            namespace = namespace.inner(),
-                            ?reply,
-                            "consumer offset read unanswered; replying not accepted"
-                        );
-                    }
-                    send_non_replicated_deny(
-                        shard,
-                        request,
-                        origin,
-                        IggyError::TransientNotAccepted.as_code(),
-                    )
-                    .await;
+                    deny_unanswered_offset_read(shard, origin, request, namespace, reply).await;
                     return;
                 }
             }
@@ -1322,6 +1479,45 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
     .await;
 }
 
+/// Deny a consumer offset read that its owner did not answer, or answered
+/// without holding the partition.
+async fn deny_unanswered_offset_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: &Message<RoutedRequestHeader>,
+    namespace: IggyNamespace,
+    reply: Option<PartitionReadReply>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    if matches!(reply, Some(PartitionReadReply::NotFound)) {
+        debug!(
+            transport_client_id,
+            namespace = namespace.inner(),
+            "consumer offset partition not held by owner; replying not accepted"
+        );
+    } else {
+        warn!(
+            transport_client_id,
+            namespace = namespace.inner(),
+            ?reply,
+            "consumer offset read unanswered; replying not accepted"
+        );
+    }
+    send_non_replicated_deny(
+        shard,
+        request,
+        origin,
+        IggyError::TransientNotAccepted.as_code(),
+    )
+    .await;
+}
+
 /// Admits a partition request of the session `attachment` from a client that
 /// saw metadata op `minimum_metadata_op` commit.
 ///
@@ -1343,7 +1539,6 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
 /// # Errors
 /// `StaleClient` for a session that ended. `TransientNotAccepted` while
 /// admission is closed, and for a frontier that stays behind the request.
-#[allow(clippy::future_not_send)]
 async fn admit_partition_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     minimum_metadata_op: u64,
@@ -1424,7 +1619,6 @@ where
 /// meant to cover - a row seeded from the hash by a shard that owns nothing.
 /// The same holds for this read. Readiness belongs to the owner, which is
 /// where it is enforced.
-#[allow(clippy::future_not_send)]
 async fn wait_for_partition_routable<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -1523,7 +1717,11 @@ where
             &wire.topic_id,
             Some(partition_id),
         )?;
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a group id is a u64, which a usize holds on the 64-bit targets the server \
+                      builds for"
+        )]
         let consumer = PollingConsumer::ConsumerGroup(group_id as usize, partition_id as usize);
         return Ok((namespace, partition_id, consumer, args));
     }
@@ -1670,7 +1868,11 @@ where
         }
         return Ok((namespace, partition_id, ConsumerOffsetTarget::MissingGroup));
     };
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a group id is a u64, which a usize holds on the 64-bit targets the server \
+                  builds for"
+    )]
     let target = if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         ConsumerOffsetTarget::ExternalGroup(u32::try_from(group_id).unwrap_or(u32::MAX))
     } else {
@@ -1735,7 +1937,6 @@ fn polling_strategy_from_wire(
 /// mistaking a dropped delete for success. Nothing is acked empty: a
 /// malformed body denies typed, and an unresolvable namespace commits a typed
 /// rejection against the client's raw identifiers so its retry dedups.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn handle_delete_segments_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -1867,8 +2068,10 @@ pub(in crate::dispatch) async fn handle_delete_segments_request<B, MJ, S, SB>(
 /// result). `Err` is only `InvalidCommand` for a malformed body and
 /// `TransientNotAccepted` for a resolution that must wait or a changed committed
 /// history: both transports surface that transient rejection.
-#[allow(clippy::future_not_send)]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "each id of a namespace is a field of at most 20 bits of the packed u64"
+)]
 pub async fn resolve_delete_segments_truncate<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     template: &RoutedRequestHeader,

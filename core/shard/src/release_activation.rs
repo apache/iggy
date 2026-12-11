@@ -62,29 +62,27 @@ struct ReadinessInventory {
 
 impl ReleaseActivationCoordinator {
     fn inventory(&mut self, activation: &ActivationOperation) -> &ReadinessInventory {
-        if self.inventory.as_ref().is_none_or(|inventory| {
-            (inventory.generation, inventory.request_id)
-                != (activation.generation, activation.request.request_id)
+        if self.inventory.as_ref().is_some_and(|inventory| {
+            inventory.generation != activation.generation
+                || inventory.request_id != activation.request.request_id
         }) {
-            self.inventory = Some(ReadinessInventory {
-                generation: activation.generation,
-                request_id: activation.request.request_id,
-                digest: activation.inventory_digest(),
-                required: activation
-                    .groups
-                    .values()
-                    .flat_map(|group| {
-                        group
-                            .participants
-                            .iter()
-                            .map(|member| (member.slot, member.disk))
-                    })
-                    .collect(),
-            });
+            self.inventory = None;
         }
-        self.inventory
-            .as_ref()
-            .expect("activation inventory initialized")
+        self.inventory.get_or_insert_with(|| ReadinessInventory {
+            generation: activation.generation,
+            request_id: activation.request.request_id,
+            digest: activation.inventory_digest(),
+            required: activation
+                .groups
+                .values()
+                .flat_map(|group| {
+                    group
+                        .participants
+                        .iter()
+                        .map(|member| (member.slot, member.disk))
+                })
+                .collect(),
+        })
     }
 }
 
@@ -212,13 +210,15 @@ where
         now: Instant,
     ) -> Step {
         let mut coordinator = self.release_activation.borrow_mut();
-        if coordinator.round.as_ref().is_none_or(|round| {
-            round.probe.generation != activation.generation
-                || round.view != view
-                || now >= round.expires
-        }) {
+        let round = if let Some(round) = &coordinator.round
+            && round.probe.generation == activation.generation
+            && round.view == view
+            && now < round.expires
+        {
+            round
+        } else {
             let inventory = coordinator.inventory(activation);
-            coordinator.round = Some(ReadinessRound {
+            let next = ReadinessRound {
                 probe: WireActivationReadiness {
                     generation: activation.generation,
                     challenge: self.next_forward_nonce(own),
@@ -231,12 +231,9 @@ where
                 view,
                 expires: now + ROUND_TIMEOUT,
                 ready: BTreeMap::new(),
-            });
-        }
-        let round = coordinator
-            .round
-            .as_ref()
-            .expect("readiness round initialized");
+            };
+            coordinator.round.insert(next)
+        };
         let targets: Vec<_> = round
             .required
             .keys()
@@ -398,30 +395,27 @@ where
         message: &MessageBag,
         origin: FrameOrigin,
     ) -> bool {
-        match message {
-            MessageBag::ActivationReadiness(frame) => {
-                let header = &frame.header().0;
-                if header.checksum_body == u128::from(calculate_checksum(frame.body()))
-                    && let Ok(readiness) = WireActivationReadiness::decode_from(frame.body())
-                {
-                    self.handle_activation_readiness(header, readiness, origin)
-                        .await;
-                }
-                true
-            }
-            MessageBag::ForwardCompletion(frame)
-                if frame.header().operation == Operation::ReportClusterTransition
-                    && matches!(
-                        ReportClusterTransitionRequest::decode_from(frame.body()),
-                        Ok(ReportClusterTransitionRequest::ActivationCrossed { .. })
-                    ) =>
+        if let MessageBag::ActivationReadiness(frame) = message {
+            let header = &frame.header().0;
+            if header.checksum_body == u128::from(calculate_checksum(frame.body()))
+                && let Ok(readiness) = WireActivationReadiness::decode_from(frame.body())
             {
-                origin.link.is_none_or(|link| {
-                    self.bus.authenticated_metadata_link(origin.link_node) != Some(link)
-                })
+                self.handle_activation_readiness(header, readiness, origin)
+                    .await;
             }
-            _ => false,
+            return true;
         }
+        let MessageBag::ForwardCompletion(frame) = message else {
+            return false;
+        };
+        frame.header().operation == Operation::ReportClusterTransition
+            && matches!(
+                ReportClusterTransitionRequest::decode_from(frame.body()),
+                Ok(ReportClusterTransitionRequest::ActivationCrossed { .. })
+            )
+            && origin.link.is_none_or(|link| {
+                self.bus.authenticated_metadata_link(origin.link_node) != Some(link)
+            })
     }
 
     #[expect(

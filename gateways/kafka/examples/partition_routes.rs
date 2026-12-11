@@ -72,7 +72,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut ticks = tokio::time::interval(INTERVAL);
     loop {
-        ticks.tick().await;
+        let _: tokio::time::Instant = ticks.tick().await;
         let at_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let line = match tokio::time::timeout(POLL_TIMEOUT, routes(&client, &requests)).await {
             Ok(Ok((metadata_primary, routes))) => {

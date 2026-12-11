@@ -837,8 +837,7 @@ async fn should_not_duplicate_messages_when_partitions_added_during_polling(harn
     let overlap: HashSet<_> = seen_by_client[0].intersection(&seen_by_client[1]).collect();
     assert!(
         overlap.is_empty(),
-        "Consumers polled overlapping partitions after rebalance: {:?}",
-        overlap
+        "Consumers polled overlapping partitions after rebalance: {overlap:?}"
     );
 
     // Cleanup

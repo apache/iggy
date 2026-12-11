@@ -30,15 +30,15 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::CreateUserResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub username: String,
-    pub password: String,
-    pub status: u8,
+pub(crate) struct Input {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) status: u8,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserAlreadyExists];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserAlreadyExists];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -63,7 +63,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.create_user(&input.username, &input.password, input.status)
 }
 
@@ -77,7 +77,7 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::AddUser {
             name: input.username.clone(),

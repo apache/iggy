@@ -188,7 +188,7 @@ impl UploadPacing {
             .get(&namespace)
             .filter(|(revision, _)| *revision == created_revision)
             .map(|(_, backoff)| *backoff);
-        self.backoffs.insert(
+        let _: Option<(u64, UploadBackoff)> = self.backoffs.insert(
             namespace,
             (
                 created_revision,
@@ -198,7 +198,7 @@ impl UploadPacing {
     }
 
     pub fn upload_stored(&mut self, namespace: IggyNamespace) {
-        self.backoffs.remove(&namespace);
+        let _: Option<(u64, UploadBackoff)> = self.backoffs.remove(&namespace);
     }
 
     /// Take the lag a timed pass measured for a partition. Returns the change
@@ -228,6 +228,10 @@ impl UploadPacing {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

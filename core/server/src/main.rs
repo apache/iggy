@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! The `iggy-server` binary: parses the arguments, runs boot on a temporary
+//! runtime, starts the shard threads and waits for them to stop.
 
 mod args;
 mod banner;
@@ -33,6 +34,7 @@ use server_common::fatal::{FatalReason, descriptors_exhausted, fatal_with_log_fl
 use server_common::log::Logging;
 use std::error::Error;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use system_stats::capture_allowed_cpus;
 use tracing::{error, info, warn};
@@ -42,10 +44,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let mut stderr = io::stderr().lock();
-            let _ = writeln!(stderr, "Error: {error}");
+            // A failed write to stderr has nowhere else to go, and the exit
+            // code still reports the failure.
+            let _: Option<()> = writeln!(stderr, "Error: {error}").ok();
             let mut source = error.source();
             while let Some(cause) = source {
-                let _ = writeln!(stderr, "  Caused by: {cause}");
+                let _: Option<()> = writeln!(stderr, "  Caused by: {cause}").ok();
                 source = cause.source();
             }
             ExitCode::FAILURE
@@ -89,8 +93,15 @@ fn run() -> Result<(), Box<ServerError>> {
     #[cfg(not(all(feature = "mimalloc", not(feature = "disable-mimalloc"))))]
     warn!("Using the default system allocator");
     load_environment();
+    #[expect(
+        unsafe_code,
+        reason = "`apply_default_root_credentials` writes the environment, which is sound only \
+                  while the process is single-threaded, and no thread has been spawned yet"
+    )]
     // SAFETY: no thread has been spawned yet, see the comment above.
-    unsafe { apply_default_root_credentials(args.with_default_root_credentials) };
+    unsafe {
+        apply_default_root_credentials(args.with_default_root_credentials);
+    }
 
     // Before shard threads pin themselves: a pinned capture sees one core.
     capture_allowed_cpus();
@@ -107,13 +118,11 @@ fn run() -> Result<(), Box<ServerError>> {
         Err(error) => warn!(error = %error, "open-file limit (RLIMIT_NOFILE) left unchanged"),
     }
 
-    let bootstrap_runtime = match server_common::create_shard_executor() {
-        Ok(rt) => rt,
-        Err(e) => {
-            let e = server_common::diagnostics::enrich_runtime_create_error(e);
-            panic!("Cannot create server bootstrap executor: {e}");
+    let bootstrap_runtime = server_common::create_shard_executor().map_err(|source| {
+        ServerError::BootstrapRuntimeCreateFailed {
+            source: server_common::diagnostics::enrich_runtime_create_error(source),
         }
-    };
+    })?;
 
     // Bootstrap on a temporary runtime: load config, prepare the data
     // directory, init the memory pool. Then drop the runtime and spawn the
@@ -175,10 +184,11 @@ fn run() -> Result<(), Box<ServerError>> {
 }
 
 fn load_environment() {
+    // The .env file is optional.
     if let Ok(env_path) = std::env::var("IGGY_ENV_PATH") {
-        let _ = dotenvy::from_path(env_path);
+        let _: Option<()> = dotenvy::from_path(env_path).ok();
     } else {
-        let _ = dotenvy::dotenv();
+        let _: Option<PathBuf> = dotenvy::dotenv().ok();
     }
 }
 

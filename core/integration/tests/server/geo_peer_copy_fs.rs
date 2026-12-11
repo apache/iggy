@@ -597,8 +597,7 @@ async fn poll(client: &IggyClient, shadow: Shadow, offset: u64) -> Vec<IggyMessa
             },
         )
         .await
-        .map(|polled| polled.messages)
-        .unwrap_or_default()
+        .map_or_default(|polled| polled.messages)
 }
 
 /// Send the messages `indexes` to the geo topic `TOPIC` of `dc-a`, ten a

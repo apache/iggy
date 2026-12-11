@@ -30,13 +30,13 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::UpdatePermissionsResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub user: String,
+pub(crate) struct Input {
+    pub(crate) user: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserNotFound];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserNotFound];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -54,7 +54,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.update_permissions(&input.user)
 }
 
@@ -68,6 +68,6 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
     Effect::None
 }

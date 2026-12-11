@@ -40,6 +40,7 @@ use journal::Journal;
 use packet::Packet;
 use server_common::MessageBag;
 use server_common::sharding::METADATA_GROUP;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Chain replication runs 0 -> 1 -> 2 and stops before the primary, so
@@ -196,7 +197,11 @@ fn metadata_state(sim: &Simulator, replica: u8) -> (Status, u32, u64, u64) {
     )
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`Journal::header` takes the op as a usize, which holds every op on the 64-bit \
+              targets the simulator runs on"
+)]
 fn journal_holds(sim: &Simulator, replica: u8, op: u64) -> bool {
     sim.replicas[replica as usize]
         .metadata_journal
@@ -254,38 +259,21 @@ fn create_streams(sim: &mut Simulator, client: &SimClient, sends: usize, tag: &s
 /// restart and the primary is lost. The fenced backups start no view and keep
 /// the op journaled until the primary returns, then every replica commits it.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_primary_should_wait_for_it_and_keep_the_op()
  {
     let (mut sim, client) = cluster(0x5EED_4585);
     sim.register_client_with_primary(&client);
     for index in 0..3 {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            client.client_id(),
-            0,
-            client.create_stream(&format!("before-hole-{index}")),
-        );
+        let reply = create_stream_reply(&mut sim, &client, 0, &format!("before-hole-{index}"));
         assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     }
     // The chain reaches replica 2 last, and one hop can outlast a round trip.
-    for _ in 0..DRAIN_STEPS {
-        if sim.replicas[2].metadata_journal.last_op() == sim.replicas[0].metadata_journal.last_op()
-        {
-            break;
-        }
-        sim.step();
-    }
+    step_until_journal_reaches_replica_2(&mut sim);
     let floor = sim.replicas[2].metadata_journal.last_op().unwrap();
     assert_eq!(sim.replicas[0].metadata_journal.last_op(), Some(floor));
     sim.network.process_disable(ProcessId::Replica(LAGGING));
     for index in 0..6 {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            client.client_id(),
-            0,
-            client.create_stream(&format!("repair-tail-{index}")),
-        );
+        let reply = create_stream_reply(&mut sim, &client, 0, &format!("repair-tail-{index}"));
         assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     }
     let repaired_head = sim.replicas[0].metadata_journal.last_op().unwrap();
@@ -301,39 +289,13 @@ fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_pri
     }
     sim.replica_crash(1);
     sim.network.process_enable(ProcessId::Replica(LAGGING));
-    sim.network
-        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(0))
-        .remove(Command::RequestPrepares);
-    sim.network
-        .link_filter_mut(ProcessId::Replica(0), ProcessId::Replica(LAGGING))
-        .remove(Command::Commit);
-    let reply = tests::submit_and_wait_for_reply(
-        &mut sim,
-        client.client_id(),
-        0,
-        client.create_stream("acked-above-hole"),
-    );
+    cut_lagging_repair_and_commits(&mut sim);
+    let reply = create_stream_reply(&mut sim, &client, 0, "acked-above-hole");
     assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     let acked_op = reply.header().op;
     assert_eq!(acked_op, repaired_head + 1);
-    let acked_stream_id = sim.replicas[0].shards[0]
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .read(|streams| {
-            streams
-                .items
-                .iter()
-                .find(|(_, stream)| &*stream.name == "acked-above-hole")
-                .map(|(id, _)| id)
-                .unwrap()
-        });
-    let checksum = sim.replicas[2]
-        .metadata_journal
-        .header(usize::try_from(acked_op).unwrap())
-        .unwrap()
-        .checksum;
+    let acked_stream_id = stream_id_named(&sim, 0, "acked-above-hole").unwrap();
+    let checksum = journal_checksum(&sim, 2, usize::try_from(acked_op).unwrap()).unwrap();
     assert!(!journal_holds(&sim, LAGGING, floor + 1));
     sim.replica_crash(LAGGING);
     sim.replica_restart(LAGGING);
@@ -341,12 +303,7 @@ fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_pri
         journal_holds(&sim, LAGGING, acked_op),
         "restart discarded an acknowledged prepare"
     );
-    let consensus = sim.replicas[2].shards[0]
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .unwrap();
+    let consensus = sim.metadata_consensus(2).unwrap();
     assert_eq!(consensus.sequencer().current_sequence(), acked_op);
     sim.replica_crash(0);
     sim.replica_restart(1);
@@ -360,67 +317,83 @@ fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_pri
             );
         }
         assert_eq!(
-            sim.replicas[usize::from(LAGGING)]
-                .metadata_journal
-                .header(usize::try_from(acked_op).unwrap())
-                .map(|header| header.checksum),
+            journal_checksum(
+                &sim,
+                usize::from(LAGGING),
+                usize::try_from(acked_op).unwrap()
+            ),
             Some(checksum),
             "the acknowledged op left replica {LAGGING} while the primary was down"
         );
     }
     sim.replica_restart(0);
     sim.network.heal();
-    for _ in 0..5_000 {
-        sim.step();
-        if (0..3).all(|node| metadata_state(&sim, node).2 >= acked_op) {
-            break;
-        }
-    }
+    step_until_all_committed(&mut sim, acked_op);
     for node in 0..3 {
         assert!(metadata_state(&sim, node).2 >= acked_op);
         assert_eq!(
-            sim.replicas[usize::from(node)]
-                .metadata_journal
-                .header(usize::try_from(acked_op).unwrap())
-                .unwrap()
-                .checksum,
+            journal_checksum(&sim, usize::from(node), usize::try_from(acked_op).unwrap()).unwrap(),
             checksum
         );
         assert_eq!(
-            sim.replicas[usize::from(node)].shards[0]
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .read(|streams| streams
-                    .items
-                    .iter()
-                    .find(|(_, stream)| &*stream.name == "acked-above-hole")
-                    .map(|(id, _)| id)),
+            stream_id_named(&sim, usize::from(node), "acked-above-hole"),
             Some(acked_stream_id)
         );
     }
     let primary = (0..3)
         .find(|&node| {
             metadata_state(&sim, node).0 == Status::Normal
-                && sim.replicas[usize::from(node)].shards[0]
-                    .plane
-                    .metadata()
-                    .consensus
-                    .as_ref()
+                && sim
+                    .metadata_consensus(usize::from(node))
                     .unwrap()
                     .is_primary()
         })
         .unwrap();
-    let reply = tests::submit_and_wait_for_reply(
-        &mut sim,
-        client.client_id(),
-        primary,
-        client.create_stream("after-hole-recovery"),
-    );
+    let reply = create_stream_reply(&mut sim, &client, primary, "after-hole-recovery");
     assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     assert!(reply.header().op > acked_op);
-    let next_stream_id = sim.replicas[usize::from(primary)].shards[0]
+    let next_stream_id =
+        stream_id_named(&sim, usize::from(primary), "after-hole-recovery").unwrap();
+    assert_ne!(next_stream_id, acked_stream_id);
+}
+
+/// Submit the creation of stream `name` from `client` to `target` and wait
+/// for the reply.
+fn create_stream_reply(
+    sim: &mut Simulator,
+    client: &SimClient,
+    target: u8,
+    name: &str,
+) -> Message<ReplyHeader> {
+    tests::submit_and_wait_for_reply(sim, client.client_id(), target, client.create_stream(name))
+}
+
+/// Step until replica 2 journals as far as replica 0, for at most
+/// [`DRAIN_STEPS`].
+fn step_until_journal_reaches_replica_2(sim: &mut Simulator) {
+    for _ in 0..DRAIN_STEPS {
+        if sim.replicas[2].metadata_journal.last_op() == sim.replicas[0].metadata_journal.last_op()
+        {
+            break;
+        }
+        sim.step();
+    }
+}
+
+/// Drop the lagging replica's repair requests to replica 0 and replica 0's
+/// commits to it.
+fn cut_lagging_repair_and_commits(sim: &mut Simulator) {
+    sim.network
+        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(0))
+        .remove(Command::RequestPrepares);
+    sim.network
+        .link_filter_mut(ProcessId::Replica(0), ProcessId::Replica(LAGGING))
+        .remove(Command::Commit);
+}
+
+/// The id of the stream `name` in a replica's metadata.
+fn stream_id_named(sim: &Simulator, replica: usize, name: &str) -> Option<usize> {
+    sim.replicas[replica].shards[0]
         .plane
         .metadata()
         .mux_stm
@@ -429,11 +402,28 @@ fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_pri
             streams
                 .items
                 .iter()
-                .find(|(_, stream)| &*stream.name == "after-hole-recovery")
+                .find(|(_, stream)| &*stream.name == name)
                 .map(|(id, _)| id)
-                .unwrap()
-        });
-    assert_ne!(next_stream_id, acked_stream_id);
+        })
+}
+
+/// The checksum of the metadata prepare a replica journals in `slot`.
+fn journal_checksum(sim: &Simulator, replica: usize, slot: usize) -> Option<u128> {
+    sim.replicas[replica]
+        .metadata_journal
+        .header(slot)
+        .map(|header| header.checksum)
+}
+
+/// Step until every replica committed metadata through `op`, for at most
+/// 5000 steps.
+fn step_until_all_committed(sim: &mut Simulator, op: u64) {
+    for _ in 0..5_000 {
+        sim.step();
+        if (0..3).all(|node| metadata_state(sim, node).2 >= op) {
+            break;
+        }
+    }
 }
 
 #[test]
@@ -663,7 +653,6 @@ fn given_a_backup_holding_resident_committed_metadata_ops_when_every_walk_edge_i
 /// append and one waiting for it, and resumes after the others elected a view
 /// and committed past them. The `StartView` is the first thing it handles.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_view_before_the_writes_land_should_not_keep_its_stale_prepares()
  {
     static START_VIEW_DELIVERED: AtomicBool = AtomicBool::new(false);
@@ -672,46 +661,18 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
             || START_VIEW_DELIVERED.swap(true, Ordering::Relaxed)
     }
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let network_options = packet::PacketSimulatorOptions {
-        node_count: 3,
-        client_count: 3,
-        seed: PARKED_SUBMITS_SEED,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::with_shards_shell(3, 1, [1u128, 2, 3].into_iter(), network_options);
+    let mut sim = parked_submits_sim(3, [1u128, 2, 3].into_iter());
     let clients = [SimClient::new(1), SimClient::new(2), SimClient::new(3)];
     sim.shell_login(&clients[0]);
     sim.shell_login(&clients[1]);
-    let warm = super::tests::submit_and_wait_for_reply(
-        &mut sim,
-        1,
-        STOPPED_PRIMARY,
-        clients[0].create_stream("warm"),
-    );
+    let warm = create_stream_reply(&mut sim, &clients[0], STOPPED_PRIMARY, "warm");
     assert_eq!(iggy_binary_protocol::result_code(warm.body()), Some(0));
     let (_, _, stopped_at, _) = metadata_state(&sim, STOPPED_PRIMARY);
 
-    sim.replicas[usize::from(STOPPED_PRIMARY)]
-        .metadata_journal
-        .hold_appends();
-    sim.submit_request(
-        1,
-        STOPPED_PRIMARY,
-        clients[0].create_stream("parked-0").into_generic(),
+    submit_into_held_appends(
+        &mut sim,
+        &[(&clients[0], "parked-0"), (&clients[1], "parked-1")],
     );
-    sim.submit_request(
-        2,
-        STOPPED_PRIMARY,
-        clients[1].create_stream("parked-1").into_generic(),
-    );
-    for _ in 0..STEPS_PER_SEND {
-        sim.step();
-    }
     let consensus = sim
         .metadata_consensus(usize::from(STOPPED_PRIMARY))
         .unwrap();
@@ -724,35 +685,17 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
         Some(stopped_at)
     );
 
-    for peer in [NEXT_PRIMARY, LAGGING] {
-        sim.network.clog(
-            ProcessId::Replica(peer),
-            ProcessId::Replica(STOPPED_PRIMARY),
-        );
-        sim.network.clog(
-            ProcessId::Replica(STOPPED_PRIMARY),
-            ProcessId::Replica(peer),
-        );
-    }
+    clog_stopped_primary(&mut sim);
 
-    let mut elected_view = None;
-    for _ in 0..ELECTION_STEPS {
-        sim.step();
-        let (status, view, _, _) = metadata_state(&sim, NEXT_PRIMARY);
-        if view >= 1 && status == Status::Normal {
-            elected_view = Some(view);
-            break;
-        }
-    }
-    let elected_view =
-        elected_view.expect("the others never elected a view without the stopped primary");
+    let elected_view = step_until_next_primary_elected(&mut sim)
+        .expect("the others never elected a view without the stopped primary");
     sim.shell_login_via(&clients[2], NEXT_PRIMARY);
     for index in 0..GAP_SENDS {
-        let reply = super::tests::submit_and_wait_for_reply(
+        let reply = create_stream_reply(
             &mut sim,
-            3,
+            &clients[2],
             NEXT_PRIMARY,
-            clients[2].create_stream(&format!("after-{index}")),
+            &format!("after-{index}"),
         );
         assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     }
@@ -760,20 +703,7 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
     // One `StartView` and nothing else while the writes are held: the pump waits
     // on the journal gate behind them, and a frame queued behind a waiting pump
     // trips the simulator's lost-wakeup check.
-    for peer in [NEXT_PRIMARY, LAGGING] {
-        *sim.network.link_drop_packet_fn(
-            ProcessId::Replica(peer),
-            ProcessId::Replica(STOPPED_PRIMARY),
-        ) = Some(all_but_the_first_start_view);
-        sim.network.unclog(
-            ProcessId::Replica(peer),
-            ProcessId::Replica(STOPPED_PRIMARY),
-        );
-        sim.network.unclog(
-            ProcessId::Replica(STOPPED_PRIMARY),
-            ProcessId::Replica(peer),
-        );
-    }
+    unclog_stopped_primary(&mut sim, all_but_the_first_start_view);
     for _ in 0..STEPS_PER_SEND {
         sim.step();
         if START_VIEW_DELIVERED.load(Ordering::Relaxed) {
@@ -789,35 +719,15 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
         adopted_view, elected_view,
         "the resumed replica must adopt view {elected_view} while the writes are held"
     );
-    sim.replicas[usize::from(STOPPED_PRIMARY)]
-        .metadata_journal
-        .release_appends();
-    for peer in [NEXT_PRIMARY, LAGGING] {
-        *sim.network.link_drop_packet_fn(
-            ProcessId::Replica(peer),
-            ProcessId::Replica(STOPPED_PRIMARY),
-        ) = None;
-    }
+    release_stopped_primary(&mut sim);
 
-    for _ in 0..DRAIN_STEPS {
-        sim.step();
-        let (_, _, applied, _) = metadata_state(&sim, STOPPED_PRIMARY);
-        let (_, _, committed, _) = metadata_state(&sim, NEXT_PRIMARY);
-        if applied == committed {
-            break;
-        }
-    }
+    step_until_stopped_primary_applies(&mut sim);
 
     let (_, _, committed, _) = metadata_state(&sim, NEXT_PRIMARY);
     let journal = &sim.replicas[usize::from(STOPPED_PRIMARY)].metadata_journal;
-    #[allow(clippy::cast_possible_truncation)]
-    let stale: Vec<u64> = (stopped_at + 1..=committed)
-        .filter(|&op| {
-            journal
-                .header(op as usize)
-                .is_some_and(|header| header.view < elected_view)
-        })
-        .collect();
+    let stale = journaled_ops_where(journal, stopped_at + 1..=committed, |header| {
+        header.view < elected_view
+    });
     assert!(
         stale.is_empty(),
         "the resumed replica journaled prepares of the view it left at ops {stale:?}, \
@@ -848,40 +758,16 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
 /// A primary is elected for a later view while a submit is in its append,
 /// and the tick starts the parked view before the write lands.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_view_should_not_keep_the_stale_prepare()
  {
     const ELECTED_VIEW: u32 = 3;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let network_options = packet::PacketSimulatorOptions {
-        node_count: 3,
-        client_count: 2,
-        seed: PARKED_SUBMITS_SEED,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::with_shards_shell(3, 1, [1u128, 2].into_iter(), network_options);
+    let mut sim = parked_submits_sim(2, [1u128, 2].into_iter());
     let clients = [SimClient::new(1), SimClient::new(2)];
     sim.shell_login(&clients[0]);
-    let warm = super::tests::submit_and_wait_for_reply(
-        &mut sim,
-        1,
-        STOPPED_PRIMARY,
-        clients[0].create_stream("warm"),
-    );
+    let warm = create_stream_reply(&mut sim, &clients[0], STOPPED_PRIMARY, "warm");
     assert_eq!(iggy_binary_protocol::result_code(warm.body()), Some(0));
     let (_, _, stopped_at, _) = metadata_state(&sim, STOPPED_PRIMARY);
-    for _ in 0..DRAIN_STEPS {
-        if metadata_state(&sim, NEXT_PRIMARY).2 == stopped_at
-            && metadata_state(&sim, LAGGING).2 == stopped_at
-        {
-            break;
-        }
-        sim.step();
-    }
+    step_until_backups_commit(&mut sim, stopped_at);
 
     let elect = Rc::clone(&sim.replicas[usize::from(STOPPED_PRIMARY)].shards[0]);
     let elect_state = |sim: &Simulator| {
@@ -898,17 +784,7 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
         )
     };
 
-    sim.replicas[usize::from(STOPPED_PRIMARY)]
-        .metadata_journal
-        .hold_appends();
-    sim.submit_request(
-        1,
-        STOPPED_PRIMARY,
-        clients[0].create_stream("in-append").into_generic(),
-    );
-    for _ in 0..STEPS_PER_SEND {
-        sim.step();
-    }
+    submit_into_held_appends(&mut sim, &[(&clients[0], "in-append")]);
     assert_eq!(
         elect_state(&sim),
         (Status::Normal, 0, stopped_at + 1, Some(stopped_at)),
@@ -938,15 +814,7 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
         stopped_at,
         &committed,
     );
-    sim.executor.spawn({
-        let elect = Rc::clone(&elect);
-        async move {
-            elect
-                .on_message(MessageBag::DoViewChange(do_view_change))
-                .await;
-        }
-    });
-    sim.run_pumps();
+    deliver_and_pump(&mut sim, &elect, MessageBag::DoViewChange(do_view_change));
     assert_eq!(
         elect_state(&sim),
         (
@@ -959,17 +827,7 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
     );
 
     // The tick starts the parked view, then the write lands.
-    sim.tick();
-    sim.replicas[usize::from(STOPPED_PRIMARY)]
-        .metadata_journal
-        .release_appends();
-    for _ in 0..DRAIN_STEPS {
-        sim.step();
-        let (status, view, _, _) = metadata_state(&sim, LAGGING);
-        if status == Status::Normal && view == ELECTED_VIEW {
-            break;
-        }
-    }
+    start_parked_view(&mut sim, ELECTED_VIEW);
     let (status, view, head, _) = elect_state(&sim);
     assert_eq!(
         (status, view),
@@ -977,10 +835,7 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
         "the elected replica never started its view"
     );
     let journal = &sim.replicas[usize::from(STOPPED_PRIMARY)].metadata_journal;
-    #[allow(clippy::cast_possible_truncation)]
-    let stale: Vec<u64> = (head + 1..=stopped_at + 1)
-        .filter(|&op| journal.header(op as usize).is_some())
-        .collect();
+    let stale = journaled_ops_where(journal, head + 1..=stopped_at + 1, |_| true);
     assert!(
         stale.is_empty(),
         "the primary of view {ELECTED_VIEW} holds prepares of the view it left at ops \
@@ -990,38 +845,189 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
     // The next ops of the view must be the ones every replica commits.
     sim.shell_login_via(&clients[1], STOPPED_PRIMARY);
     for index in 0..WARMUP_SENDS {
-        let reply = super::tests::submit_and_wait_for_reply(
-            &mut sim,
-            2,
-            STOPPED_PRIMARY,
-            clients[1].create_stream(&format!("elected-{index}")),
-        );
+        let name = format!("elected-{index}");
+        let reply = create_stream_reply(&mut sim, &clients[1], STOPPED_PRIMARY, &name);
         assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     }
     let (_, _, _, committed) = metadata_state(&sim, STOPPED_PRIMARY);
-    for _ in 0..DRAIN_STEPS {
-        if metadata_state(&sim, NEXT_PRIMARY).2 == committed
-            && metadata_state(&sim, LAGGING).2 == committed
-        {
-            break;
-        }
-        sim.step();
-    }
-    let journal = &sim.replicas[usize::from(STOPPED_PRIMARY)].metadata_journal;
+    step_until_backups_commit(&mut sim, committed);
     for backup in [NEXT_PRIMARY, LAGGING] {
         assert_eq!(
             metadata_state(&sim, backup).2,
             committed,
             "replica {backup} never reached the commit point of the view"
         );
-        let backup_journal = &sim.replicas[usize::from(backup)].metadata_journal;
         for op in stopped_at + 1..=committed {
             let slot = usize::try_from(op).unwrap();
             assert_eq!(
-                journal.header(slot).map(|header| header.checksum),
-                backup_journal.header(slot).map(|header| header.checksum),
+                journal_checksum(&sim, usize::from(STOPPED_PRIMARY), slot),
+                journal_checksum(&sim, usize::from(backup), slot),
                 "replica {backup} and the primary disagree on the prepare at op {op}"
             );
+        }
+    }
+}
+
+/// A three-replica shell cluster on [`PARKED_SUBMITS_SEED`] with
+/// `client_count` clients.
+fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let network_options = packet::PacketSimulatorOptions {
+        node_count: 3,
+        client_count,
+        seed: PARKED_SUBMITS_SEED,
+        ..packet::PacketSimulatorOptions::default()
+    };
+    Simulator::with_shards_shell(3, 1, clients, network_options)
+}
+
+/// Hold the appends of [`STOPPED_PRIMARY`], submit one stream creation per
+/// `(client, name)` to it, and step one round trip.
+fn submit_into_held_appends(sim: &mut Simulator, submits: &[(&SimClient, &str)]) {
+    sim.replicas[usize::from(STOPPED_PRIMARY)]
+        .metadata_journal
+        .hold_appends();
+    for (client, name) in submits {
+        sim.submit_request(
+            client.client_id(),
+            STOPPED_PRIMARY,
+            client.create_stream(name).into_generic(),
+        );
+    }
+    for _ in 0..STEPS_PER_SEND {
+        sim.step();
+    }
+}
+
+/// Clog the links between [`STOPPED_PRIMARY`] and the others, both ways.
+fn clog_stopped_primary(sim: &mut Simulator) {
+    for peer in [NEXT_PRIMARY, LAGGING] {
+        sim.network.clog(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        );
+        sim.network.clog(
+            ProcessId::Replica(STOPPED_PRIMARY),
+            ProcessId::Replica(peer),
+        );
+    }
+}
+
+/// The view [`NEXT_PRIMARY`] leads in Normal status, once it reaches view 1
+/// or above within [`ELECTION_STEPS`].
+fn step_until_next_primary_elected(sim: &mut Simulator) -> Option<u32> {
+    let mut elected_view = None;
+    for _ in 0..ELECTION_STEPS {
+        sim.step();
+        let (status, view, _, _) = metadata_state(sim, NEXT_PRIMARY);
+        if view >= 1 && status == Status::Normal {
+            elected_view = Some(view);
+            break;
+        }
+    }
+    elected_view
+}
+
+/// Unclog the links between [`STOPPED_PRIMARY`] and the others, and hook
+/// `drop_to_stopped` on the links towards it.
+fn unclog_stopped_primary(sim: &mut Simulator, drop_to_stopped: fn(&Packet) -> bool) {
+    for peer in [NEXT_PRIMARY, LAGGING] {
+        *sim.network.link_drop_packet_fn(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        ) = Some(drop_to_stopped);
+        sim.network.unclog(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        );
+        sim.network.unclog(
+            ProcessId::Replica(STOPPED_PRIMARY),
+            ProcessId::Replica(peer),
+        );
+    }
+}
+
+/// Release the held appends of [`STOPPED_PRIMARY`] and remove the hooks on
+/// the links towards it.
+fn release_stopped_primary(sim: &mut Simulator) {
+    sim.replicas[usize::from(STOPPED_PRIMARY)]
+        .metadata_journal
+        .release_appends();
+    for peer in [NEXT_PRIMARY, LAGGING] {
+        *sim.network.link_drop_packet_fn(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        ) = None;
+    }
+}
+
+/// Step until [`STOPPED_PRIMARY`] applied what [`NEXT_PRIMARY`] committed,
+/// for at most [`DRAIN_STEPS`].
+fn step_until_stopped_primary_applies(sim: &mut Simulator) {
+    for _ in 0..DRAIN_STEPS {
+        sim.step();
+        let (_, _, applied, _) = metadata_state(sim, STOPPED_PRIMARY);
+        let (_, _, committed, _) = metadata_state(sim, NEXT_PRIMARY);
+        if applied == committed {
+            break;
+        }
+    }
+}
+
+/// The ops in `ops` whose journaled prepare `keep` accepts.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`Journal::header` takes the op as a usize, which holds every op on the 64-bit \
+              targets the simulator runs on"
+)]
+fn journaled_ops_where(
+    journal: &SimJournal<MemStorage>,
+    ops: RangeInclusive<u64>,
+    keep: impl Fn(&PrepareHeader) -> bool,
+) -> Vec<u64> {
+    ops.filter(|&op| journal.header(op as usize).is_some_and(&keep))
+        .collect()
+}
+
+/// Step until [`NEXT_PRIMARY`] and [`LAGGING`] committed through `op`, for
+/// at most [`DRAIN_STEPS`].
+fn step_until_backups_commit(sim: &mut Simulator, op: u64) {
+    for _ in 0..DRAIN_STEPS {
+        if metadata_state(sim, NEXT_PRIMARY).2 == op && metadata_state(sim, LAGGING).2 == op {
+            break;
+        }
+        sim.step();
+    }
+}
+
+/// Hand `message` to the shard `elect` on the executor and run the pumps.
+fn deliver_and_pump(sim: &mut Simulator, elect: &Rc<Replica>, message: MessageBag) {
+    sim.executor.spawn({
+        let elect = Rc::clone(elect);
+        async move {
+            elect.on_message(message).await;
+        }
+    });
+    sim.run_pumps();
+}
+
+/// Tick once, which starts the view parked on [`STOPPED_PRIMARY`], then land
+/// its held write and step until [`LAGGING`] runs `view` in Normal status,
+/// for at most [`DRAIN_STEPS`].
+fn start_parked_view(sim: &mut Simulator, view: u32) {
+    sim.tick();
+    sim.replicas[usize::from(STOPPED_PRIMARY)]
+        .metadata_journal
+        .release_appends();
+    for _ in 0..DRAIN_STEPS {
+        sim.step();
+        let (status, lagging_view, _, _) = metadata_state(sim, LAGGING);
+        if status == Status::Normal && lagging_view == view {
+            break;
         }
     }
 }
@@ -1227,7 +1233,6 @@ fn given_a_repair_peer_that_never_answers_when_the_budget_is_spent_should_re_arm
 /// direct reply, so no stall clock fires and no budget is charged: the
 /// replica never leaves that peer, even once another one can serve the hole.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_repair_peer_without_snapshot_when_it_answers_range_evicted_should_rotate_instead_of_transferring()
  {
     /// Where the session rotates off the primary (`next_transfer_peer`), and
@@ -1319,13 +1324,7 @@ fn given_a_repair_peer_without_snapshot_when_it_answers_range_evicted_should_rot
         .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(LAGGING)) = None;
     sim.replicas[LAGGING as usize].shards[0].set_repair_retry_ticks(partitions::REPAIR_RETRY_TICKS);
 
-    for _ in 0..ROTATE_QUIET_STEPS {
-        sim.step();
-        let (_, view, commit_min, _) = metadata_state(&sim, LAGGING);
-        if view != 0 || commit_min >= withheld {
-            break;
-        }
-    }
+    step_until_walked_past(&mut sim, ROTATE_QUIET_STEPS, withheld);
 
     let (status, view, commit_min, commit_max) = metadata_state(&sim, LAGGING);
     assert_eq!(
@@ -1354,6 +1353,17 @@ fn given_a_repair_peer_without_snapshot_when_it_answers_range_evicted_should_rot
         "the commit walk never crossed the hole: stopped at {commit_min} of \
          {commit_max}, the withheld op is {withheld}"
     );
+}
+
+/// Step until [`LAGGING`] walks to `op` or leaves view 0, for at most `steps`.
+fn step_until_walked_past(sim: &mut Simulator, steps: usize, op: u64) {
+    for _ in 0..steps {
+        sim.step();
+        let (_, view, commit_min, _) = metadata_state(sim, LAGGING);
+        if view != 0 || commit_min >= op {
+            break;
+        }
+    }
 }
 
 /// The primary is the peer `gap_repair_peer` names, so when it holds the hole

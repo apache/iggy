@@ -75,7 +75,7 @@ impl JsonOutputTarget for TopicTarget {
                 )
                 .unwrap(),
             ),
-            _ => None,
+            JsonCase::Missing | JsonCase::Conflict | JsonCase::Table | JsonCase::TextList => None,
         }
     }
 

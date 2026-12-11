@@ -244,7 +244,7 @@ struct FinishedProofWalk {
 pub struct FinishedFreshUpload {
     /// The number of the object.
     pub sequence: u64,
-    pub outcome: FreshUploadOutcome,
+    pub(crate) outcome: FreshUploadOutcome,
 }
 
 /// The object that takes the sends that arrive.
@@ -539,7 +539,7 @@ impl FreshWrites {
         if let Some(held) = partitions.get_mut(&namespace) {
             *held = held.saturating_sub(bytes);
             if *held == 0 {
-                partitions.remove(&namespace);
+                let _: Option<u64> = partitions.remove(&namespace);
             }
         }
     }
@@ -573,7 +573,8 @@ impl FreshWrites {
         if let Some(cursor) = self.cursors.borrow_mut().get_mut(&namespace) {
             cursor.next_to_seal = cursor.next_to_seal.min(first);
         }
-        self.proofs_waiting
+        let _: &mut u64 = self
+            .proofs_waiting
             .borrow_mut()
             .entry(namespace)
             .and_modify(|waiting| *waiting = (*waiting).min(since))
@@ -585,7 +586,7 @@ impl FreshWrites {
     fn confirmation_due(&self) -> Option<u64> {
         let confirm_after = self.confirm_after_micros.get();
         let oldest = self.proofs_waiting.borrow().values().copied().min()?;
-        self.uploader.borrow().as_ref()?;
+        let _: &Rc<dyn FreshObjectUploader> = self.uploader.borrow().as_ref()?;
         let due = oldest.saturating_add(confirm_after);
         Some(
             self.last_confirmation_at
@@ -659,7 +660,7 @@ where
         let fresh = &self.fresh_writes;
         let now = self.bus.monotonic_micros();
         if partition.take_proofs_wanted() {
-            fresh
+            let _: &mut u64 = fresh
                 .proofs_waiting
                 .borrow_mut()
                 .entry(namespace)
@@ -667,7 +668,7 @@ where
         }
         let retry_at = fresh.proof_walk_retry_at.borrow().get(&namespace).copied();
         if retry_at.is_none_or(|retry_at| retry_at <= now) && partition.needs_proof_walk() {
-            fresh.proof_walks_wanted.borrow_mut().insert(namespace);
+            let _: bool = fresh.proof_walks_wanted.borrow_mut().insert(namespace);
         }
     }
 }
@@ -839,7 +840,7 @@ where
         let header = *request.header();
         let deny = |error: &IggyError| {
             self.metrics.record_fresh_send_denied();
-            Self::answer_partition_submit_deny(&header, Some(reply.clone()), error);
+            let _: bool = Self::answer_partition_submit_deny(&header, Some(reply.clone()), error);
             true
         };
         let fresh = &self.fresh_writes;
@@ -913,7 +914,7 @@ where
         if fresh.window.borrow().as_ref().is_some_and(|window| {
             window.bytes + bytes > FRESH_OBJECT_BYTES || window.sends >= FRESH_OBJECT_BATCHES_MAX
         }) {
-            self.close_fresh_window();
+            let _: Option<u64> = self.close_fresh_window();
         }
         let mut slot = fresh.window.borrow_mut();
         if slot.is_none() {
@@ -928,7 +929,7 @@ where
         window.interval_micros = window.interval_micros.min(interval_micros);
         window.bytes += bytes;
         window.sends += 1;
-        window.partitions.insert(namespace);
+        let _: bool = window.partitions.insert(namespace);
         let full = window.bytes >= FRESH_OBJECT_BYTES || window.sends >= FRESH_OBJECT_BATCHES_MAX;
         fresh.stage_send(
             namespace,
@@ -944,7 +945,7 @@ where
         );
         drop(slot);
         if full {
-            self.close_fresh_window();
+            let _: Option<u64> = self.close_fresh_window();
         }
         false
     }
@@ -1014,7 +1015,7 @@ where
             let (partition, more_proofs) =
                 self.seal_partition(sequence, namespace, sending, proofs_room);
             if more_proofs {
-                fresh.proofs_waiting.borrow_mut().insert(namespace, since);
+                let _: Option<u64> = fresh.proofs_waiting.borrow_mut().insert(namespace, since);
             }
             match partition {
                 Some(partition) => {
@@ -1064,7 +1065,7 @@ where
             .map(|partition| partition.namespace)
             .filter(|namespace| sending.contains(namespace))
             .collect();
-        fresh.closed.borrow_mut().insert(
+        let _: Option<ClosedObject> = fresh.closed.borrow_mut().insert(
             sequence,
             ClosedObject {
                 id,
@@ -1108,7 +1109,7 @@ where
             *cursor = SealCursor::of(partition);
         }
         let unstored_from = fresh.unstored_from(namespace, cursor.next_to_seal);
-        let proofs: Vec<FreshProofRow> = partition
+        let proof_rows: Vec<FreshProofRow> = partition
             .fresh_proofs()
             .filter(|_| partition.proves_placed_batches())
             .map_or_else(Vec::new, |proofs| {
@@ -1129,7 +1130,7 @@ where
                     .fresh_proofs()
                     .is_some_and(|proofs| proofs.rows_from(next_to_seal).next().is_some())
         };
-        if sealed == 0 && proofs.is_empty() {
+        if sealed == 0 && proof_rows.is_empty() {
             return (None, more_proofs(cursor.next_to_seal));
         }
         let claimed_first_offset = if sealed > 0 {
@@ -1141,7 +1142,7 @@ where
         } else {
             0
         };
-        if let Some(last) = proofs.last() {
+        if let Some(last) = proof_rows.last() {
             cursor.next_to_seal = last
                 .base_offset
                 .saturating_add(u64::from(last.message_count));
@@ -1153,7 +1154,7 @@ where
                 view: partition.consensus().view(),
                 claimed_first_offset,
                 proven_below: partition.proven_below(unstored_from),
-                proofs,
+                proofs: proof_rows,
             }),
             more_proofs(cursor.next_to_seal),
         )
@@ -1453,7 +1454,7 @@ where
                 );
             }
             self.metrics.record_fresh_send_denied();
-            Self::answer_partition_submit_deny(
+            let _: bool = Self::answer_partition_submit_deny(
                 request.header(),
                 Some(reply),
                 &IggyError::TransientNotAccepted,
@@ -1578,7 +1579,7 @@ where
             // cancels the attempt and frees its slot in the tier service.
             // The producers are answered here and not when the cancelled
             // attempt reports, which an uploader may never do.
-            self.fail_fresh_object(sequence);
+            let _: Option<ClosedObject> = self.fail_fresh_object(sequence);
         }
         // Even beside an open window, which keeps to its interval.
         if fresh.confirmation_due().is_some_and(|due| due <= now) {
@@ -1642,7 +1643,7 @@ where
         let (Some(uploader), Some(sender)) = (uploader, sender) else {
             // Without the uploader the node lost the store identity check,
             // and an upload that cannot report back must not start.
-            self.fail_fresh_object(sequence);
+            let _: Option<ClosedObject> = self.fail_fresh_object(sequence);
             return;
         };
         let scope = TierScope::new();
@@ -1670,11 +1671,11 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedFreshUpload {
+            let finished_upload = Box::new(FinishedFreshUpload {
                 sequence,
                 outcome: uploader.upload(id, bytes, token).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::FreshUploadFinished(finished));
+            let frame = ShardFrame::lifecycle(LifecycleFrame::FreshUploadFinished(finished_upload));
             // The producers of the object wait for this result, so a refused
             // frame must not lose it.
             if let Err(
@@ -1692,7 +1693,6 @@ where
     /// that are due. Everything here also runs on its own event, so the
     /// tick only catches what an event missed, such as a partition that
     /// lost primacy while its sends wait for an upload.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn tick_fresh_writes(&self)
     where
         MJ: JournalHandle,
@@ -1731,14 +1731,15 @@ where
                 .get_mut_by_ns(&namespace)
                 .filter(|partition| partition.created_revision() == created_revision)
             else {
-                fresh.proof_walk_retry_at.borrow_mut().remove(&namespace);
+                let _: Option<u64> = fresh.proof_walk_retry_at.borrow_mut().remove(&namespace);
                 continue;
             };
             let mut retry_at = fresh.proof_walk_retry_at.borrow_mut();
             if partition.finish_proof_walk(walk, rebuilt) {
-                retry_at.remove(&namespace);
+                let _: Option<u64> = retry_at.remove(&namespace);
             } else {
-                retry_at.insert(namespace, now.saturating_add(micros(PROOF_WALK_RETRY)));
+                let _: Option<u64> =
+                    retry_at.insert(namespace, now.saturating_add(micros(PROOF_WALK_RETRY)));
             }
         }
     }
@@ -1774,7 +1775,6 @@ where
     /// stored object to their partitions, start the next attempt at one the
     /// store failed for a passing reason, or answer every producer of an
     /// object that failed for good.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_fresh_upload_finished(&self, finished: FinishedFreshUpload)
     where
         MJ: JournalHandle,
@@ -1928,7 +1928,6 @@ where
     /// they came: each one whose object is stored, while the partition has
     /// room for a request. Answers them all as not accepted when the
     /// partition no longer takes placed sends.
-    #[allow(clippy::future_not_send)]
     async fn feed_staged_sends(&self, namespace: IggyNamespace)
     where
         MJ: JournalHandle,
@@ -1945,7 +1944,7 @@ where
                     .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
-                fresh.awaiting_room.borrow_mut().remove(&namespace);
+                let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
                 let dropped = fresh.staged.borrow_mut().remove(&namespace);
                 for send in dropped.into_iter().flatten() {
                     self.deny_staged_send(namespace, send);
@@ -1958,16 +1957,16 @@ where
                     .get(&namespace)
                     .and_then(|queue| queue.front().map(|send| send.object));
                 let Some(object) = head else {
-                    staged.remove(&namespace);
-                    fresh.awaiting_room.borrow_mut().remove(&namespace);
+                    let _: Option<VecDeque<StagedSend>> = staged.remove(&namespace);
+                    let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
                     return;
                 };
                 if fresh.is_unsettled(object) {
-                    fresh.awaiting_room.borrow_mut().remove(&namespace);
+                    let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
                     return;
                 }
                 if !room {
-                    fresh.awaiting_room.borrow_mut().insert(namespace);
+                    let _: bool = fresh.awaiting_room.borrow_mut().insert(namespace);
                     return;
                 }
                 staged.get_mut(&namespace).and_then(VecDeque::pop_front)
@@ -2002,7 +2001,9 @@ where
                 {
                     remote.settle_fresh_object(object);
                 }
-                let _ = reply.try_send(committed);
+                // The only send on this channel of one slot: an error means that
+                // the requester stopped waiting.
+                let _: Option<()> = reply.try_send(committed).ok();
             });
             // An object can hold thousands of sends, and the tasks and
             // timers of the shard must not wait for all of them.
@@ -2013,7 +2014,6 @@ where
     /// Hand over the sends of the partitions that had no room, where room
     /// came since. The pump calls it after every event, because the commit
     /// that frees a partition's room is one.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn feed_fresh_sends_awaiting_room(&self)
     where
         MJ: JournalHandle,
@@ -2065,7 +2065,7 @@ where
             remote.settle_fresh_object(object);
         }
         self.metrics.record_fresh_send_denied();
-        Self::answer_partition_submit_deny(
+        let _: bool = Self::answer_partition_submit_deny(
             send.request.header(),
             Some(send.reply),
             &IggyError::TransientNotAccepted,
@@ -2125,7 +2125,7 @@ fn settle_awaited(awaited: &RefCell<BTreeMap<u128, usize>>, object: u128) -> boo
     if *sends > 0 {
         return false;
     }
-    awaited.remove(&object);
+    let _: Option<usize> = awaited.remove(&object);
     true
 }
 

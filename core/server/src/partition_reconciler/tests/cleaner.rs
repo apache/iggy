@@ -227,7 +227,10 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
                 shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition { .. }) => {
                     expiry_passes += 1;
                 }
-                _ => {}
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
             }
         }
         (retention, expiry_passes)
@@ -439,7 +442,10 @@ async fn given_a_retention_policy_when_the_cleaner_passes_should_stage_long_term
                     max_bytes,
                     ..
                 }) => expiry_budgets.push(max_bytes),
-                _ => {}
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
             }
         }
         (long_term, expiry_budgets)
@@ -575,7 +581,10 @@ async fn given_a_tiered_topic_when_the_cleaner_stages_its_passes_should_stage_th
                     created_revision,
                     ..
                 }) => passes.push(Pass::Deletes(namespace, created_revision)),
-                _ => {}
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
             }
         }
         passes

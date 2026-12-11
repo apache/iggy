@@ -175,11 +175,11 @@ async fn read_reply(lines: &mut Lines<BufReader<ChildStdout>>, id: u64) -> serde
 async fn should_list_tools(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let tools = mcp_client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("Failed to list tools");
 
-    assert!(!tools.tools.is_empty());
+    assert_ne!(tools.tools, [] as [rmcp::model::Tool; 0]);
     assert_eq!(tools.tools.len(), 42);
 }
 
@@ -215,7 +215,7 @@ async fn should_return_cluster_metadata(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let cluster: ClusterMetadata = invoke(&mcp_client, "get_cluster_metadata", None).await;
 
-    assert!(!cluster.name.is_empty());
+    assert_ne!(cluster.name, "");
     assert_eq!(cluster.nodes.len(), 2);
 }
 
@@ -521,7 +521,7 @@ async fn given_zero_partitions_when_creating_a_topic_should_allow_adding_partiti
     .await;
     assert_eq!(topic.partitions_count, 1);
     let tools = client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("tools list");
     let create = tools
@@ -689,7 +689,7 @@ async fn should_return_stats(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let stats: Stats = invoke(&mcp_client, "get_stats", None).await;
 
-    assert!(!stats.hostname.is_empty());
+    assert_ne!(stats.hostname, "");
     assert_eq!(stats.messages_count, 1);
 }
 
@@ -716,7 +716,7 @@ async fn should_handle_snapshot() {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let snapshot: Snapshot = invoke(&mcp_client, "snapshot", None).await;
 
-    assert!(!snapshot.0.is_empty());
+    assert_ne!(snapshot.0, [] as [u8; 0]);
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
@@ -881,7 +881,7 @@ async fn should_create_personal_access_token() {
     )
     .await;
 
-    assert!(!token.token.is_empty());
+    assert_ne!(token.token, "");
 }
 
 #[tokio::test]
