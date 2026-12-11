@@ -180,12 +180,7 @@ async fn join_with(
 ) -> Result<Option<JoinRecord>, JoinError> {
     let directory = PathBuf::from(config.get_system_path());
     let stored = JoinRecord::load(&directory)?;
-    let dynamic = stored
-        .as_ref()
-        .is_some_and(|record| record.configuration.is_some() && Some(record.slot) == replica_id);
-    if !(joins(config, replica_id)
-        || dynamic && config.cluster.enabled && config.cluster.join.enabled)
-    {
+    if !configured_joiner(config, replica_id, stored.as_ref()) {
         return match stored {
             Some(record) => Err(JoinError::AdmittedNodeRequiresLearner { slot: record.slot }),
             None => Ok(None),
@@ -261,6 +256,43 @@ async fn join_with(
         "Node {slot} is admitted."
     );
     Ok(Some(record))
+}
+
+pub(crate) async fn inspect_join_record(
+    config: &ServerConfig,
+    replica_id: Option<u8>,
+) -> Result<Option<JoinRecord>, JoinError> {
+    let directory = PathBuf::from(config.get_system_path());
+    let stored = JoinRecord::load(&directory)?;
+    if !configured_joiner(config, replica_id, stored.as_ref()) {
+        return match stored {
+            Some(record) => Err(JoinError::AdmittedNodeRequiresLearner { slot: record.slot }),
+            None => Ok(None),
+        };
+    }
+    let slot = replica_id.ok_or(JoinError::MissingReplicaId)?;
+    let record = stored.ok_or_else(|| JoinError::NotAdmitted {
+        slot,
+        path: directory.join(JOIN_RECORD_FILE),
+    })?;
+    let endpoint = config
+        .cluster
+        .join
+        .endpoint_address()
+        .map_err(JoinError::Config)?;
+    boot_from_record(config, &directory, record, slot, endpoint)
+        .await
+        .map(Some)
+}
+
+fn configured_joiner(
+    config: &ServerConfig,
+    replica_id: Option<u8>,
+    stored: Option<&JoinRecord>,
+) -> bool {
+    let dynamic = stored
+        .is_some_and(|record| record.configuration.is_some() && Some(record.slot) == replica_id);
+    joins(config, replica_id) || dynamic && config.cluster.enabled && config.cluster.join.enabled
 }
 
 /// Check the stored `record` of node `slot` against this disk and config, so

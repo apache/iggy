@@ -1640,7 +1640,10 @@ fn report_release(ctx: &ReconcilerCtx, dates: StorageDates, record: &MoveRecord)
 /// Binds the disk of a static roster node in metadata, once, so a move can
 /// name it. Shard 0 reports for the node.
 fn report_static_disk(ctx: &ReconcilerCtx, dates: StorageDates) {
-    if ctx.shard.id != 0 || ctx.self_replica_id >= ctx.replica_count || ctx.replica_count < 2 {
+    if ctx.shard.id != 0
+        || ctx.self_replica_id >= ctx.replica_count
+        || (ctx.replica_count == 1 && ctx.shard.bus.release_activation_disk().is_none())
+    {
         return;
     }
     let Some(incarnation) = dates.incarnation else {

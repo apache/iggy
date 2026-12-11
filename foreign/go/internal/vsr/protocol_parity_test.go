@@ -545,9 +545,9 @@ func TestProtocolParity_ClientHeadersCarryNoNamespace(t *testing.T) {
 
 func TestProtocolParity_PackedProtocolVersion(t *testing.T) {
 	sources := loadRustSources(t)
-	pattern := regexp.MustCompile(`IGGY_PROTOCOL_VERSION:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)`)
+	pattern := regexp.MustCompile(`PLACEMENT_STATUS_PROTOCOL:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)`)
 	match := pattern.FindStringSubmatch(sources["version"])
-	require.NotNil(t, match, "the explicit binary protocol version was not found")
+	require.NotNil(t, match, "the explicit placement status protocol was not found")
 
 	major, err := strconv.ParseUint(match[1], 10, 32)
 	require.NoError(t, err)

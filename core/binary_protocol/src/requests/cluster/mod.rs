@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Link-local release activation readiness challenges and replies.
+pub mod activation_readiness;
 /// `BindClusterNode`, operation 78: binds the disk of a joining node to its admission. Only
 /// the seed that verified the node's grant proposes it.
 pub mod bind_cluster_node;
@@ -30,6 +32,7 @@ pub mod manage_cluster_resolved;
 /// Replica reports used to advance a cluster operation.
 pub mod report_cluster_transition;
 
+pub use activation_readiness::WireActivationReadiness;
 pub use bind_cluster_node::BindClusterNodeRequest;
 pub use get_cluster_members::GetClusterMembersRequest;
 pub use get_cluster_operation::{GetClusterOperationRequest, WireClusterOperationSelector};

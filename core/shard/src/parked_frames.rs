@@ -772,6 +772,17 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
+        let header = request.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            None,
+            request.body(),
+        ) {
+            Self::answer_partition_submit_deny(header, Some(reply), &IggyError::InvalidCommand);
+            return;
+        }
         if let Some(attachment) = &attachment
             && let Err(error) =
                 attachment.validate_write(request.header().operation, self.bus.realtime_micros())

@@ -64,6 +64,18 @@ impl FileStorage {
         })
     }
 
+    pub(crate) async fn open_read_only(path: &Path) -> io::Result<Self> {
+        let file = compio::fs::File::open(path)
+            .await
+            .note_descriptor_exhaustion(|| format!("opening {}", path.display()))?;
+        let len = file.metadata().await?.len();
+        Ok(Self {
+            file: RefCell::new(file),
+            write_offset: Cell::new(len),
+            path: path.to_path_buf(),
+        })
+    }
+
     /// Current file size (tracks append position).
     pub const fn file_len(&self) -> u64 {
         self.write_offset.get()

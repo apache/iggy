@@ -47,11 +47,12 @@ pub const DEFAULT_FETCH_SLOTS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Most read slots. Each opens an Iggy session at startup, and Iggy holds 8192 for every client
 /// of the cluster, so a typo cannot take them or the memory of their clients.
 pub const MAX_FETCH_SLOTS: usize = 256;
-/// Record waits that the gateway holds in Iggy at once, when `IGGY_KAFKA_RECORD_WAITS` is unset.
-pub const DEFAULT_RECORD_WAITS: usize = 32;
-/// Most record waits. They share one Iggy client, which sends at most 64 waits at once, and Iggy
-/// holds 64 waits of one session by default (`deferred_poll_max_pending_per_session`).
-pub const MAX_RECORD_WAITS: usize = 64;
+/// Record waits that the gateway holds in Iggy at once, when `IGGY_KAFKA_RECORD_WAITS` is unset:
+/// one for each of 128 topics of one partition that consumers of this gateway wait on.
+pub const DEFAULT_RECORD_WAITS: usize = 128;
+/// Most record waits. They spread over Iggy clients of 32 waits each, each with a session of its
+/// own, so 1024 waits take 32 sessions.
+pub const MAX_RECORD_WAITS: usize = 1024;
 
 /// How the gateway reaches Iggy: the bridge's own clients and the SASL credential check alike.
 ///
@@ -177,9 +178,9 @@ pub struct IggyBridgeConfig {
     /// [`MAX_FETCH_SLOTS`], which [`IggyBridge::connect`](crate::bridge::IggyBridge::connect)
     /// checks too.
     pub fetch_slots: NonZeroUsize,
-    /// Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy
-    /// client. They count against Iggy's quota of deferred polls, which native long polls share.
-    /// 0 turns them off. At most [`MAX_RECORD_WAITS`], which
+    /// Waits in Iggy for the next record of the topics that Fetches wait on, on Iggy clients of
+    /// 32 waits each. They count against Iggy's quota of deferred polls, which native long polls
+    /// share. 0 turns them off. At most [`MAX_RECORD_WAITS`], which
     /// [`IggyBridge::connect`](crate::bridge::IggyBridge::connect) checks too.
     pub record_waits: usize,
     /// Transport security of every client the bridge opens.
@@ -395,7 +396,7 @@ fn record_waits_from_env() -> Result<usize, BridgeError> {
                 .ok_or_else(|| {
                     BridgeError::InvalidConfig(format!(
                         "IGGY_KAFKA_RECORD_WAITS '{value}' is not a count from 0 to \
-                         {MAX_RECORD_WAITS}, for example 32"
+                         {MAX_RECORD_WAITS}, for example 128"
                     ))
                 })
         },
